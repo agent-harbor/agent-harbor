@@ -1,0 +1,69 @@
+#+TITLE: The default enrollment name is the server URL's host only, so servers that differ by port or path share one enrollment row
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-cli/src/enroll/mod.rs, crates/ah-cli/src/login/enrollment.rs, crates/ah-cli/src/fleet/mod.rs, crates/ah-cli/src/fleet/declared.rs, specs/Executor-Enrollment.md
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =derive_name_from_server= (=crates/ah-cli/src/enroll/mod.rs:1279@3f2dea326c=)
+  returns =host_str()=, dropping port and path; it names the unattended
+  =ah login= row (=crates/ah-cli/src/login/enrollment.rs:213=), auto rows
+  in =reconcile_once= (=crates/ah-cli/src/fleet/mod.rs:468=) and declared
+  rows (=crates/ah-cli/src/fleet/declared.rs:584=).
+  =ah login --server https://h:8443 --bootstrap-token T= after an
+  enrollment for =https://h= upserts the same row, prints "updated" and
+  repoints it; two platform sessions =https://h/prod= and
+  =https://h/staging= yield one name. The code comment
+  (=login/enrollment.rs:202-205=) says host-only is deliberate so an auto
+  row can be promoted in place.
+
+  Severity: medium. An enrollment is silently repointed; the spec also
+  contradicts itself.
+
+* Expected
+
+  =specs/Executor-Enrollment.md= §2.3 (:252-255@3f2dea326c): "an
+  auto-derived =<name>= hashes the full =remote-server= URL, not just its
+  hostname — two servers that share a hostname but differ by path ...
+  never collide"; but §2.2 (:115-117) says the name "defaults to the
+  server URL's hostname". The spec must pick one; the code follows §2.2.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-11-14-two-sign-ins-to-one-hub-hold-one-executor-identity-and-the-stale-row-hammers-the-hub-with-an-expired-svid.org= and =issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org= name =derive_name_from_server= for the same-hub case, not this cross-server collision.
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding EE-3.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  An integration test under =crates/ah-cli/tests/= runs unattended
+  =ah login= twice, against =https://127.0.0.1:3001= and
+  =https://127.0.0.1:3002=, with no =--enrollment=. Expected (§2.3): two
+  rows in =ah login list=. Today: one row, the second run reported
+  "updated". Control: a second login to the same URL updates the one row
+  in place, and a bootstrap token against a hub the daemon auto-enrolled
+  still promotes that row (§2.4.4).
+
+* Decision needed
+
+  Is the default enrollment name the host (§2.2, and the code, which
+  relies on it to promote an automatic row in place) or derived from the
+  full URL (§2.3)? Choosing §2.3 changes =derive_name_from_server= and
+  every caller above, and needs the in-place promotion of §2.4.4 to match
+  by URL rather than by name; choosing §2.2 accepts the collision and
+  edits §2.3.

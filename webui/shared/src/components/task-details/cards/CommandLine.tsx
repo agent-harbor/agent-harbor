@@ -31,6 +31,7 @@
 import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
 import { Portal } from 'solid-js/web';
 
+import { format, t } from '../../../l10n';
 import { OutputInspectionModal } from '../OutputInspectionModal.js';
 import {
   countLines,
@@ -152,15 +153,22 @@ export function stageWords(
 ): string {
   switch (stage.status) {
     case 'success':
-      return 'exit 0';
-    case 'failure':
-      return `exit ${stage.exitCode ?? '?'}`;
+      return format(t({ comment: 'A command stage that exited with status 0' })`exit 0`);
+    case 'failure': {
+      // Pre-formatted: an exit status is a code, never a grouped number.
+      const code = String(stage.exitCode ?? '?');
+      return format(
+        t({
+          comment: 'code: the exit status of a failed command stage, or ? when unknown',
+        })`exit ${code}`,
+      );
+    }
     case 'skipped':
-      return 'not executed';
+      return format(t({ ctx: 'command stage' })`not executed`);
     case 'running':
-      return 'running';
+      return format(t({ ctx: 'command stage' })`running`);
     default:
-      return 'status not reported';
+      return format(t({ ctx: 'command stage' })`status not reported`);
   }
 }
 
@@ -243,6 +251,21 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
     if (!props.onCommandClick || !stage) return undefined;
     const status = stageStatus(stage);
     const words = stageWords({ exitCode: stage.exitCode, status });
+    const command = stage.command;
+    const state = words;
+    const number = i + 1;
+    const label = format(
+      t({
+        comment:
+          'command: one command of a shell pipeline; state: its status, e.g. exit 0, running',
+      })`${command}: ${state}. Show details`,
+    );
+    const tooltip = format(
+      t({
+        comment:
+          'number: the position of the command in the pipeline (1, 2, ...); state: its status, e.g. exit 0',
+      })`Stage ${number}: ${state}`,
+    );
     return (name: string) => (
       <button
         type="button"
@@ -253,8 +276,8 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
         data-pipe-stage={i}
         data-stage-status={STATUS_ATTR[status]}
         aria-expanded={props.expandedStage === i}
-        aria-label={`${stage.command}: ${words}. Show details`}
-        title={`Stage ${i + 1}: ${words}`}
+        aria-label={label}
+        title={tooltip}
         onClick={e => {
           e.stopPropagation();
           props.onCommandClick?.(i);
@@ -272,6 +295,16 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
    */
   const pipeWithBytes = (i: number) => {
     const stage = stages()[i]!;
+    const pipeLabel = () => {
+      const command = stage.command;
+      const bytes = pipeTooltip(stage);
+      return format(
+        t({
+          comment:
+            'command: the pipeline command that wrote into the pipe; bytes: the bytes, tokens and lines that flowed',
+        })`Pipe after ${command}: ${bytes}. Inspect the bytes`,
+      );
+    };
     return (
       <span class="whitespace-nowrap">
         <span class={OP_CLASS}>|</span>{' '}
@@ -281,7 +314,7 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
           data-pipe-bytes={i}
           data-pipe-binary={stage.outputBinary ? '' : undefined}
           title={pipeTooltip(stage)}
-          aria-label={`Pipe after ${stage.command}: ${pipeTooltip(stage)}. Inspect the bytes`}
+          aria-label={pipeLabel()}
           onClick={e => {
             e.stopPropagation();
             if (props.onBytesClick) props.onBytesClick(i);
@@ -321,6 +354,8 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
     const shape = layout();
     return !!shape && stages().length > 1 && !shape.tail.trim();
   };
+  const stopTitle = () => format(t`Stop command`);
+  const stopLabel = () => format(t`Stop running command`);
   const stopButton = () => (
     <Show when={props.isRunning && props.onStop}>
       <Show
@@ -339,12 +374,12 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
               hover:text-cmd-fail
               transition-colors duration-base
             `}
-            title="Stop command"
-            aria-label="Stop running command"
+            title={stopTitle()}
+            aria-label={stopLabel()}
             data-testid="stop-button"
           >
             <span>⏹</span>
-            <span>Stop</span>
+            <span>{stopLabel()}</span>
           </button>
         }
       >
@@ -355,9 +390,9 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
             e.stopPropagation();
             props.onStop?.();
           }}
-          class={`ml-1.5 px-1 text-cmd-stop hover:text-cmd-fail transition-colors duration-base ${LINE_BUTTON}`}
-          title="Stop command"
-          aria-label="Stop running command"
+          class={`ms-1.5 px-1 text-cmd-stop hover:text-cmd-fail transition-colors duration-base ${LINE_BUTTON}`}
+          title={stopTitle()}
+          aria-label={stopLabel()}
           data-testid="stop-button"
         >
           ■
@@ -393,17 +428,19 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
       } ${props.class ?? ''}`}
       data-testid="command-display"
     >
+      {/* A command reads left to right in every locale. */}
       <div
         class={`flex-1 min-w-0 ${fromStages() ? 'whitespace-pre-wrap [overflow-wrap:break-word]' : ''}`}
+        dir="ltr"
       >
         {/* Running indicator or prompt */}
         <Show when={props.prompt !== false}>
           <Show
             when={props.isRunning}
-            fallback={<span class="text-muted mr-2 select-none">$</span>}
+            fallback={<span class="text-muted me-2 select-none">$</span>}
           >
-            <span class="inline-flex items-center mr-2 select-none">
-              <span class="w-1.5 h-1.5 rounded-full bg-cmd-running animate-pulse motion-reduce:animate-none mr-1" />
+            <span class="inline-flex items-center me-2 select-none">
+              <span class="w-1.5 h-1.5 rounded-full bg-cmd-running animate-pulse motion-reduce:animate-none me-1" />
               <span class="text-muted">$</span>
             </span>
           </Show>
@@ -501,13 +538,29 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
               isOpen
               onClose={() => setInspected(null)}
               command={`${o().stage.command} | ${o().next?.command ?? ''}`.trim()}
-              title={`after \`${o().stage.command}\` · ${formatBytes(o().stage.outputBytes)}`}
+              title={(() => {
+                const command = o().stage.command;
+                const size = formatBytes(o().stage.outputBytes);
+                return format(
+                  t({
+                    comment:
+                      'The pipe inspector title. command: the command that wrote into the pipe; size: e.g. ~2.1 KB',
+                  })`after \`${command}\` · ${size}`,
+                );
+              })()}
               lines={
                 o().stage.outputCapture
                   ? []
                   : [
                       {
-                        content: `${exactBytes(o().stage.outputBytes)} flowed through this pipe; its contents were not captured.`,
+                        content: (() => {
+                          const bytes = exactBytes(o().stage.outputBytes);
+                          return format(
+                            t({
+                              comment: 'bytes: an exact byte count, e.g. 2,148 bytes',
+                            })`${bytes} flowed through this pipe; its contents were not captured.`,
+                          );
+                        })(),
                         isStderr: false,
                       },
                     ]

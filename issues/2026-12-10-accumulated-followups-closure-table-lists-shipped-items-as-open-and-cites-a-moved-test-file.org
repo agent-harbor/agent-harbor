@@ -1,0 +1,46 @@
+#+TITLE: Accumulated-Followups' closure table lists 1.2 as "not started" though its own § 1.2 says shipped, lists 4.2 as open though Hetzner =build_image= exists, and § 5.1 cites a moved test file
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Accumulated-Followups.md, crates/ah-cloud-vm/src/hetzner.rs, crates/ah-cli/src/server/in_vm_local_services.rs, crates/ah-cli/tests/sandbox_path_classes.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Accumulated-Followups.md vs ah-cloud-vm / ah-cli
+  :END:
+
+* Observed
+  =specs/Accumulated-Followups.md= (status "tracking index", last_updated 2026-06-16):
+  - § 1.2 heading (line 55@0abed1535a): "Snapshot trigger =FileWritten → AgentHarborFS snapshot= — SHIPPED (SC31)";
+    the "SC29 Phase 4 closure status" table (line 233@0abed1535a): "| 1.2 | open | ... fusion wiring — not started. |".
+    Code agrees with § 1.2: =AgentHarborFsSnapshotTrigger= (=crates/ah-cli/src/server/in_vm_local_services.rs:7471@0abed1535a=),
+    test =sc31_cmdtrace_file_write_invokes_snapshot_trigger= (line 14478).
+  - Table line 241: "| 4.2 | open | Hetzner =build_image= — the trait exposes =upload_image=, not =build_image=; needs a
+    design call." Code: =fn build_image= in =crates/ah-cloud-vm/src/hetzner.rs:501@0abed1535a=, caching by
+    =<arch>-<version>= with tests =build_image_reuses_existing_snapshot_and_caches=; landed in =cd3e3a39a8= (2026-06-16,
+    "SC29 — Hetzner build_image per-tenant snapshot import (AF 4.2)").
+  - Table line 239: "| 3.3 | open | ... harness pattern identified" — =crates/ah-cli/tests/sc21_branch_file_forwarding.rs=
+    ("SC29 (AF 3.3): integration-level coverage of the branch pull-RPC methods") covers part of it.
+  - § 5.1 (lines 203, 208): =crates/sandbox/tests/sandbox_path_classes.rs=; there is no =crates/sandbox=; the file is
+    =crates/ah-cli/tests/sandbox_path_classes.rs=.
+
+* Expected
+  The tracking index's status table agrees with its own sections and with the tree.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. =git log= on =hetzner.rs= consulted.
+  Re-checked at f358c1fb7f: still present. At the tip the cited symbols moved in
+  =in_vm_local_services.rs= (=AgentHarborFsSnapshotTrigger= line 7473, the SC31 test line
+  14480); the spec and =hetzner.rs= are unchanged.
+
+* Suggested direction
+  Mark 1.2 and 4.2 done (cite SC31 and =cd3e3a39a8=), 3.3 partial (branch-file methods covered), fix the 5.1 path; or
+  retire the index if nothing tracks it any more.
+
+* Related
+  =specs/Linux-Build-Host-Required-Work.md= (companion index).
+
+* Confirmation
+  Not yet confirmed. Doc-only: a link/path check over =specs/Accumulated-Followups.md= flags
+  =crates/sandbox/tests/sandbox_path_classes.rs= as missing; each table row's status matches its section heading.

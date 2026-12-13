@@ -1,0 +1,84 @@
+#+TITLE: Keyboard focus cannot leave the WebUI terminal because no leave key is bound
+# cspell:ignore INBP focusable taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/task-details/TerminalPanel.tsx= (=isTerminalLeaveKey=, =onFrameKey=, =TERMINAL_LEAVE_EVENT=)
+  :spec: =specs/Design-System/WebUI/center-views.md= VIEW-55 and VIEW-7 (TUI view); =specs/Design-System/WebUI/inbox-page.md= INBP-12
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  xterm.js takes Esc and Tab and sends them to the agent. The terminal's own "leave" key exists as a hook
+  but matches no key.
+
+  - =TerminalPanel.tsx:317-324@70a2eb2cae= (=TERMINAL_LEAVE_EVENT= doc): "xterm.js takes Esc and Tab for the
+    agent and stops them, so without a key of its own a terminal is left only with the pointer."
+  - =TerminalPanel.tsx:326-335@70a2eb2cae= (=isTerminalLeaveKey=):
+    : export function isTerminalLeaveKey(_event: KeyboardEvent): boolean {
+    :   return false;
+    : }
+    The comment says: "None is bound yet: ux-home is proposing Ctrl+] to the operator (2026-12-01), and until a
+    key is approved a terminal is left with a click outside it."
+  - =onFrameKey= (=TerminalPanel.tsx:651-663@70a2eb2cae=) reads only the link-list chord (Ctrl+Shift+L) and
+    the leave key, so nothing else lets focus out.
+  - VIEW-7 moves focus into an interactive terminal when the TUI view is revealed (=focusIfInteractive=,
+    =TerminalPanel.tsx:864-869@70a2eb2cae=), so a keyboard user who switches to TUI is inside the trap at once.
+  - The inbox makes it worse. Its command card mounts =TerminalPanel= without =autoFocus={false}=
+    (=webui/app/src/pages/inbox/InboxCardBody.tsx:618-627@70a2eb2cae=), and cards are expanded by default
+    (INBP-9), so =focusIfInteractive= puts the focus in the terminal when the page loads, not on Enter as
+    INBP-12 says. =CardList= leaves Escape inside =.xterm= alone
+    (=webui/app/src/components/browse-page/CardList.tsx:159-172@70a2eb2cae=), and =isTypingTarget= treats
+    the xterm textarea as a field (=card-list-keys.ts:36-42=), so j/k stop working too. Today this shows
+    only over the stand-in (=pages-inbox--kind-interactive-command=), because the live services have no
+    =commandTerminal= until =milestones/2026-12-04-Interactive-Command-Handover.milestones.org= D6 lands.
+    Fix for that part: pass =autoFocus={false}= in the inbox and focus the terminal only on Enter.
+
+  The Ctrl+] proposal is not recorded in any spec, milestone or question
+  (=git grep -n 'Ctrl+\]' origin/agents -- specs/ milestones/ issues/= finds only unrelated TUI and recorder
+  tables).
+
+  Severity: medium. A keyboard trap, WCAG 2.1.2: a keyboard-only user who
+  reaches the TUI view, or an inbox command card's terminal, cannot move focus
+  anywhere else.
+
+* Expected
+
+  - =specs/Design-System/WebUI/center-views.md:300-302@70a2eb2cae= (VIEW-55): "Terminal keys go to the agent
+    except the page's reserved chords (Ctrl+Shift+L, the leader)". The leader is not defined for the WebUI
+    terminal, so no reserved chord leaves it.
+  - =specs/Design-System/WebUI/inbox-page.md:147-152@70a2eb2cae= (INBP-12): the command card's terminal is
+    entered with Enter and left with "Escape (the terminal-leave key, =isTerminalLeaveKey=)". The code binds
+    no key, and Escape cannot be it while Esc goes to the agent.
+  - Not specified as a requirement in center-views.md. Proposed: "One leave key moves focus out of any WebUI
+    terminal to its frame (or the next focusable control); it is never sent to the agent, and it is shown in
+    the TUI contextual hint and in All shortcuts."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  Read =TerminalPanel.tsx= at =70a2eb2cae=; =git grep= for the leave key and Ctrl+] over specs/, milestones/
+  and issues/. Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-12-10-the-status-bar-shows-no-contextual-hints-in-the-tui-and-llm-views.org= (session ah-ds-a,
+    VIEW-54/55 hints): the hint should name the leave key once one is bound.
+  - INBP-12 in =inbox-page.md= calls Escape the leave key; the decision should update that line too.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: open =pages-taskdetails--terminal-view=, switch the centre to TUI with the keyboard, then press
+  Tab, Shift+Tab and Escape. Focus stays in the terminal; only a mouse click moves it.
+
+  Test idea: a component test that focuses the xterm textarea, dispatches the chosen leave key on the frame,
+  and asserts that =document.activeElement= is outside the terminal and that =TERMINAL_LEAVE_EVENT= fired.

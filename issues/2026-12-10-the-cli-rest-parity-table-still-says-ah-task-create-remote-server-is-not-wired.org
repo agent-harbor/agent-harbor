@@ -1,0 +1,49 @@
+#+TITLE: The CLI/REST parity table and API.md still say =ah task create --remote-server= is not wired, which =task.md= and the code contradict
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/snapshot.md= (CLI/REST parity table), =specs/REST-Service/API.md=, =specs/CLI/task.md=; =crates/ah-cli/src/task.rs= (=resolve_execution_route=)
+  :spec: =specs/CLI/task.md= § "Where the task runs", lines 43-60 @0abed1535a; =specs/CLI/snapshot.md:581= and =specs/REST-Service/API.md:11702=, =:11818-11822= @0abed1535a
+  :kind: stale
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/CLI/snapshot.md:581@0abed1535a= (the table =verify_cli_rest_parity=
+  parses) and =specs/REST-Service/API.md:11702= mark
+  =POST /api/v1/tasks= / =ah task create --remote-server <URL>= as
+  =planned=, "Direct CLI remote task creation is not wired in M18";
+  =API.md:11818-11822= says to "use HTTP =POST /api/v1/tasks= or a REST
+  client until a future CLI milestone adds a direct command".
+
+  =specs/CLI/task.md:43-60= says a named server "is used for any prompt"
+  and an unreachable one fails the command (M29), and the code does so:
+  =TaskCreateArgs::resolve_execution_route= / =named_rest_base_url=
+  (=crates/ah-cli/src/task.rs:1105-1186@0abed1535a=) and
+  =launch_task_via_rest= (=:1476=).
+
+* Expected
+
+  The parity row =implemented= and the API.md paragraph replaced by a
+  pointer to =task.md= § "Where the task runs".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Spec reading of the three files and the routing code at 0abed1535a.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =git grep -n "not wired in M18\|not wired by M18" -- specs=.

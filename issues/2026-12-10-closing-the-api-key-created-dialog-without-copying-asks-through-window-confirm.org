@@ -1,0 +1,82 @@
+#+TITLE: Closing the API-key-created dialog without copying asks through =window.confirm=, as do the admin key manager and tenant delete
+# cspell:ignore uncopied
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/portal/PortalApiKeyManager.tsx= (=dismissNewKey=); also =webui/app/src/components/admin/ApiKeyManager.tsx= (=dismissNewKey=) and =webui/app/src/components/admin/TenantDetail.tsx= (status change / delete)
+  :spec: =specs/Design-System/WebUI/portal-and-admin.md= PORT-15 (Key-created modal), §8 anti-patterns
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The key-created modal (=PortalApiKeyManager.tsx:301-386=) closes through
+  =dismissNewKey= from both its =onClose= and its footer button. When the key
+  was not copied it asks the browser (=:140-148=):
+
+  #+begin_src ts
+  if (!keyCopied()) {
+    const confirmed = window.confirm(
+      'You have not copied the API key. Once you dismiss this dialog, you will not be able to see the key again. Are you sure?',
+    );
+    if (!confirmed) return;
+  }
+  #+end_src
+
+  The admin tenant section's key manager has the same function
+  (=components/admin/ApiKeyManager.tsx:137-146=, mounted by
+  =pages/admin/TenantSectionPageView.tsx=), and the admin tenant page asks
+  =window.confirm(`Are you sure you want to delete "${current.name}"? This action cannot be undone.`)=
+  before deleting, suspending or activating a tenant
+  (=components/admin/TenantDetail.tsx:97-103=, route
+  =routes/admin/tenants/[id]/index.tsx=).
+
+  Severity: medium. An irreversible step behind a native browser dialog:
+  unstyled, outside the app's focus handling, suppressible by the browser, and
+  untestable in stories.
+
+* Expected
+
+  =portal-and-admin.md:157-161= PORT-15: "Closing without copying asks in an
+  in-app confirm step (not =window.confirm=, which the component uses
+  today)."
+
+  =portal-and-admin.md:375= (§8, anti-patterns that fail the review):
+  "=window.confirm= for an irreversible step (the uncopied API key)".
+  =settings.md:613= (§8): "Native =window.confirm= for a destructive or
+  irreversible step."
+
+  =specs/Design-System/WebUI/spec-audit.md:898-901= proposes: "dismissing
+  before copying asks for confirmation inside the dialog."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git grep -n "window.confirm" origin/agents -- webui/app/src webui/shared/src= → the three sites above, no others outside tests.
+
+* Related
+
+  - The shared =Modal= focus handling is a separate 2026-12-10 issue
+    (=the-shared-modal-does-not-keep-tab-inside-and-focuses-the-panel-not-the-first-field.org=).
+  - WBG-M3 (=milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org:69-88=)
+    covers other PORT-11/PORT-14 gaps in the same component, not this one.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction (inferred from source, not run): story
+    =pages-portal--api-keys-key-created=, press Done without Copy; the
+    browser's native dialog opens.
+
+  - Test idea: render =PortalApiKeyManager= with a stand-in that creates a
+    key, spy on =window.confirm=, press Done without Copy; expect the spy
+    not to be called and an in-dialog confirm ("Close without copying?" with
+    Cancel / Close anyway) to be shown, and the key to stay visible until it
+    is confirmed. The same for the tenant delete with a danger confirm modal.

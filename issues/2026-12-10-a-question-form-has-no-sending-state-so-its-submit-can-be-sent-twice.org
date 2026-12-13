@@ -1,0 +1,39 @@
+#+TITLE: A question form has no sending state, so Submit/Approve can be pressed again while the answer is in flight
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackResponse.tsx= (=FeedbackResponse.respond=), =webui/app/src/pages/task-details/task-details-page-vm.ts= (=handleFeedbackRespond=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-15, FB-50, § 2.2 / § 6
+  :severity: high -- double submission of an answer to an agent; the one guarded path (Retry) shows the rule exists
+  :END:
+
+* Observed
+
+  =respond= calls =props.onRespond(props.feedbackId, merged.response)= synchronously and returns
+  (webui/app/src/components/task-details/FeedbackResponse.tsx:314-322@0abed1535a); the action buttons' only =disabled= conditions are "no choice"/"no text"
+  (webui/app/src/components/task-details/FeedbackResponse.tsx:561-616@0abed1535a); no "Sending…" label, no read-only inputs. =handleFeedbackRespond= awaits
+  =services.api.respondToFeedback= with no in-flight guard
+  (=webui/app/src/pages/task-details/task-details-page-vm.ts:2096-2111@0abed1535a=), unlike =retryFeedbackRespond=
+  (lines 2113-2122), which refuses while =feedbackRetrying()=. On success =OpenQuestions= only calls
+  =props.onOpen(null)= (=OpenQuestions.tsx:112-114=): no fade, no focus move to the next row.
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:164-166@0abed1535a (FB-15): "submitting (button disabled with "Sending…" or a spinner, inputs read-only)".
+  specs/Design-System/WebUI/feedback.md:357-359@0abed1535a (FB-50): "one click sends; the control is disabled while sending (no double submit); on
+  success the row leaves with a ≤ 150 ms fade and focus moves to the next row, or to the feed when none is left."
+
+* Evidence
+
+  =grep -n "Sending" webui/app/src/components/task-details/FeedbackResponse.tsx webui/app/src/components/task-details/OpenQuestions.tsx= finds nothing. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: render FeedbackResponse with an =onRespond= returning a pending promise; click Approve twice; expect one call and the button disabled with "Sending…". After resolve, expect =document.activeElement= to be the next row's header.
+
+* Related
+
+  pages-taskdetails--feedback-answer-retrying (missing story).

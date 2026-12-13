@@ -1,0 +1,45 @@
+#+TITLE: Design-First-Product-Development says annotation and launcher/tray channels are missing, then that they are built
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Design-First-Product-Development.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Design-First-Product-Development.md:246-256@3f2dea326c= (§
+  "Answer on the channel"): "Two things are missing from it: Annotation is
+  not a modelled capability ... The launcher and tray are not channels."
+  The same spec at :307-308, =specs/Communication-Channels.md= (:72, :131,
+  :138) and =crates/ah-core/src/communication.rs= have
+  =supports_annotation= and Launcher/Tray channels.
+
+* Expected
+
+  Update the stale paragraph.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DFPD-1 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

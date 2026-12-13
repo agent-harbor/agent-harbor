@@ -1,0 +1,106 @@
+#+TITLE: Unix interpose opens skip the clone / bounded-copy / decline ladder: the persistent core copies any lower file whole, and no decline reaches the program as EFBIG
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-core/src/vfs.rs= (=fd_open=, =fd_open_from_store=, =fd_open_inner=, =copy_up_from_lower_in_branch=), =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (=daemon_error_to_errno=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Interpose / FD forwarding control-plane); =specs/AgentHarborFS/AgentHarborFS.md= (§ Key Capabilities, "Eager Upperization"); =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md= (T7, T8)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =FsCore::fd_open= (Unix) sends a workspace path to =fd_open_from_store=
+  when the core is persistent and interposed, and to =fd_open_inner=
+  otherwise (=crates/agentharborfs-core/src/vfs.rs:9586-9594@3ea0520f05=).
+  Production interpose sessions on Linux and macOS are persistent: the
+  snapshots daemon starts =agentharborfs-daemon --backstore-mode Persistent=
+  (=crates/ah-fs-snapshots-daemon/src/interpose_manager.rs:1279-1299=).
+
+  - *Persistent core (production).* =fd_open_from_store= opens through
+    =open_in_branch= (=vfs.rs:9606-9690=), which copies a lower-only file up
+    with =copy_up_from_lower_in_branch=. That function makes a reflink and
+    otherwise "read[s] full file into memory, then allocate[s]"
+    (=read_to_end=, =vfs.rs:2964-2985=). Neither =interpose.max_copy_bytes=
+    nor =interpose.require_reflink= is consulted on this path. They are read
+    only in =fd_open_inner= (=:9973=, =:10000=, =:10005=) and the Windows
+    =fd_open_copy_up= (=:10862-10880=). So there is no bounded-copy rung and
+    no decline: a lower file of any size is copied, through memory on ext4,
+    tmpfs or any cross-volume layout. When =ForwardingUnavailable= does come
+    back (a shared backing handle, a non-file node, =:9665-9680=), the
+    daemon sends its =Debug= string. The Unix shim's
+    =daemon_error_to_errno= matches nothing in it and returns =EIO=
+    (=crates/agentharborfs-interpose-shim/src/unix/mod.rs:197-276=).
+  - *Scratch core* (=HostFs=/=InMemory= backstore, as the umbrella crate's
+    interpose mode and the devcontainer daemon run it):
+    - a read-only open of a lower file over =max_copy_bytes= gets a
+      descriptor onto the *lower* file, with no upper entry ("Large
+      read-only lower files do not need copy-up", =vfs.rs:9970-9996=);
+    - a writable open over the limit is refused with "File too large for
+      forwarding" (=:9999-10002=) before any clone is tried, even when
+      =backstore_supports_reflink= (computed just above, =:9962-9968=) is
+      true;
+    - the shim maps "File too large" to =ENOSPC= (=unix/mod.rs:245-246=).
+
+  Severity: on the production Unix path (persistent store) the first open of a
+  multi-gigabyte workspace file reads it whole into the daemon's memory when the
+  backstore cannot clone; the other path breaks reader/writer coherence for
+  large files; neither reports a decline the way the spec says.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS-Core.md:55-60@3ea0520f05=: =fd_open=
+    "*always materializes an upper entry* ... even if O_RDONLY", via
+    reflink/clone, else bounded copy "up to =interpose-max-copy-bytes=", else
+    "decline forwarding with =FORWARDING_UNAVAILABLE= when size exceeds
+    threshold and no reflink available".
+  - =:64=: "the open fails closed with =FORWARDING_UNAVAILABLE= surfaced as
+    =EFBIG=/=ERROR_NOT_SUPPORTED=".
+  - =:71-72= (the Windows status note): the clone rung is tried "first and
+    *size-independently* ... =interpose-max-copy-bytes= ... must not gate
+    it". =specs/AgentHarborFS/AgentHarborFS.md:67= says the same for every
+    platform.
+  - =:106-114=: why read-only opens must get an upper handle. A reader
+    holding a lower descriptor never sees a later writer's data. That is
+    =AgentHarborFS-Core-Testing.md:18= (T7), which the scratch path breaks
+    for files over the limit.
+  - T8 (=AgentHarborFS-Core-Testing.md:19=): "=FORWARDING_UNAVAILABLE=; the open
+    fails with an error naming the limit; nothing is read from the host".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - The Windows ladder (=fd_open_copy_up=) does follow the spec. Only the
+    Unix paths drift. The scratch path's large-read bypass was added on
+    purpose (Git pack files), so the spec may want a "read-only open of a
+    file over the limit may be served from the lower file" rung. The
+    persistent path has neither that nor the bound.
+  - Streaming the byte copy instead of =read_to_end= would remove the
+    memory blow-up even if no bound is applied.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Persistent: =interpose_store.rs=-style core test with
+    =interpose.max_copy_bytes = 1 MiB= and =AGENTHARBORFS_DISABLE_REFLINK=1=.
+    =fd_open= a 64 MiB lower file =O_RDONLY=. Expected: a decline
+    (=FsError::ForwardingUnavailable=). Today it succeeds after a 64 MiB
+    =read_to_end= (=copy_up_stats= records a byte copy).
+  - Scratch: with the same limit, open a 64 MiB lower file =O_RDONLY= in
+    process A and keep it open. In process B, open it =O_RDWR= on a
+    reflink-capable backstore and write. Expected: B is served by a clone
+    and A sees B's bytes (T7). Today B gets =ENOSPC= and A holds a lower
+    descriptor.
+  - Shim: map the wire decline (=FORWARDING_UNAVAILABLE_ERRNO= or a
+    distinct string) to =EFBIG= and assert it in
+    =agentharborfs-interpose-shim/tests=.

@@ -418,8 +418,18 @@ async fn cloud_cli_json_outputs() {
     assert_eq!(run.status, 0, "{}", run.stderr);
     assert!(run.stdout.contains("[8] "), "{}", run.stdout);
 
-    // send: one user message; the sequence number and duplicate flag.
-    let args = with(&["send", send_id.as_str(), "-", "--json"]);
+    // send: one user message; the sequence number and duplicate flag. The
+    // session is idle, so `send` would follow its provisioning; this test is
+    // not about that (`launch_past_the_container_limit_is_capacity_refused`
+    // is), so it does not follow.
+    let args = with(&[
+        "send",
+        send_id.as_str(),
+        "-",
+        "--json",
+        "--provision-wait",
+        "0",
+    ]);
     let run = env.run(&refs(&args), Some("please continue"), &mut log).await;
     assert_eq!(run.status, 0, "{}", run.stderr);
     let v = run.json();
@@ -596,4 +606,89 @@ fn assert_no_token_in(dir: &Path) {
             );
         }
     }
+}
+
+/// `send` to a session waiting on an approval is refused (exit 17,
+/// `approval_pending`) and posts nothing, because a message supersedes the
+/// pending request and the session may ask again (spec § Commands, `send`;
+/// live on 2026-12-10: a send to a session waiting on `add_repo` took it to
+/// `running`). `--supersede-approval` sends anyway.
+///
+/// Falsifying mutation: drop the `approval_pending` check in
+/// `commands::send` — the first send posts and exits 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_refuses_while_an_approval_is_pending() {
+    let mut log = TestLog::new("send-approval-pending");
+    // `real_session_get3.json` waiting on an `add_repo` approval.
+    let mut get = fixture_json("real_session_get3.json");
+    let id = session_id_of(&get);
+    {
+        let session = get.get_mut("response_shape").expect("a wrapped session");
+        session["worker_status"] = Value::from("requires_action");
+        session["external_metadata"]["pending_action"] = serde_json::json!({
+            "tool_name": "mcp__claude-code-remote__add_repo", "request_id": "req_add"
+        });
+    }
+    let routes = vec![
+        Route::get(&format!("/v1/code/sessions/{id}"), 200, get.to_string()),
+        Route::post(
+            &format!("/v1/code/sessions/{id}/events"),
+            201,
+            fixture("post_answer_201.json"),
+        ),
+    ];
+    let server = FixtureServer::start(routes).await;
+    let env = Env {
+        home: tempfile::tempdir().expect("temp home"),
+        base: server.base.as_str().trim_end_matches('/').to_owned(),
+    };
+    std::fs::create_dir_all(env.ah_home()).expect("AH_HOME");
+    let (claude_dir, _) = config_dir_with_credentials(FAR_FUTURE_MS);
+    let dir = claude_dir.path().to_str().expect("utf-8 path").to_owned();
+
+    let run = env
+        .run(
+            &[
+                "send",
+                id.as_str(),
+                "carry on",
+                "--json",
+                "--claude-config-dir",
+                dir.as_str(),
+            ],
+            None,
+            &mut log,
+        )
+        .await;
+    assert_eq!(run.status, 17, "{}", run.stdout);
+    assert_eq!(run.error_code(), "approval_pending");
+    assert!(run.stdout.contains("add_repo"), "{}", run.stdout);
+    assert_eq!(
+        server.requests().iter().filter(|r| r.method == Method::POST).count(),
+        0,
+        "nothing posted while the approval is pending"
+    );
+
+    let run = env
+        .run(
+            &[
+                "send",
+                id.as_str(),
+                "carry on",
+                "--supersede-approval",
+                "--provision-wait",
+                "0",
+                "--json",
+                "--claude-config-dir",
+                dir.as_str(),
+            ],
+            None,
+            &mut log,
+        )
+        .await;
+    assert_eq!(run.status, 0, "{}", run.stderr);
+    assert_eq!(
+        server.requests().iter().filter(|r| r.method == Method::POST).count(),
+        1
+    );
 }

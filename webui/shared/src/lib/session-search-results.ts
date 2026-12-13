@@ -20,6 +20,7 @@
  */
 
 import type { SessionSearchHit, SessionSearchParams, SessionSearchResponse } from '../api.js';
+import { format, t } from '../l10n';
 import type { Candidate } from './history-completion.js';
 import {
   SESSION_SEARCH_CATALOGUE,
@@ -223,7 +224,7 @@ export function sessionSearchHit(hit: SessionSearchHit): SearchHit {
   if (hit.session_kind === 'agent_harbor') {
     links.push({
       kind: 'recording',
-      label: 'Recording',
+      label: format(t({ ctx: 'noun: a link to the session recording' })`Recording`),
       href: sessionRecordingHref(hit.session_id),
     });
   }
@@ -257,7 +258,9 @@ export function createSessionsSearchSource(search: SearchSessionsCall): SearchSo
   return {
     id: 'sessions',
     items: 'sessions',
-    label: 'Sessions',
+    get label() {
+      return format(t({ ctx: 'search source' })`Sessions`);
+    },
     search: async (request, signal) => {
       const response = await search({ q: request.query, limit: SESSION_SEARCH_LIMIT }, signal);
       return response.hits.map(sessionSearchHit);
@@ -324,8 +327,14 @@ export async function loadSessionSearchValues(
 
 /** The box's placeholder: the kinds it searches, then "Type ? for help" (WHOME-AREQ9). */
 export function searchBoxPlaceholder(sources: readonly SearchSource[]): string {
-  const kinds = sources.map(s => s.label.toLowerCase());
-  return `Search ${kinds.length > 0 ? kinds.join(', ') : 'everything'}… Type ? for help`;
+  if (sources.length === 0) return format(t`Search everything… Type ? for help`);
+  const kinds = sources.map(s => s.label.toLowerCase()).join(', ');
+  return format(
+    t({
+      comment:
+        'kinds: the kinds of things searched, lower case and comma-separated (sessions, tasks)',
+    })`Search ${kinds}… Type ? for help`,
+  );
 }
 
 // =============================================================================

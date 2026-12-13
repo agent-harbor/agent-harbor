@@ -38,6 +38,8 @@
 //!   with =crates/ah-cli/src/plan.rs::PLAN_EDITOR_HINT= (any drift
 //!   between the two surfaces is a bug).
 
+use crate::l10n::tr;
+use ah_l10n::{t, tn};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -120,9 +122,14 @@ impl PlanIterationPicker {
     /// modal footer.
     pub fn as_display_label(&self) -> String {
         match self {
-            Self::Single => "1 (single-pass)".to_string(),
-            Self::Auto => "auto".to_string(),
-            Self::Fixed(n) => format!("{n} iterations"),
+            Self::Single => tr(&t!("1 (single-pass)", ctx = "plan iterations")),
+            Self::Auto => tr(&t!("auto", ctx = "plan iterations")),
+            Self::Fixed(n) => tr(&tn!(
+                "{$n} iteration",
+                "{$n} iterations",
+                n = *n,
+                ctx = "plan iterations"
+            )),
         }
     }
 
@@ -324,7 +331,7 @@ impl PlanModalViewModel {
     ) -> Result<ResolvedPlan, String> {
         let goal = strip_template_comments(&self.goal);
         if goal.is_empty() {
-            return Err("Plan goal is empty".to_string());
+            return Err(tr(&t!("Plan goal is empty")));
         }
 
         let mut options = BTreeMap::new();
@@ -472,18 +479,18 @@ fn normalise_token(token: &str) -> String {
 pub fn phase_to_status_text(phase: &str, iteration: Option<u32>) -> String {
     let canonical = phase.trim();
     match canonical {
-        "Discovery" => "Discovery".to_string(),
-        "Draft" => "Draft".to_string(),
+        "Discovery" => tr(&t!("Discovery", ctx = "plan phase")),
+        "Draft" => tr(&t!("Draft", ctx = "plan phase")),
         "Review" => match iteration {
-            Some(n) => format!("Review {n}"),
-            None => "Review".to_string(),
+            Some(n) => tr(&t!("Review {$n}", ctx = "plan phase")),
+            None => tr(&t!("Review", ctx = "plan phase")),
         },
         "Fix" => match iteration {
-            Some(n) => format!("Fix {n}"),
-            None => "Fix".to_string(),
+            Some(n) => tr(&t!("Fix {$n}", ctx = "plan phase")),
+            None => tr(&t!("Fix", ctx = "plan phase")),
         },
-        "FinalReview" => "Final Review".to_string(),
-        "Report" => "Report".to_string(),
+        "FinalReview" => tr(&t!("Final Review", ctx = "plan phase")),
+        "Report" => tr(&t!("Report", ctx = "plan phase")),
         other => other.to_string(),
     }
 }

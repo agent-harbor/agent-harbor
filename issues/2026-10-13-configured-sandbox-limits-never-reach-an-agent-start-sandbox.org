@@ -120,3 +120,27 @@
 
   The probe and its other findings are in
   [[file:2026-12-09-no-linux-local-launcher-reads-vms-mmap-exec-or-escape.org]].
+
+* Resolved for =tmpfs-size= (2026-12-10, Sandbox Profiles SBP-M4)
+
+  =ah agent start= builds its agent's =ProcessConfig= in
+  =AgentStartArgs::sandbox_process_config=
+  (=crates/ah-cli/src/agent/start_sandbox.rs=), whose =tmpfs_size= is the
+  lowered =tmpfs-size= (=sandbox::resolved_tmpfs_size=), so the private =/tmp=
+  takes =--tmpfs-size=, =AH_SANDBOX_TMPFS_SIZE=, the configuration or a
+  profile, and otherwise half the resolved =memory-max=, as =ah sandbox='s
+  does. The dead =SandboxArgs::tmpfs_size= is gone, so the size has one
+  carrier. Linux =local= admits every =tmpfs_size= on both launch paths.
+
+  =ah_agent_start_enforces_tmpfs_size=
+  (=crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs=) checks it
+  through the real =ah= binary: under =--tmpfs-size 8M= the agent's =/tmp= is
+  8192 KiB and a 16 MiB write fails; with =--memory-max 2G= alone it is
+  1048576 KiB; with nothing set it is the same size as =ah sandbox='s (on the
+  measuring host 52638824 KiB, where it was 262144 KiB before). The write
+  succeeds at the default and on the host.
+
+  This file stays open for the REST half above: a REST task's
+  =sandbox.limits= and =tmpfs-size= reach the agent only as far as
+  =AgentExecutor::sandbox_config_to_cli_args= forwards them, and it forwards
+  neither.

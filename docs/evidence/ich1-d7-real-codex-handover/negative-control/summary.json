@@ -1,0 +1,16 @@
+{
+  "scratch": "<scratch>",
+  "codex": "codex-cli 0.167.1",
+  "ah": "<scratch>/ah",
+  "ah_head": "0e7546702eea9eb32615637ad080c8dd9248c9e1",
+  "login_shell_ah": "<scratch>/ah",
+  "session_id": "a4e725ea-7ac0-46c8-aff6-219d0db0366f",
+  "handover_after_s": 16.8,
+  "launch_exit": 0,
+  "ask_user_calls": [],
+  "send_keys_calls": [],
+  "turn_ended": true,
+  "block_has_ask_the_user": false,
+  "files_scanned": 534,
+  "outcome": "pass"
+}

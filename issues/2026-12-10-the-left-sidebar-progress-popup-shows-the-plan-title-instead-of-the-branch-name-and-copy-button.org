@@ -1,0 +1,48 @@
+#+TITLE: The left sidebar's progress popup shows the plan or session title instead of the branch name with a copy button
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/sidebar/WorkspaceSidebar.tsx= (=WorkspaceSidebar=, its =TaskProgressViewer= call); =workspace-sidebar-vm.ts= (=openProgress=)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-36, § 2.6 Progress popup and Session Graph
+  :severity: medium -- the popup's top row contradicts LSB-36 (and TDP-AREQ19's "headed by the branch name") on every pie click in the tree
+  :END:
+
+* Observed
+
+  The sidebar mounts the popup without =branch=, =onCopyBranch= or =branchCopy=
+  (WorkspaceSidebar.tsx:1146-1159@0abed1535a): only =taskName={vm.progress()?.title ?? ''}=.
+  =TaskProgressViewer= then falls back to the title
+  (webui/shared/src/components/task-details/TaskProgressViewer.tsx:233-247@0abed1535a):
+
+  : <Show when={props.branch} fallback={<Show when={props.taskName}><span ...>{props.taskName}</span></Show>}>
+
+  =openProgress= (workspace-sidebar-vm.ts:602-617@0abed1535a) sets =title= to
+  =target.initiative.title= (the plan's title), =target.campaign.title= or =target.session.title=;
+  no branch is passed. The task page's own call does pass =branch= and =onCopyBranch=
+  (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1283-1285@0abed1535a), so only the sidebar's popup lacks them.
+
+* Expected
+
+  left-sidebar.md:313-316@0abed1535a, LSB-36: "The popup's top row holds the branch name (mono,
+  selectable) with a copy button and the **[Milestones | Sessions]** switch; the title is not
+  repeated". The tree row is already titled by the branch (WorkspaceSidebar.tsx:637-639@0abed1535a), so
+  the plan title in the popup is the repeated/other title LSB-36 rules out.
+
+* Evidence
+
+  grep -n "branch\|onCopyBranch" over the =TaskProgressViewer= JSX in WorkspaceSidebar.tsx finds none.
+  Inferred from code reading.
+
+* Reproduction / test idea
+
+  Story =components-workspacesidebar--pie-popup-open=: assert
+  =[data-testid=task-progress-branch-name]= exists with the branch's text (e.g. =ux-home=) and
+  =[data-testid=task-progress-branch-copy]= is a button. Fix: pass =branch= (=node.branchLabel ?? node.branch=,
+  the session's branch) and the clipboard service from the VM.
+
+* Related
+
+  TDP-AREQ19; LSB-35 (anchoring, fixed); baseline-review.md:1244 (the earlier modal popup).

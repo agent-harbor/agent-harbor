@@ -8,6 +8,12 @@
 //! another user's upload with an id the hub holds is refused with `409`. The
 //! note is then one `unreviewed_note` item of that user's inbox alone
 //! (§ Inbox), which no claim takes and which leaves when the note is deleted.
+//! The Notes listing, `GET /api/v1/voice/notes`, holds the caller's own notes
+//! as the inbox does, and the routes that name a note answer `404` for
+//! another member's note (proposed 2026-12-08, notes are drafts).
+//!
+//! Alice is an organization operator and Bob a plain member, so Bob reaches
+//! no note of Alice's whatever an operator may later be allowed.
 //!
 //! A real server on a real socket, with real JWTs of two users of one
 //! organization, and the notes on a real temporary directory. The server is
@@ -36,6 +42,7 @@ use serde::Serialize;
 const SECRET: &str = "voice-notes-users-test-secret-do-not-use";
 const ORG: &str = "123e4567-e89b-12d3-a456-426614174000";
 const NOTE: &str = "0f8c2a4e-1111-4c3b-9d0e-2a1b3c4d5e6f";
+const BOB_NOTE: &str = "7d1e9b30-2222-4f6a-8c5d-3b2a1c0d9e8f";
 
 #[derive(Serialize)]
 struct Claims {
@@ -52,7 +59,15 @@ fn token(user: &str) -> String {
         exp: (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
         org_id: Some(ORG.to_string()),
         project_id: None,
-        roles: vec!["operator".to_string()],
+        // Alice operates the organization; Bob is a member.
+        roles: vec![
+            if user == "alice" {
+                "operator"
+            } else {
+                "member"
+            }
+            .to_string(),
+        ],
     };
     encode(
         &Header::default(),
@@ -192,6 +207,39 @@ async fn a_held_note_id_is_the_same_note_only_for_the_user_who_captured_it() {
         .expect("claim");
     assert_eq!(claim.status(), StatusCode::NOT_FOUND);
 
+    // The Notes listing is the caller's own, as the inbox is: Bob's note is
+    // listed to him alone, and hers to her alone.
+    let bobs = upload(&client, &base, "bob", BOB_NOTE).await;
+    assert_eq!(bobs.status(), StatusCode::CREATED);
+    assert_eq!(listed_ids(&client, &base, "alice").await, vec![NOTE]);
+    assert_eq!(listed_ids(&client, &base, "bob").await, vec![BOB_NOTE]);
+
+    // Her note is not Bob's to play or delete: both answer as for a note the
+    // hub does not have, and her note stays.
+    let audio = client
+        .get(format!("{base}/api/v1/voice/notes/{NOTE}/audio"))
+        .bearer_auth(token("bob"))
+        .send()
+        .await
+        .expect("audio");
+    assert_eq!(audio.status(), StatusCode::NOT_FOUND);
+    let not_his = client
+        .delete(format!("{base}/api/v1/voice/notes/{NOTE}"))
+        .bearer_auth(token("bob"))
+        .send()
+        .await
+        .expect("delete");
+    assert_eq!(not_his.status(), StatusCode::NOT_FOUND);
+    assert_eq!(listed_ids(&client, &base, "alice").await, vec![NOTE]);
+    // Her own audio route still serves her.
+    let hers = client
+        .get(format!("{base}/api/v1/voice/notes/{NOTE}/audio"))
+        .bearer_auth(token("alice"))
+        .send()
+        .await
+        .expect("audio");
+    assert_eq!(hers.status(), StatusCode::OK);
+
     // Deleted, it leaves her inbox.
     let deleted = client
         .delete(format!("{base}/api/v1/voice/notes/{NOTE}"))
@@ -204,6 +252,24 @@ async fn a_held_note_id_is_the_same_note_only_for_the_user_who_captured_it() {
     assert!(!mentions_note(&after), "{after}");
 
     handle.abort();
+}
+
+/// The ids of the notes `GET /api/v1/voice/notes?status=all` lists to `user`.
+async fn listed_ids(client: &Client, base: &str, user: &str) -> Vec<String> {
+    let response = client
+        .get(format!("{base}/api/v1/voice/notes?status=all"))
+        .bearer_auth(token(user))
+        .send()
+        .await
+        .expect("list");
+    assert_eq!(response.status(), StatusCode::OK, "notes listed to {user}");
+    let listed: serde_json::Value = response.json().await.expect("json");
+    listed["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .map(|note| note["id"].as_str().expect("id").to_string())
+        .collect()
 }
 
 async fn read_inbox(client: &Client, base: &str, user: &str, query: &str) -> serde_json::Value {

@@ -1,0 +1,36 @@
+#+TITLE: ah acp client run inside an agent session resumes that session instead of starting its own
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor =cld-acp= @ efd851e000 (=ah-acp= sha256 d6c52018…6118), m1-mini, CLD-M13 live check by cloud-accounts@cloud-mgr, 2026-12-10
+  :area: =ah acp client= (crates/ah-cli/src/acp.rs) and the session start it runs (=ah agent start=, crates/ah-cli/src/agent/start.rs)
+  :END:
+
+* Observed
+
+  The CLD-M13 live check ran =ah-acp acp client --no-sandbox --non-interactive
+  --prompt … --acp-agent-cmd "ah-acp acp agent claude-web …"= from a shell
+  inside an Agent Harbor agent session, whose environment carries that
+  session's =AH_SESSION_ID=. The client did not start a session of its own:
+  it tried to resume the host session and failed with "Cannot re-bind session
+  294d11ae… to its persisted LLM account". It ran only under =env -i= (with
+  the variables the check needed passed back explicitly).
+
+* Expected
+
+  =ah acp client= without an explicit session to resume starts a new session
+  for the ACP agent it is given (ACP.md § the bridge; Claude-Code-Web.md §
+  "Design: cloud sessions as an ACP agent (CLD-M13)", Live check). A session
+  id it inherits from the environment of a calling agent describes the caller,
+  not a session the client was asked to continue; it should be ignored (or
+  recorded as the parent) unless the user names it.
+
+* Notes
+
+  - An agent that drives a provider-session adapter through =ah acp client=
+    (CLD-M13's purpose: "automation is an ACP agent") always runs inside its
+    own session, so this blocks the intended use, not only the live check.
+  - A test: run =ah acp client= with =AH_SESSION_ID= set to an existing
+    session of another agent and check that a new session is created.

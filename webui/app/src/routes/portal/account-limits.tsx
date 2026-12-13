@@ -70,6 +70,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useLocation } from '@solidjs/router';
 
 import { AccountLimitsPageView } from '~/pages/account-limits/AccountLimitsPageView';
@@ -83,7 +84,7 @@ export default function PortalAccountLimitsPage() {
   });
   return (
     <>
-      <Title>Account limits - Agent Harbor Portal</Title>
+      <Title>{format(t`Account limits - Agent Harbor Portal`)}</Title>
       <AccountLimitsPageView vm={vm} />
     </>
   );

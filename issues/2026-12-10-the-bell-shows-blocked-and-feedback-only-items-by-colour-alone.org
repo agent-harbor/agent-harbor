@@ -1,0 +1,64 @@
+#+TITLE: The bell shows blocked and feedback-only items by colour alone
+# cspell:ignore greyscale
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/common/InputRequiredIndicator.tsx= (=tone=, =bell=, =countClass=)
+  :spec: =specs/Design-System/WebUI/status-bar.md= STAT-10 (§ 2.3 The inbox group); =specs/Design-System/WebUI-Design-Brief.md= WUI-HF-6
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =InputRequiredIndicator= draws the same outline bell (=bell()=, =fill="none"=,
+  =webui/shared/src/components/common/InputRequiredIndicator.tsx:59-73@70a2eb2cae=) and the same
+  pill (=:98-105=) in both states. Only the tone classes differ:
+
+  - blocked: =text-status-waiting= and =bg-status-waiting-fill= (=:49-51=, =:78-79=);
+  - feedback only: =text-brand= and =bg-brand= (=:52-53=, =:79=).
+
+  The =title= and =aria-label= are the same sentence in both states ("N tasks need input",
+  =:55-58=), so a screen reader does not hear the urgency either.
+
+  The tones now come from tokens, so the spec's note about hard-coded =text-amber-400= is stale
+  (filed separately).
+
+  Severity: medium. The most urgent state, an agent stopped on the operator,
+  cannot be told apart without colour.
+
+* Expected
+
+  =specs/Design-System/WebUI/status-bar.md:115-117@70a2eb2cae= (STAT-10): "Amber while an agent
+  is stopped on the operator, cyan for feedback only, paired with a second cue (a filled vs
+  outline bell, or a dot) so colour is not the only signal (WUI-HF-6)."
+
+  =specs/Design-System/WebUI-Design-Brief.md= WUI-HF-6: colour is never the only carrier of a
+  state.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read =InputRequiredIndicator.tsx:45-108@70a2eb2cae=: one SVG path, one pill markup, two tone
+    strings.
+  - Inferred from source, not measured.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:694-697= (STAT-10: the PRD-side proposal "filled vs
+    outline bell"; spec side only).
+  - =issues/2026-12-10-status-bar-md-still-describes-fixed-defects-and-uses-stat-29-twice.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render the indicator with =blockedCount=1= and with =blockedCount=0, feedbackCount=1=;
+    expect the two to differ in something other than class tone (for example the bell's =fill=
+    or a =data-urgency= dot), and the accessible name to say "blocked" in the first. Visual
+    check: compare the one-blocked and one-feedback stories in greyscale.

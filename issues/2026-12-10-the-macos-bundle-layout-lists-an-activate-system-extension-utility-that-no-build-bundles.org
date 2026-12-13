@@ -1,0 +1,72 @@
+#+TITLE: Packaging.md's macOS bundle layout lists cli/activate-system-extension, which neither the DMG nor the Nix-built app bundles
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =electron-app/electron-builder.yml= (=mac.extraResources=), =nix/macos-app.nix= (=mkMacosApp=), =adapters/macos/system-extension-activator/=
+  :spec: =specs/Packaging.md= § macOS Packaging → macOS App Bundle Structure
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =adapters/macos/system-extension-activator/= holds the activator sources and
+  two committed binaries (=activate-system-extension-arm64=, =-x64=). Nothing
+  copies either one into an app:
+
+  - The =mac.extraResources= list in electron-app/electron-builder.yml:113-276@421bab188
+    copies =ah-launcher=, =ah=, =ah-background=, =codex=,
+    =codex-code-mode-host=, =codex-acp=, =claude-code-acp=,
+    =claude-code-acp-runtime=, =ah-fs-snapshots-daemon=, =llm-api-proxy=,
+    =oq=, =ah-mcp-connector=, sandbox-tools, the ONNX Runtime lib, the FSKit
+    =.appex= and the daemon plist. There is no =activate-system-extension=.
+  - nix/macos-app.nix:400-424@421bab188 has no entry for it either.
+  - =git grep activate-system-extension= finds it only under =adapters/=,
+    =docs/research/=, =milestones/Packaging.plan.org= and the spec.
+    =electron-app/src= does not run it.
+
+* Expected
+
+  specs/Packaging.md:2598@421bab188, in the bundle tree under
+  =Contents/Resources/cli/=:
+
+  #+begin_example
+  activate-system-extension    # FSKit extension activator utility
+  #+end_example
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run.
+
+  =git grep -n activate-system-extension origin/agents -- electron-app nix scripts .github=
+  returns nothing.
+
+* Suggested direction
+
+  Drop the line from the tree, or bundle the utility if something is meant
+  to run it.
+
+* Related
+
+  - adapters/macos/system-extension-activator/README.md
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: after
+  =just build-electron-macos-dmg=, =ls "Agent Harbor.app/Contents/Resources/cli"=
+  has no such file (the reproduction recorded with the finding). As a test:
+  a bundle-contents check over the built app (in the style of
+  =scripts/check-macos-background-process.py=, run on the macOS build job)
+  that asserts every entry of the spec's =Contents/Resources/cli/= tree,
+  including =activate-system-extension=, exists in both the DMG's app and
+  the Nix-built app (=nix/macos-app.nix=). It fails today on
+  =activate-system-extension= for both builds.
+
+  Control: the same check passes for entries the spec lists and both
+  builds ship, such as =ah=, =ah-launcher= and =llm-api-proxy=. macOS
+  (Apple Silicon) only; exact file-name comparison.

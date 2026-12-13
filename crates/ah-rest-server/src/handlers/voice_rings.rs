@@ -697,6 +697,7 @@ fn frame(event: &RingEvent) -> Event {
         RingEvent::RingStarted { .. } => "ring_started",
         RingEvent::RingUpdated { .. } => "ring_updated",
         RingEvent::RingEnded { .. } => "ring_ended",
+        RingEvent::Display { .. } => "display",
     };
     let mut data = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
     if let Some(object) = data.as_object_mut() {

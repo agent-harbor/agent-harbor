@@ -1,0 +1,54 @@
+#+TITLE: vm.md says shell, gc, promote and inspect honour --backend, but none of them takes it
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/vm.md=; =crates/ah-cli/src/vm/recipe.rs= (=VmShellArgs=, =VmGcArgs=, =VmPromoteArgs=, =VmInspectArgs=)
+  :spec: =specs/CLI/vm.md= § 11 VM Management, lines 20-22 @0abed1535a, against the synopses at lines 241-382 @0abed1535a
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =VmShellArgs=, =VmGcArgs=, =VmPromoteArgs= and =VmInspectArgs=
+  (=crates/ah-cli/src/vm/recipe.rs:309, 347, 372, 383@0abed1535a=) have no
+  =--backend=. =VmArgs::run= (=crates/ah-cli/src/vm/mod.rs=) calls
+  =pick_primary_for_recipe(&orchestrators, None)= for =shell= and walks every
+  orchestrator for =gc=, =promote= and =inspect=. =ah vm shell --backend lima
+  img= is a clap error (exit 2). Only =build=, =rebuild=, =import= and
+  =starting-point= take =--backend=.
+
+* Expected
+
+  The spec contradicts itself.
+  =specs/CLI/vm.md:20-22@0abed1535a=: "Recipe-driven commands (=build=,
+  =rebuild=, =gc=, =promote=, =inspect=, =shell=, =import=, =starting-point=)
+  additionally honour =--backend= to override which backend the recipe
+  targets." The synopses of =ah vm gc= (lines 250-262), =ah vm promote= (284-286),
+  =ah vm inspect= (311-319) and =ah vm shell= (369-371) list no =--backend=, and
+  describe gc/promote/inspect as walking every available orchestrator. The code
+  matches the synopses; =--orchestrator= already restricts those four. The
+  fix is likely to the overview sentence (list =build=, =rebuild=, =import=,
+  =starting-point=), unless =shell= should be able to pick a backend.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =sed -n 300,400p crates/ah-cli/src/vm/recipe.rs=
+  (the argument structs); =grep -n 'VmCommands::Shell(args)' -A2
+  crates/ah-cli/src/vm/mod.rs=.
+
+* Related
+
+  =2026-12-10-ah-vm-backend-rejects-the-backend-names-its-spec-documents.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah vm shell --backend qemu some-image= → "unexpected argument '--backend'".

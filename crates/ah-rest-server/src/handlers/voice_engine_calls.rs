@@ -200,6 +200,60 @@ pub async fn hang_up_call(
     (StatusCode::ACCEPTED, Json(json!({ "callId": call_id }))).into_response()
 }
 
+/// `POST /api/v1/voice/calls/{callId}/display`'s body: the surface to show it on.
+#[derive(Debug, serde::Deserialize)]
+pub struct ShowOn {
+    pub surface: String,
+}
+
+/// Show on… (WebUI-PRD.md WCALL-AREQ9; API.md): tells the chosen surface, on
+/// the user's ring stream, to show the call as its companion display. `202`,
+/// since the hub cannot know that the page opened; `404` for an unknown call or
+/// one that is over; `422` for a surface the hub does not know, one declared
+/// with no screen, or the surface carrying the call's audio.
+pub async fn show_call_on(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(body): Json<ShowOn>,
+) -> Response {
+    let org = tenant.org_id().as_ref().to_string();
+    let Some(call) = state.voice_rings.engine.call(&org, &call_id) else {
+        return no_such_call();
+    };
+    // Over once it has ended, though its verdict may still wait for review.
+    if call.has_ended() {
+        return no_such_call();
+    }
+    let refuse = |why: &str| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": why })),
+        )
+            .into_response()
+    };
+    let Some(surface) =
+        state.voice_rings.surfaces.list(&org).into_iter().find(|s| s.id == body.surface)
+    else {
+        return refuse("no such surface");
+    };
+    if surface.capabilities.screen == Some(crate::voice_surfaces::SurfaceScreen::None) {
+        return refuse("that surface has no screen");
+    }
+    if surface.id == call.surface_id {
+        return refuse("that surface carries the call's audio");
+    }
+    state
+        .voice_rings
+        .rings
+        .announce_display(&org, &call_id, &call.title, &surface.id);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "callId": call_id, "surface": surface.id })),
+    )
+        .into_response()
+}
+
 /// `GET /api/v1/voice/calls/{callId}/verdicts`.
 pub async fn list_verdicts(
     Extension(tenant): Extension<TenantContext>,

@@ -589,10 +589,13 @@ Configuration keys (re-read on every scheduler tick):
   shared clones, one per repository per host
 - `cloud.launch.headroom-floor`, `cloud.launch.session-share` (numbers, defaults `0.05`, `0.003`) -
   The usage floor and the per-session share of the weekly window
+- `cloud.launch.drain-horizon` (duration, default `24h`), `cloud.launch.max-running-per-account`
+  (integer, default 4) - Banked resets expiring within the horizon drain first; the cap on one
+  account's running sessions
 - `cloud.launch.environment` (string, an environment id or name, default none) - The cloud
   environment launched sessions run in (Claude Code's `remote.defaultEnvironmentId`)
 - `cloud.accounts.<label>` (table `{claude-config-dir, limits-account, headroom-floor,
-session-share, environment}`) - One account the launcher may use, its config dir and its overrides
+session-share, max-running, environment, browser-profile}`) - One account the launcher may use, its config dir and its overrides
   - **Sources**: Configuration.md §"`[cloud]` Section", 3rd-Party-Agents/Claude-Code-Web.md
     §"Design: preflight, launcher and depletion policy (CLD-M3)"
 
@@ -923,8 +926,10 @@ start` it turns only the consumer off (logged with the key). A multi-tenant serv
 parsing, bounds and the runner flags); the daemon reads the `host` keys in `ah-cli`
 (`daemon::supervision_settings`) and hands them to each runner it starts as `ah agent record`
 flags (`ah-tui` `RecordArgs`); `supervision.launch` is read by `ah-cli`
-(`supervised_cli_launch`). Spec: Configuration.md § "`[supervision]` Section",
-Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26).
+(`supervised_cli_launch`); the four recovery keys are read by the daemon's supervisor, which
+hands them to no runner. Spec: Configuration.md § "`[supervision]` Section",
+Agent-Session-Supervision.md §3.2 and §3.3 (operator decision 2026-11-26), §4 and SS-19
+(operator decisions 2026-12-09).
 
 Configuration keys:
 
@@ -944,10 +949,29 @@ Configuration keys:
 - `supervision.report-spool-retention` (duration, default `7d`; scope `host`; no flag) - Age
   after which rehydration removes an undelivered spool of a terminal session (manager
   decision 2026-11-26, not yet seen by the operator)
+- `supervision.retain-one-off-keys` (boolean, default `true`; scope `host`; no flag) - The permit
+  to hold a launch's one-off provider key in the vault for recovery; admin-pinnable (operator
+  decision 2026-12-10; Agent-Session-Supervision.md §3.1 rule 3). Not yet read by any crate
+  (M4 deliverable 10)
+- `supervision.recovery-max-attempts` (integer, default `3`; scope `host`; no flag) - Automatic
+  recovery attempts in a row before recovery is blocked (Agent-Session-Supervision.md SS-19),
+  1 to 20 (bounds proposed by sup-recover; the operator approved the defaults on 2026-12-09)
+- `supervision.recovery-backoff-initial` (duration, default `5s`; scope `host`; no flag) - The
+  delay after the first failed recovery attempt, doubled after each further one with full
+  jitter (SS-19), 1 s to 5 min (bounds proposed by sup-recover; the operator approved the
+  defaults on 2026-12-09)
+- `supervision.recovery-backoff-max` (duration, default `5m`; scope `host`; no flag) - The cap on
+  the recovery backoff, and how long a recovered execution stays live before its attempt count
+  resets (SS-19), at least the initial delay and at most 1 h (bounds proposed by sup-recover;
+  the operator approved the defaults on 2026-12-09)
+- `supervision.reconcile-interval` (duration, default `30s`; scope `host`; no flag) - The
+  periodic supervisor pass (Agent-Session-Supervision.md §4), 5 s to 10 min
 
 Tests of the `host` keys: `runner_settings::tests` (defaults, each key, `ah config set` strings,
 bounds, the flag round trip) and `ah-cli` `daemon::supervision_settings::tests`. Not a key: the
-runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch.
+runner's `--execution-epoch`, the daemon-to-runner hand-off of the launch fence's epoch. The
+four recovery keys have no reader or test yet (milestone M5a,
+Agent-Session-Supervision.milestones.org deliverable 8).
 
 ### Fleet Configuration
 
@@ -1002,6 +1026,26 @@ Configuration keys:
   a stored usage record is kept after it was written
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", LLM-Request-Capture.md
     LRC-AREQ7
+
+- `llm-proxy.capture-dir` (string, absolute path; default the user's cache directory,
+  `~/.cache/agent-harbor/request-capture` on Linux) - The root of the local capture directories,
+  one per session. Exported as `AH_REQUEST_CAPTURE_ROOT`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.capture-max-bytes` (integer ≥ 1, default 2147483648) - The cap on the bodies a
+  session's capture directory keeps for the recorder's fallback; oldest evicted first, each
+  logged. Exported as `AH_REQUEST_CAPTURE_MAX_BYTES`; passed as `raw-tls-mitm-launch
+--capture-dir-max-bytes`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.capture-retention-days` (integer ≥ 1, default 30) - The days a closed session's
+  capture directory is kept after its last write; the next launch removes it. Exported as
+  `AH_REQUEST_CAPTURE_RETENTION_DAYS`. Read from the operator's layers only
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8
+- `llm-proxy.request-fixtures` (boolean, default `false`) - Keep each request's whole body in
+  the session's `requests.jsonl` (`raw-tls-mitm-launch --request-fixtures`), and write the
+  per-request `plaintext/` files (`--plaintext-artifacts`), which an ordinary session never writes. Exported as
+  `AH_REQUEST_FIXTURES`. Read from the operator's layers only; refused under a third-party grant
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", LLM-Request-Capture.md LRC-AREQ8,
+    Agent-Request-Fixtures.md
 
 **Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`,
 `ServerConfig::llm_proxy_persist_usage`, `ServerConfig::llm_proxy_usage_retention_days`
@@ -1124,6 +1168,8 @@ and every security-critical key matches a row (tested by `config-core`'s
 | `fleet-followers`                                   | `invocation`      | —                                               | —           | —          |
 | `fleetctl`                                          | `invocation`      | —                                               | —           | —          |
 | `keymap`                                            | `invocation`      | —                                               | —           | —          |
+| `l10n`                                              | `invocation`      | — (host files only)                             | —           | —          |
+| `locale`                                            | `invocation`      | —                                               | —           | —          |
 | `multiplexer-navigation`                            | `invocation`      | —                                               | —           | —          |
 | `session-viewer`                                    | `invocation`      | —                                               | —           | —          |
 | `terminal-multiplexer`                              | `invocation`      | —                                               | —           | —          |

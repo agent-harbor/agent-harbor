@@ -10,6 +10,7 @@
 
 import { Title } from '@solidjs/meta';
 import { Show, createSignal, onCleanup, onMount } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { createCallDemoClient } from '~/lib/voice/call-demo-client';
 import { CallDemoPageView, CallDemoUnavailablePageView } from '~/pages/call-demo/CallDemoPageView';
 import {
@@ -32,7 +33,13 @@ export default function CallDemoRoute() {
   });
   return (
     <>
-      <Title>Agent Harbor — Labs: agent call demo</Title>
+      <Title>
+        {format(
+          t({
+            comment: 'The browser tab title of the experimental call demo page.',
+          })`Agent Harbor — Labs: agent call demo`,
+        )}
+      </Title>
       <Show when={enabled} fallback={<CallDemoUnavailablePageView />}>
         <Show when={vm()}>{model => <CallDemoPageView {...model()} />}</Show>
       </Show>

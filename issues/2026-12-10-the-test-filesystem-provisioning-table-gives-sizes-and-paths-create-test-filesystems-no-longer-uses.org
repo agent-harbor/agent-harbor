@@ -1,0 +1,74 @@
+#+TITLE: The Test-Filesystem provisioning table gives sizes and paths create-test-filesystems no longer uses
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/Test-Filesystem.md (§ What create-test-filesystems provisions, § Environment Variables); scripts/test-filesystems-config.sh; scripts/create-test-filesystems.sh
+  :spec: specs/Test-Filesystem.md
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *Image size.* =scripts/test-filesystems-config.sh:100-102@3ea0520f0=:
+    "Backing file size for test filesystems (default: 8GB)",
+    =AH_TEST_FS_SIZE="${AH_TEST_FS_SIZE:-8G}"=. The ZFS backing file
+    (=create-test-filesystems.sh:120-121=), the Btrfs file (=:199-200=) and the
+    APFS sparse image (=:359-360=) are all created at that size. A native ZFS
+    dataset gets it as its quota (=:95=).
+  - *ZFS mode.* When =/home= is on ZFS, or =AH_ZFS_NATIVE_PARENT= is set, the
+    test dataset is a native child dataset of the host pool. In that case there
+    is no =AH_test_zfs= pool and no =zfs_backing.img=
+    (=test-filesystems-config.sh:104-128=).
+  - *FSKit.* =create-test-filesystems.sh:409-418= creates the image with
+    =ah system create-fskit-image --backstore in-memory --capacity-mb 20480=
+    (20 GB). It mounts the image at a fresh path per provisioning, under
+    =~/.cache/agent-harbor/fskit_mounts/=, and records that path in
+    =fskit_mount.current= (=test-filesystems-config.sh:158-172=). The fixed
+    =fskit_mount= is only the legacy fallback. A second, BumpAllocator FSKit
+    mount (=fskit_bump_backing.dmg=) is also provisioned. The table does not
+    list it.
+  - Neither =AH_TEST_FS_SIZE= nor =AH_ZFS_NATIVE_PARENT= is in the spec's
+    environment-variable table.
+
+* Expected
+
+  =specs/Test-Filesystem.md:167-174@3ea0520f0=, "What `create-test-filesystems`
+  provisions":
+  - ZFS pool =AH_test_zfs=, =~/.cache/agent-harbor/zfs_backing.img=, *2 GB*;
+  - Btrfs, =btrfs_backing.img= on =/dev/loop99=, *2 GB*;
+  - APFS sparse image, *2 GB*;
+  - FSKit/AgentHarborFS, =fskit_backing.dmg=, *100 MB*, mounted at
+    =~/.cache/agent-harbor/fskit_mount=.
+
+  The environment table (=:289-300=) is presented as the full set of knobs.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Read from the scripts at the cited lines. Nothing was run.
+  - Impact: a developer who sizes a disk or a VM from the spec plans for 2 GB
+    per image and a 100 MB FSKit volume. The scripts create 8 GB images (sparse)
+    and an FSKit volume with a 20 GB in-memory capacity. Someone who looks for
+    the FSKit mount at the documented fixed path finds the legacy fallback, not
+    the current mount.
+
+* Related
+
+  - issues/2026-10-20-the-shell-worktree-identifier-does-not-match-the-rust-one.org
+    (the same spec says Rust and shell both hash the worktree path with =cksum=)
+  - issues/2026-11-16-create-test-filesystems-leaves-an-existing-zfs-test-dataset-unwritable.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code has
+  moved past. It is confirmed by an independent reader re-checking the quotes
+  in * Observed against the cited code at the current tip, and closed by the
+  edit to the document.

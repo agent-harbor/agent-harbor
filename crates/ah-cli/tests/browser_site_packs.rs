@@ -36,6 +36,12 @@
 //!   from a fresh iframe realm), whose STUN and TURN servers are on a host
 //!   the pack does not declare, sends that host no datagram and opens no
 //!   connection.
+//! - `pack_policy_outlives_timers_and_workers_left_by_the_run` (SP5): on a
+//!   durable instance, a pack's script leaves a timer, a dedicated worker
+//!   and an installing service worker behind, each set to reach an
+//!   undeclared host after the run returns; the host receives nothing and
+//!   the next command finds the page on `about:blank`. A delayed fetch a
+//!   non-pack command leaves behind still arrives (the control).
 //! - `pack_run_has_the_profiles_session_to_itself`: no other instance shares
 //!   the profile's browser session with a pack's run, so no request the
 //!   pack does not govern opens a tunnel its page's WebRTC could use: a run
@@ -199,18 +205,25 @@ impl World {
 
     /// `ah browser run-script --pack <pack> <script> --profile … --json`.
     fn run_pack(&self, label: &str, pack: &str, script: &str) -> Output {
-        let args = [
-            "browser",
-            "run-script",
-            "--pack",
-            pack,
-            script,
-            "--profile",
-            PROFILE,
-            "--json",
-            "--timeout",
-            "120",
-        ];
+        self.run_ah(
+            label,
+            &[
+                "browser",
+                "run-script",
+                "--pack",
+                pack,
+                script,
+                "--profile",
+                PROFILE,
+                "--json",
+                "--timeout",
+                "120",
+            ],
+        )
+    }
+
+    /// `ah <args>`, logged in full.
+    fn run_ah(&self, label: &str, args: &[&str]) -> Output {
         let output = self
             .command()
             .args(args)
@@ -543,6 +556,31 @@ impl Sites {
                         ),
                     );
                 }
+                // A dedicated worker and a service worker that reach the
+                // undeclared host only after the run that started them
+                // returned (`pack_policy_outlives_timers_and_workers_left_by_the_run`).
+                "/late-worker.js" => {
+                    return (
+                        200,
+                        vec![("Content-Type".to_string(), "text/javascript".to_string())],
+                        format!(
+                            "setTimeout(() => fetch('{other_url}/via-late-dedicated-worker')\
+                             .catch(() => undefined), {LATE_MS});\n"
+                        ),
+                    );
+                }
+                "/late-sw.js" => {
+                    return (
+                        200,
+                        vec![("Content-Type".to_string(), "text/javascript".to_string())],
+                        format!(
+                            "self.addEventListener('install', event => {{\n\
+                             event.waitUntil(new Promise(resolve => setTimeout(resolve, {LATE_MS}))\
+                             .then(() => fetch('{other_url}/via-late-service-worker'))\
+                             .catch(() => undefined));\n}});\n"
+                        ),
+                    );
+                }
                 _ => {}
             }
             if target.starts_with("/redirect") {
@@ -607,6 +645,11 @@ path = "scripts/{script_name}.js"
     )
     .expect("fixture");
 }
+
+/// How long after it is started a pack's timer or worker in
+/// `pack_policy_outlives_timers_and_workers_left_by_the_run` waits before it
+/// sends its request: long enough that the run has returned by then.
+const LATE_MS: u64 = 4_000;
 
 fn title_script(sites: &Sites, marker: &str) -> String {
     format!(
@@ -1362,4 +1405,164 @@ fn pack_run_has_the_profiles_session_to_itself() {
     );
     let after = host.call("sessionOpen", session_open_params(&solo_root));
     opened_instance(&world, &after);
+}
+
+/// SP5 (`specs/Browser-Automation/Browser-Command.md` § "Site packs",
+/// "Confinement in the host" and "Durable instances"): the confinement of a
+/// pack's run lasts until what the run started has ended. On a durable
+/// instance, whose page outlives each command, a pack's script schedules a
+/// delayed fetch, starts a dedicated worker that fetches later and registers
+/// a service worker whose install fetches later, all aimed at the
+/// undeclared host, and returns at once. After the run reports success the
+/// undeclared host receives nothing, and the next command finds the page on
+/// `about:blank`. The control: the same delayed fetch to the pack's declared
+/// host, left behind by a command that is not a pack's run, does arrive, so
+/// the wait is long enough to see a request that outlives its command.
+#[test]
+fn pack_policy_outlives_timers_and_workers_left_by_the_run() {
+    let world = World::new("pack_policy_outlives_timers_and_workers_left_by_the_run");
+    require_automation_host(&world);
+    let sites = Sites::start();
+    let (shop, other) = (sites.shop_url(), sites.other_url());
+    let script = format!(
+        r#"
+const SHOP = {shop:?}, OTHER = {other:?};
+await browser.goto(SHOP + '/');
+return await browser.evaluate(
+  '(() => {{ setTimeout(() => fetch(' + JSON.stringify(OTHER + '/via-late-timer') +
+  ', {{ mode: "no-cors" }}).catch(() => undefined), {LATE_MS}); ' +
+  'new Worker("/late-worker.js"); ' +
+  'return navigator.serviceWorker.register("/late-sw.js")' +
+  '.then(r => "registered " + r.scope, e => "failed: " + e); }})()');
+"#
+    );
+    let src = world.tmp.path().join("workspace/tools").join(EXTENSION);
+    write_pack(&src, &sites, "leave-running", &script);
+    world.install_pack(&src);
+    let gate = world.run_pack("raise the approval", "shop", "leave-running");
+    world.check(
+        !gate.status.success(),
+        "the unreviewed pack waits for approval",
+    );
+    let requests = world.site_pack_requests();
+    world.check(requests.len() == 1, "one approval request");
+    world.person_approves(&requests[0].0);
+
+    let created = world.run_ah(
+        "instance new",
+        &[
+            "browser",
+            "instance",
+            "new",
+            "--profile",
+            PROFILE,
+            "--name",
+            "durable",
+            "--idle-timeout",
+            "0",
+        ],
+    );
+    world.check(
+        created.status.success(),
+        format!("a durable instance is created: {}", stderr_of(&created)),
+    );
+
+    let output = world.run_ah(
+        "the pack's run",
+        &[
+            "browser",
+            "run-script",
+            "--pack",
+            "shop",
+            "leave-running",
+            "--instance",
+            "durable",
+            "--json",
+            "--timeout",
+            "60",
+        ],
+    );
+    let envelope = world.json_stdout(&output);
+    world.check(
+        output.status.success(),
+        format!("the pack's run reports success: {envelope}"),
+    );
+    world.check(
+        envelope["result"]["payload"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("registered"),
+        format!(
+            "the run registered its service worker before it returned: {}",
+            envelope["result"]["payload"]
+        ),
+    );
+
+    // Everything the run left behind has had its time, with room to spare.
+    thread::sleep(Duration::from_millis(LATE_MS * 2 + 2_000));
+    let targets = sites.other.targets.lock().unwrap().clone();
+    world.log(format!("undeclared host targets={targets:?}"));
+    world.check(
+        sites.other.connections() == 0,
+        format!(
+            "nothing the pack's run left running reached the undeclared host after the run \
+             (targets: {targets:?})"
+        ),
+    );
+
+    let page = world.run_ah(
+        "the next command",
+        &[
+            "browser",
+            "eval",
+            "--instance",
+            "durable",
+            "--json",
+            "--js",
+            "location.href",
+        ],
+    );
+    let page = world.json_stdout(&page);
+    world.check(
+        page.to_string().contains("about:blank") && !page.to_string().contains("shop.localhost"),
+        format!("the next command after the pack's run starts on about:blank: {page}"),
+    );
+
+    // The control: a non-pack command's delayed fetch to the declared host
+    // outlives its command and arrives.
+    let control = world.run_ah(
+        "the control",
+        &[
+            "browser",
+            "eval",
+            "--instance",
+            "durable",
+            "--json",
+            "--url",
+            &format!("{shop}/"),
+            "--js",
+            &format!(
+                "setTimeout(() => fetch('/control-after-return').catch(() => undefined), {LATE_MS}), \
+                 'scheduled'"
+            ),
+        ],
+    );
+    world.check(
+        control.status.success(),
+        format!("the control command runs: {}", stderr_of(&control)),
+    );
+    thread::sleep(Duration::from_millis(LATE_MS * 2 + 2_000));
+    let shop_targets = sites.shop.targets.lock().unwrap().clone();
+    world.log(format!("declared host targets={shop_targets:?}"));
+    world.check(
+        shop_targets.iter().any(|target| target == "/control-after-return"),
+        format!(
+            "a non-pack command's delayed fetch reaches the declared host after the command \
+             returned (targets: {shop_targets:?})"
+        ),
+    );
+    world.check(
+        sites.other.connections() == 0,
+        "the undeclared host still received nothing",
+    );
 }

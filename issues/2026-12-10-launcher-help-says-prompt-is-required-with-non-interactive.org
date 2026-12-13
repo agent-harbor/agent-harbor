@@ -1,0 +1,59 @@
+#+TITLE: =ah <agent> --help= says PROMPT is "required with --non-interactive", which the empty start makes false
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/agent_launchers.rs= (=define_agent_launcher!=, field =prompt=)
+  :spec: =specs/CLI/direct-launchers.md= §20 ARGUMENTS =PROMPT=; § "Starting empty"
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The doc comment clap shows as the PROMPT help of every direct launcher:
+
+  #+begin_src rust
+  /// Task prompt (optional in interactive mode, required with --non-interactive)
+  pub prompt: Option<String>,
+  #+end_src
+
+  (crates/ah-cli/src/agent_launchers.rs:5100-5101@0abed1535a). The launch
+  code implements the empty start: =AgentLaunch::empty_start=
+  (agent_launchers.rs:4327@0abed1535a) and =empty_start_refusal=
+  (crates/ah-cli/src/common_agent_flags.rs:1584@0abed1535a) accept
+  =--non-interactive= with no prompt for an ACP-capable agent. =ah session
+  new='s own help says the opposite ("Omit it to start empty, which is the
+  point", crates/ah-cli/src/session_cmd.rs:313@0abed1535a).
+
+* Expected
+
+  specs/CLI/direct-launchers.md:73-75@0abed1535a:
+
+  #+begin_quote
+  PROMPT              Task prompt. Optional in interactive mode, and optional
+                      with `--non-interactive` as well — see "Starting empty"
+                      below.
+  #+end_quote
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading. An agent reading =ah claude --help= is told it
+  cannot do the empty start that the spec (direct-launchers.md:777-783)
+  describes as the supported shape for agent callers.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah claude --help | grep 'required with --non-interactive'= matches today.
+  A help-text test asserting the PROMPT help does not say "required" would fail.

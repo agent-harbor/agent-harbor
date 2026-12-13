@@ -1,0 +1,49 @@
+#+TITLE: A one-line read in the activity feed is summarised as "Read 1 lines"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/lib/activity-presentation.ts= (=describeCall=)
+  :spec: =specs/Design-System/WebUI/baseline-review.md= feed finding 14, states-feed finding 10, states-modals (part 2) finding 9, § Findings
+  :severity: low -- copy defect; the baseline review asked three times for the count to be pluralised and the feed still prints it
+  :END:
+
+* Observed
+
+  =describeCall= builds a read call's result line with a fixed plural:
+
+  #+begin_src ts
+  } else if (fact.category === 'read') detail = `Read ${lineCountOf(output)} lines`;
+  #+end_src
+
+  =webui/shared/src/lib/activity-presentation.ts:800@0abed1535a=. =lineCountOf= (=:763@0abed1535a=)
+  returns 1 for a one-line output, so the row reads "Read 1 lines".
+
+* Expected
+
+  The baseline review records the defect and its fix three times:
+  "Byte counts read \"1 lines\". ... Fix: ... pluralise the count"
+  (=specs/Design-System/WebUI/baseline-review.md:2061@0abed1535a=, § feed, finding 14);
+  "The meta reads \"1 lines\". ... pluralise \"line(s)\""
+  (=baseline-review.md:2147@0abed1535a=, § states-feed, finding 10);
+  "The footer says \"1 lines\" and \"1 stderr lines\" (no pluralisation). ... Fix: pluralise the counts"
+  (=baseline-review.md:618@0abed1535a=, § states-modals part 2, finding 9).
+  Neither campaign-results.md nor issues/ records it as open or fixed.
+
+* Evidence
+
+  Inferred from code reading: =grep -n "lineCountOf(output)" webui/shared/src/lib/activity-presentation.ts=
+  shows the only use, with the literal "lines". =grep -ril "1 lines" issues/= finds no issue about it.
+
+* Reproduction / test idea
+
+  Vitest over the presentation: a =Read= tool call whose output is one line
+  (="fn main() {}\n"=) produces a row whose detail is "Read 1 line"; a two-line
+  output gives "Read 2 lines".
+
+* Related
+
+  - =specs/Design-System/WebUI/campaign-results.md= (Open items) does not list it.
+  - The other "1 lines" sites the review names (the output-inspection footer, the feed byte-count meta) should be checked with the same test.

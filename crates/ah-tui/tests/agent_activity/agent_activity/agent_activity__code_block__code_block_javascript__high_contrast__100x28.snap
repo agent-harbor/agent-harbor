@@ -3,32 +3,32 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-js-snap                                                                       ║
+║ Agent Activity  code-js-snap  · Everything                                                         ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║   THOUGHT The JavaScript implementation:                                                           ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ The JavaScript implementation:                                                             │   ║
-║   │                                                                                            │   ║
-║   │   javascript                                               ❐                               │   ║
-║   │   const add = (a, b) => a + b;                                                             │   ║
-║   │   console.log(add(2, 3)); // 5                                                             │   ║
-║   │                                                                                            │   ║
-║   │ Using arrow function syntax.                                                               │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║       javascript                                               ❐                                   ║
+║       const add = (a, b) => a + b;                                                                 ║
+║       console.log(add(2, 3)); // 5                                                                 ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║     Using arrow function syntax.                                                                   ║
+║    ╭──────────╮                                                                                    ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                                                 │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

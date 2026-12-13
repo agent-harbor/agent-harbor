@@ -1,0 +1,48 @@
+#+TITLE: The automation registration record names started_at_monotonic, but the code writes pid_start_time
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Automation-Session-Lifecycle.md, crates/ah-automation-sessions/src/lib.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Automation-Session-Lifecycle.md vs crates/ah-automation-sessions
+  :END:
+
+* Observed
+  =specs/Automation-Session-Lifecycle.md= § "On-disk discovery" (lines 141-159@0abed1535a) shows
+  the record with ="started_at_monotonic": 12345678= and no =pid_start_time=; lines 161 and 239
+  say a file is stale when "its =started_at_monotonic= does not match the running PID's start
+  time".
+
+  =Entity= (=crates/ah-automation-sessions/src/lib.rs:85-103@0abed1535a=) serializes
+  =pid_start_time: u64= ("Kernel-relative process start time of =pid= (proc(5) field 22 on
+  Linux)") and has no =started_at_monotonic=; =Registry::list= (lines 560-593) compares
+  =pid_start_time= with the live process. =rg -n started_at_monotonic crates/= finds nothing.
+  The fields =capability_token= and =generation= in the example are also absent; those are
+  planned (milestones/Automation-Session-Lifecycle.milestones.org M1, M2) and not part of this
+  issue.
+
+* Expected
+  The spec's record and stale rule name the field the code writes, so external readers of the
+  discovery files (and the planned M0 read checks) use the right key.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec section and =Entity=,
+  =Registry::list=.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Rename the field in the spec to =pid_start_time= (and describe its units per OS: proc(5)
+  clock ticks on Linux, microseconds from =proc_pidinfo= on macOS, FILETIME on Windows). The code
+  side is the one in use.
+
+* Related
+  milestones/Automation-Session-Lifecycle.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Test idea: in =crates/ah-automation-sessions/src/lib.rs= tests, register an
+  entity in an isolated registry, read =<id>.json= as =serde_json::Value= and assert the set of
+  top-level keys equals the spec's documented key set (exact). At 0abed1535a it fails on
+  =pid_start_time= vs =started_at_monotonic=.

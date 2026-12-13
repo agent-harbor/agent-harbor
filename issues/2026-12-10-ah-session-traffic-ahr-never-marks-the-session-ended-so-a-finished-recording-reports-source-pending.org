@@ -1,0 +1,57 @@
+#+TITLE: ah session traffic --ahr never marks the session ended, so a finished recording reports unknown/source_pending ("the session is running")
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/session_traffic.rs= (=run_recording=), =crates/ah-llm-traffic/src/view.rs= (=TrafficView::set_session_ended=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =run_recording= (crates/ah-cli/src/session_traffic.rs:122@455b516656) builds
+  =TrafficView::from_event_list(&events)= and never calls
+  =set_session_ended=. =TrafficView::session_ended= defaults to false
+  (crates/ah-llm-traffic/src/view.rs:240, :564). Only the REST handlers call
+  it (crates/ah-rest-server/src/handlers/session_llm_traffic.rs:92, :356, with
+  =history_has_terminal_status=).
+
+  With the flag false, a =local-mitm= launch that made no requests is =Pending=
+  (crates/ah-llm-traffic/src/sources.rs:308), and a remote launch with no final
+  batch is =Pending=, never =unreachable= / =not_delivered= (sources.rs:126-137).
+  A finished recording is reported as =unknown= / =source_pending= with the
+  "the session is running" text. The REST routes answer differently for the same
+  events.
+
+* Expected
+
+  specs/LLM-Traffic-Sources.md:354-355@0abed1535a (§ Availability): "Every
+  server computes it the same way." :375-379 (source states): =pending= is
+  "the source is in use and the session is still running". :406-410 (Per
+  launch): a launch's source is "=unreachable= (=not_delivered=) once the
+  session ended without it".
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run).
+  =llm_traffic_cli_lists_and_exports_a_recording=
+  (crates/ah-cli/tests/session_traffic_cli.rs:186) does not assert
+  availability. Fix idea: call
+  =view.set_session_ended(history_has_terminal_status(&events))= in
+  =run_recording=, sharing that helper with the REST server.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a case beside
+  =llm_traffic_cli_lists_and_exports_a_recording= (crates/ah-cli/tests/session_traffic_cli.rs)
+  that records a =local-mitm= launch that makes no requests, ends it, then runs
+  =ah session traffic --ahr rec.ahr --list --json | jq .availability= and asserts
+  =none= / =no_requests=. It fails today: it gives =unknown= / =source_pending=.
+  Control: REST on the same events gives =none= / =no_requests=.

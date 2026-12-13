@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use ah_domain_types::McpTransportType;
 
+use crate::connector_binding::ConnectorBindingSpec;
 use crate::schema::{
     ExtensionError, ExtensionManifest, InjectTarget, SAAS_CONNECTOR_CATEGORY, interpolate_options,
 };
@@ -124,6 +125,13 @@ pub struct ApprovedCallPlan {
     /// vendor's server knows only its own names ([`Self::upstream_tool`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub upstream_tools: BTreeMap<String, String>,
+    /// What the server's own record says of the requesting session: its
+    /// registered trust class, grant marker and frozen binding list, or that
+    /// it has none (platform TPWI connector hosts rule 9; DSC M8 item 6). Read
+    /// by the server from its session connector record, never from the
+    /// proposal or the request. Required: a plan that does not say is not
+    /// read as a trusted session's.
+    pub session: ApprovedCallSession,
 }
 
 impl ApprovedCallPlan {
@@ -143,6 +151,188 @@ impl ApprovedCallPlan {
                 self.server
             )
         })
+    }
+}
+
+/// A session's trust class as its connector record names it: the ids of
+/// `ah_config_types::session_trust::SessionTrustClass`
+/// (`trusted-local`, `third-party-no-store`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionTrustClassId {
+    /// A fully trusted local session.
+    TrustedLocal,
+    /// A session under a third-party grant (`third_party_no_store`).
+    ThirdPartyNoStore,
+}
+
+impl SessionTrustClassId {
+    /// The stable id (`trusted-local`, `third-party-no-store`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::TrustedLocal => "trusted-local",
+            Self::ThirdPartyNoStore => "third-party-no-store",
+        }
+    }
+
+    /// The class of `id`, or `None` for an id this build does not know.
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "trusted-local" => Some(Self::TrustedLocal),
+            "third-party-no-store" => Some(Self::ThirdPartyNoStore),
+            _ => None,
+        }
+    }
+}
+
+/// The record a session's launcher registers with the REST server that runs
+/// its approved calls, before the agent starts, and that the server never
+/// changes (platform TPWI connector hosts rule 5, decision 21; DSC M8 item 3,
+/// decision D6): the session's trust class, whether its launch carried the
+/// third-party grant marker, and its frozen connector binding list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConnectorRecord {
+    /// The session's trust class.
+    pub trust_class: SessionTrustClassId,
+    /// Whether the launch carried the third-party grant marker
+    /// (`AH_THIRD_PARTY_GRANT`).
+    pub third_party_grant: bool,
+    /// The launcher's frozen binding list: the session's connector binding
+    /// specs, session and executor credentials alike.
+    pub frozen_bindings: Vec<ConnectorBindingSpec>,
+}
+
+impl SessionConnectorRecord {
+    /// Whether the record puts the session under a third-party grant. Either
+    /// the class or the marker is enough: a record whose two halves disagree
+    /// is read as the stricter one.
+    pub fn is_third_party(&self) -> bool {
+        self.trust_class == SessionTrustClassId::ThirdPartyNoStore || self.third_party_grant
+    }
+}
+
+/// The route a launcher registers its session's connector record on, under
+/// the REST server's `/api/v1` base: `POST /sessions/{id}/connector-record`
+/// (platform TPWI connector hosts rule 5, decision 21).
+pub fn session_connector_record_route(session_id: &str) -> String {
+    format!("/sessions/{session_id}/connector-record")
+}
+
+/// The body of `POST /api/v1/sessions/{id}/connector-record`: the session's
+/// single-use registration token, which alone authenticates the request, and
+/// the record (platform TPWI connector hosts rule 5, decision 21). The server
+/// takes the session's organization from the token, never from the request.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConnectorRecordRegistration {
+    /// The registration token the server that placed the session minted for
+    /// it and handed to the launcher over the launch secrets.
+    pub registration_token: String,
+    /// The record to keep.
+    pub record: SessionConnectorRecord,
+}
+
+impl std::fmt::Debug for SessionConnectorRecordRegistration {
+    /// The record, never the token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionConnectorRecordRegistration")
+            .field("record", &self.record)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the server knows of an approved call's requesting session, from its
+/// own session connector record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "registration", rename_all = "snake_case")]
+pub enum ApprovedCallSession {
+    /// The session's launcher registered this record.
+    Registered {
+        /// The registered record.
+        record: SessionConnectorRecord,
+    },
+    /// The server holds no record for the session (or the proposal names
+    /// none).
+    Unregistered {
+        /// Whether the REST server's own process carries the third-party
+        /// grant marker (decision 22 / D7).
+        server_under_third_party_grant: bool,
+    },
+}
+
+/// The refusal id of an approved call of a session under a third-party grant
+/// while no connector broker service binds it (platform TPWI connector hosts
+/// rule 9).
+pub const THIRD_PARTY_CALL_NOT_SENT: &str = "third_party_approved_call_not_sent";
+
+/// The refusal id of an approved call whose session has no registered record,
+/// on a REST server that itself runs under a third-party grant (platform TPWI
+/// connector hosts rule 9, decision 22; DSC decision D7).
+pub const UNREGISTERED_SESSION_NOT_SENT: &str = "unregistered_session_approved_call_not_sent";
+
+/// Why an approved call is refused before anything is sent.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{reason} (refusal {id})")]
+pub struct ApprovedCallRefusal {
+    /// The refusal id ([`THIRD_PARTY_CALL_NOT_SENT`],
+    /// [`UNREGISTERED_SESSION_NOT_SENT`]).
+    pub id: &'static str,
+    /// What was refused and under which rule.
+    pub reason: String,
+}
+
+impl ApprovedCallSession {
+    /// A session with no registered record, on a REST server that does not
+    /// run under a third-party grant: the call proceeds as a trusted-local
+    /// session's, as before M8 (decision 22 / D7).
+    pub const fn unregistered_on_trusted_server() -> Self {
+        Self::Unregistered {
+            server_under_third_party_grant: false,
+        }
+    }
+
+    /// Whether the call may run as a trusted-local session's call, with the
+    /// launcher broker, as it did before M8: `None` when it may, else the
+    /// refusal, which is decided before anything is started or sent.
+    ///
+    /// - A session whose record puts it under a third-party grant never binds
+    ///   through the launcher broker. Its calls bind only through the
+    ///   connector broker service (rule 9), which does not exist yet, so every
+    ///   such call is refused ([`THIRD_PARTY_CALL_NOT_SENT`]). The launcher
+    ///   broker is never a fallback.
+    /// - A session with no record is refused only when the server itself runs
+    ///   under a third-party grant ([`UNREGISTERED_SESSION_NOT_SENT`]); on a
+    ///   trusted-local server it proceeds as a trusted-local session's call
+    ///   (decision 22 / D7).
+    pub fn launcher_broker_refusal(&self, connector: &str) -> Option<ApprovedCallRefusal> {
+        match self {
+            Self::Registered { record } if record.is_third_party() => Some(ApprovedCallRefusal {
+                id: THIRD_PARTY_CALL_NOT_SENT,
+                reason: format!(
+                    "the approved call of connector '{connector}' was not sent: its session runs \
+                     under a third-party grant, whose approved calls bind only through the \
+                     connector broker service and never through the launcher broker \
+                     (Third-Party-Web-Integration.md, connector hosts rule 9), and no connector \
+                     broker service serves this server"
+                ),
+            }),
+            Self::Registered { .. } => None,
+            Self::Unregistered {
+                server_under_third_party_grant: true,
+            } => Some(ApprovedCallRefusal {
+                id: UNREGISTERED_SESSION_NOT_SENT,
+                reason: format!(
+                    "the approved call of connector '{connector}' was not sent: this REST server \
+                     runs under a third-party grant and its session has no registered connector \
+                     record (Third-Party-Web-Integration.md, connector hosts rule 9 and decision \
+                     22)"
+                ),
+            }),
+            Self::Unregistered {
+                server_under_third_party_grant: false,
+            } => None,
+        }
     }
 }
 
@@ -217,8 +407,9 @@ pub enum ApprovedCallPlanError {
 
 /// Plan the approved call of `connector`, whose manifest `manifest` the
 /// server's own Extension store resolved (`builtin` when it resolved to a
-/// built-in Extension), for a session whose sandbox profile is `sandbox`;
-/// `proposal_id` is the approved proposal's, the call's idempotency key.
+/// built-in Extension), for a session whose sandbox profile is `sandbox` and
+/// whose connector record the server holds as `session`; `proposal_id` is the
+/// approved proposal's, the call's idempotency key.
 ///
 /// The server's stdio entry is the one `[[mcp_servers]]` entry of type `stdio`
 /// (or `local`); its command, arguments and environment have their
@@ -233,6 +424,7 @@ pub fn plan_approved_call(
     manifest: &ExtensionManifest,
     builtin: bool,
     sandbox: ApprovedCallSandbox,
+    session: ApprovedCallSession,
 ) -> Result<ApprovedCallPlan, ApprovedCallPlanError> {
     if !crate::proposal::is_proposal_id(proposal_id) {
         return Err(ApprovedCallPlanError::ProposalId {
@@ -340,6 +532,7 @@ pub fn plan_approved_call(
         allowed_egress_hosts: policy.allowed_egress_hosts.clone(),
         sandbox,
         upstream_tools,
+        session,
     })
 }
 
@@ -441,6 +634,7 @@ write_gated_tools = [
                 static_mode: true,
                 ..Default::default()
             },
+            ApprovedCallSession::unregistered_on_trusted_server(),
         )
         .expect("planned");
         assert_eq!(plan.command, "ledger-server");
@@ -478,7 +672,14 @@ write_gated_tools = [
         );
         assert_ne!(text, LEDGER, "the fixture changed");
         assert!(matches!(
-            plan_approved_call("ledger", PROPOSAL, &manifest(&text), false, Default::default()),
+            plan_approved_call(
+                "ledger",
+                PROPOSAL,
+                &manifest(&text),
+                false,
+                Default::default(),
+                ApprovedCallSession::unregistered_on_trusted_server(),
+            ),
             Err(ApprovedCallPlanError::NoStdioServer { connector }) if connector == "ledger"
         ));
     }
@@ -489,7 +690,14 @@ write_gated_tools = [
         for bad in ["", "prop_1", "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B:x", "../x"] {
             assert!(
                 matches!(
-                    plan_approved_call("ledger", bad, &manifest, false, Default::default()),
+                    plan_approved_call(
+                        "ledger",
+                        bad,
+                        &manifest,
+                        false,
+                        Default::default(),
+                        ApprovedCallSession::unregistered_on_trusted_server(),
+                    ),
                     Err(ApprovedCallPlanError::ProposalId { .. })
                 ),
                 "{bad:?}"
@@ -517,6 +725,104 @@ write_gated_tools = [
         assert_eq!(request["params"]["arguments"], serde_json::json!({"a": 1}));
     }
 
+    fn record(trust_class: SessionTrustClassId, grant: bool) -> SessionConnectorRecord {
+        SessionConnectorRecord {
+            trust_class,
+            third_party_grant: grant,
+            frozen_bindings: vec![ConnectorBindingSpec {
+                connector: "ledger".to_string(),
+                service: "ledger".to_string(),
+                credential: "ledger-write-key".to_string(),
+                manifest_hosts: Some(vec!["api.ledger.test".to_string()]),
+                kind: crate::connector_binding::ConnectorBindingKind::ExecutorCredential,
+            }],
+        }
+    }
+
+    /// Platform TPWI connector hosts rule 9 and decision 22 (DSC D6/D7): a
+    /// registered third-party session (by class or by marker) is refused
+    /// naming rule 9; a registered trusted session is not; an unregistered
+    /// session is refused only on a server under a third-party grant.
+    #[test]
+    fn only_a_trusted_session_may_use_the_launcher_broker() {
+        use SessionTrustClassId::{ThirdPartyNoStore, TrustedLocal};
+        for (class, grant) in [
+            (ThirdPartyNoStore, true),
+            (ThirdPartyNoStore, false),
+            (TrustedLocal, true),
+        ] {
+            let session = ApprovedCallSession::Registered {
+                record: record(class, grant),
+            };
+            let refusal = session
+                .launcher_broker_refusal("ledger")
+                .unwrap_or_else(|| panic!("{class:?}/{grant}: a third-party session's call ran"));
+            assert_eq!(refusal.id, THIRD_PARTY_CALL_NOT_SENT);
+            assert!(refusal.to_string().contains("rule 9"), "{refusal}");
+            assert!(refusal.to_string().contains("not sent"), "{refusal}");
+        }
+        let trusted = ApprovedCallSession::Registered {
+            record: record(TrustedLocal, false),
+        };
+        assert_eq!(trusted.launcher_broker_refusal("ledger"), None);
+        assert_eq!(
+            ApprovedCallSession::unregistered_on_trusted_server().launcher_broker_refusal("ledger"),
+            None
+        );
+        let on_grant_server = ApprovedCallSession::Unregistered {
+            server_under_third_party_grant: true,
+        };
+        let refusal = on_grant_server.launcher_broker_refusal("ledger").expect("refused");
+        assert_eq!(refusal.id, UNREGISTERED_SESSION_NOT_SENT);
+        assert!(refusal.to_string().contains("decision 22"), "{refusal}");
+    }
+
+    /// The plan file carries the session's record; one without it does not
+    /// read as a trusted session's plan.
+    #[test]
+    fn the_plan_carries_the_session_record_and_requires_it() {
+        let session = ApprovedCallSession::Registered {
+            record: record(SessionTrustClassId::ThirdPartyNoStore, true),
+        };
+        let plan = plan_approved_call(
+            "ledger",
+            PROPOSAL,
+            &manifest(LEDGER),
+            false,
+            ApprovedCallSandbox::default(),
+            session.clone(),
+        )
+        .expect("planned");
+        let mut wire = serde_json::to_value(&plan).expect("serializes");
+        assert_eq!(wire["session"]["registration"], "registered");
+        assert_eq!(
+            wire["session"]["record"]["trust_class"],
+            "third-party-no-store"
+        );
+        assert_eq!(
+            wire["session"]["record"]["frozen_bindings"][0]["kind"],
+            "executor_credential"
+        );
+        let back: ApprovedCallPlan = serde_json::from_value(wire.clone()).expect("reads back");
+        assert_eq!(back.session, session);
+        wire.as_object_mut().expect("an object").remove("session");
+        assert!(serde_json::from_value::<ApprovedCallPlan>(wire).is_err());
+        assert_eq!(
+            SessionTrustClassId::from_id("third-party-no-store"),
+            Some(SessionTrustClassId::ThirdPartyNoStore)
+        );
+        assert_eq!(SessionTrustClassId::from_id("trusted"), None);
+        use ah_config_types::session_trust::SessionTrustClass;
+        assert_eq!(
+            SessionTrustClassId::TrustedLocal.id(),
+            SessionTrustClass::TRUSTED_LOCAL_ID
+        );
+        assert_eq!(
+            SessionTrustClassId::ThirdPartyNoStore.id(),
+            SessionTrustClass::THIRD_PARTY_NO_STORE_ID
+        );
+    }
+
     #[test]
     fn a_wrapped_servers_plan_replays_the_vendors_tool_name() {
         let mut manifest = manifest(LEDGER);
@@ -536,6 +842,7 @@ write_gated_tools = [
             &manifest,
             false,
             Default::default(),
+            ApprovedCallSession::unregistered_on_trusted_server(),
         )
         .unwrap();
         assert_eq!(
@@ -559,7 +866,8 @@ write_gated_tools = [
                 "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
                 &manifest,
                 false,
-                Default::default()
+                Default::default(),
+                ApprovedCallSession::unregistered_on_trusted_server(),
             ),
             Err(ApprovedCallPlanError::AmbiguousUpstreamTool { .. })
         ));
@@ -573,6 +881,7 @@ write_gated_tools = [
             &manifest(LEDGER),
             false,
             Default::default(),
+            ApprovedCallSession::unregistered_on_trusted_server(),
         )
         .unwrap();
         assert!(plan.upstream_tools.is_empty());

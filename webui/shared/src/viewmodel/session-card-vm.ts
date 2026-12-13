@@ -34,6 +34,7 @@
  * ```
  */
 
+import { format, t } from '../l10n';
 import type {
   Session,
   SessionCacheWarmth,
@@ -159,6 +160,9 @@ export const formatSessionDate = (dateString: string): string => {
  * @param workspaceMountPath - Local workspace mount path, or undefined
  * @returns Repository display name
  */
+/** The repository name shown when neither the URL nor the mount path names one. */
+const unknownRepoLabel = (): string => format(t({ ctx: 'repository name' })`Unknown`);
+
 export const getRepoName = (url?: string, workspaceMountPath?: string): string => {
   const basenameFromPath = (value?: string): string | undefined => {
     const trimmed = value?.replace(/[/\\]+$/, '');
@@ -166,13 +170,13 @@ export const getRepoName = (url?: string, workspaceMountPath?: string): string =
     return segment || undefined;
   };
 
-  if (!url) return basenameFromPath(workspaceMountPath) ?? 'Unknown';
+  if (!url) return basenameFromPath(workspaceMountPath) ?? unknownRepoLabel();
   try {
     const match = url.match(/\/([^/]+)\.git$/);
     const segment = match?.[1] ?? url.split('/').pop();
-    return segment || basenameFromPath(workspaceMountPath) || 'Unknown';
+    return segment || basenameFromPath(workspaceMountPath) || unknownRepoLabel();
   } catch {
-    return basenameFromPath(workspaceMountPath) ?? 'Unknown';
+    return basenameFromPath(workspaceMountPath) ?? unknownRepoLabel();
   }
 };
 
@@ -500,10 +504,27 @@ export class SessionCardVM {
     }
     const origin = this.origin;
     if (origin) {
-      return `Session on ${origin.server}`;
+      const server = origin.server;
+      return format(
+        t({
+          comment: 'A session card title. server: the fleet server the session runs on',
+        })`Session on ${server}`,
+      );
     }
     const host = this.host;
-    return host ? `${this.agentType} on ${host}` : `${this.agentType} session`;
+    const agent = this.agentType;
+    return host
+      ? format(
+          t({
+            comment:
+              'A session card title. agent: the agent type, e.g. claude-code; host: the machine it runs on',
+          })`${agent} on ${host}`,
+        )
+      : format(
+          t({
+            comment: 'A session card title. agent: the agent type, e.g. claude-code',
+          })`${agent} session`,
+        );
   }
 
   /** The machine the session runs on, when the server knows it. */

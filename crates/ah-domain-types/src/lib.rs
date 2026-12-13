@@ -60,6 +60,7 @@ pub mod practice_owner;
 pub mod prefix_normalization;
 pub mod proxy_note;
 pub mod remote_view;
+pub mod replica_ids;
 pub mod repository;
 pub mod sandbox;
 pub mod scheduled_task;
@@ -81,6 +82,7 @@ pub mod task;
 pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
+pub mod windows_state_hiding;
 pub mod workspace;
 pub mod workspace_starting_point;
 

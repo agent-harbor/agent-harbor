@@ -264,6 +264,73 @@ against. Each names the rule a hot-path change is reviewed against.
   level that is on by default for requests slower than their target, and it
   exports per-route latency histograms
   ([Fleet-Observability.md](../Fleet-Observability.md)).
+- **The account limits are read from an in-memory view.** `GET
+/api/v1/account-limits` and `GET /api/v1/account-limits/{account_id}` read
+  the stored part of an organization's accounts from a view held in memory.
+  A poll that finds nothing written issues no statement on the request path
+  and is answered from memory (the Poll target of HPA-AREQ2). The view's
+  freshness checks run in the background. Writes keep the view current:
+  - **Targeted rebuilds.** Every write through the account-limit store sends
+    a change notice naming the organization and the accounts written. The
+    next read of that organization waits for one rebuild, which reads the
+    small organization-wide tables again and the history of the written
+    accounts only; reads that arrive during it share it. A background
+    rebuild (for another connection's write) holds no lock a read waits
+    for, and its reading is installed only when no newer view was installed
+    meanwhile.
+  - **Another connection's writes.** On SQLite, at most every 5 s, a read
+    starts one freshness probe in the background, on the view's own
+    read-only connection (keyed like the pools, no statement logged). The
+    probe reads a fingerprint of the account-limit tables only: per table
+    its row count and the sum of its rows' `updated_at_ms`, and the newest
+    history row's `rowid`. It does not read `PRAGMA data_version`, which
+    moves with every commit to the file. When the fingerprint has moved and
+    no notice of this process's writes explains it (the notices are read
+    once, then again after 250 ms), the next read of each organization
+    starts a background rebuild, at most one per organization every 5 s. On
+    PostgreSQL, the account-limit change watcher
+    ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST
+    API, "Change detection for SSE") compares a digest of the tables' row
+    versions every 1 s, and its notice starts the background rebuild, at
+    most one per organization every 10 s. With `R` the duration of one
+    rebuild (`ah_hub_account_limits_view_rebuild_seconds`), another
+    connection's write is therefore served, on a hub that is being read,
+    within about 5.3 s + 2 × `R` on SQLite and within about 11 s + 2 × `R`
+    on PostgreSQL.
+  - **The maximum age.** The first read of an organization whose last full
+    rebuild is more than 10 min old starts a full rebuild in the background,
+    as the probe's rebuilds start: that read is served the current view at
+    once, not held for it, and the reads after the rebuild installs see
+    every write committed before it began. An organization nobody reads is
+    rebuilt on its next read. This bounds the writes neither fingerprint
+    shows: an UPDATE by another connection that writes the `updated_at_ms`
+    a row already had; on PostgreSQL, any write to the history alone, which
+    the digest does not cover; and history pruning, which removes rows the
+    view may hold. Pruning also announces the accounts whose history it
+    thinned, so on this process their next read waits for their rebuild,
+    like any other write. The history's `local_seq` renumbering moves no
+    fingerprint and needs no rebuild: the view does not read `local_seq`.
+  - **The bounded wait and the stale serve.** A read waits at most 2 s for
+    the view to take this process's writes it must see. Past that, it serves
+    the view it has without them, and the hub counts it in
+    `ah_hub_account_limits_view_stale_serves_total`. A saturated pool or a
+    stream of writes cannot hold a read longer. A rebuild that fails keeps
+    the previous view.
+  - **The first view.** An organization with no view yet waits at most 30 s
+    for its first one. Past that, the read answers `503` with
+    `Retry-After: 5` and the problem type `account-limits-view-not-ready`,
+    so a client can tell it from other `503`s and retry it. It is a
+    hub-side error: the store did not answer within 30 s.
+
+  The view is observed through `ah_hub_account_limits_view_wait_seconds`
+  (histogram, no labels: a read's wait),
+  `ah_hub_account_limits_view_rebuild_seconds{kind}` (histogram: a rebuild's
+  duration, `R` above),
+  `ah_hub_account_limits_view_rebuilds_total{kind}` (counter; `full`,
+  `targeted`, `discarded`, `max_age`),
+  `ah_hub_account_limits_view_probes_total{result}` (counter; `unchanged`,
+  `explained`, `external`, `failed`) and
+  `ah_hub_account_limits_view_stale_serves_total` (counter, no labels).
 
 ##### HPA-AREQ2: Measurable targets for the hot paths `[status:approved]`
 
@@ -830,7 +897,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 - **Base URL**: `/api/v1`
 - **Content type**: `application/json; charset=utf-8`
 - **Idempotency**: Supported via `Idempotency-Key` header on POSTs.
-- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` pages by keyset: its `nextPage` names `after=<cursor>` ([List Sessions](#list-sessions)). It also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; a reader that starts each page one session inside the one before can tell whether sessions were deleted from the pages it has read (the daemon's lifecycle resync does).
+- **Pagination**: `page`, `perPage` query params; responses include `nextPage` and `total`. `GET /api/v1/sessions` pages by keyset: its `nextPage` names `after=<cursor>` ([List Sessions](#list-sessions)). It also takes `offset`, where the page starts in the list (from 0, in place of `page`), and then echoes it as the response's `offset`; its `nextPage` still names `after=<cursor>` (`[status:approved]`, [List Sessions](#list-sessions)), so a reader that follows `nextPage` reads the sessions before its first page once, never again on each later page.
 - **Filtering**: Standard filters via query params (e.g., `status`, `agent`, `projectId`).
 - **Errors**: Problem+JSON style:
 
@@ -1689,14 +1756,31 @@ by `startedAt` and then `id`, both descending. `after=<cursor>` returns the
 `perPage` sessions after the one the cursor names, in place of `page` and
 `offset`. A request that combines it with either, or with `perPage=0`, is
 refused with `400`, and so is a value that is not a cursor. Every
-`nextPage` names the next page this way, except for a reader paging by
-`offset`, which keeps getting offsets. The cursor is opaque. It narrows the
+`nextPage` names the next page this way, that of a page asked for by
+`page` or `offset` too (`[status:approved]`, below). The cursor is opaque. It narrows the
 list within the caller's organization and team, and never widens it. A
 page costs the same wherever it is in the list: the server reads the
 organization's index from the cursor on, never the sessions before it.
 `total` still counts the whole list. A session created or deleted while a
 reader walks the pages moves no later page: it is either before the cursor
 or listed in order.
+
+Reads and their snapshots `[status:approved]`. Approved by the operator on
+2026-12-11 (relayed by agent-upgrades); built by Hub Hot-Path Performance
+HHP-M11. Each page is read in a read transaction of its own, whose database
+snapshot lasts only as long as that page's read: the count and the rows it
+reads. No snapshot is held from one page to the next. A keyset page, and a
+page asked for by `offset` or `page` that reads only its own rows, reads for
+the same short time wherever it is in the list. A page that reads the
+sessions before it too reads longer the further down the list it starts, and
+holds its snapshot, and with it the write-ahead log's checkpoint, for that
+long. That is why a page asked for by `offset` or `page` names the next page
+by keyset: a reader that follows `nextPage` pays for such a read once, not
+on every page. Each answer is logged at info as `session list answered` with
+its `path`: `keyset` (a page after a cursor), `window` (a page asked for by
+`offset` or `page` that read only its own rows), `prefix` (a page that read
+the sessions before it too) or `roster` (answered from the roster of active
+sessions).
 
 `status` `[status:proposed]` (FES-AREQ9,
 [issue](../../issues/2026-11-27-the-session-list-cannot-serve-a-large-fleet-status-running-times-out-a-status-list-answers-nothing-and-page-1-takes-ten-seconds.org);
@@ -2327,6 +2411,34 @@ A task's agent gets its account from the same selection as every other mode
 with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
 internal types), which runs the selection, remote or local, before the agent
 process starts and binds the choice to the task's session.
+
+#### Create Task / Session: a one-off provider key
+
+A key no registered account owns (`llmProvider.apiKey`, or a provider key in
+the launching environment) is held in the vault for the session's recovery
+([Agent-Session-Supervision.md §3.1 rule 3](../Agent-Session-Supervision.md#31-what-a-launch-records-and-when-it-becomes-live)).
+
+_Manager decision 2026-12-10, pending the operator's review._ When the vault
+is locked, task creation is refused with `423 Locked`. The vault is checked
+before the task row is written, so a refused creation leaves no task,
+session, obligation, workspace or process:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/vault-locked",
+  "title": "Vault locked",
+  "status": 423,
+  "code": "vault-locked",
+  "detail": "The vault is locked, so the launch's one-off key cannot be held for recovery. Unlock the vault and retry; nothing was started."
+}
+```
+
+_Operator decision 2026-12-10._ On a device with no vault, or with
+`supervision.retain-one-off-keys` off, the task is created without retaining
+the key, and the `201 Created` response carries a warning that the session
+cannot recover unattended. The warning's shape (proposed: a `warnings` array
+of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
+operator's review.
 
 #### Create Task / Session: the Manager's baseline conversation
 
@@ -3128,7 +3240,14 @@ Every item waiting for the operator, in the next-item selector's order
 ([Inbox-Prioritization.md](../Inbox-Prioritization.md#next-item-selector)), so
 the WebUI, the TUI and the CLI render one order instead of computing their own.
 The sessions are scoped as on `GET /api/v1/sessions`, including its `org_id`
-and `project_id` query filters.
+and `project_id` query filters. ☐ An `async_feedback` item whose request names
+no session (q6, operator 2026-12-04) has no `session`; it carries `taskId` and
+the task's title instead (✓ (ah-manager-questions q8, built with the item; _Approved 2026-12-11 by ZK (q8: async feedback inbox listing)._): the fields are
+`taskId` and `taskTitle`, and an item with a session carries neither), its id is
+`feedback:<requestId>`, and its task is
+scoped as on `GET /api/v1/tasks`
+([Inbox-Prioritization.md → How the server serves it](../Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ```json
 {
@@ -3163,10 +3282,22 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request`, `approval_request`, `async_feedback`,
+  `login_request`, `login_expired`, `approval_request`, `async_feedback`,
   `budget_approval_required`, `security_approval`, `areq_approval`,
   `interactive_command`, `call_verdict` or `unreviewed_note`. A blocked question carries its text as
   `question`; an approval request its step's summary.
+- A `login_expired` item (the agent's own login expired and ended its turn,
+  [Session-Activity-States.md § An expired login](../Session-Activity-States.md#an-expired-login))
+  carries `rotation`: `outcome` (`rotating` while credential rotation runs;
+  `login_requested` once it could not switch the session and raised a login
+  request to renew the login, named by `loginRequestId`; `needs_operator`
+  when it could do neither), `reason` (the account switch's refusal code:
+  `holder_unreachable`, `no_alternate`, `pinned`, `target_not_permitted`,
+  `holder_timeout`, …) and `actions` (`send_login`). A rotation that
+  switched the account, or whose login request was completed, resumes the
+  session, whose item then leaves the inbox. `send_login` is the prompt
+  `/login`, sent with
+  [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session).
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
   three more kinds, each with its own block. The kinds and their blocks are
@@ -3268,7 +3399,8 @@ and `project_id` query filters.
     release and `stop-manager` answer `404 Not Found` for it, and the evaluation scheduler
     skips it.
   - It has no answer route: the client opens `/notes?note=<note id>` on the hub that holds
-    it. It leaves when the note is reviewed or deleted.
+    it (on a daemon's merged inbox, under the item's `serverOrigin`). It leaves when the note
+    is reviewed or deleted.
   - It is listed to the user who captured the note, on a read with no filter or with that
     user's `org_id`, and to a daemon whose fleet credential for the hub is that user's. A read with a
     `project_id` filter, or scoped to a team, does not list it.
@@ -3280,6 +3412,20 @@ and `project_id` query filters.
   an `unreviewed_note` item and on a
   `call_verdict` that no session raised, and every client shows an item
   without one, naming it by its `explanation`.
+- _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin, caller-own notes, notes as drafts)._ Fleet note links
+  ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)):
+  `server` and `serverOrigin` are present only on a daemon's merged inbox, on an item from
+  a connected server. `server` is the `[servers.<name>]` name. `serverOrigin` is that
+  catalog entry's `url`, the base URL as `GET /api/v1/fleet/servers` lists it: scheme,
+  host, port and any path prefix (a hub behind a reverse proxy at `https://h/ah` keeps
+  `/ah`), with no userinfo, query, fragment or trailing `/`. It is a base URL, not a strict
+  origin. A client opens an item without a `session` under it: an `unreviewed_note` at
+  `<serverOrigin>/notes?note=<note id>`. An item of the daemon's own has neither field.
+  The URL is the one the daemon reaches the hub at. The client's browser may not reach
+  it (a tunnel, a forwarded port, a LAN-only name) and holds no session there, since
+  the daemon holds the fleet credential. The client opens the link as it is, and the
+  hub's WebUI asks the user to sign in when it needs to. The field only finds the note:
+  the hub still decides who reaches it.
 - `session.label`, when the item has a `session`, is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
@@ -3533,6 +3679,24 @@ loop's decision point and an agentic campaign manager all claim here.
       feedback, a sudo or egress gate, an AREQ's approval, an interactive
       command, a call's verdict, an unreviewed note) is a person's to decide, which no consent covers: a Manager's
       claim on it is refused with `403`. _Approved 2026-12-09 by ZK (Manager claim kinds)._
+      ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in"): async feedback leaves that list. An
+      `async_feedback` item's claim needs its session's consent to `feedback`
+      (or `all`), since the Manager answering the agent's request is that
+      category's act ([Agent-Question-Automation.md → the categories](../Agent-Question-Automation.md));
+      otherwise it is refused with `403`, naming consent, as above. A request
+      that names no session (its item id is `feedback:<requestId>`) has no
+      session's consent; it is opted in by the **default auto-answer set** of
+      the user who created its task (`manager_default_auto_answer`, § User
+      Preferences; the operator chose this 2026-12-10). A Manager's claim on it
+      needs `feedback` (or `all`) in that set, and is otherwise refused with
+      `403`, naming consent. When the set covers it, it is claimed, released
+      and stopped as any item is, and the Manager answers it through
+      `POST /api/v1/tasks/{id}/feedback/{fid}/respond`, which applies the same
+      check. When it does not, a claim, its release and `stop-manager` by any
+      other caller answer `404`, as for an `unreviewed_note`. A request that
+      names a session is decided by that session's consent alone: the user's
+      default neither widens nor narrows it, so a session launched with no
+      set, or `none`, still gets no Manager act.
     - A direct session's item is claimed and released at its origin, as for
       any caller (below).
     - A Manager token never calls § Deliver a Manager decision: the Manager
@@ -4178,6 +4342,23 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   send time; an approval whose claim lapsed and was taken over cannot record its
   outcome over the newer claim's, and answers `409`. Every claim and its outcome
   is kept in the proposal's effect log.
+- **A session under a third-party grant: not sent.** A call run against the
+  connector's own stdio server is planned with what the server's own record of
+  the requesting session says: the trust class, grant marker and frozen
+  connector binding list its launcher registered, kept once per session and
+  never changed
+  ([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+  items 3 and 6, decisions D6 and D7). When that record puts the session under a
+  third-party grant, the call is not sent: the approval answers the `Proposal`
+  with `execution.state: "failed"`, `retryable: true` and a `dispatch_failed`
+  receipt whose `response` names the refusal `third_party_approved_call_not_sent`
+  and rule 9, and no connector server is started, as long as no connector
+  broker service binds the call: such a call binds only through that service,
+  never through the launcher broker. A session with no record is refused the same
+  way (`unregistered_session_approved_call_not_sent`) only when the server's
+  own process carries the third-party grant marker (`AH_THIRD_PARTY_GRANT`);
+  on any other server it runs as a trusted-local session's call. A record that cannot be read back
+  refuses the approval with `422`, claiming nothing.
 - **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
   human-readable view. The decision and the execution receipt are appended to
   it after the effect has run and its outcome is in the proposal store, through
@@ -4240,6 +4421,74 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   is the tool capability, for its tool, of the capability its rule selects,
   and `capability_selection.candidates` lists tool capabilities. See
   [Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](../Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls).
+
+#### Register a session's connector record
+
+`POST /api/v1/sessions/{id}/connector-record` is how a session's launcher
+registers the session's connector record with the server that placed the
+session, before the agent starts: the trust class, the third-party grant marker
+and the frozen connector binding list that every approved call of the session is
+planned from
+([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+item 3, decision D6).
+
+- **The registration token is the only credential.** When the server places a
+  session, it mints one random registration token for that session, in the
+  organization the session runs in, and hands it to the session's launcher over
+  the launch secrets (an inherited descriptor, never the environment, the
+  command line or a file). It keeps only the token's SHA-256. The request
+  carries the token in its body, and nothing else authenticates it: the route
+  reads no principal, so a REST credential, a UI credential or none is worth
+  nothing here, and a session capability token (`AhSessionToken`) is refused
+  with `403`, as on every route that is not a session route. The route is
+  tenant-exempt; the record is written in the organization the token was
+  minted for, and for the token's session only.
+- **Body.**
+
+  ```json
+  {
+    "registration_token": "ahsrt_…",
+    "record": {
+      "trust_class": "third-party-no-store",
+      "third_party_grant": true,
+      "frozen_bindings": [
+        {
+          "connector": "ledger",
+          "service": "ledger",
+          "credential": "ledger-write-key",
+          "manifest_hosts": ["api.ledger.test"],
+          "kind": "executor_credential"
+        }
+      ]
+    }
+  }
+  ```
+
+  `trust_class` is `trusted-local` or `third-party-no-store`; each binding's
+  `kind` is `session_credential` or `executor_credential`. Unknown fields are
+  refused.
+
+- **Once, and never changed.** The token is spent by the request that presents
+  it, whatever the outcome, and erased in the transaction that writes the
+  record. A session has one record per organization, which nothing updates or
+  deletes.
+- **Answers.** `201` with an empty body: registered. `401`
+  `invalid_registration_token`: the token is unknown, already spent, or was
+  minted for another session; nothing is written. `409`
+  `session_already_registered`: the session already has a record, which is
+  unchanged. `400` `invalid_registration`: the body does not parse; nothing is
+  spent. `404` on a multi-tenant server, which runs no approved connector
+  calls. `500` `registration_failed`: the server could not record the
+  registration. Every error body is `{"error": "<code>", "message": "…"}`.
+- **The launcher.** `ah agent start` registers when it was handed a token,
+  after any re-run of itself and before it starts any process of the session.
+  Under a third-party grant (`AH_THIRD_PARTY_GRANT`) a launch that holds no
+  token, which includes an `ah agent start` a person runs directly, is refused
+  (`session_registration_token_missing`) before any side effect, and a launch
+  whose registration fails, because the server is unreachable or refuses it,
+  is refused (`session_registration_failed`) before the agent starts. Without a
+  grant a launch without a token registers nothing, and a failed registration
+  is logged and does not stop the launch.
 
 #### Capability policy (APR-AREQ7 to APR-AREQ11)
 
@@ -4401,6 +4650,23 @@ sending client says; not typed by the operator]`, ANC-AREQ7): that is part of th
     origin's answer) from one never answered (`origin_no_answer`, by answer or by event). A daemon
     that predates the `prompt` request kind ignores it: the caller is answered `202 relayed`, and
     no answer follows.
+  - On a hub of several replicas (`AH_COORDINATION_MODE=db-claimed`;
+    [Durable-Execution-State-and-HA.md § 10](../Durable-Execution-State-and-HA.md#10-hub-high-availability-on-postgresql)),
+    the replica that holds the origin's reverse stream relays the prompt, whichever replica the
+    caller reached. Another replica forwards the prompt to it and hands back what it answers
+    unchanged: the origin's answer, the `202 relayed`, or the error. So a caller is answered
+    alike on every replica, after at most the same 5 s wait. That replica keeps the late answer,
+    and a retry through any replica is forwarded to it and answered with what it keeps; if it
+    stops, what it kept goes with it, and the replica that holds the stream next relays the retry
+    again, as a single server does after a restart, the origin's journal delivering it at most
+    once. It
+    publishes each `prompt_delivery` (the late answer, `origin_no_answer`, and a later
+    `promptStatus`) on its own event streams of the session, and sends it to every peer whose
+    node lease is live. A peer publishes a frame it is sent on its own event streams of that
+    session only, and never sends it on. The sending runs after the local publication and never
+    delays an answer. It is bounded per peer and never retried, so a slow or dead peer misses
+    only its own copy. As on a single server, a `prompt_delivery` is never persisted or
+    replayed, and a retry with the same `operationId` is how a client that missed one recovers.
   - `ah session prompt` prints `relayed (operation <id>)` for a `202`; with `--wait` it follows the
     session's event stream for the answer and reports it as if it had come at once, or says it
     did not come within `--wait-timeout` (300 s).
@@ -5679,8 +5945,8 @@ A feedback request flows through four stages:
   - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
     (`24h`, `30m`). After expiry the server moves the request to
     `expired` and emits a `feedback_expired` SSE event.
-  - `sessionId` _(required; ☐ proposed, operator 2026-11-27, not built: a
-    request without it is refused with `400`)_: the session that created the
+  - `sessionId` _(required, operator 2026-11-27: a request without it is
+    refused with `400`)_: the session that created the
     request. Every feedback request names its session, so an async request is an
     inbox item of that session. Used
     by the loop driver to route the response back via the system-message
@@ -6857,6 +7123,25 @@ are updated.
     chip of a task card or list row show the real figure when it is `true` and
     the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
+  - ☐ Not built. _Approved 2026-12-10 by ZK (q7: Manager auto-answer of async feedback; user default set)._ (ah-manager-questions q7, amending the 2026-12-09 Manager claim kinds ruling; the operator, 2026-12-10: "Yes, when opted in", option (b)): `manager_default_auto_answer`
+    (array of auto-answer category strings, the values of
+    [Agent-Question-Automation.md § Category values](../Agent-Question-Automation.md#category-values))
+    is the user's **default auto-answer set**. When it is unset, the set is
+    `questions`, `permissions`, `feedback` and `continue`: `all` without
+    `product-decisions`, so a Manager starts with broad rights that the user
+    narrows or widens by setting it (the operator, 2026-12-10).
+    `safety-prompts` keeps its own on-by-default rule. The set decides
+    which of the user's requests that name no session a Manager may answer: a
+    feedback request with no session (a human-response wait's) is answered by
+    a Manager only when the set holds `feedback` or `all`
+    (§ A Manager session's own claim). It never applies to a request that
+    names a session; that session's own consent decides it. Only the user sets
+    it: the route keeps its rule that a `PUT` writes the caller's own document,
+    a Manager's credential is refused (`403`, the route is not on the Manager
+    token allowlist) and an SDK token is refused. A `PUT` with a value that is
+    not a category is `400`, naming it. A local server reads and writes
+    `[manager] default-auto-answer` in the user's configuration file instead
+    ([Configuration.md → `[manager]`](../Configuration.md#manager-section)).
   - ☐ `ui_activity` (operator, 2026-11-23) is, on a multi-user server,
     the user's copy of their personal `[ui.activity]` configuration table
     (the saved GUI style, the style rules, each style's overrides and the
@@ -7477,10 +7762,11 @@ this list only names them, so that a client can find them here.
 - `POST /api/v1/voice/calls/{callId}/reconnect` — resume a persistent call and return recent events plus sequencing state.
 - `POST /api/v1/voice/calls/{callId}/chunks` — push a user audio turn and receive user-turn, assistant-audio, and ended events.
 - `POST /api/v1/voice/notes` — upload a rough note ([Communication Channels](../Communication-Channels.md#rough-notes)) as `audio/wav` (at most 16 MiB), with headers `X-AH-Note-Id` (the client's UUID; a repeated upload with the same id returns the existing note, `200`, without transcribing it again), `X-AH-Captured-At` (RFC 3339), `X-AH-Surface` (letters, digits, `-`, `_`) and, optionally, `X-AH-Note-Context` (the page or session in focus); returns `201 { id, status }`. A note whose transcription fails is still kept, with `transcription_error`, since the phone deletes its copy on the acknowledgement. _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item):_ the hub keeps the uploading user with the note, a repeated id is the existing note only for that user, and another user's upload with an id the hub holds is refused with `409 Conflict`.
-- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
+- `GET /api/v1/voice/notes?status=unreviewed|reviewed|all` — list the caller's own note drafts (default `unreviewed`), oldest first, as `{ notes: [...] }`: `id`, `captured_at`, `received_at`, `surface`, `context`, `transcript` (redacted; `null` when transcription failed), `transcription_error`, `redactions` (how many secrets were removed), `status`, `audio_kept`. _The upload's repeat status, size limit and context header, and the listing's shape and extra fields: approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._ _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin, caller-own notes, notes as drafts)._ Notes are drafts ([Communication Channels → Rough Notes](../Communication-Channels.md#rough-notes) "Ownership"): the listing holds only the notes the hub kept with the caller as their uploading user, the notes the caller's inbox lists; on a single-user hub, every note. `owner=<user id>` lists that member's notes instead, for an organization operator (the member's profile uses it); another caller naming another member is refused with `403 Forbidden`. Not built yet: the `owner` filter.
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
+- _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin, caller-own notes, notes as drafts)._ Notes are drafts ([Communication Channels → Rough Notes](../Communication-Channels.md#rough-notes) "Ownership"): a route that names a note acts on the caller's own notes, resolved as the listing resolves them. The audio route also serves an organization operator another member's note (not built yet). A note the caller does not reach is answered `404 Not Found`, as if it did not exist. An operator's delete of another member's note is refused with `403 Forbidden`. A distil names only the caller's notes: one that names another user's note is refused with `404 Not Found`, and one that names none distils the caller's unreviewed notes. The proposals of a distil are its caller's, and only the caller lists, accepts, edits or drops them. On a hub with users, a credential that names no user (a service or fleet token) has no notes: its listing is empty, a route that names a note answers `404`, and its upload is refused with `403 Forbidden`. A note stored before the hub kept its user has no owner there. It waits, `placement_pending`, for an organization owner to place it, as [Organizations-and-Teams.md § Resource Ownership](../Organizations-and-Teams.md#resource-ownership) says of a row with no recorded creator. Until then it is listed to no one, no route reaches it, and retention deletes its audio as for any note.
 - `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); approved 2026-12-04 by ZK).
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
@@ -7496,19 +7782,27 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
-- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it), and ☐ `display` (`callId`, `title`, `surface`: a call to show on that surface, see `POST /api/v1/voice/calls/{callId}/display`). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response. The `display` event: _approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
-- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
+- `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it), and ✓ `display` (`callId`, `title`, `surface`: a call to show on that surface, see `POST /api/v1/voice/calls/{callId}/display`). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response. The `display` event: _approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
+- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`, and ☐ for a voice app with characters the speaking `character`, [Voice-Apps.md → Characters](../Voice-Apps.md#characters); _Approved 2026-12-12 by ZK (VA-I8 segment tags)_), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
-- `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ☐ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
-- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt`. A response to a ring declares its surface the same way.
-- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ☐ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`), `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
-- `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ☐ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
-- `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records. ☐ As `GET /api/v1/voice/call-records`, urgent calls only.
+- `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
+- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ☐ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
+- Voice endpoints ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)). _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
+  - `POST /api/v1/voice/endpoints/pairings` — an unpaired endpoint starts pairing: `{ "deviceName", "publicKey", "surface", "nonce" }` (the key and nonce base64url); returns `201 { "pairingId", "hubNonce", "expiresAt" }`. No user session: it is limited per source address, and refused (`409`) for a key already paired or (`429`) beyond 5 waiting from that address.
+  - `GET /api/v1/voice/endpoints/pairings/{pairingId}` — the endpoint asks about its pairing, signed with the key it named: `{ "state": "pending" | "paired" | "cancelled", "endpointId"? }`.
+  - `GET /api/v1/voice/endpoints/pairings` — the hub's waiting pairings, for any user allowed to pair endpoints, on a trusted device: id, device name, surface, expiry. The code is never returned.
+  - `POST /api/v1/voice/endpoints/pairings/{pairingId}/confirm` — `{ "code", "room" }`; `201` with the endpoint, `422` for a wrong code (the third cancels the pairing), `410` once it has expired or been cancelled.
+  - `DELETE /api/v1/voice/endpoints/pairings/{pairingId}` — cancel a waiting pairing.
+  - `GET /api/v1/voice/endpoints` — the registry: `endpointId`, device name, room, surface, `pairedAt`, `lastSeenAt`. `PATCH /api/v1/voice/endpoints/{endpointId}` changes the `room`; `DELETE` revokes its key.
+  - An endpoint's own requests carry `X-AH-Endpoint`, `X-AH-Timestamp` (RFC 3339), `X-AH-Nonce` and `X-AH-Signature` (base64url); a missing, wrong, stale or repeated signature, or an unpaired key, is `401`.
+- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ✓ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`, `text`, `confidence`), `transcript` (each spoken turn's `role`, `turn` and `text`, at most 2000), `brief`, `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
+- `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ✓ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
+- `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records. ✓ As `GET /api/v1/voice/call-records`, urgent calls only.
 
 _`origin` on call requests and urgent calls, the relay of a confirmed verdict to it, and the call records kept across restarts: approved 2026-12-05 by ZK (call-surfaces q8)._
 
@@ -7890,6 +8184,8 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
   "waiting": { "proposedAreqs": 2, "feedbackRequests": 0 },  // badge; feedbackRequests is 0 until forks link to the inbox
   "summary": null,                      // written on expiry (FM-AREQ48), Markdown
   "currentSessionId": "s_01JD...",      // the session that answered the latest Manager turn, which takes the next message within conversation-stickiness-secs; null before one
+  "sessionId": "s_conv_01JD...",        // the conversation's own session id, whose event stream is the fused stream
+  "main": false,                        // the Manager's main conversation (one per Manager; never settled or hidden; listed first)
 }
 ```
 
@@ -7972,25 +8268,50 @@ still reports 0). An unknown `status` is `400`.
 `200 { "items": [Turn, ...] }`, oldest first. `afterSeq` is for polling a
 live conversation.
 
+###### `GET /api/v1/manager/conversations/{id}/events` (SSE)
+
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The conversation's fused stream
+([Manager-Agent.md → A conversation is a session](../Manager-Agent.md#a-conversation-is-a-session)).
+It replays from the start, or from after `Last-Event-ID` or `from`, and then
+follows the conversation live. It has three frame types:
+
+- `turn`: a `Turn`. An operator turn is the session's user message. A Manager
+  turn marks that reply as final; its text is the last message the serving
+  session already streamed.
+- `lineage`: `{ "sessionId", "role": "reply" | "distill", "forTurn": <seq>,
+"reused": bool }`, one per routing decision, in the order the decisions were
+  made. A session's first lineage frame comes before its first event. `reused`
+  is true when the turn router kept the conversation's live session
+  (stickiness), and false for a fresh fork.
+- `session`: `{ "sessionId", "event": SessionEvent }`. An event of a serving
+  session, in the shape `GET /sessions/{id}/events` sends it. The prompts the
+  server gave that session (its seed and its kick-off) are left out.
+
+A frame's id resumes the stream after it: a reconnect gets every frame not yet
+delivered, and none twice. The same stream is served at
+`GET /api/v1/sessions/{sessionId}/events` for the conversation's `sessionId`.
+`404` for another tenant's conversation.
+
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
 Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
 The WebUI sends only `text` (an operator turn). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
-makes it `active` again (FM-AREQ46). Where an operator turn goes
-(FM-AREQ27, FM-AREQ47): while the conversation is live, within
-`conversation-stickiness-secs`, to the conversation's own session (stickiness,
-independent of the event-fork knobs); once it has gone quiet, to a fresh fork
-from the latest journal whose kick-off prompt names the conversation and its
-history. Implemented: the fresh-fork path, for every operator turn (the
-kick-off template is `ah-lib/agents/manager/Conversation-Kickoff.md`); ☐ TODO
-(ux-ledger): the sticky path. When the server runs no Manager, or the fork
-fails, a `system` turn says so. In every case the answer arrives as a later turn,
-so poll `turns?afterSeq=`.
+makes it `active` again (FM-AREQ46). The turn router decides where an
+operator turn goes
+([Manager-Agent.md → The turn router](../Manager-Agent.md#the-turn-router);
+FM-AREQ27, FM-AREQ47). Within `conversation-stickiness-secs` it goes to the
+conversation's own session. Once the conversation has gone quiet, it goes to a
+fresh fork from the latest journal, whose kick-off prompt names the conversation
+and its history (the template is
+`ah-lib/agents/manager/Conversation-Kickoff.md`). When the server runs no
+Manager, or the fork fails, a `system` turn says so. The answer arrives as a
+later turn and streams on the conversation's events.
 
 ###### `POST /api/v1/manager/conversations/{id}/settle`
 
-Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` while a
+Body: `{ "note"?: string }`. `200 ConversationSummary`. `409 Conflict` for the
+main conversation, and while a
 proposed AREQ belongs to it; its `detail` names their keys (FM-AREQ46). An open feedback request of the
 conversation refuses it too (FM-AREQ46). ☐ Later (ux-ledger): the conversation's
 forks are not linked to the inbox yet, so v1 checks proposed AREQs only.
@@ -9435,6 +9756,47 @@ request body contains `workspacePath` and `delta`; the target workspace must be 
 valid VCS repository checked out at the delta's ancestor commit. Response fields
 include `success`, `layersApplied`, `untrackedFilesWritten`,
 `binaryFilesWritten`, optional `error`, and optional `conflictLayer`.
+
+**Who may apply, and where.** ☐ Proposed (2026-12-10; security fix for
+the audit's delta/apply finding: before it, any tenant of a hosted server
+could write into any checkout the server could write).
+The route writes a host path the caller names, so it is a route of a server
+that hosts its owner's checkouts (a single-user daemon, or the REST access
+point of a container or VM that the owner launched), never a tenant-facing one:
+
+- **Multi-tenant and hosted deployments do not serve it.** The route is not
+  mounted: a caller the server authenticates gets `404`, and one it does not
+  gets the authentication refusal (`401`, or `403` for a local daemon
+  credential). The handler refuses a multi-tenant server `403` if it is ever
+  reached anyway, as the other host-filesystem routes are refused. Nothing is
+  written either way.
+- **On a single-user server it needs the owner's REST credential** (`ApiKey`
+  or `Bearer`, validated by the tenant middleware), and only when REST
+  authentication is configured; a server without REST authentication cannot
+  verify one and refuses every request `401`, as it does on the data
+  endpoints. A session capability token, a UI credential and an SDK token are
+  refused `403`: an agent session must not write into the owner's checkouts.
+  No credential, or an unknown scheme, is `401`.
+- **The target is confined to the owner's workspace roots**: the server's
+  `workspace_root` and each `execution.allowed_workspace_prefixes` entry. A
+  server with none configured refuses every request `403`. The server
+  canonicalizes the roots and `workspacePath` (resolving `..` and every
+  symbolic link) and requires the canonical path to lie inside a canonical root,
+  by path component. It then requires the root of the repository it opens
+  there, and that repository's git directory (a symbolic-linked `.git`, a
+  linked worktree's or a submodule's `gitdir`, and a worktree's `commondir`),
+  to lie inside the same roots, so neither an enclosing repository nor git
+  metadata elsewhere is written. It writes through the canonical path. A path
+  outside every root, including one that leaves a root through a symbolic link,
+  is `403`, and nothing is written. A delta entry inside `.git` (any case) is
+  `400`: the delta never writes the repository's metadata.
+- The confinement is checked once, before the writes; a local process that can
+  rename directories inside a root between the check and the writes is not
+  defended against. The roots are the owner's own directories.
+
+The host's client (`ah_workspace_delta::apply_delta_remote`) therefore needs
+the environment's owner credential, and the environment's server needs a
+workspace root that covers its checkout.
 
 #### Draft Task Management
 
@@ -11273,6 +11635,38 @@ M6b's: a client reads a server that predates them with `""`, `""`, `""`, `standa
   - The tray tags its requests on these routes as tray traffic, so they do not
     hold the daemon awake
     ([Auto-Daemonization.md](../Auto-Daemonization.md)).
+
+- **Fleet remedies** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Remedies.md → REST](../Fleet-Balance/Remedies.md#rest); contract in
+  `ah_rest_api_contract::fleet_remedies`).
+  `GET /api/v1/fleet/remedies[?status=&kind=]` returns the caller's
+  organization's remedies in rank order as `{"items": [...]}`, filtered by
+  `status` and `kind`; an unknown, empty or repeated value is `400`
+  (`.../errors/fleet-remedies/invalid-request`). With `status=offered` each
+  item is the popup's projection, `{id, kind, action, pool, summary,
+runs_inline, href}`, with no options and so never a price
+  ([Remedies.md → Prices](../Fleet-Balance/Remedies.md#prices)); `href` is
+  `null` until the remedy page is specified. Otherwise the items are the
+  full records ([Remedies.md → The remedy record](../Fleet-Balance/Remedies.md#the-remedy-record)).
+  `GET /api/v1/fleet/remedies/{id}` returns one record with its options,
+  prices and evidence. `POST /api/v1/fleet/remedies/{id}/dismiss` with
+  `{"snooze": "24h"}`, `{"rule": true}` or an empty body dismisses an
+  offered remedy, or declines one in progress or waiting on a person, and
+  snoozes the action for the pool (`fleet.balance.remedies.snooze`, default
+  24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
+  records the standing rule; it returns the record. An unknown id is `404`
+  (`.../not-found`) and a step the lifecycle refuses is `409`
+  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
+  not served yet. Each stored change is a `remedy` event on the fleet event
+  stream, its data the record after the change.
+  - Visibility and authentication are the fleet balance's: a caller who may
+    not see the organization's fleet gets the balance's `403`
+    (`.../errors/fleet-balance/forbidden`), another organization's remedy
+    reads as `404`, and the tree is a **data endpoint** of the
+    `account-limits` source for every method.
+  - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
+    tray traffic; one record (with prices) and the dismissal are not.
 
 - Tracing: provision → run → delivery spans with session id.
 

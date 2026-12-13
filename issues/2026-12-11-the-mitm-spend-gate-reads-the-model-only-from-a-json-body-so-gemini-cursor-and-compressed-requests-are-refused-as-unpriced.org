@@ -1,0 +1,95 @@
+#+TITLE: The MITM spend gate reads the model only from a JSON body, so Gemini, Cursor and compressed requests are refused as unpriced
+# cspell:ignore microdollars
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/llm-api-proxy/src/mitm.rs (mitm_request_model, handle_http11_request, the HTTP/2 and WebSocket gate sites)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Precision and Accounting Rules" (item 4, "Unpriced model handling"); "Boundary 1: llm-api-proxy and ah-active-proxy Turn Gate"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  Every spend-gate call on the TLS MITM path takes the model from
+  =mitm_request_model= (=crates/llm-api-proxy/src/mitm.rs:8531-8536@56b0a9b1b7=):
+
+  #+begin_example
+  serde_json::from_slice::<serde_json::Value>(request_body)
+      .ok()
+      .and_then(|body| body.get("model").and_then(serde_json::Value::as_str).map(str::to_owned))
+      .unwrap_or_default()
+  #+end_example
+
+  It is used at the HTTP/1.1 gate (lines 3897-3906), the HTTP/2 gate (lines
+  4381-4390), the WebSocket gate (line 4938), and the settlements (lines 4066,
+  4552, 5296). =is_known_llm_inference_endpoint= (line 6249) sends three kinds
+  of request to the gate whose model this cannot read:
+
+  - A Gemini API call (=:generateContent= or =:streamGenerateContent=, line
+    6311). It names the model in its path
+    (=/v1beta/models/<model>:generateContent=), not in its body. The MITM's own
+    capture reads it with =model_from_request_path= (line 8889, used at lines
+    6919 and 8682). The gate does not.
+  - Every Cursor Connect-RPC POST: =StreamChat=, =RunSSE=, =BidiAppend= and
+    every =/aiserver.v1.*= and =/agent.v1.*= call (lines 6314-6334). Their
+    bodies are protobuf.
+  - A body with =Content-Encoding: gzip= or =deflate=. It is relayed encoded
+    (=shield_outbound_request_body=, line 8989). The other stages decode it
+    first with =decode_request_body= (line 7824). The gate does not.
+
+  The model is then =""=. =PriceTable::find= returns =None= for an empty id
+  (=crates/ah-llm-cost/src/prices.rs:387-390@56b0a9b1b7=), so
+  =check_turn_admission= treats the request as an unpriced model. Under any
+  USD cap with the default ="refuse"= policy, which includes a task's own USD
+  ceiling, the gate answers =403 unpriced_model_under_usd_budget= before
+  upstream. For a Cursor session that is every RPC, its start-up calls
+  included. With no USD cap, the turn settles as unpriced, with no
+  microdollars.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:460-465@56b0a9b1b7= (§ "Precision and
+  Accounting Rules", item 4): the pre-turn check refuses a request only "If
+  =PriceTable::cost= returns =None= (unknown model ID or prompt exceeding
+  =max_prompt_tokens=)", "(using the request's =model= field)". A Gemini
+  request for a priced model such as =gemini-3.8-flash=
+  (=crates/ah-llm-cost/data/price-table.toml:426@56b0a9b1b7=) does not have
+  an unknown model ID. Lines 478-483 (§ "Boundary 1") put the gate on "the
+  transparent TLS MITM path in =crates/llm-api-proxy/src/mitm.rs=", and the
+  settlement dialects include Gemini (=UsageDialect::GeminiGenerateContent=,
+  =crates/ah-llm-cost/src/usage.rs:63-64=).
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  Latent today, because no production proxy has a gate installed.
+
+* Related
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (open).
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M3: its
+    MITM tests (=tests/spend_gate_mitm.rs=) send JSON Anthropic and OpenAI
+    bodies only.
+  - Searched =issues/= for =mitm_request_model= and for spend-gate issues that
+    name Gemini or Cursor. Searched the audit claim ledger for =mitm.rs= and
+    =gemini|cursor= with =unpriced=.
+
+* Confirmation
+  Not yet confirmed. Test idea in
+  =crates/llm-api-proxy/tests/spend_gate_mitm.rs=: install a gate with an
+  organization =daily_usd= cap far above any spend. Through the MITM, POST
+  =/v1beta/models/gemini-3.8-flash:generateContent= with a JSON body that
+  has no =model= field.
+  - Expected: the request is forwarded (the model is priced).
+  - Actual: =403= with =code: unpriced_model_under_usd_budget= and
+    =model: ""=, and the upstream receives nothing.
+
+  Repeat with an Anthropic =/v1/messages= body sent with
+  =Content-Encoding: gzip=. The result is the same refusal. Control: the same
+  Anthropic body sent uncompressed with its =model= field (what the M3 tests
+  send) is forwarded under the same cap.

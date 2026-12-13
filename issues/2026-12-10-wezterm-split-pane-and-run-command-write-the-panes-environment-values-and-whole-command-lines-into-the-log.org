@@ -1,0 +1,75 @@
+#+TITLE: WezTerm =split_pane= and =run_command= write the pane's environment values and whole command lines into the log
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-mux/src/wezterm.rs (=split_pane=, =run_command=, =open_tab=)
+  :spec: =specs/Logging-Guidelines.md= § Sensitive Data Handling
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+  - =split_pane= is =#[instrument(skip(self))]= (=crates/ah-mux/src/wezterm.rs:651@6f500b6726=),
+    so its INFO span records every other argument with =Debug=: =opts= is a =CommandOptions=,
+    whose =Debug= is derived (=crates/ah-mux-core/src/lib.rs:191-195@6f500b6726=) and prints each
+    =(name, value)= pair of =opts.env=, and =initial_cmd= is the whole command line. Both are
+    attached to the INFO records inside the span (:661, :747); both =fmt= formats AH installs, text
+    and JSON, print span fields (=crates/ah-logging/src/lib.rs:1013-1034@6f500b6726=).
+  - In the same call, =debug!("Executing: {}", sanitize_command_for_logging(&cmd))= (:727) prints
+    the command it builds, environment values included;
+    =sanitize_command_for_logging= replaces only the =PATH= value
+    (=crates/ah-mux/src/utils.rs:195-216@6f500b6726=).
+  - =run_command= is =#[instrument(skip(self))]= too (:751): its span records =cmd=, which for
+    =open_window= is the window's whole =init_command= (:570-575), and the command is logged again
+    at :571, :759 and :772, and at WARN level when the send fails (:573).
+  The dashboard launcher passes the pane environment it built for the agent
+  (=build_pane_env_vars=: =PATH=, =HOME=, =ANTHROPIC_API_KEY=, =OPENAI_API_KEY=,
+  =AZURE_OPENAI_API_KEY=, =GH_TOKEN=, =HTTP_PROXY=/=HTTPS_PROXY=, =SSH_AUTH_SOCK=, ...;
+  =crates/ah-core/src/local_task_manager.rs:1905-2031@6f500b6726=) to =split_pane= for a split
+  launch (=crates/ah-tui-multiplexer/src/lib.rs:605-612@6f500b6726=). The log writer removes only
+  secrets recognised by their shape (=crates/ah-logging/src/redacting_writer.rs:13-19@6f500b6726=),
+  so e.g. an Azure key or credentials inside a proxy URL are written as they are.
+
+  The trait's options were written to prevent exactly this: =WindowOptions= has a hand-written
+  =Debug= that elides =env= values ("printing values risks writing credentials into logs") and the
+  =init_command= (a single nine-reviewer run "emitted 166 KB of logs that were almost entirely
+  copies of it", =crates/ah-mux-core/src/lib.rs:142-189@6f500b6726=). The other backends skip
+  =opts= in their spans (e.g. =crates/ah-mux/src/zellij.rs:1063-1075@6f500b6726=,
+  =crates/ah-mux/src/screen.rs:452@6f500b6726=).
+
+  Impact: A dashboard launch in a split mode under WezTerm writes the agent's environment (provider
+  keys, tokens, proxy URLs) into the INFO log, which the log writer scrubs only for keys it
+  recognises by shape.
+
+* Expected
+  =specs/Logging-Guidelines.md:119-126@6f500b6726=: "Never log sensitive information: API keys,
+  passwords, tokens ..."; :324 "Agent Harbor's logs are not sensitive: they must not carry
+  secrets". Spans and messages record variable names and the command's length, never values or
+  the command text, as =WindowOptions='s =Debug= does.
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726.
+  - =sed -n 645,749p crates/ah-mux/src/wezterm.rs=; =sed -n 751,773p ...=; =sed -n 568,575p ...=
+  - =sed -n 142,195p crates/ah-mux-core/src/lib.rs=
+
+* Suggested direction
+  Use =skip(self, opts, initial_cmd)= with =has_env= / command-length fields as zellij does, give
+  =CommandOptions= the same eliding =Debug= as =WindowOptions=, and drop the command text from the
+  =debug!= / =warn!= messages.
+
+* Related
+  - =issues/2026-12-10-tilix-and-kitty-write-a-panes-environment-api-keys-included-into-the-log.org=
+    (the same leak through Tilix =split_pane=, =build_env_wrapped_command= and kitty)
+
+* Confirmation
+  Not yet confirmed.
+
+  With a capturing subscriber at INFO, call WezTerm =split_pane= with =env = [("AH_SECRET_PROBE",
+  "value-xyz")]= (no mux server needed: the span is recorded before =wezterm= runs) and assert that
+  =value-xyz= appears in no record.

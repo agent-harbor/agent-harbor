@@ -1,0 +1,65 @@
+#+TITLE: The task page's Instructions Card never shows Stop or a queued note while the agent works: the page passes isProcessing={false}
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=InstructionsCard= in the =instructions-card-host=)
+  :spec: =specs/Design-System/WebUI/instruction-card.md= CARD-23, CARD-33, § 2.5 The composer controls and Go; § 2.6 States of the card
+  :severity: medium -- a numbered state (Agent working) never appears on the page; Stop is reachable only through the Hero card
+  :END:
+
+* Observed
+
+  The only task-page use of the card hard-codes the processing state off
+  (webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1819-1824@0abed1535a, =TaskDetailsPageView=):
+
+  #+begin_src tsx
+  <InstructionsCard
+    flush
+    onSubmit={text => void submitComposer(text)}
+    ...
+    onStop={() => void handleStopFocusedSession()}
+    isProcessing={false}
+  #+end_src
+
+  The card draws Stop only when =isProcessing= is true (webui/shared/src/components/task-details/InstructionsCard.tsx:266, 701-726@0abed1535a,
+  =InstructionsCard=), so on the task page the bottom row's button is always Go,
+  =onStop= is dead, and nothing in the card says that an instruction sent now is
+  queued. The line dates from dda6a27489 (2026-11-25) and was carried over from
+  the previous mount.
+
+* Expected
+
+  specs/Design-System/WebUI/instruction-card.md:244-250@0abed1535a (CARD-23): "While the agent works, **Stop** (a stop glyph and the
+  word, the danger or neutral style, not the brand style) takes Go's place when the text
+  area is empty; once the operator types, Go returns as the primary action and sends the
+  instruction as queued (CARD-33), and Stop stays beside it as a secondary button".
+
+  specs/Design-System/WebUI/instruction-card.md:301-305@0abed1535a (CARD-33 Agent working): "Stop and Go as CARD-23 says; typing is still
+  allowed, and an instruction sent now (Go or Enter) is queued: it shows as a pending row
+  at the end of the feed and the agent receives it when its current turn ends, or at once
+  if the turn has already ended. The card says so in the placeholder or a muted note."
+
+* Evidence
+
+  Code reading: =grep -rn isProcessing webui/app/src webui/shared/src= finds the prop set
+  only to =false= at webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1824 (outside tests and stories). No placeholder or note for a
+  working agent is passed (the placeholder switches only for a fork or the Manager).
+  The pinned expected failure =it.fails('sends a typed instruction while processing, with
+  Stop beside it')= (webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx:167,
+  added e151365224 "test(webui): pin that a typed instruction is sent, not a Stop, while the
+  agent works") and milestone WBG-M13 cover the card's own Go/Stop swap, not that the task
+  page never enters the state.
+
+* Reproduction / test idea
+
+  Page test: render =TaskDetailsPageView= over a session whose status is running;
+  assert =submit-button= reads "Stop" with an empty field, and that the card shows a
+  queued note; type text and assert a Go button plus a separate "Stop agent" button.
+
+* Related
+
+  milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org WBG-M13 (the card's Go/Stop
+  behaviour); specs/Design-System/WebUI/spec-audit.md CARD-23 (spec gap in TDP-AREQ24).
