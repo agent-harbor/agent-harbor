@@ -8,7 +8,9 @@
 //! chats: {list: [...]}}`). A message's `text` is a string or a list of plain
 //! strings and entities (`bold`, `italic`, `code`, `pre`, `text_link`, …),
 //! rendered to Markdown here; `reply_to_message_id` threads replies; a
-//! message's `file` (a path inside the export) is read for its text.
+//! message's `file` (a path inside the export) is read for its text when its
+//! name or `mime_type` says it is text, and then only its first MiB
+//! ([`read_export_attachment`]).
 //!
 //! The user's own messages are those whose `from_id` is
 //! `user<personal_information.user_id>`, or whose author is one of the
@@ -23,8 +25,8 @@ use ah_domain_types::conversation::{
 use ah_local_db::history::SyncAccount;
 use serde_json::Value;
 
-use super::{ExportParser, ParsedExport, is_self, read_export_file, read_export_json};
-use crate::attachments::{MAX_ATTACHMENT_BYTES, attachment, extract_text};
+use super::{ExportParser, ParsedExport, is_self, read_export_attachment, read_export_json};
+use crate::attachments::{attachment, extract_text, is_text};
 use crate::error::AdapterError;
 use crate::model::{ConversationHead, DraftMessage, assemble, by_day, instant_of};
 
@@ -186,20 +188,17 @@ impl ExportParser for TelegramExport {
                     let media = message.get("mime_type").and_then(Value::as_str);
                     // A regular file inside the export only: a symbolic link
                     // could make the daemon read a file of someone's choice
-                    // into the history.
+                    // into the history. Its name and type decide whether it
+                    // is text before a byte of it is read, and a text file
+                    // is read only up to the attachment bound.
                     let text = inside(&root, relative)
+                        .filter(|_| is_text(&file_name, media))
                         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
                         .and_then(|p| {
                             files.push(p.clone());
-                            read_export_file(PLATFORM, &root, &p).ok()
+                            read_export_attachment(PLATFORM, &root, &p).ok()
                         })
-                        .and_then(|bytes| {
-                            extract_text(
-                                &file_name,
-                                media,
-                                &bytes[..bytes.len().min(MAX_ATTACHMENT_BYTES)],
-                            )
-                        });
+                        .and_then(|bytes| extract_text(&file_name, media, &bytes));
                     attachments.push(attachment(&file_name, media, None, text));
                 }
                 if message.get("photo").is_some() {

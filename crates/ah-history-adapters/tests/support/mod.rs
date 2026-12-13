@@ -76,6 +76,139 @@ pub async fn transcripts(
     out
 }
 
+/// What a synchronous piece of work cost the thread that ran it: memory
+/// through [`meter::Meter`] (when the test binary installs it as its global
+/// allocator) and, on Linux, the bytes it read from files.
+///
+/// Both are per thread, so the tests running beside it on other threads do
+/// not blur them.
+pub mod meter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// The system allocator, counting what each thread holds allocated and
+    /// the most it has held since [`reset_peak`].
+    pub struct Meter;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn note(delta: isize) {
+        // `try_with`: a thread's last frees can come after its locals are
+        // gone. The cells are `const` and have no destructor, so counting
+        // never allocates.
+        let _ = LIVE.try_with(|live| {
+            let now = live.get().wrapping_add(delta);
+            live.set(now);
+            let _ = PEAK.try_with(|peak| {
+                if now > peak.get() {
+                    peak.set(now);
+                }
+            });
+        });
+    }
+
+    fn size(bytes: usize) -> isize {
+        isize::try_from(bytes).unwrap_or(isize::MAX)
+    }
+
+    // SAFETY: every method forwards to the system allocator with the
+    // caller's arguments unchanged and returns its result; the meter only
+    // counts the sizes.
+    unsafe impl GlobalAlloc for Meter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+            let pointer = unsafe { System.alloc(layout) };
+            if !pointer.is_null() {
+                note(size(layout.size()));
+            }
+            pointer
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s
+            // contract.
+            let pointer = unsafe { System.alloc_zeroed(layout) };
+            if !pointer.is_null() {
+                note(size(layout.size()));
+            }
+            pointer
+        }
+
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+            unsafe { System.dealloc(pointer, layout) };
+            note(-size(layout.size()));
+        }
+
+        unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+            let moved = unsafe { System.realloc(pointer, layout, new_size) };
+            if !moved.is_null() {
+                note(size(new_size) - size(layout.size()));
+            }
+            moved
+        }
+    }
+
+    /// Start a new peak at what this thread holds now, and return that.
+    pub fn reset_peak() -> isize {
+        let now = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(now));
+        now
+    }
+
+    /// The most this thread has held since [`reset_peak`] returned `start`,
+    /// above `start`.
+    pub fn peak_since(start: isize) -> isize {
+        PEAK.with(Cell::get) - start
+    }
+
+    /// The bytes this thread has read so far (`rchar` of
+    /// `/proc/thread-self/io`, which counts what `read(2)` and its kin
+    /// returned to this thread;
+    /// <https://www.kernel.org/doc/html/latest/filesystems/proc.html>).
+    #[cfg(target_os = "linux")]
+    pub fn thread_read_bytes() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io")
+            .expect("read /proc/thread-self/io (task I/O accounting)");
+        io.lines()
+            .find_map(|line| line.strip_prefix("rchar:"))
+            .and_then(|count| count.trim().parse().ok())
+            .expect("an rchar line in /proc/thread-self/io")
+    }
+
+    /// What `work` cost this thread: its result, the bytes it read from
+    /// files (Linux only, `None` elsewhere) and the most memory it held at
+    /// once.
+    pub fn measure<T>(work: impl FnOnce() -> T) -> (T, Option<u64>, isize) {
+        #[cfg(target_os = "linux")]
+        let read_before = thread_read_bytes();
+        let held_before = reset_peak();
+        let out = work();
+        let held = peak_since(held_before);
+        #[cfg(target_os = "linux")]
+        let read = Some(thread_read_bytes() - read_before);
+        #[cfg(not(target_os = "linux"))]
+        let read = None;
+        (out, read, held)
+    }
+}
+
+/// A file of `length` bytes holding `prefix` and then a hole: a sparse file,
+/// so hundreds of MiB cost no disk and no time to write.
+pub fn sparse(path: &std::path::Path, prefix: &[u8], length: u64) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir");
+    }
+    let mut file = std::fs::File::create(path).expect("create");
+    file.write_all(prefix).expect("write the prefix");
+    file.set_len(length).expect("extend");
+}
+
 /// The transcript whose platform conversation id is `id`.
 pub fn find<'a>(transcripts: &'a [ConversationTranscript], id: &str) -> &'a ConversationTranscript {
     transcripts

@@ -21,7 +21,22 @@ use ah_history_adapters::exports::telegram::TelegramExport;
 use ah_history_adapters::exports::whatsapp::WhatsappExport;
 use ah_history_adapters::exports::{ExportAdapter, ExportParser};
 use ah_local_db::history::{HistoryAdapter as _, HistoryStore as _, sync_adapter};
-use support::{StoreFixture, every_source, find, partition, transcripts};
+use support::{StoreFixture, every_source, find, meter, partition, sparse, transcripts};
+
+/// Every allocation of this binary is counted per thread, so a test can read
+/// what a synchronous parse held ([`meter::measure`]).
+#[global_allocator]
+static METER: meter::Meter = meter::Meter;
+
+const MIB: u64 = 1024 * 1024;
+
+fn account(platform: &str) -> ah_local_db::history::SyncAccount {
+    ah_local_db::history::SyncAccount {
+        platform: platform.to_string(),
+        account_id: "fixture".to_string(),
+        label: None,
+    }
+}
 
 fn write(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
@@ -426,4 +441,119 @@ async fn a_directory_link_out_of_an_export_is_not_followed() {
             "{error}"
         ),
     }
+}
+
+/// The sparse attachments of [`a_huge_attachment_is_read_only_up_to_its_bound`]
+/// in `dir`: two text files whose start is text and the rest a hole (600 MiB,
+/// above the 512 MiB bound of an export's own files, and 500 MiB, below it),
+/// and a 500 MiB video.
+fn huge_attachments(dir: &Path) {
+    sparse(
+        &dir.join("log-600m.txt"),
+        b"heron log: kestrel at dawn\n",
+        600 * MIB,
+    );
+    sparse(
+        &dir.join("notes-500m.txt"),
+        b"notes: heron feed\n",
+        500 * MIB,
+    );
+    sparse(
+        &dir.join("clip-500m.mp4"),
+        b"\x00\x00\x00\x18ftypmp42",
+        500 * MIB,
+    );
+}
+
+/// What a parse of the [`huge_attachments`] must come to: the text of each
+/// text file's start, nothing of the video, and no more read (Linux) or
+/// held than the two text files' first MiB and change.
+fn check_huge_attachments(
+    platform: &str,
+    (export, read, held): (
+        Result<ah_history_adapters::exports::ParsedExport, AdapterError>,
+        Option<u64>,
+        isize,
+    ),
+) {
+    let bound = ah_history_adapters::attachments::MAX_ATTACHMENT_BYTES as u64;
+    if let Some(read) = read {
+        assert!(
+            read <= 2 * bound + 64 * 1024,
+            "{platform}: {read} bytes read; at most the first {bound} of each text file and the export"
+        );
+    }
+    assert!(
+        held <= 8 * 1024 * 1024,
+        "{platform}: {held} bytes held at once; the attachments must not be read whole"
+    );
+    let export = export.unwrap_or_else(|error| panic!("{platform}: {error}"));
+    let attachments: Vec<_> = export
+        .conversations
+        .iter()
+        .flat_map(|conversation| &conversation.messages)
+        .flat_map(|message| &message.attachments)
+        .map(|attachment| {
+            (
+                attachment.name.as_str(),
+                attachment.extracted_text.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attachments,
+        [
+            ("log-600m.txt", Some("heron log: kestrel at dawn")),
+            ("notes-500m.txt", Some("notes: heron feed")),
+            ("clip-500m.mp4", None),
+        ],
+        "{platform}: the text of each text file's first MiB, nothing of the video"
+    );
+}
+
+/// An attachment is read for its text only when its name or type says it
+/// is text, and then only up to its bound (SDS9: "at most 1 MiB read and 64
+/// KiB kept", `specs/Sensitive-Data-Sources.md`): a 600 MiB text file still
+/// gives the text of its start, a 500 MiB one is not read whole, and a 500
+/// MiB video is not read at all, in a Telegram and a WhatsApp export. The
+/// bytes read (Linux) and the memory the parse held stay within a few MiB.
+/// The files are sparse, so the test writes almost nothing.
+#[test]
+fn a_huge_attachment_is_read_only_up_to_its_bound() {
+    let telegram = tempfile::tempdir().expect("telegram");
+    huge_attachments(&telegram.path().join("files"));
+    let message = |id: u32, name: &str, media: &str| {
+        serde_json::json!({
+            "id": id, "type": "message", "date": "2026-10-20T08:01:00",
+            "date_unixtime": (1_792_483_260 + id).to_string(), "from": "Fixture Bea",
+            "from_id": "user2002", "text": "attached", "file": format!("files/{name}"),
+            "file_name": name, "mime_type": media
+        })
+    };
+    let document = serde_json::json!({
+        "name": "Fixture Bea", "type": "personal_chat", "id": 2002,
+        "messages": [
+            message(1, "log-600m.txt", "text/plain"),
+            message(2, "notes-500m.txt", "text/plain"),
+            message(3, "clip-500m.mp4", "video/mp4"),
+        ]
+    });
+    write(&telegram.path().join("result.json"), &document.to_string());
+    check_huge_attachments(
+        "telegram",
+        meter::measure(|| TelegramExport.parse(telegram.path(), &account("telegram"), &[])),
+    );
+
+    let whatsapp = tempfile::tempdir().expect("whatsapp");
+    huge_attachments(whatsapp.path());
+    write(
+        &whatsapp.path().join("WhatsApp Chat with Fixture Bea.txt"),
+        "20/10/2026, 08:01 - Fixture Bea: log-600m.txt (file attached)\n\
+         20/10/2026, 08:02 - Fixture Bea: notes-500m.txt (file attached)\n\
+         20/10/2026, 08:03 - Fixture Bea: clip-500m.mp4 (file attached)\n",
+    );
+    check_huge_attachments(
+        "whatsapp",
+        meter::measure(|| WhatsappExport.parse(whatsapp.path(), &account("whatsapp"), &[])),
+    );
 }

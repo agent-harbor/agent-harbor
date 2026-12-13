@@ -24,7 +24,12 @@ use ah_history_adapters::apple_messages::{
     AppleMessagesAdapter, HelperCommand, StorePage, read_store_page,
 };
 use ah_local_db::history::{HistoryAdapter as _, sync_adapter};
-use support::{StoreFixture, find, partition, transcripts};
+use support::{StoreFixture, find, meter, partition, sparse, transcripts};
+
+/// Every allocation of this binary is counted per thread, so a test can read
+/// what a synchronous read held ([`meter::measure`]).
+#[global_allocator]
+static METER: meter::Meter = meter::Meter;
 
 /// Seconds from 2001-01-01 to 2026-10-20T08:00:00Z.
 const APPLE_DAY: i64 = 1_792_483_200 - 978_307_200;
@@ -240,4 +245,49 @@ async fn the_daemon_runs_the_reader_as_a_helper() {
         );
     }
     let _: StorePage = page;
+}
+
+/// An attachment's text comes from its first MiB, however large the file
+/// (SDS9: "at most 1 MiB read and 64 KiB kept"): a 600 MiB text file inside
+/// `Attachments` gives the text of its start, and the rest of it is never
+/// read (Linux) nor held. The file is sparse, so the test writes almost
+/// nothing.
+#[test]
+fn a_huge_attachment_is_read_only_up_to_its_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = chat_db(dir.path());
+    let huge = dir.path().join("Attachments/cd/log-600m.txt");
+    sparse(&huge, b"heron log: kestrel at dawn\n", 600 * 1024 * 1024);
+    let store = rusqlite::Connection::open(&db).expect("open");
+    store
+        .execute(
+            "INSERT INTO attachment VALUES (3, ?1, 'text/plain', 'log-600m.txt')",
+            [huge.to_string_lossy()],
+        )
+        .expect("attachment");
+    store
+        .execute("INSERT INTO message_attachment_join VALUES (1, 3)", [])
+        .expect("join");
+    drop(store);
+    let (page, read, held) = meter::measure(|| read_store_page(&db, 0, 10));
+    let page = page.expect("page");
+    let attachment = &page.messages[0].attachments[0];
+    assert_eq!(attachment.name, "log-600m.txt");
+    assert_eq!(
+        attachment.text.as_deref(),
+        Some("heron log: kestrel at dawn"),
+        "the text of the file's first MiB"
+    );
+    let bound = ah_history_adapters::attachments::MAX_ATTACHMENT_BYTES as u64;
+    if let Some(read) = read {
+        // The store itself is read too: a few pages.
+        assert!(
+            read <= 2 * bound,
+            "{read} bytes read; at most the first {bound} of the attachment and the store"
+        );
+    }
+    assert!(
+        held <= 16 * 1024 * 1024,
+        "{held} bytes held at once; the attachment must not be read whole"
+    );
 }

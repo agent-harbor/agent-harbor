@@ -20,7 +20,9 @@
 //!
 //! **Bounds.** No file larger than [`MAX_EXPORT_FILE_BYTES`] is read, and an
 //! export of more than [`MAX_EXPORT_FILES`] files is refused, so a planted or
-//! runaway directory cannot exhaust the daemon.
+//! runaway directory cannot exhaust the daemon. An attachment is read only
+//! when its name or type says it is text, and then only its first
+//! [`MAX_ATTACHMENT_BYTES`] ([`read_export_attachment`]).
 
 pub mod discord;
 pub mod slack;
@@ -34,8 +36,9 @@ use ah_domain_types::conversation::{ConversationTranscript, MESSAGES_SOURCE};
 use ah_local_db::history::{AdapterPage, HistoryAdapter, SyncAccount};
 use serde::{Deserialize, Serialize};
 
+use crate::attachments::MAX_ATTACHMENT_BYTES;
 use crate::error::AdapterError;
-use crate::model::{decode_position, encode_position};
+use crate::model::{decode_position, encode_position, read_prefix};
 
 /// The largest export file read (512 MiB).
 pub const MAX_EXPORT_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -94,6 +97,39 @@ fn ensure_inside(platform: &'static str, root: &Path, path: &Path) -> Result<(),
     }
 }
 
+/// Open a file of the export at `root`: a regular file inside the export.
+/// Returns the open file and its length when it was opened.
+///
+/// # Errors
+///
+/// [`AdapterError::Io`] when it cannot be opened or is not a regular file
+/// inside the export.
+fn open_export_file(
+    platform: &'static str,
+    root: &Path,
+    path: &Path,
+) -> Result<(std::fs::File, u64), AdapterError> {
+    let io = |detail: String| AdapterError::Io { platform, detail };
+    // A file of an export is a regular file inside it: a symbolic link
+    // planted in the export could make the daemon read a file of someone
+    // else's choosing into the history.
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| io(format!("{}: {error}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(io(format!("{} is not a regular file", path.display())));
+    }
+    ensure_inside(platform, root, path)?;
+    let file =
+        std::fs::File::open(path).map_err(|error| io(format!("{}: {error}", path.display())))?;
+    // What is read is the file opened, so its own metadata decides, not
+    // the path's a moment before.
+    let opened = file.metadata().map_err(|error| io(format!("{}: {error}", path.display())))?;
+    if !opened.is_file() {
+        return Err(io(format!("{} is not a regular file", path.display())));
+    }
+    Ok((file, opened.len()))
+}
+
 /// Read a file of the export at `root`, bounded.
 ///
 /// # Errors
@@ -105,23 +141,61 @@ pub fn read_export_file(
     root: &Path,
     path: &Path,
 ) -> Result<Vec<u8>, AdapterError> {
+    use std::io::Read as _;
     let io = |detail: String| AdapterError::Io { platform, detail };
-    // A file of an export is a regular file inside it: a symbolic link
-    // planted in the export could make the daemon read a file of someone
-    // else's choosing into the history.
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| io(format!("{}: {error}", path.display())))?;
-    if !metadata.is_file() {
-        return Err(io(format!("{} is not a regular file", path.display())));
-    }
-    ensure_inside(platform, root, path)?;
-    if metadata.len() > MAX_EXPORT_FILE_BYTES {
+    let (mut file, length) = open_export_file(platform, root, path)?;
+    if length > MAX_EXPORT_FILE_BYTES {
         return Err(io(format!(
             "{} is larger than {MAX_EXPORT_FILE_BYTES} bytes",
             path.display()
         )));
     }
-    std::fs::read(path).map_err(|error| io(format!("{}: {error}", path.display())))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| io(format!("{}: {error}", path.display())))?;
+    Ok(bytes)
+}
+
+/// The start of an attachment file of the export at `root`: its first
+/// [`MAX_ATTACHMENT_BYTES`] bytes at most, whatever its size.
+///
+/// An attachment is read only for its text, which is decided and extracted
+/// from that prefix ("at most 1 MiB read and 64 KiB kept",
+/// `specs/Sensitive-Data-Sources.md` § "History adapters as implemented
+/// (SDS9)"), so the rest of the file is never read: an attachment of
+/// hundreds of MiB costs the daemon one MiB, and the 512 MiB bound of the
+/// export's own files ([`MAX_EXPORT_FILE_BYTES`]) does not apply to it.
+///
+/// # Errors
+///
+/// [`AdapterError::Io`] when it cannot be read or is not a regular file
+/// inside the export.
+pub fn read_export_attachment(
+    platform: &'static str,
+    root: &Path,
+    path: &Path,
+) -> Result<Vec<u8>, AdapterError> {
+    read_export_prefix(platform, root, path, MAX_ATTACHMENT_BYTES as u64)
+}
+
+/// The first `cap` bytes at most of a file of the export at `root`; the rest
+/// of the file is never read.
+///
+/// # Errors
+///
+/// [`AdapterError::Io`] when it cannot be read or is not a regular file
+/// inside the export.
+pub fn read_export_prefix(
+    platform: &'static str,
+    root: &Path,
+    path: &Path,
+    cap: u64,
+) -> Result<Vec<u8>, AdapterError> {
+    let (file, length) = open_export_file(platform, root, path)?;
+    read_prefix(file, cap, length).map_err(|error| AdapterError::Io {
+        platform,
+        detail: format!("{}: {error}", path.display()),
+    })
 }
 
 /// Read a JSON file of the export at `root`.

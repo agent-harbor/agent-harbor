@@ -26,7 +26,8 @@
 //! the message they target; their removals, 3000–3005, subtract), and its
 //! attachments, read for their text only when the file lies inside the
 //! store's own `Attachments` directory and is a regular file, so a planted
-//! row cannot make the helper read a file elsewhere.
+//! row cannot make the helper read a file elsewhere, and then only its first
+//! MiB, however large the file.
 //!
 //! **Platform.** The store exists on macOS only, and reading it needs the
 //! daemon's process to have Full Disk Access; the reader itself is portable
@@ -50,6 +51,7 @@ use crate::attachments::{MAX_ATTACHMENT_BYTES, attachment, extract_text, is_text
 use crate::error::{AdapterError, scrub};
 use crate::model::{
     ConversationHead, DraftMessage, assemble, by_day, decode_position, encode_position, instant_of,
+    read_prefix,
 };
 
 /// The platform name.
@@ -361,8 +363,14 @@ pub fn read_store_page(
     })
 }
 
-/// An attachment's bytes, when `filename` (as the store records it, often
+/// The start of an attachment, its first [`MAX_ATTACHMENT_BYTES`] bytes at
+/// most, when `filename` (as the store records it, often
 /// `~/Library/Messages/Attachments/…`) is a regular file inside `root`.
+///
+/// The text is decided and extracted from that prefix (SDS9: "at most 1 MiB
+/// read"), so the rest of the file is never read: the read itself is
+/// bounded, not a size checked before it, which the file could outgrow
+/// before the read.
 fn read_attachment(root: &Path, filename: &str) -> Option<Vec<u8>> {
     let home_relative = filename.strip_prefix("~/");
     let path = match (home_relative, std::env::var_os("HOME")) {
@@ -371,14 +379,20 @@ fn read_attachment(root: &Path, filename: &str) -> Option<Vec<u8>> {
     };
     let root = std::fs::canonicalize(root).ok()?;
     let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+    if !metadata.is_file() {
         return None;
     }
     let resolved = std::fs::canonicalize(&path).ok()?;
     if !resolved.starts_with(&root) {
         return None;
     }
-    std::fs::read(resolved).ok()
+    let file = std::fs::File::open(resolved).ok()?;
+    // What is read is the file opened, so its own metadata decides.
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() {
+        return None;
+    }
+    read_prefix(file, MAX_ATTACHMENT_BYTES as u64, opened.len()).ok()
 }
 
 /// The helper program and the arguments before `--path`.

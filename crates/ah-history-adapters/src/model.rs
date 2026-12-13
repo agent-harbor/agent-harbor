@@ -246,6 +246,29 @@ pub fn bounded(text: &str, max: usize) -> String {
     out
 }
 
+/// At most `cap` bytes from the start of `reader`, and never a byte more
+/// read: the bytes counterpart of [`bounded`].
+///
+/// [`Read::take`](std::io::Read::take) bounds the read itself. A length
+/// learned before it (a file's metadata, which the file can outgrow between
+/// that check and the read) only sizes the buffer (`size_hint`); it is never
+/// trusted as the bound. A caller that must refuse a longer input asks for
+/// one byte more than it accepts and refuses when that byte arrives.
+///
+/// # Errors
+///
+/// The reader's.
+pub fn read_prefix(
+    reader: impl std::io::Read,
+    cap: u64,
+    size_hint: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::with_capacity(usize::try_from(size_hint.min(cap)).unwrap_or(0));
+    reader.take(cap).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

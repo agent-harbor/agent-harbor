@@ -5,7 +5,9 @@
 //! (<https://faq.whatsapp.com/1180414079177245>): one `.txt` per chat (named
 //! `WhatsApp Chat with <name>.txt`, or `_chat.txt` inside a folder named
 //! after the chat), with or without the media beside it. `path` names such a
-//! file, or a directory holding them (and folders of them).
+//! file, or a directory holding them (and folders of them). A `.txt` file in
+//! such a directory is a chat only when its start holds a message header:
+//! the text files attached to a chat lie beside it under the same extension.
 //!
 //! The two layouts the apps write are read:
 //!
@@ -19,7 +21,8 @@
 //! first otherwise. The times carry no zone and are read as UTC. A line
 //! without `Name: ` is a system message (`bot`). An attached file
 //! (`<attached: …>`, `… (file attached)`) is named, and read for its text when
-//! it is beside the chat file.
+//! it is beside the chat file and its name says it is text, and then only
+//! its first MiB ([`read_export_attachment`]).
 //!
 //! An export carries no ids: a message's id is a stable hash of its time,
 //! author and text, so a later export of the same chat merges with the
@@ -32,8 +35,11 @@ use ah_domain_types::conversation::{ConversationUnit, HistoryAuthorRole, MESSAGE
 use ah_local_db::history::SyncAccount;
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 
-use super::{ExportParser, ParsedExport, is_self, list_dir, read_export_file};
-use crate::attachments::{attachment, extract_text};
+use super::{
+    ExportParser, ParsedExport, is_self, list_dir, read_export_attachment, read_export_file,
+    read_export_prefix,
+};
+use crate::attachments::{attachment, extract_text, is_text};
 use crate::error::AdapterError;
 use crate::model::{ConversationHead, DraftMessage, assemble, by_day};
 
@@ -158,7 +164,24 @@ fn export_root(path: &Path) -> PathBuf {
     }
 }
 
-/// The chat files at `path`, inside `root`.
+/// How much of a `.txt` file found in an export's directories is read to
+/// tell a chat from a text file attached to one.
+const CHAT_SNIFF_BYTES: u64 = 8 * 1024;
+
+/// Whether the `.txt` file at `path` is an exported chat rather than a text
+/// file attached to one, which the export keeps beside it under the same
+/// extension: a chat starts with a message header, so a line of its first
+/// [`CHAT_SNIFF_BYTES`] is one. Only that much is read, so an attachment of
+/// any size is never read whole to find out (it is read for its text, up to
+/// its own bound, by the message that attaches it).
+fn is_chat(root: &Path, path: &Path) -> Result<bool, AdapterError> {
+    let start = read_export_prefix(PLATFORM, root, path, CHAT_SNIFF_BYTES)?;
+    Ok(String::from_utf8_lossy(&start).lines().any(|line| header(line).is_some()))
+}
+
+/// The chat files at `path`, inside `root`: `path` itself when it names a
+/// file, else the `.txt` files in it and in its folders (which may also be
+/// text attachments; see [`is_chat`]).
 fn chat_files(root: &Path, path: &Path) -> Result<Vec<PathBuf>, AdapterError> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
@@ -202,10 +225,16 @@ impl ExportParser for WhatsappExport {
                 format!("{} holds no exported chat (.txt)", path.display()),
             ));
         }
+        let named = path.is_file();
         let mut read = Vec::new();
         let mut conversations = Vec::new();
         for file in &files {
             read.push(file.clone());
+            // A `.txt` found in a directory may be a text attachment: only a
+            // chat is read whole (a file the account names is its chat).
+            if !named && !is_chat(&root, file)? {
+                continue;
+            }
             let bytes = read_export_file(PLATFORM, &root, file)?;
             let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
             // Messages: (header, continuation lines).
@@ -252,12 +281,15 @@ impl ExportParser for WhatsappExport {
                 let mut body = body;
                 if let Some(name) = attached_file(&body) {
                     let beside = dir.join(&name);
-                    let text = (!name.contains(['/', '\\']))
+                    // Its name decides whether it is text before a byte of
+                    // it is read, and a text file is read only up to the
+                    // attachment bound.
+                    let text = (!name.contains(['/', '\\']) && is_text(&name, None))
                         .then_some(&beside)
                         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
                         .and_then(|p| {
                             read.push(p.clone());
-                            read_export_file(PLATFORM, &root, p).ok()
+                            read_export_attachment(PLATFORM, &root, p).ok()
                         })
                         .and_then(|bytes| extract_text(&name, None, &bytes));
                     attachments.push(attachment(&name, None, None, text));
