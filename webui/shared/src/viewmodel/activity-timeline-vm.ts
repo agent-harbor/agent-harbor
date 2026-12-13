@@ -59,6 +59,8 @@
  * @see viewmodel/activity-card-vm.ts for ActivityCardVM (full card)
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -1236,7 +1238,7 @@ export class ActivityTimelineVM {
 
   /** Get the breadcrumb trail for sub-agent navigation */
   get subAgentBreadcrumbs(): string[] {
-    return ['Top-level Agent', ...this._subAgentStack];
+    return [format(t`Top-level Agent`), ...this._subAgentStack];
   }
 
   /** Drill into a sub-agent's activity */
@@ -1269,18 +1271,47 @@ export class ActivityTimelineVM {
   get timelineSummary(): string {
     const parts: string[] = [];
 
-    parts.push(`${this._cards.length} card${this._cards.length === 1 ? '' : 's'}`);
+    const count = this._cards.length;
+    // `cards` is the count as a string, so 1,000 cards or more keep their English digits
+    // ungrouped; `count` only selects the plural form.
+    const cards = String(count);
+    parts.push(
+      format(
+        tn(
+          '{$cards} card',
+          '{$cards} cards',
+          { count, cards },
+          {
+            comment: 'cards: the number of activity cards in the timeline (count selects the form)',
+          },
+        ),
+      ),
+    );
 
     if (this._isAutoFollowing) {
-      parts.push('auto-following');
+      parts.push(format(t`auto-following`));
     }
 
     if (this._forkPosition !== null) {
-      parts.push(`forked at ${this._forkPosition}`);
+      const position = String(this._forkPosition);
+      parts.push(
+        format(
+          t({
+            comment: 'position: the 0-based index of the card the timeline forks at',
+          })`forked at ${position}`,
+        ),
+      );
     }
 
     if (this._searchState) {
-      parts.push(`searching "${this._searchState.query}"`);
+      const query = this._searchState.query;
+      parts.push(
+        format(
+          t({
+            comment: 'query: the text the user searches the timeline for',
+          })`searching "${query}"`,
+        ),
+      );
     }
 
     return parts.join(' | ');

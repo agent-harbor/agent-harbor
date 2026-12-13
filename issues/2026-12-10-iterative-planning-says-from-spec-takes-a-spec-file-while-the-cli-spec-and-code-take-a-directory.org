@@ -1,0 +1,48 @@
+#+TITLE: Iterative-Planning.md says =--from-spec= takes one specification document, while the CLI spec and the code take a directory
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Iterative-Planning.md= (§ Flags), =crates/ah-cli/src/plan.rs= (=PlanNewArgs::from_spec=), =ah-lib/loops/rigid/plan.ts=
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =PlanNewArgs::from_spec= is "Input directory with specs" with =value_name = "DIR"=
+  (crates/ah-cli/src/plan.rs:144-146@0abed1535a). The loop reads it with
+  =readContextDir(fromSpec)= (ah-lib/loops/rigid/plan.ts:394@0abed1535a), and
+  =enforcePlanGate= (:387) applies the spec-suite completeness gate to it.
+
+* Expected
+
+  - specs/Iterative-Planning.md:75@0abed1535a (§ Flags): "=--from-spec PATH= ... Treat
+    the given specification document as the primary planning source. The planner derives
+    the milestone file from this document plus its discovery findings."
+  - specs/CLI/ai-workflow.md:567@0abed1535a: "=--from-spec <DIR>= Directory containing
+    spec files", with examples passing directories (:552, :614, :618).
+
+  Proposed: align Iterative-Planning.md with the CLI spec (a directory), or accept a
+  single file in both.
+
+* Evidence
+
+  Spec and code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. The two specs disagree, so which statement governs comes first. If
+  Iterative-Planning.md's single file governs: a CLI test in crates/ah-cli/tests that runs
+  =ah plan --from-spec specs/Foo.md "x"= with a single file and asserts that the plan is
+  built from that document; today =readContextDir= is given a file path. Control: the same
+  run with =--from-spec specs/= (a directory) works today. If the CLI spec's directory
+  governs, no test is needed: by reading, the cited line Iterative-Planning.md:75 at
+  0abed1535a says PATH is one document; expected: it says a directory, as
+  specs/CLI/ai-workflow.md:567 does.

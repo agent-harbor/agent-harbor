@@ -58,7 +58,7 @@
 //! constrained to be **>= `reattach_window`** (§6) so the reaper can never
 //! destroy an executor the presence subsystem still considers reattachable.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -206,6 +206,10 @@ pub struct RestoreRunbookReport {
     /// Orchestrators whose inventory returned "state unknown" (exit 47) — the
     /// runbook cannot complete while any account is un-inventoried.
     pub deferred_orchestrators: Vec<String>,
+    /// Why each of [`Self::deferred_orchestrators`] was deferred, by
+    /// orchestrator: the adapter's or the lease store's error (M20 records it
+    /// on the restore barrier's row, where `status` shows it).
+    pub deferral_reasons: BTreeMap<String, String>,
     /// Every tagged-but-unleased resource and its disposition.
     pub findings: Vec<RestoreFinding>,
     /// Leases reconstructed (adopted) from proven ownership this pass.
@@ -342,9 +346,32 @@ impl ReconcileMetrics {
     }
 }
 
+/// The horizon a `latest` restore compares creation times with: no resource
+/// is newer than it (M20).
+const LATEST_HORIZON: &str = "9999-12-31T23:59:59Z";
+
+/// The singleton job the periodic reconciler runs under (FHA-M8 G5).
+pub const RECONCILER_JOB: &str = "reconciler";
+
+/// What a fenced pass checks its term against ([`Reconciler::with_fence`]).
+struct ReconcileFence {
+    job: &'static str,
+    leases: ah_local_db::SingletonLeaseStore,
+    node_id: String,
+}
+
 /// Summary of one reconcile pass (for logs/tests).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
+    /// The pass stopped because this replica no longer held its singleton
+    /// lease at the term it started with (FHA-M8 G5): the effects listed here
+    /// were taken under that term, the rest are the new holder's. The fence is
+    /// check-then-act ([`Reconciler::reconcile_once_as`]): the last effect
+    /// listed may have completed after the lease moved.
+    pub fenced_out: bool,
+    /// M20: the durable restore barrier was closed, so the pass reconciled the
+    /// restore (or stopped) and took no destructive effect.
+    pub restore_barrier_closed: bool,
     /// Orchestrators whose inventory returned "state unknown" (exit `47`):
     /// destructive action was deferred for them.
     pub deferred_orchestrators: Vec<String>,
@@ -396,6 +423,10 @@ pub struct Reconciler {
     liveness: Arc<dyn SessionLiveness>,
     config: ReconcileConfig,
     metrics: Arc<ReconcileMetrics>,
+    /// FHA-M8 (G5): the singleton job whose lease the pass runs under, the
+    /// lease store and this replica's node id its effects are fenced with
+    /// ([`Self::reconcile_once_as`]); `None` on a single node.
+    fence: Option<ReconcileFence>,
 }
 
 impl Reconciler {
@@ -413,6 +444,172 @@ impl Reconciler {
             liveness,
             config,
             metrics: Arc::new(ReconcileMetrics::default()),
+            fence: None,
+        }
+    }
+
+    /// Fence every effect of a pass on the term this replica holds singleton
+    /// `job`'s lease at (FHA-AREQ8, FHA-M8 G5): see
+    /// [`Self::reconcile_once_as`]. The periodic reconciler runs under
+    /// [`RECONCILER_JOB`]; crash recovery's reconcile under its own job.
+    pub fn with_fence(
+        mut self,
+        job: &'static str,
+        leases: ah_local_db::SingletonLeaseStore,
+        node_id: String,
+    ) -> Self {
+        self.fence = Some(ReconcileFence {
+            job,
+            leases,
+            node_id,
+        });
+        self
+    }
+
+    /// M20: while the durable restore barrier is closed, a pass runs the
+    /// restore runbook's steps 2-4 instead of reconciling destructively: it
+    /// inventories every account, records each one's progress in the barrier
+    /// row, and marks the restore reconciled once every account is
+    /// inventoried (`specs/Durable-Execution-State-and-HA.md` § 3, "The
+    /// barrier row and its lifecycle"). It deletes and stops nothing.
+    async fn reconcile_under_barrier(&self, report: &mut ReconcileReport) {
+        report.restore_barrier_closed = true;
+        let barrier = ah_local_db::RestoreBarrierStore::new(&self.pool);
+        let closed = match barrier.closed().await {
+            Ok(closed) => closed,
+            Err(error) => {
+                warn!(%error, "M20: reading the restore barrier failed; nothing destructive this pass");
+                return;
+            }
+        };
+        // The earliest restored horizon governs; `latest` (every archived
+        // change replayed) makes no resource newer than the horizon.
+        let horizon = closed
+            .iter()
+            .map(|row| {
+                if row.restored_horizon == "latest" {
+                    LATEST_HORIZON.to_string()
+                } else {
+                    row.restored_horizon.clone()
+                }
+            })
+            .min()
+            .unwrap_or_else(|| LATEST_HORIZON.to_string());
+        info!(
+            restores = closed.len(),
+            horizon = %horizon,
+            "M20: the restore barrier is closed; reconciling the restore, deleting nothing"
+        );
+        let runbook = self.run_restore_runbook_with(&RestoreMode::new(horizon)).await;
+        let accounts: Vec<String> = self.orchestrators.keys().cloned().collect();
+        let restore_ids: Vec<&str> = closed.iter().map(|row| row.restore_id.as_str()).collect();
+        for account in &accounts {
+            let outcome = if runbook.deferred_orchestrators.contains(account) {
+                let reason = runbook
+                    .deferral_reasons
+                    .get(account)
+                    .map_or("inventory deferred", String::as_str);
+                // Every pass, so the hub's log shows what holds the restore.
+                warn!(
+                    account,
+                    reason,
+                    restores = ?restore_ids,
+                    "M20: an account could not be inventoried; the restore stays unreconciled \
+                     until it is, or until an operator who knows the deployment has nothing \
+                     there excludes it (`ah server restore-barrier exclude --restore-id <id> \
+                     --account <account> --operator <name>`)"
+                );
+                ah_local_db::restore_barriers::InventoryOutcome::Deferred { reason }
+            } else {
+                ah_local_db::restore_barriers::InventoryOutcome::Inventoried
+            };
+            if let Err(error) = barrier.record_inventory(account, outcome).await {
+                warn!(account, %error, "M20: recording a restore's inventory progress failed");
+            }
+        }
+        match barrier.mark_reconciled(&accounts).await {
+            Ok(marked) if !marked.is_empty() => info!(
+                restores = ?marked,
+                "M20: every account is inventoried; the restore awaits the operator's approval"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(%error, "M20: marking a restore reconciled failed"),
+        }
+        report.deferred_orchestrators = runbook.deferred_orchestrators;
+    }
+
+    /// Whether the pass must stop before its next effect: its singleton term
+    /// was superseded ([`Self::fenced_out`]), or the restore barrier closed
+    /// mid-pass (M20). Records which in `report`. A barrier that cannot be
+    /// read counts as closed.
+    async fn stop_before_effect(
+        &self,
+        term: Option<ah_local_db::LeaseTerm>,
+        report: &mut ReconcileReport,
+    ) -> bool {
+        if self.fenced_out(term).await {
+            report.fenced_out = true;
+            return true;
+        }
+        let closed = ah_local_db::RestoreBarrierStore::new(&self.pool)
+            .is_closed()
+            .await
+            .unwrap_or_else(|error| {
+                warn!(%error, "M20: reading the restore barrier failed; stopping this pass");
+                true
+            });
+        if closed {
+            report.restore_barrier_closed = true;
+        }
+        closed
+    }
+
+    /// Whether the pass must stop because this replica no longer holds the
+    /// reconciler's lease at `term`: a peer took the job over, or this holder
+    /// stalled past its deadline. Checked in the database
+    /// (`SingletonLeaseStore::begin_fenced`) before each effect, so an effect
+    /// is taken only under a current term. A cloud call cannot join that
+    /// transaction; it is idempotent and reconciled (§ "Fencing external side
+    /// effects"), and a stale holder stops before its next one. A failed check
+    /// counts as lost: the holder cannot prove its term.
+    ///
+    /// This is check-then-act, not G5's in-transaction fence: the check's
+    /// transaction is rolled back before the effect, and a VM or resource
+    /// delete cannot share a database transaction. A pass can therefore still
+    /// finish the one effect it began before its lease moved; that window is
+    /// bounded by one effect's duration, and the M3 reapers stay idempotent
+    /// across replicas so a second holder repeating it does no harm.
+    async fn fenced_out(&self, term: Option<ah_local_db::LeaseTerm>) -> bool {
+        let (Some(fence), Some(term)) = (&self.fence, term) else {
+            return false;
+        };
+        let token = ah_local_db::FencingToken {
+            job: fence.job.to_string(),
+            node_id: fence.node_id.clone(),
+            term,
+        };
+        match fence.leases.begin_fenced(&token).await {
+            Ok(Some(tx)) => {
+                // Only the check: nothing to write, so release the row lock.
+                if let Err(error) = tx.rollback().await {
+                    warn!(%error, "M3: releasing the reconciler's fence check failed");
+                }
+                false
+            }
+            Ok(None) => {
+                warn!(
+                    job = fence.job,
+                    node_id = %fence.node_id,
+                    term = term.0,
+                    "M3: the reconcile's singleton lease moved to a peer or expired; stopping \
+                     this pass"
+                );
+                true
+            }
+            Err(error) => {
+                warn!(%error, "M3: the reconciler's fence check failed; stopping this pass");
+                true
+            }
         }
     }
 
@@ -498,17 +695,23 @@ impl Reconciler {
     /// alerts (reusing the §3 quarantine path) and NEVER deletes — even past
     /// the normal threshold — so a restore can never reap live cloud work.
     pub async fn run_restore_runbook(&self) -> RestoreRunbookReport {
-        let mut report = RestoreRunbookReport::default();
-
         let restore = match &self.config.restore {
             Some(r) => r.clone(),
             None => {
                 warn!(
                     "M8d: run_restore_runbook called without restore mode active; refusing to run"
                 );
-                return report;
+                return RestoreRunbookReport::default();
             }
         };
+        self.run_restore_runbook_with(&restore).await
+    }
+
+    /// [`Self::run_restore_runbook`] under `restore`: the durable restore
+    /// barrier's reconciliation runs it with the barrier's horizon (M20).
+    async fn run_restore_runbook_with(&self, restore: &RestoreMode) -> RestoreRunbookReport {
+        let mut report = RestoreRunbookReport::default();
+        let restore = restore.clone();
 
         info!(
             db_horizon = %restore.db_horizon,
@@ -534,6 +737,9 @@ impl Reconciler {
                         error = %e,
                         "M8d: restore-runbook inventory failed; cannot complete reconciliation while an account is un-inventoried"
                     );
+                    report
+                        .deferral_reasons
+                        .insert(orchestrator_id.clone(), format!("inventory failed: {e}"));
                     report.deferred_orchestrators.push(orchestrator_id.clone());
                     all_inventoried = false;
                     continue;
@@ -545,6 +751,9 @@ impl Reconciler {
                 Ok(l) => l,
                 Err(e) => {
                     warn!(orchestrator = %orchestrator_id, error = %e, "M8d: restore-runbook lease list failed");
+                    report
+                        .deferral_reasons
+                        .insert(orchestrator_id.clone(), format!("lease list failed: {e}"));
                     report.deferred_orchestrators.push(orchestrator_id.clone());
                     all_inventoried = false;
                     continue;
@@ -726,6 +935,21 @@ impl Reconciler {
 
     /// Run one full reconcile pass over every orchestrator.
     pub async fn reconcile_once(&self) -> ReconcileReport {
+        self.reconcile_once_as(None).await
+    }
+
+    /// [`Self::reconcile_once`] as the holder of the reconciler's singleton
+    /// lease at `term` (FHA-M8 G5). With a fence ([`Self::with_fence`]) and a
+    /// term, the pass checks the term before each of its effects (the deadline
+    /// enforcement, each lease it reconciles, each unknown resource, the
+    /// operation-ledger hygiene) and stops at the first check a peer's
+    /// takeover fails, leaving the rest to the new holder; the report says so
+    /// ([`ReconcileReport::fenced_out`]). The check is check-then-act (see
+    /// `Self::fenced_out`): an effect begun before the lease moved can still
+    /// complete, so every effect of the pass stays idempotent across
+    /// replicas. Every `db-claimed` caller passes `Some(term)`;
+    /// [`Self::reconcile_once`] (no term) is for a single node.
+    pub async fn reconcile_once_as(&self, term: Option<ah_local_db::LeaseTerm>) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         // A monotonic per-pass token so the quarantine store counts this as
         // exactly one distinct scan even across paginated/duplicate sightings.
@@ -743,6 +967,25 @@ impl Reconciler {
         let salvage_window = self.effective_salvage_window().await;
         report.salvage_window_secs = salvage_window.as_secs();
 
+        if self.fenced_out(term).await {
+            report.fenced_out = true;
+            return report;
+        }
+        // M20: a closed restore barrier turns the pass into the restore's
+        // reconciliation, which deletes and stops nothing. A barrier that
+        // cannot be read counts as closed.
+        match ah_local_db::RestoreBarrierStore::new(&self.pool).is_closed().await {
+            Ok(false) => {}
+            Ok(true) => {
+                self.reconcile_under_barrier(&mut report).await;
+                return report;
+            }
+            Err(error) => {
+                warn!(%error, "M20: reading the restore barrier failed; nothing destructive this pass");
+                report.restore_barrier_closed = true;
+                return report;
+            }
+        }
         // --- K2, decision D5: a session instance ends. Past its deadline a
         //     `session_instance` lease is torn down and its SVIDs revoked,
         //     before (and whatever) the inventory below finds. ---
@@ -909,6 +1152,9 @@ impl Reconciler {
                 if let Some(r) = resource {
                     matched_vm_ids.insert(r.vm_id.clone());
                 }
+                if self.stop_before_effect(term, &mut report).await {
+                    return report;
+                }
                 self.reconcile_lease(
                     adapter,
                     lease,
@@ -934,6 +1180,9 @@ impl Reconciler {
                 if is_known {
                     continue;
                 }
+                if self.stop_before_effect(term, &mut report).await {
+                    return report;
+                }
                 self.handle_unknown(
                     adapter,
                     orchestrator_id,
@@ -957,11 +1206,15 @@ impl Reconciler {
             //     orchestrator/shard. (Scoping by orchestrator rather than the
             //     active-lease set means a just-failed/terminated lease's op is
             //     still resolved this pass.) ---
+            if self.stop_before_effect(term, &mut report).await {
+                return report;
+            }
             self.resolve_uncertain_ops(orchestrator_id, &mut report).await;
         }
 
         self.metrics.set_leaked(total_leaked + total_quarantined);
         self.metrics.set_quarantined(total_quarantined);
+        self.forget_reaped_routes(&report).await;
         info!(
             reaped = report.reaped.len(),
             renewed = report.renewed.len(),
@@ -974,6 +1227,26 @@ impl Reconciler {
             "M3: reconcile pass complete"
         );
         report
+    }
+
+    /// FHA-M9 (G2): a session whose lease this pass reaped loses its executor
+    /// route row, so a route never outlives its session
+    /// (`specs/Durable-Execution-State-and-HA.md` § 4, "Route rows name a
+    /// session's executor"). Best effort: a row left behind names an executor
+    /// with no live gateway row, which is answered unreachable at once.
+    async fn forget_reaped_routes(&self, report: &ReconcileReport) {
+        let leases = LeaseStore::new(&self.pool);
+        let routes = ah_local_db::ExecutorSessionRouteStore::new(&self.pool);
+        for lease_id in &report.reaped {
+            let Ok(Some(lease)) = leases.get(lease_id).await else {
+                continue;
+            };
+            if let Some(session_id) = lease.session_id.as_deref() {
+                if let Err(error) = routes.delete(session_id).await {
+                    warn!(lease_id, session_id, %error, "M3: deleting a reaped session's route failed");
+                }
+            }
+        }
     }
 
     /// Executor-Enrollment §3.1.1, K2, decision D5: end every
@@ -1729,6 +2002,9 @@ async fn mark_stopping_if_needed(
 pub struct PresenceLiveness {
     registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
     deployment_mode: ah_rest_server::config::DeploymentMode,
+    /// With peer replicas on the database: the pool whose `executor_gateways`
+    /// rows say an executor is connected to a peer ([`Self::with_peers`]).
+    peer_leases: Option<AnyPool>,
 }
 
 impl PresenceLiveness {
@@ -1740,7 +2016,50 @@ impl PresenceLiveness {
         Arc::new(Self {
             registry,
             deployment_mode,
+            peer_leases: None,
         })
+    }
+
+    /// [`Self::new`] for one replica of several on one database (FHA-M9 G2):
+    /// an executor this replica's registry does not see is still live while
+    /// its own `executor_gateways` row, `(cell_id, executor_id, org_id)`, is
+    /// live in database time on any replica, so a reconciler never reaps an
+    /// executor connected to a peer. Another executor's row, even one of the
+    /// same organization, says nothing about it.
+    pub fn with_peers(
+        registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+        deployment_mode: ah_rest_server::config::DeploymentMode,
+        pool: AnyPool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            deployment_mode,
+            peer_leases: Some(pool),
+        })
+    }
+
+    /// Whether a peer replica holds the lease's executor connected: its own
+    /// gateway row is live. A failed read counts as live: a reaper that
+    /// cannot tell must not destroy a session a peer may be serving.
+    async fn connected_to_a_peer(&self, lease: &InstanceLease, executor_id: &str) -> bool {
+        let Some(pool) = &self.peer_leases else {
+            return false;
+        };
+        match ah_local_db::ExecutorGatewayStore::new(pool)
+            .lease_is_live(ah_local_db::DEFAULT_CELL_ID, executor_id, &lease.org_id)
+            .await
+        {
+            Ok(live) => live,
+            Err(error) => {
+                warn!(
+                    lease_id = %lease.lease_id,
+                    executor_id,
+                    %error,
+                    "M3: could not read the executor's gateway lease; counting it live"
+                );
+                true
+            }
+        }
     }
 }
 
@@ -1753,21 +2072,23 @@ impl SessionLiveness for PresenceLiveness {
         };
         // Only the lease's own organization's row (see the type's docs).
         let scope = PresenceScope::for_request(self.deployment_mode, &lease.org_id);
-        self.registry.snapshot_in(executor_id, &scope).await.is_some_and(|record| {
-            // The presence FSM declares an executor `Reaped` only after the
-            // canonical `reattach_window` elapses. The reconciler's
-            // EFFECTIVE salvage window is `>= reattach_window` and may be
-            // EXTENDED for a coordinated upgrade (§6), so the executor is
-            // salvageable while it re-heartbeated within that (possibly
-            // longer) window — even if the FSM has already ticked it to
-            // `Reaped` on the shorter reattach window. A re-heartbeat within
-            // the salvage window therefore wins, so an in-flight session
-            // rides through the upgrade bounce untouched.
-            let recently_seen = std::time::Instant::now()
-                .saturating_duration_since(record.state.last_heartbeat)
-                <= salvage_window;
-            !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
-        })
+        let seen_here =
+            self.registry.snapshot_in(executor_id, &scope).await.is_some_and(|record| {
+                // The presence FSM declares an executor `Reaped` only after the
+                // canonical `reattach_window` elapses. The reconciler's
+                // EFFECTIVE salvage window is `>= reattach_window` and may be
+                // EXTENDED for a coordinated upgrade (§6), so the executor is
+                // salvageable while it re-heartbeated within that (possibly
+                // longer) window — even if the FSM has already ticked it to
+                // `Reaped` on the shorter reattach window. A re-heartbeat within
+                // the salvage window therefore wins, so an in-flight session
+                // rides through the upgrade bounce untouched.
+                let recently_seen = std::time::Instant::now()
+                    .saturating_duration_since(record.state.last_heartbeat)
+                    <= salvage_window;
+                !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
+            });
+        seen_here || self.connected_to_a_peer(lease, executor_id).await
     }
 }
 
@@ -1796,6 +2117,7 @@ pub fn spawn_reconciler(
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
     sandbox_jobs: ah_rest_server::state::SandboxJobsSlot,
     max_session_lifetime: Duration,
+    gate: crate::daemon::replica::SingletonGate,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
     Box::pin(async move {
         let reattach_window = presence.cfg().reattach_window;
@@ -1837,8 +2159,13 @@ pub fn spawn_reconciler(
         )
         .await;
 
-        let presence_liveness =
-            PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
+        // FHA-M9 (G2): with peers on the database (a fenced gate), an
+        // executor connected to a peer is live while its own gateway row is.
+        let presence_liveness = if gate.fence().is_some() {
+            PresenceLiveness::with_peers(presence, deployment_mode, pool.clone())
+        } else {
+            PresenceLiveness::new(presence, deployment_mode)
+        } as Arc<dyn SessionLiveness>;
         // AH6: a sandbox-job lease is live exactly while the job ledger has its
         // job live (Direct-Sandbox-Launch.md § The `cloud-vm` substrate).
         let liveness =
@@ -1864,14 +2191,26 @@ pub fn spawn_reconciler(
                  lease has named them"
             );
         }
-        let reconciler = Arc::new(
-            Reconciler::new(pool, orchestrators, liveness, config)
-                .with_lease_gated_orchestrators(lease_gated),
-        );
+        let mut reconciler = Reconciler::new(pool, orchestrators, liveness, config)
+            .with_lease_gated_orchestrators(lease_gated);
+        // FHA-M8 (G5): with peers, every effect of a pass is fenced on the
+        // term this replica holds the reconciler's lease at; a single node
+        // needs no fence.
+        if let Some((leases, node_id)) = gate.fence() {
+            reconciler = reconciler.with_fence(gate.job(), leases, node_id);
+        }
+        let reconciler = Arc::new(reconciler);
         let metrics = reconciler.metrics();
 
         // --- Startup pass: runs BEFORE the daemon admits new launches. ---
-        let _ = reconciler.run_startup_pass().await;
+        // FHA-M8 (G5): with peers on the database only the replica holding
+        // the reconciler's singleton lease reconciles; a replica that does
+        // not hold it at start leaves the pass to the holder, and runs the
+        // periodic pass if it takes the lease over later.
+        if let Some(term) = gate.held() {
+            info!("M3: running reconciler startup pass before admitting new launches");
+            let _ = reconciler.reconcile_once_as(Some(term)).await;
+        }
 
         // --- Periodic pass. ---
         let periodic = reconciler.clone();
@@ -1882,6 +2221,9 @@ pub fn spawn_reconciler(
             ticker.tick().await;
             loop {
                 ticker.tick().await;
+                let Some(term) = gate.held() else {
+                    continue;
+                };
                 // M8 (§4): the reconciler is a CONTROL/SAFETY workload — it holds a
                 // permit from its OWN reserved `Reconciler` share, which is
                 // independent of the request path and the queue workers, so
@@ -1892,7 +2234,7 @@ pub fn spawn_reconciler(
                     Some(b) => b.acquire(ah_local_db::Workload::Reconciler).await.ok(),
                     None => None,
                 };
-                let _ = periodic.reconcile_once().await;
+                let _ = periodic.reconcile_once_as(Some(term)).await;
             }
         });
 

@@ -1,0 +1,72 @@
+#+TITLE: The normative core test plans bind the test process to a branch through adapters that route branches by path only, and call bind functions that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md=; =crates/agentharborfs-fuse-host/src/adapter.rs= (=handle_control_ioctl=); =crates/agentharborfs-winfsp-host/src/main.rs=; =crates/agentharborfs-core/src/vfs.rs=; =crates/agentharborfs-ffi/src/c_api.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md= (U3, U4, C1, I2, I3, I4 FSKit, S1, Representative Unit Tests) vs =AgentHarborFS-Core.md= (§ Branching and Branch Directory Model) and =AgentHarborFS.md= (§ Interpose; § Per-Process Mounting)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The KBP adapters refuse binding. The FUSE host answers =BranchBind=
+    with ENOTSUP: "BranchBind is not supported - use path-based access
+    /branches/<id>/..." (=crates/agentharborfs-fuse-host/src/adapter.rs:2416-2426@3ea0520f05=).
+    The WinFsp host refuses =BranchBind=/=BranchUnbind= too
+    (=crates/agentharborfs-winfsp-host/src/main.rs:3136=).
+  - The core has no =bind_process_to_branch(branch)=. It has
+    =bind_process_to_branch_for_interpose(branch_id)= and
+    =bind_process_to_branch_for_interpose_with_pid(branch_id, pid)=
+    (=crates/agentharborfs-core/src/vfs.rs:8199-8207=). The FFI has no
+    =af_bind_process_to_branch=. It has
+    =af_bind_process_to_branch_for_interpose= (=crates/agentharborfs-ffi/src/c_api.rs:1152=).
+
+  Severity: the "authoritative, step-by-step" test plans cannot be carried out
+  as written, and they contradict the branch model the other two specs define.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS-Core-Testing.md@3ea0520f05= presents
+    its plans as "the authoritative, step-by-step procedures" (=:59=):
+    - U3 step 4: "Call =bind_process_to_branch(branch)=" (=:83=);
+    - U4: "Bind current process to =b1= ... bind to =b2=" (=:91-92=);
+    - C1: "=af_bind_process_to_branch=" (=:130=);
+    - I2 (FUSE): "Issue =branch.bind(branch=<id>, pid=<self>)= ... after
+      unbinding and re-binding a fresh branch, =/x= should be absent"
+      (=:149-150=);
+    - I3 (WinFsp): "send ... =branch.create/bind=" (=:160=);
+    - I4 (FSKit): "XPC control messages for snapshot/branch/bind" (=:174=);
+    - S1: "Create branch =task-1= ... and bind current PID" (=:180=);
+    - the representative test: =core.bind_process_to_branch(b)= (=:278=).
+  - =AgentHarborFS.md:208=: "PID-based branch binding is only used in
+    interpose mode; FUSE/FSKit/WinFsp modes use path-prefix branch
+    resolution." =AgentHarborFS-Core.md:539-542=: "Legacy PID-based branch
+    binding (interpose mode only). In FUSE/FSKit/WinFsp modes, branch is
+    determined by path prefix, not PID". =Core.md:482-483=: "Branch
+    resolution uses path prefixes ..., not PID-based lookup."
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Spec side. Rewrite U3/U4/C1/I2/I3/I4/S1 in the branch-directory model
+    (operate on =/branches/<id>/...= or call the =_in_branch= API), and keep
+    PID binding only in the interpose plans. Rename the functions to the
+    ones that exist.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run I2 literally: on a FUSE mount, send =branch.bind= through
+  =<MOUNT>/.agentharborfs/control=. The reply is ENOTSUP. Compile the
+  spec's representative test: =bind_process_to_branch= does not exist.

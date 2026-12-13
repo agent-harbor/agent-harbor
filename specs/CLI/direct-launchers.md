@@ -527,11 +527,17 @@ Amp by `host_home_launch_composition_matrix`
 ### The session viewer
 
 A recorded launch with a terminal, and without `--non-interactive` or
-`--no-viewer`, shows the agent's own TUI inside the session viewer, with
-Agent Harbor's status bar at the bottom
-([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), which names
-the leader key that reaches Agent Harbor's commands at its left end
-(`Ctrl+6 then`). With
+`--no-viewer`, opens a **pinned window** of its session
+([TUI-PRD.md → Window Kinds](../TUI-PRD.md#window-kinds-pinned-and-manager),
+TWK-AREQ1..TWK-AREQ3): a title bar, the session's view, the right sidebar
+on demand and Agent Harbor's status bar at the bottom
+([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), with no
+sessions sidebar. Its view starts as the agent's own TUI (the session viewer;
+`--agent-ui-style ah` starts it on the Agent Harbor session column of
+[Agent-Activity-TUI-PRD.md](../Agent-Activity-TUI-PRD.md#the-session-column)),
+and the status bar's `TUI` and `LLM` buttons switch it at run time
+(SVSB-AREQ21). The status bar names the leader key that reaches Agent
+Harbor's commands at its left end (`Ctrl+6 then`). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
 
@@ -706,19 +712,33 @@ so its adapter gives a non-interactive launch a closed stdin. On a direct
 launch the agent's stdin is the recorder's pseudo-terminal, or with
 `--no-record` the caller's own stdin.
 
-A recorded launch whose own stdin is not a terminal gives that stdin to the
-agent itself, and still records the session. This serves a caller
-that feeds the agent a stream of questions, such as a warm one-shot session
-([One-Shot-LLM-Calls.md](../One-Shot-LLM-Calls.md), Warm sessions). The
-operator, 2026-12-09 (relayed by voice-mgr): "warm must be recorded". The
-agent's stdin is then the caller's pipe, not the pseudo-terminal: a
-pseudo-terminal would echo the input into the recording, apply line editing,
-and turn the caller's end-of-file into a control character. The agent's output
-still goes through the pseudo-terminal, so the recording, the viewer and the
-output watch are as on any launch. A launch with `--non-interactive` keeps its
-closed stdin
+A one-shot recorded launch whose own stdin is a pipe or a socket gives that
+stdin to the agent itself, and still records the session. This serves a
+caller that feeds the agent a stream of questions, such as a warm one-shot
+session ([One-Shot-LLM-Calls.md](../One-Shot-LLM-Calls.md), Warm sessions),
+which is one-shot by its arguments: the agent's one-shot mode reading a stream
+of questions on its stdin. The operator, 2026-12-09 (relayed by voice-mgr):
+"warm must be recorded". The agent's stdin is then the caller's pipe, not the
+pseudo-terminal: an agent's one-shot mode may refuse a terminal on its stdin,
+and a pseudo-terminal would also echo the input into the recording, apply line
+editing, and turn the caller's end-of-file into a control character. Which
+agents read a stream on stdin, and which refuse a terminal there, is recorded
+per agent and version under [3rd-Party-Agents](../3rd-Party-Agents/). The
+agent's output still goes through the pseudo-terminal, so the recording, the
+viewer and the output watch are as on any launch
 ([the issue](../../issues/2026-12-09-a-recorded-launch-gives-the-agent-no-input-from-a-pipe.org)).
-_Approved 2026-12-09 by ZK (recorder: the agent gets the pipe itself, output through the PTY)._
+
+Nothing else is handed over. An interactive recorded launch keeps the
+pseudo-terminal as its agent's input even when its own stdin is a pipe: the
+viewer, `ah attach` and the WebUI terminal type into it. A launch with
+`--non-interactive` keeps the stdin its adapter gives it, because its prompt
+comes with the launch: closed, or the prompt itself for an agent whose
+one-shot mode reads its prompt from stdin. A stdin that is a
+terminal, `/dev/null` or a regular file is not a caller's stream. The handoff is on Unix, where the recorder passes the open
+pipe to the process that starts the agent (`SCM_RIGHTS`, unix(7)); on other
+platforms a recorded launch's agent keeps the pseudo-terminal as its input.
+_Approved 2026-12-10 by ZK (pipe handoff for non-interactive recorded launches only)._
+_Approved 2026-12-11 by ZK (stdin by capability; Claude Code measured records)._
 
 ### One-shot launches end after the answer
 

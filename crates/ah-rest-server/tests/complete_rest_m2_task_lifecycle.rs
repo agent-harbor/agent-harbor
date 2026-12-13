@@ -284,6 +284,7 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         ahr_event_writers,
         tray_metrics: None,
         fleet_balance: None,
+        fleet_remedy_events: Default::default(),
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),

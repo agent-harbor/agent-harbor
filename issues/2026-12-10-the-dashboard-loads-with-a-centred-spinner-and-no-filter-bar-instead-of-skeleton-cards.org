@@ -1,0 +1,35 @@
+#+TITLE: The dashboard loads with a centred spinner and no filter bar instead of skeleton cards under the rendered filter bar
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/dashboard/DashboardLoading.tsx= (=DashboardLoading=), =webui/app/src/pages/dashboard/DashboardPageView.tsx=
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-28, § 2.5 Dashboard states
+  :severity: low -- the loading state differs from the spec and causes the layout jump it forbids
+  :END:
+
+* Observed
+
+  =DashboardLoading= (=webui/app/src/components/dashboard/DashboardLoading.tsx:5-17@0abed1535a=) is a
+  =min-h-64 items-center justify-center= block with a spinner and "Loading sessions...". It replaces the
+  whole =TaskFeed= (=DashboardPageView.tsx:86-99=: =<Suspense fallback={<DashboardLoading />}>= and
+  =<Show when={vm.ready()} fallback={<DashboardLoading />}>=), so the drafts and the filter bar are absent
+  until every read settles.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:200-202@0abed1535a (DASH-28): "skeleton cards in the grid shape (3 × card height, shimmer off under reduced motion), the header and filter bar already rendered; no layout jump > 8 px when data arrives."
+
+* Evidence
+
+  Read of the two files. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-dashboard--loading= (missing in § 9) with an asynchronous read: expect =task-feed-filters= present and three skeleton cards.
+
+* Related
+
+  spec-audit.md HOME-23..27/DASH-27..29 (PRD gap).

@@ -1,0 +1,75 @@
+#+TITLE: The internal VM docs send implementers to in-repo reference files that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md, specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md, specs/Internal/macOS-Multi-Version-Support.md, specs/Internal/ADR-macOS-Installation-Images.md
+  :spec: specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md § For Implementers, § References; specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md § Can a Third Party Implement Without External Repos?
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  None of the "local resources" these documents list is in the tree at 3ea0520f:
+  - =vendor/vm-research/= does not exist (=vendor/= holds only
+    =agent-client-protocol-schema= and =crossterm=), so neither do
+    =vendor/vm-research/cua/IMPLEMENTATION_GUIDE.md=,
+    =vendor/vm-research/cua/libs/lume/resources/unattended-{sequoia,tahoe}.yml=,
+    =vendor/vm-research/cua/libs/lume/src/Unattended/{VNCAutomation,OCRService}.swift=,
+    =vendor/vm-research/NixThePlanet/makeDarwinImage/default.nix= or =vendor/vm-research/quickemu/=.
+  - =YAML-AUTOMATION-SCHEMA.md= (macOS-Multi-Version-Support § Internal Documentation; the ADR's
+    "YAML Automation Schema" related decision) exists nowhere in the tree.
+  - =configs/windows-11.yml= and =configs/windows-11-oobe.yml= (checklist § Testing Commands,
+    § Week 4-5) do not exist.
+  The checklist's "Key Documentation Sections" table points five of its ten rows at
+  =IMPLEMENTATION_GUIDE.md=.
+
+* Expected
+
+  The documents assert these files are present and sufficient:
+  - IMPLEMENTATION-READINESS-CHECKLIST.md § Can a Third Party Implement Without External Repos?:
+    "✅ YES - Everything is in the repo", "Required files (all present)", and
+    "No external network access required".
+  - Multi-OS-VM-Infrastructure-Architecture.md § For Implementers: "Read these files in this
+    repository" (the =vendor/vm-research/= list), and "You have everything needed to implement this
+    without external network access."; § References › Local Resources (in this repo) repeats them.
+  Either the files are in the repository or the documents stop claiming they are.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f:
+  - =specs/Internal/IMPLEMENTATION-READINESS-CHECKLIST.md=: lines 120-134, 174, 209, 234-247, 292-301.
+  - =specs/Internal/Multi-OS-VM-Infrastructure-Architecture.md=: lines 1580-1608, 1635-1644,
+    1462-1471 (the tree diagram's =vendor/vm-research/=).
+  - =specs/Internal/macOS-Multi-Version-Support.md=: line 639; =specs/Internal/ADR-macOS-Installation-Images.md=: line 349.
+  - =git cat-file -t 3ea0520f:vendor/vm-research= → "fatal: Not a valid object name";
+    =git ls-tree -r --name-only 3ea0520f | grep -i -E 'IMPLEMENTATION_GUIDE|vm-research|YAML-AUTOMATION-SCHEMA'= → no output.
+  - The vm-recipes Nix module says the automation engine and its configs are provided by
+    nixos-modules (=nix/vm-recipes/default.nix= header comment, lines 4-14), i.e. outside this
+    repository.
+
+* Suggested direction
+
+  Point the references at where the material now lives (nixos-modules' =packages/vm-automation/=
+  and =vm-images/=, the upstream Lume/NixThePlanet repositories) and drop the "no external access"
+  claims; or vendor the research material back if offline implementability is still a goal.
+
+* Related
+
+  - =issues/2026-12-10-the-internal-vm-docs-describe-a-fleets-repository-layout-and-future-windows-and-macos-phases-the-tree-has-moved-past.org=
+    (same documents, a different defect: the layout and phase status).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A docs link check over =specs/Internal/*.md= that resolves every backticked repository-relative
+  path (=vendor/...=, =configs/...=, =nix/...=) against =git ls-tree= at the tip. Today it reports
+  the paths above as missing. Negative control: =crates/ah-harness-vm/src/lib.rs= and
+  =milestones/VM-Recipes-for-Multi-OS-Testing.status.md=, which the same lists name, resolve.

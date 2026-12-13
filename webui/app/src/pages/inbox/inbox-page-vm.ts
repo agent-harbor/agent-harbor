@@ -30,6 +30,7 @@
 import { createMemo, createSignal, onCleanup, type Accessor } from 'solid-js';
 import { isServer } from 'solid-js/web';
 import type { InboxItem } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import {
   InboxNavigator,
   inboxItemKey,
@@ -119,12 +120,23 @@ export function reconcileInbox(
   };
 }
 
+/** The held new items' part of the control ("2 new"). */
+function addedLabel(count: number): string {
+  return format(tn('{$count} new', '{$count} new', { count }));
+}
+
+/** The part for the cards whose items left ("1 no longer waiting"). */
+function leftLabel(count: number): string {
+  return format(tn('{$count} no longer waiting', '{$count} no longer waiting', { count }));
+}
+
 /** The control's text, or `null` when nothing is held ("2 new · order changed · 1 answered"). */
 export function pendingLabel(pending: InboxPending): string | null {
+  // Each part stands alone (the control lists them like badges).
   const parts = [
-    ...(pending.added > 0 ? [`${pending.added} new`] : []),
-    ...(pending.reordered ? ['order changed'] : []),
-    ...(pending.left > 0 ? [`${pending.left} no longer waiting`] : []),
+    ...(pending.added > 0 ? [addedLabel(pending.added)] : []),
+    ...(pending.reordered ? [format(t`order changed`)] : []),
+    ...(pending.left > 0 ? [leftLabel(pending.left)] : []),
   ];
   return parts.length > 0 ? parts.join(' · ') : null;
 }
@@ -134,7 +146,7 @@ const message = (error: unknown) =>
     ? error.message
     : typeof error === 'string'
       ? error
-      : 'unavailable';
+      : format(t({ comment: 'Why a read failed when no reason is known' })`unavailable`);
 
 const documentHidden = () =>
   typeof document !== 'undefined' && document.visibilityState === 'hidden';

@@ -62,8 +62,8 @@ done
 for shell in dash "busybox sh"; do
   ish_run "$with_bash" "$ubuntu" "stdin:${shell}" "$bundle" --native --dry-run --yes
   expect_rc "${shell} ubuntu dry-run" 0
-  expect_contains "${shell} ubuntu dry-run" "$out" "sudo apt-get install -y agent-harbor tmux"
-  expect_contains "${shell} ubuntu dry-run" "$out" "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main"
+  expect_contains "${shell} ubuntu dry-run" "$out" "sudo apt-get install -y agent-harbor-archive-keyring agent-harbor tmux"
+  expect_contains "${shell} ubuntu dry-run" "$out" "deb [signed-by=/usr/share/keyrings/agent-harbor-archive-keyring.pgp] https://apt.agent-harbor.com stable main"
   expect_no_changes "${shell} ubuntu dry-run"
 done
 

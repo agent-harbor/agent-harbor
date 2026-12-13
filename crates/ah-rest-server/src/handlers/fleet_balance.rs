@@ -63,6 +63,7 @@ use ah_rest_api_contract::ProblemDetails;
 use ah_rest_api_contract::fleet_balance::{
     BALANCE_EVENT, BalanceDetail, BalanceState, FleetBalanceSnapshot,
 };
+use ah_rest_api_contract::fleet_remedies::{OfferedRemedy, REMEDY_EVENT};
 use axum::{
     Extension, Json,
     extract::{RawQuery, State},
@@ -123,7 +124,7 @@ fn parse_detail(raw_query: Option<&str>) -> Result<BalanceDetail, String> {
 
 /// An RFC 9457 problem document (<https://www.rfc-editor.org/rfc/rfc9457>)
 /// served as `application/problem+json`.
-fn problem(status: StatusCode, problem_type: &str, detail: String) -> Response {
+pub(crate) fn problem(status: StatusCode, problem_type: &str, detail: String) -> Response {
     let body = ProblemDetails {
         problem_type: problem_type.to_string(),
         title: status.canonical_reason().unwrap_or("Error").to_string(),
@@ -149,8 +150,10 @@ fn not_computed(detail: &str) -> Response {
 
 /// The organization whose snapshot the caller may read, or the refusal of a
 /// caller who may not enumerate its executors (module docs, Visibility).
+/// The remedies routes (`handlers::fleet_remedies`) share it: a remedy
+/// names the fleet's pools and actions.
 #[allow(clippy::result_large_err)]
-fn visible_org(
+pub(crate) fn visible_org(
     state: &AppState,
     team_ctx: &TeamContext,
     principal: &AuthenticatedTenantPrincipal,
@@ -207,7 +210,11 @@ pub async fn get_balance(
 /// `GET /api/v1/fleet/events`: a `balance` event with the caller's
 /// organization's current snapshot on connect (when there is one), then the
 /// published snapshots of that organization at the rate the module docs
-/// give.
+/// give, and a `remedy` event for every stored change of one of its
+/// remedies (Remedies.md § REST; FBAL-M4), carrying the record after it. A
+/// stream tagged as the tray's receives the popup's projection of the record
+/// instead, with no options, prices or evidence (the choice of 2026-12-10 in
+/// Remedies.md § REST): the tray never shows prices.
 ///
 /// A reader slower than the publisher sees the newest snapshot, not every
 /// intermediate one (the source is a `watch` channel). The breakdown arrays
@@ -216,6 +223,7 @@ pub async fn fleet_events(
     Extension(team_ctx): Extension<TeamContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let Some(source) = state.fleet_balance.as_ref() else {
         return not_computed("the fleet balance is not computed on this server");
@@ -224,10 +232,58 @@ pub async fn fleet_events(
         Ok(org_id) => org_id,
         Err(refusal) => return refusal,
     };
-    let stream = balance_events(source.subscribe(&org_id));
+    // Subscribed before the balance stream starts, so a remedy change stored
+    // from now on is not missed.
+    let projection = crate::request_activity::is_tray_tagged(&headers);
+    let remedies = remedy_events(
+        state.fleet_remedy_events.subscribe(),
+        org_id.clone(),
+        projection,
+    );
+    let stream = balance_events(source.subscribe(&org_id)).merge(remedies);
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(KEEP_ALIVE).text("keep-alive"))
         .into_response()
+}
+
+/// The `remedy` events of `org_id` from `receiver`: the whole record, or
+/// with `projection` the popup's projection of it. A subscriber that fell
+/// behind skips what it missed (the records stay readable); the stream ends
+/// when the server drops the sender.
+fn remedy_events(
+    receiver: tokio::sync::broadcast::Receiver<crate::fleet_remedies::RemedyChange>,
+    org_id: String,
+    projection: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+    use tokio::sync::broadcast::error::RecvError;
+    futures::stream::unfold(receiver, move |mut receiver| {
+        let org_id = org_id.clone();
+        async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(change) if change.org_id == org_id => {
+                        let event = Event::default().event(REMEDY_EVENT);
+                        let event = if projection {
+                            event.json_data(OfferedRemedy::from(&change.remedy))
+                        } else {
+                            event.json_data(&change.remedy)
+                        };
+                        match event {
+                            Ok(event) => return Some((Ok(event), receiver)),
+                            Err(error) => {
+                                tracing::error!(%error, "a remedy did not serialize");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "a fleet event stream missed remedy changes");
+                    }
+                    Err(RecvError::Closed) => return None,
+                }
+            }
+        }
+    })
 }
 
 fn balance_events(

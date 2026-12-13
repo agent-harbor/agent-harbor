@@ -1,0 +1,39 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The locales of Agent Harbor's user interface (specs/Localization.md § Locales,
+# L10N-AREQ1). Declared once here; each runtime discovers the locales it can offer
+# from the catalog files present, so adding a locale adds catalog files and edits
+# nothing shared.
+
+# The source locale: catalogs are written in it, and every fallback ends in it.
+source = "en"
+
+# The first wave (operator, 2026-12-10, D-L10N-1 A).
+first-wave = ["zh-Hans", "ja", "de", "es", "fr", "pt-BR", "bg"]
+
+# Pseudo-locales (§ Pseudo-locales, L10N-AREQ5): development builds and tests only.
+pseudo = ["en-XA", "ar-XB"]
+
+# Right-to-left languages, by language subtag, so Arabic needs no edit here.
+right-to-left = ["ar", "fa", "he", "ur"]
+
+# How each platform spells a locale (§ Locales). PO and Fluent trees, Slint and
+# Apple use the BCP 47 tag itself.
+[spelling.vscode]
+zh-Hans = "zh-cn"
+ja = "ja"
+de = "de"
+es = "es"
+fr = "fr"
+pt-BR = "pt-br"
+bg = "bg"
+
+[spelling.android]
+zh-Hans = "b+zh+Hans"
+ja = "ja"
+de = "de"
+es = "es"
+fr = "fr"
+pt-BR = "b+pt+BR"
+bg = "bg"

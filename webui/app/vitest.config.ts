@@ -9,8 +9,11 @@ import devtools from 'solid-devtools/vite';
 import solidSvg from 'vite-plugin-solid-svg';
 import { resolve } from 'path';
 import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createPlatformContractAliases } from './platform-contract-aliases';
 import { ahRecordingPlugin } from './vite/ah-recording-plugin';
+import { ahTuiCapturePlugin } from './vite/ah-tui-capture-plugin';
+import { ahL10nPlugin } from '../shared/src/l10n/tooling/plugin';
 
 const sharedSourceRoot = resolve(__dirname, '../shared/src');
 
@@ -25,6 +28,8 @@ const platformContractAliases = createPlatformContractAliases(platformSubmoduleS
 
 export default defineConfig({
   plugins: [
+    // The l10n plugin, as in app.config.ts: t`…`, tn and msg compile in tests too.
+    ahL10nPlugin({ root: fileURLToPath(new URL('../..', import.meta.url)) }),
     devtools({
       autoname: true,
     }),
@@ -33,6 +38,8 @@ export default defineConfig({
     // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
     // recorded once and cached (WTA-AREQ13), the same plugin as Storybook's.
     ahRecordingPlugin(),
+    // `ah-tui-capture:…`: the TUI's own views captured from recordings (WTA-AREQ15).
+    ahTuiCapturePlugin(),
   ],
   test: {
     environment: 'jsdom',

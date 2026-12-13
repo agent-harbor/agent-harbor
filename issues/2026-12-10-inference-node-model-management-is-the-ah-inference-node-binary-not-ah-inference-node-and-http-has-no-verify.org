@@ -1,0 +1,49 @@
+#+TITLE: Inference-node model management is the separate =ah-inference-node= binary, not =ah inference-node=, and the HTTP API has no =verify=
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-inference-node/src/main.rs= (=Command=, =ModelsCommand=), =crates/ah-inference-node/src/server.rs= (=router=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The commands live in the binary =ah-inference-node= (crates/ah-inference-node/Cargo.toml
+  =[[bin]] name = "ah-inference-node"=; =ModelsCommand= =List=, =Pull=, =Verify=, =Prune=,
+  crates/ah-inference-node/src/main.rs:83-100@0abed1535a). =ah= has no =inference-node=
+  subcommand and no external-subcommand dispatch (=git grep inference.node= in
+  crates/ah-cli/src/lib.rs and main.rs, and =allow_external_subcommands= in crates/ah-cli/src,
+  find nothing). The HTTP routes (src/server.rs:56-62@0abed1535a) are =GET /v1/node/models=,
+  =POST /v1/node/models/{id}/pull= and =POST /v1/node/models/prune=; there is no verify route.
+
+* Expected
+
+  specs/Inference-Node.md@0abed1535a, IN-AREQ3 :119: "It does this through
+  =ah inference-node models list|pull|verify|prune= and the same operations under
+  =/v1/node/models=." § Components :323: Control is "=ah inference-node=".
+
+  Proposed: either add =ah inference-node= (a pass-through) and a verify route, or change the
+  spec to name the =ah-inference-node= binary.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org IN1 ("Model manager and catalog", planned)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it, if the spec's surface is kept: a CLI test in
+  crates/ah-cli/tests that runs =ah inference-node models list= and expects the same output
+  as =ah-inference-node models list=, and a test in crates/ah-inference-node/tests/node.rs
+  that sends a verify request under =/v1/node/models= for a cached model and expects the
+  verify result. Today =ah= rejects the subcommand and the route returns 404. Control:
+  =ah-inference-node models verify= on the same cached model succeeds today. If the owner
+  chooses to change the spec instead, no test is needed: by reading, the cited lines at
+  0abed1535a show the separate binary; expected: the spec names it.

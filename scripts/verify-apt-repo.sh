@@ -5,8 +5,12 @@
 # Verify an APT repository works correctly in an Ubuntu container.
 #
 # This script tests the complete APT repository workflow:
-#   1. Add the repository GPG key
-#   2. Configure the repository source
+#   1. Bootstrap the archive keyring the repository serves
+#      (agent-harbor-archive-keyring.pgp) at the keyring package's path,
+#      /usr/share/keyrings/agent-harbor-archive-keyring.pgp, as the install
+#      script does (specs/Packaging.md § "The release key and its keyring
+#      package")
+#   2. Configure the repository source with signed-by= that file
 #   3. Run apt update
 #   4. Install agent-harbor from the repository
 #   5. Verify the installed package works
@@ -178,22 +182,23 @@ if [[ "${REPO_MODE}" == "local" ]]; then
 
             REPO_URL="http://127.0.0.1:${PORT}"
 
-            echo "[2/6] Importing GPG key..."
-            if [[ -f /srv/repo/gpg-key.asc ]]; then
-                # Import the GPG key using modern apt-key replacement
-                mkdir -p /etc/apt/keyrings
-                gpg --dearmor < /srv/repo/gpg-key.asc > /etc/apt/keyrings/agent-harbor.gpg
-                echo "      GPG key imported to /etc/apt/keyrings/agent-harbor.gpg"
+            KEYRING=/usr/share/keyrings/agent-harbor-archive-keyring.pgp
+            echo "[2/6] Bootstrapping the archive keyring..."
+            if [[ -f /srv/repo/agent-harbor-archive-keyring.pgp ]]; then
+                # The keyring the repository serves, at the keyring package'"'"'s
+                # path; installing that package takes the file over.
+                install -D -m 0644 /srv/repo/agent-harbor-archive-keyring.pgp "${KEYRING}"
+                KEYRING_PACKAGE=agent-harbor-archive-keyring
+                echo "      Archive keyring written to ${KEYRING}"
             else
-                echo "      WARNING: No GPG key found (repository may be unsigned)"
-                # For unsigned repos, we need to allow insecure
-                APT_OPTS="[trusted=yes]"
+                echo "      WARNING: No archive keyring found (repository may be unsigned)"
+                KEYRING_PACKAGE=""
             fi
 
             echo "[3/6] Configuring APT repository..."
             # Determine if we have a signed repo or not
-            if [[ -f /etc/apt/keyrings/agent-harbor.gpg ]]; then
-                echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] ${REPO_URL} stable main" \
+            if [[ -n "${KEYRING_PACKAGE}" ]]; then
+                echo "deb [signed-by=${KEYRING}] ${REPO_URL} stable main" \
                     > /etc/apt/sources.list.d/agent-harbor.list
             else
                 echo "deb [trusted=yes] ${REPO_URL} stable main" \
@@ -230,8 +235,16 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             fi
 
             echo "[6/8] Installing agent-harbor (complete CLI suite)..."
-            apt-get install -y agent-harbor
+            apt-get install -y ${KEYRING_PACKAGE} agent-harbor
             echo "      agent-harbor installed successfully"
+            if [[ -n "${KEYRING_PACKAGE}" ]]; then
+                owner="$(dpkg-query -S "${KEYRING}" | cut -d: -f1)"
+                if [[ "${owner}" != "${KEYRING_PACKAGE}" ]]; then
+                    echo "ERROR: ${KEYRING} belongs to ${owner:-no package}, not ${KEYRING_PACKAGE}" >&2
+                    exit 1
+                fi
+                echo "      ${KEYRING} belongs to ${KEYRING_PACKAGE}"
+            fi
 
             if [[ "${SKIP_GUI}" == "true" ]]; then
                 echo "[7/8] Skipping agent-harbor-gui installation (--skip-gui enabled)"
@@ -302,13 +315,14 @@ else
             apt-get install -y -qq curl gnupg ca-certificates >/dev/null 2>&1
             echo '      Prerequisites installed'
 
-            echo '[2/6] Importing GPG key...'
-            mkdir -p /etc/apt/keyrings
-            curl -fsSL \"\${REPO_URL}/gpg-key.asc\" | gpg --dearmor > /etc/apt/keyrings/agent-harbor.gpg
-            echo '      GPG key imported from \${REPO_URL}/gpg-key.asc'
+            KEYRING=/usr/share/keyrings/agent-harbor-archive-keyring.pgp
+            echo '[2/6] Bootstrapping the archive keyring...'
+            curl -fsSL \"\${REPO_URL}/agent-harbor-archive-keyring.pgp\" -o /tmp/archive-keyring.pgp
+            install -D -m 0644 /tmp/archive-keyring.pgp \"\${KEYRING}\"
+            echo \"      Archive keyring from \${REPO_URL} written to \${KEYRING}\"
 
             echo '[3/6] Configuring APT repository...'
-            echo \"deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] \${REPO_URL} stable main\" \
+            echo \"deb [signed-by=\${KEYRING}] \${REPO_URL} stable main\" \
                 > /etc/apt/sources.list.d/agent-harbor.list
             echo '      Repository configured'
 
@@ -341,7 +355,11 @@ else
             fi
 
             echo '[6/8] Installing agent-harbor (complete CLI suite)...'
-            apt-get install -y agent-harbor
+            apt-get install -y agent-harbor-archive-keyring agent-harbor
+            if [[ \"\$(dpkg-query -S \"\${KEYRING}\" | cut -d: -f1)\" != agent-harbor-archive-keyring ]]; then
+                echo \"ERROR: \${KEYRING} does not belong to agent-harbor-archive-keyring\" >&2
+                exit 1
+            fi
             echo '      agent-harbor installed successfully'
 
             if [[ \"\${SKIP_GUI}\" == 'true' ]]; then

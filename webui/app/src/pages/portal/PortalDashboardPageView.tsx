@@ -9,13 +9,14 @@
  */
 
 import type { JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { PortalDashboard } from '../../components/portal';
 import { HostedOnlyRoute } from '../../components/platform/HostedOnlyRoute';
 
 export function PortalDashboardPageView(): JSX.Element {
   return (
-    <HostedOnlyRoute areaLabel="The tenant portal dashboard">
+    <HostedOnlyRoute areaLabel={format(t`The tenant portal dashboard`)}>
       <PortalDashboard />
     </HostedOnlyRoute>
   );

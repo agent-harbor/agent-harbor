@@ -1,0 +1,144 @@
+#+TITLE: Reviewer coordination promises every reviewer its own copy-on-write workspace, but `ah review` defaults to one shared in-place checkout
+# cspell:ignore commenters
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =specs/Code-Review-Agents/Reviewer-Coordination.md= (RVB-AREQ11, § Coordination per run and per stage); =crates/ah-cli/src/review/invocation.rs= (=validate_review_completion_policy=), =crates/ah-cli/src/review/mod.rs= (=ReviewCommonArgs::working_copy=), =ah-lib/loops/review-fan-out.ts= (=defaultReviewFanOutPolicy.resolveExecution=), =ah-lib/loops/review-isolation.ts= (=resolveReviewExecution=, =ISOLATED_WORKING_COPIES=)
+  :spec: specs/Code-Review-Agents/Reviewer-Coordination.md § RVB-AREQ11, § Coordination per run and per stage
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  Reviewer-Coordination states as today's fact that every reviewer has a
+  copy-on-write workspace of its own. It calls the =none= model "today's
+  behaviour". The shipped =ah review= does not give reviewers their own
+  workspaces by default:
+
+  - =ReviewCommonArgs::working_copy= is documented "Defaults to in-place."
+    (crates/ah-cli/src/review/mod.rs:552-554@70a2eb2ca). Validation resolves an
+    unset flag with =common.working_copy.unwrap_or(WorkingCopyMode::InPlace)=
+    (crates/ah-cli/src/review/invocation.rs:207@70a2eb2ca).
+  - The loop that runs the review resolves the same thing:
+    =commonFlag(invocation.commonFlags, 'working-copy') ?? 'in-place'=
+    (=defaultReviewFanOutPolicy.resolveExecution=,
+    ah-lib/loops/review-fan-out.ts:401@70a2eb2ca). In place, every reviewer
+    runs in the caller's checkout (=isolation: { kind: 'in-place' }=,
+    ah-lib/loops/review-fan-out.ts:1386@70a2eb2ca).
+  - With =--jobs= above 1 in place, =resolveReviewExecution= sets
+    =sharedCheckout: !isolated && concurrency > 1=
+    (ah-lib/loops/review-isolation.ts:211@70a2eb2ca). The loop then runs
+    concurrent reviewers in one checkout and prints only a warning: "reviewers
+    share one checkout and can race on files and tests. This is a deliberate
+    shared-checkout mode, not the default."
+    (ah-lib/loops/review-fan-out.ts:1001-1007@70a2eb2ca).
+  - Even an isolated run is not necessarily copy-on-write.
+    =ISOLATED_WORKING_COPIES = ['auto', 'isolated', 'worktree', 'cow-overlay']=
+    (ah-lib/loops/review-isolation.ts:155@70a2eb2ca), so =--working-copy worktree=
+    gives each reviewer a git worktree.
+
+  The CLI spec and the long-horizon spec document all three modes as
+  supported: sequential in-place (the default), concurrent isolated, and
+  deliberate concurrent in-place:
+  - specs/CLI/review.md:110-115@70a2eb2ca: "Values above 1 with --working-copy
+    in-place intentionally launch multiple reviewers in the same checkout"
+  - specs/CLI/review.md:174-175@70a2eb2ca: "Defaults to in-place for normal
+    review."
+  - specs/CLI/review.md:574-575@70a2eb2ca: "Deliberately run two reviewers in
+    the same checkout"
+  - specs/Long-Horizon-Task-Execution.md:1469-1484@70a2eb2ca (Step 3
+    SEQUENTIAL / CONCURRENT ISOLATED / CONCURRENT IN-PLACE)
+  - specs/Long-Horizon-Task-Execution.md:1560-1563@70a2eb2ca
+
+  No =--coordination= flag exists yet, so no run is currently wrong. The
+  defect is that the spec the coordination work would be built from
+  misstates the baseline. It also leaves the interaction with in-place runs
+  undecided.
+
+  Severity: medium. The coordination design's non-negotiable constraint rests
+  on a premise that is false for the default run. The spec does not say what
+  =transparent= or =hidden= does with an in-place or a deliberately
+  shared-checkout run, so an implementer has to guess.
+
+* Expected
+
+  specs/Code-Review-Agents/Reviewer-Coordination.md:23-31@70a2eb2ca
+  (RVB-AREQ11) says: "Every reviewer keeps discovery, confirmation and fixing
+  in one session. It has write access to a workspace of its own, provisioned
+  by AH's copy-on-write branching. No coordination model introduced by this
+  initiative may turn reviewers into read-only commenters, or make them share
+  a working copy. [...] Observed: under every coordination model, each
+  reviewer session runs in its own provisioned workspace".
+
+  specs/Code-Review-Agents/Reviewer-Coordination.md:72-78@70a2eb2ca says: "The
+  default is `none`, which is today's behaviour. [...] Every model keeps the
+  fix-first loop and per-reviewer copy-on-write workspaces unchanged".
+
+  Under the shipped default, =none= ("today's behaviour") has no per-reviewer
+  workspace, so the AREQ11 "Observed" line fails for =none=. The spec does not
+  say what =--coordination transparent|hidden= does with =--working-copy
+  in-place=. In place, reviewers are either sequential (no peers to coordinate
+  with) or deliberately share a checkout, which AREQ11 forbids a coordination
+  model to cause.
+
+  (Review-Plans.md takes a third, conflicting position on in-place runs;
+  that is recorded separately, see Related.)
+
+  Not decided by any spec. Proposed:
+  - restate AREQ11 and § Coordination per run so they apply to isolated
+    working copies ("each reviewer that runs concurrently with a peer has a
+    workspace of its own"), and do not present the CoW workspace as the
+    universal baseline;
+  - name the isolated modes that count (=isolated=, =cow-overlay=, =worktree=),
+    or say why =worktree= is acceptable even though it is not copy-on-write;
+  - require =ah review= to refuse =--coordination transparent|hidden= with
+    =--working-copy in-place= (no concurrent peers, or a shared checkout),
+    with the reason, the way =--merge-policy on-pass= is refused in place
+    (crates/ah-cli/src/review/invocation.rs:205-215@70a2eb2ca);
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  Inferred from code reading, not run.
+
+  #+begin_src sh
+  git show origin/agents:specs/Code-Review-Agents/Reviewer-Coordination.md | sed -n '21,31p;72,78p'
+  git show origin/agents:crates/ah-cli/src/review/invocation.rs | sed -n '205,215p'
+  git show origin/agents:crates/ah-cli/src/review/mod.rs | sed -n '550,555p'
+  git show origin/agents:ah-lib/loops/review-fan-out.ts | sed -n '397,405p;1000,1008p'
+  git show origin/agents:ah-lib/loops/review-isolation.ts | sed -n '155p;192,213p'
+  git show origin/agents:specs/CLI/review.md | sed -n '110,115p;174,175p;574,575p'
+  git show origin/agents:specs/Long-Horizon-Task-Execution.md | sed -n '1466,1485p'
+  #+end_src
+
+* Related
+
+  - issues/2026-12-10-review-plans-cannot-express-todays-in-place-review-and-refuse-the-shared-checkout-mode-the-cli-and-long-horizon-specs-keep.org
+    (the Review-Plans side of the same in-place baseline)
+  - issues/2026-09-26-review-working-copy-default-documented-three-ways.org
+    (the =--working-copy= default is contradictory in =--help= and
+    Configuration.md; a separate defect, the same root ambiguity)
+  - specs/Long-Horizon-Task-Execution.md:755@70a2eb2ca ("Code Review Agents:
+    Specialized agents launched in isolated workspaces") repeats the same
+    overstatement
+  - ah-lib/review-agents/Shared-Review-Harness.md:34@70a2eb2ca tells every
+    reviewer to commit "in your isolated workspace", including in place (for
+    the Shared-Harness audit)
+  - specs/Review-Bench/Current-State.md:50-52@70a2eb2ca states the baseline
+    correctly ("In-place review runs reviewers one after another")
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction idea: =ah review codebase --security-suite --dry-run= without
+  =--working-copy= prints a single in-place reviewer execution
+  (concurrency 1). With =--jobs 2= it prints the shared-checkout warning.
+  Neither is the per-reviewer CoW workspace that RVB-AREQ11 describes as
+  current.

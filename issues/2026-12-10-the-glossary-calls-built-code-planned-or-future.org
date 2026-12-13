@@ -107,6 +107,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   A documentation check. For each entry above, the symbol, table or
   configuration key it names or implies has a definition. The check uses
   =rg 'pub struct SandboxSpec' crates=, =rg 'CREATE TABLE teams'

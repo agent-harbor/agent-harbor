@@ -1,0 +1,31 @@
+#+TITLE: A stopping session hides Stop instead of showing it disabled with a reason
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/task-feed/session/SessionCardView.tsx= (=CardActions=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-63
+  :severity: low -- disabled-state pattern not used
+  :END:
+
+* Observed
+
+  =CardActions= renders a button only when its handler is given (webui/shared/src/components/task-feed/session/SessionCardView.tsx:148-181@0abed1535a); =SessionCardView= passes =onStop= only when =props.canStop= (webui/shared/src/components/task-feed/session/SessionCardView.tsx:665@0abed1535a). No action is ever rendered =disabled=.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:384-385@0abed1535a (DASH-63): "Disabled actions (e.g. Stop while stopping): 50 % opacity plus `cursor-not-allowed` and a tooltip saying why."
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =components-sessioncard--stopping-session=: a disabled Stop with a =title= is present.
+
+* Related
+
+  —

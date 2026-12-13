@@ -1,0 +1,46 @@
+#+TITLE: Delegated-agent cost-budget exhaustion is recorded as =quota_exceeded= with a flag, not =cost_budget_exhausted= and =status=Paused=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-delegated-agent-session/src/quota_gate.rs
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =quota_gate.rs:173@3f2dea326c= writes audit kind =quota_exceeded= with
+  reason =monthly_cost_budget_exhausted= and sets a separate
+  =paused_due_to_cost_budget= flag; =status= is not changed.
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= point 36 (:1506-1508@3f2dea326c):
+  "agent is paused with a =cost_budget_exhausted= audit row".
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-14 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Extend =cost_budget_exhausted_pauses_agent=
+  (=crates/ah-delegated-agent-session/tests/quota_gate_integration.rs=):
+  after the budget is exhausted, assert that the agent row's =status= is
+  =Paused= and that the audit log holds a row of kind
+  =cost_budget_exhausted=. It fails today: =status= stays =Active= and
+  the row's kind is =quota_exceeded=. Control: an hourly outbound cap
+  still records =quota_exceeded= (point 35).

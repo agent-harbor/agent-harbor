@@ -1,0 +1,110 @@
+#+TITLE: Session-Routing says a composer's prompt reaches the hub as typed and that a composer asks the user when no hub fits, but no route carries either
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc19
+  :area: specs/Session-Routing.md (§ How a session is routed, rules 4-5; § Relation to the CodeTracer composer), specs/REST-Service/API.md
+  :spec: specs/Session-Routing.md; specs/AGENTS.md (Front-end independence)
+  :kind: contradiction
+  :severity: low
+  :source: review-xc-ah-ct, cross-repo consistency review Agent Harbor <-> CodeTracer, 2026-12-10
+  :END:
+
+* Observed
+
+  Session-Routing.md states what a composer's handoff delivers:
+
+  #+begin_quote
+  What context besides the opening prompt it is given is each composer's: there
+  is no general rule (operator decision, 2026-11-04). The CodeTracer omnibox,
+  for one, adds a short description of what is on screen. Whatever it is given,
+  the prompt that reaches the hub and the session's agent is the one the user
+  typed.
+  #+end_quote
+  (=specs/Session-Routing.md:129-134@85225edc=)
+
+  It also says what happens when no hub fits: "5. *Nobody can tell.* A composer
+  asks the user to choose" (=:124-125=), and that "a composer shows its choice
+  when it sends the prompt" (=:149-150=).
+
+  The composer it names describes its own handoff differently. CodeTracer's
+  approved requirement ACI-AREQ3 says the omnibox's own router "can decide if it's
+  relevant to cite anything from the current window/context" (codetracer-pm
+  =spec/DeepReview/Agentic-Coding-Integration.md:21-27@6ff9afac=). Its design
+  says the router "decides whether anything from the current window or context is
+  relevant to cite in what it passes on; nothing is attached by default"
+  (=:1227-1229=). One of its targets is Agent Harbor's manager agent (=:1225-1226=).
+  So what reaches Agent Harbor may hold cited on-screen content (a selection, a
+  replay value), which is not "the one the user typed". CodeTracer's design gives
+  no on-screen description to Agent Harbor's hub router: that description goes to
+  CodeTracer's own router (=:1217-1219=).
+
+  The manager entry a composer would call takes
+  ={ "message", "title"?, "origin"?, "splitFrom"?, "originReason"? }= and
+  answers =201= with a conversation (=specs/REST-Service/API.md:7936-7943=). It
+  has no field for router-only context. It has no answer that says "cannot tell"
+  and offers candidate hubs, and no answer that names the hub chosen. So rule 5
+  and "shows its choice" cannot be met by a composer outside Agent Harbor.
+
+  =specs/AGENTS.md:80= also says: "Agent Harbor's specs and plans never
+  reference the specs of a product built on Agent Harbor, nor mechanisms specific
+  to one such front-end". Yet =Session-Routing.md:62=, =:132-133= and
+  § Relation to the CodeTracer composer (=:181-188=) describe CodeTracer's
+  composer.
+
+* Expected
+
+  Not specified. Proposed (Agent Harbor owns hub routing and the manager entry):
+  - Session-Routing.md defines "verbatim" as the text the composer submits, which
+    may include what the composer chose to cite. Alternatively, it gives
+    router-only context its own field, which never reaches the agent. It states
+    this for any composer, without naming one.
+  - The composer's entry point (the manager conversation route, or a routing
+    preview route) can answer "cannot tell" with the candidate hubs, and names the
+    hub it chose. Rules 4 and 5 and "shows its choice" then have a wire form.
+  - The CodeTracer-specific sentences go, per specs/AGENTS.md:80.
+
+* Evidence
+
+  Found by reading. Nothing was run. Read at agent-harbor =85225edc=:
+  =specs/Session-Routing.md:26-34= (the operator's "sent verbatim"),
+  =:54-63=, =:118-150=, =:181-188=; =specs/REST-Service/API.md:7936-7943=;
+  =specs/AGENTS.md:80=; milestone SR-M3,
+  =milestones/2026-11-04-Session-Routing.milestones.org:101-123=, which plans a
+  test that "each first prompt equals what was typed".
+  Read at codetracer-pm =6ff9afac=: =spec/DeepReview/Agentic-Coding-Integration.md:21-27=,
+  =:1210-1237=; =spec/GUI/Commands-And-Omnibox.md:353-355=.
+
+  A second reader re-read every citation. It agreed, and narrowed the finding:
+  - Both sides are planned (☐), not built.
+  - § Relation to the CodeTracer composer already says CodeTracer "cites
+    on-screen context only when relevant". The operator's requirement is only that
+    the hub router does not rewrite what it was given.
+  - So the defect is the gloss "the one the user typed", and the missing wire form
+    for rules 4-5. The reader rated it low.
+
+* Related
+
+  - Ledger: =docs/audits/2026-12-10-consistency-review-xc-ah-ct.md=.
+
+* Trigger
+
+  SR-M3 is built to the text, with a test that the first prompt equals what was
+  typed. CodeTracer's composer then cites a selection when it hands work to the
+  manager. Either Agent Harbor strips the citation and loses context the operator
+  approved, or the test calls the cited prompt a violation. With two hubs and an
+  ambiguous prompt, the composer has no answer from which to ask the user.
+
+* Confirmation
+
+  Not yet confirmed. It is a text defect in planned work. It is confirmed when
+  SR-M3's design names the composer's entry route. A reviewer then checks
+  three things:
+  - the route's request separates submitted text from router-only context;
+  - its answer can be "cannot tell" with candidates;
+  - Session-Routing.md defines "verbatim" without contradicting a composer that
+    cites.
+  SR-M3's test of "first prompt equals what was typed" should send a prompt that
+  includes a citation, and expect it delivered unchanged.

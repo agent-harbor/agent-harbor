@@ -91,11 +91,18 @@ fn build_reconciler(
     deployment_id: &str,
     deployment_mode: ah_rest_server::config::DeploymentMode,
     salvage_window: Duration,
+    with_peers: bool,
 ) -> Reconciler {
     let reattach = presence.cfg().reattach_window;
     let config =
         ReconcileConfig::new(deployment_id, reattach).with_salvage_window(salvage_window, reattach);
-    let liveness = PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
+    // FHA-M9 (G2): with peers, an executor that reconnected to another
+    // replica is live while its own gateway row is.
+    let liveness = if with_peers {
+        PresenceLiveness::with_peers(presence, deployment_mode, pool.clone())
+    } else {
+        PresenceLiveness::new(presence, deployment_mode)
+    } as Arc<dyn SessionLiveness>;
     Reconciler::new(pool, orchestrators, liveness, config)
 }
 
@@ -118,6 +125,47 @@ pub async fn crash_recovery_pass(
     orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
     lease_ttl_secs: i64,
     default_salvage_window: Duration,
+) -> CrashRecoveryReport {
+    crash_recovery_pass_as(
+        pool,
+        cell_id,
+        node_id,
+        deployment_id,
+        deployment_mode,
+        presence,
+        orchestrators,
+        lease_ttl_secs,
+        default_salvage_window,
+        None,
+    )
+    .await
+}
+
+/// The singleton lease a crash-recovery pass runs under, for fencing its
+/// reconcile's effects (FHA-M8 G5): the job, the lease store and the term.
+pub struct CrashRecoveryFence {
+    pub job: &'static str,
+    pub leases: ah_local_db::SingletonLeaseStore,
+    pub term: ah_local_db::LeaseTerm,
+}
+
+/// [`crash_recovery_pass`] as the holder of crash recovery's singleton lease
+/// (FHA-AREQ8, FHA-M8 G5). The shard takeovers are already fenced by the
+/// shard epoch they bump; with `fence`, the reconcile/salvage pass that
+/// follows also checks the lease's term before each of its effects and stops
+/// when a peer has taken the job over (`Reconciler::reconcile_once_as`).
+#[allow(clippy::too_many_arguments)]
+pub async fn crash_recovery_pass_as(
+    pool: &AnyPool,
+    cell_id: &str,
+    node_id: &str,
+    deployment_id: &str,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
+    presence: Arc<ExecutorPresenceRegistry>,
+    orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
+    lease_ttl_secs: i64,
+    default_salvage_window: Duration,
+    fence: Option<CrashRecoveryFence>,
 ) -> CrashRecoveryReport {
     let mut report = CrashRecoveryReport::default();
 
@@ -192,8 +240,16 @@ pub async fn crash_recovery_pass(
         deployment_id,
         deployment_mode,
         salvage_window,
+        fence.is_some(),
     );
-    let rr = recon.reconcile_once().await;
+    let (recon, term) = match fence {
+        Some(fence) => (
+            recon.with_fence(fence.job, fence.leases, node_id.to_string()),
+            Some(fence.term),
+        ),
+        None => (recon, None),
+    };
+    let rr = recon.reconcile_once_as(term).await;
     report.salvaged_leases = rr.renewed.clone();
     report.recovered_leases = rr.reaped.clone();
 
@@ -262,13 +318,24 @@ pub fn spawn_crash_recovery_loop(
     lease_ttl_secs: i64,
     default_salvage_window: Duration,
     interval: Duration,
+    gate: crate::daemon::replica::SingletonGate,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            let report = crash_recovery_pass(
+            // FHA-M8 (G5): with peers on the database, one replica at a time
+            // runs crash recovery, under its singleton lease.
+            let Some(term) = gate.held() else {
+                continue;
+            };
+            let fence = gate.fence().map(|(leases, _)| CrashRecoveryFence {
+                job: gate.job(),
+                leases,
+                term,
+            });
+            let report = crash_recovery_pass_as(
                 &pool,
                 &cell_id,
                 &node_id,
@@ -278,6 +345,7 @@ pub fn spawn_crash_recovery_loop(
                 orchestrators.clone(),
                 lease_ttl_secs,
                 default_salvage_window,
+                fence,
             )
             .await;
             if !report.shards_taken_over.is_empty() {

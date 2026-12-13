@@ -1,0 +1,71 @@
+#+TITLE: The Live-Upgrades status table marks the viewer upgrade, agent upgrades and ah upgrade as unbuilt (☐), though LU-M4 is completed and the others are partly built
+# cspell:ignore runnerreplacing
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Live-Upgrades.md= (status table, § Trigger LU-M6 viewer-gap amendment)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The status table at the top of specs/Live-Upgrades.md reads, at 0abed1535a
+  and unchanged at 455b516656:
+
+  - :30 "Viewer upgrade in the same pane with an "upgrading" placeholder | ☐ LU-M4";
+  - :32 "Agent upgrade policies and safe-checkpoint restart | ☐ LU-M5, LU-M6";
+  - :33 "=ah upgrade= (status, apply, per agent) and the fleet procedure | ☐ LU-M7".
+
+  The code has all three in part or in full: the viewer upgrade in place
+  (crates/ah-cli/src/viewer_upgrade.rs, =watch_for_upgrades= in
+  crates/ah-cli/src/session_attach_terminal.rs:1078@0abed1535a, tests in
+  crates/ah-cli/tests/live_upgrades_m4.rs); the eager agent upgrade of Claude
+  Code sessions (crates/ah-cli/src/upgrade_eager.rs,
+  crates/ah-tui/src/runner_upgrade.rs, test
+  crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs); and
+  =ah upgrade status= and =ah upgrade apply= (=UpgradeCommands=,
+  crates/ah-cli/src/upgrade_cmd.rs:41-51@0abed1535a).
+
+  In the other direction, the LU-M6 viewer-gap amendment at
+  specs/Live-Upgrades.md:718-722@0abed1535a says the viewer's wait during
+  =RunnerReplacing= "is built", while the milestone deliverable for it is
+  unchecked and its named test =viewer_and_agent_upgrade_at_once= does not
+  exist. (Only the skip in =watch_for_upgrades=, session_attach_terminal.rs:1087-1093,
+  is built.)
+
+* Expected
+
+  milestones/Live-Upgrades.milestones.org:307-309@0abed1535a gives LU-M4
+  =:status: completed=; LU-M5 (:472-474), LU-M6 (:1067-1069) and LU-M7
+  (:1540-1542) are =in_progress=. The milestone's LU-M6 deliverable at
+  :1231-1234@0abed1535a, "[ ] From LU-M4: viewers wait while the session
+  reports =RunnerReplacing= before they upgrade
+  (=viewer_and_agent_upgrade_at_once=)", is unchecked. The status table is to
+  show LU-M4 as built and the LU-M5/M6/M7 rows as partly built (⚠ with what
+  remains), and the amendment at :718-722 is to say which part of the wait is
+  built and that its test is still to be written.
+
+* Evidence
+
+  Spec and milestone reading at 0abed1535a, unchanged at 455b516656 (re-checked at
+  455b516656; code read, not run).
+  =git grep -n viewer_and_agent_upgrade_at_once origin/agents -- crates=
+  finds no test.
+
+* Related
+
+  issues/2026-12-10-live-upgrades-failure-says-the-viewer-check-budget-is-suspended-during-runnerreplacing-but-a-running-check-is-never-suspended.org
+  (the same wait, as § Failure states it).
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show the status table marking
+  LU-M4, LU-M5/M6 and LU-M7 as ☐ while the milestone file gives LU-M4 =completed= and the
+  others =in_progress=, and the amendment at :718-722 calling the =RunnerReplacing= wait built
+  while its deliverable is unchecked; expected: the table and the amendment agree with the
+  milestone file. A cheap lint could compare each status-table row's milestone with that
+  milestone's =:status:=.

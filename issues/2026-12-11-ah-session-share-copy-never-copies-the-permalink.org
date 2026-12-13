@@ -1,0 +1,61 @@
+#+TITLE: ah session share --copy never copies the permalink
+# cspell:ignore xclip
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/session_cmd.rs (session_share_mint)
+  :spec: =specs/Session-Sharing.md= "CLI — ah session share"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =session_share_mint= prints the permalink and then, for =--copy=, only
+  writes a note to stderr:
+
+  #+begin_example
+  if args.copy {
+      // No clipboard crate is a dependency of this build, so `--copy` degrades
+      // gracefully: keep the flag, note the limitation, and skip.
+      ... "note: --copy is unavailable in this build (no clipboard support); copy the link above manually"
+  #+end_example
+
+  (=crates/ah-cli/src/session_cmd.rs:4938-4947@56b0a9b1b7=). The flag never
+  places anything on a clipboard, on any platform or terminal.
+
+  The CLI already has a clipboard path: =ah credentials email-forwarding
+  ... --copy= copies through OSC 52 when stdout is a terminal
+  (=copy_to_clipboard=, =crates/ah-cli/src/credentials/email_forwarding.rs:1076-1080@56b0a9b1b7=).
+  The TUI Share popup copies with =copy_to_system_clipboard= (=pbcopy=,
+  =wl-copy= / =xclip=, =clip=;
+  =crates/ah-tui/src/agent_session_loop.rs:1193-1194@56b0a9b1b7=, =crates/ah-tui/src/view_model/agents_selector_model.rs:14250@56b0a9b1b7=).
+
+* Expected
+  =specs/Session-Sharing.md:168-169@56b0a9b1b7= ("CLI — =ah session share="):
+  "=--copy= additionally places the permalink on the clipboard where a
+  clipboard is available." =specs/CLI/session.md:1994-1995@56b0a9b1b7= says
+  the same.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =milestones/Session-Sharing.milestones.org= M12 (completed) describes the
+    stderr note as graceful degradation; it does not plan clipboard support.
+  - Searched =issues/= for "--copy", =clipboard=, "session share" and the
+    cross-session ledger; no record.
+
+* Confirmation
+  Not yet confirmed. Test idea: in a terminal that accepts OSC 52
+  (or on a desktop with =wl-copy=), run =ah session share <id> --copy=.
+  Expected: the permalink on the clipboard. Actual: stdout carries the
+  permalink and stderr says "--copy is unavailable in this build".
+  Control: in the same terminal, =ah credentials email-forwarding ... --copy=
+  copies through OSC 52, so the terminal and the capture work and the test
+  fails only on the share command.

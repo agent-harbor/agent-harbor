@@ -1,0 +1,90 @@
+#+TITLE: Packaging.md places the native packages' ah-lib at /usr/share/agent-harbor/ah-lib and says launchers set AH_LIB_DIR, but neither is so
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =packaging/nfpm/agent-harbor.yaml= (=contents=, =${AHLIB_DIR}=), =packaging/nfpm/launchers/agent-harbor-launcher= (=exec_payload=), =crates/ah-lib-loader/src/lib.rs= (=ah_lib_under_runtime_root=, =packaged_ah_lib_from_environment=)
+  :spec: =specs/Packaging.md= § ah-lib Standard Library, Distribution
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The nFPM =agent-harbor= package installs ah-lib inside its versioned payload,
+  not under =/usr/share=:
+
+  #+begin_example
+  - src: ${AHLIB_DIR}/
+    dst: /usr/lib/agent-harbor/pkg/${VERSION}/share/agent-harbor/ah-lib/
+  #+end_example
+
+  (packaging/nfpm/agent-harbor.yaml:392-394@421bab188). The postinstall copies
+  the payload into =/var/lib/agent-harbor/versions/<version>/=, so the copy in
+  use is =/var/lib/agent-harbor/versions/<version>/share/agent-harbor/ah-lib/=.
+  Nothing installs =/usr/share/agent-harbor/ah-lib/=.
+
+  The stable launcher exports =AH_ACTIVATION_STORE=, =AH_RUNTIME_ROOT=,
+  =AH_RUNTIME_ROOT_CHANNEL=, =AH_RUNTIME_VERSION=, =AH_DAEMON_PAYLOAD_VERSION= and
+  =AH_RUNNER_VERSION= (=exec_payload=,
+  packaging/nfpm/launchers/agent-harbor-launcher:41-60@421bab188), and no
+  =AH_LIB_DIR=. ah-lib is found through the loader's fallback,
+  =ah_lib_under_runtime_root= on =AH_RUNTIME_ROOT=
+  (crates/ah-lib-loader/src/lib.rs:40-48,74-87@421bab188), which works.
+
+* Expected
+
+  specs/Packaging.md:2008-2016@421bab188:
+
+  #+begin_example
+  | .deb / .rpm / .apk     | `/usr/share/agent-harbor/ah-lib/`         |
+  ...
+  Packaged launchers expose the active copy as `AH_LIB_DIR`. When that variable
+  is absent, the CLI also discovers the standard package layouts relative to
+  `AH_RUNTIME_ROOT` or its own executable.
+  #+end_example
+
+  The table should give the versioned location (package source
+  =/usr/lib/agent-harbor/pkg/<version>/share/agent-harbor/ah-lib/=, activated
+  copy under =/var/lib/agent-harbor/versions/<version>/=), add the Arch
+  package, and say that the nFPM launcher relies on =AH_RUNTIME_ROOT= rather
+  than =AH_LIB_DIR=; or the launcher exports =AH_LIB_DIR=. A fixed
+  =/usr/share= path would also break the hot-upgrade rule that a runner keeps
+  the payload it started from.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188; nothing was built or run. The reading: the nFPM =contents=
+  entry (packaging/nfpm/agent-harbor.yaml:392-394@421bab188), =exec_payload=
+  (packaging/nfpm/launchers/agent-harbor-launcher:41-60@421bab188) and the
+  loader fallback (crates/ah-lib-loader/src/lib.rs:40-48,74-87@421bab188).
+
+* Related
+
+  - specs/Packaging.md § Upgrade-Compatible Runtime Layout, Canonical Locations
+  - specs/Packaging.md § Linux Hot-Upgrade Requirements
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it, on a Debian or Fedora
+  host (or container) with the =.deb= / =.rpm= installed, as an extra step
+  of the package verifiers (=scripts/verify-rpm-install.sh= and the deb
+  equivalent):
+
+  - =test -d /usr/share/agent-harbor/ah-lib= succeeds, as the
+    Distribution table (specs/Packaging.md:2008-2016) says; today it
+    fails, while =ls /var/lib/agent-harbor/versions/*/share/agent-harbor/ah-lib=
+    lists the copy in use.
+  - =env -i /usr/bin/ah ...= runs with =AH_LIB_DIR= set to the active copy
+    (=cat /proc/<pid>/environ=), as "Packaged launchers expose the active
+    copy as =AH_LIB_DIR=" says; today =AH_RUNTIME_ROOT= is set and
+    =AH_LIB_DIR= is unset.
+
+  Whichever way the fix goes (spec or launcher), the asserted values
+  follow it. Control: on the same host =ah= finds ah-lib (an ah-lib
+  lookup such as a launch that reads =ah-lib://AH-full-system-prompt.md=
+  succeeds) before and after the fix, which shows the fallback works.

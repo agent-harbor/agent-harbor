@@ -1,0 +1,87 @@
+#+TITLE: =ah cursor-gui= and =ah antigravity= resolve the =local= sandbox by default and accept =--sandbox-type= and =--non-interactive=, which the spec says are unsupported for GUI-class agents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/common_agent_flags.rs= (=CommonAgentFlags::requested_sandbox_profile=, =implied_sandbox_selections=), =crates/ah-cli/src/agent_launchers.rs= (=AgentLaunch::run=)
+  :spec: =specs/CLI/direct-launchers.md= §20 "GUI-CLASS AGENTS"
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah cursor-gui= and =ah antigravity= are ordinary =define_agent_launcher!=
+  launchers (crates/ah-cli/src/agent_launchers.rs:5188-5225@0abed1535a,
+  =CursorGuiArgs= → =AgentSoftware::Cursor=, =AntigravityGuiArgs= →
+  =AgentSoftware::Antigravity=) and run =AgentLaunch::run=, which resolves
+  the sandbox first for every agent:
+
+  #+begin_src rust
+  let implied = self.common.implied_sandbox_selections(agent, &self.extra_args);
+  ...
+  default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
+  #+end_src
+
+  (agent_launchers.rs:3764-3782@0abed1535a). =implied_sandbox_selections=
+  (common_agent_flags.rs:1062@0abed1535a) only implies =disabled= when a
+  native bypass flag is present, and =requested_sandbox_profile=
+  (common_agent_flags.rs:1034-1055@0abed1535a) returns the named profile
+  (=--sandbox-type= included) or =local= otherwise. Neither looks at the
+  agent being GUI-class. Nothing refuses =--sandbox-type= for these agents,
+  and nothing refuses =--non-interactive=: =CursorGuiAgent::prepare_launch=
+  (crates/ah-agents/src/cursor.rs:1742@0abed1535a) only uses
+  =config.interactive= to decide whether a missing Cursor app is an error,
+  and =AntigravityGuiAgent= (crates/ah-agents/src/antigravity_gui.rs:686@0abed1535a)
+  only tightens its version check in non-interactive mode.
+
+  The GUI executor still builds a child command (=cursor -n <dir>=,
+  cursor.rs:1780-1784@0abed1535a), so with the default =local= profile that
+  command runs under the local sandbox wrapper instead of sandboxing being
+  "unsupported".
+
+* Expected
+
+  specs/CLI/direct-launchers.md:52-58@0abed1535a, GUI-CLASS AGENTS:
+
+  #+begin_quote
+  * Sandboxing is UNSUPPORTED, not merely disabled — there is no child
+    process to wrap. `--no-sandbox` is implied and `--sandbox-type` errors.
+  ...
+  * `--non-interactive` is unsupported: both launchers require a running
+    desktop session.
+  #+end_quote
+
+  milestones/Cursor-Launcher.milestones.org CU1 (=:status: done=) also ticks
+  "Capability-model entries for the GUI-class agent (sandboxing unsupported;
+  non-interactive unsupported on the GUI path)".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not run. Searches that found nothing:
+  =grep -rn -i 'gui_class\|is_gui\|sandboxing is unsupported\|no child process to wrap' crates/ah-cli/src crates/ah-agents/src=
+  (only =ConfigAgentName::is_gui= in ah-domain-types, used for agent-config
+  file placement, not for sandbox or mode decisions);
+  =grep -n 'AgentSoftware::Cursor\b\|AgentSoftware::Antigravity\b' crates/ah-cli/src/common_agent_flags.rs crates/ah-cli/src/sandbox_selection.rs= (no match).
+
+* Related
+
+  - milestones/Cursor-Launcher.milestones.org CU1 (claims the capability
+    entries are done).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - =ah cursor-gui --print-sandbox-spec= prints the =local= profile's spec
+    today; the spec requires a disabled one.
+  - =ah cursor-gui --sandbox-type local "x"= and
+    =ah antigravity --non-interactive "x"= should both exit non-zero before
+    anything starts, naming the GUI-class restriction. A unit test on
+    =AgentLaunch= (or =CommonAgentFlags=) for =AgentSoftware::Cursor= and
+    =AgentSoftware::Antigravity= would fail today.

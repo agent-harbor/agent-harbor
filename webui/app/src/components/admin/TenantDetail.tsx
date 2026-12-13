@@ -17,8 +17,9 @@ import { createSignal, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus } from '~/services/admin/types';
 import { AdminApiError } from '~/services/admin/api';
-import { TENANT_STATUS_CHIP } from './TenantList';
+import { TENANT_STATUS_CHIP, TENANT_STATUS_LABEL } from './TenantList';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { useAdminApi } from '~/services/admin/context';
 
 export interface TenantDetailProps {
@@ -35,23 +36,24 @@ export interface TenantDetailProps {
 /**
  * Status actions configuration.
  */
-const STATUS_ACTIONS: Record<TenantStatus, { label: string; nextStatus: TenantStatus }[]> = {
+const STATUS_ACTIONS: Record<TenantStatus, { label: Msg; nextStatus: TenantStatus }[]> = {
   active: [
-    { label: 'Suspend', nextStatus: 'suspended' },
-    { label: 'Delete', nextStatus: 'deleted' },
+    { label: t`Suspend`, nextStatus: 'suspended' },
+    { label: t({ ctx: 'verb' })`Delete`, nextStatus: 'deleted' },
   ],
   suspended: [
-    { label: 'Activate', nextStatus: 'active' },
-    { label: 'Delete', nextStatus: 'deleted' },
+    { label: t`Activate`, nextStatus: 'active' },
+    { label: t({ ctx: 'verb' })`Delete`, nextStatus: 'deleted' },
   ],
-  deleted: [{ label: 'Restore', nextStatus: 'active' }],
+  deleted: [{ label: t`Restore`, nextStatus: 'active' }],
 };
 
 export function TenantDetail(props: TenantDetailProps) {
   const api = useAdminApi();
   const [tenant, setTenant] = createSignal<Tenant | null>(props.initialData ?? null);
   const [loading, setLoading] = createSignal(!props.initialData);
-  const [error, setError] = createSignal<string | null>(null);
+  // A message, formatted when shown; the API's own error text is carried verbatim.
+  const [error, setError] = createSignal<Msg | null>(null);
   const [updating, setUpdating] = createSignal(false);
 
   // Editing state
@@ -71,9 +73,9 @@ export function TenantDetail(props: TenantDetailProps) {
     } catch (err) {
       console.error('Failed to fetch tenant:', err);
       if (err instanceof AdminApiError && err.status === 404) {
-        setError('Tenant not found');
+        setError(t`Tenant not found`);
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to load tenant');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to load tenant`);
       }
     } finally {
       setLoading(false);
@@ -94,12 +96,21 @@ export function TenantDetail(props: TenantDetailProps) {
     const current = tenant();
     if (!current) return;
 
+    const name = current.name;
     const confirmMessage =
       newStatus === 'deleted'
-        ? `Are you sure you want to delete "${current.name}"? This action cannot be undone.`
-        : `Are you sure you want to ${newStatus === 'suspended' ? 'suspend' : 'activate'} "${current.name}"?`;
+        ? t({
+            comment: 'name is the tenant organization name.',
+          })`Are you sure you want to delete "${name}"? This action cannot be undone.`
+        : newStatus === 'suspended'
+          ? t({
+              comment: 'name is the tenant organization name.',
+            })`Are you sure you want to suspend "${name}"?`
+          : t({
+              comment: 'name is the tenant organization name.',
+            })`Are you sure you want to activate "${name}"?`;
 
-    if (!window.confirm(confirmMessage)) {
+    if (!window.confirm(format(confirmMessage))) {
       return;
     }
 
@@ -116,7 +127,7 @@ export function TenantDetail(props: TenantDetailProps) {
       }
     } catch (err) {
       console.error('Failed to update tenant status:', err);
-      setError(err instanceof Error ? err.message : 'Failed to update tenant');
+      setError(err instanceof Error ? verbatim(err.message) : t`Failed to update tenant`);
     } finally {
       setUpdating(false);
     }
@@ -142,7 +153,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
     const newName = editName().trim();
     if (!newName) {
-      setError('Name cannot be empty');
+      setError(t`Name cannot be empty`);
       return;
     }
 
@@ -159,7 +170,7 @@ export function TenantDetail(props: TenantDetailProps) {
       setIsEditing(false);
     } catch (err) {
       console.error('Failed to update tenant:', err);
-      setError(err instanceof Error ? err.message : 'Failed to update tenant');
+      setError(err instanceof Error ? verbatim(err.message) : t`Failed to update tenant`);
     } finally {
       setUpdating(false);
     }
@@ -190,23 +201,31 @@ export function TenantDetail(props: TenantDetailProps) {
     }
   }
 
+  /** The metadata card's "Settings" value: how many settings the tenant overrides. */
+  function settingsSummary(current: Tenant): string {
+    const settings = current.settings;
+    if (!settings) return format(t`Default settings`);
+    const count = Object.keys(settings).length;
+    return format(tn('{$count} custom setting', '{$count} custom settings', { count }));
+  }
+
   return (
     <div class="space-y-6">
       {/* Breadcrumb */}
-      <nav class="flex" aria-label="Breadcrumb">
+      <nav class="flex" aria-label={format(t`Breadcrumb`)}>
         <ol class="inline-flex items-center space-x-1 md:space-x-3">
           <li class="inline-flex items-center">
             <A
               href="/admin"
               class="inline-flex items-center text-sm font-medium text-secondary hover:text-primary"
             >
-              Admin
+              {format(t`Admin`)}
             </A>
           </li>
           <li>
             <div class="flex items-center">
               <svg
-                class="h-5 w-5 text-secondary"
+                class="h-5 w-5 text-secondary rtl:-scale-x-100"
                 fill="currentColor"
                 viewBox="0 0 20 20"
                 aria-hidden="true"
@@ -219,16 +238,16 @@ export function TenantDetail(props: TenantDetailProps) {
               </svg>
               <A
                 href="/admin/tenants"
-                class="ml-1 text-sm font-medium text-secondary hover:text-primary md:ml-2"
+                class="ms-1 text-sm font-medium text-secondary hover:text-primary md:ms-2"
               >
-                Tenants
+                {format(t`Tenants`)}
               </A>
             </div>
           </li>
           <li aria-current="page">
             <div class="flex items-center">
               <svg
-                class="h-5 w-5 text-secondary"
+                class="h-5 w-5 text-secondary rtl:-scale-x-100"
                 fill="currentColor"
                 viewBox="0 0 20 20"
                 aria-hidden="true"
@@ -239,8 +258,8 @@ export function TenantDetail(props: TenantDetailProps) {
                   clip-rule="evenodd"
                 />
               </svg>
-              <span class="ml-1 text-sm font-medium text-primary md:ml-2">
-                {tenant()?.name ?? 'Loading...'}
+              <span class="ms-1 text-sm font-medium text-primary md:ms-2">
+                {tenant()?.name ?? format(t`Loading...`)}
               </span>
             </div>
           </li>
@@ -249,25 +268,27 @@ export function TenantDetail(props: TenantDetailProps) {
 
       {/* Error Message */}
       <Show when={error()}>
-        <div
-          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
-          role="alert"
-        >
-          {error()}
-          <button
-            onClick={() => setError(null)}
-            class="ml-2 text-status-error-text underline hover:opacity-80"
+        {message => (
+          <div
+            class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
+            role="alert"
           >
-            Dismiss
-          </button>
-        </div>
+            {format(message())}
+            <button
+              onClick={() => setError(null)}
+              class="ms-2 text-status-error-text underline hover:opacity-80"
+            >
+              {format(t`Dismiss`)}
+            </button>
+          </div>
+        )}
       </Show>
 
       {/* Loading State */}
       <Show when={loading()}>
         <div class="flex items-center justify-center py-12">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-secondary">Loading tenant details...</span>
+          <span class="ms-2 text-secondary">{format(t`Loading tenant details...`)}</span>
         </div>
       </Show>
 
@@ -305,13 +326,13 @@ export function TenantDetail(props: TenantDetailProps) {
                             disabled={updating()}
                             class="btn btn-primary btn-sm"
                           >
-                            Save
+                            {format(t({ ctx: 'verb' })`Save`)}
                           </button>
                           <button
                             onClick={cancelEdit}
                             class="rounded bg-surface-hover px-2 py-1 text-sm text-primary hover:bg-surface-hover"
                           >
-                            Cancel
+                            {format(t`Cancel`)}
                           </button>
                         </div>
                       }
@@ -321,7 +342,7 @@ export function TenantDetail(props: TenantDetailProps) {
                         <button
                           onClick={startEditing}
                           class="rounded p-1 text-secondary hover:bg-surface-hover hover:text-primary"
-                          aria-label="Edit name"
+                          aria-label={format(t`Edit name`)}
                         >
                           <svg
                             class="h-4 w-4"
@@ -345,7 +366,9 @@ export function TenantDetail(props: TenantDetailProps) {
                         {currentTenant().slug}
                       </code>
                       <span>|</span>
-                      <span title={currentTenant().id}>{currentTenant().id.slice(0, 8)}...</span>
+                      <span title={currentTenant().id} dir="ltr">
+                        {currentTenant().id.slice(0, 8)}...
+                      </span>
                     </div>
                   </div>
                 </div>
@@ -353,7 +376,10 @@ export function TenantDetail(props: TenantDetailProps) {
                 {/* Status Badge and Actions */}
                 <div class="flex items-center space-x-4">
                   <span class={`chip ${TENANT_STATUS_CHIP[currentTenant().status]}`}>
-                    {currentTenant().status}
+                    {format(
+                      TENANT_STATUS_LABEL[currentTenant().status] ??
+                        verbatim(currentTenant().status),
+                    )}
                   </span>
 
                   {/* Status Actions Dropdown */}
@@ -367,16 +393,16 @@ export function TenantDetail(props: TenantDetailProps) {
                           e.currentTarget.value = '';
                         }
                       }}
-                      class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1.5 pr-8 text-sm focus:border-brand focus:outline-none focus-ring disabled:opacity-50"
-                      aria-label="Change tenant status"
+                      class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1.5 pe-8 text-sm focus:border-brand focus:outline-none focus-ring disabled:opacity-50"
+                      aria-label={format(t`Change tenant status`)}
                     >
-                      <option value="">Change Status...</option>
+                      <option value="">{format(t`Change Status...`)}</option>
                       {STATUS_ACTIONS[currentTenant().status].map(action => (
-                        <option value={action.nextStatus}>{action.label}</option>
+                        <option value={action.nextStatus}>{format(action.label)}</option>
                       ))}
                     </select>
                     <svg
-                      class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                      class="pointer-events-none absolute end-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
                       fill="none"
                       stroke="currentColor"
                       viewBox="0 0 24 24"
@@ -396,55 +422,51 @@ export function TenantDetail(props: TenantDetailProps) {
               {/* Metadata */}
               <div class="mt-6 grid grid-cols-1 gap-4 border-t border-bdr pt-6 sm:grid-cols-3">
                 <div>
-                  <dt class="text-sm font-medium text-secondary">Created</dt>
+                  <dt class="text-sm font-medium text-secondary">{format(t`Created`)}</dt>
                   <dd class="mt-1 text-sm text-heading">
                     {formatDate(currentTenant().created_at)}
                   </dd>
                 </div>
                 <div>
-                  <dt class="text-sm font-medium text-secondary">Last Updated</dt>
+                  <dt class="text-sm font-medium text-secondary">{format(t`Last Updated`)}</dt>
                   <dd class="mt-1 text-sm text-heading">
                     {formatDate(currentTenant().updated_at)}
                   </dd>
                 </div>
                 <div>
-                  <dt class="text-sm font-medium text-secondary">Settings</dt>
-                  <dd class="mt-1 text-sm text-heading">
-                    {currentTenant().settings
-                      ? `${Object.keys(currentTenant().settings!).length} custom settings`
-                      : 'Default settings'}
-                  </dd>
+                  <dt class="text-sm font-medium text-secondary">{format(t`Settings`)}</dt>
+                  <dd class="mt-1 text-sm text-heading">{settingsSummary(currentTenant())}</dd>
                 </div>
               </div>
             </div>
 
             {/* Navigation Tabs */}
             <div class="border-b border-bdr">
-              <nav class="-mb-px flex space-x-8" aria-label="Tabs">
+              <nav class="-mb-px flex space-x-8" aria-label={format(t`Tabs`)}>
                 <A
                   href={`/admin/tenants/${props.tenantId}`}
                   class="whitespace-nowrap border-b-2 border-brand px-1 py-4 text-sm font-medium text-brand"
                   end
                 >
-                  Overview
+                  {format(t`Overview`)}
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/quotas`}
                   class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
                 >
-                  Quotas
+                  {format(t`Quotas`)}
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/api-keys`}
                   class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
                 >
-                  API Keys
+                  {format(t`API Keys`)}
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/usage`}
                   class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
                 >
-                  Usage
+                  {format(t`Usage`)}
                 </A>
               </nav>
             </div>
@@ -466,9 +488,9 @@ export function TenantDetail(props: TenantDetailProps) {
                       />
                     </svg>
                   </div>
-                  <div class="ml-4">
-                    <h3 class="text-sm font-medium text-heading">Manage Quotas</h3>
-                    <p class="text-sm text-secondary">Configure resource limits</p>
+                  <div class="ms-4">
+                    <h3 class="text-sm font-medium text-heading">{format(t`Manage Quotas`)}</h3>
+                    <p class="text-sm text-secondary">{format(t`Configure resource limits`)}</p>
                   </div>
                 </div>
               </A>
@@ -488,9 +510,9 @@ export function TenantDetail(props: TenantDetailProps) {
                       />
                     </svg>
                   </div>
-                  <div class="ml-4">
-                    <h3 class="text-sm font-medium text-heading">API Keys</h3>
-                    <p class="text-sm text-secondary">Manage authentication keys</p>
+                  <div class="ms-4">
+                    <h3 class="text-sm font-medium text-heading">{format(t`API Keys`)}</h3>
+                    <p class="text-sm text-secondary">{format(t`Manage authentication keys`)}</p>
                   </div>
                 </div>
               </A>
@@ -510,9 +532,9 @@ export function TenantDetail(props: TenantDetailProps) {
                       />
                     </svg>
                   </div>
-                  <div class="ml-4">
-                    <h3 class="text-sm font-medium text-heading">Usage Analytics</h3>
-                    <p class="text-sm text-secondary">View usage statistics</p>
+                  <div class="ms-4">
+                    <h3 class="text-sm font-medium text-heading">{format(t`Usage Analytics`)}</h3>
+                    <p class="text-sm text-secondary">{format(t`View usage statistics`)}</p>
                   </div>
                 </div>
               </A>

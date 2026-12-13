@@ -72,6 +72,7 @@ import { SubAgentCardVM } from '../viewmodel/sub-agent-card-vm.js';
 import { SPAN_ACTIVITY } from '../lib/hit-test.js';
 import { normalizeLinkSpans } from '../lib/linkify.js';
 import { cleanCallOutput } from '../lib/activity-presentation.js';
+import { format, t } from '../l10n';
 
 // =============================================================================
 // Types
@@ -444,6 +445,16 @@ function convertToolExecutionEvent(event: ToolExecutionEvent): ActivityCard {
   };
 }
 
+/** "Read src/a.rs": a read call as its card describes it. */
+function readFileText(path: string): string {
+  return format(t({ comment: 'path: the file the agent read' })`Read ${path}`);
+}
+
+/** "Edit src/a.rs": an edit call as its card describes it. */
+function editFileText(path: string): string {
+  return format(t({ comment: 'path: the file the agent edited' })`Edit ${path}`);
+}
+
 /**
  * Builds a human-readable command description from tool execution event.
  */
@@ -472,18 +483,18 @@ function buildCommandDescription(
   }
 
   if (toolName === 'read' || toolName === 'Read') {
-    const path = args['file_path'] || args['path'] || '';
-    return `Read ${path}`;
+    const path = String(args['file_path'] || args['path'] || '');
+    return readFileText(path);
   }
 
   if (toolName === 'write' || toolName === 'Write') {
-    const path = args['file_path'] || args['path'] || '';
-    return `Write ${path}`;
+    const path = String(args['file_path'] || args['path'] || '');
+    return format(t({ comment: 'path: the file the agent wrote' })`Write ${path}`);
   }
 
   if (toolName === 'edit' || toolName === 'Edit') {
-    const path = args['file_path'] || args['path'] || '';
-    return `Edit ${path}`;
+    const path = String(args['file_path'] || args['path'] || '');
+    return editFileText(path);
   }
 
   // Default: tool_name with simplified args
@@ -669,12 +680,12 @@ export function pairToolCallCards(started: ActivityCard, result: ActivityCard): 
   const files = ((started.content as Record<string, unknown>)['files'] ?? []) as Array<{
     path: string;
   }>;
-  const verb = started.type === 'read' ? 'Read' : 'Edit';
+  const path = files[0]?.path ?? '';
   return {
     ...started,
     type: 'ran',
     content: {
-      command: `${verb} ${files[0]?.path ?? ''}`.trim(),
+      command: (started.type === 'read' ? readFileText(path) : editFileText(path)).trim(),
       output: resultContent['output'] ?? '',
       exitCode,
       duration: Math.max(0, result.timestamp.getTime() - started.timestamp.getTime()),
@@ -733,6 +744,25 @@ function convertUserInputEvent(event: SessionUserInputEvent): ActivityCard {
   };
 }
 
+/** "Turn completed: end_turn" (the reason is the agent's own stop reason, as it reports it). */
+function turnCompletedSummary(reason: string): string {
+  return format(
+    t({
+      comment: "reason: the agent's stop reason, as the agent reports it (end_turn)",
+    })`Turn completed: ${reason}`,
+  );
+}
+
+/** "Input tokens: 1000" (the count as the event carries it, ungrouped). */
+function inputTokensLine(tokens: string): string {
+  return format(t({ comment: 'tokens: a token count' })`Input tokens: ${tokens}`);
+}
+
+/** "Output tokens: 1000". */
+function outputTokensLine(tokens: string): string {
+  return format(t({ comment: 'tokens: a token count' })`Output tokens: ${tokens}`);
+}
+
 /**
  * Converts a SessionTurnCompleteEvent to ActivityCard content.
  */
@@ -742,10 +772,10 @@ function convertTurnCompleteEvent(event: SessionTurnCompleteEvent): ActivityCard
     type: 'completed',
     timestamp: eventDate(event),
     content: {
-      summary: `Turn completed: ${event.stop_reason}`,
+      summary: turnCompletedSummary(String(event.stop_reason)),
       accomplishments: [
-        `Input tokens: ${event.input_tokens}`,
-        `Output tokens: ${event.output_tokens}`,
+        inputTokensLine(String(event.input_tokens)),
+        outputTokensLine(String(event.output_tokens)),
       ],
     },
   };

@@ -12,9 +12,9 @@ mod support;
 use ah_tui::view_model::agent_session_model::AgentSessionMouseAction;
 use support::{render_hits, render_snapshot, vm_with_events};
 
-/// Verifies copy and expand buttons register mouse hit zones.
+/// Verifies each card header registers a toggle hit zone (AAT-AREQ2).
 #[test]
-fn registers_copy_and_expand_hit_zones() {
+fn registers_a_header_toggle_zone_per_card() {
     let events = vec![
         ah_core::SessionEvent::Thought {
             thought: "first".into(),
@@ -30,19 +30,25 @@ fn registers_copy_and_expand_hit_zones() {
     let vm = vm_with_events("hit-session", events, 4);
 
     let hits = render_hits(&vm, 80, 24);
-    let copy_hits: Vec<_> = hits
+    // Each card's header row toggles it (AAT-AREQ2); there are no
+    // copy/expand buttons (AAT-AREQ1).
+    let toggles: Vec<_> = hits
         .zones()
         .iter()
-        .filter(|z| matches!(z.action, AgentSessionMouseAction::Copy(_)))
+        .filter(|z| matches!(z.action, AgentSessionMouseAction::ToggleCard(_)))
         .collect();
-    let expand_hits: Vec<_> = hits
-        .zones()
-        .iter()
-        .filter(|z| matches!(z.action, AgentSessionMouseAction::Expand(_)))
-        .collect();
-
-    assert!(!copy_hits.is_empty(), "expected copy hit zones");
-    assert!(!expand_hits.is_empty(), "expected expand hit zones");
+    assert_eq!(toggles.len(), 2, "one header zone per card");
+    assert!(
+        toggles.iter().all(|z| z.rect.height == 1),
+        "a header is one row"
+    );
+    assert!(
+        !hits.zones().iter().any(|z| matches!(
+            z.action,
+            AgentSessionMouseAction::Copy(_) | AgentSessionMouseAction::Expand(_)
+        )),
+        "no control-box buttons"
+    );
 }
 
 /// Verifies fork hit zone targets the correct visible card index.

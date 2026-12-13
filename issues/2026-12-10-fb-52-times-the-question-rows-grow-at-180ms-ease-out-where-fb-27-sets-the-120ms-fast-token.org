@@ -1,0 +1,31 @@
+#+TITLE: FB-52 times the question row's grow at 180 ms ease-out where FB-27 sets the 120 ms fast token
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/feedback.md= (FB-27, FB-52)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-27, FB-52
+  :severity: low -- the brief contradicts itself; the code follows FB-27
+  :END:
+
+* Observed
+
+  =.question-expand= transitions =grid-template-rows var(--motion-duration-fast) var(--motion-ease-standard)= (=webui/app/src/app.css:2825-2829@0abed1535a=).
+
+* Expected
+
+  FB-27 (specs/Design-System/WebUI/feedback.md:256-259@0abed1535a): "at the fast motion token (`--motion-duration-fast`, 120 ms at Normal speed ...; `--motion-ease-standard`)". FB-52 (specs/Design-System/WebUI/feedback.md:363-364@0abed1535a): "the open row grows and shrinks in height (FB-27) at the motion tokens (180 ms ease-out)". Proposed: FB-52 drops "(180 ms ease-out)".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Spec-only change.
+
+* Related
+
+  Design-System.md § Motion.

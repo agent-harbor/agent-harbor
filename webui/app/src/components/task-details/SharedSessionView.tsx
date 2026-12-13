@@ -24,10 +24,13 @@
 
 import { For, Show, createSignal } from 'solid-js';
 
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
+
 import { ActivityFeed, type ActivityFeedProps } from './ActivityFeed';
 import { ModifiedFiles } from '@agent-harbor/webui-shared/components/task-details/ModifiedFiles';
 import { FileDiff } from '@agent-harbor/webui-shared/components/task-details/FileDiff';
 import { SuggestComposer } from '@agent-harbor/webui-shared/components/task-details/SuggestComposer';
+import { ComposerTextarea } from '@agent-harbor/webui-shared/components/common/ComposerTextarea';
 import type { SuggestionVM } from '@agent-harbor/webui-shared/viewmodel/suggestion-vm';
 import {
   SharedSessionTimeline,
@@ -134,10 +137,19 @@ function PresenceStrip(props: { participants: PresenceParticipant[] }) {
       class="flex flex-wrap items-center gap-1.5 border-b border-bdr bg-surface px-4 py-1.5 text-[11px]"
       data-testid="presence-strip"
       role="status"
-      aria-label="Session participants"
+      aria-label={format(t`Session participants`)}
     >
-      <span class="font-semibold text-muted">Here:</span>
-      <Show when={here().length > 0} fallback={<span class="text-muted">just you</span>}>
+      <span class="font-semibold text-muted">
+        {format(t({ comment: 'Leads the list of the people viewing the shared session.' })`Here:`)}
+      </span>
+      <Show
+        when={here().length > 0}
+        fallback={
+          <span class="text-muted">
+            {format(t({ comment: 'Nobody else is viewing the shared session.' })`just you`)}
+          </span>
+        }
+      >
         <For each={here()}>
           {p => (
             <span
@@ -154,15 +166,21 @@ function PresenceStrip(props: { participants: PresenceParticipant[] }) {
                 }`}
                 aria-hidden="true"
               />
-              <span class="text-heading">{p.name}</span>
+              <span class="text-heading" dir="auto">
+                {p.name}
+              </span>
               <Show when={p.driving}>
                 <span class="text-brand" data-testid="presence-driving">
-                  driving
+                  {format(
+                    t({
+                      comment: 'A participant is steering the agent of the shared session.',
+                    })`driving`,
+                  )}
                 </span>
               </Show>
               <Show when={p.typing}>
                 <span class="text-muted italic" data-testid="presence-typing">
-                  typing…
+                  {format(t`typing…`)}
                 </span>
               </Show>
             </span>
@@ -204,9 +222,20 @@ export function SharedSessionView(props: SharedSessionViewProps) {
         data-testid="shared-session-banner"
         role="status"
       >
-        <span class="font-semibold text-heading">Viewing a shared session</span>
+        <span class="font-semibold text-heading">{format(t`Viewing a shared session`)}</span>
         <Show when={props.ownerName}>
-          <span data-testid="shared-session-owner">shared by {props.ownerName}</span>
+          {owner => (
+            <span data-testid="shared-session-owner">
+              {(() => {
+                const ownerName = owner();
+                return format(
+                  t({
+                    comment: 'ownerName is the display name of the session owner.',
+                  })`shared by ${ownerName}`,
+                );
+              })()}
+            </span>
+          )}
         </Show>
         <Show when={props.shareScope}>
           <span aria-hidden="true">·</span>
@@ -214,7 +243,17 @@ export function SharedSessionView(props: SharedSessionViewProps) {
         </Show>
         <span aria-hidden="true">·</span>
         <span>
-          {props.driveMode ? 'co-driving' : props.suggestMode ? 'suggesting' : 'read-only'}
+          {props.driveMode
+            ? format(
+                t({ comment: 'The viewer may steer the agent of the shared session.' })`co-driving`,
+              )
+            : props.suggestMode
+              ? format(
+                  t({
+                    comment: 'The viewer may propose messages that the owner approves.',
+                  })`suggesting`,
+                )
+              : format(t`read-only`)}
         </span>
       </div>
 
@@ -259,10 +298,12 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                   data-testid="coordination-hint"
                   role="status"
                 >
-                  Someone else is composing — coordinate to avoid contradictory instructions.
+                  {format(
+                    t`Someone else is composing — coordinate to avoid contradictory instructions.`,
+                  )}
                 </div>
               </Show>
-              <textarea
+              <ComposerTextarea
                 value={draft()}
                 onInput={e => {
                   setDraft(e.currentTarget.value);
@@ -274,16 +315,23 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                     handleDriveSubmit();
                   }
                 }}
-                placeholder="Steer the agent as a co-driver…"
-                rows={2}
-                class="w-full resize-none rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand/40"
+                placeholder={format(t`Steer the agent as a co-driver…`)}
+                class="block w-full rounded border border-bdr bg-transparent p-2 text-[12px] text-primary outline-none placeholder-muted focus:border-brand/40"
                 data-testid="co-driver-input"
-                aria-label="Co-driver message"
+                aria-label={format(t`Co-driver message`)}
               />
               <div class="mt-1.5 flex items-center justify-between">
                 <span class="text-[10px] text-muted">
-                  Your messages reach the agent as{' '}
-                  <span class="font-mono">[from: you (guest)]</span>
+                  {format(
+                    t({
+                      comment:
+                        'Followed by the tag the agent sees before each message, [from: you (guest)], which is not translated.',
+                    })`Your messages reach the agent as`,
+                  )}{' '}
+                  <span class="font-mono" dir="ltr">
+                    {/* The tag the server puts before a guest's message: never translated. */}
+                    {format(verbatim('[from: you (guest)]'))}
+                  </span>
                 </span>
                 <button
                   type="button"
@@ -292,7 +340,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
                   class="rounded border border-status-success/40 bg-status-success-bg px-3 py-1 text-[11px] font-bold text-status-success-text transition-colors hover:bg-status-success/20 disabled:cursor-not-allowed disabled:opacity-50"
                   data-testid="co-driver-submit"
                 >
-                  Send
+                  {format(t`Send`)}
                 </button>
               </div>
             </div>
@@ -313,7 +361,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
 
         {/* Reused owner diff components, read-only. */}
         <div
-          class="hidden min-h-0 w-96 flex-col border-l border-bdr md:flex"
+          class="hidden min-h-0 w-96 flex-col border-s border-bdr md:flex"
           data-testid="shared-session-files"
         >
           <ModifiedFiles
@@ -323,7 +371,7 @@ export function SharedSessionView(props: SharedSessionViewProps) {
             statusFilter={statusFilter()}
             onStatusFilterChange={setStatusFilter}
             onFileSelect={() => undefined}
-            emptyMessage="No file changes in this shared session."
+            emptyMessage={format(t`No file changes in this shared session.`)}
           />
           <div class="min-h-0 flex-1 overflow-y-auto">
             <For each={visibleFiles()}>

@@ -1,0 +1,68 @@
+#+TITLE: The Fleet Balance specs count an initiative without a manager both as ready work and as work waiting on the operator
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only today (=crates/ah-rest-server/src/workspace_index.rs= =ready_work= and =crates/ah-rest-server/src/fleet_balance/gather.rs= count no initiative either way)
+  :spec: specs/Fleet-Balance/Balance-Model.md § Backlog supply B; specs/Fleet-Capacity.md § Signal 3; specs/Fleet-Balance/Fleet-Balance.md § Summary
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Three statements of the suite classify initiatives differently:
+  - Balance-Model.md lines 264-268: work that waits on the operator "is not in
+    =B=" and includes "initiatives without a manager"; the snapshot reports it
+    as =waiting_on_operator.initiatives= (lines 661-664; the contract type's
+    doc: "Initiatives without a manager.").
+  - Fleet-Capacity.md lines 158-161 (Signal 3, which Balance-Model's
+    =ready_work= cites at lines 226-227): ready work includes "initiatives
+    whose plan is approved and has no =:manager:="; Balance-Model.md line 258
+    lists their absence from =B= as a known limit of the ready-work count.
+  - Fleet-Balance.md lines 79-81: the backlog is "planned milestones whose
+    dependencies are done, open issues worth fixing, and approved initiatives
+    waiting for a plan".
+
+  An initiative whose plan is approved and that has no manager is in =B= by
+  the second statement and out of =B=, waiting on the operator, by the first.
+  The third names yet another state (approved, no plan yet). Nothing counts
+  initiatives today, so the code takes no side; whoever builds either count
+  has to pick one.
+
+* Expected
+
+  One definition: which initiative states are ready work (a session can start
+  on them without the operator) and which wait on the operator's decision, the
+  two sets disjoint, stated the same in the three specs.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Balance-Model.md=: lines 226-227, 258, 264-268, 661-664
+  - =specs/Fleet-Capacity.md=: lines 158-161
+  - =specs/Fleet-Balance/Fleet-Balance.md=: lines 79-81
+  - =crates/ah-rest-api-contract/src/fleet_balance.rs=: lines 251-252 (=WaitingOnOperator::initiatives=)
+  - =crates/ah-rest-server/src/workspace_index.rs=: lines 523-524 (initiatives not counted as ready work)
+  - =crates/ah-rest-server/src/fleet_balance/gather.rs=: line 18 (initiatives not counted as waiting)
+
+* Related
+
+  - 2026-12-10-the-fleet-balance-never-counts-specs-plans-or-initiatives-waiting-on-the-operator
+    (draft, same audit).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A documentation check: after the fix, Balance-Model.md § Backlog supply,
+  Fleet-Capacity.md § Signal 3 and Fleet-Balance.md § Summary name disjoint
+  initiative states for ready work and for =waiting_on_operator.initiatives=.
+  Once both counts are built, a test with one initiative in each state counts
+  one in =B= and one in =waiting_on_operator.initiatives=, and none in both.
+  Negative control: a milestone-only checkout counts no initiative in either.

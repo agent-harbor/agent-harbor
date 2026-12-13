@@ -1,0 +1,64 @@
+#+TITLE: Multiplexer auto-detection always picks tmux instead of the first of tmux, zellij, screen found on =PATH=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/tui.rs= (=TuiArgs::create_multiplexer=)
+  :spec: =specs/CLI/README.md= § Multiplexer Integration, line 167 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  When neither =--multiplexer= nor the =tui.multiplexer= key names a concrete
+  multiplexer, and =ah tui= runs outside any supported terminal or multiplexer
+  (=MultiplexerChoice::UnsupportedEnvironment=), =TuiArgs::create_multiplexer=
+  (=crates/ah-cli/src/tui.rs:1173-1203@0abed1535a=) returns
+  =TmuxMultiplexer::default()= unconditionally:
+
+  #+begin_example
+  None | Some(TerminalMultiplexer::Auto) => {
+      // Auto-detection: default to tmux (highest priority)
+      Ok(Box::new(ah_mux::TmuxMultiplexer::default()))
+  }
+  #+end_example
+
+  Nothing probes =PATH=: =create_and_enter_multiplexer_session=
+  (=tui.rs:1217-1230=) then checks =is_available()= on that tmux instance and
+  bails with "Multiplexer 'tmux' is not available on this system". A host with
+  zellij or screen but no tmux gets that error instead of a zellij or screen
+  session. A priority-ordered probe exists, =ah_mux::default_multiplexer=
+  (=crates/ah-mux/src/lib.rs:80=, tmux first and each candidate checked with
+  =is_available()=), but this path does not use it.
+
+* Expected
+
+  =specs/CLI/README.md:167@0abed1535a= § Multiplexer Integration → Selection:
+  "=--multiplexer= config value determines which tool is used. Autodetect if
+  unset (tmux > zellij > screen if found in PATH)."
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of =create_multiplexer= and its caller
+  =run_with_multiplexer= (=tui.rs:1140-1150=, the =UnsupportedEnvironment= arm);
+  the only availability check on this path is the bail in
+  =create_and_enter_multiplexer_session=.
+
+* Related
+
+  - =specs/CLI/tui.md:16= (the =auto= default of =tui.multiplexer=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On a Linux host with zellij on =PATH= and no tmux, from a plain terminal that
+  is not one of the detected emulators, run =ah tui= with no =tui.multiplexer=
+  set: it tries tmux. Unit-test idea: inject a =PATH= lookup into
+  =create_multiplexer= and assert zellij is chosen when only zellij resolves.

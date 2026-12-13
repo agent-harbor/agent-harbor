@@ -1,0 +1,101 @@
+#+TITLE: The macOS app's CLI symlink helpers point /usr/local/bin/ah at the bundle's cli/ah, which Packaging.md forbids, not at the bundled cli/ah-launcher
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =electron-app/src/main/cli-symlink.ts= (=resolveAhBinaryPath=, =createSymlink=), =apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift=, =electron-app/build-resources/ah-macos-launcher.sh=
+  :spec: =specs/Packaging.md= § macOS Packaging → CLI Symlink
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Electron helper links the system command straight to the CLI inside
+  the bundle (electron-app/src/main/cli-symlink.ts:50-52,207-210@421bab188):
+
+  #+begin_example
+  function resolveAhBinaryPath(): string {
+    return join(process.resourcesPath, 'cli', 'ah');
+  }
+  ...
+  const shellCmd = `mkdir -p /usr/local/bin && rm -f '${SYMLINK_PATH}' && ln -sf '${ahPath}' '${SYMLINK_PATH}'`;
+  #+end_example
+
+  The SwiftUI helper that the spec names as the implementation does the same
+  (=CLISymlinkHelper.swift:33-37=: ="\(bundlePath)/Contents/Resources/cli/ah"=).
+
+  Both bundles already ship the stable launcher the spec describes:
+  electron-builder.yml:115-116 copies =build-resources/ah-macos-launcher.sh=
+  to =cli/ah-launcher=, and nix/macos-app.nix:416 does the same. The launcher
+  execs =~/Library/Application Support/Agent Harbor/current/bin/ah= (or the
+  =current.json= version) and falls back to the bundle. Neither helper uses
+  it. =install/install-native.sh= does link =ah-launcher=.
+
+  The Electron helper is not called at the moment: its call in
+  =electron-app/src/main/index.ts= is commented out in favour of the wizard,
+  and the wizard's System Setup endpoint is a placeholder (see Related). It
+  is still the code path the wizard is meant to reach.
+
+* Expected
+
+  specs/Packaging.md:3216-3227@421bab188:
+
+  #+begin_example
+  On first launch, the host app offers to create `/usr/local/bin/ah` as a stable
+  launcher. The launcher resolves the active user payload under
+  `~/Library/Application Support/Agent Harbor/current` and then execs that
+  version's `bin/ah`. It must not point directly at
+  `/Applications/Agent Harbor.app/Contents/Resources/cli/ah`, because replacing
+  or deleting the app bundle would then invalidate active runners.
+  ...
+  - Preference stored in UserDefaults to avoid repeated prompts
+
+  Implementation: `apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift`
+  #+end_example
+
+  The section also names the SwiftUI app as the implementation, although the
+  same spec says that app is not shipped (§ macOS App Bundle Structure). The
+  shipped app keeps the preference in electron-store, not UserDefaults.
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  421bab188b; nothing was built or run.
+
+* Suggested direction
+
+  Point both helpers (or only the Electron one, and drop the Swift reference
+  from the spec) at =cli/ah-launcher=, or install a copy of the launcher, as
+  the install script's step 9 intends. Update the "Implementation:" line to
+  name =electron-app/src/main/cli-symlink.ts=.
+
+* Related
+
+  - 2026-12-10-the-desktop-wizards-system-setup-step-cannot-install-the-snapshot-daemon-or-the-cli-symlink.org
+  - 2026-11-19-packaging-md-says-usr-local-bin-ah-is-not-a-symlink-but-the-macos-installer-symlinks-it.org (the install script's link, to =ah-launcher=)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: the test idea recorded with
+  the finding, a unit test of =cli-symlink.ts= (in the =electron-app= unit
+  tests) that stubs the =osascript= runner, calls =createSymlink=, captures
+  the shell command and asserts that the link target is
+  =<resources>/cli/ah-launcher=. Today the captured =ln -sf= names
+  =<resources>/cli/ah=, so the assertion fails for the stated reason. A
+  second assertion: =resolveAhBinaryPath()= does not return the bundle's
+  =cli/ah=.
+
+  Control: the same harness asserts that the captured command still creates
+  =/usr/local/bin= and replaces an existing =/usr/local/bin/ah=, which holds
+  today. On a Mac, the manual equivalent: accept the prompt, then
+  =readlink /usr/local/bin/ah= shows
+  =/Applications/Agent Harbor.app/Contents/Resources/cli/ah= today and must
+  show the bundle's =cli/ah-launcher= (or a copied launcher) instead; the
+  control there is that =install/install-native.sh='s link already points
+  at =ah-launcher=. The SwiftUI helper needs no test if the spec stops
+  naming it; otherwise the same assertion on =CLISymlinkHelper.swift=.
+  macOS only.

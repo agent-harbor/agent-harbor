@@ -12,7 +12,8 @@
 //!
 //! 1. bind exactly the session's connector credentials, each under the vault
 //!    service its manifest declares (decision H), from the unlocked vault
-//!    (`broker_bridge::load_connector_relay`), refusing the launch if one is
+//!    (`broker_bridge::load_connector_relay`, a session's binding table, which
+//!    binds no `[[executor_credentials]]`), refusing the launch if one is
 //!    not sealed or its sealed hosts share none with the manifest's;
 //! 2. start the M7c broker (`llm_api_proxy::connector_broker`) on a loopback
 //!    port with a fresh per-session CA and proxy secret, refusing the launch if
@@ -46,7 +47,7 @@ use crate::agent::extensions_launch::{
     ConnectorBrokerAccess, ResolvedExtension, is_credentialed_connector,
 };
 use crate::credentials::service_credentials::broker_bridge::{
-    ConnectorBindingSpec, connector_binding_specs, load_connector_relay,
+    BindingTable, ConnectorBindingSpec, connector_binding_specs, load_binding_table,
 };
 
 /// The directory under the session's isolated home that holds the broker's
@@ -142,14 +143,23 @@ pub async fn start_session_connector_broker(
     let specs = connector_binding_specs(connectors.iter().map(|item| &item.extra.manifest))
         .context("refusing to launch: the connectors' credentials cannot be brokered")?;
     let names: Vec<&str> = connectors.iter().map(|item| item.extra.name()).collect();
-    start_connector_broker(&specs, &names, open_vault, config, ca_dir, reach)
-        .await
-        .context("refusing to launch")
-        .map(Some)
+    start_connector_broker(
+        &specs,
+        BindingTable::Session,
+        &names,
+        open_vault,
+        config,
+        ca_dir,
+        reach,
+    )
+    .await
+    .context("refusing to launch")
+    .map(Some)
 }
 
 /// Start an egress broker serving exactly `specs` (bound from the vault
-/// `open_vault` yields), for the connectors `connectors` (named in the log),
+/// `open_vault` yields into a `table` broker, which refuses a spec of a kind it
+/// does not bind), for the connectors `connectors` (named in the log),
 /// with its CA certificate written to `ca_dir`. `reach` is the address its
 /// clients dial for the host's loopback, or `None` for the listener's own.
 ///
@@ -157,11 +167,13 @@ pub async fn start_session_connector_broker(
 /// ([`start_session_connector_broker`]) and the broker the approved-call
 /// executor starts for one call (`crate::extensions::connector_call`, Department
 /// SaaS Connectors M7e), which differ only in which credentials they bind: a
-/// session's `[[credentials]]`, or a connector's `[[executor_credentials]]`.
+/// session's `[[credentials]]` ([`BindingTable::Session`]), or a connector's
+/// `[[executor_credentials]]` ([`BindingTable::ApprovedCall`]).
 /// A credential that cannot be bound, or a broker that cannot start, is an
 /// error naming the connector and credential.
 pub async fn start_connector_broker(
     specs: &[ConnectorBindingSpec],
+    table: BindingTable,
     connectors: &[&str],
     open_vault: impl FnOnce() -> Result<Vault>,
     config: ConnectorBrokerConfig,
@@ -169,7 +181,7 @@ pub async fn start_connector_broker(
     reach: Option<IpAddr>,
 ) -> Result<SessionConnectorBroker> {
     let vault = open_vault()?;
-    let (relay, tokens) = load_connector_relay(vault, specs)?;
+    let (relay, tokens) = load_binding_table(vault, specs, table)?;
     let broker = ConnectorEgressBroker::bind(config, relay, tokens)
         .await
         .context("the connector egress broker could not start")?;

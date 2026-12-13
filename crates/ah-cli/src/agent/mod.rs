@@ -52,6 +52,8 @@ pub mod necessary_services;
 pub mod notification_hook;
 pub mod status_line;
 pub mod turn_boundary;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows_state_hiding;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
 // `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows

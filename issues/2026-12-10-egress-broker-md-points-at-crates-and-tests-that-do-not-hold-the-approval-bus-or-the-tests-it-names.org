@@ -1,0 +1,84 @@
+#+TITLE: Egress-Broker.md points at crates and tests that do not hold the approval bus or the tests it names
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-egress-broker (=ControlSocketGrantSink=, =request_domain=); crates/ah-session-supervision; crates/ah-sudo-broker (=approval=, =server::evaluate_domain=, =domain=); crates/ah-cli/src/agent/sudo.rs (=ArmedBroker=, =RecorderGateLink=)
+  :spec: specs/Sandboxing/Egress-Broker.md § Implementation Status, § Implementation, § Key Integration Tests
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - § Implementation Status: "Session supervision & approval integration:
+    =✓= (=crates/ah-session-supervision=)", and § Implementation:
+    "=crates/ah-session-supervision=: Human-in-the-loop approval bus and
+    session state propagation." That crate holds session supervision and
+    recovery (launch authority, OOM evidence, pause, replacement stop); it has
+    no approval bus and no egress or domain code. The bus is
+    =ah_sudo_broker::approval= (=PendingRegistry=, =ApprovalDecider=), the
+    domain path is =ah_sudo_broker::server::evaluate_domain=, and the session
+    wiring is =ArmedBroker= and =RecorderGateLink= in
+    =crates/ah-cli/src/agent/sudo.rs=.
+  - § Implementation: =crates/ah-egress-broker= does "Dynamic domain request
+    handling, firewall filter arming, and pending request registry". The crate
+    holds two things: =ControlSocketGrantSink= and the =request_domain=
+    client; it re-exports the registry from =ah-sudo-broker= and arms no
+    firewall (sandbox-core does).
+  - § Key Integration Tests: "=crates/ah-egress-broker/tests=: Dynamic domain
+    approval, resolver control channel, and fail-closed timeout tests." The
+    crate has no =tests/= directory, only two unit tests (the =AddHost= line,
+    and an unset socket). The end-to-end tests are
+    =tests/e2e-tests/acp-client-runs-scenario/tests/egress_request_domain_e2e.rs=
+    and =crates/sandbox-core/tests/egress_allowlist_e2e.rs= (with
+    =verify_egress_firewall_installs_under_nonroot_uid_map=), and the broker's
+    fail-closed cases are the unit tests in
+    =crates/ah-sudo-broker/src/server.rs=. The only timeout test is the
+    generic registry's =pending_registry_times_out_fail_closed=
+    (=crates/ah-sudo-broker/src/approval.rs=, with a sudo request); a
+    session's domain =PendingRegistry= is created without a timeout, so in a
+    session a domain request never times out.
+
+* Expected
+
+  The Implementation Status, Implementation and Key Integration Tests
+  sections name where the egress broker lives and what tests it: the crates
+  above and the test files that exist. A "fail-closed timeout" test should be
+  named only if one exists (and the registry has a timeout to test).
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - specs/Sandboxing/Egress-Broker.md:15-17, 467-474.
+  - crates/ah-egress-broker: src/lib.rs, src/grant.rs, src/client.rs and
+    Cargo.toml only (=git ls-tree HEAD crates/ah-egress-broker=).
+  - =git ls-tree HEAD crates/ah-session-supervision= and =git grep -i
+    "egress\|PendingRegistry" HEAD -- crates/ah-session-supervision=: no
+    approval or egress code.
+  - crates/ah-sudo-broker/src/server.rs:386-466 (=evaluate_domain=), 991+
+    (its tests); crates/ah-sudo-broker/src/domain.rs;
+    crates/ah-sudo-broker/src/approval.rs:187 (=PendingRegistry::with_timeout=),
+    641-645 (=pending_registry_times_out_fail_closed=).
+  - crates/ah-cli/src/agent/sudo.rs:494-506 (=PendingRegistry::new()= for
+    domains), 279-360 (=RecorderGateLink=).
+
+* Related
+
+  - issues/2026-12-06-a-domain-request-from-a-cli-launched-session-reaches-no-approval-surface.org
+    (notes the registry has no timeout).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ls crates/ah-egress-broker/tests= fails (no such directory);
+  =git grep -l PendingRegistry -- crates/ah-session-supervision= prints
+  nothing. After the fix, every path the three sections name exists and the
+  named tests are found by =cargo nextest list=. Negative control: the paths
+  the sections name for the core engine (=crates/ah-egress-broker=) exist.

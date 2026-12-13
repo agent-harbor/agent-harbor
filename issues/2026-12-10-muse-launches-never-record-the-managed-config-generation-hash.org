@@ -1,0 +1,54 @@
+#+TITLE: Muse launches never record the `muse config status` Generation hash, so a machine-wide managed policy that changes Muse's behaviour is invisible in launch diagnostics
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit ah-3p-b, code reading)
+  :area: =crates/ah-agents/src/muse.rs= (=MuseAgent::prepare_launch_mode=, =MuseAgent::apply_env=)
+  :spec: =specs/3rd-Party-Agents/Muse.md= § "Where are chat sessions stored?" — Enterprise configuration planes
+  :severity: low -- diagnostics gap; a managed policy still applies, it is only unexplained
+  :classification: MISSING
+  :END:
+
+* Observed
+  No code path in Agent Harbor runs =muse config status= or reads its
+  =Generation= value. The Muse adapter
+  (crates/ah-agents/src/muse.rs@0abed1535a, =MuseAgent::prepare_launch_mode=
+  around line 706) prepares the synthetic HOME, seeds =settings.json=,
+  installs the snapshot plugin (=install_snapshot_plugin= runs
+  =muse plugins install= / =muse plugins approve=) and builds the command;
+  the only other subprocess it runs is =muse --version=
+  (=detect_version=). Nothing is logged about the enterprise
+  =defaults= / =policy= planes (system file, macOS managed preferences),
+  which a synthetic HOME does not isolate.
+
+* Expected
+  specs/3rd-Party-Agents/Muse.md:349-353@0abed1535a:
+  "**Enterprise configuration planes** (`muse config status`): a system file and
+  **macOS managed preferences**, each with a `defaults` and a `policy` plane
+  [verified]. These are machine-wide and are not isolated by a synthetic HOME.
+  AH must record the `Generation` hash from `muse config status` in launch
+  diagnostics so a managed policy that changes behaviour is visible."
+
+  The requirement is not marked planned, and no deliverable in
+  milestones/Muse-Build-Integration.milestones.org mentions =config status=
+  or the Generation hash (M3 shipped the adapter, M12 covers health/catalog).
+
+* Evidence
+  Inferred from code reading, not executed.
+  - =rg -n -i 'config status|"config", *"status"|Generation' crates/ah-agents/src/muse.rs crates/ah-cli/src= → no match
+  - =rg -n -i 'generation|config status' milestones/Muse-Build-Integration.milestones.org= → no match
+  - =rg -l -i 'config status' issues/= → no Muse issue
+
+* Reproduction / test idea
+  Unit test in =crates/ah-agents/src/muse.rs= (next to
+  =test_muse_synthetic_home_isolation_echo=): with a fake =AH_MUSE_BINARY=
+  script that prints a =Generation: <hash>= line for =config status=,
+  prepare a launch and assert the hash appears in the launch diagnostics
+  (tracing field or session metadata). Today no =config status= call is
+  made at all.
+
+* Related
+  - specs/3rd-Party-Agents/Muse.md § Credentials (macOS Keychain, also not isolated by HOME)
+  - milestones/Muse-Build-Integration.milestones.org M3 (adapter), M12 (health probe) — candidate homes for the deliverable

@@ -1,0 +1,51 @@
+#+TITLE: The specs still describe the task page's entry to the traffic view as an "LLM traffic" header link, where the task page has an "LLM" centre-view tab
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/LLM-Traffic-Visualizer.md= (§ WebUI page), =specs/LLM-Traffic-Sources.md= (LTS-AREQ2, § Surfaces), =webui/app/src/pages/task-details/LlmTrafficTab.tsx=
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =LlmTrafficTab= (webui/app/src/pages/task-details/LlmTrafficTab.tsx:47-62@455b516656)
+  renders a =role="tab"= button labelled "LLM" that switches the task page's
+  centre view and does not navigate. The task page has no link to
+  =/traffic/{id}=: =git grep -n 'traffic/\|LLM traffic' -- webui/app/src/pages/task-details=
+  finds only comments and import paths. The =/traffic/{sessionId}= route still exists
+  (webui/app/src/routes/(app)/traffic/[id].tsx). The gray state of LTS-AREQ2 is
+  implemented on the tab as specified (a span with =aria-disabled="true"=,
+  =title=, and a popover on click, focus and Enter).
+
+* Expected
+
+  The spec text describes the earlier entry point:
+  - specs/LLM-Traffic-Visualizer.md:343-344@0abed1535a (§ WebUI page): "The
+    task page header links to it, labelled 'LLM traffic'."
+  - specs/LLM-Traffic-Sources.md:78-80@0abed1535a (LTS-AREQ2): "the task
+    page's 'LLM traffic' button is shown disabled (gray)"; :450-455
+    (§ Surfaces, Task page button): "Otherwise it is a link, as today."
+  Both should describe the "LLM" centre-view tab, which selects the view rather
+  than linking to the page.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656; re-checked at 455b516656, code
+  read, not run.
+
+* Related
+
+  [[file:2026-12-10-the-llm-view-redesign-ltv-areq1-10-is-marked-proposed-though-it-ships-and-the-old-webui-page-text-is-still-the-normative-one.org]].
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show
+  specs/LLM-Traffic-Visualizer.md:343-344 and specs/LLM-Traffic-Sources.md:78-80 and
+  :450-455 describing an "LLM traffic" header link, while =LlmTrafficTab.tsx:47-62= renders
+  an "LLM" centre-view tab that does not navigate; expected: both specs describe the tab.
+  A WebUI test that the task page has a =role="tab"= labelled "LLM" and no link to
+  =/traffic/{id}= would pin the as-built side once the specs are amended.

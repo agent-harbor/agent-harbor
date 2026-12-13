@@ -1,0 +1,76 @@
+#+TITLE: The landing queue never checks that its checkout runs the managed pre-push hook, so a missing hook lands every batch ungated and reports it gated
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= @ b7b7b366bb17 (re-checked unchanged before filing)
+  :area: scripts/land_queue.py (run, step, gate_push, push_setup_problems)
+  :kind: divergence
+  :severity: medium
+  :source: tm-land-queue, threat audit of the landing queue, 2026-12-10
+  :class: security
+  :security: true
+  :END:
+
+* Summary
+  Severity: medium (live, latent until the hook goes missing). Actor: anything
+  that changes the queue checkout's hooks (see #491), any process running as
+  the queue's user on the gate host, or an accident (a fresh clone, an
+  installer mismatch).
+
+  The policy requires the queue to verify, at start and before each gate push,
+  that its checkout runs the managed pre-push hook, and to push nothing and
+  alert when it does not. =land_queue.py= never checks. A push with no hook
+  succeeds, the queue counts it as a gated landing, and every later batch lands
+  ungated with a notice that reports a gate time.
+
+* Observed
+  - =push_setup_problems= (=scripts/land_queue.py:1036-1070@b7b7b366bb=) is the only
+    code that looks for the managed hook (=_MANAGED_HOOK_MARKER=, =:998=). Its only
+    caller is the =register= command, which prints the result as a warning (=:3482=).
+  - No hook check runs in =run=, =recover=, =step=, =land=, =gate_push= or =_run_gate=
+    (=:1868-2080=, =:2700-3050=). =gate_push= returns =landed= whenever the push
+    exits 0 (=:1910=) or the remote now shows the tip (=:1913=). It needs no
+    evidence that a hook ran. =_REPRO_RAN= (=:3092=) is consulted only on the
+    failure path (=own_refusal=, =:3173=).
+  - =landing_message= then reports "Gate: N s for the landing push" (=:332-353=).
+  - The test fixture's recording gate carries no dispatcher marker
+    (=scripts/test_land_queue.py:199-216,474-476=), so the suite as written assumes
+    no such check.
+  - Even =push_setup_problems= checks only for the marker in the first 500 bytes.
+    It would pass a dispatcher with nothing chained behind it
+    (issues/2026-11-04-ah-hook-installer-leaves-a-missing-local-chain-behind-repro-dispatchers.org).
+
+* Expected
+  metacraft-dev-guidelines =policies/agents-landing-queue.md:225-229@e6c65b4= (§3.3):
+  "A push from a checkout without that hook would land a tree no gate saw, and git
+  would report it as a success. So the queue checks, when it starts and before each
+  gate push, that its checkout runs the repository's managed =pre-push= hook. When it
+  does not, the queue pushes nothing, bounces no candidate and alerts the operator
+  (§4)."
+
+* Evidence
+  - =rg -n 'push_setup_problems|_MANAGED_HOOK_MARKER|hooks/pre-push' scripts/land_queue.py=
+    at b7b7b366bb finds only the definition and the =register= call.
+  - Confirmed by a second, independent reader.
+  - Inferred from the code. Nothing was run.
+
+* Suggested direction
+  Before each gate push, resolve the effective pre-push hook (=git rev-parse
+  --git-path hooks/pre-push= after reading =core.hooksPath=). Refuse to push, and
+  raise a queue error (=on_queue_error=, alert, no bounce) unless it is the
+  expected managed dispatcher with its chain present. Better, compare it with a
+  copy the queue installed and keeps outside the checkout. Treat a gate log that
+  lacks the dispatcher's and prek's output as no verdict, never =landed=.
+
+* Related
+  - tracked as #491
+  - docs/audits/2026-12-10-threat-audit-tm-land-queue.md
+
+* Confirmation
+  Not yet confirmed by a run. What would demonstrate it: a test in
+  =scripts/test_land_queue.py= asserting that a queue checkout without the
+  managed pre-push hook pushes nothing and raises a queue error (policy §3.3).
+  It fails today because no hook check runs in =gate_push=
+  (=scripts/land_queue.py:1868-2080=).

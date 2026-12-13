@@ -3,8 +3,10 @@
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform {
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::io;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -16,10 +18,13 @@ mod platform {
     use tokio_util::sync::CancellationToken;
     use tracing::{debug, info, warn};
 
+    use crate::containment::{
+        self, ContainError, ContainedPath, UserRoot, make_dir_at, remove_at, write_file_at,
+    };
     use crate::helper_bin::{INTERPOSE_DAEMON, is_terminal_spawn_error};
     use crate::supervisor_process::{
-        OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
-        terminate_and_reap,
+        OwnedSupervisor, ProcessGroupGuard, RetainedCapabilities, TRANSPORT_TERMINATION_POLICY,
+        configure_owned_process, drop_privileges_before_exec, drops_privileges, terminate_and_reap,
     };
     use crate::types::{
         AgentHarborFsFuseState, AgentHarborFsInterposeMountHints,
@@ -50,6 +55,19 @@ mod platform {
         Cancelled,
         #[error("I/O error: {0}")]
         Io(#[from] std::io::Error),
+        /// A runtime directory or socket path outside the caller's per-user
+        /// root, or one reached through a symlink (`containment`).
+        #[error("{0}")]
+        Refused(String),
+    }
+
+    impl From<ContainError> for InterposeError {
+        fn from(error: ContainError) -> Self {
+            match error {
+                ContainError::Io { .. } => Self::Io(error.into()),
+                other => Self::Refused(other.to_string()),
+            }
+        }
     }
 
     impl InterposeError {
@@ -131,10 +149,16 @@ mod platform {
             }
         }
 
+        /// Start (or reuse) the session for `request`. Its runtime directory
+        /// and socket must lie under `user_root`, the caller's per-user root
+        /// (`containment`); the supervisor acts on them only through
+        /// descriptors opened beneath it.
+        #[allow(clippy::too_many_arguments)]
         pub async fn mount(
             &self,
             mut request: AgentHarborFsInterposeMountRequest,
             hints: Option<AgentHarborFsInterposeMountHints>,
+            user_root: UserRoot,
             log_level: &str,
             log_to_file: bool,
             log_dir: &std::path::Path,
@@ -190,9 +214,10 @@ mod platform {
             // files) or socket: refuse an aliasing request while every
             // running session is still untouched.
             let layout = InterposeRuntimeLayout::resolve(
+                &user_root,
                 hint_paths.runtime_dir.as_deref(),
                 hint_paths.socket_path.as_deref(),
-            );
+            )?;
             {
                 let state = self.state.lock().await;
                 let aliased = state.all().find(|s| s.runtime.conflicts_with(&layout)).cloned();
@@ -615,20 +640,47 @@ mod platform {
         log_path: PathBuf,
         owner_uid: u32,
         owner_gid: u32,
+        /// The runtime directory, opened beneath the per-user root: every
+        /// file the supervisor writes or removes there goes through it, so a
+        /// symlink the caller plants in its own directory is never followed.
+        root_dir: OwnedFd,
+        /// The directory that holds the socket (often `root_dir` again).
+        socket_dir: OwnedFd,
+        socket: ContainedPath,
     }
+
+    /// Runtime directories and the files in them stay the caller's and its
+    /// group's, as before.
+    const RUNTIME_DIR_MODE: libc::mode_t = 0o770;
+    const RUNTIME_FILE_MODE: libc::mode_t = 0o660;
+    const REPO_FILE: &CStr = c"repo.json";
+    const STATUS_FILE: &CStr = c"status.json";
+    const PID_FILE: &CStr = c"agentharborfs-daemon.pid";
+    const LOG_FILE: &CStr = c"agentharborfs-daemon.log";
+    const BRANCH_VIEW_DIR: &CStr = c"branch-view";
 
     struct InterposeRuntimeLayout {
         root: PathBuf,
         socket_path: PathBuf,
+        runtime: ContainedPath,
+        socket: ContainedPath,
     }
 
     impl InterposeRuntimeLayout {
-        /// Resolve shared runtime paths without creating directories, removing
-        /// sockets, or rewriting metadata owned by a running session.
-        fn resolve(runtime_hint: Option<&Path>, socket_hint: Option<&Path>) -> Self {
-            let mut root = runtime_hint.map(PathBuf::from).unwrap_or_else(runtime_dir_from_env);
+        /// Resolve the session's runtime directory and socket under the
+        /// caller's per-user root without creating directories, removing
+        /// sockets, or rewriting metadata owned by a running session. A path
+        /// outside the root (or `.`/`..` in one) is refused here.
+        fn resolve(
+            user_root: &UserRoot,
+            runtime_hint: Option<&Path>,
+            socket_hint: Option<&Path>,
+        ) -> Result<Self, ContainError> {
+            let default_root =
+                || runtime_dir_override().unwrap_or_else(|| user_root.path().join("interpose"));
+            let mut root = runtime_hint.map(PathBuf::from).unwrap_or_else(default_root);
             if root.as_os_str().is_empty() {
-                root = runtime_dir_from_env();
+                root = default_root();
             }
 
             if runtime_hint.is_none() {
@@ -642,8 +694,38 @@ mod platform {
             let socket_path = socket_hint
                 .map(PathBuf::from)
                 .unwrap_or_else(|| root.join("agentharborfs.sock"));
-            Self { root, socket_path }
+            let runtime = user_root.contain("interpose runtime directory", &root)?;
+            let socket = user_root.contain("interpose socket path", &socket_path)?;
+            // A socket lives in a directory of the caller's, never in the
+            // per-user root itself.
+            socket.parent()?;
+            Ok(Self {
+                root,
+                socket_path,
+                runtime,
+                socket,
+            })
         }
+    }
+
+    /// Refuse an interpose mount whose runtime directory or socket would lie
+    /// outside `user_root`, or be reached through a symlink, before anything
+    /// is created, chowned or unlinked (`containment`; audit of
+    /// `MountAgentHarborFsInterposeWithHints { socket_path: /etc/shadow }`,
+    /// which unlinked `/etc/shadow` and chowned `/etc`).
+    pub fn check_hint_containment(
+        user_root: &UserRoot,
+        hints: Option<&AgentHarborFsInterposeMountHints>,
+    ) -> Result<(), InterposeError> {
+        let hint_paths = MountHintPaths::from_option(hints)?;
+        let layout = InterposeRuntimeLayout::resolve(
+            user_root,
+            hint_paths.runtime_dir.as_deref(),
+            hint_paths.socket_path.as_deref(),
+        )?;
+        layout.runtime.check()?;
+        layout.socket.check_entry()?;
+        Ok(())
     }
 
     impl InterposeRuntimePaths {
@@ -653,28 +735,46 @@ mod platform {
             gid: u32,
             layout: InterposeRuntimeLayout,
         ) -> Result<Self, InterposeError> {
-            let InterposeRuntimeLayout { root, socket_path } = layout;
-            std::fs::create_dir_all(&root)?;
-            if let Some(parent) = socket_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let backstore_root = root.join(unique_backstore_dir_name());
-            std::fs::create_dir_all(&backstore_root)?;
+            let InterposeRuntimeLayout {
+                root,
+                socket_path,
+                runtime,
+                socket,
+            } = layout;
+            let root_dir = runtime.ensure_dir(RUNTIME_DIR_MODE)?;
+            let socket_parent = socket.parent()?;
+            let socket_dir = if socket_parent.path() == runtime.path() {
+                root_dir.try_clone()?
+            } else {
+                socket_parent.ensure_dir(RUNTIME_DIR_MODE)?
+            };
+            let backstore_name = unique_backstore_dir_name();
+            let c_backstore = CString::new(backstore_name.as_str())
+                .map_err(|_| InterposeError::runtime("backstore name holds a NUL byte"))?;
+            drop(make_dir_at(
+                root_dir.as_fd(),
+                &c_backstore,
+                uid,
+                gid,
+                RUNTIME_DIR_MODE,
+            )?);
 
             let runtime = Self {
                 root: root.clone(),
                 socket_path,
-                backstore_root,
+                backstore_root: root.join(&backstore_name),
                 pid_path: root.join("agentharborfs-daemon.pid"),
                 status_path: root.join("status.json"),
                 log_path: root.join("agentharborfs-daemon.log"),
                 owner_uid: uid,
                 owner_gid: gid,
+                root_dir,
+                socket_dir,
+                socket,
             };
 
             runtime.clear_socket()?;
             runtime.persist_repo_root(repo_root);
-            runtime.ensure_runtime_perms();
             Ok(runtime)
         }
 
@@ -690,13 +790,26 @@ mod platform {
                 || paths_alias(&self.socket_path, &candidate.socket_path)
         }
 
+        /// Write `bytes` to `name` in the runtime directory, through its
+        /// descriptor and never through a symlink (`containment::write_file_at`).
+        fn write_runtime_file(&self, name: &CStr, bytes: &[u8]) -> io::Result<()> {
+            write_file_at(
+                self.root_dir.as_fd(),
+                name,
+                bytes,
+                self.owner_uid,
+                self.owner_gid,
+                RUNTIME_FILE_MODE,
+            )
+        }
+
         fn persist_repo_root(&self, repo_root: &Path) {
             let doc = json!({
                 "repo_root": repo_root.to_string_lossy(),
             });
-            let path = self.root.join("repo.json");
-            let _ = std::fs::write(&path, doc.to_string());
-            self.fix_path_perms(&path);
+            if let Err(err) = self.write_runtime_file(REPO_FILE, doc.to_string().as_bytes()) {
+                warn!(error = %err, path = %self.root.join("repo.json").display(), "failed to persist interpose repository root");
+            }
         }
 
         fn persist_status(&self, status: &AgentHarborFsInterposeStatusData) {
@@ -715,25 +828,65 @@ mod platform {
                 },
             });
 
-            if let Err(err) = std::fs::write(&self.status_path, doc.to_string()) {
+            if let Err(err) = self.write_runtime_file(STATUS_FILE, doc.to_string().as_bytes()) {
                 warn!(error = %err, path = %self.status_path.display(), "failed to persist interpose status");
             }
-            self.fix_path_perms(&self.status_path);
         }
 
         fn persist_pid(&self, pid: u32) {
-            if let Err(err) = std::fs::write(&self.pid_path, pid.to_string()) {
+            if let Err(err) = self.write_runtime_file(PID_FILE, pid.to_string().as_bytes()) {
                 warn!(error = %err, path = %self.pid_path.display(), "failed to persist interpose pid");
             }
-            self.fix_path_perms(&self.pid_path);
         }
 
         fn clear_pid(&self) -> io::Result<()> {
-            remove_file_if_exists(&self.pid_path)
+            remove_at(self.root_dir.as_fd(), PID_FILE, false)
         }
 
+        /// Remove what a previous daemon left at the socket path: a socket,
+        /// file or symlink of the caller's (or the daemon's), never a
+        /// directory and never another uid's entry.
         fn clear_socket(&self) -> io::Result<()> {
-            remove_file_if_exists(&self.socket_path)
+            Ok(self.socket.remove_stale_entry(self.socket_dir.as_fd())?)
+        }
+
+        /// Give the socket the daemon made to the caller, on the socket inode
+        /// itself (`containment::give_socket_at`).
+        ///
+        /// Not when the daemon runs as the caller (a root supervisor serving
+        /// another user): the socket it made is the caller's already, and
+        /// the caller owns the directory, so it could have hard-linked
+        /// another socket (a root-owned one) in at the name for root to give
+        /// away (audit review). `give_socket_at` also refuses a socket with
+        /// a second link or of a third uid.
+        fn give_socket(&self) -> io::Result<()> {
+            // SAFETY: geteuid has no preconditions.
+            if drops_privileges(unsafe { libc::geteuid() }, self.owner_uid) {
+                return Ok(());
+            }
+            containment::give_socket_at(
+                self.socket_dir.as_fd(),
+                self.socket.leaf(),
+                self.owner_uid,
+                self.owner_gid,
+                RUNTIME_FILE_MODE,
+            )
+        }
+
+        /// Open the session's backstore directory without following a
+        /// symlink the caller may have put in its place.
+        fn open_backstore(&self) -> io::Result<OwnedFd> {
+            let name = self
+                .backstore_root
+                .file_name()
+                .ok_or_else(|| io::Error::other("backstore path has no name"))?;
+            let name = CString::new(name.as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))?;
+            containment::open_beneath(
+                self.root_dir.as_fd(),
+                &name,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+            )
         }
 
         /// Reclaim the session's runtime directory once its daemon, socket,
@@ -746,13 +899,9 @@ mod platform {
         /// (`specs/CLI/snapshot.md` § `ah branch exec`, "The binding belongs
         /// to the branch").
         fn reclaim_root(&self) {
-            for path in [
-                &self.status_path,
-                &self.root.join("repo.json"),
-                &self.log_path,
-            ] {
-                if let Err(error) = remove_file_if_exists(path) {
-                    warn!(error = %error, path = %path.display(), "failed to remove an interpose runtime file");
+            for name in [STATUS_FILE, REPO_FILE, LOG_FILE] {
+                if let Err(error) = remove_at(self.root_dir.as_fd(), name, false) {
+                    warn!(error = %error, path = %self.root.join(name.to_string_lossy().as_ref()).display(), "failed to remove an interpose runtime file");
                 }
             }
             match std::fs::remove_dir(&self.root) {
@@ -765,17 +914,6 @@ mod platform {
                 Err(error) => {
                     warn!(error = %error, path = %self.root.display(), "failed to remove the interpose runtime directory");
                 }
-            }
-        }
-
-        fn ensure_runtime_perms(&self) {
-            self.fix_path_perms(&self.root);
-            self.fix_path_perms(&self.backstore_root);
-        }
-
-        fn fix_path_perms(&self, path: &Path) {
-            if let Err(err) = set_owner_mode(path, self.owner_uid, self.owner_gid, path.is_dir()) {
-                warn!(error = %err, path = %path.display(), "failed to adjust permissions");
             }
         }
     }
@@ -916,15 +1054,7 @@ mod platform {
                     let pid = transport.pid;
                     runtime.persist_pid(pid);
                     let ready_deadline = Duration::from_millis(spec.mount_timeout_ms as u64);
-                    match wait_for_socket(
-                        &runtime.socket_path,
-                        ready_deadline,
-                        &shutdown,
-                        runtime.owner_uid,
-                        runtime.owner_gid,
-                    )
-                    .await
-                    {
+                    match wait_for_socket(&runtime, ready_deadline, &shutdown).await {
                         Ok(()) => {
                             backoff = BACKOFF_MIN;
                             update_status(
@@ -1241,12 +1371,33 @@ mod platform {
     /// Detach a branch view a daemon that is gone left mounted (a crashed
     /// daemon cannot unmount it), so the next daemon can mount there and the
     /// store can be removed. Nothing to do when nothing is mounted.
+    ///
+    /// The store directory sits in the caller's runtime directory, so the
+    /// caller could swap it for a symlink to reach another mount named
+    /// `branch-view`. The store is opened with `O_NOFOLLOW` and the view is
+    /// detached through that descriptor's `/proc/self/fd` link, with
+    /// `UMOUNT_NOFOLLOW` for the view itself (umount2(2)).
     fn detach_branch_view(view: &Path) {
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::ffi::OsStrExt;
-            if let Ok(target) = std::ffi::CString::new(view.as_os_str().as_bytes()) {
-                unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+            // Only this Linux-only path needs these; imported here so the
+            // macOS build has no unused import.
+            use crate::containment::open_dir_nofollow;
+            use std::os::fd::AsRawFd;
+
+            let (Some(store), Some(name)) = (view.parent(), view.file_name()) else {
+                return;
+            };
+            let Ok(store) = open_dir_nofollow(store) else {
+                return;
+            };
+            let target = format!("/proc/self/fd/{}/", store.as_raw_fd());
+            let mut target = target.into_bytes();
+            target.extend_from_slice(name.as_bytes());
+            if let Ok(target) = CString::new(target) {
+                // SAFETY: `target` is NUL-terminated and `store` stays open
+                // until after the call.
+                unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -1270,12 +1421,20 @@ mod platform {
             // the sandbox binds over the workspace.
             Some(view) => {
                 detach_branch_view(&view);
-                std::fs::create_dir_all(&view).map_err(|e| {
-                    InterposeError::Spawn(format!(
-                        "cannot make the branch view mount point {}: {e}",
-                        view.display()
-                    ))
-                })?;
+                // Made in the store through its descriptor and given to the
+                // caller: the daemon runs as the caller and mounts the view
+                // through fusermount3, which needs a mount point it may write.
+                runtime
+                    .open_backstore()
+                    .and_then(|store| {
+                        make_dir_at(store.as_fd(), BRANCH_VIEW_DIR, uid, gid, 0o755).map(drop)
+                    })
+                    .map_err(|e| {
+                        InterposeError::Spawn(format!(
+                            "cannot make the branch view mount point {}: {e}",
+                            view.display()
+                        ))
+                    })?;
                 cmd.arg("--backstore-mode")
                     .arg("Persistent")
                     .arg("--backstore-root")
@@ -1306,9 +1465,25 @@ mod platform {
             .arg("--log-level")
             .arg(log_config.level());
 
+        // A root supervisor runs the daemon as its requester, with no
+        // capability (SEC-361): as root it walked a snapshot export
+        // and chowned whatever the export's symlinks named. Its branch view
+        // is then mounted through fusermount3 like any user's FUSE mount.
+        // SAFETY: geteuid has no preconditions.
+        let dropping = drops_privileges(unsafe { libc::geteuid() }, uid);
+        if dropping {
+            drop_privileges_before_exec(&mut cmd, uid, gid, RetainedCapabilities::Nothing);
+        }
+
         if log_config.to_file() {
-            // Pass the log directory
-            cmd.arg("--log-dir").arg(log_config.dir());
+            // A dropped daemon cannot write the supervisor's log directory;
+            // its log then goes beside its socket, in its runtime directory.
+            let log_dir = if dropping {
+                runtime.root.as_path()
+            } else {
+                log_config.dir()
+            };
+            cmd.arg("--log-dir").arg(log_dir);
             // Pass the filename for agentharborfs-daemon
             cmd.arg("--log-file").arg("agentharborfs-daemon.log");
         }
@@ -1322,6 +1497,9 @@ mod platform {
             socket = %runtime.socket_path.display(),
             backstore = %runtime.backstore_root.display(),
             binary = %binary.display(),
+            uid,
+            gid,
+            dropping,
             "spawning agentharborfs-daemon via supervisor",
         );
 
@@ -1382,9 +1560,16 @@ mod platform {
     }
 
     fn runtime_dir_from_env() -> PathBuf {
-        std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
+        runtime_dir_override().unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_DIR))
+    }
+
+    /// The daemon's configured default runtime directory, when its
+    /// environment names one. A session's runtime directory must still lie
+    /// under its caller's per-user root (`InterposeRuntimeLayout::resolve`).
+    fn runtime_dir_override() -> Option<PathBuf> {
+        std::env::var_os("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_RUNTIME_DIR))
     }
 
     fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, InterposeError> {
@@ -1421,14 +1606,6 @@ mod platform {
         }
     }
 
-    fn remove_file_if_exists(path: &Path) -> io::Result<()> {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
     fn remove_dir_all_if_exists(path: &Path) -> io::Result<()> {
         match std::fs::remove_dir_all(path) {
             Ok(()) => Ok(()),
@@ -1438,17 +1615,15 @@ mod platform {
     }
 
     async fn wait_for_socket(
-        path: &Path,
+        runtime: &InterposeRuntimePaths,
         timeout: Duration,
         shutdown: &CancellationToken,
-        uid: u32,
-        gid: u32,
     ) -> Result<(), InterposeError> {
         let start = Instant::now();
         while start.elapsed() < timeout {
-            if path.exists() {
-                if let Err(err) = set_owner_mode(path, uid, gid, false) {
-                    warn!(error = %err, path = %path.display(), "failed to adjust socket perms");
+            if runtime.socket_path.exists() {
+                if let Err(err) = runtime.give_socket() {
+                    warn!(error = %err, path = %runtime.socket_path.display(), "failed to adjust socket perms");
                 }
                 return Ok(());
             }
@@ -1468,22 +1643,6 @@ mod platform {
             _ = shutdown.cancelled() => true,
             _ = sleep(delay) => false,
         }
-    }
-
-    fn set_owner_mode(path: &Path, uid: u32, gid: u32, is_dir: bool) -> std::io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            use std::os::unix::fs::PermissionsExt;
-            let c_path = CString::new(path.as_os_str().as_bytes())?;
-            unsafe {
-                libc::chown(c_path.as_ptr(), uid, gid);
-            }
-            let mut perms = std::fs::metadata(path)?.permissions();
-            perms.set_mode(if is_dir { 0o770 } else { 0o660 });
-            std::fs::set_permissions(path, perms)?;
-        }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -1557,6 +1716,9 @@ if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
   echo "expected --backstore-root to name an existing directory, got '$backstore_root'" >&2
   exit 43
 fi
+# Who the supervisor ran this as (SEC-361: never root for a user).
+id -u > "$backstore_root/spawned-uid" 2>/dev/null || true
+id -G > "$backstore_root/spawned-groups" 2>/dev/null || true
 if [[ -e "$lower_dir/.agentharborfs-never-ready" ]]; then
   printf '%s' "$$" > "$backstore_root/transport.pid"
   trap 'exit 0' SIGTERM SIGINT
@@ -1578,11 +1740,26 @@ while true; do sleep 1; done
             script
         }
 
+        /// The per-user root the manager tests contain their temporary
+        /// runtime directories under: the temporary directory itself, as
+        /// the test process's own user.
+        fn test_root() -> UserRoot {
+            // SAFETY: geteuid and getegid have no preconditions.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            UserRoot::at_unchecked(&std::env::temp_dir(), uid, gid)
+        }
+
+        /// A request for the identity the tests run as. The daemon acts as
+        /// the requested identity through descriptors (`fchown` of the
+        /// contained runtime directory), so a non-root run can serve only
+        /// itself, exactly as the dispatcher's identity rule allows.
         fn sample_request(repo: &Path) -> AgentHarborFsInterposeMountRequest {
+            // SAFETY: geteuid and getegid have no preconditions.
+            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
             AgentHarborFsInterposeMountRequest {
                 repo_root: repo.to_string_lossy().into_owned().into_bytes(),
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 mount_timeout_ms: 10_000,
             }
         }
@@ -1744,6 +1921,7 @@ while true; do sleep 1; done
                 .mount(
                     request,
                     Some(hints_for(runtime_dir.path())),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -1813,6 +1991,7 @@ while true; do sleep 1; done
                 .mount(
                     request,
                     Some(hints_for(runtime_dir.path())),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -1841,6 +2020,107 @@ while true; do sleep 1; done
         }
 
         /// Verifies that interpose manager can mount and unmount a stub daemon.
+        /// SEC-361: a root supervisor runs `agentharborfs-daemon` as
+        /// the requester, never as root, so the daemon's own file operations
+        /// (a snapshot export's ownership walk among them) carry only the
+        /// requester's authority. Red before: the daemon kept root.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn contain_interpose_daemon_runs_as_its_requester() {
+            assert!(
+                drops_privileges(0, 65534),
+                "root serving a user drops to it"
+            );
+            assert!(!drops_privileges(0, 0), "root serving root keeps root");
+            assert!(
+                !drops_privileges(65534, 65534),
+                "a user daemon is already its user"
+            );
+        }
+
+        /// The spawn itself: a root supervisor runs the interpose daemon as
+        /// the requester, with the requester's gid as its only group (no
+        /// supplementary groups from the user database). Only root can run a
+        /// child as another user, so this is ignored by default and run as
+        /// root with `--ignored`; run that way without root, it fails.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root: sudo -E cargo test -p ah-fs-snapshots-daemon --lib -- --ignored contain_interpose_daemon_spawn_runs_as_its_requester_with_one_group"]
+        async fn contain_interpose_daemon_spawn_runs_as_its_requester_with_one_group() {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: geteuid has no preconditions.
+            assert_eq!(
+                unsafe { libc::geteuid() },
+                0,
+                "only a root supervisor can run a child as another user"
+            );
+            let _lock = GUARD.lock().await;
+            let log = unique_test_log("contain_interpose_daemon_runs_as_its_requester");
+            let base = tempdir().unwrap();
+            let open = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(base.path(), open.clone()).unwrap();
+            let stub_dir = base.path().join("stub");
+            let repo = base.path().join("repo");
+            for dir in [&stub_dir, &repo] {
+                std::fs::create_dir(dir).unwrap();
+                std::fs::set_permissions(dir, open.clone()).unwrap();
+            }
+            let stub = make_stub_daemon(&stub_dir);
+            let _bin = ScopedEnv::set("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &stub);
+            let runtime = base.path().join("runtime");
+            const NOBODY: u32 = 65534;
+            let request = AgentHarborFsInterposeMountRequest {
+                repo_root: repo.to_string_lossy().into_owned().into_bytes(),
+                uid: NOBODY,
+                gid: NOBODY,
+                mount_timeout_ms: 10_000,
+            };
+            let manager = AgentHarborFsInterposeManager::new();
+            let mounted = manager
+                .mount(
+                    request,
+                    Some(hints_for(&runtime)),
+                    UserRoot::at_unchecked(base.path(), NOBODY, NOBODY),
+                    "info",
+                    false,
+                    std::path::Path::new("/tmp"),
+                    "contain-dropped",
+                )
+                .await;
+            let store = backstore_entries(&runtime).first().cloned();
+            let spawned = store
+                .as_ref()
+                .and_then(|store| std::fs::read_to_string(store.join("spawned-uid")).ok());
+            let groups = store
+                .as_ref()
+                .and_then(|store| std::fs::read_to_string(store.join("spawned-groups")).ok());
+            manager.unmount().await.expect("unmounted");
+            std::fs::write(
+                &log,
+                format!(
+                    "mount: {:?}\nspawned uid: {spawned:?}\nspawned groups: {groups:?}\n",
+                    mounted.as_ref().map(|s| s.pid)
+                ),
+            )
+            .unwrap();
+            assert!(
+                mounted.is_ok(),
+                "mount failed: {:?}; log {}",
+                mounted.err(),
+                log.display()
+            );
+            assert_eq!(
+                spawned.as_deref().map(str::trim),
+                Some("65534"),
+                "the daemon must run as the requester; log {}",
+                log.display()
+            );
+            assert_eq!(
+                groups.as_deref().map(str::trim),
+                Some("65534"),
+                "the daemon must hold only the requester's gid; log {}",
+                log.display()
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn mount_and_unmount_stub_daemon() {
             let _lock = GUARD.lock().await;
@@ -1858,6 +2138,7 @@ while true; do sleep 1; done
                 .mount(
                     req,
                     None,
+                    test_root(),
                     "info",
                     false,
                     std::path::Path::new("/tmp"),
@@ -1904,6 +2185,7 @@ while true; do sleep 1; done
                 .mount(
                     req,
                     Some(hints),
+                    test_root(),
                     "info",
                     false,
                     std::path::Path::new("/tmp"),
@@ -1955,6 +2237,7 @@ while true; do sleep 1; done
                     .mount(
                         sample_request(repo),
                         Some(hints_for(runtime)),
+                        test_root(),
                         "info",
                         false,
                         Path::new("/tmp"),
@@ -2036,6 +2319,7 @@ while true; do sleep 1; done
                     .mount(
                         sample_request(repo.path()),
                         Some(hints_for(runtime)),
+                        test_root(),
                         "info",
                         false,
                         Path::new("/tmp"),
@@ -2090,6 +2374,7 @@ while true; do sleep 1; done
                 .mount(
                     sample_request(first_repo.path()),
                     Some(hints_for(first_runtime.path())),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -2104,6 +2389,7 @@ while true; do sleep 1; done
                 .mount(
                     candidate_request,
                     Some(hints_for(candidate_runtime.path())),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -2171,6 +2457,7 @@ while true; do sleep 1; done
                 .mount(
                     sample_request(first_repo.path()),
                     Some(hints.clone()),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -2182,6 +2469,7 @@ while true; do sleep 1; done
                 .mount(
                     sample_request(second_repo.path()),
                     Some(hints),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -2248,6 +2536,7 @@ while true; do sleep 1; done
                 .mount(
                     sample_request(first_repo.path()),
                     Some(hints_for(first_runtime.path())),
+                    test_root(),
                     "info",
                     false,
                     Path::new("/tmp"),
@@ -2264,6 +2553,7 @@ while true; do sleep 1; done
                     .mount(
                         sample_request(&candidate_repo_path),
                         Some(candidate_hints),
+                        test_root(),
                         "info",
                         false,
                         Path::new("/tmp"),
@@ -2345,15 +2635,25 @@ mod platform {
 
     pub struct AgentHarborFsInterposeManager;
 
+    /// No interpose session can start here, so no path is acted on.
+    pub fn check_hint_containment(
+        _user_root: &crate::containment::UserRoot,
+        _hints: Option<&AgentHarborFsInterposeMountHints>,
+    ) -> Result<(), InterposeError> {
+        Err(InterposeError::Unsupported)
+    }
+
     impl AgentHarborFsInterposeManager {
         pub fn new() -> Self {
             Self
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub async fn mount(
             &self,
             _request: AgentHarborFsInterposeMountRequest,
             _hints: Option<AgentHarborFsInterposeMountHints>,
+            _user_root: crate::containment::UserRoot,
             _log_level: &str,
             _log_to_file: bool,
             _log_dir: &Path,
@@ -2404,4 +2704,4 @@ mod platform {
 }
 
 #[allow(unused_imports)]
-pub use platform::{AgentHarborFsInterposeManager, InterposeError};
+pub use platform::{AgentHarborFsInterposeManager, InterposeError, check_hint_containment};

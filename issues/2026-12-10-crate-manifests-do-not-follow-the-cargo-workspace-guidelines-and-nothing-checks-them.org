@@ -1,0 +1,52 @@
+#+TITLE: Crate manifests do not follow Cargo-Workspace-Guidelines (26 members keep their own version, ~1041 local dependency pins, 337 local =features= keys) and nothing checks them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: workspace member Cargo.toml files; .pre-commit-config.yaml
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Parsed the root =Cargo.toml= (=[workspace.package]= version 0.6.19) and the 315 member manifests with =tomllib=:
+  - 26 members set =version=, =edition=, =license=, =authors=, =repository= locally instead of inheriting, e.g. =crates/ah-voice/Cargo.toml:6@0abed1535a29= (=version = "0.1.0"=, =edition = "2021"=), =crates/ah-semantic-index/Cargo.toml:6=, =crates/ah-activation-store=, =crates/ah-repo-providers=, =crates/agentharborfs-bench= (0.2.0), =bins/cloud-worker=, and 20 test crates under =tests/=.
+  - 1041 dependency or dev-dependency entries in 200+ members pin a version locally (string form or =version= key), e.g. =crates/agent-browser-profiles/Cargo.toml:15@0abed1535a29= =regex = "1.11"=.
+  - 337 entries add =features= (and 6 =default-features=) to a =workspace = true= reference, e.g. =crates/agentharborfs/Cargo.toml:28@0abed1535a29= =tokio = { workspace = true, features = ["process", "time", "fs", "sync"] }=.
+  - 75 members have no =description=.
+  The only automated check is the =cargo-sort --grouped --workspace .= pre-commit hook (=.pre-commit-config.yaml:82@0abed1535a29=), which orders entries and checks none of the above.
+
+  Severity: consistency/release hygiene; 26 members ship version 0.1.0/0.2.0
+  while the workspace is 0.6.19.
+
+* Expected
+
+  =specs/Cargo-Workspace-Guidelines.md:23@0abed1535a29= (§ 2): "Every non-root crate *must* include … =version.workspace = true=, =edition.workspace = true=, =license.workspace = true=, =authors.workspace = true=, =repository.workspace = true=" and a =description=. § 3 (line 49): "Do not specify =version ==, =features ==, =default-features ==, or similar in non-root crates." § 4 (line 68): "No additional keys (like =features = [...]=) in non-root crates."
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  A short Python script over =Cargo.toml= members (counts above); path-only entries counted separately are not included in the 1041. Not a build.
+  Either the guideline is restated to match practice (e.g. allow =features= additions on workspace references, which Cargo supports additively), or a lint (script or =cargo-deny=-style check in =just lint=) enforces it: a test that fails today is "every member's =package.version= is ={workspace = true}=".
+
+* Related
+
+  specs/Cargo-Workspace-Guidelines.md §§ 2–4, 9.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A check over the member manifests demonstrates it: a script or lint-suite test
+  that parses every member =Cargo.toml= and asserts =package.version = {
+  workspace = true }= fails today on the 26 members listed in * Observed, and
+  passes on the root manifest (control). The other rules of the guideline (no
+  local version pins, no added =features=, a =description=) get one assertion
+  each, or are dropped from the check if the guideline is restated to match
+  practice.

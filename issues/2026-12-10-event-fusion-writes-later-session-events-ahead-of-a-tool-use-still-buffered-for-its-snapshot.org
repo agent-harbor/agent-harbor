@@ -1,0 +1,82 @@
+#+TITLE: Event fusion writes a tool's result and later session events ahead of its ToolUse, which waits in the buffer for a snapshot
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-recorder/src/event_fusion.rs, crates/ah-tui/src/record.rs, crates/ah-recorder/src/passthrough_recorder.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/AHR-Event-Fusion.md vs ah-recorder event fusion
+  :END:
+
+* Observed
+  The spec requires session events to stay in order. specs/AHR-Event-Fusion.md § Non-Filesystem Events, line 1181@0abed1535a:
+  "*Monotonic ordering: non-filesystem events MUST NOT jump ahead of a pending buffered event.* ... if a
+  `ToolResult` (or any event) is *pending* (buffered awaiting shim completion / snapshot correlation),
+  *every subsequent session event — including non-filesystem `Thought`/`UserMessage`/assistant-text events —
+  MUST also be buffered behind it* ... A non-filesystem event is written immediately *only when no earlier event
+  for that session is still pending*."
+
+  The recorder sends every native session event into `EventFusionBuffer`. Each `ToolUse` is buffered, and every
+  other event is written at once:
+  - `fusion_feed_from_session_file_event` (crates/ah-tui/src/record.rs:1391@0abed1535a) returns
+    `expects_snapshot = true` for `SessionEntryType::ToolUse` ("A ToolUse expects a filesystem snapshot: buffer it in
+    the fusion layer keyed on tool_use_id", line 1441). It returns `false` for `ToolResult` (line 1449),
+    `AgentMessage` and `UserMessage`. The passthrough path uses the same split: `SessionEventFeed::expects_snapshot`
+    is documented as "`true` for `ToolUse`; `false` for message/thought/result, which flush immediately"
+    (crates/ah-recorder/src/passthrough_recorder.rs:1781@0abed1535a).
+  - `EventFusionBuffer::register_session_event` (crates/ah-recorder/src/event_fusion.rs:435@0abed1535a) writes an
+    event with `expects_snapshot == false` straight away (`if !expects_snapshot { ... return FusionOutput { records:
+    vec![record] } }`, line 451). It does not check `pending_session_events`. A snapshot-expecting event goes into
+    `pending_session_events` (line 511). That entry is written only when a snapshot for the same `tool_use_id`
+    arrives (`register_snapshot_with_metadata`), when the 5 s `correlation_timeout` passes (`flush_timed_out`), or at
+    the end of the session (`flush_all`).
+
+  So a tool call with no matching snapshot, or one whose snapshot comes after the agent has written its result,
+  produces this AHR order: the `ToolResult` (and any `Thought` or assistant text after it) first, then the `ToolUse`
+  when it is flushed, up to 5 s later. Each `RecAgentEvent` takes its `event_idx` and header timestamp at flush time
+  (`allocate_event_idx`, `now_ns()`), so the record indices are inverted too.
+
+  None of the unit tests in event_fusion.rs (`test_immediate_flush_for_non_snapshot_events`,
+  `test_correlated_flush_*`, `test_timeout_flush_orphaned_items`) puts a non-snapshot event after a pending one. The
+  conformance case the spec names is not tested either.
+
+* Expected
+  § Non-Filesystem Events: "a `ToolResult` followed by a `Thought`, where the shim completion arrives *after* the
+  `Thought` is observed, MUST replay as `ToolResult` then `Thought` (never reversed); and a `Thought` with no
+  preceding pending event still flushes immediately." The same holds for whichever event the code buffers: no session
+  event may be written ahead of an earlier event of that session that is still pending.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read: `EventFusionBuffer::register_session_event`,
+  `flush_timed_out`, `flush_all` and their tests (crates/ah-recorder/src/event_fusion.rs);
+  `fusion_feed_from_session_file_event` and `feed_session_file_event_into_fusion` (crates/ah-tui/src/record.rs);
+  `SessionEventFeed` (crates/ah-recorder/src/passthrough_recorder.rs);
+  `RecordingSession::feed_session_event` (crates/ah-recorder/src/pty.rs). At the GitHub tip f358c1fb7f,
+  event_fusion.rs is unchanged and record.rs still passes `true` only for `ToolUse`.
+
+* Suggested direction
+  Keep one ordered queue per session in `EventFusionBuffer`. Hold an event that does not wait for a snapshot behind
+  any earlier pending event, and release it once those are written. That fixes the ordering whichever event (`ToolUse`
+  as the code does, or `ToolResult` as § Event Pipeline says) is buffered. Which event pairs with the snapshot is a
+  separate question, planned in AHR-Event-Fusion M3.
+
+* Related
+  - specs/AHR-Event-Fusion.md § Event Pipeline (line 252) says a `ToolUse` "is written to AHR at once and never
+    buffered", and the snapshot pairs with the `ToolResult`. milestones/AHR-Event-Fusion.milestones.org M3 (planned)
+    covers that pairing. Its note "its only production caller passes =expects_snapshot= false, so the collision is
+    latent" does not match record.rs, which passes `true` for every `ToolUse`. M3 does not cover the
+    monotonic-ordering rule.
+  - milestones/AHR-Event-Fusion.milestones.org M1 (cross-class ordering of RecSnapshot vs RecData). That is a
+    different ordering question.
+
+* Confirmation
+  Not yet confirmed. Test idea: a unit test in crates/ah-recorder/src/event_fusion.rs `mod tests`. Build an
+  `EventFusionBuffer` with the default 5 s timeout. Call `register_session_event(Some("t1"), EVENT_TAG_TOOL_EXECUTION,
+  b"use", true)`, then `register_session_event(Some("t1"), EVENT_TAG_TOOL_EXECUTION, b"result", false)`, then
+  `register_session_event(None, EVENT_TAG_AGENT_MESSAGE, b"thought", false)`, then `flush_all()`. Concatenate every
+  returned record in order. Assert the payload order is exactly `use`, `result`, `thought`; today it is `result`,
+  `thought`, `use`. Assert the `event_idx` values rise in the same order. A second case registers a matching snapshot
+  after the `thought` and asserts the same order, with the `RecSnapshot` next to the `use` record. Exact comparison;
+  platform-independent.

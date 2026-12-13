@@ -21,7 +21,10 @@
 //! The keys are usually provisioned as a directory with one file per client —
 //! the file name is the client name and its content (surrounding whitespace
 //! trimmed) is the key — which is what secret managers and the NixOS fleet-hub
-//! module produce: [`NamedApiKeys::load_dir`].
+//! module produce: [`NamedApiKeys::load_dir`]. The directory and every key
+//! file in it must be the server's alone, as the shared `AH_API_KEY_FILE`
+//! must (Self-Hosted-Fleet.md §3.3); otherwise loading fails and the server
+//! does not start.
 
 use std::fmt;
 use std::path::Path;
@@ -68,6 +71,10 @@ pub enum NamedApiKeyError {
     DuplicateKey(String, String),
     #[error("{path}: {message}")]
     Io { path: String, message: String },
+    /// A key file or the key directory is not the server's alone. The message
+    /// names the file or directory and never contains a key.
+    #[error("{0}")]
+    NotPrivate(String),
 }
 
 impl NamedApiKeys {
@@ -102,11 +109,25 @@ impl NamedApiKeys {
     /// skipped; anything else that is not a regular file (after following
     /// symlinks) is an error, so a mis-provisioned directory fails loudly
     /// instead of silently dropping a client.
+    ///
+    /// Every key file is held to the rule of the shared `AH_API_KEY_FILE`
+    /// (Self-Hosted-Fleet.md §3.3): it is read through
+    /// [`crate::config::read_private_secret_file`], which refuses one not
+    /// owned by the server's user or root, or accessible to its group or
+    /// others. On unix the directory itself must be owned by the server's
+    /// user or root and inaccessible to its group and others
+    /// ([`crate::config::key_directory_access_problem`]), checked on the
+    /// directory actually opened (a symbolic link to it is followed), which
+    /// must still be the one `dir` names once every key has been read. A
+    /// refusal names the file or directory, never a key, and is
+    /// [`NamedApiKeyError::NotPrivate`].
     pub fn load_dir(dir: &Path) -> Result<Self, NamedApiKeyError> {
         let io_error = |path: &Path, error: std::io::Error| NamedApiKeyError::Io {
             path: path.display().to_string(),
             message: error.to_string(),
         };
+        #[cfg(unix)]
+        let opened = private_directory_identity(dir)?;
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir).map_err(|error| io_error(dir, error))? {
             let entry = entry.map_err(|error| io_error(dir, error))?;
@@ -128,9 +149,19 @@ impl NamedApiKeys {
                 });
             }
             let key = Zeroizing::new(
-                std::fs::read_to_string(&path).map_err(|error| io_error(&path, error))?,
+                crate::config::read_private_secret_file(&path, "named API key file")
+                    .map_err(NamedApiKeyError::NotPrivate)?,
             );
             entries.push((name.to_string(), key.to_string()));
+        }
+        // The listing and the reads went through the path again: it must
+        // still name the directory that was checked.
+        #[cfg(unix)]
+        if private_directory_identity(dir)? != opened {
+            return Err(NamedApiKeyError::Io {
+                path: dir.display().to_string(),
+                message: "was replaced while its keys were read".to_string(),
+            });
         }
         Self::new(entries)
     }
@@ -219,6 +250,37 @@ impl fmt::Debug for NamedApiKeys {
     }
 }
 
+/// Open `dir` (following a symbolic link), refuse it unless it is a directory
+/// that is the server's alone ([`crate::config::key_directory_access_problem`],
+/// decided on the opened descriptor), and return its identity (device and
+/// inode). Opened with `O_DIRECTORY`, so a non-directory fails instead of
+/// being opened, and `O_NONBLOCK`, so nothing in its place can hang the start.
+#[cfg(unix)]
+fn private_directory_identity(dir: &Path) -> Result<(u64, u64), NamedApiKeyError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let io_error = |error: std::io::Error| NamedApiKeyError::Io {
+        path: dir.display().to_string(),
+        message: error.to_string(),
+    };
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(dir)
+        .map_err(io_error)?;
+    let metadata = opened.metadata().map_err(io_error)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if let Some(problem) =
+        crate::config::key_directory_access_problem(metadata.mode(), metadata.uid(), euid)
+    {
+        return Err(NamedApiKeyError::NotPrivate(format!(
+            "named API key directory {} {problem}",
+            dir.display()
+        )));
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 fn validate_name(name: &str) -> Result<(), NamedApiKeyError> {
     let valid = !name.is_empty()
         && name.len() <= MAX_NAME_LEN
@@ -284,12 +346,36 @@ mod tests {
         ));
     }
 
+    /// A key directory as provisioning must make it: the directory 0700 and
+    /// each key file 0600, set explicitly because the umask and the temp-dir
+    /// implementation decide the defaults.
+    fn private_key_dir(keys: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (name, key) in keys {
+            write_private_key(&dir.path().join(name), key);
+        }
+        dir
+    }
+
+    /// Write `key` to `path` with mode 0600 (on unix).
+    fn write_private_key(path: &Path, key: &str) {
+        std::fs::write(path, key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn loads_one_key_per_file_and_skips_hidden_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("laptop"), "key-a\n").unwrap();
-        std::fs::write(dir.path().join("ci.runner"), "key-b").unwrap();
+        let dir = private_key_dir(&[("laptop", "key-a\n"), ("ci.runner", "key-b")]);
         std::fs::write(dir.path().join(".keep"), "").unwrap();
         let keys = NamedApiKeys::load_dir(dir.path()).unwrap();
         assert_eq!(
@@ -302,7 +388,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn load_dir_rejects_subdirectories_and_missing_dirs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_key_dir(&[]);
         std::fs::create_dir(dir.path().join("nested")).unwrap();
         assert!(matches!(
             NamedApiKeys::load_dir(dir.path()),
@@ -311,10 +397,118 @@ mod tests {
         assert!(NamedApiKeys::load_dir(&dir.path().join("absent")).is_err());
     }
 
+    /// Self-Hosted-Fleet M22: every named key file is held to the rule of
+    /// `AH_API_KEY_FILE` (Self-Hosted-Fleet.md §3.3), and so is the directory:
+    /// a key its group or others can access, a symbolic link to one, and a
+    /// directory its group or others can enter are refused at load, which
+    /// stops the server's start ([`crate::config::ApiKeySources::resolve`]).
+    /// The refusal names the file or directory and never prints the key.
+    /// Another user's file or directory is refused by the decision `load_dir`
+    /// applies, since a test cannot chown without privilege (as
+    /// `an_api_key_file_owned_by_another_user_is_refused` in config.rs).
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_named_api_key_files_must_be_private_and_owned() {
+        use crate::config::{key_directory_access_problem, key_file_access_problem};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        const SECRET: &str = "sk-m22-key-content-that-is-never-printed";
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let refusal = |dir: &Path, named: &Path| {
+            let error = NamedApiKeys::load_dir(dir)
+                .map(|keys| keys.names().map(str::to_string).collect::<Vec<_>>())
+                .expect_err(&format!("{} must be refused", named.display()))
+                .to_string();
+            assert!(
+                error.contains(&named.display().to_string()),
+                "names it: {error}"
+            );
+            assert!(
+                !error.contains(SECRET) && !error.contains("key-a"),
+                "{error}"
+            );
+            error
+        };
+
+        // 0600 files in a 0700 directory load.
+        let dir = private_key_dir(&[("laptop", "key-a"), ("ci", SECRET)]);
+        let keys = NamedApiKeys::load_dir(dir.path()).expect("a private directory loads");
+        assert_eq!(keys.names().collect::<Vec<_>>(), vec!["ci", "laptop"]);
+
+        // A key file its group or others can access.
+        for mode in [0o640, 0o644, 0o604, 0o660, 0o620, 0o610, 0o601] {
+            let dir = private_key_dir(&[("laptop", "key-a"), ("ci", SECRET)]);
+            let open = dir.path().join("ci");
+            set_mode(&open, mode);
+            let error = refusal(dir.path(), &open);
+            assert!(error.contains("group or others"), "{mode:o}: {error}");
+        }
+
+        // A symbolic link to such a file is refused; one to a private file
+        // loads (provisioning systems link their secrets into place).
+        let elsewhere = private_key_dir(&[("ci", SECRET)]);
+        let target = elsewhere.path().join("ci");
+        set_mode(&target, 0o644);
+        let dir = private_key_dir(&[("laptop", "key-a")]);
+        let link = dir.path().join("ci");
+        symlink(&target, &link).unwrap();
+        refusal(dir.path(), &link);
+        set_mode(&target, 0o600);
+        assert_eq!(
+            NamedApiKeys::load_dir(dir.path())
+                .expect("a link to a private key")
+                .match_key(SECRET),
+            Some("ci")
+        );
+
+        // A directory its group or others can enter or list.
+        for mode in [0o750, 0o710, 0o740, 0o705, 0o701, 0o755] {
+            let dir = private_key_dir(&[("laptop", "key-a")]);
+            set_mode(dir.path(), mode);
+            let error = refusal(dir.path(), dir.path());
+            assert!(error.contains("group or others"), "{mode:o}: {error}");
+            set_mode(dir.path(), 0o700);
+        }
+        // ... also through a symbolic link: what is listed is checked.
+        let open_dir = private_key_dir(&[("laptop", "key-a")]);
+        set_mode(open_dir.path(), 0o750);
+        let links = private_key_dir(&[]);
+        let dir_link = links.path().join("keys");
+        symlink(open_dir.path(), &dir_link).unwrap();
+        refusal(&dir_link, &dir_link);
+        set_mode(open_dir.path(), 0o700);
+        assert_eq!(
+            NamedApiKeys::load_dir(&dir_link).expect("a private directory").len(),
+            1
+        );
+
+        // Another user's key file or directory, by the decisions load_dir
+        // applies: refused whatever the mode; the server's own or root's pass.
+        let euid = unsafe { libc::geteuid() };
+        let other = if euid == 4242 { 4243 } else { 4242 };
+        let problem = key_file_access_problem(0o100600, other, euid, false).expect("another's");
+        assert!(
+            problem.contains(&format!("owned by uid {other}")),
+            "{problem}"
+        );
+        let problem = key_directory_access_problem(0o040700, other, euid).expect("another's");
+        assert!(
+            problem.contains(&format!("owned by uid {other}")),
+            "{problem}"
+        );
+        assert_eq!(key_directory_access_problem(0o040700, euid, euid), None);
+        assert_eq!(key_directory_access_problem(0o040700, 0, euid), None);
+        assert_eq!(key_directory_access_problem(0o040500, euid, euid), None);
+        assert!(key_directory_access_problem(0o040750, euid, euid).is_some());
+        assert!(key_directory_access_problem(0o040750, 0, euid).is_some());
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn empty_directory_is_an_empty_set() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_key_dir(&[]);
         let keys = NamedApiKeys::load_dir(dir.path()).unwrap();
         assert!(keys.is_empty());
     }

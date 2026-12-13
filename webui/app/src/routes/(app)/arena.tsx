@@ -10,6 +10,7 @@
  */
 
 import { Title, Meta } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { ArenaPageView } from '../../pages/arena/ArenaPageView';
 import { createArenaPageVM } from '../../pages/arena/arena-page-vm';
 import { useArenaServices } from '../../pages/arena/services-context';
@@ -18,10 +19,10 @@ export default function ArenaPage() {
   const vm = createArenaPageVM(useArenaServices());
   return (
     <>
-      <Title>Agent Harbor — Arena</Title>
+      <Title>{format(t`Agent Harbor — Arena`)}</Title>
       <Meta
         name="description"
-        content="Compare LLM responses head-to-head in blind arena battles"
+        content={format(t`Compare LLM responses head-to-head in blind arena battles`)}
       />
       <ArenaPageView {...vm} />
     </>

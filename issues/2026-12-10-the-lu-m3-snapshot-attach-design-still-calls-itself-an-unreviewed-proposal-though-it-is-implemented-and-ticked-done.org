@@ -1,0 +1,59 @@
+#+TITLE: The LU-M3 snapshot-attach design still calls itself a proposal "not yet part of Live-Upgrades.md", though it is implemented and its milestone deliverable is ticked
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Live-Upgrades-M3-Snapshot-Attach-Design.md= (front matter =status=)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  The design is built: =launch_runner_session_socket=
+  (crates/ah-cli/src/session_cmd.rs:4821@0abed1535a) serves the private
+  =runner.sock=, =ScreenBacklogRequest(u8)= is appended to the follower wire
+  union in crates/ah-core/src/task_manager_wire.rs, and the viewer sends the
+  request first (crates/ah-cli/src/show_execution.rs:386-394@0abed1535a). All
+  ten tests the design names exist. Its front matter still reads
+  =status: Proposal for review by ah-live-upgrades (not yet part of Live-Upgrades.md)=
+  and =last_updated: 2026-11-07=, unchanged at 455b516656.
+
+* Expected
+
+  specs/Live-Upgrades-M3-Snapshot-Attach-Design.md:3@0abed1535a says the
+  design is an unreviewed proposal outside the main spec.
+  milestones/Live-Upgrades.milestones.org:273-277@0abed1535a ticks the
+  deliverable it implements: "[X] The runner serves a session socket whose
+  snapshot carries the cursor and terminal modes (9fed8f1834) …
+  (=specs/Live-Upgrades-M3-Snapshot-Attach-Design.md=)". Its sibling
+  specs/Live-Upgrades-M4-Design.md:3@0abed1535a shows the expected form:
+  "Folded into Live-Upgrades.md § Viewer Upgrades …; kept for its test list
+  and history". The M3 design's status is to say whether it was approved and
+  where specs/Live-Upgrades.md (duty 3 of § Target Process Model,
+  :455-460@0abed1535a) carries it.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (spec text and cited
+  code); re-checked at 455b516656, code read, not run. The design's named tests
+  (=screen_backlog_request_round_trips=,
+  =late_attach_after_eviction_shows_the_current_screen= and the eight
+  others) exist; the milestone records =late_attach_after_eviction_shows_the_current_screen=
+  as passing on 2026-11-07.
+
+* Related
+
+  - milestones/Live-Upgrades.milestones.org LU-M3 (ticks the deliverable this design
+    describes).
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show the design's front
+  matter =status: Proposal for review by ah-live-upgrades (not yet part of
+  Live-Upgrades.md)= while milestones/Live-Upgrades.milestones.org:273-277 ticks the
+  deliverable it implements; expected: a status that says whether the design was approved
+  and where specs/Live-Upgrades.md carries it, as the M4 design's status does. No program
+  check is needed beyond reading the front matter.

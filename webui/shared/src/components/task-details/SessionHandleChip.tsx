@@ -11,7 +11,11 @@
 
 import { createSignal, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import type { SessionHandleDisplay } from '../../lib/session-handle.js';
+
+/** A copy button's feedback after the copy succeeded (this chip, the progress popup's branch). */
+export const copiedLabel = () => format(t`Copied`);
 
 export interface SessionHandleChipProps {
   handle: SessionHandleDisplay;
@@ -36,17 +40,28 @@ export function SessionHandleChip(props: SessionHandleChipProps): JSX.Element {
       // The text stays selectable in the chip; nothing else to do.
     }
   };
+  const supersededTitle = () => {
+    const handle = props.handle.text;
+    return format(
+      t({
+        comment: 'handle: a session handle (an identifier)',
+      })`${handle} (this session no longer holds this handle)`,
+    );
+  };
+  const copyLabel = () => {
+    const handle = props.handle.text;
+    return format(
+      t({ comment: 'handle: a session handle (an identifier)' })`Copy handle ${handle}`,
+    );
+  };
   return (
     <span class="inline-flex flex-shrink-0 items-center gap-1 rounded border border-bdr-subtle bg-surface-hover px-2 py-1 text-xs">
       <span
         class={`whitespace-nowrap font-mono text-primary ${
           props.handle.superseded ? 'line-through opacity-70' : ''
         }`}
-        title={
-          props.handle.superseded
-            ? `${props.handle.text} (this session no longer holds this handle)`
-            : props.handle.text
-        }
+        title={props.handle.superseded ? supersededTitle() : props.handle.text}
+        dir="ltr"
         data-testid="task-details-handle"
         data-superseded={props.handle.superseded ? 'true' : 'false'}
       >
@@ -55,11 +70,11 @@ export function SessionHandleChip(props: SessionHandleChipProps): JSX.Element {
       <button
         type="button"
         class="rounded px-1 text-muted hover:text-primary"
-        aria-label={`Copy handle ${props.handle.text}`}
-        title="Copy handle"
+        aria-label={copyLabel()}
+        title={format(t`Copy handle`)}
         onClick={copy}
       >
-        {copied() ? 'Copied' : 'Copy'}
+        {copied() ? copiedLabel() : format(t({ ctx: 'verb' })`Copy`)}
       </button>
     </span>
   );

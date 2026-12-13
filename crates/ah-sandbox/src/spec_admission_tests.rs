@@ -64,7 +64,7 @@ fn with_row(kind: &str, row: MatrixRow) -> SandboxSpec {
         MatrixRow::HostView => doc["filesystem"]["host_view"] = json!("system"),
         MatrixRow::Mode => doc["filesystem"]["access"] = json!("static"),
         MatrixRow::TmpfsSize => doc["filesystem"]["tmpfs_size"] = json!(1073741824u64),
-        MatrixRow::Nesting => doc["nesting"]["containers"] = json!(false),
+        MatrixRow::Nesting => doc["nesting"]["vms"] = json!(false),
         MatrixRow::Process => doc["process"]["debug"] = json!(false),
         MatrixRow::Escape => doc["escape"] = json!("denied"),
         MatrixRow::NetworkAllowlist => {
@@ -116,7 +116,7 @@ fn expected_field(row: MatrixRow) -> &'static str {
         MatrixRow::HostView => "filesystem.host_view",
         MatrixRow::Mode => "filesystem.access",
         MatrixRow::TmpfsSize => "filesystem.tmpfs_size",
-        MatrixRow::Nesting => "nesting.containers",
+        MatrixRow::Nesting => "nesting.vms",
         MatrixRow::Process => "process.debug",
         MatrixRow::Escape => "escape",
         MatrixRow::NetworkAllowlist | MatrixRow::NetworkBrokered => "network",
@@ -130,11 +130,10 @@ fn expected_field(row: MatrixRow) -> &'static str {
 /// Linux `local`'s still unmeasured `escape`) admits the field, a refused
 /// or gated (without a witness) cell refuses it naming the field, and
 /// nothing else is refused. [`with_row`]'s value of an until-enforced row
-/// (`tmpfs_size` 1 GiB, `containers = false`, `debug = false`) is one no
-/// launch path enforces but `ah sandbox`'s `tmpfs_size`, so it is refused
-/// on Linux `local` unless the launch path is `ah sandbox` and the row
-/// `tmpfs_size`. Negative control per backend and launch path: its defaults
-/// are admitted, so a refusal is the row's field.
+/// (`vms = false`, `debug = false`) is one no launch path enforces,
+/// so it is refused on Linux `local` whatever the launch path. Negative
+/// control per backend and launch path: its defaults are admitted, so a
+/// refusal is the row's field.
 #[test]
 fn every_linux_host_cell_admits_or_refuses_its_field() {
     let mut cells = 0;
@@ -156,10 +155,7 @@ fn every_linux_host_cell_admits_or_refuses_its_field() {
                 let outcome = admit_on_linux_host(&with_row(kind, row), &admission);
                 let admitted = match linux_host_cell(backend, row) {
                     Cell::Admitted | Cell::AdmittedUnmeasured => true,
-                    Cell::Refused | Cell::Gated => false,
-                    Cell::UntilEnforced => {
-                        row == MatrixRow::TmpfsSize && path == Some(LinuxLocalLaunchPath::Sandbox)
-                    }
+                    Cell::Refused | Cell::Gated | Cell::UntilEnforced => false,
                 };
                 if admitted {
                     outcome.unwrap_or_else(|r| {
@@ -188,7 +184,7 @@ fn the_linux_host_matrix_matches_the_spec_table() {
         (MatrixRow::PathClasses, [Admitted, Refused, Refused]),
         (MatrixRow::HostView, [Admitted, Refused, Refused]),
         (MatrixRow::Mode, [Admitted, Refused, Refused]),
-        (MatrixRow::TmpfsSize, [UntilEnforced, Refused, Refused]),
+        (MatrixRow::TmpfsSize, [Admitted, Refused, Refused]),
         (MatrixRow::NetworkAllowlist, [Admitted, Refused, Refused]),
         (MatrixRow::NetworkBrokered, [Admitted, Refused, Refused]),
         (MatrixRow::Nesting, [UntilEnforced, Refused, Refused]),
@@ -314,9 +310,10 @@ fn with_value(kind: &str, pointer: &str, value: &Value) -> Value {
 /// it is not enforced yet, and admits the default and each value the path
 /// enforces, carrying it into the lowering (SBP-M4, measured through `ah
 /// sandbox` and `ah agent start`). `vms` and the `mmap_exec` policy are read
-/// by no launcher; `containers = false` and `debug = false` deny nothing;
-/// `ah agent start` applies neither `tmpfs_size` nor `containers = true`;
-/// `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
+/// by no launcher; `debug = false` denies nothing; on both paths
+/// `containers = false` denies namespace creation and `true` exposes the
+/// host's `/dev/fuse`, both paths size their private `/tmp` from
+/// `tmpfs_size` (`0`: none), and `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
 /// either way (its refusal waits on the REST substrate's specification).
 #[test]
 fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
@@ -326,20 +323,20 @@ fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
         (
             "/filesystem/tmpfs_size",
             json!(0u64),
-            &[Sandbox],
-            "filesystem.tmpfs_size",
+            &[Sandbox, AgentStart],
+            "",
         ),
         (
             "/filesystem/tmpfs_size",
             json!(1073741824u64),
-            &[Sandbox],
-            "filesystem.tmpfs_size",
+            &[Sandbox, AgentStart],
+            "",
         ),
         (
             "/nesting/containers",
             json!(false),
-            &[],
-            "nesting.containers",
+            &[Sandbox, AgentStart],
+            "",
         ),
         ("/nesting/vms", json!(false), &[], "nesting.vms"),
         ("/nesting/kvm", json!(true), &[Sandbox, AgentStart], ""),
@@ -425,9 +422,8 @@ fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
 /// The comparison is with the defaults the launch names, not with fixed
 /// values: against defaults with `containers`, `kvm` and `debug` off and
 /// executable mappings denied, turning each on (or allowing mappings) is a
-/// value the path enforces where measured so, and `containers = true` is
-/// still refused on `ah agent start`, which hides `/dev/fuse` whatever it
-/// says.
+/// value both paths enforce, `containers = true` among them (both expose the
+/// host's `/dev/fuse`).
 #[test]
 fn linux_local_compares_with_the_defaults_it_is_given() {
     use LinuxLocalLaunchPath::{AgentStart, Sandbox};
@@ -450,6 +446,7 @@ fn linux_local_compares_with_the_defaults_it_is_given() {
                 json!({ "policy": "allow", "allowlist": [] }),
             ),
             ("/nesting/kvm", json!(true)),
+            ("/nesting/containers", json!(true)),
         ] {
             let mut doc = tight.clone();
             let (parent, key) = pointer.rsplit_once('/').expect("a parent");
@@ -461,12 +458,6 @@ fn linux_local_compares_with_the_defaults_it_is_given() {
                 .unwrap_or_else(|r| panic!("{pointer} = {value} on {path:?}: {r}"));
         }
     }
-    let mut doc = tight.clone();
-    doc["nesting"]["containers"] = json!(true);
-    admit_on_linux_host(&parse(&doc), &given(Sandbox)).expect("ah sandbox exposes /dev/fuse");
-    let refusal = admit_on_linux_host(&parse(&doc), &given(AgentStart))
-        .expect_err("ah agent start hides /dev/fuse");
-    assert_eq!(refusal.field, "nesting.containers");
 }
 
 /// A spec needs its kind's defaults, a `local` one as a guest does; without

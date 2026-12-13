@@ -1,0 +1,45 @@
+#+TITLE: The hidden-events divider is 24 px and the "Working" line 28 px, over FEED-29's 20 px and FEED-38's 24 px caps
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/activity-feed/activity-feed.css= (=.af-divider=, =.af-divider-label=, =.af-running=)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-29, FEED-38, § 3.1 budgets
+  :severity: low -- a few px over a numbered height cap
+  :END:
+
+* Observed
+
+  =.af-divider { height: 24px; }= (=activity-feed.css:913-920@0abed1535a=) and
+  =.af-divider-label { min-height: 24px; }= (=:930-936=) draw the hidden-events
+  marker (=HiddenDivider=, =ActivityFeedView.tsx:1757-1783=). The end-of-feed
+  working line =.af-running { height: 28px; margin-top: 8px; }=
+  (=activity-feed.css:1562-1571@0abed1535a=; =ActivityFeed.tsx= "Working ·
+  {elapsed}").
+
+* Expected
+
+  =activity-feed.md:296-297@0abed1535a= (FEED-29): "=· N hidden ·= is one quiet
+  line ≤ 20 px"; § 3.1 "Hidden-event marker / technical row | 21 / 20 | ≤ 20
+  px". =activity-feed.md:346-348= (FEED-38): "One turn-level "working" line with
+  the elapsed time is allowed at the end of the feed while the agent works
+  (AFP-AREQ5), ≤ 24 px." Note FEED-75 wants a ≥ 24 × 24 px hit area for the
+  hidden marker, which a ≤ 20 px line can only give with an overflowing hit
+  box (the visual may be smaller).
+
+* Evidence
+
+  Inferred from the CSS values above.
+
+* Reproduction / test idea
+
+  Story play on =components-taskdetails-activityfeed--feed-runs-detailed=:
+  =getBoundingClientRect().height= of the hidden divider row ≤ 20 and of
+  =[data-testid=activity-running]= ≤ 24, with the divider button's hit area
+  still ≥ 24 px.
+
+* Related
+
+  FEED-58 budgets.

@@ -1,0 +1,47 @@
+#+TITLE: The Extensions marketplace has no detail page, search, filters, tier badge or paid call to action
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: webui/app/src/components/marketplace/MarketplaceFramework.tsx
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =webui/app/src/components/marketplace/MarketplaceFramework.tsx:302-400@3f2dea326c=
+  shows the same Install button for paid entries; nothing in =webui/app=
+  calls =GET /extensions/{name}= or renders =readme=.
+
+* Expected
+
+  =specs/Extensions-Marketplace-WebUI.md= (:90-132@3f2dea326c): a detail
+  page, search and filters, a tier badge and a paid CTA.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only (the section-8 reviewer's report). Audit item MW-3 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test: a route test beside =webui/app/src/routes/(app)/__tests__/marketplace.install.test.tsx=
+  that serves a catalog with one free and one paid Extension and asserts
+  that each card shows its tier badge; that the paid card's primary
+  action is Purchase (or the OSS upgrade CTA), not Install; that a search
+  box and tier / capability / =affects_sessions= filters narrow the list;
+  and that opening an entry requests =GET /api/v1/extensions/{name}= and
+  renders its =readme=. All fail today. Control: the free card's Install
+  button, which already behaves as the spec says.

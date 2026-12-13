@@ -1,0 +1,97 @@
+#+TITLE: The portal and admin pages differ from portal-and-admin.md in six small details
+# cspell:ignore fleetdashboard
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/portal/PortalApiKeyManager.tsx=, =webui/app/src/components/portal/CredentialsManager.tsx=, =webui/app/src/components/admin/FleetDashboard.tsx=, =webui/app/src/components/marketplace/ConnectorProposalCard.tsx=
+  :spec: =specs/Design-System/WebUI/portal-and-admin.md= PORT-11, PORT-17, PORT-20, PORT-26, PORT-51, PORT-66
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item cites the code at =70a2eb2cae=; all are read from source. The
+  brief's side of each is under Expected.
+
+  - [ ] *API keys table padding and header tone (PORT-11, SET-30/31).*
+    Headers are =px-6 py-3 ... text-muted= (=PortalApiKeyManager.tsx:439-466=),
+    cells =px-6 py-4= (=:476-503=); Description, Created and Last Used cells
+    are =text-muted= too (=:481, :497, :500=).
+  - [ ] *API keys loading is a spinner (PORT-17).* =h-8 w-8 animate-spin= +
+    "Loading API keys..." (=PortalApiKeyManager.tsx:424-429=).
+  - [ ] *Credentials view header and tabs (PORT-20).* The title is
+    =<h3>Credentials &amp; Sessions</h3>= with a =text-muted= description
+    (=CredentialsManager.tsx:188-191=); the views are =segmented-item=
+    buttons with =role="tab"= and =aria-selected= but no =aria-controls=,
+    tabpanel or arrow keys, labelled "Status / 2FA Factors / Browser
+    Sessions" (=:170-197=).
+  - [ ] *No needs-attention summary; empty title muted (PORT-26).*
+    =git grep -n "need attention"= over =CredentialsManager.tsx= and
+    =pages/credentials= finds nothing; the empty state's title is
+    =<p class="text-sm text-muted">No credentials stored</p>= (=:208=).
+  - [ ] *Fleet health text in =text-muted= (PORT-51).* The online / syncing /
+    offline / error counts and the active-tests line are =text-muted=
+    (=FleetDashboard.tsx:212, 222, 227, 233, 239=). (=FleetDashboard= is not
+    routed today, =git grep FleetDashboard -- webui/app/src/routes webui/app/src/pages=
+    finds nothing; the item applies to its stories =Admin/FleetDashboard=.)
+  - [ ] *10 px "notified" chip (PORT-66).* =ConnectorProposalCard.tsx:379=:
+    =<span class="ml-1 rounded bg-brand-primary/15 px-1 text-[10px] text-brand">notified</span>=.
+
+  Severity: low. Spacing, tone, wording and one missing summary line; each
+  item is independent.
+
+* Expected
+
+  The brief is =specs/Design-System/WebUI/portal-and-admin.md= at =70a2eb2cae=.
+
+  - *PORT-11, SET-30/31*: =:137-139=: "header per SET-30 (today =px-6=
+    cells and =--text-muted= headers: tighten to SET-31 padding and
+    =--text-secondary=)"; SET-31 asks 12–16 px cell padding.
+  - *PORT-17*: =:165-166=: "Loading (skeleton rows)"; SET-7 keeps spinners
+    for actions.
+  - *PORT-20*: =:179-182=: title "Credentials & sessions"; views
+    "Credentials / 2FA Factors / Browser Sessions & Profiles as SET-34 tabs
+    or a segmented control (SET-19), not 12 px pill buttons with
+    =role="tab"= and no panel linkage."
+  - *PORT-26*: =:205-207=: "needs-attention (critical rows first, a summary
+    line "2 accounts need attention")"; SET-6 titles are =--text-primary=.
+  - *PORT-51*: =:228-231=: "text =--text-secondary=, not =--text-muted=".
+  - *PORT-66*: =:281-282=: "=text-[10px]= chips go to 11–12 px"; §8
+    (=:377=) "10 px text anywhere" fails.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/components/portal/PortalApiKeyManager.tsx | sed -n 424,503p=.
+  - =git show origin/agents:webui/app/src/components/portal/CredentialsManager.tsx | sed -n 170,212p=.
+  - =git grep -n text-muted origin/agents -- webui/app/src/components/admin/FleetDashboard.tsx=.
+  - Captures: =pages-portal--api-keys=, =pages-portal--api-keys-loading=,
+    =pages-credentials--*=, =admin-fleetdashboard--*=, the connector
+    proposal stories under =Components/Marketplace=.
+
+* Related
+
+  - The missing Expires column, the Revoke naming and =window.confirm= are
+    separate 2026-12-10 issues; the expired key's Revoke and the lost create
+    answer are WBG-M3.
+  - Stale "today" sentences in the same brief: the portal-and-admin.md
+    stale issue of 2026-12-10.
+
+* Confirmation
+
+  Not yet confirmed. Story and component checks in =webui/app=, one per item:
+  on =pages-portal--api-keys= the header cells' computed colour is
+  =--text-secondary= and the cell padding is 12–16 px (PORT-11);
+  =pages-portal--api-keys-loading= shows skeleton rows and no =animate-spin=
+  element (PORT-17); on =pages-credentials--*= the title reads "Credentials &
+  sessions" and each =role="tab"= has an =aria-controls= naming a
+  =role="tabpanel"= (PORT-20); the empty state's title is not =text-muted=
+  (PORT-26); on =admin-fleetdashboard--*= the count text is =--text-secondary=
+  (PORT-51); no element in the connector proposal stories has a computed
+  font-size under 11 px (PORT-66).

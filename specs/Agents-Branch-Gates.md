@@ -130,3 +130,167 @@ the check alone:
 | After a WebUI-only change                   | 4 derivations rebuilt, the check among them                             | nothing to build |
 
 The builders' memory includes other sessions' builds on the host.
+
+## The landing queue's trust boundary
+
+> **Status:** ☐ Proposed (2026-12-11; audit-mgr #491/#492/#493). This part
+> works with today's gate host and unit; the gate's isolation from the
+> queue's credentials (#491) needs operator infrastructure and is not in it.
+
+Serves: [AGG-AREQ3](#agg-areq3-what-the-local-gate-runs-and-what-it-leaves-to-the-queue)
+(the queue's gate is the batch's gate, and nothing lands that it did not
+pass).
+
+> **Decision Needed:** no authoritative requirement states the security
+> outcome this design serves ("nothing lands that a reviewer did not bind,
+> and the queue lands only what it merged"). It is proposed to the developer
+> as an areq, not added here.
+
+### A registration binds a reviewed sha
+
+The review is the control that keeps a hostile change off `agents`; the gate
+checks correctness, and a candidate's own hooks run inside it.
+
+A registration names its registrant (`registered_as`: `register --as
+<handle>`, by default its manager, else its session) and one reviewed
+commit: `reviewed_sha`, `reviewed_by`, `reviewed_at`, `review_expires` and
+who recorded it (`review_recorded_by`, `$USER@host`). After reviewing the
+pushed tip, a reviewer runs
+
+    python3 scripts/land_queue.py review --branch <b> --sha <full sha> --reviewer <their handle> [--expires-in-hours N]
+
+as a step separate from `register`. The reviewer's handle is none of the
+registered session, its manager and its registrant (compared without case
+or surrounding space): another manager, or landing-mgr, reviews. Handles
+are letters, digits and `._@:-`, at most 128 characters. `$USER@host` is no
+principal (every session on a host shares it) and is only recorded. A
+review holds for 24 h by default and 72 h at most, and is dated now: one
+dated more than 10 minutes ahead of the queue's clock is refused. The queue lands a branch only when its tip is exactly the reviewed
+sha, the review has not expired, and the record keeps these rules (it is
+checked again on what the store holds, since any store writer could write
+it by hand); any other tip waits, neither merged nor bounced. Its session
+(and manager) is told once per tip, until the notice is delivered, with the
+command to run, and
+`land-status` lists it as "waiting for a review". The registration is read
+again just before each push, after a lost race and in a split batch: a
+review revoked meanwhile, a takeover, or a closed or expired registration
+takes the candidate out, and the rest land without it. Review is required by
+default; `run --no-require-review` turns it off for the transition, and the
+queue logs it at start and `land-status` shows "REVIEW NOT REQUIRED":
+unbound registered tips land without a review; a binding still guards.
+In that mode a registration with no binding lands its tip as before, but a
+binding is still a guard: where a reviewer bound sha X, only X lands, and
+any other tip waits exactly as an unreviewed tip does when review is
+required (told once, listed as "waiting for a review", neither merged nor
+bounced). A binding guards even after its review expired, and X itself
+still lands then: the expiry matters only when review is required, and
+`land-status` shows such a binding as "expired, still guarding". A
+re-registration that drops the review (a takeover, a re-activation after
+`close` or an expiry, a change of manager or registrant) keeps its binding
+as a guard (`kept_binding_sha`, `kept_binding_by`, `kept_binding_at`): while
+review is not required only that sha lands until a new `review` binds one,
+which clears the guard, and `register`, `land-status` and `registrations`
+print "kept binding <sha> by <reviewer>: only it lands until a new review".
+With review required the kept guard changes nothing. Both the round's
+collection and the re-check before each push apply this rule, by exact sha.
+For a registration with no binding and no kept one, `register` and `land-status` read the
+mode from the queue's lease: with `review=off` they say "review not required
+until 2027-01-08; a binding, if made, restricts landing to its sha" (the
+date is `TRANSITION_ENDS` in `scripts/land_queue.py`, the day the unit drops
+the flag); with a lease that requires reviews, "nothing lands until a
+reviewer binds a sha"; with no readable lease, "no review bound: lands only
+once a reviewer binds a sha while the queue requires reviews (land-status
+shows the mode)".
+Deploying it: every existing registration has no review, so nothing lands
+until a reviewer binds one per branch (`registrations --stale` lists them).
+A registration of another session's active branch, or one that replaces its
+manager, is refused unless `--takeover` is given, which records
+`taken_over_from`, `taken_over_by` and `taken_over_at`; a takeover,
+a re-activation and any change of manager or registrant drop the review. Every write to a
+registration reads it inside the record store's compare-and-swap. A review
+covers a submodule's pin only as tree content: the pointer, not the commits
+it names.
+
+A record whose fields have the wrong type or form (a branch that is a
+number, a reviewed sha that is not a commit id, an unparseable time, a
+protected name) is skipped: the queue tells the operator once, the other
+branches land, and `registrations` and `land-status` list it as invalid. An
+exception no round expects is alerted once and ends the process, which the
+unit restarts.
+
+The record store's credential is shared, so every name in these records is
+what its writer says: the separation of reviewer and registrant is
+advisory until registrations and reviews are signed per session
+(`issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org`).
+
+`land_queue.py registrations` lists the active registrations, their last
+known tip (from the queue's state, or `--ls-remote`), their review and the
+invalid records, reading only; `--stale` keeps those without a reviewed sha, past their
+expiry, or whose tip moved off it; `--expire <b>...` and `--expire-stale
+--yes` set `state = "expired"` with `expired_by` and `expired_at`.
+
+### What the queue pushes
+
+Before each gate push the queue checks that the tip is exactly the base plus
+the merged snapshots: each merge's first parent is the previous merge (the
+first one's, the base), its second the candidate's reviewed sha, it has no
+other, and its tree is the one `git merge-tree` derives from those two from
+the object store alone, with its first parent's attributes (`--attr-source`).
+Otherwise nothing is pushed, the candidate whose merge differs bounces
+(`unverified-merge`), and the others are merged and gated again without it;
+the queue does not pause. A `merge-tree` that gives no verdict (an exit
+other than 0 or 1) is the queue's own error (`merge_tree_failed`): it pauses
+and alerts, and bounces no one. `run` refuses a git older than 2.40, whose
+`merge-tree` lacks `--attr-source`.
+
+It also checks that the push runs reprobuild's managed pre-push hook: the
+hook git resolves is `<git dir>/hooks/pre-push` (`core.hooksPath` unset or
+naming that directory, as git reads it in the push's own environment), a
+regular executable file with the dispatcher's marker, the files it runs
+(`pre-push.repro-managed`, `pre-push.repro-local`) regular files, and, when
+the operator pins one with `--managed-hook-sha256`, the digest of all three
+that `land_queue.py hook-digest --checkout <dir>` prints. Deploy
+precondition: `core.hooksPath` is unset for the queue's user on the gate
+host, in its global configuration too (home-manager's `programs.git`
+included); otherwise every gate push is refused (`managed_hook_unverified`). Otherwise nothing is pushed and the operator is alerted
+(`managed_hook_unverified`). Without a pin a change of the hook's hash is
+logged and counted (`landing_hook_changed_total`), since repro reinstalls
+the hook. This proves the gate's configuration, not that a hostile tree was
+gated: the candidate's own hooks run inside the managed one.
+
+### The queue's other inputs
+
+What a store writer or a candidate can put in front of the queue is read as
+data, never followed or obeyed:
+
+- The record store's refresh, the registration listing, a registration's
+  and a bounce's read, and the bounce and registration writes never go
+  through a symlink a store commit left. A
+  record that does not parse is skipped and the operator told once; it does
+  not stop the round (audit #502).
+- A lease heartbeat that is not a time no later than now plus the staleness
+  allowance (`inf`, far-future, not a number) is stale, and an unexpected
+  error in a round is logged, never a crash of the unit (#503).
+- A registered branch name is plain (`[A-Za-z0-9._/-]`), and the one line a
+  notice types into a pane has no control, escape or bidi characters (#505).
+- `agents`, `dev`, `main`, `master`, `stable`, `live` and `release/*`, in
+  any case, are never registered, the queue skips a record naming one, and
+  the push hooks gate them whatever the store says (#506).
+- In a store whose history ever set `mode = "queue"` (or `'queue'`), or a shallow clone
+  whose history cannot tell, a missing or unreadable setting is `queue`, not
+  `direct` (#507).
+- A submodule a candidate adds is fetched only from the URL the checkout's
+  configuration or the target's `.gitmodules` has for it, or one given with
+  `--submodule-url`; otherwise, or when no single `.gitmodules` entry names
+  its path, it bounces as `submodule-url` (#508).
+
+### What remains
+
+- The gate is still the pre-push hook of the queue's own push, from its merge
+  checkout, with the queue's environment and the App's token (#491), and the
+  unit still starts the queue's code from that checkout. Separating them
+  needs the operator infrastructure the isolation change depends on.
+- `repro workspace lock`, the lock records below a batch tip, runs in the
+  queue's context over the batch's `repro.nim` and `repro.lock`.
+- Hold refs are unauthenticated (#504); which pane a notice is typed into is
+  still the registrant's word (#505).

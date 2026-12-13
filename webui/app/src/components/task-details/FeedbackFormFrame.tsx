@@ -147,8 +147,11 @@ export function FeedbackFormFrame(props: FeedbackFormFrameProps): JSX.Element {
             src={props.src}
             title={props.title}
             sandbox="allow-scripts"
-            class="absolute left-0 top-0 block border-0 bg-surface-popup"
+            class="absolute top-0 block border-0 bg-surface-popup"
+            // Physical `left` on purpose: the scale's origin is the top-left
+            // corner (`0 0`), in either reading direction.
             style={{
+              left: '0',
               width: `${fit().reference.width}px`,
               height: `${fit().reference.height}px`,
               transform: `scale(${fit().box.width / Math.max(1, fit().reference.width)})`,

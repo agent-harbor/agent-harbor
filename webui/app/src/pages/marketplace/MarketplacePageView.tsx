@@ -8,6 +8,7 @@
  */
 
 import { For, Match, Switch, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { DepartmentConnectors } from '../../components/marketplace/DepartmentConnectors';
 import { MarketplaceFramework } from '../../components/marketplace/MarketplaceFramework';
@@ -28,7 +29,7 @@ export function MarketplacePageView(props: { vm: MarketplacePageVM }): JSX.Eleme
       <div class="mx-auto max-w-5xl px-4 pt-4">
         <div
           role="tablist"
-          aria-label="Marketplace sections"
+          aria-label={format(t`Marketplace sections`)}
           class="flex gap-1 border-b border-bdr-subtle"
         >
           <For each={MARKETPLACE_TABS}>
@@ -44,7 +45,7 @@ export function MarketplacePageView(props: { vm: MarketplacePageVM }): JSX.Eleme
                 onKeyDown={onTabKeyDown}
                 class="tab -mb-px"
               >
-                {entry.label}
+                {format(entry.label)}
               </button>
             )}
           </For>
@@ -67,7 +68,9 @@ export function MarketplacePageView(props: { vm: MarketplacePageVM }): JSX.Eleme
             aria-labelledby="marketplace-tab-department-connectors"
             class="mx-auto max-w-5xl px-4 py-6"
           >
-            <h1 class="mb-3 text-xl font-semibold text-heading">Department Connectors</h1>
+            <h1 class="mb-3 text-xl font-semibold text-heading">
+              {format(t`Department Connectors`)}
+            </h1>
             <DepartmentConnectors services={vm.services.connectors} />
           </div>
         </Match>

@@ -1,0 +1,90 @@
+#+TITLE: Account-Limits-Dashboard says the daemon's sync round stays at 5 s and the relay's hub stream lives only while a subscriber reads, but the daemon always holds the stream and slows rounds to 60 s
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-rest-server/src/account_limits/sync.rs, crates/ah-rest-server/src/account_limits/relay.rs, crates/ah-cli/src/daemon/account_limits_sync.rs
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah-rest-server account_limits::{sync, relay}
+  :END:
+
+* Observed
+  Spec, =specs/Account-Limits-Dashboard.md= (all @0abed1535a):
+  - § "Push: every collection point to the hub", "Push on write",
+    lines 4538-4543: "The AL16 worker runs a round every 5 s. ... The 5 s
+    round stays as the floor that retries and pulls."
+  - "As implemented (AL39)", line 4615: "the round (5 s, or the backoff after
+    a failure, during which wake-ups wait) still pulls."
+  - § Multi-device synchronization, "As implemented (AL16)", lines 4004 and
+    4044-4046: "A round runs every 5 s while the server answers" and "The
+    deliverable's alternative, a subscription to the server's SSE stream, is
+    not used: a pull every 5 s keeps another device's reading within one round."
+  - § "Real-time updates", line 4736: "The daemon keeps one upstream
+    subscription to the hub while at least one local subscriber is
+    connected". Lines 4752-4753: "The 5 s floor of the push round bounds it at
+    about 7 s when the write-triggered push is missed."
+
+  Code (commit 07f9d660c, "OBS-M16 (g): the daemon's window sync pulls on the
+  hub's window_updated, with a 60 s backstop"):
+  - =crates/ah-cli/src/daemon/account_limits_sync.rs:103@0abed1535a=: a device
+    daemon with a relay always starts =spawn_sync_worker_with_hub_events(worker, relay.wake_source(local))=.
+  - =HubRelaySetup::wake_source= / =wake_bridge=
+    (=crates/ah-rest-server/src/account_limits/relay.rs:155,194@0abed1535a=)
+    join the relay's unfiltered shared stream for the worker's whole life. The
+    daemon therefore holds one hub stream even with no local subscriber.
+  - =BACKSTOP_PERIOD = 60 s= (=sync.rs:157=). =spawn_sync_worker_inner='s
+    =calm= (=sync.rs:1444=) makes the wait after a successful round
+    =backstop= while the stream is live, and 5 s only otherwise. A
+    =window_updated= wakes one pull after 250 ms.
+
+  The Account-Limits-Dashboard spec mentions none of this. Searched:
+  =rg -n -i 'backstop|wake_source|HubWake' specs/Account-Limits-Dashboard.md=
+  finds only unrelated =RateLimitWakeWorker= lines.
+
+* Expected
+  The spec describes the round and the upstream subscription as built, or the
+  code follows the spec. In practice the code is the intended side: it
+  follows OBS-M16's hub-volume review.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the spec slice
+  4386-5385, =sync.rs= (=round_period=, =BACKSTOP_PERIOD=, =HubWakeItem=,
+  =spawn_sync_worker_inner=), =relay.rs= (=wake_source=, =wake_bridge=,
+  =HubRelay::subscribe=) and =account_limits_sync.rs= (=start=), plus
+  =git log= of =sync.rs= / =relay.rs=. A write-triggered push still runs on
+  every local write, so this device's latency is unchanged. What changed:
+  - Another device's reading reaches this device's local copy (the AL9
+    selection input) on the hub's =window_updated=, or within 60 s.
+  - =view.as_of_ms= of a later fallback can be up to 60 s older than the
+    spec's 5 s rounds imply.
+  - The hub carries one more long-lived SSE connection per daemon.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Amend § "Push on write", "As implemented (AL39)" and § "Real-time updates"
+  (and § Multi-device synchronization, where it states the 5 s round):
+  - while the relay's stream is live, the round is a 60 s backstop and a
+    =window_updated= wakes a pull;
+  - the daemon holds one upstream stream (the unfiltered query) for its sync
+    worker whenever a hub is configured, shared with the relay's subscribers
+    of that query;
+  - recompute the latency paragraph.
+
+* Related
+  issues/2026-12-08-the-account-limits-sync-worker-resolves-its-target-on-every-pull-and-push.org (same worker, CPU of the resolver; a different defect).
+  milestones/2026-11-25-Single-Instance-Work.milestones.org (RA-M3, one hub connection per host).
+
+* Confirmation
+  Not yet confirmed. The existing tests in the =sync.rs= test module
+  (=hub_wake=, =pulls_reach=) already show the 60 s backstop. Confirm the spec
+  side with a doc test or a spec-lint: after the spec edit,
+  =rg -n 'BACKSTOP|60 s backstop' specs/Account-Limits-Dashboard.md= finds the
+  rule. On the code side, add an integration test in
+  =crates/ah-rest-server/tests/account_limits_hub_relay.rs=: start a device
+  daemon with a hub configured and no SSE subscriber. Assert that the hub
+  counts exactly one open =/api/v1/account-limits/events= connection, and that
+  two successive pulls without events are at least 60 s apart (use a paused
+  clock). Exact comparison; all platforms.

@@ -54,6 +54,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Run any PLANNING-strategy loop-driver test that leaves its dump directory
   (for example =packages/loop-driver/tests/state-machine.test.ts=) and list
   the directory: =loop-config.json= is absent and the selected strategy is in

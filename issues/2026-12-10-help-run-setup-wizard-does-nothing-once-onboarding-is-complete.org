@@ -1,0 +1,85 @@
+#+TITLE: Help → "Run Setup Wizard" does nothing once onboarding is complete, so the Desktop App cannot re-run the wizard
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: electron-app/src/main/menu.ts ("Run Setup Wizard"), electron-app/src/main/onboarding-wizard/wizard-window.ts (=showWizard=), electron-app/src/main/onboarding-wizard/wizard-state.ts (=shouldShowWizard=, =initialize=)
+  :spec: specs/User-Onboarding.md § GUI Design Principles 5 (Manual Trigger), § Trigger Conditions 2
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The Help menu's "Run Setup Wizard" item calls =showWizard()=
+  (=electron-app/src/main/menu.ts:164-172@3ea0520f0=). =showWizard= first asks
+  the first-launch question and returns when the answer is no
+  (=electron-app/src/main/onboarding-wizard/wizard-window.ts:85-93@3ea0520f0=):
+
+  #+begin_example
+  const status = await apiClient.getStatus();
+  if (!stateManager.shouldShowWizard(status)) {
+    console.log('[wizard] Wizard already completed, skipping');
+    return;
+  }
+  #+end_example
+
+  =shouldShowWizard= answers no whenever the electron-store state says
+  =completed=, the server says =onboarding_completed=, or the configuration
+  lists agents (=wizard-state.ts:410-442@3ea0520f0=). So after a finished
+  onboarding, the menu item logs a line and opens nothing. Nothing else in the
+  app resets the wizard state or opens the window.
+
+  Even with that check out of the way, =initialize= returns a completed state
+  unchanged (=wizard-state.ts:261-264@3ea0520f0=, "If wizard was already
+  completed, return completed state"), so the window would open on the
+  completion screen rather than at the start with the current configuration as
+  defaults. =reset()= (=wizard-state.ts:403-405=) exists but has no caller
+  outside the first-launch path.
+
+  The e2e named for this, =should allow manual trigger from Help menu=
+  (=electron-app/tests/e2e/onboarding-wizard.spec.ts:385-438@3ea0520f0=), only
+  checks that no wizard opens by itself; the trigger is a TODO ("Test manual
+  triggering via Help menu when menu testing is implemented").
+
+* Expected
+
+  =specs/User-Onboarding.md:2027-2030@3ea0520f0= (Manual Trigger): "Wizard can be
+  re-launched — Settings → Help → "Run Setup Wizard" (or =ah onboard= in CLI) —
+  Re-runs wizard with current config as defaults — Allows changing selections".
+
+  =specs/User-Onboarding.md:2049-2051@3ea0520f0= (Trigger Conditions): "Manual
+  Trigger: User runs =ah onboard= or clicks "Run Setup Wizard" in Settings —
+  Always launches regardless of completion status — Allows reconfiguration".
+
+  =ah onboard= does this for the TUI: it always opens the wizard, with the
+  saved choices pre-selected.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: =menu.ts:153-172=, =wizard-window.ts:85-126=,
+    =wizard-state.ts:253-330= and =403-442=.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-10-the-desktop-app-never-re-offers-a-wizard-abandoned-after-its-agent-step.org (same gate, the automatic trigger)
+  - issues/2026-11-04-no-settings-screen-toggles-run-at-startup.org (no other settings surface reaches what the wizard sets)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: complete the GUI wizard once, then choose Help → Run Setup
+  Wizard: no window opens, and the main process logs "[wizard] Wizard already
+  completed, skipping".
+
+  Test idea: the TODO in =should allow manual trigger from Help menu=; the
+  manual path can be driven through an IPC or the menu item's click handler,
+  asserting that a wizard window opens on the Welcome step with the saved
+  agents pre-selected.
