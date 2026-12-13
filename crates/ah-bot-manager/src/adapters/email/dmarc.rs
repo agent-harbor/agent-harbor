@@ -143,15 +143,28 @@ impl DmarcPolicy {
         if self.pct >= 100 {
             return self.p;
         }
-        // A uniform draw from 0..100 is below `pct` for exactly `pct` of the
-        // 100 values, so the policy is enacted on at most `pct` percent of
-        // the failing messages, as §6.6.4 requires.
-        if rng.gen_range(0..100u8) < self.pct {
+        self.action_for_draw(sampling_draw(rng))
+    }
+
+    /// The action for a failing message whose sampling draw is `draw`
+    /// (`0..=99`): `p` when `draw < pct`, the next-lower policy otherwise.
+    /// Exactly `pct` of the 100 draws enact `p`, so a uniform draw enacts it
+    /// on `pct` percent of the failing messages on average; this is the
+    /// selection RFC 7489 §6.3 gives as pseudocode,
+    /// `(random mod 100) < pct`.
+    fn action_for_draw(&self, draw: u8) -> DmarcAction {
+        if draw < self.pct {
             self.p
         } else {
             self.p.next_lower()
         }
     }
+}
+
+/// One `pct=` sampling draw, uniform over `0..100`
+/// ([`DmarcPolicy::action_for_draw`]).
+fn sampling_draw<R: Rng>(rng: &mut R) -> u8 {
+    rng.gen_range(0..100)
 }
 
 /// Per-tenant override for DMARC enforcement.  Stored as the
@@ -476,6 +489,47 @@ mod tests_unit {
         assert_eq!(DmarcAction::Reject.next_lower(), DmarcAction::Quarantine);
         assert_eq!(DmarcAction::Quarantine.next_lower(), DmarcAction::None);
         assert_eq!(DmarcAction::None.next_lower(), DmarcAction::None);
+    }
+
+    /// The sample boundary: a draw below `pct` enacts the policy, a draw of
+    /// `pct` or more gets the next-lower one, so exactly `pct` of the 100
+    /// draws enact it. Pins `pct` 0, 1, 99 and 100 against an off-by-one.
+    #[test]
+    fn sample_boundary_enacts_exactly_pct_of_the_draws() {
+        for p in [DmarcAction::Reject, DmarcAction::Quarantine] {
+            let lowered = p.next_lower();
+            let at = |pct: u8, draw: u8| DmarcPolicy::new(p, pct).action_for_draw(draw);
+            assert_eq!(at(0, 0), lowered, "{p:?}");
+            assert_eq!(at(0, 99), lowered, "{p:?}");
+            assert_eq!(at(1, 0), p, "{p:?}");
+            assert_eq!(at(1, 1), lowered, "{p:?}");
+            assert_eq!(at(99, 98), p, "{p:?}");
+            assert_eq!(at(99, 99), lowered, "{p:?}");
+            assert_eq!(at(100, 99), p, "{p:?}");
+            for pct in [0u8, 1, 25, 99, 100] {
+                let enacted = (0..100u8).filter(|draw| at(pct, *draw) == p).count();
+                assert_eq!(enacted, usize::from(pct), "{p:?} pct={pct}");
+            }
+        }
+    }
+
+    /// The draw is uniform over exactly `0..100`: over 10 000 seeded draws
+    /// every value from 0 to 99 occurs and nothing else does, so the range
+    /// is neither shifted (`1..=100`) nor cut short (`0..99`).
+    #[test]
+    fn sampling_draw_covers_exactly_0_to_99() {
+        let mut rng = seeded_rng();
+        let mut seen = [0usize; 100];
+        for _ in 0..10_000 {
+            let draw = sampling_draw(&mut rng);
+            assert!(draw < 100, "draw {draw} out of range");
+            seen[usize::from(draw)] += 1;
+        }
+        assert!(
+            seen.iter().all(|count| *count > 0),
+            "values never drawn: {:?}",
+            (0..100).filter(|v| seen[*v] == 0).collect::<Vec<_>>()
+        );
     }
 
     /// `p=quarantine; pct=0` excludes every failing message from

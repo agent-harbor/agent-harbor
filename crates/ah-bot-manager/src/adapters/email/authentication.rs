@@ -188,7 +188,9 @@ pub enum MailAuthVerdict {
         reason: UnauthenticatedReason,
         /// What the From domain's DMARC policy asks a receiver to do with
         /// it. [`DmarcVerdict::Pass`] when no policy applies (no From domain,
-        /// no published record, or `p=none`).
+        /// no published record, or `p=none`, which is also what `pct=`
+        /// sampling leaves of `p=quarantine`). It never makes the message
+        /// authenticated.
         disposition: DmarcVerdict,
     },
 }
