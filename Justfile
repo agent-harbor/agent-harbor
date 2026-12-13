@@ -5540,6 +5540,19 @@ check-nfpm-packages dist="dist" *options:
 check-tarball-ah-channel channel +tarballs:
     python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
 
+# Refuse each artifact (a built `ah`, or a directory such as the WebUI bundle)
+# that names a machine of the internal fleet; the names are listed once, in
+# scripts/release-fleet-names.txt. release.yml runs it on every `ah` a Linux
+# tarball ships, before upload.
+[positional-arguments]
+check-release-fleet-names +paths:
+    python3 -I "{{root-dir}}/scripts/check-release-fleet-names.py" "$@"
+
+# The check above, and the release.yml steps that run it. No build needed;
+# AH_FLEET_NAMES_BINARY=/path/to/ah also scans a built binary.
+test-release-fleet-names:
+    @python3 "{{root-dir}}/tests/release_fleet_names_test.py"
+
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:

@@ -60,8 +60,10 @@ export interface CallPanelProps {
 }
 
 const TALKERS: Record<string, Msg> = {
-  // Model and host names: the technical description stays as the server spells it.
-  minicpm: verbatim('MiniCPM-o speech-to-speech (gpu-server-002)'),
+  // Model names: the technical description stays as the server spells it.
+  // No host name: this bundle ships inside `ah`, and the release refuses
+  // internal fleet names in it (scripts/release-fleet-names.txt).
+  minicpm: verbatim('MiniCPM-o speech-to-speech'),
   cascade: t`Cascaded: Whisper → Qwen → Kokoro`,
 };
 
