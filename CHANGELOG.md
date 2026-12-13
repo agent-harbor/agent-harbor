@@ -82,3 +82,21 @@ new`; `ah plan refine` drives an existing plan to its coherence gate,
   provider.
 - TUI and WebUI Plan forms wired to the iterative mode, including
   live phase-transition events on the task detail page.
+
+### Fixed
+
+- **History sync reads a hostile chat export within its bounds.** The
+  Telegram and WhatsApp export readers read only text attachments, and of
+  each only its first MiB, whatever its size; until now they read every
+  attachment whole (up to 512 MiB) before deciding whether it was text.
+  The Apple Messages sync reads its attachments the same way. An export
+  file that grows past 512 MiB while it is read is refused without being
+  read past that bound; an export of more than 100,000 files is refused
+  whether they are in one directory or spread over many; and an Apple
+  Messages sync whose reader fills its error output no longer waits out the
+  reader's two-minute timeout. After the upgrade, each Telegram or WhatsApp
+  export already synced is read once more from the start at its next sync:
+  its binary attachments are no longer among the files it is read from,
+  which changes its fingerprint, and the store merges what it already
+  holds. See
+  [specs/Sensitive-Data-Sources.md](specs/Sensitive-Data-Sources.md#history-adapters-as-implemented-sds9).
