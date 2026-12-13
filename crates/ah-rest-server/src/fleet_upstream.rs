@@ -238,6 +238,25 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// POST `body` to `path` of `server`'s captcha ledger
+    /// (`crate::captcha_ledger`, AQ13), over the daemon's connection with
+    /// the catalog entry's credential and this machine's device id
+    /// (`X-AH-Device-Id`), and return the answer. A daemon with no
+    /// connection to `server` answers [`FleetUpstreamError::Unavailable`]:
+    /// the caller refuses `cap_unavailable`, never reserves locally.
+    async fn captcha_ledger_post(
+        &self,
+        server: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (path, body);
+        Err(FleetUpstreamError::Unavailable {
+            server: server.to_string(),
+            detail: "this daemon has no connection to it".to_string(),
+        })
+    }
+
     /// `server`'s inbox (its `GET /api/v1/inbox`), read over the daemon's
     /// connection with the catalog entry's credential, for the merged inbox
     /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local

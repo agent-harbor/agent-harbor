@@ -133,7 +133,7 @@ Run the session on another machine in your fleet or auto-provision a cloud VM:
 
 ```bash
 # Run on a named workstation
-ah claude --executor home-pc "Run the CUDA kernel benchmarks and optimise occupancy"
+ah claude --executor workstation "Run the CUDA kernel benchmarks and optimise occupancy"
 
 # Run on any fleet host matching capability tags
 ah codex --requires os=linux,gpu=nvidia "Verify TensorRT build"

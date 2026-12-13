@@ -480,6 +480,54 @@ fn push_unique(out: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// The `agent-harbor` directories under the XDG state base on `platform`,
+/// resolved through `env`: where `ah` keeps per-user state by the XDG rule on
+/// **every** OS, not only on Linux (audit SEC-652).
+///
+/// `ah_cli::llm_proxy_client::default_state_dir` keeps the remote LLM
+/// proxy's cache there on every OS (`llm-proxy/<server key>/`, with the
+/// all-account device token `device-token.json`, valid for 90 to 365 days,
+/// and the local proxy's device CA), as do the enrollment daemon's state
+/// (`ah_cli::enroll::paths`), the breakage reports' installation file
+/// (`ah-breakage-report`'s `client::credential::default_state_dir`) and, on
+/// macOS, `ah system check-macos-install`'s report. On macOS and Windows
+/// none of that lies in the platform state roots
+/// (`~/Library/Application Support/agent-harbor`, `%LOCALAPPDATA%` and
+/// `%APPDATA%`), so a sandbox must name these directories as well to keep
+/// the token out of a workload's reach.
+///
+/// On every platform: `$XDG_STATE_HOME/agent-harbor` when that is absolute,
+/// **and** `<home>/.local/state/agent-harbor` for `HOME` (on Windows also
+/// `USERPROFILE`, the two homes `ah_core::resolve_effective_user_home` reads
+/// there, in that order). Both, because `XDG_STATE_HOME` may differ between
+/// the shell that stored a token and the one that launches (on macOS and
+/// Windows it is rarely set at all), and `check-macos-install.json` ignores
+/// it. On Linux the first is the CLI state root
+/// (`Database::default_base_dir`); before the review of SEC-652 a Linux launch
+/// with `XDG_STATE_HOME` set hid only that spelling.
+///
+/// The test-only `_AH_TEST_HOME` (`ah_core::AH_TEST_HOME_ENV`), which
+/// `resolve_effective_user_home` honours first, is not followed: production
+/// never sets it. A relative `XDG_STATE_HOME`, which `default_state_dir`
+/// would join to the working directory, names no one directory and is
+/// skipped, as for the other XDG variables ([`absolute_var`]).
+pub fn xdg_state_roots(platform: StatePlatform, env: EnvLookup<'_>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let xdg = absolute_var(env, "XDG_STATE_HOME").map(|base| base.join(APP_DIR_NAME));
+    let under_home = |key: &str| {
+        absolute_var(env, key).map(|home| home.join(".local").join("state").join(APP_DIR_NAME))
+    };
+    let homes: &[&str] = if platform == StatePlatform::Windows {
+        &["HOME", "USERPROFILE"]
+    } else {
+        &["HOME"]
+    };
+    for dir in xdg.into_iter().chain(homes.iter().filter_map(|key| under_home(key))) {
+        push_unique(&mut out, dir);
+    }
+    out
+}
+
 /// The directories holding Agent Harbor state on `platform`, resolved through
 /// `env`.
 pub fn agent_harbor_state_roots(

@@ -56,6 +56,7 @@ pub mod budget_release;
 pub mod cache_warmth;
 pub mod call_records;
 pub(crate) mod campaign_telemetry;
+pub mod captcha_ledger;
 pub mod changes_source;
 pub mod channel_inbound;
 pub mod chat_install_state;

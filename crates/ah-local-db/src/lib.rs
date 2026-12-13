@@ -15,6 +15,7 @@ pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
+pub mod captcha_ledger;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
@@ -371,6 +372,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The captcha spend ledger on the server (AQ12).
+pub use captcha_ledger::{
+    CaptchaCapKind, CaptchaLedgerStore, CaptchaReservationRequest, CaptchaReserveOutcome,
+    CaptchaSettleOutcome, CaptchaSpend, CaptchaSuspension,
+};
 /// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
 pub use claude_reset_claims::{
     NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
