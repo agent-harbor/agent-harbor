@@ -641,13 +641,21 @@ WebAssembly is an alternative, to be adopted only if measured cheaper than the c
   events with different texts share is not placed, because its offsets could count either text. The
   view keeps the marks of each line of that text keyed by the line's text, because a newline
   separates tokens, so no mark spans one, and a line's marks depend only on its text and the
-  registry: two cards that show the same line carry the same marks. A card draws a line of its
-  event's text on one content row, with its start possibly changed (a markdown bullet drawn as
-  `•`, a heading's `#`s dropped, a code line indented, a log line prefixed with its level) and its
-  end possibly cut off at the card's width. A mark is placed through the common suffix of the drawn
-  text and the line, and a mark that reaches into the changed start or the cut-off end is not
-  drawn, so a mark is never drawn on text it was not made for. A click on a file mark opens the
-  file through the open routine a file mark of the native-TUI view uses ([Opening](#opening)).
+  registry: two cards that show the same line carry the same marks. A card draws its event's text
+  as lines (a thought's lines, a tool's output lines), each with its start possibly changed (a
+  markdown bullet drawn as `•`, a heading's `#`s dropped, a code line indented, tabs expanded, a
+  listing's line number set in a gutter); a thought's paragraph is one line made of the text lines
+  it joins with a space, whose marks each keep their place in it. The card then wraps each line to
+  its width: a message's first line starts in the header and continues in the body, a continued
+  row is indented, and a row that still does not fit is cut off. A card at rest shows only the
+  first rows of its body. A mark is placed on a line through the common suffix of the drawn text
+  and the line's text, and is drawn on each row its characters fall on, with a click zone on each
+  piece. It is drawn only when every one of its characters is drawn as it is: a mark that reaches
+  into the changed start, a cut-off end, a row the card does not show at rest or a space the wrap
+  dropped is not drawn, so a mark is never drawn on text it was not made for. A click names the
+  line of event text and the mark, not the row, so it opens the same file at any width. A click on
+  a file mark opens the file through the open routine a file mark of the native-TUI view uses
+  ([Opening](#opening)).
   Spans reach the view on the session-event stream unconverted, beside the converted events the
   cards are built from, because that conversion has no form for a span batch.
 - **WebUI xterm.js terminal**: a link provider offers the stage's spans as links, placed on the
@@ -672,12 +680,21 @@ wrong text, and a wrong target is worse than none (CLK-AREQ6):
   `a_batch_naming_a_timestamp_two_texts_share_places_nothing`
   (`crates/ah-tui/src/view_model/event_text_marks.rs`).
 - **A mark that reaches into a card line's changed start or its cut-off end is not drawn** by the
-  Agent Activity view. A card may draw a line's start differently (a bullet, a dropped heading
-  marker, an added indent or level prefix) and may cut the line at the card's width; a mark is
-  placed only through the part of the line the card draws unchanged. Tests:
+  Agent Activity view, nor one on a row the card does not show at rest or across a space its wrap
+  dropped. A card may draw a line's start differently (a bullet, a dropped heading marker, an
+  added indent or line-number gutter), may cut a row at the card's width and shows only the first
+  rows of its body at rest; a mark is drawn only on characters the card draws unchanged. Opening
+  the card draws a mark its rest state hid. Tests:
   `a_mark_reaching_into_a_changed_start_is_not_drawn` and
   `a_mark_reaching_past_the_cut_off_end_is_not_drawn`
-  (`crates/ah-tui/src/view_model/event_text_marks.rs`).
+  (`crates/ah-tui/src/view_model/event_text_marks.rs`), and in
+  `crates/ah-tui/src/view/agent_session_view.rs`:
+  `a_path_in_a_wrapped_paragraph_is_marked_where_it_is_drawn`,
+  `a_path_in_the_header_summary_is_marked`,
+  `a_path_longer_than_a_row_is_marked_on_both_rows_it_is_drawn_on`,
+  `a_path_on_a_row_the_clamp_hides_is_not_marked_until_the_card_opens`,
+  `a_mark_the_header_cuts_is_not_drawn` and
+  `a_path_in_a_tool_cards_output_line_is_marked`.
 
 #### The WebUI terminal panel
 
