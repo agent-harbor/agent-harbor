@@ -119,8 +119,16 @@ impl TestLog {
 impl Drop for TestLog {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            use std::io::Write as _;
             let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-            eprintln!("test log: {} ({size} bytes)", self.path.display());
+            // A direct write: `eprintln!` is a disallowed method here
+            // (`specs/Logging-Guidelines.md`), and a failed write while
+            // unwinding is nothing to act on.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
         }
     }
 }
