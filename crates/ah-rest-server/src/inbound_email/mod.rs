@@ -65,6 +65,7 @@ use axum::http::{HeaderMap, header};
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt};
 
+use ah_bot_manager::adapters::email::relay::MailgunReplayCache;
 use ah_bot_manager::{InboundMailAuthenticator, MailAuthError, MailAuthVerdict};
 use ah_config_types::inbound_email::InboundEmailConfig;
 use ah_credentials::inbound_address::AddressTemplate;
@@ -241,6 +242,8 @@ pub struct InboundEmailApi {
     receiver: Mutex<Option<InboundMessageReceiver>>,
     /// The deployment's relay-provider webhook secrets ([`relay`]).
     relay: RelaySecrets,
+    /// The server's Mailgun token store ([`Self::mailgun_replay_cache`]).
+    mailgun_replay: Arc<MailgunReplayCache>,
 }
 
 impl std::fmt::Debug for InboundEmailApi {
@@ -272,6 +275,7 @@ impl InboundEmailApi {
             sink,
             receiver: Mutex::new(None),
             relay: RelaySecrets::default(),
+            mailgun_replay: Arc::new(MailgunReplayCache::new()),
         }
     }
 
@@ -285,6 +289,40 @@ impl InboundEmailApi {
     /// The relay-provider webhook secrets.
     pub fn relay_secrets(&self) -> &RelaySecrets {
         &self.relay
+    }
+
+    /// The sender authenticator, whose DNS also verifies the sender a
+    /// purpose handler acts on
+    /// ([`InboundMailAuthenticator::verify_sender`]).
+    pub fn authenticator(&self) -> &InboundMailAuthenticator {
+        &self.authenticator
+    }
+
+    /// The same service, recording Mailgun tokens in `cache` instead of a
+    /// fresh [`MailgunReplayCache::new`] (a test bounds each scope's share
+    /// with [`MailgunReplayCache::with_capacity_per_scope`]).
+    pub fn with_mailgun_replay_cache(mut self, cache: Arc<MailgunReplayCache>) -> Self {
+        self.mailgun_replay = cache;
+        self
+    }
+
+    /// The server's one Mailgun token store: every verified Mailgun webhook
+    /// token is consumed in it, so a captured request cannot be replayed
+    /// while its timestamp is in the window (Mailgun's signature covers
+    /// `timestamp + token`, not the body; `specs/Communication-Channels.md`
+    /// § "Inbound authentication", "Mailgun tokens"). Both Mailgun routes
+    /// share it: a token is spent for the signing key that verified it, on
+    /// either route, and charged to its key holder's share — the deployment's
+    /// relay webhook ([`relay`]) to [`MailgunReplayScope::Deployment`], the
+    /// Email Channel's per-install relay webhook (`handlers::email_relay`) to
+    /// [`MailgunReplayScope::Tenant`] of the install row's tenant, never a
+    /// tenant named by the request. The store is in memory: a restart empties
+    /// it, and each server process keeps its own.
+    ///
+    /// [`MailgunReplayScope::Deployment`]: ah_bot_manager::adapters::email::relay::MailgunReplayScope::Deployment
+    /// [`MailgunReplayScope::Tenant`]: ah_bot_manager::adapters::email::relay::MailgunReplayScope::Tenant
+    pub fn mailgun_replay_cache(&self) -> &MailgunReplayCache {
+        &self.mailgun_replay
     }
 
     /// The adapter key id a request to [`INBOUND_MESSAGES_PATH`] carries, when

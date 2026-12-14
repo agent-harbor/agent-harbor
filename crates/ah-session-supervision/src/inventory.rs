@@ -477,6 +477,11 @@ pub const AGENT_RECOVERY_INVENTORY: &[AgentRecoveryInventoryEntry] = &[
     supported!(Grok, "grok/native_cli@0.2.82..=0.2.82"),
     unproven!(Amp),
     supported!(Muse, "muse/native_cli@1.4.14..=1.4.14"),
+    // No ZCode or MiniMax Code version is matrix-proven yet (registry
+    // `zcode_native`, `minimax_code_native`), and §6 promises supervision only
+    // for a `Supported` entry that names its evidence test.
+    unproven!(Zcode),
+    unproven!(MinimaxCode),
     supported!(AntiGravity, "agy/native_cli@1.2.3..=1.2.3"),
     unproven!(Antigravity),
     unproven!(Acp),
