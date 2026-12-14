@@ -1,219 +1,119 @@
-# GitHub Copilot Coding Agent — Integration Notes
+# GitHub Copilot Coding Agent (Cloud Agent) — Integration Notes
 
-> This document describes GitHub's **cloud-based asynchronous coding agent** that runs in GitHub Actions. For the local CLI tool, see [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md).
+> **Last verified**: 2026-12-14
+> **Evidence basis**: Official GitHub documentation (`docs.github.com/en/copilot/...` — Copilot coding/cloud agent, `copilot-setup-steps.yml`, firewall, MCP, GitHub-hosted and ARC runners).
+>
+> This document describes GitHub's **cloud-based asynchronous coding agent** (also called **Copilot cloud agent**), which runs inside ephemeral GitHub Actions environments (or managed cloud sandboxes) and opens pull requests on GitHub. For the local CLI tool, see [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md).
 
 ## Overview
 
-GitHub Copilot coding agent is an autonomous SWE agent that runs in GitHub Actions-powered ephemeral environments to complete development tasks assigned through GitHub issues or Copilot Chat, then creates pull requests for review.
-
-- **Website**: <https://github.com/features/copilot/agents>
+- **Web UI**: <https://github.com/features/copilot/agents> (plus Issues, Pull Requests, and Actions tabs on `github.com`)
 - **Documentation**: <https://docs.github.com/en/copilot/concepts/agents/coding-agent/about-coding-agent>
-- **Environment**: GitHub Actions (cloud-based)
-- **Public Preview**: May 19, 2025
-- **Short description**: Cloud-based autonomous coding agent triggered by issue assignment
+- **CLI / API triggers**: GitHub REST/GraphQL APIs (assigning issues to `@copilot`), GitHub CLI (`gh`), Copilot CLI `/delegate`
+- **Eligible subscriptions**: **GitHub Copilot Pro** ($10/mo), **Pro+** ($19/mo), **Business** ($19/user/mo), and **Enterprise** ($39/user/mo), with GitHub Actions enabled on the target repository.
 
-## Key Features
+---
 
-### Cloud Execution
+## Virtualized Hardware Specs
 
-- Runs in ephemeral GitHub Actions environments (not local)
-- Asynchronous operation - works like a teammate
-- GitHub-native integration - assign issues to Copilot
-- Automated PR creation with test results
+Because Copilot coding agent executes on **GitHub Actions runners**, it is the **only major subscription cloud agent where hardware specs are explicitly documented and fully customizable** — including larger hosted runners, Windows runners, and self-hosted ARC clusters:
 
-### Issue Assignment Workflow
+| Runner Type                                                               | vCPUs           | RAM                        | Disk (SSD)       | Notes                                                               |
+| ------------------------------------------------------------------------- | --------------- | -------------------------- | ---------------- | ------------------------------------------------------------------- |
+| **Default `ubuntu-latest` (public repos)**                                | **4 vCPUs**     | **16 GB**                  | **14 GB**        | Free/unlimited Actions minutes on public repos                      |
+| **Default `ubuntu-latest` (private repos)**                               | **2 vCPUs**     | **8 GB** _(formerly 7 GB)_ | **14 GB**        | Consumes private repo Actions minutes                               |
+| **Larger GitHub-hosted runners** (e.g., `ubuntu-4-core`, 8/16/32/64-core) | **4–64+ vCPUs** | **16–256+ GB**             | **Expanded SSD** | Selected via `runs-on:` in `copilot-setup-steps.yml` or org default |
+| **Windows runners** (`windows-latest`)                                    | **2–4+ vCPUs**  | **8–16+ GB**               | **14+ GB**       | Supported via `runs-on: windows-latest`                             |
+| **Self-hosted / ARC scale sets**                                          | User-defined    | User-defined               | User-defined     | Full access to private networks/registries/GPUs                     |
 
-1. Create or select a GitHub issue
-2. Assign issue to `@copilot`
-3. Copilot automatically analyzes the issue
-4. Runs in GitHub Actions environment
-5. Explores repository for context
-6. Writes code and runs tests
-7. Creates pull request for review
+- **Lifecycle:** Ephemeral per-task runner environment; torn down after the task pushes its branch and updates/opens its draft PR.
 
-## Task Start-up Methods
+---
 
-**Via GitHub Issues:**
+## Limits & Quota Mechanics
 
-```
-1. Navigate to github.com/owner/repo/issues
-2. Create new issue or select existing
-3. Assign to: @copilot
-4. Copilot coding agent starts automatically
-```
+Copilot coding agent draws from **two separate meters**:
 
-**Via GitHub Copilot Chat:**
+1. **AI / Copilot billing (GitHub AI Credits / Premium Requests):**
+   - GitHub meters Copilot coding agent sessions against your plan's **Copilot AI Credits / premium request allowance** (with pay-as-you-go overages where enabled; 1 GitHub AI Credit = $0.01 USD).
+   - **Does cloud draw down faster than local?** Each autonomous cloud agent session consumes credits/requests per session turn and model multiplier (similar to local Copilot agent mode, not a hidden cloud surcharge, though autonomous multi-turn loops consume more than single-turn chat).
+2. **Compute billing (GitHub Actions minutes):**
+   - Because tasks run on GitHub Actions runners, setup and execution time consume your **GitHub Actions minutes** pool (free on public repos; metered on private repos, with larger-runner per-minute multipliers when using `ubuntu-4-core` or bigger).
+   - Self-hosted / ARC runners avoid GitHub-hosted Actions minute consumption.
 
-```
-1. Open Copilot Chat in VS Code or GitHub
-2. Delegate task: "/delegate fix bug in auth.ts"
-3. Copilot creates issue and assigns to itself
-4. Task runs in GitHub Actions
-```
+---
 
-**Via CLI (delegate command):**
+## Repository Adaptation & Environment Setup
 
-```bash
-# From local Copilot CLI session, hand off to cloud agent
-copilot
-> /delegate complete the TODO comments in src/
-```
+GitHub offers the most CI-native, version-controlled adaptation pipeline:
 
-## GitHub Actions Environment
+- **Setup workflow (`.github/workflows/copilot-setup-steps.yml`):**
+  - Must define a job explicitly named `copilot-setup-steps`.
+  - Runs automatically before the agent starts: selects `runs-on:` (standard, larger, Windows, or self-hosted/ARC runner), checks out the repo, installs language runtimes/packages/databases, and seeds the workspace the agent inherits.
+  - Organization owners can set default runners under **Org Settings > Code, planning, and automation > Copilot > Cloud** and control whether repos may override `runs-on`.
+- **Custom instructions & agent profiles (version-controlled):**
+  - `.github/copilot-instructions.md` and path-scoped `.github/instructions/*.instructions.md`.
+  - Custom agent profiles (`.github/agents/*.agent.md`).
+- **Outbound firewall & allowlist:**
+  - Enabled by default to block arbitrary egress from agent shell commands and built-in tools; blocked requests are reported as warnings on the PR.
+  - Configured in **Repository Settings > Code, planning, and automation > Copilot > Internet access** (toggle firewall, keep/drop GitHub's recommended allowlist, add custom hosts) or by appending domains via the Actions variable `COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS`.
+- **MCP servers:**
+  - Built-in **GitHub MCP** and **Playwright MCP** are enabled by default.
+  - Additional custom MCP servers are configured as JSON in **Repository Settings > Copilot > Coding agent / MCP settings** (Web UI), and can be governed enterprise-wide via `managed-settings.json` (`allowedMcpServers` / `deniedMcpServers` in `.github-private`).
+- **Secrets:** Supplied through GitHub Actions repository/environment secrets (e.g., `copilot` environment secrets).
 
-**Ephemeral Development Environment:**
+---
 
-- Each task gets isolated GitHub Actions runner
-- Full repository access (read/write)
-- Can execute tests and linters
-- Network access for dependencies
-- Terminated after task completion
+## Multi-Repository Support
 
-**Capabilities:**
+- **Single primary repository per task/PR, with cross-repo workarounds:**
+  - Each Copilot coding agent run is anchored to **one GitHub repository** (where the issue/PR and Actions workflow execute).
+  - **Cross-repository workarounds:**
+    - Use **git submodules** or checkout/fetch secondary private repos inside `copilot-setup-steps.yml` using scoped tokens.
+    - Supply cross-repo context via custom **MCP servers** (e.g., GitHub MCP with access to peer repos) or organization-level instructions/agent profiles.
+    - Note that native PR creation still targets the single anchored repository per run.
 
-- Clone repository
-- Create branches
-- Make commits
-- Run tests/linters
-- Open pull requests
-- Add PR comments
+---
 
-## Monitoring Progress
+## Launch & Management Surfaces
 
-**GitHub Issue Comments:**
+| Surface                                               | Capabilities                                                                                                                                                                             | Gaps / Limitations                                                                                                                                      |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **GitHub REST / GraphQL API & `gh` CLI**              | Create/assign issues to `@copilot`, list/inspect Actions workflow runs & logs, read issue/PR comments, manage Actions variables/secrets (`COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS`). | Repository-level Copilot **MCP JSON config** and **Internet access / firewall UI toggles** are primarily Web Settings (limited/evolving REST coverage). |
+| **Copilot CLI (`/delegate`) & VS Code / GitHub Chat** | Hand off local task to cloud agent (`/delegate <task>`), track status.                                                                                                                   | Hand-off surface; environment/firewall/MCP admin stays in repo files + GitHub Settings.                                                                 |
+| **GitHub Web UI (`github.com`)**                      | Issue assignment, PR review/iteration (`@copilot` comments on PR), Actions log viewer, Repo/Org Copilot settings (MCP JSON, firewall allowlist, default runner policy).                  | Manual unless automated.                                                                                                                                |
 
-- Copilot posts updates as issue comments
-- Shows progress, blockers, questions
-- Links to running workflow
+---
 
-**GitHub Actions Tab:**
+## Configuration Management & Version Control
 
-- View workflow runs
-- See logs and outputs
-- Monitor resource usage
+| Setting / Artifact                                                                                     | Version-Controlled in Git?              | Where Stored / Managed                           |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------- | ------------------------------------------------ |
+| Environment setup & runner selection (`.github/workflows/copilot-setup-steps.yml`)                     | **Yes**                                 | Committed in repository                          |
+| Repo & path instructions (`.github/copilot-instructions.md`, `.github/instructions/*.instructions.md`) | **Yes**                                 | Committed in repository                          |
+| Custom agent profiles (`.github/agents/*.agent.md`)                                                    | **Yes**                                 | Committed in repository                          |
+| Enterprise MCP allow/deny policy (`managed-settings.json` in `.github-private`)                        | **Yes** (Enterprise)                    | Committed in org's `.github-private` repository  |
+| Firewall domain additions (`COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS`)                              | **Scriptable** (via `gh variable set`)  | GitHub Actions repository variable               |
+| Repo MCP JSON config & firewall on/off / recommended-list toggles                                      | **No**                                  | GitHub Repository Settings Web UI                |
+| Org default runner policy & Copilot seat/enablement toggles                                            | **No**                                  | GitHub Organization / Enterprise Settings Web UI |
+| Actions secrets (`copilot` environment)                                                                | **No** (write-only via `gh secret set`) | GitHub encrypted Actions secrets                 |
 
-**Pull Requests:**
+---
 
-- Copilot creates draft PR when ready
-- Includes test results
-- Requests review from assignees
+## Agent Harbor Integration & WebUI Gap-Closing
 
-## Authentication & Permissions
+- **GitHub API / `gh` CLI primary path** (`crates/cloud-providers/src/copilot.rs`, `CopilotAdapter`):
+  - Full task lifecycle works cleanly without browser automation: create/assign issues to `@copilot`, poll issue comments and Actions workflow runs, manage `COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` and secrets via `gh` / GitHub API, and manage `.github/workflows/copilot-setup-steps.yml` directly in git.
+- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `specs/Browser-Automation/`, `ah browser` targeting `https://github.com`):
+  - Configuring **Repository Copilot Settings** that lack stable REST endpoints (editing repo-level **MCP server JSON**, toggling the **Internet access / firewall** controls, or flipping **Org-level default runner / Copilot cloud agent enablement** policies).
+  - Driving interactive GitHub Copilot web chat task delegation when issue creation is not desired.
 
-**Requirements:**
-
-- GitHub Copilot Pro, Pro+, Business, or Enterprise subscription
-- Repository write access for Copilot
-- GitHub Actions enabled on repository
-
-**Setup:**
-No authentication needed - uses GitHub's built-in permissions via issue assignment.
-
-## Agent Harbor Integration Strategy
-
-For GitHub Copilot coding agent, Agent Harbor would:
-
-1. **Submit Task via Issue Creation**:
-
-   ```bash
-   ah task --agent github-copilot-cloud \
-     --repo zah/dotfiles-vim \
-     "Add plugin manager integration"
-   ```
-
-2. **Implementation**:
-   - Uses GitHub API to create issue
-   - Assigns issue to `@copilot`
-   - Captures issue number and workflow ID
-
-3. **Monitor Task**:
-
-   ```bash
-   ah agent follow-cloud-task <ISSUE_NUMBER>
-   ```
-
-4. **Implementation**:
-   - Polls GitHub issue comments
-   - Monitors GitHub Actions workflow status
-   - Alerts when PR is created
-   - Shows test results
-
-## GitHub API Integration
-
-**Create Issue and Assign:**
-
-```bash
-# Create issue via GitHub API
-curl -X POST \
-  -H "Authorization: Bearer $GITHUB_TOKEN" \
-  -H "Accept: application/vnd.github+json" \
-  https://api.github.com/repos/owner/repo/issues \
-  -d '{
-    "title": "Task: Add plugin manager",
-    "body": "Please add vim-plug plugin manager integration",
-    "assignees": ["copilot"]
-  }'
-```
-
-**Monitor Workflow:**
-
-```bash
-# List workflow runs for issue
-curl -H "Authorization: Bearer $GITHUB_TOKEN" \
-  https://api.github.com/repos/owner/repo/actions/runs
-```
-
-**Get Issue Comments:**
-
-```bash
-# Get Copilot's progress updates
-curl -H "Authorization: Bearer $GITHUB_TOKEN" \
-  https://api.github.com/repos/owner/repo/issues/123/comments
-```
-
-## Output Format
-
-GitHub Copilot coding agent communicates via:
-
-1. **Issue comments**: Progress updates, questions, blockers
-2. **Workflow logs**: Detailed execution logs in Actions tab
-3. **Pull request**: Final deliverable with code changes
-4. **PR comments**: Test results, rationale, review requests
-
-## Pricing & Limits
-
-**Plan Requirements:**
-
-- GitHub Copilot Pro: $10/month per user
-- GitHub Copilot Pro+: $19/month per user
-- GitHub Copilot Business: $19/month per user
-- GitHub Copilot Enterprise: $39/month per user
-
-**Resource Limits:**
-
-- Constrained by GitHub Actions minutes quota
-- Typical task: 5-30 minutes of runner time
-- Complex tasks may timeout after extended periods
-
-## Known Issues
-
-- **GitHub Actions requirement**: Repository must have Actions enabled
-- **Public preview limitations**: Feature still evolving, may have bugs
-- **Timeout handling**: Long-running tasks may hit workflow timeouts
-- **No direct CLI**: Must use GitHub API or web UI for task submission
-- **Enterprise features**: Some capabilities require Enterprise plan
-
-## Verification Status
-
-✅ **Verified cloud execution**: Confirmed to run in GitHub Actions environments, not locally
+---
 
 ## References
 
-- [GitHub Copilot coding agent docs](https://docs.github.com/en/copilot/concepts/agents/coding-agent/about-coding-agent)
-- [Getting started with agentic workflows](https://github.blog/ai-and-ml/github-copilot/github-copilot-coding-agent-101-getting-started-with-agentic-workflows-on-github/)
-- [VS Code Copilot coding agent](https://code.visualstudio.com/docs/copilot/copilot-coding-agent)
-
-## Related Documentation
-
-- **Local CLI**: See [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md) for local execution features
-- **Copilot Chat**: Integrated in VS Code and github.com for task delegation
+- [About GitHub Copilot coding agent](https://docs.github.com/en/copilot/concepts/agents/coding-agent/about-coding-agent)
+- [Customizing the development environment (`copilot-setup-steps.yml`)](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/customize-the-agent-environment)
+- [GitHub-hosted runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+- [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md) — local CLI integration notes
+- [crates/cloud-providers/src/copilot.rs](../../crates/cloud-providers/src/copilot.rs) — `CopilotAdapter`
