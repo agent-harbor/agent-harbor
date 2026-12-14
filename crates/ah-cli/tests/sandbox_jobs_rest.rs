@@ -799,25 +799,44 @@ async fn t_ah_rest_direct_launch_fs_isolation() {
     h.note("PASS");
 }
 
-/// The `local-sandbox` substrate refuses a job whose sandbox options carry a
-/// value no Linux `local` launch path enforces (`allowContainers: false`:
-/// nested user namespaces are still created), before its command runs: its
-/// launcher, `ah sandbox`, fails with `sandbox_field_not_enforced` naming
-/// `nesting.containers` (Sandbox-Spec § Backend admission, SBP-M4), and the
-/// command never prints. Control: the same job without the option runs it.
+/// The `local-sandbox` substrate runs a job with `allowContainers: false`,
+/// which its launcher, `ah sandbox`, enforces (Sandbox-Spec § Backend
+/// admission, SBP-M4): the job's command runs and cannot create a user
+/// namespace (`unshare -U` fails). Control: the same job with
+/// `allowContainers: true` creates one. No job option carries a value a
+/// Linux `local` launch path leaves unenforced any more, so none is refused
+/// as unenforced; `allowNestedSandbox: true` with `allowContainers: false`
+/// is refused by the launcher (exit `2`, `sandbox_keys_conflict`) before
+/// the command runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn t_ah_rest_job_with_an_unenforced_setting_is_refused() {
-    let mut h = Harness::new("t_ah_rest_job_with_an_unenforced_setting_is_refused");
+async fn t_ah_rest_job_with_containers_false_cannot_create_a_user_namespace() {
+    let mut h = Harness::new("t_ah_rest_job_with_containers_false_cannot_create_a_user_namespace");
     let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
     assert_eq!(code, 0);
-    for (name, allow_containers) in [
-        ("unenforced-refused", Some(false)),
-        ("unenforced-control", None),
+    let unshare = String::from_utf8_lossy(
+        &std::process::Command::new("sh")
+            .args(["-c", "command -v unshare"])
+            .reliable_output()
+            .expect("sh")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert!(
+        unshare.starts_with('/'),
+        "this test needs unshare(1) on PATH"
+    );
+    let script = format!(
+        "if {unshare} -U true 2>/dev/null; then echo userns=ok; else echo userns=denied; fi"
+    );
+    for (name, allow_containers, expected) in [
+        ("containers-false", false, "userns=denied\n"),
+        ("containers-true", true, "userns=ok\n"),
     ] {
-        let mut req = job_request(name, &["sh", "-c", "echo command-ran"]);
+        let mut req = job_request(name, &["sh", "-c", &script]);
         req.working_directory = Some(h.root.join("work").to_string_lossy().into_owned());
         req.sandbox = SandboxJobOptions {
-            allow_containers,
+            allow_containers: Some(allow_containers),
             ..SandboxJobOptions::default()
         };
         let (status, body) = h.post_job(&req, None).await;
@@ -829,23 +848,46 @@ async fn t_ah_rest_job_with_an_unenforced_setting_is_refused() {
         let stdout = h.logs(&id, "stdout").await;
         let stderr = h.logs(&id, "stderr").await;
         h.note(format!("{name}: stdout {stdout:?}\nstderr {stderr}"));
-        if allow_containers.is_some() {
-            if stdout.contains("command-ran") || job.command_exit_code.is_some() {
-                h.fail(format!("{name}: the command ran: {job:?} {stdout:?}"));
-            }
-            if job.exit_code == Some(0)
-                || !stderr.contains("sandbox_field_not_enforced")
-                || !stderr.contains("`nesting.containers`")
-            {
-                h.fail(format!(
-                    "{name}: not refused naming nesting.containers: {job:?}\n{stderr}"
-                ));
-            }
-        } else if stdout != "command-ran\n" || job.exit_code != Some(0) {
+        if stdout != expected || job.exit_code != Some(0) {
             h.fail(format!(
-                "{name}: the control did not run its command (vacuity): {job:?} {stdout:?}"
+                "{name}: expected {expected:?} from a job that exits 0: {job:?} {stdout:?}"
             ));
         }
+    }
+    // `allowNestedSandbox: true` cannot hold under `allowContainers: false`
+    // (a nested sandbox starts by creating a user namespace): the launcher
+    // refuses the job before its command runs, naming the flag with a
+    // selection refusal's id, and the job fails rather than running without
+    // one of the two.
+    let name = "nested-without-containers";
+    let mut req = job_request(name, &["sh", "-c", "echo command-ran"]);
+    req.working_directory = Some(h.root.join("work").to_string_lossy().into_owned());
+    req.sandbox = SandboxJobOptions {
+        allow_containers: Some(false),
+        allow_nested_sandbox: Some(true),
+        ..SandboxJobOptions::default()
+    };
+    let (status, body) = h.post_job(&req, None).await;
+    if status != 201 {
+        h.fail(format!("{name}: REST launch -> {status} {body}"));
+    }
+    let id = body["id"].as_str().unwrap().to_string();
+    let job = h.wait_terminal(&id, Duration::from_secs(120)).await;
+    let stdout = h.logs(&id, "stdout").await;
+    let stderr = h.logs(&id, "stderr").await;
+    h.note(format!(
+        "{name}: {job:?}\nstdout {stdout:?}\nstderr {stderr}"
+    ));
+    if stdout.contains("command-ran") || job.command_exit_code.is_some() {
+        h.fail(format!("{name}: the command ran: {job:?} {stdout:?}"));
+    }
+    if matches!(job.exit_code, None | Some(0))
+        || !stderr.contains("sandbox_keys_conflict")
+        || !stderr.contains("--allow-nested-sandbox yes needs containers = true")
+    {
+        h.fail(format!(
+            "{name}: not refused naming --allow-nested-sandbox: {job:?}\n{stderr}"
+        ));
     }
     h.stop_daemon();
     h.assert_no_leak();

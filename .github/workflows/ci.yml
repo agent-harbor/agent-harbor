@@ -234,6 +234,11 @@ jobs:
       - name: Verify the release's nFPM packages carry release-channel binaries
         run: just test-lightweight-packages-release-channel
 
+      # No Nix build: the checker on synthetic bytes, the embedded ah-lib tree
+      # and the release.yml steps that scan each shipped ah.
+      - name: Verify the release refuses internal fleet host names in a shipped ah
+        run: just test-release-fleet-names
+
       - name: Verify the release's check of the nFPM packages it built
         run: just test-check-nfpm-packages
 
@@ -509,6 +514,14 @@ jobs:
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
         run: cargo build --release -p ah-cli -p agentharborfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+
+      # The release refuses an artifact that names a machine of the internal
+      # fleet (release-fleet-names-gate in release.yml). Scanning the `ah`
+      # every change builds here catches a new fleet name in a string literal
+      # or in embedded ah-lib files at review time, not at release time
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      - name: Refuse internal fleet host names in the release ah
+        run: just check-release-fleet-names "${CARGO_TARGET_DIR:-target}/release/ah"
 
       - name: Collect binary size metrics
         run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
@@ -3095,6 +3108,14 @@ jobs:
 
       - name: Build all lightweight Alpine packages
         run: just bundle-apk-all
+
+      # The packages carry the `ah` with its embedded web UI and the Electron
+      # app, which the release `ah` scanned in the lint job lacks. The .deb
+      # files hold what the Arch and Alpine packages hold; the .rpm files add
+      # their header, which records a build host. The release scans every
+      # package (release.yml, release-fleet-names-gate).
+      - name: Refuse internal fleet host names in the packages
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist/*.deb dist/*.rpm
 
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4

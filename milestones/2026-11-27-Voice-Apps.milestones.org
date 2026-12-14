@@ -329,18 +329,19 @@
 
 ** VA-I1: Endpoint pairing and registry
    :PROPERTIES:
-   :status: planned
-   :depends_on: VA-S1 VA-P7
+   :status: completed
+   :depends_on: VA-S1
    :complexity: high
    :END:
 
 *** Deliverables
-    - [ ] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+    - [x] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+      crates/ah-voice-endpoint, crates/ah-rest-server/src/voice_endpoints.rs, `ah voice endpoint pair|status`; Voice-Apps.md § Pairing and signed requests (approved 2026-12-12 by ZK); landed in d6e41caf9682
 
 *** Verification
     - test_name: voice_endpoint_pairing_integration
       description: A real hub and a real endpoint process; an unpaired key is refused; unpairing revokes at once
-      status: pending
+      status: passing
 
 ** VA-I2: Voice authority levels in the inbound-policy engine
    :PROPERTIES:

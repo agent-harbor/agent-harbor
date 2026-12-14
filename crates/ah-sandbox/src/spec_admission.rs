@@ -419,11 +419,16 @@ impl Unenforced {
 ///
 /// | Field                  | Not enforced by `ah sandbox` | Not enforced by `ah agent start` |
 /// | ---------------------- | ---------------------------- | -------------------------------- |
-/// | `nesting.containers`   | `false`                      | `false`                          |
 /// | `nesting.vms`          | every value                  | every value                      |
 /// | `nesting.kvm`          | `false`                      | `false`                          |
 /// | `process.debug`        | `false`                      | `false`                          |
 /// | `process.mmap_exec`    | a policy other than `allow`, any allowlist | the same           |
+///
+/// `nesting.containers` is enforced on both paths, so neither value is in
+/// the table: `containers_false_denies_user_namespaces_on_both_paths`
+/// (`crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs`) observes
+/// `unshare -U` failing inside either path's sandbox under `false` and
+/// succeeding under `true` and on the host.
 ///
 /// A default that is itself in the table (`kvm = false`, `vms = true`)
 /// cannot be refused: it is what a spec that sets nothing holds. Both paths
@@ -438,15 +443,12 @@ fn linux_local_unenforced(
 ) -> Option<Unenforced> {
     match row {
         MatrixRow::Nesting => {
+            // `containers` is enforced either way on both paths: `true`
+            // leaves the host's `/dev/fuse` and user namespaces to the
+            // workload, and `false` hides the device and denies namespace
+            // creation (sandbox-core's namespace-creation filter).
             let (nesting, default) = (&spec.nesting, &defaults.nesting);
-            if nesting.containers != default.containers && !nesting.containers {
-                Some(Unenforced::new(
-                    "nesting.containers",
-                    nesting.containers.to_string(),
-                    default.containers.to_string(),
-                    "the sandbox still creates nested user namespaces",
-                ))
-            } else if nesting.vms != default.vms {
+            if nesting.vms != default.vms {
                 Some(Unenforced::new(
                     "nesting.vms",
                     nesting.vms.to_string(),

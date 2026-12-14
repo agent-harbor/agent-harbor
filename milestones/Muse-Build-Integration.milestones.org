@@ -1080,11 +1080,18 @@
    #+end_example
 
 *** Deliverables
-    - [ ] =AgentSoftware::supports_credentials()= / =credential_capable_variants()= include Muse
+    *Delivered by SAC-M15* of
+    [[file:2026-12-04-Shared-Agent-Configuration.milestones.org][the Shared Agent Configuration plan]]
+    (=specs/Credential-Automation.md= CRED-AREQ14): the items marked "SAC-M15" below. The
+    rest stays here.
+
+    - [X] =AgentSoftware::supports_credentials()= / =credential_capable_variants()= include Muse (SAC-M15)
     - [ ] Muse =CredentialAcquirer= in =crates/ah-agents/src/credential_acquisition.rs=: API key via stdin (=muse auth set --api-key-stdin= semantics, stored as AH static key) and device login run inside an AH-owned home with =TBH_CREDENTIAL_BACKEND=file=
-    - [ ] =ah credentials import muse= from a file-backend =auth.json= only, with an explicit rotation warning
-    - [ ] Projection of stored accounts into =<managed-home>/.config/muse/auth.json= (0600) before launch; =META_API_KEY= for static keys
+      (SAC-M15 delivered the API-key half as =ah credentials add muse=, which reads the key from stdin in =crates/ah-cli/src/credentials/muse.rs=, not as a =CredentialAcquirer=; the device login run by =add= is still open)
+    - [X] =ah credentials import muse= from a file-backend =auth.json= only (SAC-M15; the "rotation warning" became the measured single-holder note of CRED-AREQ14, since Muse 1.4.15 never presents the refresh token; =--secret-file= names a file of its own)
+    - [X] Projection of stored accounts into =<managed-home>/.config/muse/auth.json= (0600) before launch (SAC-M15). Deviation: static keys are projected in the same file, not as =META_API_KEY=, which keeps the key out of the environment Muse's tools inherit (Q12 open); an inherited =META_API_KEY= is blanked
     - [ ] Vault payload, provider headers and sync policy in =crates/ah-credentials/src/{vault_payload,provider_headers}.rs=; =ah credentials mint= decision recorded
+      (SAC-M15 delivered the sync policy, through the classification in =kind.rs= / =held.rs= that =vault_payload= consults, and the mint decision: refused, with pointers to =add= / =import=. Provider headers are open: the remote LLM proxy does not serve Muse)
     - [ ] Fault-Injection table row and =scripts/probe_agent_credential_reload.py= Muse spec
     - [ ] Supply static keys to =exec= through =--api-key-stdin= ([[file:../specs/3rd-Party-Agents/Muse.md][Muse.md]] § Credentials, item 1), and settle Q12 (does a key in the environment reach Muse's tool environments?) with the M2 mock for the TUI and =serve=, which take it from the environment
     - [ ] =ah credentials reauth muse= re-runs the device login inside the same AH-owned home
