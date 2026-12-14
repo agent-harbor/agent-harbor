@@ -863,7 +863,8 @@ Serves: CRED-AREQ2, CRED-AREQ6, CRED-AREQ9.
 
 Where a soft credential is a browser session, persistence and cross-executor warm startup use the
 `SessionBundle` mechanism in [Browser-Session-Migration.md](Browser-Session-Migration.md), sealed
-as a `browser-session` vault object and synced across executors. Device-bound (`DeviceBound` /
+as the managed Agent Browser Profile's `acct/<profile>/browser-profile` vault object
+(`ah-browser-profile-session/v1`) and synced across executors. Device-bound (`DeviceBound` /
 DBSC) sessions are flagged non-migratable, refused by `plan_migration`, and routed to per-executor
 authentication.
 
