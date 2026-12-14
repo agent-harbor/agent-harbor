@@ -498,7 +498,10 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   no string literal satisfies.
 - **The source-text form takes only a literal.** `t!` is a procedural macro and accepts a
   string literal only; the TypeScript `t` tag is rewritten at build time by a Vite (and
-  Vitest) plugin and the build fails on a tag whose strings are not static. Options:
+  Vitest) plugin and the build fails on a tag whose strings are not static. Every bundle
+  of WebUI code runs that plugin and resolves `@agent-harbor/webui-shared` to its sources
+  as the app does, the service worker's notes bundle included: a tag the plugin did not
+  rewrite throws at run time. Options:
   `ctx` (gettext's `msgctxt`), `comment` (a translator note), `id` (an explicit key for a
   message whose wording will change), `vars` (arguments the source does not render but a
   translation may select on).

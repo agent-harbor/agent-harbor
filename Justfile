@@ -5739,6 +5739,11 @@ test-darwin-devshell-eval:
 test-webui-csr-assets-contract:
     @bash "{{root-dir}}/tests/webui-csr-assets-contract"
 
+# The service worker's notes bundle (webui/app/sw-notes.config.ts) compiles its
+# `t` tags: built through Vite with and without the l10n plugin.
+test-webui-sw-notes-bundle:
+    @node "{{root-dir}}/tests/webui-sw-notes-bundle.test.mjs"
+
 # notify must not resolve with macos_kqueue for macOS: ah-agents names
 # notify::FsEventWatcher, which kqueue removes (checked from Linux).
 test-notify-macos-backend-contract:
