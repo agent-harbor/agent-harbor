@@ -1857,6 +1857,9 @@ pub fn render_agent_session(
             (placed, tl_center.y)
         }
     };
+    // A screen step moves by the cards a screen shows (see
+    // `AgentSessionViewModel::screen_cards`).
+    vm.record_shown_cards(placed.len());
 
     let bottom = tl_center.y + tl_center.height;
     let mut y = top_y;

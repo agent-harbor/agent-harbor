@@ -76,6 +76,12 @@ jobs:
           mkdir -p dist
           cp result-ah-test-kit/* dist/
 
+      # The kit is published, and it carries an `ah`: it must name no machine
+      # of the internal fleet, as the release's own artifacts must not
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      - name: Refuse internal fleet host names in the test kit
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist
+
       - name: Check the kit is byte-reproducible
         env:
           NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}

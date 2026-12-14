@@ -551,6 +551,12 @@ pub struct ServerConfig {
     /// Address to bind the server to
     pub bind_addr: SocketAddr,
 
+    /// The user configuration layer this server reads for its own user
+    /// (`crate::captcha_ledger::resolve_provider`: the user's own captcha
+    /// cap); `None` discovers it as every command does. An embedder that
+    /// serves another user's daemon names that user's file.
+    pub user_config_path: Option<std::path::PathBuf>,
+
     /// SDS5: the address of the token-only session listener, when the
     /// embedder binds and serves it itself (`ah daemon` through
     /// `BoundServer::with_session_listener`, `ah acp` through
@@ -1772,6 +1778,7 @@ impl Default for ServerConfig {
             DeploymentMode::from_database_url(&format!("sqlite:{}", database_path));
         Self {
             bind_addr: "127.0.0.1:3001".parse().unwrap(),
+            user_config_path: None,
             session_listener_addr: None,
             metrics_listen: None,
             database_path,

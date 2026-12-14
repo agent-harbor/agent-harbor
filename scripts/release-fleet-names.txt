@@ -1,0 +1,35 @@
+# Names of Agent Harbor's internal fleet that must never reach a published
+# artifact: the `ah` binaries, the Electron app and its installers and
+# packages, the web UI bundle and the ah-lib files `ah` embeds, the CodeTracer
+# test kit, the install scripts and the public docs site.
+# scripts/check-release-fleet-names.py reads this file; it is the only list.
+# See issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org.
+#
+# One Python regular expression per line, matched case-insensitively against
+# the raw bytes, and only where it is not part of a longer word: no letter or
+# digit just before or just after it. Each `-` in an entry also
+# matches `_`, a space or nothing, so `gpu-server-002`, `gpu_server_002`,
+# `GPU Server 002` and `gpuserver002` are all refused. A separator written
+# as a character class (`[-_ ]`) is required instead: `eli-pc` is written so
+# because `elipc` occurs in Chromium's Vietnamese locale data, which every
+# Electron package carries. Blank lines and lines starting with `#`
+# are ignored.
+#
+# Fleet names belong in specs, milestones, issues, comments and tests. They
+# do not belong in string literals, embedded config, bundled code or the
+# public docs.
+#
+# Not listed: hosts whose names are ordinary words (`m1`, `m3`, `m4`, `arch`,
+# `pi`, `rpi2`), which
+# a byte scan cannot tell from other text, and `.home.arpa`, the special-use
+# home-network domain (RFC 8375) that the passkey code handles on purpose.
+nixos-ci-bare-[0-9]+
+win-ci-bare-[0-9]+
+gpu-server-[0-9]+
+high-mem-server
+xps-nixos
+home-pc
+macbook-(?:2009|2012)
+eli[-_ ]pc
+eli-gpu-laptop
+m1-mini
