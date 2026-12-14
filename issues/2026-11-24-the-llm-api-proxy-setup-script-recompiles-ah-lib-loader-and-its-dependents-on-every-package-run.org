@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-24
+  :resolved: 2026-12-14
   :observed_in: agent-harbor =ews9-s2c= at =c984e90aef= (=origin/agents= =4bfae60bc2= merged with the EWS9 tip), =just test-rust-package ah-cli= on high-mem-server (load 150-370) and nixos-ci-bare-003 (load 60-80), cargo 1.94.1, cargo-nextest 0.9.143
   :area: =.config/nextest.toml= (=scripts.setup.build-loop-driver=, =scripts.setup.build-workspace-bin-llm-api-proxy=), =scripts/build-workspace-binaries-for-tests.sh=, =crates/ah-lib-loader/build.rs=, =Justfile= =build-loop-driver=
   :related: [[file:2026-10-12-the-embedded-ah-lib-includes-local-test-caches-and-invalidates-rust-builds-after-vitest.org][2026-10-12-the-embedded-ah-lib-includes-local-test-caches-and-invalidates-rust-builds-after-vitest]]
@@ -115,4 +116,49 @@
   - The suggested direction above stands: =ah-lib/dist/= must not change mtime when its sources did
     not (incremental =tsc=, or write-if-changed), or =ah-lib-loader= must stop depending on the
     mtimes of the whole tree. Raising the setup scripts' 1200 s limit would only hide it.
+
+* Update 2026-12-14: three more runs lost to it on high-mem-server
+  :PROPERTIES:
+  :observed_in: agent-harbor =vuc-oneshot-tiers= (=origin/agents= at =7649fcdd45= plus the One-Shot tiers diff), =just test-rust-package ah-llm-oneshot= on high-mem-server (load 170-280), 2026-12-12 and 2026-12-13
+  :END:
+
+  - The package's =harness_against_mock= binary runs both =build-workspace-bin-*= setup scripts.
+    In three runs, =build-workspace-bin-llm-api-proxy= hit its 1200 s limit and no test ran
+    (0 of 27).
+  - Two of those runs came right after a pre-build of =llm-api-proxy= and =ah= with this script and
+    the recipe's =CARGO_DEBUG_ENV= (checked in the build's =/proc/<pid>/environ=). The setup script
+    compiled =ah_rest_server= again all the same. The recipe's =build-loop-driver= step ran between
+    the two builds.
+  - The target directory's pruner removed nothing in any of these runs
+    (=.unit-prune/prune.log=: "pruned 0 unit(s)").
+  - Logs: high-mem-server =~/vuc-t7b-work/tiers.run{1,2,3}.log=, =tiers.log=.
+
+* Resolution (2026-12-14)
+
+  Fixed where the 2026-12-06 update points, in =build-loop-driver= and in the recipe order. The
+  setup scripts' 1200 s limit is unchanged.
+
+  - *ah-lib compiles in build mode.* =cd ah-lib && node ../node_modules/typescript/bin/tsc -b=, with
+    its build state in =node_modules/.cache/ah-lib/tsconfig.tsbuildinfo= (=ah-lib/tsconfig.json=
+    =tsBuildInfoFile=). The state is kept outside =ah-lib/= so that =ah-lib-loader= does not embed it.
+    Measured with TypeScript 5.9.3 on high-mem-server:
+
+    | ah-lib compile                       | files rewritten when nothing changed | one deleted output | =dist/= deleted |
+    |--------------------------------------+--------------------------------------+--------------------+-----------------|
+    | =tsc= (before)                       | 43 of 43                             | re-emitted         | rebuilt         |
+    | =tsc --incremental=                  | 0                                    | *not* re-emitted   | *0 files*       |
+    | =tsc -b=, state outside =ah-lib/=    | 0                                    | re-emitted         | rebuilt (43)    |
+
+    Plain =--incremental= is therefore not a fix: after a deleted output, its build state says the
+    output is current and nothing is emitted. A plain =tsc= (the hint in
+    =crates/ah-cli/tests/generated_artifact_conformance.rs=) still works with the new option, and it
+    still rewrites every file.
+  - *The test recipes run =build-loop-driver= before =build-rust-test-binaries=.* This applies to
+    =test-rust=, =test-rust-single=, =test-rust-package=, =test-rust-verbose= and =test-rust-shard=.
+    The pre-build then sees the final =ah-lib/=, including the first =dist/= of a fresh checkout and
+    an =ah-lib/= source edit, so the setup scripts find it current.
+  - *Test.* =just test-build-loop-driver-keeps-ah-lib= (=scripts/tests/test-build-loop-driver-keeps-ah-lib.sh=)
+    runs the real recipe three times. It checks that the first run leaves compiled JavaScript in
+    =dist/=, that a second run rewrites no file under =ah-lib/=, and that a deleted output is
+    re-emitted. Each of the two rejected variants above (plain =tsc=, =--incremental=) fails it.
 
