@@ -46,7 +46,7 @@ separate transcription or routing implementation.
   remaining non-Linux shortcut, microphone, tray, and footprint work for M12i.
 - **Tier-1/Tier-2 architecture**:
   [Auto-Daemonization.md](Auto-Daemonization.md) and
-  [Auto-Daemonization.status.md](../milestones/Auto-Daemonization.status.md) - daemon and M12
+  [Auto-Daemonization.status.md](../docs/archive/milestone-status/Auto-Daemonization.md) - daemon and M12
   implementation tracker.
 - **Web chat command path**:
   [Ask-Expert-Command.md](../docs/Ask-Expert-Command.md) - supported service,

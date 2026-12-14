@@ -38,8 +38,7 @@ Use the dedicated product and visual review docs as the source of truth:
 - `specs/Design-System/Design-System.md`
 - `specs/Design-System/WebUI-Design-Brief.md`
 
-M12 in `milestones/Auto-Daemonization.status.md` remains the implementation
-tracker. It must not be treated as the complete UX/product spec.
+Track implementation in the [Slint Tray and Launcher plan](../../milestones/2026-11-18-Slint-Tray-and-Launcher.milestones.org). The [archived Auto-Daemonization record](../../docs/archive/milestone-status/Auto-Daemonization.md) retains the M12 evidence.
 
 ## Automated Screenshot Capture
 

@@ -1331,7 +1331,7 @@ Project metadata stored as `project-info.json` file alongside chat export.
 ## References
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
-- [Claude-Code-Web.status.md](../../../../../../milestones/Cloud-Providers/Claude-Code-Web.status.md) - Status tracking
+- [Claude-Code-Web.status.md](../../../../../../docs/archive/milestone-status/Cloud-Providers/Claude-Code-Web.md) - Status tracking
 - [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Advanced export features
 - [Claude Documentation](https://docs.claude.com) - Official documentation
 - [Extended Thinking](https://docs.claude.com/en/docs/build-with-claude/extended-thinking) - Thinking mode docs

@@ -1695,6 +1695,21 @@
    - =AcpRunningAgent::send_input(AcpRequest(...))= passthrough
      pending a public =AcpAgentSession::send_raw= helper.
 
+** LEGACY-M28: Devcontainer design legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Nix-Devcontainer/Devcontainer-Design.md][Devcontainer design historical record]].
+
+*** Deliverables
+    - [ ] Verify receipt of SessionMoment events emitted by the devcontainer hooks (legacy M6 partial). Reconcile recorder-side ingestion with the AHR Event Fusion plan.
+    - [ ] Keep the cross-platform CI matrix, GHCR/SBOM publication verification and docs-site update from M7–M9 pending where SC10 and SC28 leave open coverage.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * Tests
   :PROPERTIES:
   :format: Mirrors Legacy-Retirement-Integration.plan.org's tracking

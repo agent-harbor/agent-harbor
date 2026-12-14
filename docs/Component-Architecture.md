@@ -1323,7 +1323,7 @@ All eleven cloud impls additionally implement `CloudOrchestrator`
 
 **Specs.** [`Project-VM-Recipes.md`](../specs/Project-VM-Recipes.md);
 [`Cloud-VM-Adapters.md`](../specs/Cloud-VM-Adapters.md) +
-[`Cloud-VM-Adapters.status.md`](../milestones/Cloud-VM-Adapters.status.md);
+[`Cloud-VM-Adapters.status.md`](archive/milestone-status/Cloud-VM-Adapters.md);
 [`Cloud-VM-Bootstrap-Wire.md`](../specs/Cloud-VM-Bootstrap-Wire.md).
 
 ### 4.1.1 `CloudOrchestrator` extension trait
@@ -1936,7 +1936,7 @@ handling → TTS together).
 
 **Specs.** [`Voice-Backend-System.md`](../specs/Voice-Backend-System.md);
 [`Voice-Channel.md`](../specs/Voice-Channel.md);
-[`Voice-Local-Backends.status.md`](../milestones/Voice-Local-Backends.status.md).
+[`Voice-Local-Backends.status.md`](archive/milestone-status/Voice-Local-Backends.md).
 
 ## 4.31 Hang-diagnostics classifiers
 
@@ -1990,7 +1990,7 @@ Stream | Result }` via `decode_provider_event`. Per-cloud status
 docs at
 [`milestones/Cloud-Providers/`](../milestones/Cloud-Providers/)
 (one `.status.md` per adapter); the broader story is
-[`Cloud-Automation.status.md`](../milestones/Cloud-Automation.status.md).
+[`Cloud-Automation.status.md`](archive/milestone-status/Cloud-Automation.md).
 
 ## 4.35 `EditorHost` (IDE E2E harness plug-in)
 
@@ -2040,7 +2040,7 @@ responses between provider wire formats. The proxy can present a
 single canonical client-facing format while routing to providers
 that expect a different one — the heart of the cross-provider
 substitution story in
-[`LLM-API-Proxy-MITM.status.md`](../milestones/LLM-API-Proxy-MITM.status.md).
+[`LLM-API-Proxy-MITM.status.md`](archive/milestone-status/LLM-API-Proxy-MITM.md).
 
 **Trait.** `crates/llm-api-proxy/src/converters/mod.rs::Convertible`
 
@@ -3316,7 +3316,7 @@ canonical replacement.
 - [`Cloud-VM-Bootstrap-Wire.md`](../specs/Cloud-VM-Bootstrap-Wire.md) —
   BootstrapPayload + per-cloud carrier mapping.
 - [`Cloud-VM-Adapters.md`](../specs/Cloud-VM-Adapters.md) +
-  [`Cloud-VM-Adapters.status.md`](../milestones/Cloud-VM-Adapters.status.md) —
+  [`Cloud-VM-Adapters.status.md`](archive/milestone-status/Cloud-VM-Adapters.md) —
   the 11 cloud adapters + Kubernetes / KubeVirt / Nomad.
 - [`Cloud-VM-Base-Images.md`](../specs/Cloud-VM-Base-Images.md) —
   Layer-2 image lifecycle + two-flavour split.

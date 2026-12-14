@@ -181,7 +181,7 @@ Maildir statistics for claude:
 
 ### Main Status File
 
-**Updated**: `milestones/Cloud-Automation.status.md`
+**Updated**: `docs/archive/milestone-status/Cloud-Automation.md`
 
 **Changes**:
 
@@ -393,7 +393,7 @@ No data loss, no corruption.
 - **Interfaces**: `scripts/chat-export-interfaces.ts`
 - **Implementation**: `scripts/chat-sync.ts`
 - **Investigation**: `docs/Chat-Export-Investigation-Guide.md`
-- **Status**: `milestones/Cloud-Automation.status.md`
+- **Status**: `docs/archive/milestone-status/Cloud-Automation.md`
 
 ### Service Status Files
 

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Map each legacy tracker to a canonical Org plan or a retained historical record, then migrate and validate the links.
+  :next_steps: Add and verify the tracked milestone format check and retire the obsolete migration helper.
   :last_updated: 2026-12-14
-  :current_milestone: MILEORG-M1
+  :current_milestone: MILEORG-M2
   :manager: @milestone-org-mgr
   :executive_summary: Migrate legacy milestone trackers to Org and keep historical evidence accessible from the repository.
   :landing_branch: campaign/milestone-org-migration
@@ -26,23 +26,23 @@
 
 ** MILEORG-M1: Migrate legacy milestone records and references
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Inventory every tracked =*.status.md= under =milestones/= and record the disposition and successor, where one exists.
-    - [ ] Move unresolved work into canonical Org plans and retain historical records outside the active milestone directory per MILEORG-AREQ1.
-    - [ ] Retarget repository references to the Org plan for active work or to the retained record for historical evidence.
+    - [X] Inventory every tracked =*.status.md= under =milestones/= and record the disposition and successor, where one exists.
+    - [X] Move unresolved work into canonical Org plans and retain historical records outside the active milestone directory per MILEORG-AREQ1.
+    - [X] Retarget repository references to the Org plan for active work or to the retained record for historical evidence.
 
 *** Verification
     - test_name: milestone_status_migration_inventory_covers_every_legacy_tracker
       description: Compare the frozen Git inventory to the migration inventory. Every original tracker has a reachable retained record or Org successor, and no tracked Markdown status file remains under milestones/.
-      status: pending
+      status: passing
     - test_name: milestone_status_migration_preserves_open_work_and_evidence
       description: Review each source against its disposition. Confirm scoped open work is captured in a canonical Org plan or has a documented successor that supersedes it. Check rewritten paths and fragment targets, and run ah lint on new or changed Org plans.
-      status: pending
+      status: passing
 
 ** MILEORG-M2: Enforce the milestone tracker format
    :PROPERTIES:

@@ -539,7 +539,7 @@ This enables sophisticated workflows where different AI agents can collaborate o
 
 #### Cloud Agent Support
 
-See [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for the dedicated implementation roadmap covering browser automation workers, secure tunnels, and provider-specific adapters.
+See [Cloud Sessions plan](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for current cloud session implementation. The [historical cloud automation record](../../docs/archive/milestone-status/Cloud-Automation.md) documents the earlier workers, tunnels, and adapters.
 
 The following cloud agent types are supported: `cloud-codex`, `cloud-copilot`, `cloud-cursor`, and `cloud-jules`. These agents run on external cloud platforms, typically configured and operated through a web interface.
 
@@ -976,7 +976,7 @@ When agents are spawned, the execution follows this detailed process:
 
 ##### Cloud Agent Execution
 
-See the implementation roadmap in [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for detailed milestones covering browser automation workers, access-point tunnels, and CLI integration.
+See the implementation roadmap in [Cloud Sessions plan](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for current cloud session milestones and verification.
 
 1. **Browser Automation Launch**: Cloud agents are launched using browser automation that:
    - Handles authentication and session management

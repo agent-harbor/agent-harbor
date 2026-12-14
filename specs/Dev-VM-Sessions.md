@@ -336,7 +336,7 @@ host-daemon model. The user-facing flags don't change.
 
 - [Auto-Daemonization.md](Auto-Daemonization.md) — the per-user daemon
   lifecycle and AHR streaming protocol this spec builds on.
-- [Credentials-Management.status.md](../milestones/Credentials-Management.status.md)
+- [Credentials-Management.status.md](../docs/archive/milestone-status/Credentials-Management.md)
   — host-side credential store + per-agent native homes that the
   mount manifest exposes to the VM.
 - [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — the recording-event

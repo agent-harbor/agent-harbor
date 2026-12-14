@@ -609,3 +609,82 @@
     - test_name: product_decision_proposed_not_decided
       description: a question classed as a product decision yields a proposed-decision record and a continue message, never a final decision, and the branch is held at landing
       status: pending
+
+** LEGACY-M10: Cloud automation legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud automation historical record]].
+
+*** Deliverables
+    - [ ] The record's current-status banner reports M0/M1, chat adapters and Maildir shipped despite older pending headings. Retain unverified live adapter coverage, synchronization/monitoring and advanced provider behavior. CLD-M13/M14 govern the ACP integration that supersedes per-provider submission and polling for the providers in CLD-AREQ20.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M12: Codex provider workflows legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CLD-M14
+   :END:
+
+   Reconciles C.0–C.5 and mock coverage in the [[file:../docs/archive/milestone-status/Cloud-Providers/Codex.md][Codex provider workflows historical record]]. The governing
+   references are [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][CLD-AREQ20]], the [[file:../specs/Interactive-Login-Requests.md][interactive login and approval requirements]] and the [[file:../issues/2026-12-10-jules-cloud-and-codex-web-specs-name-agent-spellings-and-commands-the-cli-does-not-have.org][CLI mismatch evidence]].
+   Existing Codex Cloud environment editing and creation work stays with [[file:2026-12-14-Codex-Cloud-Environments.milestones.org::*CODEX-M1: Automate reusable environment creation and editing][CODEX-M1]].
+
+*** Deliverables
+    - [ ] C.0. GitHub connection setup remains unresolved. Retain the connection check, repository access selection and human authorization handoff.
+    - [ ] C.1 residual. Verify selection and readiness of an existing environment beyond [[file:2026-12-14-Codex-Cloud-Environments.milestones.org::*CODEX-M1: Automate reusable environment creation and editing][CODEX-M1]]’s create/edit cases.
+    - [ ] C.2. The old cloud CLI and button-to-task-id interface are superseded by CLD-AREQ20 and the release gate. Retain Codex-specific submission and provider error handling behind the ACP session surface.
+    - [ ] C.3. The separate follow-cloud-task path is superseded by CLD-AREQ20. Codex-specific event streaming and error/completion detection remain open; CLD-M14 does not claim delivery for every provider.
+    - [ ] C.4. Diff and changed-file extraction, PR creation and resulting URL remain unresolved. Outward changes follow the existing approval policy in APR-AREQ1.
+    - [ ] C.5. The embedded login path is superseded by the interactive login request and verified carry flow. Codex-specific login detection, expiry and MFA handoff remain unverified.
+    - [ ] Mock page. Coverage remains open for Codex environment selection, task submission, streamed logs, result review and auth expiry. Historical mock commands are evidence of the original proposed verification.
+
+*** Verification
+    Reuse the matching acceptance cases in the source under the current ACP,
+    login and approval contracts. Verification remains pending.
+
+** LEGACY-M13: GitHub Copilot cloud workflows legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Cloud-Providers/Copilot.md][GitHub Copilot cloud workflows historical record]].
+
+*** Deliverables
+    - [ ] Retain CP.0–CP.6 provider setup, issue assignment, PR detection, progress/feedback, result extraction and authentication as unresolved provider work. CLD-M13/M14 do not establish that Copilot's specific flows were delivered.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M14: Cursor cloud workflows legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Cloud-Providers/Cursor.md][Cursor cloud workflows historical record]].
+
+*** Deliverables
+    - [ ] Retain CU.0–CU.4 provider setup, task submission, progress, result extraction and login gaps. The local Cursor launcher is a different integration.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M15: Jules cloud workflows legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Cloud-Providers/Jules.md][Jules cloud workflows historical record]].
+
+*** Deliverables
+    - [ ] Retain J.0–J.6 setup, repository selection, submission, review and approval, progress, results and login gaps, with the existing open Jules CLI mismatch issue governing the deprecated command interface.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
