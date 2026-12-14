@@ -14,11 +14,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sha2::{Digest, Sha256};
 
 use ah_bot_manager::adapters::email::DkimResult;
 use ah_bot_manager::adapters::email::mime::ParsedEmail;
-use ah_bot_manager::{ChatOrgInstallStore, ChatWebhookDeliveryStore, EMAIL_CHANNEL_TYPE};
+use ah_bot_manager::{
+    ChatOrgInstallStore, ChatWebhookDeliveryStore, EMAIL_CHANNEL_TYPE, InboundMailAuthenticator,
+};
 use ah_credentials::email_imap_source::parse_inbound_email;
 use ah_credentials::inbound_address::ParsedInboundAddress;
 use ah_credentials::login_mailboxes::{LoginDeliveryError, LoginMailboxes};
@@ -30,7 +31,7 @@ use super::dispatch::{
 };
 use crate::email_inbound::{
     EmailApiClientResolver, EmailInboundDispatcher, VerifiedEmail, dispatch_verified_email,
-    resolve_email_client,
+    raw_email_dedup_keys, resolve_email_client,
 };
 use crate::state::AppState;
 
@@ -47,6 +48,7 @@ pub fn production_dispatcher(state: &AppState) -> InboundMailDispatcher {
             dispatcher: state.email_dispatcher.clone(),
             clients: state.email_api_per_row.clone(),
             deliveries: Arc::clone(&state.chat_webhook_deliveries),
+            sender_verifier: state.inbound_email.authenticator().clone(),
         }),
         Arc::new(DbDispatchAudit::new(Arc::clone(&state.db))),
     )
@@ -164,6 +166,16 @@ impl PurposeHandler for LoginLinkHandler {
 /// are refused as ambiguous rather than delivered to either. There is no
 /// tenant-facing provisioning of named-purpose mailboxes yet; when it lands it
 /// must bind the slug to its tenant.
+///
+/// The purpose gate admitted the message on its authenticated `From:` domain
+/// ([`MailboxDelivery::authenticated_domain`]), which the dispatcher does not
+/// act on: it acts for the `From:` mailbox it reads with `mail-parser`. So the
+/// handler verifies that sender itself, by the rules of every other path into
+/// the Email Channel ([`InboundMailAuthenticator::verify_sender`]), and hands
+/// the dispatcher that verdict, never a `Pass` taken from the gate: a message
+/// whose `From:` the two parsers read as different mailboxes is not a pass
+/// for either. It deduplicates as the relay webhook does
+/// ([`raw_email_dedup_keys`]).
 pub struct EmailChannelHandler {
     /// Where installs are looked up.
     pub installs: Arc<ChatOrgInstallStore>,
@@ -173,6 +185,9 @@ pub struct EmailChannelHandler {
     pub clients: Option<Arc<dyn EmailApiClientResolver>>,
     /// The delivery dedup store shared with the other Email Channel paths.
     pub deliveries: Arc<ChatWebhookDeliveryStore>,
+    /// Verifies the sender the dispatcher acts on, over the inbound-mail
+    /// authenticator's DNS.
+    pub sender_verifier: InboundMailAuthenticator,
 }
 
 #[async_trait]
@@ -206,7 +221,20 @@ impl PurposeHandler for EmailChannelHandler {
         let client = resolve_email_client(self.clients.as_ref(), &install)
             .map_err(|e| HandlerError(format!("email client: {e}")))?;
 
-        let dedup_key = dedup_key(install.id, delivery.raw);
+        // The sender the dispatcher will act on, verified as every other path
+        // into the Email Channel verifies it (type documentation).
+        let Some(parsed) = ParsedEmail::parse(delivery.raw) else {
+            return Ok(HandlerOutcome::Dropped("unparseable"));
+        };
+        let verification = self.sender_verifier.verify_sender(delivery.raw, &parsed.from).await;
+        if verification.result == DkimResult::TempError {
+            // The gate's lookups succeeded moments ago; the message has been
+            // accepted, so it cannot be retried from here.
+            return Err(HandlerError(
+                "the sender's DKIM key could not be fetched (transient failure)".to_string(),
+            ));
+        }
+        let dedup_keys = raw_email_dedup_keys(install.id, delivery.raw, &verification);
         dispatch_verified_email(
             VerifiedEmail {
                 install,
@@ -216,31 +244,14 @@ impl PurposeHandler for EmailChannelHandler {
                 raw: delivery.raw,
                 // Mail from the inbound message API has no mailbox UID.
                 uid: 0,
-                // The dispatcher admitted the message only because an aligned
-                // DKIM signature covers all of it.
-                dkim: DkimResult::Pass,
+                dkim: verification.result,
+                subject_signed: verification.subject_signed,
+                body_structure_signed: verification.body_structure_signed,
             },
-            &dedup_key,
+            &dedup_keys,
         )
         .await
         .map_err(|e| HandlerError(format!("email channel dispatch: {e}")))?;
         Ok(HandlerOutcome::Delivered)
-    }
-}
-
-/// The dedup key of a message for one install: its Message-ID, or the hash of
-/// the message when it has none. Scoped by install because an adapter
-/// delivers each recipient of one message separately (one request per
-/// recipient), and every install it is addressed to must receive it once.
-fn dedup_key(install_id: i64, raw: &[u8]) -> String {
-    match ParsedEmail::parse(raw)
-        .map(|parsed| parsed.message_id)
-        .filter(|id| !id.is_empty())
-    {
-        Some(message_id) => format!("agent-mailbox:{install_id}:{message_id}"),
-        None => format!(
-            "agent-mailbox:{install_id}:sha256:{}",
-            hex::encode(Sha256::digest(raw))
-        ),
     }
 }

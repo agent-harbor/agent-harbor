@@ -1,0 +1,78 @@
+#+TITLE: The first DKIM verification of each message is not capped per pass, so a flood of mail pointing at slow DNS stalls a mailbox for minutes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc (with the uncommitted email-relay authentication unit)
+  :area: crates/ah-rest-server/src/email_inbound.rs, crates/ah-bot-manager/src/adapters/email/dkim.rs
+  :END:
+
+* Observed
+
+  One message's DKIM verification, its key lookups included, may take up
+  to =DKIM_VERIFICATION_DEADLINE= (20 s) before it is =TempError=; the
+  relay path's detailed verification (=verify_dkim_detailed_with_resolver=)
+  may verify a second time under the same deadline when only some of the
+  domain's signatures list =Message-ID=, so up to about 40 s for one
+  message. Every path now uses the detailed verification
+  (=verify_dkim_detailed_with_resolver=), which may verify again under the
+  same deadline once for each property whose coverage the domain's
+  signatures disagree on — the =Message-ID=, the =Subject:= and the body
+  structure (=Content-Type= and =Content-Transfer-Encoding=, asked
+  together) — so one message whose signatures disagree on all three can
+  cost four rounds, up to about 80 s, before the next one is fetched.
+  (Final review of the authentication unit: the re-verifications are
+  =verifying_signature_covers_all= in =dkim.rs=, called once each for
+  =message-id=, =subject= and the =content-type= / =content-transfer-encoding=
+  pair, so up to three per message on top of the first verification, each
+  under its own =DKIM_VERIFICATION_DEADLINE= of 20 s; the deadline bounds
+  one verification, never the message. The body-structure check also
+  parses the message twice more with =mail-parser=
+  (=body_reading_survives_relaxed_canonicalization=): CPU, not DNS, but
+  proportional to the message's size.)
+
+  =TempErrorRetries::should_verify= bounds only the *re*-verifications of
+  messages already waiting after a transient verdict
+  (=DKIM_TEMP_ERROR_RETRIES_PER_PASS=, 16 per pass). A message seen for the
+  first time is always verified. The mailbox poll (=spawn_mailbox_poll_loop=)
+  and the supervisor (=run_one_poll_cycle=) verify the messages of a pass
+  one after another, so N fresh messages whose signatures name selectors
+  under a domain whose DNS answers slowly (or not at all) cost up to
+  N × 20 s in one pass, during which the install's legitimate mail waits.
+  The supervisor does this while holding its permit on the global IMAP
+  semaphore (=MailboxSupervisor=, =let _permit = ...acquire_owned()= in
+  the per-install worker loop), so the stall also delays other installs
+  once the permits are taken.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Bound
+  senders" bounds one message's verification to 20 seconds, and
+  "Transient verdicts" caps how many waiting messages one pass verifies
+  again (16), so that a sender with slow DNS cannot hold a receiving path.
+  The spec does not bound the first verifications of a pass; the stated
+  intent — a slow sender cannot hold the receiving path — is not met for
+  them.
+
+* Evidence
+
+  Inferred from the code: in both poll paths, a message absent from
+  =TempErrorRetries::pending= passes =should_verify= unconditionally and is
+  verified inline (=client.verify_dkim(...).await=) before the next message
+  is fetched.
+
+* Suggested direction
+
+  Give each pass a verification time budget (for example a few multiples
+  of =DKIM_VERIFICATION_DEADLINE=): once spent, leave the remaining
+  unverified messages unseen for the next pass, as a waiting transient
+  message is left today, and record them so they are verified first next
+  time. Verifying a pass's messages concurrently, bounded, would shorten
+  the stall but not bound it. Release the IMAP semaphore permit before the
+  verification step, or verify outside it, so one install's slow senders do
+  not occupy the shared permits.
+
+* Related
+
+  =issues/2026-12-11-the-mailbox-poll-loops-dedup-by-an-unscoped-sender-chosen-message-id.org=.

@@ -451,3 +451,40 @@ async fn follower_reports_the_agents_size_in_order_with_its_output() {
     );
     follower.abort();
 }
+
+/// The follower of `ah session view` stops once the viewer is gone, while the
+/// session stays up and quiet. The viewer's leaving (Ctrl+Alt+Q) is seen
+/// only as its keystroke sender closing: a follower that waited for the
+/// session to end, or for output it could not deliver, kept `ah` from
+/// exiting for as long as the session ran (2026-12-09).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follower_stops_when_the_viewer_is_gone() {
+    let (server, client) = tokio::io::duplex(64 * 1024);
+    let (pty_tx, pty_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (keystroke_tx, keystroke_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (floor_tx, _floor_rx) = crossbeam_channel::unbounded::<u64>();
+    let follower = tokio::spawn(ah_cli::session_cmd::follow_session_view_stream(
+        Box::new(client),
+        ah_cli::show_execution::PredictionTransport::Local,
+        PredictionMode::Never,
+        Duration::from_millis(15),
+        ah_cli::session_cmd::SessionViewChannels {
+            pty_tx,
+            keystroke_rx,
+            backlog_floor_tx: floor_tx,
+            updates_tx: None,
+        },
+    ));
+    // Let the follower reach its steady state before the viewer leaves.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(keystroke_tx);
+    drop(pty_rx);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), follower).await;
+    // The session is still connected: only the viewer left.
+    drop(server);
+    match result {
+        Ok(joined) => joined.expect("the follower task").expect("a detach is not an error"),
+        Err(_) => panic!("the follower was still running 5 s after the viewer had gone"),
+    }
+}

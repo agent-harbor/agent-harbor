@@ -1660,10 +1660,19 @@ impl Daemon {
         if let Some(parent) = database.parent() {
             fs::create_dir_all(parent).expect("daemon dir");
         }
+        // The daemon's user is the one whose home the helpers run with: its
+        // configuration names the captcha solver and the user's own cap,
+        // which the daemon, holding the ledger, reads
+        // (`ah_rest_server::captcha_ledger::resolve_provider`).
+        let user_config_path = helper_env
+            .iter()
+            .find(|(key, _)| *key == "AH_HOME")
+            .map(|(_, home)| Path::new(home).join("config.toml"));
         let config = ah_rest_server::ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("addr"),
             database_path: database.to_string_lossy().to_string(),
             recordings_dir: Some(database.with_file_name("recordings")),
+            user_config_path,
             ..ah_rest_server::ServerConfig::default()
         };
         let user = json!({ "data-sources": { format!("browser-profile:{PROFILE}"): { "agent-access": "granted" } } });
@@ -1707,6 +1716,7 @@ impl Daemon {
                     .with_current_dir(repo_root())
                     .with_store(store)
                     .with_daemon_ports([main_port, session_port])
+                    .with_ledger_url(format!("http://127.0.0.1:{main_port}"))
                     .with_handoff_hosts(Arc::clone(&state.handoff_hosts))
                     .with_ledger(database.with_file_name("browser-session-instances.json"));
             let hosts = helper_env
@@ -4000,21 +4010,18 @@ fn captcha_solver_used_only_with_capability() {
         world.fail("the script never posted the solver's token to the site");
     }
 
-    // The cost counted against the cap, in the ledger beside the database.
-    let ledger_path = database.with_file_name("browser-captcha-spend.json");
-    let ledger_text = fs::read_to_string(&ledger_path).unwrap_or_else(|err| {
-        world.fail(format!(
-            "no spend ledger at {}: {err}",
-            ledger_path.display()
-        ))
-    });
-    world.log(format!("ledger={ledger_text}"));
-    let ledger: Value = serde_json::from_str(&ledger_text).expect("ledger json");
+    // The cost counted against the cap, in the daemon's ledger.
     let month = Utc::now().format("%Y-%m").to_string();
-    let spend = &ledger["providers"]["fixture-solver:USD"][&month];
-    if spend["spent_minor"] != SOLVE_COST_MINOR || spend["attempts"] != 1 {
+    let spend = daemon.runtime.block_on(async {
+        ah_local_db::CaptchaLedgerStore::new(daemon.state.db.pool())
+            .spend(ORG, "fixture-solver", "USD", &month, None)
+            .await
+            .expect("the ledger")
+    });
+    world.log(format!("ledger spend={spend:?}"));
+    if spend.spent_minor != SOLVE_COST_MINOR || spend.attempts != 1 {
         world.fail(format!(
-            "the ledger must count the reported cost once: {ledger_text}"
+            "the ledger must count the reported cost once: {spend:?}"
         ));
     }
 
@@ -4052,7 +4059,7 @@ fn captcha_solver_used_only_with_capability() {
         ));
     }
     let everything = format!(
-        "{envelope}{ledger_text}{grant}{}",
+        "{envelope}{spend:?}{grant}{}",
         serde_json::to_string(&rows).unwrap_or_default()
     );
     if everything.contains(SOLVER_SECRET) {

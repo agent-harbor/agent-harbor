@@ -49,7 +49,8 @@ The TUI properly manages terminal state to ensure clean restoration:
 
 ### Window Kinds: Pinned and Manager
 
-☐ Proposed. The operator, 2026-12-09: "OK, the current TUI design is a good
+✓ Approved 2026-12-12 by the operator (relayed by agent-upgrades). The
+operator, 2026-12-09: "OK, the current TUI design is a good
 enough starting point, so let's make it official. Please note that there will
 be two types of TUI windows (pinned to a particular session or acting a
 manager of all sessions). The pinned ones will lack the left sidebar.

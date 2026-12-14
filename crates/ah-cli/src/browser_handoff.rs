@@ -873,15 +873,21 @@ impl HandoffBroker {
         let state = self.state.clone();
         let rpc_id = id.clone();
         let spawned = self.spawn(async move {
-            let provider = tokio::task::spawn_blocking(crate::browser_captcha::configured_provider)
-                .await
-                .unwrap_or_else(|error| Err(format!("loading the configuration: {error}")));
+            // The daemon that started this helper holds the session's grant
+            // and the ledger; the provider is the one it reserves for.
+            let ledger = crate::browser_captcha::LedgerClient::from_environment(
+                &context.org_id,
+                context.raised_for_session.as_deref(),
+            );
             let captcha = crate::browser_captcha::CaptchaContext {
                 session_id: context.raised_for_session.clone(),
                 org_id: context.org_id.clone(),
                 database,
                 site_policy: context.site_policy.clone(),
-                provider,
+                ledger,
+                provider_for: std::sync::Arc::new(
+                    crate::browser_captcha::provider_from_reservation,
+                ),
             };
             let decision = crate::browser_captcha::decide(&captcha, &params).await;
             let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
