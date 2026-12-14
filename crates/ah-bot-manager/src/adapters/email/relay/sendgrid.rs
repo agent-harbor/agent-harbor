@@ -61,13 +61,20 @@ impl SendgridVerifier {
     /// (hex-encoded HMAC-SHA256).  `timestamp` is the value of the
     /// `X-Twilio-Email-Event-Webhook-Timestamp` header (any string is
     /// accepted — empty when absent).  `body` is the raw HTTP request
-    /// body.
+    /// body.  An empty `signing_secret` refuses every request: anyone
+    /// can compute an HMAC keyed with nothing.
     pub fn verify(
         signing_secret: &[u8],
         timestamp: &str,
         body: &[u8],
         signature: &str,
     ) -> Result<(), RelayParseError> {
+        if signing_secret.is_empty() {
+            return Err(RelayParseError::SignatureFailed(
+                "no signing secret is configured: an HMAC keyed with nothing is anyone's"
+                    .to_string(),
+            ));
+        }
         let mut mac = HmacSha256::new_from_slice(signing_secret)
             .map_err(|e| RelayParseError::SignatureFailed(format!("key init: {e}")))?;
         mac.update(timestamp.as_bytes());
@@ -210,6 +217,20 @@ mod tests_unit {
         let sig = SendgridVerifier::compute_signature(secret, ts, body);
         assert!(SendgridVerifier::verify(secret, ts, body, &sig).is_ok());
         assert!(SendgridVerifier::verify(secret, ts, body, "badsig").is_err());
+    }
+
+    /// The per-install relay reads an absent `relay_signing_secret` as `""`;
+    /// an HMAC keyed with the empty string is computable by anyone, so the
+    /// verifier must refuse it instead of accepting self-signed requests.
+    #[test]
+    fn sendgrid_verify_refuses_empty_signing_secret() {
+        let ts = "1717584000";
+        let body = b"the body bytes";
+        let forged = SendgridVerifier::compute_signature(b"", ts, body);
+        assert!(
+            SendgridVerifier::verify(b"", ts, body, &forged).is_err(),
+            "a request signed with the empty secret must not verify"
+        );
     }
 
     #[test]
