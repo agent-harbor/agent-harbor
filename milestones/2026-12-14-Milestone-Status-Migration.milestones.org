@@ -1,0 +1,64 @@
+#+TITLE: Milestone Status Migration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Map each legacy tracker to a canonical Org plan or a retained historical record, then migrate and validate the links.
+  :last_updated: 2026-12-14
+  :current_milestone: MILEORG-M1
+  :manager: @milestone-org-mgr
+  :executive_summary: Migrate legacy milestone trackers to Org and keep historical evidence accessible from the repository.
+  :landing_branch: campaign/milestone-org-migration
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Establish one active tracker per scope and prevent Markdown trackers from returning to the milestone directory.
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md::### Authoritative requirements][Milestone file requirements MILEORG-AREQ1 and MILEORG-AREQ2]]
+  :END:
+
+** Executor table
+   | Milestone  | Executor                                         | Workspace                    | Depends on |
+   |------------+--------------------------------------------------+------------------------------+------------|
+   | MILEORG-M1 | nixos-ci-bare-002:milestone-org@milestone-org-mgr | ~/ah/milestone-org-migration |            |
+   | MILEORG-M2 | nixos-ci-bare-002:milestone-org@milestone-org-mgr | ~/ah/milestone-org-migration | MILEORG-M1 |
+
+* Milestones
+
+** MILEORG-M1: Migrate legacy milestone records and references
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Inventory every tracked =*.status.md= under =milestones/= and record the disposition and successor, where one exists.
+    - [ ] Move unresolved work into canonical Org plans and retain historical records outside the active milestone directory per MILEORG-AREQ1.
+    - [ ] Retarget repository references to the Org plan for active work or to the retained record for historical evidence.
+
+*** Verification
+    - test_name: milestone_status_migration_inventory_covers_every_legacy_tracker
+      description: Compare the frozen Git inventory to the migration inventory. Every original tracker has a reachable retained record or Org successor, and no tracked Markdown status file remains under milestones/.
+      status: pending
+    - test_name: milestone_status_migration_preserves_open_work_and_evidence
+      description: Review each source against its disposition. Confirm scoped open work is captured in a canonical Org plan or has a documented successor that supersedes it. Check rewritten paths and fragment targets, and run ah lint on new or changed Org plans.
+      status: pending
+
+** MILEORG-M2: Enforce the milestone tracker format
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MILEORG-M1
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Implement the repository check covering MILEORG-AREQ2 through the normal change gates.
+    - [ ] Retire the obsolete status migration helper and stale instructions to create Markdown trackers.
+
+*** Verification
+    - test_name: milestone_tracker_format_rejects_legacy_paths
+      description: Exercise the production check in a temporary Git repository. It rejects a staged Markdown tracker at the root and in a nested milestone directory, reports the path, and accepts an Org plan and archival Markdown.
+      status: pending
+    - test_name: milestone_tracker_format_passes_the_migrated_repository
+      description: Run the production check against the migrated checkout, and verify that the hook invokes it for a synthetic forbidden change.
+      status: pending
