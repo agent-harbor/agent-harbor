@@ -5,6 +5,7 @@
 
 import { For, Show, createMemo } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import type { TaskResponse } from '../../../lib/api.js';
 import { CARD_GRID } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
@@ -65,12 +66,20 @@ function compactTitle(prompt: string): string {
 function formatElapsed(ms: number | undefined): string | undefined {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return undefined;
   const seconds = Math.floor(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 60)
+    return format(t({ comment: 'an elapsed time in seconds, abbreviated' })`${seconds}s`);
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60)
+    return format(t({ comment: 'an elapsed time in minutes, abbreviated' })`${minutes}m`);
   const hours = Math.floor(minutes / 60);
   const remainder = minutes % 60;
-  return remainder > 0 ? `${hours}h ${remainder}m` : `${hours}h`;
+  return remainder > 0
+    ? format(
+        t({
+          comment: 'an elapsed time in hours and minutes, abbreviated',
+        })`${hours}h ${remainder}m`,
+      )
+    : format(t({ comment: 'an elapsed time in hours, abbreviated' })`${hours}h`);
 }
 
 function sessionIds(task: TaskResponse): string[] {
@@ -96,8 +105,26 @@ export function taskSessionIds(tasks: readonly TaskResponse[]): Set<string> {
 }
 
 function shortId(id: string | undefined): string {
-  if (!id) return 'none';
+  if (!id) return format(t({ ctx: 'no active session' })`none`);
   return id.length <= 8 ? id : id.slice(0, 8);
+}
+
+/** A task phase's name as the person reads it. */
+function phaseLabel(phase: TaskPhase): string {
+  switch (phase) {
+    case 'research':
+      return format(t({ ctx: 'task phase' })`research`);
+    case 'planning':
+      return format(t({ ctx: 'task phase' })`planning`);
+    case 'implementation':
+      return format(t({ ctx: 'task phase' })`implementation`);
+    case 'review':
+      return format(t({ ctx: 'task phase' })`review`);
+    case 'completed':
+      return format(t({ ctx: 'task phase' })`completed`);
+    default:
+      return phase;
+  }
 }
 
 function taskActivity(task: TaskResponse): ActivityLine[] {
@@ -105,22 +132,31 @@ function taskActivity(task: TaskResponse): ActivityLine[] {
   const activeSessionId =
     typeof state.activeSessionId === 'string' ? state.activeSessionId : undefined;
   const ids = sessionIds(task);
-  const phase = taskPhase(task);
+  const phase = phaseLabel(taskPhase(task));
+  // The loop type is the server's identifier (ralph, …), shown as it is.
+  const strategy = task.loop_type;
+  const count = task.session_count || ids.length;
+  const active = shortId(activeSessionId);
 
   return [
     {
       type: 'thinking',
-      text: `Phase: ${phase}`,
-      elapsed: 'now',
+      text: format(t({ comment: 'phase: the task phase name' })`Phase: ${phase}`),
+      elapsed: format(t({ ctx: 'elapsed time' })`now`),
     },
     {
       type: 'tool',
-      text: `Strategy: ${task.loop_type}`,
+      text: format(t({ comment: 'strategy: the loop type identifier' })`Strategy: ${strategy}`),
       elapsed: `${task.iteration}`,
     },
     {
       type: 'read',
-      text: `Sessions: ${task.session_count || ids.length} total, active ${shortId(activeSessionId)}`,
+      text: format(
+        t({
+          comment: 'count: the number of sessions; active: the active session short ID, or "none"',
+        })`Sessions: ${count} total, active ${active}`,
+      ),
+
       elapsed: `${ids.length}`,
     },
   ];
@@ -133,8 +169,18 @@ function cardSizeForTaskCount(count: number): CardSize {
 }
 
 function taskAgentLabel(task: TaskResponse): string {
-  const sessionCount = task.session_count === 1 ? '1 session' : `${task.session_count} sessions`;
-  return `${task.loop_type} · ${sessionCount}`;
+  const strategy = task.loop_type;
+  const count = task.session_count;
+  return format(
+    tn(
+      '{$strategy} · {$count} session',
+      '{$strategy} · {$count} sessions',
+      { count, strategy },
+      {
+        comment: 'strategy: the loop type identifier',
+      },
+    ),
+  );
 }
 
 function taskProgress(task: TaskResponse): TaskCardProps['progress'] | undefined {
@@ -145,6 +191,10 @@ function taskProgress(task: TaskResponse): TaskCardProps['progress'] | undefined
     return { completed: task.iteration, total: task.iteration + 1 };
   }
   return undefined;
+}
+
+function iterationLabel(iteration: number): string {
+  return format(t({ comment: 'iteration: the loop iteration number' })`Iteration ${iteration}`);
 }
 
 export const TaskFeedTasksSection = (props: TaskFeedTasksSectionProps) => {
@@ -168,7 +218,7 @@ export const TaskFeedTasksSection = (props: TaskFeedTasksSectionProps) => {
       onClick: () => navigate(`/tasks/${task.id}`),
       ...(elapsed ? { elapsed } : {}),
       ...(progress ? { progress } : {}),
-      ...(task.iteration > 0 ? { currentMilestone: `Iteration ${task.iteration + 1}` } : {}),
+      ...(task.iteration > 0 ? { currentMilestone: iterationLabel(task.iteration + 1) } : {}),
       ...(task.executive_summary ? { executiveSummary: task.executive_summary } : {}),
     };
   };

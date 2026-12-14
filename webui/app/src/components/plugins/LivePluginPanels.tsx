@@ -30,6 +30,7 @@ import {
   type RuntimeEvent,
   type WebFramePayload,
 } from '@agent-harbor/plugin-host/client-runtime';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { TENANT_HEADER, tenantEventSourceInit, withTenantParam } from './tenant';
 
 /** The SSE event name plugin web frames are carried under (kept in lock-step
@@ -134,7 +135,16 @@ export function PluginPanelGrid(props: { ref: (el: HTMLDivElement) => void }) {
 
 export default function LivePluginPanels(props: LivePluginPanelsProps) {
   const scopes = () =>
-    props.scopes.length > 0 ? props.scopes : [{ tier: 'global', label: 'Global' } as const];
+    props.scopes.length > 0
+      ? props.scopes
+      : [
+          {
+            tier: 'global',
+            label: format(
+              t({ comment: "The plugin panels' scope: every session and project." })`Global`,
+            ),
+          } as const,
+        ];
   const timeRanges = () => props.timeRanges ?? DEFAULT_TIME_RANGES;
 
   const [scope, setScope] = createSignal<PluginScopeOption['tier']>(scopes()[0]!.tier);
@@ -201,7 +211,7 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
       data-plugin-connected={connected() ? 'true' : 'false'}
     >
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex gap-1" role="tablist" aria-label="Plugin panel scope">
+        <div class="flex gap-1" role="tablist" aria-label={format(t`Plugin panel scope`)}>
           <For each={scopes()}>
             {s => (
               <button
@@ -221,7 +231,7 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
             )}
           </For>
         </div>
-        <div class="flex gap-1" role="group" aria-label="Plugin panel time range">
+        <div class="flex gap-1" role="group" aria-label={format(t`Plugin panel time range`)}>
           <For each={timeRanges()}>
             {r => (
               <button

@@ -9,11 +9,56 @@
  */
 
 import { For, Show } from 'solid-js';
+
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 import { CallPanel } from '~/components/call/CallPanel';
 import { IncomingCall } from '~/components/call/IncomingCall';
+import type { CallDemoWarming } from '~/lib/voice/call-demo-client';
 import type { CallDemoPageVM } from './call-demo-page-vm';
 
 const select = 'rounded-md border border-default bg-surface-page px-2 py-1 text-sm';
+
+function inboxCallLabel(count: number): Msg {
+  return tn('Inbox call ({$count} items)', 'Inbox call ({$count} items)', { count });
+}
+
+function itemLine(n: number, total: number, title: string): Msg {
+  return t({
+    comment: 'n of total inbox items; title is the item title',
+  })`Item ${n} of ${total}: ${title}`;
+}
+
+function pagesOpenText(count: number): Msg {
+  return tn(
+    'This page is open in {$count} tabs or windows, and every one rings. Answer in one; close the others.',
+    'This page is open in {$count} tabs or windows, and every one rings. Answer in one; close the others.',
+    { count },
+  );
+}
+
+/** How the call's voice is warming up. */
+function warmingText(warming: CallDemoWarming): Msg {
+  if (warming.state === 'preparing') return t`Preparing the call: warming the voice…`;
+  if (warming.state === 'ready') {
+    const secs = formatDecimal(warming.secs ?? 0, 1);
+    return t({ comment: 'secs: seconds it took' })`The call is ready (prepared in ${secs} s).`;
+  }
+  const error = warming.error ?? format(t`unknown error`);
+  return t({ comment: 'error is the server error' })`Preparing the call failed: ${error}`;
+}
+
+/** The opening's preparation, a second sentence after the warming one (with its leading space). */
+function openingText(warming: CallDemoWarming): string {
+  if (warming.opening === 'preparing') return ` ${format(t`Making the opening…`)}`;
+  if (warming.opening === 'ready') {
+    const secs = formatDecimal(warming.opening_secs ?? 0, 1);
+    return ` ${format(t({ comment: 'secs: seconds it took' })`Its opening is ready (made in ${secs} s).`)}`;
+  }
+  if (warming.opening === 'failed')
+    return ` ${format(t`Its opening could not be made ahead; it opens live.`)}`;
+  return '';
+}
 
 export function CallDemoPageView(vm: CallDemoPageVM) {
   const inCall = () =>
@@ -22,62 +67,66 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
     <main class="mx-auto max-w-6xl space-y-4 p-6" data-testid="call-demo-page">
       <header class="space-y-1">
         <p class="text-xs font-semibold uppercase tracking-wide text-status-warning">
-          Labs · staged call
+          {format(t`Labs · staged call`)}
         </p>
-        <h1 class="text-xl font-semibold text-primary">Agent call demo</h1>
+        <h1 class="text-xl font-semibold text-primary">{format(t`Agent call demo`)}</h1>
         <p class="text-sm text-secondary">
-          Staged: what starts the call. Real: everything you say and hear. Use headphones.
+          {format(
+            t`Staged: what starts the call. Real: everything you say and hear. Use headphones.`,
+          )}
         </p>
       </header>
 
       <section
         class="flex flex-wrap items-end gap-3 rounded-lg border border-default p-3"
-        aria-label="Stage a call"
+        aria-label={format(t`Stage a call`)}
       >
         <label class="text-sm">
-          Kind{' '}
+          {format(t({ ctx: 'call kind' })`Kind`)}{' '}
           <select
             class={select}
             value={vm.kind()}
             onChange={e => vm.setKind(e.currentTarget.value as 'urgent')}
           >
-            <option value="urgent">Urgent call (rings)</option>
-            <option value="call_request">Call request</option>
+            <option value="urgent">{format(t`Urgent call (rings)`)}</option>
+            <option value="call_request">{format(t`Call request`)}</option>
           </select>
         </label>
         <label class="text-sm">
-          Talker{' '}
+          {format(t`Talker`)}{' '}
           <select
             class={select}
             value={vm.talker()}
             onChange={e => vm.setTalker(e.currentTarget.value)}
           >
-            <For each={vm.talkers()}>{t => <option value={t.id}>{t.label}</option>}</For>
+            <For each={vm.talkers()}>
+              {choice => <option value={choice.id}>{choice.label}</option>}
+            </For>
           </select>
         </label>
         <label class="text-sm">
-          Ring in{' '}
+          {format(t`Ring in`)}{' '}
           <select
             class={select}
             value={String(vm.delay())}
             onChange={e => vm.setDelay(Number(e.currentTarget.value))}
           >
-            <option value="0">now</option>
-            <option value="10">10 s</option>
-            <option value="30">30 s</option>
+            <option value="0">{format(t({ ctx: 'ring delay' })`now`)}</option>
+            <option value="10">{format(verbatim('10 s'))}</option>
+            <option value="30">{format(verbatim('30 s'))}</option>
           </select>
         </label>
         <Show when={vm.itemsAvailable() > 0}>
           <label class="text-sm">
-            Inbox call ({vm.itemsAvailable()} items){' '}
+            {format(inboxCallLabel(vm.itemsAvailable()))}{' '}
             <select
               class={select}
               value={vm.arm()}
               onChange={e => vm.setArm(e.currentTarget.value as 'reset')}
               data-testid="call-demo-arm"
             >
-              <option value="reset">a fresh voice per item</option>
-              <option value="long">one long call</option>
+              <option value="reset">{format(t`a fresh voice per item`)}</option>
+              <option value="long">{format(t`one long call`)}</option>
             </select>
           </label>
         </Show>
@@ -87,7 +136,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           disabled={vm.phase() !== 'idle' && vm.phase() !== 'ended'}
           onClick={() => vm.stage()}
         >
-          Stage call
+          {format(t`Stage call`)}
         </button>
         <span class="text-xs text-muted" data-testid="call-demo-phase">
           {vm.phase()}
@@ -97,18 +146,8 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
       <Show when={vm.warming()}>
         {w => (
           <p class="text-sm text-secondary" data-testid="call-demo-warming">
-            {w().state === 'preparing'
-              ? 'Preparing the call: warming the voice…'
-              : w().state === 'ready'
-                ? `The call is ready (prepared in ${(w().secs ?? 0).toFixed(1)} s).`
-                : `Preparing the call failed: ${w().error ?? 'unknown error'}`}
-            {w().opening === 'preparing'
-              ? ' Making the opening…'
-              : w().opening === 'ready'
-                ? ` Its opening is ready (made in ${(w().opening_secs ?? 0).toFixed(1)} s).`
-                : w().opening === 'failed'
-                  ? ' Its opening could not be made ahead; it opens live.'
-                  : ''}
+            {format(warmingText(w()))}
+            {openingText(w())}
           </p>
         )}
       </Show>
@@ -117,8 +156,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           class="rounded-md border border-default p-2 text-sm text-secondary"
           data-testid="call-demo-pages"
         >
-          This page is open in {vm.pagesOpen()} tabs or windows, and every one rings. Answer in one;
-          close the others.
+          {format(pagesOpenText(vm.pagesOpen()))}
         </p>
       </Show>
       <Show when={vm.errors().length > 0}>
@@ -126,7 +164,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           class="rounded-lg border border-status-error p-3 text-sm text-status-error"
           data-testid="call-demo-errors"
         >
-          <For each={vm.errors()}>{message => <li>{message}</li>}</For>
+          <For each={vm.errors()}>{message => <li dir="auto">{message}</li>}</For>
         </ul>
       </Show>
 
@@ -145,8 +183,8 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
 
       <Show when={inCall() && vm.item()}>
         {current => (
-          <p class="text-sm font-semibold text-primary" data-testid="call-demo-item">
-            Item {current().n} of {current().of}: {current().title}
+          <p class="text-sm font-semibold text-primary" data-testid="call-demo-item" dir="auto">
+            {format(itemLine(current().n, current().of, current().title))}
           </p>
         )}
       </Show>
@@ -170,5 +208,5 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
 
 /** The page in a build without labs (labsEnabled false). */
 export function CallDemoUnavailablePageView() {
-  return <p class="p-6">Not available in this build.</p>;
+  return <p class="p-6">{format(t`Not available in this build.`)}</p>;
 }

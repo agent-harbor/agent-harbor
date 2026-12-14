@@ -130,4 +130,34 @@ describe('l10n catalog checker', () => {
     expect(checkPoTree(options(root)).map(f => f.rule)).toEqual([3]);
     rmSync(root, { recursive: true, force: true });
   });
+
+  it("takes a namespace's literals as English from its template (fleet-review-2, 4e M3)", () => {
+    // en/ holds only the typed ID; the literal lives in the template.
+    const typedOnly = `${HEADER}\nmsgctxt "id:fixture-greeting"\nmsgid "Hello, {$user}!"\nmsgstr ""\n`;
+    // The template repeats en's typed ID and holds a literal with an explicit
+    // id, which exists only here (review-l10n-ah-extract-fixes).
+    const template = `${HEADER}\nmsgctxt "id:fixture-greeting"\nmsgid "Hello, {$user}!"\nmsgstr ""\n\nmsgctxt "id:fixture-save-label"\nmsgid "Save"\nmsgstr ""\n\nmsgid "Open in VS Code"\nmsgstr ""\n\nmsgid "Agent Harbor"\nmsgstr ""\n`;
+    const withExplicit = `${GERMAN}\nmsgctxt "id:fixture-save-label"\nmsgid "Save"\nmsgstr "Speichern"\n`;
+    const tree: Tree = {
+      'en/fixture.po': typedOnly,
+      'templates/fixture.pot': template,
+      'en/other.po': `${HEADER}`,
+      'de/fixture.po': withExplicit,
+      'de/other.po': `${HEADER}`,
+    };
+    const root = write(tree);
+    expect(checkPoTree(options(root))).toEqual([]);
+    rmSync(root, { recursive: true, force: true });
+    // The explicit-id literal is English: a locale that lacks it misses it (rule 3).
+    const missing = write({ ...tree, 'de/fixture.po': GERMAN });
+    const findings = checkPoTree(options(missing));
+    expect(findings.map(f => f.rule)).toEqual([3]);
+    expect(findings[0]?.message).toContain('fixture-save-label');
+    rmSync(missing, { recursive: true, force: true });
+    // Negative control: without the template the same German is reported (rule 2).
+    const { ['templates/fixture.pot']: _template, ...withoutTemplate } = tree;
+    const bare = write(withoutTemplate);
+    expect(checkPoTree(options(bare)).map(f => f.rule)).toContain(2);
+    rmSync(bare, { recursive: true, force: true });
+  });
 });

@@ -24,6 +24,13 @@ import {
   userTokenTotal,
   type CommercialAnalyticsView,
 } from '../../viewmodel/commercial-analytics-view-vm.js';
+import { format, t } from '../../l10n';
+import {
+  cachedTokensLabel,
+  inputTokensLabel,
+  msLabel,
+  outputTokensLabel,
+} from './AnalyticsScreen.jsx';
 
 export interface CommercialAnalyticsSectionsProps {
   /** The derived commercial view (from `buildCommercialAnalyticsView`). */
@@ -49,13 +56,13 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
 
   return (
     <div class="flex flex-col gap-4" data-testid="commercial-analytics">
-      <h2 class="text-base font-bold text-heading">Commercial analytics</h2>
+      <h2 class="text-base font-bold text-heading">{format(t`Commercial analytics`)}</h2>
 
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {/* Per-user token totals — scoped to a selected user. */}
         <section class={card} data-testid="commercial-per-user-tokens">
           <div class="mb-2 flex items-center justify-between">
-            <h3 class={heading}>Tokens per user</h3>
+            <h3 class={heading}>{format(t`Tokens per user`)}</h3>
             <select
               class="rounded-lg bg-surface-hover px-2 py-1 font-mono text-xs text-heading"
               data-testid="commercial-per-user-tokens-select"
@@ -69,7 +76,9 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
           </div>
           <Show
             when={activeUser()}
-            fallback={<p class="text-xs text-muted">No per-user token data in scope.</p>}
+            fallback={
+              <p class="text-xs text-muted">{format(t`No per-user token data in scope.`)}</p>
+            }
           >
             <p
               class="text-2xl font-bold text-heading"
@@ -79,15 +88,15 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
             </p>
             <ul class="mt-2 space-y-1 text-xs text-secondary">
               <li class="flex justify-between">
-                <span>input</span>
+                <span>{inputTokensLabel()}</span>
                 <span class="font-mono">{activeUser()!.input}</span>
               </li>
               <li class="flex justify-between">
-                <span>output</span>
+                <span>{outputTokensLabel()}</span>
                 <span class="font-mono">{activeUser()!.output}</span>
               </li>
               <li class="flex justify-between">
-                <span>cached</span>
+                <span>{cachedTokensLabel()}</span>
                 <span class="font-mono">{activeUser()!.cached}</span>
               </li>
             </ul>
@@ -96,11 +105,11 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
 
         {/* Average concurrent sessions per user. */}
         <section class={card} data-testid="commercial-concurrency">
-          <h3 class={heading}>Avg concurrent sessions / user</h3>
+          <h3 class={heading}>{format(t`Avg concurrent sessions / user`)}</h3>
           <ul class="space-y-1 text-xs text-secondary">
             <For
               each={props.view.perUserConcurrency}
-              fallback={<li class="text-muted">No concurrency data in scope.</li>}
+              fallback={<li class="text-muted">{format(t`No concurrency data in scope.`)}</li>}
             >
               {c => (
                 <li class="flex justify-between" data-testid="commercial-concurrency-row">
@@ -114,18 +123,24 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
 
         {/* Equivalent-cost aggregates (global + per provider). */}
         <section class={card} data-testid="commercial-cost-aggregates">
-          <h3 class={heading}>Equivalent API-rate cost</h3>
+          <h3 class={heading}>{format(t`Equivalent API-rate cost`)}</h3>
           <p class="text-2xl font-bold text-brand-primary" data-testid="commercial-cost-global">
             {formatUsd(props.view.equivalentCost.globalCostMicrosUsd)}
           </p>
           <p class="mt-1 text-xs text-muted">
-            {props.view.equivalentCost.globalTokens} tokens served
+            {(() => {
+              // A string, not a number: MessageFormat 2 would group its digits.
+              const tokens = String(props.view.equivalentCost.globalTokens);
+              return format(t({ comment: 'tokens: a number of tokens' })`${tokens} tokens served`);
+            })()}
           </p>
           <ul class="mt-2 space-y-1 text-xs text-secondary">
             <For each={props.view.equivalentCost.perProviderCostMicrosUsd}>
               {p => (
                 <li class="flex justify-between" data-testid="commercial-cost-provider-row">
-                  <span class="font-mono">{p.label}</span>
+                  <span class="font-mono" dir="ltr">
+                    {p.label}
+                  </span>
                   <span class="font-mono">{formatUsd(p.micros)}</span>
                 </li>
               )}
@@ -136,16 +151,20 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
 
       {/* Per-subscription equivalent cost with its per-model token table. */}
       <section class={card} data-testid="commercial-per-subscription">
-        <h3 class={heading}>Cost per subscription</h3>
+        <h3 class={heading}>{format(t`Cost per subscription`)}</h3>
         <div class="space-y-4">
           <For
             each={props.view.equivalentCost.perSubscription}
-            fallback={<p class="text-xs text-muted">No served-token facts in scope.</p>}
+            fallback={
+              <p class="text-xs text-muted">{format(t`No served-token facts in scope.`)}</p>
+            }
           >
             {sub => (
               <div data-testid="commercial-subscription" data-account={sub.account}>
                 <div class="mb-1 flex items-center justify-between">
-                  <span class="font-mono text-xs text-heading">{sub.account}</span>
+                  <span class="font-mono text-xs text-heading" dir="ltr">
+                    {sub.account}
+                  </span>
                   <span class="font-mono text-xs text-brand-primary">
                     {formatUsd(sub.totalCostMicrosUsd)}
                   </span>
@@ -153,11 +172,15 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
                 <table class="w-full text-xs text-secondary">
                   <thead>
                     <tr class="text-muted">
-                      <th class="text-left font-normal">model</th>
-                      <th class="text-right font-normal">input</th>
-                      <th class="text-right font-normal">output</th>
-                      <th class="text-right font-normal">cached</th>
-                      <th class="text-right font-normal">cost</th>
+                      <th class="text-start font-normal">
+                        {format(t({ ctx: 'column header' })`model`)}
+                      </th>
+                      <th class="text-end font-normal">{inputTokensLabel()}</th>
+                      <th class="text-end font-normal">{outputTokensLabel()}</th>
+                      <th class="text-end font-normal">{cachedTokensLabel()}</th>
+                      <th class="text-end font-normal">
+                        {format(t({ ctx: 'column header' })`cost`)}
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -165,11 +188,13 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
                       {m => (
                         <tr data-testid="commercial-model-row" data-model={m.model}>
                           <td title={m.model}>{modelLabel(m.model)}</td>
-                          <td class="text-right font-mono">{m.tokens.input}</td>
-                          <td class="text-right font-mono">{m.tokens.output}</td>
-                          <td class="text-right font-mono">{m.tokens.cached}</td>
-                          <td class="text-right font-mono" data-testid="commercial-model-cost">
-                            {m.costMicrosUsd !== null ? formatUsd(m.costMicrosUsd) : 'unpriced'}
+                          <td class="text-end font-mono">{m.tokens.input}</td>
+                          <td class="text-end font-mono">{m.tokens.output}</td>
+                          <td class="text-end font-mono">{m.tokens.cached}</td>
+                          <td class="text-end font-mono" data-testid="commercial-model-cost">
+                            {m.costMicrosUsd !== null
+                              ? formatUsd(m.costMicrosUsd)
+                              : format(t`unpriced`)}
                           </td>
                         </tr>
                       )}
@@ -184,15 +209,15 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
 
       {/* Per-user session-activity breakdowns. */}
       <section class={card} data-testid="commercial-per-user-activity">
-        <h3 class={heading}>Session activity per user</h3>
+        <h3 class={heading}>{format(t`Session activity per user`)}</h3>
         <table class="w-full text-xs text-secondary">
           <thead>
             <tr class="text-muted">
-              <th class="text-left font-normal">user</th>
-              <th class="text-right font-normal">avg non-idle</th>
-              <th class="text-right font-normal">avg turn</th>
-              <th class="text-right font-normal">avg idle</th>
-              <th class="text-right font-normal">avg human response</th>
+              <th class="text-start font-normal">{format(t({ ctx: 'column header' })`user`)}</th>
+              <th class="text-end font-normal">{format(t`avg non-idle`)}</th>
+              <th class="text-end font-normal">{format(t`avg turn`)}</th>
+              <th class="text-end font-normal">{format(t`avg idle`)}</th>
+              <th class="text-end font-normal">{format(t`avg human response`)}</th>
             </tr>
           </thead>
           <tbody>
@@ -201,7 +226,7 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
               fallback={
                 <tr>
                   <td class="text-muted" colspan="5">
-                    No per-user activity in scope.
+                    {format(t`No per-user activity in scope.`)}
                   </td>
                 </tr>
               }
@@ -209,10 +234,10 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
               {a => (
                 <tr data-testid="commercial-activity-row" data-user={a.userId}>
                   <td class="font-mono">{a.displayName}</td>
-                  <td class="text-right font-mono">{formatMs(a.avgNonIdleMs)}</td>
-                  <td class="text-right font-mono">{formatMs(a.avgTurnMs)}</td>
-                  <td class="text-right font-mono">{formatMs(a.avgIdleMs)}</td>
-                  <td class="text-right font-mono">{formatMs(a.avgHumanResponseMs)}</td>
+                  <td class="text-end font-mono">{formatMs(a.avgNonIdleMs)}</td>
+                  <td class="text-end font-mono">{formatMs(a.avgTurnMs)}</td>
+                  <td class="text-end font-mono">{formatMs(a.avgIdleMs)}</td>
+                  <td class="text-end font-mono">{formatMs(a.avgHumanResponseMs)}</td>
                 </tr>
               )}
             </For>
@@ -225,5 +250,5 @@ export const CommercialAnalyticsSections = (props: CommercialAnalyticsSectionsPr
 
 /** Milliseconds → `x ms` display, or an em-dash when unmeasured (null). */
 function formatMs(ms: number | null): string {
-  return ms !== null ? `${Math.round(ms)} ms` : '—';
+  return ms !== null ? msLabel(Math.round(ms)) : '—';
 }

@@ -7,6 +7,7 @@
  * pages/scheduled-tasks/ScheduledTaskPageView.
  */
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useParams } from '@solidjs/router';
 
 import { ScheduledTaskPageView } from '~/pages/scheduled-tasks/ScheduledTaskPageView';
@@ -20,7 +21,7 @@ export default function ScheduledTaskDetailPage() {
   });
   return (
     <>
-      <Title>Scheduled Task - Agent Harbor</Title>
+      <Title>{format(t`Scheduled Task - Agent Harbor`)}</Title>
       <ScheduledTaskPageView vm={vm} />
     </>
   );

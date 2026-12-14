@@ -413,9 +413,11 @@ import {
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
+  readVoiceSurfaces,
   voiceRingResponseRequest,
   type VoiceCallVerdict,
   type VoiceCallVerdictAction,
+  type VoiceKnownSurface,
   type VoiceRing,
   type VoiceRingRespondResult,
   type VoiceRingResponse,
@@ -5166,6 +5168,15 @@ export class ApiClient {
       method: 'PUT',
       body: JSON.stringify(declaration),
     });
+  }
+
+  /**
+   * The user's surfaces, the one seen last first (`GET /api/v1/voice/surfaces`;
+   * specs/Voice-Channel.md § Surface capabilities), each with its
+   * capabilities and whether a page is subscribed as it now (`online`).
+   */
+  async listVoiceSurfaces(): Promise<VoiceKnownSurface[]> {
+    return readVoiceSurfaces(await this.request<unknown>('/voice/surfaces'));
   }
 
   /**

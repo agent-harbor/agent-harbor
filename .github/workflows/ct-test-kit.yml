@@ -1,0 +1,102 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Builds and publishes the CodeTracer test kit: `mock-agent` and the e2e
+# scenarios in one byte-reproducible tarball
+# (`nix build .#ah-test-kit-tarball`), at
+# downloads.agent-harbor.com/ct-test-kit/<commit>/. CodeTracer's CI fetches
+# it by sha256 and never reads this repository (codetracer-pm
+# spec/GUI/Agent-Harbor-Front-End.md, "Running the Agent Harbor suites in
+# CI"; decision 16 (b), 2026-12-09).
+#
+# A commit's kit is published once: scripts/upload-ct-test-kit-cloudflare.sh
+# leaves an identical object alone and refuses a different one.
+
+name: CodeTracer test kit
+
+# Publishing on the public downloads domain is operator decision 22 (A),
+# 2026-12-12. The upload step still runs only while the repository variable
+# CT_TEST_KIT_PUBLISH is `true`, so publishing can be paused without a commit.
+#
+# Not on `agents`: no CI runs there (metacraft-dev-guidelines
+# policies/branching-policy.md, "`agents` Has No CI: Local Gates Only").
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ct-test-kit-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 120
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          clean: true
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+
+      - name: Build the test kit
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+        run: |
+          nix build --accept-flake-config .#ah-test-kit-tarball -o result-ah-test-kit
+          mkdir -p dist
+          cp result-ah-test-kit/* dist/
+
+      # The kit is published, and it carries an `ah`: it must name no machine
+      # of the internal fleet, as the release's own artifacts must not
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      - name: Refuse internal fleet host names in the test kit
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist
+
+      - name: Check the kit is byte-reproducible
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ steps.submodule-token.outputs.token }}
+        run: nix build --accept-flake-config --rebuild .#ah-test-kit-tarball
+
+      - name: Upload to Cloudflare R2
+        # Paused unless CT_TEST_KIT_PUBLISH is `true` (see the header).
+        if: ${{ vars.CT_TEST_KIT_PUBLISH == 'true' }}
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-ct-test-kit-cloudflare.sh \
+            --commit "${COMMIT}" \
+            --artifact-dir dist

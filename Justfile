@@ -1389,14 +1389,20 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(python3 "{{root-dir}}/scripts/focused_test_targets.py" "$@")$(shift; {{quote-args}})"
 
+[doc("Count the user-facing literals left in a namespace (--namespace <ns>) or under paths by the literal-string rule, in every file whether or not it imports the l10n runtime and ignoring eslint-disable comments (specs/Localization.md § Source-code checks); --max N fails above N, --json prints the findings")]
+[positional-arguments]
+l10n-literal-count *args:
+    yarn tsx scripts/l10n-literal-count.ts "$@"
+
 [doc("Check the localization catalogs (specs/Localization.md § Catalog checker): the WebUI's PO trees by rules 1-6, and that every Rust crate's l10n/en literals file is what extraction writes")]
 l10n-check:
     yarn tsx scripts/l10n-check.ts
     just l10n-extract --check
 
-[doc("Extract the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[doc("Extract the WebUI's t`…`/tn literals into webui/l10n/templates/<namespace>.pot, merge every locale's .po (fuzzy carry-forward) and write the msg typings, then the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
 [positional-arguments]
 l10n-extract *args:
+    yarn tsx scripts/l10n-extract-webui.ts "$@"
     cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
 
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]
@@ -5533,6 +5539,19 @@ check-nfpm-packages dist="dist" *options:
 [positional-arguments]
 check-tarball-ah-channel channel +tarballs:
     python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
+
+# Refuse each artifact (a built `ah`, or a directory such as the WebUI bundle)
+# that names a machine of the internal fleet; the names are listed once, in
+# scripts/release-fleet-names.txt. release.yml runs it on every `ah` a Linux
+# tarball ships, before upload.
+[positional-arguments]
+check-release-fleet-names +paths:
+    python3 -I "{{root-dir}}/scripts/check-release-fleet-names.py" "$@"
+
+# The check above, and the release.yml steps that run it. No build needed;
+# AH_FLEET_NAMES_BINARY=/path/to/ah also scans a built binary.
+test-release-fleet-names:
+    @python3 "{{root-dir}}/tests/release_fleet_names_test.py"
 
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).

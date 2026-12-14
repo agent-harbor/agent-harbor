@@ -24,6 +24,8 @@
  * came from (`exchangeIdOf`, FST-B-12).
  */
 
+import { format, t, tn } from '../../l10n';
+import { runTitle, workCountPhrase } from '../activity-presentation.js';
 import { walkItems, type FeedItem } from './feed-items.js';
 
 export type GuiStyle = 'executive' | 'compact' | 'detailed' | 'full';
@@ -73,13 +75,13 @@ export function soleCallOf(item: FeedItem): FeedItem | undefined {
   return workKindOf(only) ? only : undefined;
 }
 
-const PHRASES: Record<WorkKind, [verb: string, one: string, many: string]> = {
-  read: ['read', 'file', 'files'],
-  search: ['searched', 'pattern', 'patterns'],
-  command: ['ran', 'command', 'commands'],
-  edit: ['edited', 'file', 'files'],
-  tool: ['used', 'tool', 'tools'],
-};
+/** A kind's work, lower case: `read 3 files`, `searched 2 patterns`. */
+function workPhrase(kind: WorkKind, count: number): string {
+  if (kind === 'search') {
+    return format(tn('searched {$count} pattern', 'searched {$count} patterns', { count }));
+  }
+  return workCountPhrase(kind, count);
+}
 
 /** "Read 3 files, ran 5 commands, edited 2 files" (FST-B-18). */
 export function groupTitle(members: readonly FeedItem[]): { title: string; kinds: WorkKind[] } {
@@ -89,11 +91,7 @@ export function groupTitle(members: readonly FeedItem[]): { title: string; kinds
     if (kind) counts.set(kind, (counts.get(kind) ?? 0) + 1);
   }
   const kinds = [...counts.keys()];
-  const parts = kinds.map(kind => {
-    const n = counts.get(kind)!;
-    const [verb, one, many] = PHRASES[kind];
-    return `${verb} ${n} ${n === 1 ? one : many}`;
-  });
+  const parts = kinds.map(kind => workPhrase(kind, counts.get(kind)!));
   const title = parts.join(', ');
   return { title: title.charAt(0).toUpperCase() + title.slice(1), kinds };
 }
@@ -227,8 +225,6 @@ export function executiveOf(item: FeedItem): ExecutiveTurn | undefined {
 
 const isHuman = (item: FeedItem) => item.kind === 'user' && item.answerOf === undefined;
 
-const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-
 /** `0.2 s`, `2.4 s`, `1m 5s` (the table's time column). */
 function seconds(ms: number): string {
   if (!(ms > 0)) return '—';
@@ -242,10 +238,22 @@ function seconds(ms: number): string {
 const commandOf = (item: FeedItem) =>
   (item.command ?? item.subject ?? item.title).split('\n')[0]!.trim();
 
+/** `head and last`: the last item of a list joined to the rest. */
+const joinAnd = (head: string, last: string) =>
+  format(
+    t({
+      comment: 'head: the first items of a list, comma-separated; last: the last item',
+    })`${head} and ${last}`,
+  );
+
+/** `a`, `a and b`, `a, b and c`. */
 const listOf = (names: string[]) =>
   names.length <= 1
     ? (names[0] ?? '')
-    : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+    : joinAnd(names.slice(0, -1).join(', '), names[names.length - 1]!);
+
+/** A command or step as the summary's markdown quotes it: in backticks. */
+const code = (text: string) => `\`${text}\``;
 
 /** `cmd` shortened for a table cell or a sentence. */
 const shortCommand = (item: FeedItem, max = 48) => {
@@ -262,6 +270,130 @@ const shortStep = (item: FeedItem, max = 48) => {
   const step = (item.title || commandOf(item)).split('\n')[0]!.trim();
   return step.length > max ? `${step.slice(0, max - 1)}…` : step;
 };
+
+/** The summary's heading: what the turn changed, else what failed, delegated, ran or read. */
+function summaryHeading(turn: {
+  names: string[];
+  lastFailed: FeedItem | undefined;
+  subagent: FeedItem | undefined;
+  commands: number;
+  failedCommands: number;
+  reads: string[];
+}): string {
+  const { names, reads } = turn;
+  if (names.length > 0) {
+    if (names.length > 2) {
+      const count = names.length;
+      return format(tn('Updated {$count} file', 'Updated {$count} files', { count }));
+    }
+    const files = listOf(names);
+    return format(
+      t({ comment: 'files: one or two file names ("a.rs and b.rs")' })`Updated ${files}`,
+    );
+  }
+  if (turn.lastFailed) {
+    const command = code(shortCommand(turn.lastFailed, 32));
+    return format(
+      t({
+        comment: 'command: the command line that failed, in markdown backticks',
+      })`${command} failed`,
+    );
+  }
+  if (turn.subagent) {
+    const task =
+      turn.subagent.subagentName ||
+      turn.subagent.subject ||
+      format(t({ ctx: 'what a sub-agent was delegated, when it has no name' })`a search`);
+    return format(t({ comment: 'task: what was delegated to a sub-agent' })`Delegated: ${task}`);
+  }
+  if (turn.commands > 0) {
+    if (turn.failedCommands === 0) return runTitle('command', turn.commands);
+    const count = turn.commands;
+    const failed = turn.failedCommands;
+    return format(
+      tn(
+        'Ran {$count} command, {$failed} failed',
+        'Ran {$count} commands, {$failed} failed',
+        { count, failed },
+        { comment: 'failed: how many of them failed' },
+      ),
+    );
+  }
+  if (reads.length > 0) {
+    if (reads.length > 2) {
+      const count = reads.length;
+      return format(tn('Looked into {$count} file', 'Looked into {$count} files', { count }));
+    }
+    const files = listOf(reads);
+    return format(
+      t({ comment: 'files: one or two file names ("a.rs and b.rs")' })`Looked into ${files}`,
+    );
+  }
+  return format(t({ ctx: "a turn summary's heading: the agent only answered" })`Replied`);
+}
+
+/** The summary's outcome sentence: the last command failed, steps failed, or the commands passed. */
+function summaryOutcome(turn: {
+  lastFailed: FeedItem | undefined;
+  failed: FeedItem[];
+  commands: number;
+}): string {
+  if (turn.lastFailed) {
+    const command = code(shortCommand(turn.lastFailed, 40));
+    return format(
+      t({
+        comment: 'command: the command line that failed, in markdown backticks',
+      })`The last command, ${command}, failed — it needs a look.`,
+    );
+  }
+  if (turn.failed.length > 0) {
+    const step = code(shortStep(turn.failed[0]!));
+    const count = turn.failed.length;
+    if (count === 1) {
+      return turn.commands > 0
+        ? format(
+            t({
+              comment: 'step: the failed step, in markdown backticks',
+            })`One step failed on the way (${step}); the last command passed.`,
+          )
+        : format(
+            t({
+              comment: 'step: the failed step, in markdown backticks',
+            })`One step failed on the way (${step}).`,
+          );
+    }
+    return turn.commands > 0
+      ? format(
+          tn(
+            '{$count} step failed on the way ({$step}); the last command passed.',
+            '{$count} steps failed on the way ({$step}); the last command passed.',
+            { count, step },
+            { comment: 'step: the first failed step, in markdown backticks' },
+          ),
+        )
+      : format(
+          tn(
+            '{$count} step failed on the way ({$step}).',
+            '{$count} steps failed on the way ({$step}).',
+            { count, step },
+            { comment: 'step: the first failed step, in markdown backticks' },
+          ),
+        );
+  }
+  if (turn.commands === 0) return '';
+  if (turn.commands === 1) return format(t`The command passed.`);
+  const count = turn.commands;
+  return format(
+    tn(
+      'All {$count} commands passed.',
+      'All {$count} commands passed.',
+      { count },
+      {
+        comment: 'count: always two or more',
+      },
+    ),
+  );
+}
 
 /**
  * The placeholder summary (FST-B-19): a short heading, one or two sentences
@@ -300,40 +432,66 @@ function summarize(entries: readonly FeedItem[]): string {
 
   const failedCommands = commands.filter(callFailed).length;
   // The table lists commands, so commands head the summary before reads.
-  const heading =
-    names.length > 0
-      ? `Updated ${names.length <= 2 ? listOf(names) : plural(names.length, 'file')}`
-      : lastFailed
-        ? `\`${shortCommand(lastCommand, 32)}\` failed`
-        : subagents.length > 0
-          ? `Delegated: ${subagents[0]!.subagentName || subagents[0]!.subject || 'a search'}`
-          : commands.length > 0
-            ? `Ran ${plural(commands.length, 'command')}${failedCommands > 0 ? `, ${failedCommands} failed` : ''}`
-            : reads.length > 0
-              ? `Looked into ${reads.length <= 2 ? listOf(reads) : plural(reads.length, 'file')}`
-              : 'Replied';
+  const heading = summaryHeading({
+    names,
+    lastFailed: lastFailed ? lastCommand : undefined,
+    subagent: subagents[0],
+    commands: commands.length,
+    failedCommands,
+    reads,
+  });
 
   const did: string[] = [];
   if (files.size > 0) {
-    const added = [...files.values()].reduce((n, f) => n + f.added, 0);
-    const removed = [...files.values()].reduce((n, f) => n + f.removed, 0);
-    did.push(`edited ${plural(files.size, 'file')} (+${added} −${removed})`);
+    const count = files.size;
+    const added = String([...files.values()].reduce((n, f) => n + f.added, 0));
+    const removed = String([...files.values()].reduce((n, f) => n + f.removed, 0));
+    did.push(
+      format(
+        tn(
+          'edited {$count} file (+{$added} −{$removed})',
+          'edited {$count} files (+{$added} −{$removed})',
+          { count, added, removed },
+          { comment: 'added, removed: the lines added and removed' },
+        ),
+      ),
+    );
   }
-  if (reads.length > 0) did.push(`read ${plural(reads.length, 'file')}`);
-  if (searched > 0) did.push(`ran ${plural(searched, 'search', 'searches')}`);
-  if (commands.length > 0) did.push(`ran ${plural(commands.length, 'command')}`);
-  if (subagents.length > 0) did.push(`delegated to ${listOf(subagents.map(s => s.author.name))}`);
-  if (questions.length > 0) did.push(`asked ${plural(questions.length, 'question')}`);
-  const first = did.length > 0 ? `${did.join(', ').replace(/, ([^,]*)$/, ' and $1')}.` : '';
-  const outcome = lastFailed
-    ? `The last command, \`${shortCommand(lastCommand, 40)}\`, failed — it needs a look.`
-    : failed.length > 0
-      ? `${failed.length === 1 ? 'One step' : `${failed.length} steps`} failed on the way (\`${shortStep(failed[0]!)}\`)${commands.length > 0 ? '; the last command passed.' : '.'}`
-      : commands.length > 0
-        ? commands.length === 1
-          ? 'The command passed.'
-          : `All ${commands.length} commands passed.`
-        : '';
+  if (reads.length > 0) did.push(workCountPhrase('read', reads.length));
+  if (searched > 0) {
+    const count = searched;
+    did.push(format(tn('ran {$count} search', 'ran {$count} searches', { count })));
+  }
+  if (commands.length > 0) did.push(workCountPhrase('command', commands.length));
+  if (subagents.length > 0) {
+    const agents = listOf(subagents.map(s => s.author.name));
+    did.push(
+      format(
+        t({
+          comment: 'agents: the sub-agents\' names ("Explore and Plan")',
+        })`delegated to ${agents}`,
+      ),
+    );
+  }
+  if (questions.length > 0) {
+    const count = questions.length;
+    did.push(format(tn('asked {$count} question', 'asked {$count} questions', { count })));
+  }
+  // "read 2 files, ran 3 commands and asked 1 question.": the last part joined by "and".
+  const joined = did.join(', ');
+  const cut = /, ([^,]*)$/.exec(joined);
+  const done = cut ? joinAnd(joined.slice(0, cut.index), cut[1]!) : joined;
+  const first =
+    did.length > 0
+      ? format(
+          t({ comment: 'done: what the turn did ("read 2 files and ran 3 commands")' })`${done}.`,
+        )
+      : '';
+  const outcome = summaryOutcome({
+    lastFailed: lastFailed ? lastCommand : undefined,
+    failed,
+    commands: commands.length,
+  });
   const paragraph = [first.charAt(0).toUpperCase() + first.slice(1), outcome]
     .filter(Boolean)
     .join(' ');
@@ -351,7 +509,9 @@ function summarize(entries: readonly FeedItem[]): string {
     .filter(c => failedRows.includes(c) || passedRows.includes(c))
     .map(c => {
       const step = shortStep(c).replace(/\|/g, '\\|');
-      const result = callFailed(c) ? '**✕ failed**' : '✓ passed';
+      const result = callFailed(c)
+        ? `**✕ ${format(t({ ctx: "a step's result" })`failed`)}**`
+        : `✓ ${format(t({ ctx: "a step's result" })`passed`)}`;
       const time = workKindOf(c) === 'command' ? ` · ${seconds(c.durationMs)}` : '';
       return `| \`${step}\` | ${result}${time} |`;
     });
@@ -360,7 +520,9 @@ function summarize(entries: readonly FeedItem[]): string {
   const lines = [`### ${heading}`, '', paragraph, ''];
   if (rows.length >= 2)
     lines.push(
-      stepRows.length > 0 ? '| Step | Result |' : '| File | Change |',
+      stepRows.length > 0
+        ? `| ${format(t({ ctx: 'table column' })`Step`)} | ${format(t({ ctx: 'table column' })`Result`)} |`
+        : `| ${format(t({ ctx: 'table column' })`File`)} | ${format(t({ ctx: 'table column' })`Change`)} |`,
       '| --- | --: |',
       ...rows,
     );
@@ -396,15 +558,16 @@ export function executiveRows(items: readonly FeedItem[]): FeedItem[] {
     const visible = entries.filter(e => !(e.kind === 'hidden' && !e.marker));
     const last = agentRows[agentRows.length - 1]!;
     const markdown = summarize(visible);
+    const turnSummaryTitle = format(t`Turn summary`);
     const row: FeedItem = {
       ...last,
       id: `exec:${turn[0]!.id}`,
       kind: 'message',
       category: 'message',
       author: agentRows.find(r => r.author.role === 'agent')?.author ?? last.author,
-      title: 'Turn summary',
-      rawTitle: 'Turn summary',
-      verb: 'Turn summary',
+      title: turnSummaryTitle,
+      rawTitle: turnSummaryTitle,
+      verb: turnSummaryTitle,
       subject: '',
       detail: '',
       text: markdown,
@@ -418,7 +581,7 @@ export function executiveRows(items: readonly FeedItem[]): FeedItem[] {
       startMs: last.endMs || last.startMs,
       timeLabel: last.timeLabel,
       timeTitle: last.timeTitle,
-      rawEvents: turn.flatMap(t => t.rawEvents),
+      rawEvents: turn.flatMap(entry => entry.rawEvents),
       facts: [],
     };
     delete row.diff;
@@ -473,9 +636,9 @@ export function fromExchange(item: FeedItem): boolean {
 type AnyEvent = Record<string, unknown>;
 
 const timeOf = (e: AnyEvent): number => {
-  const t = e['timestamp'] ?? e['ts'];
-  if (typeof t === 'number') return t;
-  if (typeof t === 'string') return Date.parse(t) || 0;
+  const time = e['timestamp'] ?? e['ts'];
+  if (typeof time === 'number') return time;
+  if (typeof time === 'string') return Date.parse(time) || 0;
   return 0;
 };
 

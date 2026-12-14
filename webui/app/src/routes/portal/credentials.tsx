@@ -22,6 +22,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { CredentialsPageView } from '~/pages/credentials/CredentialsPageView';
 import { createCredentialsPageVM } from '~/pages/credentials/credentials-page-vm';
@@ -31,7 +32,7 @@ export default function PortalCredentialsPage() {
   const vm = createCredentialsPageVM(useCredentialsPageServices());
   return (
     <>
-      <Title>Credentials - Agent Harbor Portal</Title>
+      <Title>{format(t`Credentials - Agent Harbor Portal`)}</Title>
       <CredentialsPageView vm={vm} />
     </>
   );

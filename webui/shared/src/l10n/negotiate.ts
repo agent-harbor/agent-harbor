@@ -45,7 +45,8 @@ export function negotiate(requested: readonly string[], available: readonly stri
   const chain: string[] = [];
   for (const request of requested) {
     const script = likelyScript(request);
-    if (script === undefined && likelyScript(request.split('-')[0]) === undefined) continue;
+    if (script === undefined && likelyScript(request.split('-')[0] ?? request) === undefined)
+      continue;
     const matched = negotiateLanguages([request], [...available], { strategy: 'filtering' });
     for (const tag of matched) {
       if (likelyScript(tag) === script && !chain.includes(tag)) chain.push(tag);

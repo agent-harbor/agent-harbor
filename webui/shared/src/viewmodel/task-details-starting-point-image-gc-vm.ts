@@ -5,6 +5,13 @@
 
 import type { StartingPointImageGcStatusResponse } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
+/** The image-cleanup card title and detail label, shared with the starting-point event. */
+export function imageCleanupLabel(): string {
+  return format(t`Image cleanup`);
+}
+
 export interface TaskDetailsStartingPointImageGcVM {
   kind: 'starting-point-image-gc-status';
   title: string;
@@ -22,8 +29,17 @@ export interface TaskDetailsStartingPointImageGcVM {
 
 function groupLabels(status: StartingPointImageGcStatusResponse): string[] {
   return status.groups.map(group => {
-    const provider = group.provider?.trim() || 'missing provider';
-    return `${group.artifactKind}/${provider}: ${group.count}`;
+    const provider = group.provider?.trim() || format(t`missing provider`);
+    // The artifact kind and provider are machine names; the count is passed
+    // as text so it renders exactly as before (no digit grouping).
+    const artifactKind = group.artifactKind;
+    const count = String(group.count);
+    return format(
+      t({
+        comment:
+          'artifactKind: the image artifact kind (oci-image); provider: the cloud provider name; count: how many',
+      })`${artifactKind}/${provider}: ${count}`,
+    );
   });
 }
 
@@ -32,54 +48,69 @@ function stateFor(
 ): Pick<TaskDetailsStartingPointImageGcVM, 'stateLabel' | 'tone' | 'message'> {
   if (status.intentTracking.status === 'unavailable') {
     return {
-      stateLabel: 'intent state unavailable',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`intent state unavailable`),
       tone: 'error',
-      message: status.intentTracking.message ?? 'cloud image intent tracking unavailable',
+      message: status.intentTracking.message ?? format(t`cloud image intent tracking unavailable`),
     };
   }
   if (status.lastReconciliation.status === 'failed') {
     return {
-      stateLabel: 'reconcile failed',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`reconcile failed`),
       tone: 'error',
       message: status.lastReconciliation.message,
     };
   }
   if (status.lastReconciliation.status === 'unavailable') {
     return {
-      stateLabel: 'reconcile unavailable',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`reconcile unavailable`),
       tone: 'warning',
       message: status.lastReconciliation.message,
     };
   }
   if (status.missingProviderNativeReferenceCount > 0) {
+    const count = status.missingProviderNativeReferenceCount;
     return {
-      stateLabel: 'missing refs',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`missing refs`),
       tone: 'error',
-      message: `${status.missingProviderNativeReferenceCount} image artifact records are missing provider-native refs`,
+      // The English text has always used the plural for every count.
+      message: format(
+        tn(
+          '{$count} image artifact records are missing provider-native refs',
+          '{$count} image artifact records are missing provider-native refs',
+          { count },
+          { comment: 'count: image artifact records without their provider-native reference' },
+        ),
+      ),
     };
   }
   if (status.intentTracking.unfinishedCount > 0) {
+    const count = status.intentTracking.unfinishedCount;
     return {
-      stateLabel: 'pending intents',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`pending intents`),
       tone: 'warning',
-      message: `${status.intentTracking.unfinishedCount} unfinished cloud image intent${status.intentTracking.unfinishedCount === 1 ? '' : 's'}`,
+      message: format(
+        tn('{$count} unfinished cloud image intent', '{$count} unfinished cloud image intents', {
+          count,
+        }),
+      ),
     };
   }
   if (status.intentTracking.status === 'partial') {
     return {
-      stateLabel: 'partial intent state',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`partial intent state`),
       tone: 'warning',
-      message: status.intentTracking.message ?? 'some cloud image intents could not be decoded',
+      message:
+        status.intentTracking.message ?? format(t`some cloud image intents could not be decoded`),
     };
   }
   if (status.activeImageArtifactCount > 0) {
     return {
-      stateLabel: 'tracked',
+      stateLabel: format(t({ ctx: 'image cleanup state' })`tracked`),
       tone: 'success',
     };
   }
   return {
-    stateLabel: 'clear',
+    stateLabel: format(t({ ctx: 'image cleanup state' })`clear`),
     tone: 'success',
   };
 }
@@ -92,7 +123,7 @@ export function buildTaskDetailsStartingPointImageGcStatus(
   const state = stateFor(status);
   const vm: TaskDetailsStartingPointImageGcVM = {
     kind: 'starting-point-image-gc-status',
-    title: 'Image cleanup',
+    title: imageCleanupLabel(),
     stateLabel: state.stateLabel,
     tone: state.tone,
     activeImageArtifactCount: status.activeImageArtifactCount,

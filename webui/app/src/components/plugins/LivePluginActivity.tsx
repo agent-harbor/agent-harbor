@@ -19,6 +19,7 @@
  */
 
 import { createSignal, onCleanup, onMount, For, Show } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { tenantEventSourceInit, withTenantParam } from './tenant';
 
 const ACTIVITY_STATE_EVENT = 'plugin.activity.state';
@@ -74,7 +75,9 @@ export default function LivePluginActivity(props: LivePluginActivityProps) {
       data-plugin-activity-connected={connected() ? 'true' : 'false'}
     >
       <Show when={cards().length > 0}>
-        <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">Activity</h2>
+        <h2 class="text-[10px] font-bold uppercase tracking-wider text-muted">
+          {format(t`Activity`)}
+        </h2>
         <div class="flex flex-col gap-2" data-testid="plugin-activity-list">
           <For each={cards()}>
             {card => (
@@ -84,11 +87,13 @@ export default function LivePluginActivity(props: LivePluginActivityProps) {
                 data-plugin-activity-kind={card.kind}
                 data-plugin-activity-id={card.id}
               >
-                <p class="text-[11px] text-primary" data-testid="plugin-activity-title">
+                <p class="text-[11px] text-primary" data-testid="plugin-activity-title" dir="auto">
                   {card.title}
                 </p>
                 <Show when={card.body}>
-                  <p class="mt-0.5 text-[10px] text-muted">{card.body}</p>
+                  <p class="mt-0.5 text-[10px] text-muted" dir="auto">
+                    {card.body}
+                  </p>
                 </Show>
               </article>
             )}

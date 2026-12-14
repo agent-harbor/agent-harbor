@@ -5,6 +5,8 @@
 
 import { createEffect, createSignal, Show } from 'solid-js';
 
+import { format, t } from '../../../l10n';
+
 export type SaveStatusType = 'unsaved' | 'saving' | 'saved' | 'error';
 
 type SaveStatusProps = {
@@ -32,14 +34,29 @@ export const SaveStatus = (props: SaveStatusProps) => {
   const getStatusConfig = (status: SaveStatusType) => {
     switch (status) {
       case 'unsaved':
-        return { text: 'Unsaved', icon: '○', glyph: 'text-muted', word: 'text-secondary' };
+        return {
+          text: format(t({ ctx: 'save status' })`Unsaved`),
+          icon: '○',
+          glyph: 'text-muted',
+          word: 'text-secondary',
+        };
       case 'saving':
-        return { text: 'Saving…', icon: '⟳', glyph: 'text-status-warning', word: 'text-secondary' };
+        return {
+          text: format(t({ ctx: 'save status' })`Saving…`),
+          icon: '⟳',
+          glyph: 'text-status-warning',
+          word: 'text-secondary',
+        };
       case 'saved':
-        return { text: 'Saved', icon: '✓', glyph: 'text-status-success', word: 'text-secondary' };
+        return {
+          text: format(t({ ctx: 'save status' })`Saved`),
+          icon: '✓',
+          glyph: 'text-status-success',
+          word: 'text-secondary',
+        };
       case 'error':
         return {
-          text: 'Save failed',
+          text: format(t`Save failed`),
           icon: '✗',
           glyph: 'text-status-error-text',
           word: 'text-status-error-text',
@@ -48,6 +65,12 @@ export const SaveStatus = (props: SaveStatusProps) => {
   };
 
   const config = () => getStatusConfig(currentStatus());
+  const statusLabel = () => {
+    const status = config().text;
+    return format(
+      t({ comment: 'status: the save state word, e.g. Saved or Saving…' })`Save status: ${status}`,
+    );
+  };
 
   return (
     <div
@@ -55,7 +78,7 @@ export const SaveStatus = (props: SaveStatusProps) => {
       class={`inline-flex h-6 flex-none items-center gap-1 whitespace-nowrap px-1 font-manrope text-xs font-medium ${props.class || ''}`}
       aria-live="polite"
       aria-atomic="true"
-      aria-label={`Save status: ${config().text}`}
+      aria-label={statusLabel()}
       data-save-status={currentStatus()}
     >
       <span class={config().glyph} aria-hidden="true">
@@ -65,11 +88,11 @@ export const SaveStatus = (props: SaveStatusProps) => {
       <Show when={currentStatus() === 'error' && props.onRetry}>
         <button
           type="button"
-          class="ml-1 rounded px-0.5 font-semibold text-brand-primary underline underline-offset-2 hover:text-heading focus-ring"
+          class="ms-1 rounded px-0.5 font-semibold text-brand-primary underline underline-offset-2 hover:text-heading focus-ring"
           onClick={() => props.onRetry?.()}
           data-testid="save-status-retry"
         >
-          Retry
+          {format(t({ ctx: 'verb' })`Retry`)}
         </button>
       </Show>
     </div>

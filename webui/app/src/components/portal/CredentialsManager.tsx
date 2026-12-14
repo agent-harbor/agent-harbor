@@ -21,6 +21,7 @@
  */
 
 import { createSignal, For, Show } from 'solid-js';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type {
   CredentialHealthView,
   CredentialFactorView,
@@ -108,16 +109,16 @@ const ICON_PATHS: Record<string, string> = {
   key: 'M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777Zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4',
 };
 
-const FACTOR_KINDS: Array<{ value: string; label: string }> = [
-  { value: 'totp', label: 'Authenticator (TOTP)' },
-  { value: 'passkey', label: 'Passkey' },
-  { value: 'email', label: 'Email code' },
+const FACTOR_KINDS: Array<{ value: string; label: Msg }> = [
+  { value: 'totp', label: t`Authenticator (TOTP)` },
+  { value: 'passkey', label: t`Passkey` },
+  { value: 'email', label: t`Email code` },
 ];
 
-const AUTONOMY_LEVELS: Array<{ value: string; label: string }> = [
-  { value: 'stored-factors', label: 'Stored factors (autonomous)' },
-  { value: 'human-approve', label: 'Human approves each use' },
-  { value: 'human-always', label: 'Human always (never autonomous)' },
+const AUTONOMY_LEVELS: Array<{ value: string; label: Msg }> = [
+  { value: 'stored-factors', label: t`Stored factors (autonomous)` },
+  { value: 'human-approve', label: t`Human approves each use` },
+  { value: 'human-always', label: t`Human always (never autonomous)` },
 ];
 
 type Tab = 'status' | 'factors' | 'sessions';
@@ -142,7 +143,7 @@ function LimitsSummaryLink(props: { summary: CredentialLimitsSummary; credential
       class={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80 ${LIMIT_TONE_BADGE[model().availability.tone]}`}
       data-testid={`limits-summary-${props.credentialId}`}
       data-state={model().availability.state}
-      title="Open this account on the Account limits page"
+      title={format(t`Open this account on the Account limits page`)}
     >
       {model().availability.label}
       <Show when={model().worstWindow}>
@@ -167,7 +168,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
   const models = () => props.credentials.map(toCredentialRenderModel);
   const credById = (id: string) => props.credentials.find(c => c.id === id);
 
-  const tabButton = (id: Tab, label: string) => (
+  const tabButton = (id: Tab, label: Msg) => (
     <button
       type="button"
       role="tab"
@@ -176,7 +177,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       class="segmented-item"
       onClick={() => setTab(id)}
     >
-      {label}
+      {format(label)}
     </button>
   );
 
@@ -185,15 +186,17 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       {/* Header + tabs */}
       <div class="flex items-center justify-between">
         <div>
-          <h3 class="text-base font-semibold text-heading">Credentials &amp; Sessions</h3>
+          <h3 class="text-base font-semibold text-heading">{format(t`Credentials & Sessions`)}</h3>
           <p class="mt-0.5 text-xs text-muted">
-            Per-executor health, 2FA factors, and browser sessions for agent authentication.
+            {format(
+              t`Per-executor health, 2FA factors, and browser sessions for agent authentication.`,
+            )}
           </p>
         </div>
         <div class="segmented" role="tablist">
-          {tabButton('status', 'Status')}
-          {tabButton('factors', '2FA Factors')}
-          {tabButton('sessions', 'Browser Sessions')}
+          {tabButton('status', t`Status`)}
+          {tabButton('factors', t`2FA Factors`)}
+          {tabButton('sessions', t`Browser Sessions`)}
         </div>
       </div>
 
@@ -205,9 +208,9 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
             class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-12 text-center`}
             data-testid="credentials-empty"
           >
-            <p class="text-sm text-muted">No credentials stored</p>
+            <p class="text-sm text-muted">{format(t`No credentials stored`)}</p>
             <p class="mt-1 text-xs text-secondary">
-              Add an agent account to see its per-executor health here.
+              {format(t`Add an agent account to see its per-executor health here.`)}
             </p>
           </div>
         }
@@ -256,7 +259,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                           if (c) props.onVerify?.(c);
                         }}
                       >
-                        Verify
+                        {format(t`Verify`)}
                       </button>
                       <button
                         type="button"
@@ -267,7 +270,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                           if (c) props.onRefresh?.(c);
                         }}
                       >
-                        Refresh now
+                        {format(t`Refresh now`)}
                       </button>
                       <button
                         type="button"
@@ -278,7 +281,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                           if (c) props.onRotate?.(c);
                         }}
                       >
-                        Rotate
+                        {format(t`Rotate`)}
                       </button>
                       <button
                         type="button"
@@ -289,7 +292,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                           if (c) props.onShare?.(c);
                         }}
                       >
-                        Share
+                        {format(t({ ctx: 'verb' })`Share`)}
                       </button>
                       <button
                         type="button"
@@ -300,7 +303,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                           if (c) props.onDelete?.(c);
                         }}
                       >
-                        Delete
+                        {format(t`Delete`)}
                       </button>
                     </div>
                   </div>
@@ -312,7 +315,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       data-testid={`recommendation-${model.id}`}
                     >
                       <span class="text-secondary">
-                        <span class="font-medium text-heading">Recommended:</span>{' '}
+                        <span class="font-medium text-heading">{format(t`Recommended:`)}</span>{' '}
                         {model.recommendation.reason}
                       </span>
                     </div>
@@ -334,7 +337,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                           if (c) props.onUseReset?.(c);
                         }}
                       >
-                        Use reset
+                        {format(t`Use reset`)}
                       </button>
                     </div>
                   </Show>
@@ -343,23 +346,23 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                   <table class="w-full text-sm">
                     <thead>
                       <tr class="border-b border-bdr-subtle bg-surface-card/30">
-                        <th class="px-4 py-2 text-left text-xs font-medium uppercase tracking-wider text-muted">
-                          Executor
+                        <th class="px-4 py-2 text-start text-xs font-medium uppercase tracking-wider text-muted">
+                          {format(t`Executor`)}
                         </th>
-                        <th class="px-4 py-2 text-left text-xs font-medium uppercase tracking-wider text-muted">
-                          Urgency
+                        <th class="px-4 py-2 text-start text-xs font-medium uppercase tracking-wider text-muted">
+                          {format(t`Urgency`)}
                         </th>
-                        <th class="px-4 py-2 text-left text-xs font-medium uppercase tracking-wider text-muted">
-                          Health
+                        <th class="px-4 py-2 text-start text-xs font-medium uppercase tracking-wider text-muted">
+                          {format(t`Health`)}
                         </th>
-                        <th class="px-4 py-2 text-left text-xs font-medium uppercase tracking-wider text-muted">
-                          Expiry
+                        <th class="px-4 py-2 text-start text-xs font-medium uppercase tracking-wider text-muted">
+                          {format(t`Expiry`)}
                         </th>
-                        <th class="px-4 py-2 text-left text-xs font-medium uppercase tracking-wider text-muted">
-                          Last refresh
+                        <th class="px-4 py-2 text-start text-xs font-medium uppercase tracking-wider text-muted">
+                          {format(t`Last refresh`)}
                         </th>
-                        <th class="px-4 py-2 text-right text-xs font-medium uppercase tracking-wider text-muted">
-                          Actions
+                        <th class="px-4 py-2 text-end text-xs font-medium uppercase tracking-wider text-muted">
+                          {format(t`Actions`)}
                         </th>
                       </tr>
                     </thead>
@@ -380,7 +383,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                                 data-severity={entry.urgency.severity}
                               >
                                 <span
-                                  class={`mr-1.5 h-1.5 w-1.5 rounded-full ${SEVERITY_DOT[entry.urgency.severity]}`}
+                                  class={`me-1.5 h-1.5 w-1.5 rounded-full ${SEVERITY_DOT[entry.urgency.severity]}`}
                                 />
                                 {entry.urgency.label}
                               </span>
@@ -393,7 +396,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                               {entry.expiresLabel}
                             </td>
                             <td class="px-4 py-2.5 text-xs text-muted">{entry.lastRefreshLabel}</td>
-                            <td class="px-4 py-2.5 text-right">
+                            <td class="px-4 py-2.5 text-end">
                               <button
                                 type="button"
                                 class="btn btn-ghost btn-sm"
@@ -401,15 +404,13 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                                 onClick={() => {
                                   const c = credById(model.id);
                                   if (c)
-                                    props.onRefresh?.(
-                                      c,
-                                      entry.executor === 'Shared (fleet-wide)'
-                                        ? undefined
-                                        : entry.executor,
-                                    );
+                                    // The row's raw executor id, absent for the
+                                    // shared (fleet-wide) lineage: never its
+                                    // label, which is translated.
+                                    props.onRefresh?.(c, entry.executorId);
                                 }}
                               >
-                                Refresh
+                                {format(t({ ctx: 'verb' })`Refresh`)}
                               </button>
                             </td>
                           </tr>
@@ -427,7 +428,9 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
         <Show when={tab() === 'factors'}>
           <div class="space-y-4" data-testid="credentials-factors">
             <p class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-2 text-xs text-muted`}>
-              AH holds the factor material. A seed or one-time code is never displayed here.
+              {format(
+                t`AH holds the factor material. A seed or one-time code is never displayed here.`,
+              )}
             </p>
             <For each={props.credentials}>
               {credential => (
@@ -493,7 +496,7 @@ const FactorsCard = (props: FactorsCardProps) => {
       <div class="space-y-3 p-4">
         <Show
           when={props.factors.length > 0}
-          fallback={<p class="text-xs text-muted">No factors enrolled.</p>}
+          fallback={<p class="text-xs text-muted">{format(t`No factors enrolled.`)}</p>}
         >
           <ul class="space-y-1">
             <For each={props.factors.map(toFactorRenderModel)}>
@@ -504,14 +507,14 @@ const FactorsCard = (props: FactorsCardProps) => {
                 >
                   <span class="text-heading">
                     {factor.kindLabel}
-                    <span class="ml-2 text-xs text-muted">{factor.autonomy}</span>
+                    <span class="ms-2 text-xs text-muted">{factor.autonomy}</span>
                   </span>
                   <button
                     type="button"
                     class="btn btn-danger btn-sm"
                     onClick={() => props.onDelete(factor.id)}
                   >
-                    Remove
+                    {format(t`Remove`)}
                   </button>
                 </li>
               )}
@@ -528,25 +531,29 @@ const FactorsCard = (props: FactorsCardProps) => {
           }}
         >
           <label class="text-xs text-muted">
-            Factor
+            {format(t`Factor`)}
             <select
               class="mt-1 block rounded-lg border border-bdr-subtle bg-surface-page px-2 py-1 text-sm text-heading"
               data-testid={`enroll-kind-${props.credential.id}`}
               value={kind()}
               onChange={e => setKind(e.currentTarget.value)}
             >
-              <For each={FACTOR_KINDS}>{k => <option value={k.value}>{k.label}</option>}</For>
+              <For each={FACTOR_KINDS}>
+                {k => <option value={k.value}>{format(k.label)}</option>}
+              </For>
             </select>
           </label>
           <label class="text-xs text-muted">
-            Autonomy
+            {format(t`Autonomy`)}
             <select
               class="mt-1 block rounded-lg border border-bdr-subtle bg-surface-page px-2 py-1 text-sm text-heading"
               data-testid={`enroll-autonomy-${props.credential.id}`}
               value={autonomy()}
               onChange={e => setAutonomy(e.currentTarget.value)}
             >
-              <For each={AUTONOMY_LEVELS}>{a => <option value={a.value}>{a.label}</option>}</For>
+              <For each={AUTONOMY_LEVELS}>
+                {a => <option value={a.value}>{format(a.label)}</option>}
+              </For>
             </select>
           </label>
           <button
@@ -554,7 +561,7 @@ const FactorsCard = (props: FactorsCardProps) => {
             class="btn btn-primary"
             data-testid={`enroll-submit-${props.credential.id}`}
           >
-            Enroll factor
+            {format(t`Enroll factor`)}
           </button>
         </form>
       </div>
@@ -592,7 +599,7 @@ const SessionCard = (props: SessionCardProps) => {
             data-testid={`capture-session-${props.credential.id}`}
             onClick={() => props.onCapture()}
           >
-            Capture
+            {format(t({ ctx: 'verb' })`Capture`)}
           </button>
           <button
             type="button"
@@ -601,7 +608,7 @@ const SessionCard = (props: SessionCardProps) => {
             disabled={!props.session || !isSessionMigratable(props.session)}
             onClick={() => props.onMigrate()}
           >
-            Migrate
+            {format(t`Migrate`)}
           </button>
           <button
             type="button"
@@ -609,7 +616,7 @@ const SessionCard = (props: SessionCardProps) => {
             data-testid={`relogin-session-${props.credential.id}`}
             onClick={() => props.onReLogin()}
           >
-            Re-login
+            {format(t`Re-login`)}
           </button>
         </div>
       </div>
@@ -617,17 +624,17 @@ const SessionCard = (props: SessionCardProps) => {
       <div class="p-4 text-sm">
         <Show
           when={props.session}
-          fallback={<p class="text-xs text-muted">No browser session captured.</p>}
+          fallback={<p class="text-xs text-muted">{format(t`No browser session captured.`)}</p>}
         >
           {session => (
             <dl class="grid grid-cols-2 gap-2 text-xs">
-              <dt class="text-muted">Migratability</dt>
+              <dt class="text-muted">{format(t`Migratability`)}</dt>
               <dd class="text-heading" data-testid={`migratability-${props.credential.id}`}>
                 {migratabilityLabel(session().migratability)}
               </dd>
-              <dt class="text-muted">Origins</dt>
+              <dt class="text-muted">{format(t`Origins`)}</dt>
               <dd class="text-heading">{session().origins.join(', ') || '—'}</dd>
-              <dt class="text-muted">Cookies</dt>
+              <dt class="text-muted">{format(t`Cookies`)}</dt>
               <dd class="text-heading">{session().cookie_count}</dd>
             </dl>
           )}

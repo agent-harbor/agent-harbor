@@ -31,6 +31,8 @@ import type {
   OtelTestExportResponse,
 } from '../services/telemetry-health-client.js';
 
+import { format, t, tn } from '../l10n';
+
 /** How often the view re-reads the status document while it is visible. */
 export const TELEMETRY_HEALTH_POLL_MS = 5_000;
 
@@ -41,49 +43,65 @@ export const TEST_EXPORT_TIMEOUT_SECS = 15;
 // Labels and formatting
 // =============================================================================
 
-const COMPONENT_LABELS: Record<string, string> = {
-  'ah-server': 'Server',
-  'ah-recorder': 'Recorder',
-  'llm-api-proxy': 'LLM API proxy',
-  'ah-cli': 'CLI',
-  'ah-server-test-export': 'Server self-test',
-};
+// The label functions switch over the machine ids, so each label is formatted
+// in the current locale when it is read rather than once at module load.
 
 /** Human label for an exporting component; unknown components show their id. */
 export function componentLabel(component: string): string {
-  return COMPONENT_LABELS[component] ?? component;
+  switch (component) {
+    case 'ah-server':
+      return format(t({ ctx: 'telemetry component' })`Server`);
+    case 'ah-recorder':
+      return format(t({ ctx: 'telemetry component' })`Recorder`);
+    case 'llm-api-proxy':
+      return format(t({ ctx: 'telemetry component' })`LLM API proxy`);
+    case 'ah-cli':
+      return format(t({ ctx: 'telemetry component' })`CLI`);
+    case 'ah-server-test-export':
+      return format(t({ ctx: 'telemetry component' })`Server self-test`);
+    default:
+      return component;
+  }
 }
-
-const SIGNAL_LABELS: Record<OtelExportSignal, string> = {
-  spans: 'spans',
-  metrics: 'metric points',
-};
 
 /** Human label for an OpenTelemetry signal; unknown signals show their id. */
 export function signalLabel(signal: OtelExportSignal | string): string {
-  return SIGNAL_LABELS[signal as OtelExportSignal] ?? signal;
+  switch (signal) {
+    case 'spans':
+      return format(t({ ctx: 'OpenTelemetry signal' })`spans`);
+    case 'metrics':
+      return format(t({ ctx: 'OpenTelemetry signal' })`metric points`);
+    default:
+      return signal;
+  }
 }
-
-const REASON_LABELS: Record<OtelDropReason, string> = {
-  queue_full: 'queue full',
-  timeout: 'export timed out',
-  upstream_error: 'collector rejected or unreachable',
-};
 
 /** Human label for a drop reason; unknown reasons show their id. */
 export function dropReasonLabel(reason: OtelDropReason | string): string {
-  return REASON_LABELS[reason as OtelDropReason] ?? reason.replace(/_/g, ' ');
+  switch (reason) {
+    case 'queue_full':
+      return format(t({ ctx: 'telemetry drop reason' })`queue full`);
+    case 'timeout':
+      return format(t({ ctx: 'telemetry drop reason' })`export timed out`);
+    case 'upstream_error':
+      return format(t({ ctx: 'telemetry drop reason' })`collector rejected or unreachable`);
+    default:
+      return reason.replace(/_/g, ' ');
+  }
 }
-
-const STATE_LABELS: Record<OtelExporterState, string> = {
-  active: 'Active',
-  stale: 'Stale',
-  stopped: 'Stopped',
-};
 
 /** Human label for a process state; unknown states show their id. */
 export function exporterStateLabel(state: OtelExporterState | string): string {
-  return STATE_LABELS[state as OtelExporterState] ?? state;
+  switch (state) {
+    case 'active':
+      return format(t({ ctx: 'telemetry exporter state' })`Active`);
+    case 'stale':
+      return format(t({ ctx: 'telemetry exporter state' })`Stale`);
+    case 'stopped':
+      return format(t({ ctx: 'telemetry exporter state' })`Stopped`);
+    default:
+      return state;
+  }
 }
 
 /** A count with thousands separators (`12,345`); non-finite values show `—`. */
@@ -99,19 +117,52 @@ export function formatCount(value: number): string {
  */
 export function formatAge(thenMs: number, nowMs: number): string {
   const deltaS = Math.floor((nowMs - thenMs) / 1000);
-  if (!Number.isFinite(deltaS) || deltaS < 1) return 'just now';
-  if (deltaS < 60) return `${deltaS} s ago`;
+  if (!Number.isFinite(deltaS) || deltaS < 1) return format(t({ ctx: 'age' })`just now`);
+  if (deltaS < 60) {
+    return format(
+      t({ comment: 'An age; deltaS: whole seconds (1-59), abbreviated "s"' })`${deltaS} s ago`,
+    );
+  }
   const deltaMin = Math.floor(deltaS / 60);
-  if (deltaMin < 60) return `${deltaMin} min ago`;
+  if (deltaMin < 60) {
+    return format(
+      t({
+        comment: 'An age; deltaMin: whole minutes (1-59), abbreviated "min"',
+      })`${deltaMin} min ago`,
+    );
+  }
   const deltaH = Math.floor(deltaMin / 60);
-  if (deltaH < 48) return `${deltaH} h ago`;
-  return `${Math.floor(deltaH / 24)} d ago`;
+  if (deltaH < 48) {
+    return format(
+      t({ comment: 'An age; deltaH: whole hours (1-47), abbreviated "h"' })`${deltaH} h ago`,
+    );
+  }
+  // Pre-formatted, so a very old report keeps its ungrouped digits.
+  const days = String(Math.floor(deltaH / 24));
+  return format(
+    t({ comment: 'An age; days: whole days (2 or more), abbreviated "d"' })`${days} d ago`,
+  );
 }
 
 /** `"<label> (pid N)"`, plus `#instance` when a component runs several exporters. */
 export function processName(process: Pick<OtelExporterProcess, 'component' | 'pid' | 'instance'>) {
-  const instance = process.instance > 0 ? ` #${process.instance}` : '';
-  return `${componentLabel(process.component)} (pid ${process.pid}${instance})`;
+  const label = componentLabel(process.component);
+  // Strings, so a process id is never shown with digit grouping.
+  const pid = String(process.pid);
+  if (process.instance > 0) {
+    const instance = String(process.instance);
+    return format(
+      t({
+        comment:
+          'A telemetry exporter; label: its component name, pid: its process id, instance: its exporter number',
+      })`${label} (pid ${pid} #${instance})`,
+    );
+  }
+  return format(
+    t({
+      comment: 'A telemetry exporter; label: its component name, pid: its process id',
+    })`${label} (pid ${pid})`,
+  );
 }
 
 // =============================================================================
@@ -227,8 +278,16 @@ function processView(process: OtelExporterProcess, nowMs: number): ExporterProce
     drops: (process.dropped ?? []).filter(d => d.count > 0).map(dropRow),
     redactionsApplied: process.redactionsApplied,
     updatedAtUnixMs: process.updatedAtUnixMs,
-    lastReportText: `updated ${formatAge(process.updatedAtUnixMs, nowMs)}`,
+    lastReportText: lastReportText(process.updatedAtUnixMs, nowMs),
   };
+}
+
+/** "updated 4 s ago": the age of a process's last report. */
+function lastReportText(updatedAtUnixMs: number, nowMs: number): string {
+  const age = formatAge(updatedAtUnixMs, nowMs);
+  return format(
+    t({ comment: 'age: how long ago, such as "4 s ago" or "just now"' })`updated ${age}`,
+  );
 }
 
 /** A process dropped items if its counter or any breakdown entry says so. */
@@ -245,11 +304,17 @@ function deriveAlerts(
   const alerts: TelemetryAlert[] = [];
 
   if (configured.kind === 'configured' && configured.error !== null) {
+    // The error is the server's own text.
+    const error = configured.error;
     alerts.push({
       kind: 'config-error',
       severity: 'error',
       key: 'config-error',
-      message: `The configured export table cannot export: ${configured.error}`,
+      message: format(
+        t({
+          comment: "error: the server's explanation, in English",
+        })`The configured export table cannot export: ${error}`,
+      ),
       drops: [],
     });
   } else if (configured.kind === 'configured' && !configured.enabled) {
@@ -257,7 +322,7 @@ function deriveAlerts(
       kind: 'disabled',
       severity: 'info',
       key: 'disabled',
-      message: 'OpenTelemetry export is configured but disabled.',
+      message: format(t`OpenTelemetry export is configured but disabled.`),
       drops: [],
     });
   }
@@ -268,37 +333,61 @@ function deriveAlerts(
       process.droppedItems,
       process.drops.reduce((sum, d) => sum + d.count, 0),
     );
+    const name = process.name;
+    const count = Math.round(total);
     alerts.push({
       kind: 'dropped',
       severity: 'warning',
       key: `dropped:${process.key}`,
-      message: `${process.name} dropped ${formatCount(total)} ${total === 1 ? 'item' : 'items'}`,
+      message: format(
+        tn(
+          '{$name} dropped {$count} item',
+          '{$name} dropped {$count} items',
+          { count, name },
+          {
+            comment:
+              'name: a telemetry exporter such as "Recorder (pid 5150)", count: items it dropped',
+          },
+        ),
+      ),
       drops: process.drops,
     });
   }
   // The totals can count drops from processes no longer listed (they exited and
   // their row was retired); the operator still has to see that data was lost.
   if (dropping.length === 0 && totals.droppedItems > 0) {
+    const count = Math.round(totals.droppedItems);
     alerts.push({
       kind: 'dropped',
       severity: 'warning',
       key: 'dropped:totals',
-      message: `${formatCount(totals.droppedItems)} telemetry ${
-        totals.droppedItems === 1 ? 'item was' : 'items were'
-      } dropped`,
+      message: format(
+        tn(
+          '{$count} telemetry item was dropped',
+          '{$count} telemetry items were dropped',
+          { count },
+          {
+            comment: 'count: telemetry items lost across all exporters',
+          },
+        ),
+      ),
       drops: [],
     });
   }
 
   for (const process of processes.filter(p => p.isStale)) {
+    const name = process.name;
+    const age = formatAge(process.updatedAtUnixMs, nowMs);
     alerts.push({
       kind: 'stale',
       severity: 'warning',
       key: `stale:${process.key}`,
-      message: `${process.name} stopped reporting (last report ${formatAge(
-        process.updatedAtUnixMs,
-        nowMs,
-      )})`,
+      message: format(
+        t({
+          comment:
+            'name: a telemetry exporter such as "Recorder (pid 5150)", age: how long ago, such as "3 min ago"',
+        })`${name} stopped reporting (last report ${age})`,
+      ),
       drops: [],
     });
   }
@@ -396,39 +485,59 @@ export type TestExportState =
 export function describeTestExportResult(result: OtelTestExportResponse): TestExportResultView {
   const allSpans = result.exportedSpans >= result.expectedSpans;
   const error = typeof result.error === 'string' && result.error.length > 0 ? result.error : null;
+  // The counts are pre-formatted with formatCount, as before.
+  const exported = formatCount(result.exportedSpans);
+  const expected = formatCount(result.expectedSpans);
+  const spansText = format(
+    t({
+      comment: 'exported: spans exported, expected: spans the self-test sent',
+    })`${exported} of ${expected} spans exported`,
+  );
+  const dropped = formatCount(result.droppedItems);
+  let headline: string;
+  if (result.ok) headline = format(t`Test export succeeded`);
+  else if (error !== null) {
+    headline = format(
+      t({ comment: "error: the server's explanation, in English" })`Test export failed: ${error}`,
+    );
+  } else headline = format(t`Test export failed`);
   return {
     ok: result.ok,
-    headline: result.ok
-      ? 'Test export succeeded'
-      : `Test export failed${error !== null ? `: ${error}` : ''}`,
+    headline,
     checks: [
       {
         key: 'accepted',
-        label: result.accepted ? 'Collector accepted the export' : 'Collector did not accept',
+        label: result.accepted
+          ? format(t`Collector accepted the export`)
+          : format(t`Collector did not accept`),
         passed: result.accepted,
       },
       {
         key: 'spans',
-        label: `${formatCount(result.exportedSpans)} of ${formatCount(result.expectedSpans)} spans exported`,
+        label: spansText,
         passed: allSpans,
       },
       {
         key: 'canary',
         label: result.canaryReplaced
-          ? 'Secret shield replaced the canary secret'
-          : 'Canary secret was NOT replaced',
+          ? format(t`Secret shield replaced the canary secret`)
+          : format(t`Canary secret was NOT replaced`),
         passed: result.canaryReplaced,
       },
       {
         key: 'dropped',
         label:
           result.droppedItems > 0
-            ? `${formatCount(result.droppedItems)} items dropped`
-            : 'No items dropped',
+            ? format(
+                t({
+                  comment: 'dropped: telemetry items the self-test lost (more than zero)',
+                })`${dropped} items dropped`,
+              )
+            : format(t`No items dropped`),
         passed: result.droppedItems === 0,
       },
     ],
-    spansText: `${formatCount(result.exportedSpans)} of ${formatCount(result.expectedSpans)} spans exported`,
+    spansText,
     exportedMetricPoints: result.exportedMetricPoints,
     droppedItems: result.droppedItems,
     canaryRedactions: result.canaryRedactions,
@@ -480,9 +589,6 @@ function errorStatus(error: unknown): number | null {
   return typeof status === 'number' ? status : null;
 }
 
-const ADMIN_REQUIRED =
-  'OpenTelemetry export health is available to host administrators only. Ask a host administrator to check it.';
-
 /**
  * Maps a failure of the status read or the self-test to a readable message.
  *
@@ -495,28 +601,31 @@ export function describeTelemetryError(
 ): TelemetryErrorView {
   const status = errorStatus(error);
   const detail = serverDetail(error);
-  const withDetail = (fallback: string) => detail ?? fallback;
+  // The server's own explanation wins; the fallback is formatted only when used.
+  const withDetail = (fallback: () => string) => detail ?? fallback();
 
   switch (status) {
     case 401:
       return {
         status,
-        title: 'Signed out',
-        message: 'Sign in again to view telemetry health.',
+        title: format(t`Signed out`),
+        message: format(t`Sign in again to view telemetry health.`),
         retryable: false,
       };
     case 403:
       return {
         status,
-        title: 'Host administrator required',
-        message: ADMIN_REQUIRED,
+        title: format(t`Host administrator required`),
+        message: format(
+          t`OpenTelemetry export health is available to host administrators only. Ask a host administrator to check it.`,
+        ),
         retryable: false,
       };
     case 404:
       return {
         status,
-        title: 'Not available',
-        message: 'This server does not report OpenTelemetry export health.',
+        title: format(t({ ctx: 'telemetry health' })`Not available`),
+        message: format(t`This server does not report OpenTelemetry export health.`),
         retryable: false,
       };
     default:
@@ -528,24 +637,26 @@ export function describeTelemetryError(
       case 409:
         return {
           status,
-          title: 'Test export not possible right now',
-          message: withDetail(
-            'No [telemetry.otel] table is configured, or a test export is already running.',
+          title: format(t`Test export not possible right now`),
+          message: withDetail(() =>
+            format(
+              t`No [telemetry.otel] table is configured, or a test export is already running.`,
+            ),
           ),
           retryable: true,
         };
       case 422:
         return {
           status,
-          title: 'The configured table cannot export',
-          message: withDetail('The [telemetry.otel] table is not valid.'),
+          title: format(t`The configured table cannot export`),
+          message: withDetail(() => format(t`The [telemetry.otel] table is not valid.`)),
           retryable: true,
         };
       case 400:
         return {
           status,
-          title: 'Invalid test export request',
-          message: withDetail('The server rejected the request.'),
+          title: format(t`Invalid test export request`),
+          message: withDetail(() => format(t`The server rejected the request.`)),
           retryable: true,
         };
       default:
@@ -556,15 +667,15 @@ export function describeTelemetryError(
   if (status === null) {
     return {
       status,
-      title: 'Server unreachable',
-      message: withDetail('The request did not reach the server.'),
+      title: format(t`Server unreachable`),
+      message: withDetail(() => format(t`The request did not reach the server.`)),
       retryable: true,
     };
   }
   return {
     status,
-    title: `Request failed (HTTP ${status})`,
-    message: withDetail('The server could not complete the request.'),
+    title: format(t({ comment: 'status: an HTTP status code' })`Request failed (HTTP ${status})`),
+    message: withDetail(() => format(t`The server could not complete the request.`)),
     retryable: true,
   };
 }

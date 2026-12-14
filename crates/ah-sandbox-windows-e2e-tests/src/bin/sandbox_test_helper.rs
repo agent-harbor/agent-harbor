@@ -153,6 +153,15 @@ fn main() {
             cmd_check_access(&args[2])
         }
         "token-info" => cmd_token_info(),
+        "probe" => {
+            if args.len() < 4 {
+                eprintln!(
+                    "usage: sandbox_test_helper probe <read|write|list|set-dacl|child-read> <path>"
+                );
+                std::process::exit(1);
+            }
+            cmd_probe(&args[2], &args[3])
+        }
         "traverse-dotdot" => {
             if args.len() < 3 {
                 eprintln!("usage: sandbox_test_helper traverse-dotdot <base_path>");
@@ -833,6 +842,402 @@ fn cmd_check_access(path: &str) -> Result<(), String> {
             std::process::exit(1);
         }
     }
+}
+
+// ── State-hiding probe ───────────────────────────────────────────────────────
+
+/// Exit code of `probe` when the operation succeeded.
+const PROBE_ALLOWED: i32 = 0;
+/// Exit code of `probe` when the system refused it for lack of access.
+const PROBE_DENIED: i32 = 3;
+/// Exit code of `probe` for any other failure (the test treats it as an
+/// error, never as a denial).
+const PROBE_ERROR: i32 = 4;
+
+/// One filesystem operation on `path`, for the state-hiding tests
+/// (`state_hiding_tests.rs`): exits [`PROBE_ALLOWED`], [`PROBE_DENIED`] (the
+/// OS said access denied) or [`PROBE_ERROR`], printing the outcome.
+///
+/// - `read`: open and read the file.
+/// - `write`: open the file for appending and append a byte (creating it).
+/// - `list`: list the directory.
+/// - `set-dacl`: open with `WRITE_DAC`, what rewriting the permissions needs.
+/// - `child-read`: run `probe read <path>` in a child process (which inherits
+///   this process's token) and exit with its code.
+/// - `rename`: rename the path to `<path>.moved` (through its parent).
+/// - `delete`: delete the file, or the directory and its contents.
+/// - `mkdir`: create the directory.
+/// - `open-process`: open the process whose id is `<path>` (or `self`) to read
+///   its memory; `open-process-dac`: open it to change its permissions;
+///   `open-thread-ctx`: open its first thread to set the thread's context.
+/// - `has-privilege`: whether this process's token holds the privilege named
+///   `<path>` (denied when it does not).
+/// - `pid-sleep`: write this process's id to the file and sleep 30 seconds.
+fn cmd_probe(op: &str, path: &str) -> Result<(), String> {
+    let outcome: std::io::Result<()> = match op {
+        "read" => std::fs::read(path).map(|_| ()),
+        "write" => {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(b"x"))
+        }
+        "list" => std::fs::read_dir(path).map(|_| ()),
+        "set-dacl" => open_for_write_dac(path),
+        "rename" => std::fs::rename(path, format!("{path}.moved")),
+        "delete" => {
+            if std::path::Path::new(path).is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+        }
+        "mkdir" => std::fs::create_dir(path),
+        "open-process" => open_process_with(path, 0x0010), // PROCESS_VM_READ
+        "open-process-dac" => open_process_with(path, 0x0004_0000), // WRITE_DAC
+        "open-thread-ctx" => open_first_thread_with(path, 0x0010), // THREAD_SET_CONTEXT
+        "has-privilege" => has_privilege(path),
+        "filter-read" => filter_own_token_and_read(path),
+        "open-token" => open_process_token(path),
+        "pid-sleep" => std::fs::write(path, std::process::id().to_string())
+            .map(|()| std::thread::sleep(std::time::Duration::from_secs(30))),
+        "child-read" => {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let status = std::process::Command::new(exe)
+                .args(["probe", "read", path])
+                .status()
+                .map_err(|e| format!("spawn child: {e}"))?;
+            std::process::exit(status.code().unwrap_or(PROBE_ERROR));
+        }
+        other => return Err(format!("unknown probe {other}")),
+    };
+    match outcome {
+        Ok(()) => {
+            println!("PROBE:ALLOWED:{op}:{path}");
+            std::process::exit(PROBE_ALLOWED);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            println!("PROBE:DENIED:{op}:{path}: {e}");
+            std::process::exit(PROBE_DENIED);
+        }
+        Err(e) => {
+            println!("PROBE:ERROR:{op}:{path}: {e}");
+            std::process::exit(PROBE_ERROR);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_for_write_dac(path: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
+    };
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(handle) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_for_write_dac(_path: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("set-dacl is Windows-only"))
+}
+
+/// The process id `<arg>` names: a number, or `self` for this process.
+#[cfg(windows)]
+fn pid_of(arg: &str) -> std::io::Result<u32> {
+    if arg == "self" {
+        return Ok(std::process::id());
+    }
+    arg.parse().map_err(std::io::Error::other)
+}
+
+#[cfg(windows)]
+fn open_process_with(pid: &str, access: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    let pid = pid_of(pid)?;
+    // SAFETY: opening a process by id; the handle is closed below.
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(handle) };
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_process_with(_pid: &str, _access: u32) -> std::io::Result<()> {
+    Err(std::io::Error::other("open-process is Windows-only"))
+}
+
+/// Open the process `pid` with `PROCESS_QUERY_LIMITED_INFORMATION` and its
+/// token with `TOKEN_DUPLICATE`.
+#[cfg(windows)]
+fn open_process_token(pid: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken};
+    let pid = pid_of(pid)?;
+    // SAFETY: opening a process by id; the handle is closed below.
+    let process = unsafe { OpenProcess(0x1000, 0, pid) };
+    if process.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `process` is valid; the handles are closed below.
+    let ok = unsafe { OpenProcessToken(process, 0x0002, &mut token) };
+    let result = if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: handles this function opened.
+    unsafe {
+        if !token.is_null() {
+            CloseHandle(token);
+        }
+        CloseHandle(process);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn open_process_token(_pid: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("open-token is Windows-only"))
+}
+
+/// Open the first thread of the process `pid` with `access`.
+#[cfg(windows)]
+fn open_first_thread_with(pid: &str, access: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::OpenThread;
+    let pid = pid_of(pid)?;
+    // SAFETY: a snapshot of every thread; closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: zero is a valid THREADENTRY32 once its size is set.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `entry.dwSize` is set as the API requires.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    let mut result = Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no thread",
+    ));
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: opening a thread by id; the handle is closed below.
+            let thread = unsafe { OpenThread(access, 0, entry.th32ThreadID) };
+            result = if thread.is_null() {
+                Err(std::io::Error::last_os_error())
+            } else {
+                // SAFETY: a handle this function opened.
+                unsafe { CloseHandle(thread) };
+                Ok(())
+            };
+            break;
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the snapshot handle opened above.
+    unsafe { CloseHandle(snapshot) };
+    result
+}
+
+#[cfg(not(windows))]
+fn open_first_thread_with(_pid: &str, _access: u32) -> std::io::Result<()> {
+    Err(std::io::Error::other("open-thread is Windows-only"))
+}
+
+/// `Ok` when this process's token holds the privilege `name`, a
+/// permission-denied error when it does not.
+#[cfg(windows)]
+fn has_privilege(name: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, TOKEN_PRIVILEGES,
+        TOKEN_QUERY, TokenPrivileges,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    // SAFETY: this process's own token, for querying.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut needed = 0u32;
+    // SAFETY: a size query.
+    unsafe { GetTokenInformation(token, TokenPrivileges, std::ptr::null_mut(), 0, &mut needed) };
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+    // SAFETY: `buffer` holds `needed` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the buffer holds a TOKEN_PRIVILEGES.
+    let privileges = unsafe { &*(buffer.as_ptr() as *const TOKEN_PRIVILEGES) };
+    // SAFETY: `PrivilegeCount` entries follow the header.
+    let list: &[LUID_AND_ATTRIBUTES] = unsafe {
+        std::slice::from_raw_parts(
+            privileges.Privileges.as_ptr(),
+            privileges.PrivilegeCount as usize,
+        )
+    };
+    for entry in list {
+        let mut text = [0u16; 128];
+        let mut len = text.len() as u32;
+        // SAFETY: `text` holds `len` characters.
+        if unsafe {
+            LookupPrivilegeNameW(std::ptr::null(), &entry.Luid, text.as_mut_ptr(), &mut len)
+        } != 0
+            && String::from_utf16_lossy(&text[..len as usize]) == name
+        {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+}
+
+/// Restrict this process's own token to its user SID alone (for a token
+/// that is already restricted, `CreateRestrictedToken` intersects the
+/// restricting SIDs, so any other restricting SID is dropped), impersonate
+/// the result, and read `path`.
+#[cfg(windows)]
+fn filter_own_token_and_read(path: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, DuplicateTokenEx, GetTokenInformation, RevertToSelf,
+        SID_AND_ATTRIBUTES, SecurityImpersonation, TOKEN_USER, TokenImpersonation, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, SetThreadToken,
+    };
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_IMPERSONATE: u32 = 0x0004;
+    const TOKEN_QUERY: u32 = 0x0008;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: this process's own token.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut needed = 0u32;
+    // SAFETY: a size query.
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(1)];
+    // SAFETY: `buffer` holds `needed` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the buffer holds a TOKEN_USER.
+    let user = unsafe { (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let only_user = [SID_AND_ATTRIBUTES {
+        Sid: user,
+        Attributes: 0,
+    }];
+    let mut filtered: HANDLE = std::ptr::null_mut();
+    // SAFETY: `token` is valid; `only_user` lives for the call.
+    if unsafe {
+        CreateRestrictedToken(
+            token,
+            0,
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            1,
+            only_user.as_ptr(),
+            &mut filtered,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut impersonation: HANDLE = std::ptr::null_mut();
+    // SAFETY: `filtered` is a valid primary token.
+    if unsafe {
+        DuplicateTokenEx(
+            filtered,
+            TOKEN_IMPERSONATE | TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut impersonation,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: impersonate on this thread only, reverted below.
+    if unsafe { SetThreadToken(std::ptr::null(), impersonation) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = std::fs::read(path).map(|_| ());
+    // SAFETY: as above; the handles are this function's.
+    unsafe {
+        RevertToSelf();
+        CloseHandle(impersonation);
+        CloseHandle(filtered);
+        CloseHandle(token);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn filter_own_token_and_read(_path: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("filter-read is Windows-only"))
+}
+
+#[cfg(not(windows))]
+fn has_privilege(_name: &str) -> std::io::Result<()> {
+    Err(std::io::Error::other("has-privilege is Windows-only"))
 }
 
 // ── CPU and I/O test commands ────────────────────────────────────────────────

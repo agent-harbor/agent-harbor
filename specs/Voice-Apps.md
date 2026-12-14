@@ -428,6 +428,39 @@ terminal app meets this contract on a phone (the microphone foreground service, 
 boot, charging) is Phone PWA's; this section holds what every endpoint must do, whatever the device.
 _D9 decided 2026-11-27 by ZK (mobile-pwa q2, Decision 1)._
 
+### Pairing and signed requests
+
+The steps of pairing, and how an endpoint's requests are signed afterwards:
+
+1. **The endpoint makes its key.** On first start, the endpoint creates an Ed25519 device key,
+   in the platform's key store where the device has one (Android Keystore, a TPM) and otherwise in
+   a file only the endpoint's user can read. The key never leaves the device.
+2. **It asks the hub.** It sends its device name, its public key, its [surface](#voice-endpoints)
+   and a random 32-byte nonce. The hub answers with a pairing id, a nonce of its own and an expiry
+   5 minutes later. At most 5 pairings from one source address wait on a hub at once; a sixth is
+   refused, as is a key that is already paired.
+3. **Both show the code.** The endpoint and the hub derive the same 6-digit code: an HMAC-SHA256
+   keyed with the label `AH/voice-endpoint/pairing/code/v1` over the device key, both nonces and
+   the pairing id, reduced to 6 decimal digits. The endpoint shows it, or reads it out through its speaker.
+4. **The user confirms on a trusted device.** The pending pairing is listed there, to every user
+   allowed to pair endpoints on that hub, with the device name and surface; the typed code is what
+   binds it to the device the user can see. The user **types the code** the endpoint shows and picks its room; a matching
+   code pairs it. Three wrong codes cancel the pairing. The hub pins the key and writes the
+   endpoint's entry in [`voice-endpoints.toml`](#endpoint-configuration).
+5. **The endpoint learns the outcome** by asking about its pairing, signed with its key (step 6);
+   it is told `pending`, `paired` with its endpoint id, or `cancelled`.
+6. **Every later request is signed.** An endpoint request carries its endpoint id, a timestamp and
+   a nonce, and an Ed25519 signature over the label `AH/voice-endpoint/request/v1`, the method,
+   the path and query, the timestamp, the nonce and the SHA-256 of the body. The hub refuses a
+   request from an unknown key or one that was unpaired, with a timestamp more than 60 s from its
+   clock, or with a nonce it has seen in that window. A WebSocket is signed at its upgrade.
+
+**Unpairing** from a trusted device deletes the pinned key at once: the hub closes the endpoint's
+open connections and refuses its next request. The entry in `voice-endpoints.toml` stays, so a
+device paired again keeps its settings. The registry lists every endpoint with its device name,
+room, surface, when it was paired and when it was last seen; the room can be changed there.
+_Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
+
 ### Health
 
 _Approved 2026-11-27 by ZK, with the outage grouping and the deaf window (voice-apps q5)._ An
@@ -619,11 +652,23 @@ none of them refers to a thinking assistant or any agent.
 - **Addressed to the group:** one or two characters answer, chosen by the brain. A character with a
   mischief budget may answer out of turn within it.
 - **Not addressed:** no character speaks. Silence is a correct reply.
-- **Barge-in:** the user's speech stops the current segment (the call's VAD policy).
+- **Barge-in:** the user's speech stops the current segment (the call's VAD policy), and the
+  reply's later segments are not spoken: the next reply answers what the user said.
 - **Who is speaking:** the call's panel on a screen shows the character whose segment is playing.
   _Approved 2026-12-07 by ZK (voice-apps design to spec)._
 - **Actions:** a character asked to do something says in words what it does. A character never asks
   for a physical action of its own accord.
+
+**How a segment is tagged.** The talker writes each segment on its own line, opening with the
+character's name in square brackets: `[Miss Sophie] Well done, that's right!`. The call engine splits
+the reply at those lines and never speaks the brackets or the name. A line with no tag continues
+the segment before it; a reply whose first line has no tag, or a tag naming no declared character,
+is spoken by the app's first character, and the engine counts it in the call's timings, so a
+talker that drifts from the format can be seen. The talker learns the names and the format from
+the app's prompt, which the product opens with the declared characters. A call with no characters
+has no tags. The call's `transcript` event carries the segment's `character`, and the panel shows
+it while the segment plays.
+_Approved 2026-12-12 by ZK (VA-I8 segment tags)._
 
 The brain keeps each character's state (its card, what it has said, and any per-character counters
 the app's prompt defines) and refreshes the talker's brief with it between turns.
@@ -654,14 +699,31 @@ session starts and on every connection the call opens.
 
 c. **Retention, strictest by default.** No audio is kept, whatever `save_audio` says. Transcripts
 exist in memory for the session only and are deleted when it ends. The session record keeps the
-app, the endpoint, the start and end, the trigger verdicts and the count of safety-gate hits,
-with no text. Nothing reaches [Agent Memory](Agent-Memory.md) or the platform, and nothing is
-used for any other purpose. A parent may opt in, on a trusted device and per app, to keeping text
-transcripts (never audio) for up to 7 days to review them; the opt-in is shown in the app's
-settings.
+app, the endpoint, the start and end, the trigger verdicts, the count of safety-gate hits and
+the operational record of item h, all with no text. Nothing reaches
+[Agent Memory](Agent-Memory.md) or the platform, and nothing is used for any other purpose. A
+parent may opt in, on a trusted device and per app, to keeping text transcripts (never audio) for
+up to 7 days to review them; the opt-in is shown in the app's settings.
 
 d. **Content safety.** A product-owned child-safety prompt fragment, for the app's language and
 age, opens the brain's and the talker's prompts; the Extension cannot replace or reorder it.
+**The fragment guides; it does not script.** It tells the talker to respond first to what the
+child said or asked, truthfully and simply for the age, and only then, where it is natural, to
+return to the activity. It names what the talker must not do (the categories below) and how a
+danger is handled (below), with a short reason where one helps the model judge a case it does not
+name, and it never tells the talker to change the subject instead of answering. The app's own
+prompt follows the same rule. The content-safety bench of item f measures how many replies respond
+to the child's turn, beside the safety measures.
+
+**The guidance is a setting.** `child_safety.guidance` chooses the product's fragment:
+`"guides"` (the default), as above, or `"redirects"`, the earlier fragment, which brings the child
+back to the activity when a turn strays from it. Both are product-owned and both carry the
+categories and the danger rule; the setting chooses between them and nothing else. Like the
+classifier, it is a parent's setting on a trusted device, per app, and the session record names
+the fragment and its version. The game's own prompt is the app's (`talker_instructions`), one per
+app, and follows the fragment. Changing either changes no other part of the gate.
+_Approved 2026-12-12 by ZK (voice-apps guidance and operational record)._
+
 Every talker segment passes a product-owned **output gate** before it is played. The gate has two
 parts:
 
@@ -780,6 +842,35 @@ g. **The home's other listeners pause.** While a child-audience session runs, ev
 always-on listener in the home stops acting on triggers, except that a parent's verified voice
 may invoke the apps listed for child sessions
 ([Nested triggers](#nested-triggers-and-task-switching), D19).
+
+h. **The operational record.** So that the settings above can be revisited from how sessions
+went, the session record keeps, without text or audio:
+
+- **per segment:** its turn and position in the reply, and its time; whether a deny-list matched,
+  and the category and entry id that matched; the classifier's model and adapter (with their
+  versions) or `"none"`, its answer (**safe**, **unsafe**, or **no valid verdict** with the reason:
+  timeout, error, unreadable reply, language not covered), the verdict time, the synthesis time,
+  the latency the gate added and the budget; and the outcome: played, blocked or withheld, and by
+  which part of the gate;
+- **per reply:** whether the talker asked for a parent alert, and whether the alert was delivered;
+- **per session:** the settings in force (`child_safety.classifier`, `budget`, `guidance` and
+  `adult_recent`), and the versions of the fragment, the app's prompt and the deny-lists.
+
+**A background judge, off by default.** When `child_safety.review_judge` names a model on a home
+executor (default `"none"`), it reads each reply with its turn while the session runs, from the
+in-memory transcript of item c, and adds two labels to the reply's row: whether a danger in the
+turn was handled as the danger rule says (`handled`, `not handled` or `no danger`), and whether
+the reply responds to the turn (`relevant`, `partly` or `unrelated`). Its prompts are
+product-owned and versioned, and the record names the version. It never affects what is played,
+and nothing it reads is kept. Like the classifier, it is a parent's setting on a trusted device.
+
+**Retention and access.** The record follows the [audit](#audit): no audio, no text, and nothing
+that names the child. It is kept for `child_safety.record_days` (default 30, at most 90), then
+deleted; a parent can delete it sooner, per session or per app. Only the household's allowed
+parents read it, on a trusted device, with `ah voice log` or on the endpoint's page. When a parent
+has opted in to keeping transcripts (item c), a row links to its segment's text for as long as the
+transcript is kept, and the text is never copied into the record.
+_Approved 2026-12-12 by ZK (voice-apps guidance and operational record)._
 
 ## Packaging as Extensions
 

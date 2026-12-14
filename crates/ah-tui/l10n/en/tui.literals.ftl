@@ -8,7 +8,7 @@ t-00cgepwm8t98s = next {$time}
 t-02yzhqrghb26d = no session
 
 # count: lines
-# at: src/view/dashboard_view.rs:1783
+# at: src/view/dashboard_view.rs:1784
 t-03h0n78n646ad =
     { $lines ->
         [one] {$lines} line above
@@ -18,24 +18,37 @@ t-03h0n78n646ad =
 # at: src/llm_traffic/render.rs:456
 t-04cxhd7m03vv0 = capture stopped at {$max} bytes
 
-# at: src/view/agent_session_view.rs:1496
-t-07rr1g9rrzd62 = / Next  ?  Prev  Enter Select  Esc Cancel
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1132
+t-04wt6f2r993wc = add
 
-# at: src/view/dialogs.rs:724
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1128
+t-089gg9wz2dfrh = expand
+
+# at: src/view/dialogs.rs:733
 t-08stkvsaq51mj = Path to mcp-config.json file
+
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:706
+t-0a41tpnbzz4yb = Launch in horizontal split
 
 # at: src/llm_traffic/app.rs:64
 t-0aft8248c9sa7 = Terminal
 
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1133
+t-0ahxtmfvnaw0p = role
+
 # ctx: button
-# at: src/view/dialogs.rs:1378
+# at: src/view/dialogs.rs:1419
 t-0ben1stc7x8aa = No
 
 # comment: time is a clock time or date.
 # at: src/account_limits/view_model.rs:268
 t-0ca9n2sjp0pvt = the fleet copy, as of {$time}, is too old to show
 
-# at: src/view/launch_options_modal.rs:456
+# at: src/view/launch_options_modal.rs:466
 t-0cj5kv4j8p2fn = Notifications
 
 # comment: Inside a sentence: the hub named name.
@@ -49,7 +62,7 @@ t-0dvvmcj9g358r = non-inference traffic: shown
 t-0en748se4dzre = Tools ({$count})
 
 # ctx: arena outcome
-# at: src/view/dashboard_view.rs:1541
+# at: src/view/dashboard_view.rs:1542
 t-0f6cj2rjazk4q = Winner
 
 # at: src/llm_traffic/render.rs:386
@@ -59,13 +72,6 @@ t-0hr2v9gx5sgq8 = timeline
 # at: src/view_model/plan_modal.rs:126
 t-0k6s0k72tx2fm = auto
 
-# at: src/view/dialogs.rs:2223
-t-0k8j6egpcs209 = Press ? or Esc to close
-
-# at: src/view/dialogs.rs:1247
-# at: src/view/dialogs.rs:966
-t-0ktx54x8dtacn = Scope:
-
 # at: src/account_limits/view_model.rs:581
 t-0ms4cn1t1k493 = share not stated
 
@@ -73,8 +79,12 @@ t-0ms4cn1t1k493 = share not stated
 # at: src/account_limits/view_model.rs:780
 t-0nw34y5phz4dp = last success {$ago} ago
 
-# at: src/view/dialogs.rs:2083
+# at: src/view/dialogs.rs:2136
 t-0pkhpv1x7khzh = Context breakdown and files
+
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:723
+t-0pn08bzyty2q3 = Launch in horizontal split and focus
 
 # ctx: plan phase
 # at: src/view_model/plan_modal.rs:492
@@ -98,16 +108,11 @@ t-12byca5fmcq31 = showing this device's own readings only ({$fleet})
 # at: src/account_limits/view_model.rs:321
 t-12gdpxeqyrxwz = Fleet view from this hub · connecting
 
-# ctx: dialog title
-# at: src/view/dialogs.rs:128
-# at: src/view/dialogs.rs:130
-t-12pygz0wf1zsj = Settings
-
 # ctx: settings tab
 # at: src/view_model/settings_dialog.rs:139
 t-12ys2r7ex3pgy = Keyboard Shortcuts
 
-# at: src/view/agent_session_view.rs:1590
+# at: src/view/agent_session_view.rs:1602
 t-139r8vyamngap = Referenced Guides
 
 # ctx: user input card title
@@ -125,13 +130,20 @@ t-16bc66ptztm0a = Fleet view from hub {$name} · connecting
 t-196nwp077q5vs = no timeline link for this exchange
 
 # ctx: task card action
-# at: src/view/dashboard_view.rs:993
+# at: src/view/dashboard_view.rs:994
 t-1a1y07jqg3f9g = Info
 
+# ctx: search hint
+# at: src/view/agent_session_view.rs:1507
+t-1a51bpk5nhyjv = Cancel
+
 # ctx: configuration scope
-# at: src/view/dialogs.rs:1397
 # at: src/view_model/settings_dialog.rs:66
 t-1a5ncf6c4rhy1 = Project
+
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:703
+t-1asxbw45pdsdc = Launch in split view
 
 # ctx: settings tab
 # at: src/view_model/settings_dialog.rs:138
@@ -151,17 +163,17 @@ t-1b9exzgwc1tjh =
 t-1hqyrv685f3kv = {$hub} does not serve account limits
 
 # ctx: draft save state
-# at: src/view/dashboard_view.rs:2009
+# at: src/view/dashboard_view.rs:2010
 t-1j45bdx21j69d = Error
 
-# at: src/view/dialogs.rs:2008
+# at: src/view/dialogs.rs:2061
 t-1jvg8a26ybnfw = Regex mode
 
 # at: src/llm_traffic/render.rs:361
 t-1kmj9mzywdatw = account
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1116
+# at: src/view/dashboard_view.rs:1117
 t-1kvqnc2rk6yem = Running
 
 # comment: order is the sort order's name.
@@ -169,11 +181,8 @@ t-1kvqnc2rk6yem = Running
 t-1m2n26djq8xpk = Sort: {$order}
 
 # ctx: key hint
-# at: src/view/dialogs.rs:1856
+# at: src/view/dialogs.rs:1909
 t-1mecwp79crvnn = Cancel
-
-# at: src/view/launch_options_modal.rs:349
-t-1npab3hsjwf5t = Non-Interactive
 
 # comment: hub is the hub's name with its article (Hub ci, The hub).
 # at: src/account_limits/view_model.rs:244
@@ -190,28 +199,36 @@ t-1tx9qer89hvhb = {$hub} unreachable
 # at: src/llm_traffic/render.rs:374
 t-1vvfq5qczv08f = in {$input} · out {$output} · cache read {$cache_read} · cache write {$cache_write} · reasoning {$reasoning}
 
-# at: src/view/dialogs.rs:1911
+# ctx: search hint
+# at: src/view/agent_session_view.rs:1506
+t-1wmgtrwrg6ehc = Select
+
+# at: src/view/dialogs.rs:1964
 t-1wyfm7gea4wc2 = Go to Line
 
-# at: src/view/dialogs.rs:594
+# at: src/view/dialogs.rs:603
 t-1xspvp0crnr65 = FS Snapshots Provider
 
 # ctx: key hint: change the instance count
-# at: src/view/dialogs.rs:1847
+# at: src/view/dialogs.rs:1900
 t-1yajzp434n52r = Count
 
 # at: src/account_limits/view_model.rs:267
 t-1yvpyrz96rcwv = this device has no fleet copy
 
-# at: src/view/launch_options_modal.rs:231
+# at: src/view/launch_options_modal.rs:232
 t-1zhe2y3k3k2t1 = Sandbox & Environment
 
 # ctx: task filter
-# at: src/view/dashboard_view.rs:1837
+# at: src/view/dashboard_view.rs:1838
 t-208ace0y32xr7 = status: all
 
-# at: src/view/dialogs.rs:1627
+# at: src/view/dialogs.rs:1680
 t-20fbzgw4b4mgw = Loading agents...
+
+# ctx: settings footer hint
+# at: src/view/dialogs.rs:1324
+t-21p9qb4pbehyn = Scope Bar
 
 # at: src/live_keys.rs:283
 t-2258b6tydhfsr = Changes
@@ -224,24 +241,24 @@ t-247rz7j26dt4h = Collector {$name}: {$state}
 t-24p10ygdmyxh5 = Warning: {$message}
 
 # ctx: shortcut
-# at: src/view/dialogs.rs:2078
+# at: src/view/dialogs.rs:2131
 t-26c3en1n2pf01 = Dashboard
 
 # ctx: setting value
-# at: src/view/dialogs.rs:249
+# at: src/view/dialogs.rs:250
 t-28avq6t76n5b6 = On
 
 # at: src/account_limits/view.rs:543
 t-29spmd7j6cfvg = Account limits
 
 # ctx: plan summary
-# at: src/view/dashboard_view.rs:1332
+# at: src/view/dashboard_view.rs:1333
 t-2bad4xhpt6wth = Plan ({$done}/{$total})
 
 # at: src/llm_traffic/app.rs:60
 t-2bbnwbe11gmjb = Conversation
 
-# at: src/view/dialogs.rs:365
+# at: src/view/dialogs.rs:366
 t-2c8eze0nyd1sw = Number of activity lines per card
 
 # comment: freshness is the reading's freshness (fresh, stale); ago a short duration; source how it was read; device a device id.
@@ -252,22 +269,19 @@ t-2c95501b91sx9 = {$freshness} {$ago} ago via {$source} on {$device}
 # at: src/view/card_rendering.rs:856
 t-2ccs90zn8fk5c = {$author} SAID
 
+# ctx: custom LLM provider field
+# at: src/view/launch_options_modal.rs:408
+t-2dg8yk74dm6j4 = Save As
+
 # comment: label is the credential's kind; device a device id.
 # at: src/account_limits/view_model.rs:675
 t-2dhvcccf799qv = Credential: {$label} on {$device}
 
-# at: src/view/dialogs.rs:1089
+# at: src/view/dialogs.rs:1104
 t-2fqfk2cnem2sz = Team Management
 
 # at: src/llm_traffic/mod.rs:248
 t-2h4txzpaxyvr6 = live stream unavailable: {$error}
-
-# ctx: agent UI style
-# at: src/view/dialogs.rs:607
-t-2hx1qx4qap9rr = Native
-
-# at: src/view/launch_options_modal.rs:729
-t-2jpg7j3mr3cyt = Launch in vertical split and focus (V)
 
 # comment: A column header: the 5-hour usage limit.
 # at: src/account_limits/view.rs:63
@@ -277,11 +291,15 @@ t-2jqa3be312jjy = 5h limit
 # at: src/view_model/settings_dialog.rs:163
 t-2jsy60bzdvebx = Teams
 
+# ctx: custom LLM provider field
+# at: src/view/launch_options_modal.rs:395
+t-2kzf3y05efcgx = API Key File
+
 # at: src/llm_traffic/app.rs:691
 t-2nf2wg2cffwhb = follow: on
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1121
+# at: src/view/dashboard_view.rs:1122
 t-2q2x7zyjh0g43 = Stopping
 
 # at: src/llm_traffic/app.rs:274
@@ -298,7 +316,7 @@ t-2s77wb1xtdfqf = errors
 # at: src/view_model/settings_dialog.rs:168
 t-2t58tnvn7n3pb = Key
 
-# at: src/view/dialogs.rs:504
+# at: src/view/dialogs.rs:509
 t-2tqv36ye21y01 = (Adding additional binding)
 
 # comment: hub is the hub's name with its article (Hub ci, The hub).
@@ -311,7 +329,10 @@ t-2v0dh81nmva3f = No request was captured.
 # at: src/account_limits/view_model.rs:646
 t-2vnd4epyna1pw = available now
 
-# at: src/view/dialogs.rs:1155
+# at: src/view/agent_session_view.rs:1071
+t-2xertby7gbak5 = You answered:
+
+# at: src/view/dialogs.rs:1185
 t-2xhvzwmw6xvqc = (no members)
 
 # at: src/account_limits/hub.rs:47
@@ -324,12 +345,8 @@ t-2y6drfqvjy7q6 = Review
 # at: src/llm_traffic/app.rs:620
 t-309cf89egamcn = thread: all
 
-# at: src/view/dashboard_view.rs:158
-# at: src/view/dashboard_view.rs:159
-t-30hwqm56xstjv = Limits
-
 # ctx: task card title tag
-# at: src/view/dashboard_view.rs:935
+# at: src/view/dashboard_view.rs:936
 t-3150w8b3hm11n = DONE
 
 # at: src/llm_traffic/render.rs:365
@@ -343,7 +360,7 @@ t-3496rpsxadh0k = No response was captured.
 t-35n1mbamkfqm0 = (lines {$r})
 
 # ctx: setting value
-# at: src/view/dialogs.rs:251
+# at: src/view/dialogs.rs:252
 t-36c4855m2x9ga = Off
 
 # at: src/llm_traffic/app.rs:612
@@ -357,18 +374,19 @@ t-372bjkzjc86eg = timeline
 t-37zccf7cprv3c = Shell
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1141
+# at: src/view/dashboard_view.rs:1142
 t-3958d8mnvtct7 = Merged
 
-# at: src/view/launch_options_modal.rs:389
-t-3brbtfc1eh3tb = {"  "}API Key File
+# comment: key is a key name (Enter); keep it as a placeholder
+# at: src/view_model/share_modal.rs:449
+t-397b0ma4d8nhb = Anyone with the link can open this session — press {$key} again to confirm
 
 # ctx: shortcut category
-# at: src/view/dialogs.rs:2073
+# at: src/view/dialogs.rs:2126
 t-3bwhf72qmvawf = View
 
 # ctx: workspace terms
-# at: src/view/dialogs.rs:397
+# at: src/view/dialogs.rs:398
 t-3ekce06jf3emj = Inline only
 
 # at: src/dashboard_loop.rs:329
@@ -383,7 +401,6 @@ t-3ggdexws0azss = {$author} WROTE
 t-3hjgdkcj7nm19 = Draft
 
 # ctx: configuration scope
-# at: src/view/dialogs.rs:1398
 # at: src/view_model/settings_dialog.rs:67
 t-3kb23r8cnyemb = Repo-User
 
@@ -392,11 +409,11 @@ t-3kb23r8cnyemb = Repo-User
 t-3m8gygt5hjpwm = status {$status}
 
 # ctx: card title
-# at: src/view/agent_session_view.rs:1122
+# at: src/view/agent_session_view.rs:1127
 t-3mmxjnvbw9b4t = AGENT QUESTION
 
 # ctx: key hint
-# at: src/view/dialogs.rs:1837
+# at: src/view/dialogs.rs:1890
 t-3mtj6kd8vjake = Select
 
 # ctx: key hint
@@ -414,20 +431,24 @@ t-3pn3rfchhxrdk =
 # at: src/llm_traffic/app.rs:643
 t-3r65dvndpt6zy = search cleared
 
-# at: src/view/launch_options_modal.rs:483
+# at: src/view/launch_options_modal.rs:493
 t-3tkz96xjsrkxq = yes
 
 # at: src/llm_traffic/render.rs:554
 t-3vm9ppy3esaea = No exchange matches the filter.
 
+# ctx: search hint
+# at: src/view/agent_session_view.rs:1505
+t-3wv37eje6vw76 = Prev
+
 # comment: role is the API's word: user, assistant; tool is a tool's name.
 # at: src/llm_traffic/app.rs:118
 t-3xj3b5796t8k3 = {$role} · tool result {$tool}
 
-# at: src/view/dialogs.rs:1341
+# at: src/view/dialogs.rs:1382
 t-3xznnx11tss10 = Settings will be saved to the {$scope} scope. Are you sure?
 
-# at: src/view/dialogs.rs:506
+# at: src/view/dialogs.rs:511
 t-3z3vhqcde7wp4 = (Replacing current binding)
 
 # comment: A column header: the time until the limits reset.
@@ -441,11 +462,6 @@ t-41q3z4e78vpwa = No LLM traffic recorded for this session yet.
 # at: src/view_model/plan_modal.rs:485
 t-42nf78k5p28s5 = Review {$n}
 
-# at: src/view/dialogs.rs:2182
-# at: src/view/dialogs.rs:479
-# at: src/view/launch_options_modal.rs:684
-t-42t5196yyvqfj = Keyboard Shortcuts
-
 # ctx: settings tab, minimal
 # at: src/view_model/settings_dialog.rs:167
 t-432tar04hh5tj = Gen
@@ -453,17 +469,14 @@ t-432tar04hh5tj = Gen
 # at: src/account_limits/view_model.rs:532
 t-473mxjemn2ckf = signed in
 
-# at: src/view/launch_options_modal.rs:450
+# at: src/view/launch_options_modal.rs:460
 t-473y01fbgx3kf = Create Metadata Commits
 
 # ctx: key hint
 # at: src/llm_traffic/render.rs:521
 t-47655vr1q9299 = fold
 
-# at: src/view/dialogs.rs:983
-t-47arjew367ce4 = ←/→ change scope · ↑/↓ select · Space toggle
-
-# at: src/view/dialogs.rs:368
+# at: src/view/dialogs.rs:369
 t-48nd94qrp3t3c = Card Height
 
 # at: src/account_limits/view_model.rs:280
@@ -484,40 +497,34 @@ t-4b8tjrynx3k46 = {"["}{$call}, error]
 # at: src/llm_traffic/render.rs:481
 t-4ef06f851tk0v = errors
 
-# at: src/view/agent_session_view.rs:1489
+# at: src/view/agent_session_view.rs:1494
 t-4f0s70aatwwmb = (no matches)
 
 # at: src/account_limits/view_model.rs:778
 t-4fgv29ttvgcnb = not run
 
 # ctx: task list heading
-# at: src/view/dashboard_view.rs:1855
+# at: src/view/dashboard_view.rs:1856
 t-4gt6a1gws0qmn = TASKS
 
-# at: src/view/launch_options_modal.rs:154
-t-4ha4mgqt92ghj = {" "}Edit Value
-
-# at: src/view/dialogs.rs:627
-# at: src/view/launch_options_modal.rs:347
-t-4hsh5jcmwmw6s = Arena Mode
-
-# at: src/view/dialogs.rs:1932
+# at: src/view/dialogs.rs:1985
 t-4jahzmyxv84p7 = Line number:
+
+# ctx: save confirmation hint
+# at: src/view/dialogs.rs:1427
+t-4jh7n0e5j1ym6 = Switch
 
 # comment: time is a clock time (12:03:04.567).
 # at: src/llm_traffic/render.rs:313
 t-4jspnebbtj5f7 = terminal at {$time}
 
-# at: src/view/launch_options_modal.rs:379
-t-4mbhnaaaax0v5 = {"  "}URL
-
 # at: src/llm_traffic/app.rs:188
 t-4mmkdc41k3ecn = Request not parsed: {$error} (see the Request tab)
 
-# at: src/view/agent_session_view.rs:1723
+# at: src/view/agent_session_view.rs:1735
 t-4py6qsgq9ceqv = Agent Activity
 
-# at: src/view/dialogs.rs:1042
+# at: src/view/dialogs.rs:1057
 t-4q1ddvds75bf7 = disabled: {$reason}
 
 # at: src/live_keys.rs:495
@@ -530,16 +537,16 @@ t-4scr7gf21s0gs = ended
 # at: src/account_limits/view_model.rs:766
 t-4t7bkyypjvf7n = Resets: {$phrase} (unconfirmed)
 
-# at: src/view/dialogs.rs:591
+# at: src/view/dialogs.rs:600
 t-4v7hb9v9h4bj7 = Filesystem isolation strategy
 
-# at: src/view/launch_options_modal.rs:260
+# at: src/view/launch_options_modal.rs:261
 t-4wbp2hjnmrvg0 = Starting Point
 
-# at: src/view/launch_options_modal.rs:290
+# at: src/view/launch_options_modal.rs:291
 t-4xcgv994pcvds = Allow Web Search
 
-# at: src/view/dialogs.rs:624
+# at: src/view/dialogs.rs:633
 t-4xdajhrrh7qzt = Persist agent session recordings
 
 # at: src/live_keys.rs:244
@@ -550,12 +557,8 @@ t-4xvk7j0dzqm67 = Switch to AH TUI
 # at: src/view_model/settings_dialog.rs:140
 t-4ymb8cv63ckb7 = Agent Settings
 
-# at: src/view/dialogs.rs:584
-# at: src/view/launch_options_modal.rs:237
-t-4ymw1zs9d3gmq = Sandbox Profile
-
 # ctx: task state
-# at: src/view/dashboard_view.rs:1106
+# at: src/view/dashboard_view.rs:1107
 t-4ynjrcv4p9z8a = Queued
 
 # comment: kind is the kind of context files (a protocol word).
@@ -567,29 +570,35 @@ t-4ytgwah06d49a =
        *[other] {$count} files in context ({$kind})
     }
 
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1130
+t-506h6ckywcmf0 = rename
+
 # comment: elapsed is a short duration (2m); device a device id; trigger what started the refresh.
 # at: src/account_limits/view_model.rs:816
 t-50ebyab8wang0 = Refreshing for {$elapsed} on {$device} ({$trigger})
+
+# ctx: answer
+# at: src/view/agent_session_view.rs:1118
+t-5159q7kh9r2rr = No
 
 # ctx: key hint
 # at: src/llm_traffic/render.rs:523
 t-51mz1n14pvr0k = search
 
-# at: src/view/agent_session_view.rs:1071
-t-52904wd0kvr3z = You answered:{" "}
-
-# at: src/view/dialogs.rs:526
+# at: src/view/dialogs.rs:535
 t-52enph0msmcpb = Activate Current Item
+
+# ctx: answer
+# at: src/view/agent_session_view.rs:1117
+t-53bw157ezxygg = Yes
 
 # at: src/account_limits/view_model.rs:318
 t-567ksw6zjhngj = Fleet view from hub {$name} · live
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1146
+# at: src/view/dashboard_view.rs:1147
 t-57250yhm2bykd = Battle Failed
-
-# at: src/view/launch_options_modal.rs:140
-t-597ab6gnbb5nx = {" "}Cancel
 
 # count: count
 # at: src/llm_traffic/mod.rs:376
@@ -599,43 +608,44 @@ t-5ab64th64tsfy =
        *[other] search: {$q} ({$count} matches)
     }
 
-# at: src/view/dialogs.rs:622
+# at: src/view/dialogs.rs:631
 t-5cp5hwqc544cv = Record Sessions
 
-# at: src/view/dialogs.rs:2115
+# at: src/view/dialogs.rs:2168
 t-5d4t0cmvqwvtg = Show sandbox execution follower pane
 
-# at: src/view/launch_options_modal.rs:51
-t-5f73dnp0hj3m6 = {" "}Advanced Launch Options{" "}
+# ctx: search hint
+# at: src/view/agent_session_view.rs:1504
+t-5eerz7sv95w8s = Next
 
 # ctx: arena action
-# at: src/view/dashboard_view.rs:1565
+# at: src/view/dashboard_view.rs:1566
 t-5ggb3bm3pxj99 = Keep
 
-# at: src/view/dialogs.rs:399
+# at: src/view/dialogs.rs:400
 t-5gkgaep8kgj4y = Show suggestions menu for workspace term autocomplete
 
 # at: src/live_keys.rs:288
 t-5h6a202nwhtme = Editor
 
-# at: src/view/dialogs.rs:373
+# at: src/view/dialogs.rs:374
 t-5jexv6805sxve = Dialog Style
 
 # ctx: output tokens
-# at: src/view/dashboard_view.rs:1926
+# at: src/view/dashboard_view.rs:1927
 t-5k2z1fg6qj17h = {$tokens} total out
 
-# at: src/view/dialogs.rs:370
+# at: src/view/dialogs.rs:371
 t-5m17j6bx15s54 = Default height for task cards
 
-# at: src/view/dialogs.rs:1325
+# at: src/view/dialogs.rs:1366
 t-5npkpavy82d9c = Save to {$scope} scope?
 
 # comment: The refresh fell back to another path.
 # at: src/account_limits/view_model.rs:852
 t-5tr4pat7cc5pj = (fell back)
 
-# at: src/view/dialogs.rs:2134
+# at: src/view/dialogs.rs:2187
 t-5vkg2f2ywfr8m = Switch to the AH TUI in the live recorder
 
 # ctx: settings tab, compact
@@ -646,13 +656,13 @@ t-5xbp2frfjk3ag = General
 # at: src/view_model/settings_dialog.rs:170
 t-5xg2jynwt790b = Act
 
-# at: src/view/launch_options_modal.rs:278
+# at: src/view/launch_options_modal.rs:279
 t-5xyjqxzbnvat5 = Allow Containers
 
 # at: src/llm_traffic/app.rs:176
 t-5z17g4ndx2m1n = No bodies: traffic capture was off for this session
 
-# at: src/view/dialogs.rs:613
+# at: src/view/dialogs.rs:622
 t-5znw8t5p0xs1r = Network Permissions
 
 # at: src/llm_traffic/render.rs:417
@@ -661,7 +671,7 @@ t-6458kx9y1a1s9 = LLM traffic
 # at: src/llm_traffic/app.rs:648
 t-64fn0baxgppp1 = search: {$q}
 
-# at: src/view/agent_session_view.rs:1577
+# at: src/view/agent_session_view.rs:1589
 t-64sbsxfps67fc = Context Files ({$count})
 
 # ctx: card title
@@ -669,34 +679,25 @@ t-64sbsxfps67fc = Context Files ({$count})
 t-65r5edwg5am6a = READ
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1151
+# at: src/view/dashboard_view.rs:1152
 t-6781exrr847cg = Failed
 
-# at: src/view/launch_options_modal.rs:351
-t-682na0b7085jw = Interactive
-
-# at: src/view/dialogs.rs:343
+# at: src/view/dialogs.rs:344
 t-69017b5pxydpa = Theme
 
 # at: src/llm_traffic/app.rs:63
 t-6a2aqevcp5ycp = Timing
 
-# at: src/view/launch_options_modal.rs:701
-t-6aw3fzrza3mhg = Launch in horizontal split (h)
-
 # ctx: key hint
 # at: src/llm_traffic/render.rs:525
 t-6bternyg4kgwc = all
 
-# at: src/view/dialogs.rs:610
+# at: src/view/dialogs.rs:619
 t-6dbj8cee3phar = Native: agent TUI, Agent Harbor: unified TUI
 
 # ctx: context panel heading
-# at: src/view/agent_session_view.rs:1558
+# at: src/view/agent_session_view.rs:1570
 t-6dqmrdew40h1r = Context
-
-# at: src/view/launch_options_modal.rs:696
-t-6ezwm2qtq9epc = Launch in split view (s)
 
 # at: src/llm_traffic/render.rs:541
 t-6fq4bcrxkym5t = Exchanges
@@ -704,11 +705,15 @@ t-6fq4bcrxkym5t = Exchanges
 # at: src/llm_traffic/app.rs:668
 t-6hf03s9kfgc4j = errors only: on
 
-# at: src/view/launch_options_modal.rs:463
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:730
+t-6j5f0kn7e9zdw = Launch in vertical split and focus
+
+# at: src/view/launch_options_modal.rs:473
 t-6jq315dtnpe75 = Labels
 
 # ctx: button
-# at: src/view/dialogs.rs:1374
+# at: src/view/dialogs.rs:1415
 t-6m9y31xmtjvrp = Yes
 
 # at: src/llm_traffic/render.rs:424
@@ -722,10 +727,10 @@ t-6paqx47sfetm5 = reading the terminal again
 t-6pzfxed5bjn57 = The hub
 
 # ctx: modal title
-# at: src/view/dialogs.rs:1977
+# at: src/view/dialogs.rs:2030
 t-6q1sdaz9n2grq = Find
 
-# at: src/view/dialogs.rs:406
+# at: src/view/dialogs.rs:407
 t-6qmtdbn9k1wc2 = General Options
 
 # ctx: card title
@@ -735,36 +740,38 @@ t-6rjbbt0d21bdc = RUNNING {$command_name}
 # at: src/view/agent_session_view.rs:1024
 t-6xfg5a9b7rdmp = No plan items
 
-# at: src/view/dialogs.rs:1060
+# at: src/view/dialogs.rs:1075
 t-6ya78dy82v2vp = Effective set (all scopes):
-
-# at: src/view/launch_options_modal.rs:706
-t-6ynmd8r2ssn54 = Launch in vertical split (v)
 
 # ctx: card title
 # at: src/view/agent_session_view.rs:867
 t-6yv5phwstkhcc = DELETED
 
-# at: src/view/agent_session_view.rs:1975
+# at: src/view/agent_session_view.rs:1990
 t-6zrqm6ncx0p6q = Click here to fork
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1161
+# at: src/view/dashboard_view.rs:1162
 t-6zy655an4hwx7 = Draft
 
 # at: src/account_limits/view_model.rs:326
 t-70byrwqrgnkqd = This device's data only (no hub configured)
 
 # ctx: task filter
-# at: src/view/dashboard_view.rs:1838
+# at: src/view/dashboard_view.rs:1839
 t-726g8xzqarg3x = creator: all
 
-# at: src/view/dialogs.rs:1381
-t-7497dca9kxxjv = (Enter: Select • Tab/←/→: Switch • Esc: Cancel)
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:719
+t-747hswvmecqkp = Launch in split view and focus
 
 # comment: A column header: the weekly usage limit.
 # at: src/account_limits/view.rs:67
 t-74mr0x3q8k6nn = Weekly limit
+
+# ctx: settings footer hint
+# at: src/view/dialogs.rs:1329
+t-75e0976z7xc6m = Cancel
 
 # comment: name is a usage collector; device a device id; state its last outcome and schedule.
 # at: src/account_limits/view_model.rs:802
@@ -782,17 +789,18 @@ t-7bamra1j5r1dn = Agt
 # at: src/llm_traffic/render.rs:520
 t-7by376b0p00tp = tabs
 
-# at: src/view/dialogs.rs:1555
+# at: src/view/dialogs.rs:1608
 t-7czjmx1264r5r = Agent Selection
 
-# at: src/view/dialogs.rs:943
+# at: src/view/dialogs.rs:954
 t-7d8kfxxk4hhsb = Extensions Defaults
 
-# at: src/view/launch_options_modal.rs:371
+# at: src/view/launch_options_modal.rs:372
 t-7dfyg29nm8gkt = LLM Provider
 
-# at: src/view/launch_options_modal.rs:719
-t-7ekv55afxqv5j = Launch in split view and focus (S)
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:710
+t-7e3dv7p1neetd = Launch in vertical split
 
 # comment: hub is the hub's name with its article (Hub ci, The hub).
 # at: src/account_limits/view_model.rs:231
@@ -803,14 +811,14 @@ t-7gcmeh1k0c676 = {$hub} refused this device's credential
 t-7m03511ykqjcg = {$copy}, as asked; not {$hub}'s fleet view
 
 # ctx: output tokens
-# at: src/view/dashboard_view.rs:1677
+# at: src/view/dashboard_view.rs:1678
 t-7mfzh1164yqs6 = {$out_tokens}out
 
-# at: src/view/launch_options_modal.rs:483
+# at: src/view/launch_options_modal.rs:493
 t-7pg9p7e64rw2f = no
 
 # ctx: dialog style
-# at: src/view/dialogs.rs:379
+# at: src/view/dialogs.rs:380
 t-7q17g3crpr6b6 = Inline
 
 # at: src/llm_traffic/render.rs:484
@@ -827,7 +835,11 @@ t-7rx1jtr66e4w2 = responded
 # at: src/account_limits/view_model.rs:342
 t-7v6v1bc5sqvft = since {$time}
 
-# at: src/view/launch_options_modal.rs:444
+# comment: key is the key that creates a team (c); keep it as a placeholder
+# at: src/view/dialogs.rs:1146
+t-7vdxmbb8v93s1 = No teams yet — press '{$key}' to create one.
+
+# at: src/view/launch_options_modal.rs:454
 t-7wcm2r5c5vhz9 = Target Branch
 
 # comment: A column header: the account.
@@ -835,25 +847,29 @@ t-7wcm2r5c5vhz9 = Target Branch
 # at: src/live_keys.rs:261
 t-7wet8y35rep57 = Account
 
-# at: src/view/dialogs.rs:523
+# at: src/view/dialogs.rs:532
 t-7xt122dmc8jjg = Move to Beginning of Line
 
-# at: src/view/dialogs.rs:494
+# at: src/view/dialogs.rs:499
 t-7yrzh5734820j = Press key combination for
 
 # comment: Inside a sentence.
 # at: src/account_limits/view_model.rs:387
 t-7z89r5mqzybr8 = the hub
 
-# at: src/view/agent_session_view.rs:1591
+# at: src/view/agent_session_view.rs:1603
 t-816814qhvgxcg = Requested Files
 
 # ctx: dialog style
-# at: src/view/dialogs.rs:376
+# at: src/view/dialogs.rs:377
 t-81c5sdm3pd98v = Modal
 
-# at: src/view/dialogs.rs:390
+# at: src/view/dialogs.rs:391
 t-82dy8hgdzg41g = Wrap long lines in text areas
+
+# ctx: launch options footer
+# at: src/view/launch_options_modal.rs:155
+t-82rppacp89jr2 = Edit Value
 
 # at: src/live_keys.rs:548
 t-832h98kcq6gv6 = Cancel
@@ -862,34 +878,34 @@ t-832h98kcq6gv6 = Cancel
 t-83ap3scqda9c1 = Availability: {$words}
 
 # count: count
-# at: src/view/dialogs.rs:1141
+# at: src/view/dialogs.rs:1171
 t-84wr4hpvxg88n =
     { $count ->
         [one] {$count} member
        *[other] {$count} members
     }
 
-# at: src/view/dialogs.rs:721
+# at: src/view/dialogs.rs:730
 t-89mg37bkdz8kj = Config Path
 
 # ctx: share link expiry
 # at: src/view_model/share_modal.rs:110
 t-8aywrk93p0ee1 = no expiry
 
-# at: src/view/dialogs.rs:524
+# at: src/view/dialogs.rs:533
 t-8c3fzqfczqew6 = Move to End of Line
 
-# at: src/view/launch_options_modal.rs:304
+# at: src/view/launch_options_modal.rs:305
 t-8ccszvhcahe3c = Interactive Mode
 
 # comment: limit is a number with its unit.
 # at: src/account_limits/view_model.rs:597
 t-8ef3nn42wp0kp = limit {$limit}
 
-# at: src/view/agent_session_view.rs:1589
+# at: src/view/agent_session_view.rs:1601
 t-8fb6adeyjn299 = Agent Instructions
 
-# at: src/view/dialogs.rs:2110
+# at: src/view/dialogs.rs:2163
 t-8fexcafrwd5zj = Open the view switcher
 
 # ctx: card title
@@ -903,19 +919,20 @@ t-8h8fbchhett08 = {"["}incomplete: the exchange broke off]
 t-8hf2n07jvqsxd = unreadable stream event: {$error}
 
 # ctx: dialog style
-# at: src/view/dialogs.rs:382
+# at: src/view/dialogs.rs:383
 t-8hjgc8ty7j8b8 = Default
 
-# at: src/view/launch_options_modal.rs:691
-t-8kahnnnr0xn2t = Launch in new tab (t)
+# comment: edit and add are key names (Enter, Shift+Enter); keep them as placeholders
+# at: src/view/dialogs.rs:517
+t-8hqaxqpp1yzmm = Select an operation and press {$edit} to edit, {$add} to add binding
+
+# ctx: settings footer hint
+# at: src/view/dialogs.rs:1327
+t-8jwtfjt5whvkt = Save to Scope…
 
 # comment: How a refresh was served: the path's name.
 # at: src/account_limits/view_model.rs:843
 t-8m3jm7tpzf8bp = via {$path}
-
-# at: src/view/dialogs.rs:599
-# at: src/view/launch_options_modal.rs:310
-t-8mn1r1sa4xabk = Output Format
 
 # at: src/llm_traffic/render.rs:266
 t-8n7mdrtq1876j = Loading…
@@ -927,17 +944,14 @@ t-8p64d50t2ad15 = {$hub} not answering at any address
 # at: src/llm_traffic/render.rs:565
 t-8pa1nqez4zwxt = Detail
 
-# at: src/view/dialogs.rs:884
-t-8q5a18kpc1rpb = Press Space to toggle: top row = all agents; agent rows = all models; model rows = single model
-
-# at: src/view/dialogs.rs:2024
+# at: src/view/dialogs.rs:2077
 t-8qze0zx9f81g5 = Replace:
 
-# at: src/view/dashboard_view.rs:720
+# at: src/view/dashboard_view.rs:721
 t-8s51q6104w57x = No tasks match the current filter
 
 # ctx: modal title
-# at: src/view/dialogs.rs:1433
+# at: src/view/dialogs.rs:1486
 t-8t75yzjt7gymp = Select
 
 # ctx: key hint
@@ -948,22 +962,30 @@ t-8tqd4hckq42ma = details
 # at: src/view/card_rendering.rs:850
 t-8vk1bkpt06mj1 = YOU SAID
 
+# comment: change, toggle and navigate are key names (← →, Space, ↑ ↓); keep them as placeholders
+# at: src/view/dialogs.rs:444
+t-8w28z3gwm6pk0 = Use {$change} to change values, {$toggle} to toggle, {$navigate} to navigate
+
+# ctx: save confirmation hint
+# at: src/view/dialogs.rs:1428
+t-8xas0e3s2br5w = Cancel
+
 # comment: reason is the provider's word for why availability is not known.
 # at: src/account_limits/view_model.rs:657
 t-8xkesnge54tej = unknown ({$reason})
 
-# at: src/view/dialogs.rs:363
+# at: src/view/dialogs.rs:364
 t-8ybg95e87jbvd = Activity Lines
 
 # ctx: card title
 # at: src/view/agent_session_view.rs:1007
 t-8zhgm077wexpf = PLAN UPDATE
 
-# at: src/view/launch_options_modal.rs:254
+# at: src/view/launch_options_modal.rs:255
 t-9005rnxabzt9g = FS Snapshots
 
 # ctx: task card title tag
-# at: src/view/dashboard_view.rs:937
+# at: src/view/dashboard_view.rs:938
 t-906evgx21dzzr = MERGED
 
 # ctx: card title
@@ -973,63 +995,68 @@ t-9253q8rxh285x = RAN {$command_name}
 # at: src/account_limits/view_model.rs:645
 t-92e675hzb4fcs = available now (stale reading)
 
+# comment: toggle is a key name (Space); keep it as a placeholder
+# at: src/view/dialogs.rs:893
+t-97yjd2b06g2ep = Press {$toggle} to toggle: top row = all agents; agent rows = all models; model rows = single model
+
 # at: src/account_limits/view_model.rs:738
 t-98jwq85vcykhs = No reading yet: run a prompt with the account to populate it.
 
-# at: src/view/dialogs.rs:642
+# at: src/view/dialogs.rs:651
 t-98s1nn9q4jey9 = Agent Execution Settings
 
 # ctx: task card action
-# at: src/view/dashboard_view.rs:994
+# at: src/view/dashboard_view.rs:995
 t-9aah1c74ef6nf = Logs
 
 # ctx: key hint
 # at: src/account_limits/view.rs:48
 t-9bnp2w61fxhhw = sort
 
-# at: src/view/dialogs.rs:679
+# at: src/view/dialogs.rs:688
 t-9cyg3kk8h55p4 = MCP Tools
 
-# at: src/view/dialogs.rs:527
+# at: src/view/dialogs.rs:536
 t-9dw7a20g04370 = Create New Draft Task
 
-# at: src/view/dialogs.rs:805
+# at: src/view/dialogs.rs:814
 t-9f9vfcm6s8288 = All agents and models
+
+# at: src/view/launch_options_modal.rs:52
+t-9fc6s1ws3dqgc = Advanced Launch Options
 
 # at: src/live_keys.rs:293
 t-9fjwjy1ap50hk = Scroll
 
-# at: src/view/launch_options_modal.rs:191
+# at: src/view/launch_options_modal.rs:192
 t-9gkywt85v6ngh = Advanced Settings
 
-# at: src/view/dialogs.rs:601
+# at: src/view/dialogs.rs:610
 t-9gvdyvpbx9t6m = text, basic-text, json, or stream-json
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1156
+# at: src/view/dashboard_view.rs:1157
 t-9kz90yjwqcpns = Cancelled
 
 # ctx: configuration scope
-# at: src/view/dialogs.rs:1399
 # at: src/view_model/settings_dialog.rs:69
 t-9m74syahhwp9w = System (Read-Only)
 
-# at: src/view/launch_options_modal.rs:266
+# at: src/view/launch_options_modal.rs:267
 t-9m9yn5jtrj3k1 = Devcontainer Path/Tag
 
 # ctx: configuration scope
-# at: src/view/dialogs.rs:1396
 # at: src/view_model/settings_dialog.rs:65
 t-9mw2d26zn8pfk = User
 
 # at: src/llm_traffic/render.rs:263
 t-9s6krsxn01ayr = No exchange selected.
 
-# at: src/view/launch_options_modal.rs:432
+# at: src/view/launch_options_modal.rs:442
 t-9s97mpb997s1h = Task Management
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1111
+# at: src/view/dashboard_view.rs:1112
 t-9sf4ex3tj6tf9 = Idle
 
 # ctx: key hint
@@ -1044,7 +1071,7 @@ t-9xt6hh6nrbbze =
        *[other] {$count} bytes
     }
 
-# at: src/view/dashboard_view.rs:1732
+# at: src/view/dashboard_view.rs:1733
 t-9zs1pcs1wvfem = Queued...
 
 # at: src/llm_traffic/render.rs:344
@@ -1057,14 +1084,11 @@ t-a2f2s6wrkp91s = Views
 # at: src/switchable.rs:204
 t-a2g9znfawy9ad = {$agent} TUI
 
-# at: src/view/dialogs.rs:1291
-t-a2v1avwksezfs = {"["}Tab: Tabs] [↓: Scope Bar] [Enter: Save to Scope…] [Esc: Cancel]
-
 # ctx: task card action
-# at: src/view/dashboard_view.rs:1001
+# at: src/view/dashboard_view.rs:1002
 t-a3fcp7sv0qk2k = Open
 
-# at: src/view/dialogs.rs:2105
+# at: src/view/dialogs.rs:2158
 t-a4a1qgtrf1jf2 = Switch between the agent's TUI and the AH TUI
 
 # at: src/account_limits/view_model.rs:320
@@ -1081,25 +1105,36 @@ t-a5zw99mgm63jq = Mouse capture disabled (tmux scroll/select enabled)
 # at: src/view/status_bar.rs:528
 t-a769vqeyvjt55 = {$setting} rejected: {$reason}
 
-# at: src/view/launch_options_modal.rs:399
-t-a7j8vzsd84rbk = {"  "}Save As
-
 # comment: [monitoring] record-llm-traffic-in-ahr = true is a configuration setting; keep it as is.
 # at: src/llm_traffic/render.rs:444
 t-a7jt025m4k856 = metadata only: set [monitoring] record-llm-traffic-in-ahr = true for bodies
+
+# ctx: extensions key hint
+# at: src/view/dialogs.rs:2661
+# at: src/view/dialogs.rs:997
+t-a7x4ak5z9dkvf = toggle
+
+# ctx: extensions key hint
+# at: src/view/dialogs.rs:2659
+# at: src/view/dialogs.rs:995
+t-a7zgs1nmrggyw = change scope
+
+# ctx: settings footer hint
+# at: src/view/dialogs.rs:1323
+t-a8c5ar9xqgyjs = Tabs
 
 # comment: The session is running.
 # at: src/llm_traffic/render.rs:435
 t-a8hhzq1438nen = live
 
-# at: src/view/dialogs.rs:992
+# at: src/view/dialogs.rs:1007
 t-a9cbnbwch258k = No Extensions enabled at this scope.
 
 # ctx: settings tab, minimal
 # at: src/view_model/settings_dialog.rs:172
 t-a9q4bbysf6awm = Tms
 
-# at: src/view/dialogs.rs:695
+# at: src/view/dialogs.rs:704
 t-a9qb8770x1ysk = {$buffer} (editing...)
 
 # at: src/llm_traffic/render.rs:357
@@ -1108,17 +1143,18 @@ t-aaywjsbnhv8gx = precision
 # at: src/llm_traffic/app.rs:178
 t-ae3at6aa2v9v9 = The request has no parsable body
 
-# at: src/view/dialogs.rs:1121
-t-ajdqtw24y8y1e = No teams yet — press 'c' to create one.
-
 # ctx: plan phase
 # at: src/view_model/plan_modal.rs:489
 t-ajkxsk193vxdn = Fix {$n}
 
-# at: src/view/dialogs.rs:2088
+# at: src/view/dialogs.rs:2141
 t-apeqay154zy9d = Activity verbosity (cycle)
 
-# at: src/view/launch_options_modal.rs:381
+# ctx: launch options footer
+# at: src/view/launch_options_modal.rs:127
+t-aqjxd2ffg37dw = Apply
+
+# at: src/view/launch_options_modal.rs:385
 t-arp2ak8vh8d0x = (required)
 
 # ctx: plan phase
@@ -1136,32 +1172,24 @@ t-ax94xh2annt3s =
        *[other] {$count} rows
     }
 
-# at: src/view/dialogs.rs:2015
+# at: src/view/dialogs.rs:2068
 t-axce8f9ypwryk = Find:
 
-# at: src/view/launch_options_modal.rs:284
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:715
+t-ay0k8zxtx2wpq = Launch in new tab and focus
+
+# at: src/view/launch_options_modal.rs:285
 t-az0d4e971wk2d = Allow VMs
 
 # at: src/llm_traffic/render.rs:384
 t-az0q3h9472f37 = redactions
 
-# count: count
-# at: src/view/launch_options_modal.rs:413
-# at: src/view/launch_options_modal.rs:464
-t-b0rz7mswq0871 =
-    { $count ->
-        [one] {$count} item
-       *[other] {$count} items
-    }
-
-# at: src/view/dialogs.rs:748
+# at: src/view/dialogs.rs:757
 t-b15mz7ypx02hd = Select which agent/model combinations are available in task creation
 
-# at: src/view/dialogs.rs:2123
+# at: src/view/dialogs.rs:2176
 t-b1jg1hr2k5fh2 = Leader in the live recorder (then ? lists all)
-
-# at: src/view/launch_options_modal.rs:126
-t-b1sr052nwb4bf = {" "}Apply
 
 # at: src/llm_traffic/app.rs:677
 t-b1vbhr90mbr2b = non-inference traffic: hidden
@@ -1185,11 +1213,11 @@ t-b4vqeprjp87p0 = No matching command
 t-b5tdyfgpy6b5c = Teams
 
 # ctx: task card action
-# at: src/view/dashboard_view.rs:964
+# at: src/view/dashboard_view.rs:965
 t-b64zbb6xdxjnn = Kill
 
 # ctx: no MCP config path
-# at: src/view/dialogs.rs:710
+# at: src/view/dialogs.rs:719
 t-b6v70dnhg108q = none
 
 # ctx: settings tab
@@ -1200,7 +1228,7 @@ t-b8br754y616as = Active Agents
 # at: src/view_model/share_modal.rs:107
 t-b8t7w2ha4rfsz = 1 hour
 
-# at: src/view/dashboard_view.rs:722
+# at: src/view/dashboard_view.rs:723
 t-b9z4rx22c2taf = No tasks
 
 # at: src/llm_traffic/render.rs:346
@@ -1210,36 +1238,34 @@ t-bavr07yg4rkjv = thread
 t-bb2cf8nmz2cg8 = api
 
 # ctx: network access
-# at: src/view/dialogs.rs:615
+# at: src/view/dialogs.rs:624
 t-bbw5ej5ap4kcw = Allowed
 
 # ctx: settings tab, minimal
 # at: src/view_model/settings_dialog.rs:171
 t-bcydqe1jg0349 = Ext
 
-# at: src/view_model/share_modal.rs:449
-t-bd03bgycj418c = Anyone with the link can open this session — press Enter again to confirm
-
 # ctx: plan iterations
 # at: src/view_model/plan_modal.rs:125
 t-bdg428vre3e16 = 1 (single-pass)
+
+# comment: help and close are key names (?, Esc); keep them as placeholders
+# at: src/view/dialogs.rs:2276
+t-be1c32m397x9k = Press {$help} or {$close} to close
 
 # at: src/switchable.rs:1963
 t-be4gnxx342af8 = Open which file?
 
 # ctx: network access
-# at: src/view/dialogs.rs:617
+# at: src/view/dialogs.rs:626
 t-benvrx0pasygc = Blocked
 
 # ctx: status bar shortcut
 # at: src/view/status_bar.rs:1093
 t-bfqxs0433hfhc = New conversation
 
-# at: src/view/dialogs.rs:596
+# at: src/view/dialogs.rs:605
 t-bgc4h2xv5ne6p = Snapshot backend selection
-
-# at: src/view/launch_options_modal.rs:724
-t-bghqtpevfp5vw = Launch in horizontal split and focus (H)
 
 # comment: A column header: the banked limit resets.
 # at: src/account_limits/view.rs:75
@@ -1252,15 +1278,19 @@ t-bhcf16cssxwzx = {$hub} unavailable (server error)
 # at: src/llm_traffic/render.rs:353
 t-bhvd81yfbsw3e = duration
 
-# at: src/view/dialogs.rs:2093
+# at: src/view/dialogs.rs:2146
 t-bj6bq2aerjcnz = Select activity card
 
-# at: src/view/launch_options_modal.rs:341
+# at: src/view/launch_options_modal.rs:342
 t-bjnhfjtxnqna6 = Record Session
 
 # comment: ago is a short duration (2h14m).
 # at: src/account_limits/view_model.rs:830
 t-bk61c2m1sft9g = Last refresh {$ago} ago
+
+# ctx: save confirmation hint
+# at: src/view/dialogs.rs:1426
+t-bm33wrmchbxpy = Select
 
 # at: src/account_limits/view_model.rs:699
 t-bmtymnv24832x = no 2FA
@@ -1269,15 +1299,13 @@ t-bmtymnv24832x = no 2FA
 # at: src/llm_traffic/render.rs:527
 t-bnk4vh7911bf5 = follow
 
-# at: src/view/agent_session_view.rs:1114
-t-bpdw018n531dp = {"["}y] Yes    [n] No
-
 # comment: [servers.name] is a configuration section and ah login a command; keep them.
 # at: src/account_limits/view_model.rs:356
 t-btmqszxam52n3 = Check its [servers.{$name}] entry, or run ah login --server {$name}
 
-# at: src/view/dialogs.rs:512
-t-bxjtyxzjcjv7y = Select an operation and press Enter to edit, Shift+Enter to add binding
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1129
+t-bwn6kkea2vg3g = create
 
 # at: src/account_limits/view_model.rs:172
 t-bxvb8n4c5s39e = The account limits could not be read: {$words}
@@ -1289,16 +1317,9 @@ t-byt644f3d7hp5 = 7 days
 # at: src/account_limits/view_model.rs:736
 t-bzmns485928z5 = The provider publishes no usage limits.
 
-# ctx: arena mode
-# at: src/view/dialogs.rs:631
-t-bzxtqqdd52rff = Interactive
-
 # ctx: status bar shortcut
 # at: src/view/status_bar.rs:1097
 t-c00qv5p1k1yev = All shortcuts
-
-# at: src/view/dialogs.rs:443
-t-c0nebn8673hdw = Use ← → to change values, Space to toggle, ↑ ↓ to navigate
 
 # comment: [servers] is a configuration section and ah login a command; keep them.
 # at: src/account_limits/view_model.rs:363
@@ -1308,14 +1329,14 @@ t-c0wym1279xex7 = Check its [servers] entry, or run ah login
 # at: src/account_limits/view_model.rs:761
 t-c15q6dg3vrxz5 = Resets: {$phrase}
 
-# at: src/view/dialogs.rs:348
+# at: src/view/dialogs.rs:349
 t-c1c0wzgjeat9r = Font Style
 
 # comment: elapsed is a short duration (2m); trigger what started the refresh.
 # at: src/account_limits/view_model.rs:820
 t-c1hbx2jvdmka2 = Refreshing for {$elapsed} ({$trigger})
 
-# at: src/view/launch_options_modal.rs:391
+# at: src/view/launch_options_modal.rs:398
 t-c27qnshaf2t0n = (optional)
 
 # comment: Starts a sentence: the hub named name.
@@ -1329,10 +1350,6 @@ t-c3b94r3p6jfzy = Close session
 # at: src/view_model/settings_dialog.rs:142
 t-c5ry66zna9thx = Extensions
 
-# ctx: arena mode
-# at: src/view/dialogs.rs:629
-t-c5vk8wty5knbb = Non-Interactive
-
 # at: src/llm_traffic/mod.rs:335
 t-c7xa015aymv9w = the session ended
 
@@ -1340,22 +1357,26 @@ t-c7xa015aymv9w = the session ended
 t-c8bm49aq6wje4 = could not open {$url}: {$error}
 
 # ctx: task card action
-# at: src/view/dashboard_view.rs:962
+# at: src/view/dashboard_view.rs:963
 t-c8btycwdbcn8g = Interrupt
 
 # ctx: key hint
-# at: src/view/dialogs.rs:1829
+# at: src/view/dialogs.rs:1882
 t-c9vw3s52w6h1d = Navigate
 
+# ctx: launch options footer
+# at: src/view/launch_options_modal.rs:141
+t-cabqrct3py1gt = Cancel
+
 # ctx: arena outcome
-# at: src/view/dashboard_view.rs:1547
+# at: src/view/dashboard_view.rs:1548
 t-cc7a1me18b6dr = Loser
 
 # ctx: settings tab, compact
 # at: src/view_model/settings_dialog.rs:160
 t-ccdg6r6q36zkn = Agent
 
-# at: src/view/dialogs.rs:360
+# at: src/view/dialogs.rs:361
 t-ccrsfvrqb5wqh = Enhanced contrast for accessibility
 
 # ctx: key hint
@@ -1366,41 +1387,41 @@ t-cdk8v16ygn12e = reread terminal
 # at: src/view_model/settings_dialog.rs:162
 t-ce2t1waeae9xf = Extension
 
-# at: src/view/dialogs.rs:1601
+# at: src/view/dialogs.rs:1654
 t-cgxnr6e5gmf9b = Type to search agents...
 
 # ctx: no LLM provider preset
-# at: src/view/launch_options_modal.rs:364
+# at: src/view/launch_options_modal.rs:365
 t-chh7qaqrc03x2 = None
 
 # ctx: settings tab, compact
 # at: src/view_model/settings_dialog.rs:161
 t-cmkmc65zj6yve = Active
 
-# at: src/view/dialogs.rs:239
+# at: src/view/dialogs.rs:240
 t-cnch1k4zvkr6x = Saved, except these admin-enforced values (left as they are in the file):
 
-# at: src/view/launch_options_modal.rs:298
+# at: src/view/launch_options_modal.rs:299
 t-cp8hav8d14rfz = Agent Configuration
 
 # at: src/llm_traffic/mod.rs:200
 t-cps7tep84ytzw = live stream failed: {$error}
 
-# at: src/view/dialogs.rs:633
+# at: src/view/dialogs.rs:642
 t-cqwc0127745qn = Interactive: reprompt & collapse; Non-Interactive: one-shot
 
 # at: src/account_limits/view_model.rs:179
 t-cqykcy32wqan8 = No accounts.
 
 # ctx: task card action
-# at: src/view/dashboard_view.rs:973
+# at: src/view/dashboard_view.rs:974
 t-cr4zn1s9gyk72 = Clear
 
 # ctx: draft save state
-# at: src/view/dashboard_view.rs:2007
+# at: src/view/dashboard_view.rs:2008
 t-cs1fq0kxwwre8 = Saving...
 
-# at: src/view/dialogs.rs:358
+# at: src/view/dialogs.rs:359
 t-cv58qnqhp5qws = High Contrast
 
 # comment: time is a clock time or date.
@@ -1414,12 +1435,16 @@ t-cyj01dv280j0d = Error: {$message}
 t-cz73eaqk4dae3 = Debug: {$message}
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1136
+# at: src/view/dashboard_view.rs:1137
 t-d0k38hqswgddr = Completed
 
 # ctx: share link status
 # at: src/view_model/share_modal.rs:325
 t-d1vx382mamkky = copied {$permalink}
+
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1131
+t-d20zd6wfgftjf = delete
 
 # at: src/switchable.rs:208
 t-d2mc4sw1d6ke3 = Native TUI
@@ -1440,22 +1465,18 @@ t-d4j9y9mdv3mk9 =
        *[other] {$count} failed
     }
 
-# at: src/view/dialogs.rs:525
+# at: src/view/dialogs.rs:534
 t-d55vvghzws9qd = Delete Character Forward
 
-# at: src/view/dialogs.rs:345
+# at: src/view/dialogs.rs:346
 t-d9kdwerveawpz = Visual theme for the TUI
 
 # ctx: key hint
 # at: src/llm_traffic/render.rs:526
 t-daw6q5r3hfzfq = thread
 
-# at: src/view/launch_options_modal.rs:412
+# at: src/view/launch_options_modal.rs:422
 t-db6htmtbr0sde = Environment Variables
-
-# at: src/view/dialogs.rs:589
-# at: src/view/launch_options_modal.rs:248
-t-db9a9dgybgd6v = Working Copy Mode
 
 # count: count
 # at: src/llm_traffic/render.rs:426
@@ -1484,10 +1505,10 @@ t-dg5bry3srkpb5 = THOUGHT
 t-dh5zkdxs1bgvt = {$agent} session
 
 # ctx: draft save state
-# at: src/view/dashboard_view.rs:2008
+# at: src/view/dashboard_view.rs:2009
 t-djhcax268vad9 = Saved
 
-# at: src/view/launch_options_modal.rs:334
+# at: src/view/launch_options_modal.rs:335
 t-djsrm85btb2zx = Node.js Interpreter
 
 # ctx: share link expiry
@@ -1495,11 +1516,8 @@ t-djsrm85btb2zx = Node.js Interpreter
 t-dkm928d8zp4s6 = 24 hours
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1131
+# at: src/view/dashboard_view.rs:1132
 t-dnz4d61tr48c3 = Battle Complete
-
-# at: src/view/launch_options_modal.rs:714
-t-dph0a59m41teq = Launch in new tab and focus (T)
 
 # at: src/llm_traffic/render.rs:349
 t-drj16mxmt1m4x = started
@@ -1507,22 +1525,19 @@ t-drj16mxmt1m4x = started
 # at: src/account_limits/view_model.rs:773
 t-dsnkt11e2q3pa = Signed in: {$state}
 
-# at: src/view/launch_options_modal.rs:320
-t-dwrm5jxjvx5jr = Native
-
-# at: src/view/dialogs.rs:604
-# at: src/view/launch_options_modal.rs:316
-t-dx0d9mqvq4snt = Agent UI Style
-
 # ctx: settings tab, compact
 # at: src/view_model/settings_dialog.rs:159
 t-dx8krjc85g6ze = Shortcuts
 
-# at: src/view/launch_options_modal.rs:366
+# at: src/view/launch_options_modal.rs:367
 t-dxykab23kr642 = New...
 
+# ctx: custom LLM provider field
+# at: src/view/launch_options_modal.rs:382
+t-dy311686kfcqe = URL
+
 # ctx: modal title
-# at: src/view/dialogs.rs:1978
+# at: src/view/dialogs.rs:2031
 t-e20bdb9gsewsz = Replace
 
 # ctx: status bar shortcut
@@ -1530,10 +1545,10 @@ t-e20bdb9gsewsz = Replace
 t-e28pfav2q73a8 = Next in inbox
 
 # ctx: plan summary
-# at: src/view/dashboard_view.rs:1330
+# at: src/view/dashboard_view.rs:1331
 t-e3d9tjh9t76xj = Updated ({$done}/{$total})
 
-# at: src/view/launch_options_modal.rs:401
+# at: src/view/launch_options_modal.rs:411
 t-e3mjvd4h6q0e3 = (optional - preset name)
 
 # comment: Where a refresh ran: a device id.
@@ -1547,7 +1562,11 @@ t-e7634nptbfqf1 = Discovery
 # at: src/account_limits/view_model.rs:654
 t-e7ez7f3pd10hs = available later
 
-# at: src/view/launch_options_modal.rs:357
+# ctx: launch action
+# at: src/view/launch_options_modal.rs:702
+t-e7j5n9dnn1c1g = Launch in new tab
+
+# at: src/view/launch_options_modal.rs:358
 t-e84d03f2b0mqg = Timeout
 
 # comment: role is the API's word: user, assistant.
@@ -1571,18 +1590,15 @@ t-e9k265hekffmh = back
 # at: src/llm_traffic/mod.rs:387
 t-ebmbjxqwtmbc2 = opened {$url}
 
-# at: src/view/launch_options_modal.rs:272
+# at: src/view/launch_options_modal.rs:273
 t-egcj5vn3mk6jb = Allow Egress
 
 # comment: used is a whole percentage.
 # at: src/account_limits/view_model.rs:576
 t-egjwvzkwgc7tm = {$used}% used
 
-# at: src/view/dialogs.rs:1111
-t-egjxesbasyat3 = ↑/↓ select · Enter expand · c create · e rename · x delete · a add · r role · d remove
-
 # ctx: output modal header
-# at: src/view/agent_session_view.rs:2152
+# at: src/view/agent_session_view.rs:2167
 t-ejsggt0vansy3 = BINARY
 
 # at: src/switchable.rs:190
@@ -1596,23 +1612,23 @@ t-empg5b8h3qtfm =
        *[other] System prompt ({$count} chars)
     }
 
-# at: src/view/dialogs.rs:385
+# at: src/view/dialogs.rs:386
 t-emvx48m954zpj = Selection dialog display style
 
-# at: src/view/launch_options_modal.rs:327
+# at: src/view/launch_options_modal.rs:328
 t-ep9tahwbpzsfk = Task Executor
 
-# at: src/view/dialogs.rs:743
+# at: src/view/dialogs.rs:752
 t-erwv6x80ra6yk = Active Agents
 
 # comment: A column header: where the reading comes from.
 # at: src/account_limits/view.rs:79
 t-esrf610pqm1dm = Data
 
-# at: src/view/dialogs.rs:586
+# at: src/view/dialogs.rs:595
 t-et1v0z78twm2w = Isolation level for agent execution
 
-# at: src/view/launch_options_modal.rs:711
+# at: src/view/launch_options_modal.rs:788
 t-evrjy64258c4d = Focus variants
 
 # comment: A signed-in session is present.
@@ -1620,38 +1636,38 @@ t-evrjy64258c4d = Focus variants
 t-exe8g4vrc2w26 = session
 
 # ctx: task filter
-# at: src/view/dashboard_view.rs:1836
+# at: src/view/dashboard_view.rs:1837
 t-extj891gt18py = repo: all
 
 # ctx: task state
-# at: src/view/dashboard_view.rs:1126
+# at: src/view/dashboard_view.rs:1127
 t-eztvkjmw8hden = Stopped
 
 # ctx: elapsed time, output tokens
-# at: src/view/dashboard_view.rs:1612
+# at: src/view/dashboard_view.rs:1613
 t-f1tpd9dypagb2 = {$time_str} {$out_tokens}out
 
-# at: src/view/dialogs.rs:765
+# at: src/view/dialogs.rs:774
 t-f5b2zab69y9fh = No agents available. Configure agents in your Agent Harbor installation.
 
-# at: src/view/dialogs.rs:619
+# at: src/view/dialogs.rs:628
 t-f5cc82dt2vq6s = Allow agent network access
 
 # comment: role is the API's word: user, assistant.
 # at: src/llm_traffic/app.rs:103
 t-f5fkdn114fxc7 = {$role} · text
 
-# at: src/view/dialogs.rs:355
+# at: src/view/dialogs.rs:356
 t-f80z0bwg993y7 = Font rendering style
 
 # ctx: shortcut category
-# at: src/view/dialogs.rs:2072
+# at: src/view/dialogs.rs:2125
 t-f98hvjey4he5x = Navigation
 
-# at: src/view/dialogs.rs:393
+# at: src/view/dialogs.rs:394
 t-f9f8ceqkns3n2 = Workspace Terms
 
-# at: src/view/dialogs.rs:388
+# at: src/view/dialogs.rs:389
 t-f9md7y3whtv69 = Word Wrap
 
 # count: count
@@ -1670,40 +1686,44 @@ t-fbfgfq3bp6zrr = available in {$left} ({$time})
 # at: src/view_model/plan_modal.rs:490
 t-fc3btahdm8510 = Fix
 
-# at: src/view/launch_options_modal.rs:438
+# at: src/view/launch_options_modal.rs:448
 t-fc5qv2tsqfsty = Delivery Method
 
 # at: src/switchable.rs:1940
 t-fcn65daeg8k11 = (file content unavailable)
 
 # ctx: draft save state
-# at: src/view/dashboard_view.rs:2006
+# at: src/view/dashboard_view.rs:2007
 t-fcsf9q67519h7 = Unsaved
 
-# at: src/view/dialogs.rs:2098
+# at: src/view/dialogs.rs:2151
 t-fd1cmrxnykbzt = Fork from selected card
 
 # at: src/llm_traffic/render.rs:321
 t-fd4ejf1kyvjwx = Loading the terminal…
 
-# at: src/view/launch_options_modal.rs:473
+# at: src/view/launch_options_modal.rs:483
 t-fdk2hnj28z7ar = Fleet
 
 # at: src/switchable.rs:3846
 t-fdntt39mxve16 = Agent Harbor commands
 
 # ctx: workspace terms
-# at: src/view/dialogs.rs:395
+# at: src/view/dialogs.rs:396
 t-fg09tfqhz4hc5 = Menu
 
 # ctx: output modal header
-# at: src/view/agent_session_view.rs:2149
+# at: src/view/agent_session_view.rs:2164
 t-fj5bta3s8c216 = OUTPUT
+
+# ctx: teams key hint
+# at: src/view/dialogs.rs:1134
+t-fk2mdhg97bx4c = remove
 
 # at: src/llm_traffic/app.rs:268
 t-fma90r8zvrkc6 = stop: {$reason}
 
-# at: src/view/dashboard_view.rs:1354
+# at: src/view/dashboard_view.rs:1355
 t-fmep59vdk1gb4 = Agent
 
 # ctx: context window usage
@@ -1714,13 +1734,13 @@ t-fn96zs007vx2a = {$percent}% ctx
 t-fna0cwy29w014 = Plan goal is empty
 
 # ctx: Node.js interpreter
-# at: src/view/launch_options_modal.rs:490
+# at: src/view/launch_options_modal.rs:500
 t-fp8jdrer8yqgt = Auto
 
 # at: src/account_limits/view_model.rs:533
 t-frdcgexwtyem6 = signed out
 
-# at: src/view/dashboard_view.rs:1731
+# at: src/view/dashboard_view.rs:1732
 t-ft0kj443zcn3s = Waiting for response...
 
 # comment: A filter: the thread whose label follows.

@@ -15,6 +15,7 @@
 
 import { For, Show } from 'solid-js';
 import type { WorkspaceOrgChartResponse } from '@agent-harbor/rest-client';
+import { format, type Msg, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import { breakerGauge, type GaugeTone } from '~/viewmodel/org-chart-vm';
 
@@ -33,6 +34,18 @@ const FILL_CLASS: Record<GaugeTone, string> = {
   'no-ceiling': 'bg-transparent',
 };
 
+/** A spend window's name, and the accessible name of its meter. */
+const WINDOW_LABEL: Record<'daily' | 'monthly', { name: Msg; meter: Msg }> = {
+  daily: {
+    name: t({ comment: 'A spend window: the spend of one day.' })`Daily`,
+    meter: t`Daily spend`,
+  },
+  monthly: {
+    name: t({ comment: 'A spend window: the spend of one month.' })`Monthly`,
+    meter: t`Monthly spend`,
+  },
+};
+
 export interface SpendBreakerGaugeProps {
   chart: WorkspaceOrgChartResponse;
 }
@@ -43,7 +56,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
     <section aria-labelledby="spend-heading" data-testid="spend-gauge" class="space-y-3">
       <div class="flex flex-wrap items-center gap-2">
         <h2 id="spend-heading" class="text-lg font-semibold text-heading">
-          Spend &amp; circuit-breaker
+          {format(t`Spend & circuit-breaker`)}
         </h2>
         <span
           class={`chip ${BADGE_CLASS[gauge().state]}`}
@@ -70,7 +83,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
           {window => (
             <li data-testid={`gauge-${window.window}`} data-tone={window.tone}>
               <div class="flex flex-wrap justify-between gap-2 text-sm">
-                <span class="capitalize text-heading">{window.window}</span>
+                <span class="text-heading">{format(WINDOW_LABEL[window.window].name)}</span>
                 <span class="text-secondary" data-testid={`gauge-text-${window.window}`}>
                   {window.text}
                 </span>
@@ -82,7 +95,7 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
                     'border border-dashed border-status-waiting/50': window.tone === 'unobserved',
                   }}
                   role={window.percent === undefined ? 'img' : 'progressbar'}
-                  aria-label={`${window.window} spend`}
+                  aria-label={format(WINDOW_LABEL[window.window].meter)}
                   aria-valuemin={window.percent === undefined ? undefined : 0}
                   aria-valuemax={window.percent === undefined ? undefined : 100}
                   aria-valuenow={
@@ -101,12 +114,23 @@ export const SpendBreakerGauge = (props: SpendBreakerGaugeProps) => {
         </For>
       </ul>
       <p class="text-xs text-muted" data-testid="breaker-escalation">
-        {gauge().escalation}. Needs {props.chart.circuitBreaker.minConsensusVendors} independent
-        model families to agree on a consensus answer or promotion.
+        {(() => {
+          const escalation = gauge().escalation;
+          const count = props.chart.circuitBreaker.minConsensusVendors;
+          return format(
+            tn(
+              '{$escalation}. Needs {$count} independent model family to agree on a consensus answer or promotion.',
+              '{$escalation}. Needs {$count} independent model families to agree on a consensus answer or promotion.',
+              { count, escalation },
+            ),
+          );
+        })()}
       </p>
       <Show when={!props.chart.liveSources.spendLedger}>
         <p class="text-xs text-muted" data-testid="spend-ledger-note">
-          The spend ledger was not read for this projection, so no spend figure is shown.
+          {format(
+            t`The spend ledger was not read for this projection, so no spend figure is shown.`,
+          )}
         </p>
       </Show>
     </section>
