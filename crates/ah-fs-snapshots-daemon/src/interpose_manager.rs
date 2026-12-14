@@ -5,7 +5,7 @@
 mod platform {
     use std::ffi::{CStr, CString};
     use std::io;
-    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+    use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -19,8 +19,7 @@ mod platform {
     use tracing::{debug, info, warn};
 
     use crate::containment::{
-        self, ContainError, ContainedPath, UserRoot, make_dir_at, open_dir_nofollow, remove_at,
-        write_file_at,
+        self, ContainError, ContainedPath, UserRoot, make_dir_at, remove_at, write_file_at,
     };
     use crate::helper_bin::{INTERPOSE_DAEMON, is_terminal_spawn_error};
     use crate::supervisor_process::{
@@ -1381,6 +1380,11 @@ mod platform {
     fn detach_branch_view(view: &Path) {
         #[cfg(target_os = "linux")]
         {
+            // Only this Linux-only path needs these; imported here so the
+            // macOS build has no unused import.
+            use crate::containment::open_dir_nofollow;
+            use std::os::fd::AsRawFd;
+
             let (Some(store), Some(name)) = (view.parent(), view.file_name()) else {
                 return;
             };

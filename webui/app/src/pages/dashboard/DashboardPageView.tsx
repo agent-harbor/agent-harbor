@@ -10,6 +10,7 @@
 import { Meta, Title } from '@solidjs/meta';
 import { For, Show, Suspense, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
@@ -24,10 +25,14 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
   const vm = props.vm;
   return (
     <>
-      <Title>Agent Harbor — Dashboard</Title>
+      <Title>
+        {format(
+          t({ comment: 'The browser tab title of the dashboard.' })`Agent Harbor — Dashboard`,
+        )}
+      </Title>
       <Meta
         name="description"
-        content="Create and manage AI agent coding sessions with real-time monitoring"
+        content={format(t`Create and manage AI agent coding sessions with real-time monitoring`)}
       />
       {/* Experimental: with the flag off no plugin inbox runtime is loaded, no
           stream is opened and no card is rendered, so the default dashboard is
@@ -44,7 +49,7 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
           teams. Selecting an option scopes the dashboard to that team. */}
       <Show when={vm.teamSwitcher()}>
         {switcher => (
-          <nav aria-label="Team switcher" data-testid="team-switcher">
+          <nav aria-label={format(t`Team switcher`)} data-testid="team-switcher">
             <Show when={switcher().allowAll}>
               <button
                 type="button"
@@ -52,7 +57,7 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
                 aria-pressed={!switcher().active}
                 onClick={() => switcher().select(undefined)}
               >
-                All teams
+                {format(t`All teams`)}
               </button>
             </Show>
             <For each={switcher().options}>
@@ -63,6 +68,7 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
                   data-team-id={team.id}
                   aria-pressed={switcher().active === team.id}
                   onClick={() => switcher().select(team.id)}
+                  dir="auto"
                 >
                   {team.label}
                 </button>
@@ -102,7 +108,11 @@ export function DashboardPageView(props: { vm: DashboardPageVM }) {
           and All shortcuts, the focused element's hints, and the inbox's
           bell, Prev and Next; the inbox draws nothing without the app's
           InboxProvider (tests). */}
-      <PageStatusBar testId="dashboard-status-bar" label="Status" trailing={<StatusBarInbox />} />
+      <PageStatusBar
+        testId="dashboard-status-bar"
+        label={format(t({ ctx: 'status bar' })`Status`)}
+        trailing={<StatusBarInbox />}
+      />
     </>
   );
 }

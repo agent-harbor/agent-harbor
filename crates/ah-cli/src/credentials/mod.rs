@@ -30,6 +30,7 @@ pub mod import_browser;
 pub mod import_opencode;
 pub mod login;
 pub mod mint;
+pub mod muse;
 pub mod passkey;
 pub mod passphrase_change;
 pub mod projection;

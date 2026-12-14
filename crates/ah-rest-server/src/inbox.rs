@@ -1735,6 +1735,11 @@ pub async fn item_waits(
         let inbox = Box::pin(inbox_for(state, filters, org_id, team, allow_unscoped)).await?;
         anyhow::Ok(inbox.items.iter().any(|item| item.id == item_id))
     };
+    // A feedback request that names no session (`feedback:<requestId>`, q6)
+    // has no session to read: only the whole inbox lists it.
+    if item_id.starts_with(FEEDBACK_ITEM_PREFIX) {
+        return whole_inbox().await;
+    }
     let Some(session_id) = crate::inbox_claims::item_session(item_id) else {
         return Ok(false);
     };

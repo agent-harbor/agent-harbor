@@ -11,7 +11,7 @@
 import { createRoot } from 'solid-js';
 import { describe, expect, it } from 'vitest';
 
-import { format, L10nContext } from './index';
+import { format, L10nContext, T } from './index';
 import { __msg, type Catalogs, Localizer } from './localizer';
 
 const catalogs: Catalogs = {
@@ -49,5 +49,24 @@ describe('l10n provider', () => {
     ]);
     // Outside any provider: the process default (English until setLocale).
     expect(format(saveDraft)).toBe('Save draft');
+  });
+});
+
+describe('<T>', () => {
+  it('renders a message in the provided locale', () => {
+    const de = new Localizer(['de'], catalogs);
+    const text = createRoot(dispose => {
+      const result = L10nContext.Provider({
+        value: () => de,
+        get children() {
+          return T({ msg: saveDraft });
+        },
+      }) as unknown;
+      let value = result;
+      while (typeof value === 'function') value = (value as () => unknown)();
+      dispose();
+      return String(value);
+    });
+    expect(text).toBe('Entwurf speichern');
   });
 });

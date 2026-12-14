@@ -16,6 +16,7 @@
 import { For, Show, createMemo } from 'solid-js';
 
 import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 
 export type CallPanelEntry =
   | {
@@ -59,8 +60,10 @@ export interface CallPanelProps {
 }
 
 const TALKERS: Record<string, Msg> = {
-  // Model and host names: the technical description stays as the server spells it.
-  minicpm: verbatim('MiniCPM-o speech-to-speech (gpu-server-002)'),
+  // Model names: the technical description stays as the server spells it.
+  // No host name: this bundle ships inside `ah`, and the release refuses
+  // internal fleet names in it (scripts/release-fleet-names.txt).
+  minicpm: verbatim('MiniCPM-o speech-to-speech'),
   cascade: t`Cascaded: Whisper → Qwen → Kokoro`,
 };
 
@@ -126,7 +129,11 @@ function medianReplyLine(secs: string): Msg {
   return t({ comment: 'secs is a duration such as 1.25 s, or a dash' })`Median reply: ${secs}`;
 }
 
-export const formatSecs = (secs: number) => `${secs.toFixed(2)} s`;
+/** Seconds with two decimals and their unit, in the interface language ("1.25 s"). */
+export function formatSecs(value: number): string {
+  const secs = formatDecimal(value, 2);
+  return format(t({ comment: 'secs is a number of seconds; s is the unit' })`${secs} s`);
+}
 
 export function median(values: number[]): number | null {
   if (values.length === 0) return null;

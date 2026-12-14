@@ -15,6 +15,7 @@ pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
+pub mod captcha_ledger;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
@@ -132,6 +133,8 @@ pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod voice_call_records;
+/// The voice endpoint registry (Voice-Apps.md § Pairing and signed requests).
+pub mod voice_endpoints;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -369,6 +372,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The captcha spend ledger on the server (AQ12).
+pub use captcha_ledger::{
+    CaptchaCapKind, CaptchaLedgerStore, CaptchaReservationRequest, CaptchaReserveOutcome,
+    CaptchaSettleOutcome, CaptchaSpend, CaptchaSuspension,
+};
 /// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
 pub use claude_reset_claims::{
     NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
@@ -694,6 +702,7 @@ pub use telemetry_badges::{
     PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
     badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
+pub use voice_endpoints::{PinOutcome, VoiceEndpointRow, VoiceEndpointStore};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

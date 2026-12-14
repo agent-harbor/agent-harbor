@@ -532,7 +532,13 @@ export interface CredentialRenderModel {
   recommendation: RecommendedAction;
   reset: ResetRecommendation;
   executors: Array<{
+    /** The executor's label, in the current locale ("Shared (fleet-wide)" for a shared kind). */
     executor: string;
+    /**
+     * The executor id as the server sent it, absent for a shared kind: what a
+     * caller passes back (a refresh), never the label, which is translated.
+     */
+    executorId?: string;
     urgency: UrgencyDisplay;
     health: string;
     healthLabel: string;
@@ -571,6 +577,9 @@ export function toCredentialRenderModel(credential: CredentialHealthView): Crede
         lastRefreshLabel: formatLastRefresh(entry.last_refresh),
         reactiveUnauthorized: entry.reactive_unauthorized,
       };
+      if (entry.executor != null) {
+        model.executorId = entry.executor;
+      }
       if (entry.mint_count !== undefined) {
         model.mintCount = entry.mint_count;
       }

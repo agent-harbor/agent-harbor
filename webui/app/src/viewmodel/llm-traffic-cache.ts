@@ -18,6 +18,7 @@ import type {
   LlmTrafficMessage,
 } from '@agent-harbor/rest-client';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 
 import { compactNumber, formatCost, promptTokens } from './llm-traffic-table';
 
@@ -135,8 +136,9 @@ export function costRows(cost: LlmTrafficExchangeCost): CostRow[] {
 
 /** `$3.00/M`, `$0.30/M`, `$0.125/M`. */
 export function formatRate(usdPerMtok: number): string {
-  const three = usdPerMtok.toFixed(3);
-  return `$${three.endsWith('0') ? usdPerMtok.toFixed(2) : three}/M`;
+  // Two decimals unless the third is significant ($0.125/M).
+  const rate = formatDecimal(usdPerMtok, usdPerMtok.toFixed(3).endsWith('0') ? 2 : 3);
+  return format(t({ comment: 'US dollars per million tokens: $3.00/M' })`$${rate}/M`);
 }
 
 // ---------------------------------------------------------------------------

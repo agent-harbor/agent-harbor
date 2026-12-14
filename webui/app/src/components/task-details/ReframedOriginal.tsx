@@ -11,6 +11,7 @@
  */
 
 import { For, Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 export interface ReframedOriginalProps {
   /** Who asked the original (the session or agent name). */
@@ -22,20 +23,36 @@ export interface ReframedOriginalProps {
 }
 
 export function ReframedOriginal(props: ReframedOriginalProps): JSX.Element {
+  const askedBy = () => {
+    const asker = props.asker;
+    return format(
+      t({
+        comment: 'Heading over the original question; asker is a session or agent name',
+      })`${asker} asked`,
+    );
+  };
   return (
     <div
       class="mx-2 mt-2 flex items-start gap-2 rounded bg-surface-section px-2 py-1.5 text-xs"
       data-testid="reframed-original"
     >
       <div class="min-w-0 flex-1">
-        <p class="m-0 text-secondary">{props.asker} asked</p>
-        <p class="m-0 line-clamp-2 text-[13px] leading-5 text-heading" title={props.question}>
+        <p class="m-0 text-secondary">{askedBy()}</p>
+        <p
+          class="m-0 line-clamp-2 text-[13px] leading-5 text-heading"
+          title={props.question}
+          dir="auto"
+        >
           {props.question}
         </p>
         <Show when={props.options && props.options.length > 0}>
-          <ul class="m-0 mt-1 flex flex-wrap gap-1 p-0" aria-label="Its options">
+          <ul class="m-0 mt-1 flex flex-wrap gap-1 p-0" aria-label={format(t`Its options`)}>
             <For each={props.options}>
-              {option => <li class="chip chip-neutral list-none">{option.label}</li>}
+              {option => (
+                <li class="chip chip-neutral list-none" dir="auto">
+                  {option.label}
+                </li>
+              )}
             </For>
           </ul>
         </Show>
@@ -51,10 +68,10 @@ export function ReframedOriginal(props: ReframedOriginalProps): JSX.Element {
           aria-describedby="reframed-ask-original-why"
           data-testid="reframed-ask-original"
         >
-          Ask the agent's question instead
+          {format(t`Ask the agent's question instead`)}
         </button>
         <span id="reframed-ask-original-why" class="text-[11px] text-secondary">
-          Not available yet
+          {format(t`Not available yet`)}
         </span>
       </div>
     </div>

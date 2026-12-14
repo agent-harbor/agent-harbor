@@ -170,6 +170,9 @@ struct LaunchFixture {
     workspace_path: PathBuf,
     /// The directory of the database file, for a fixture over one
     /// ([`Self::with_session_credentials`]); `None` for an in-memory one.
+    /// Only a Linux-only test reads it; elsewhere it only keeps the
+    /// directory alive.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     db_dir: Option<tempfile::TempDir>,
     _restore: EnvRestore,
 }
@@ -275,7 +278,9 @@ impl LaunchFixture {
     }
 
     /// Have the executor hand each launch a session registration token for
-    /// this server at `url` (the executor is not yet shared).
+    /// this server at `url` (the executor is not yet shared). Only a
+    /// Linux-only test uses it.
+    #[cfg(target_os = "linux")]
     fn with_session_registration_url(mut self, url: &str) -> Self {
         let executor = Arc::try_unwrap(self.executor)
             .unwrap_or_else(|_| panic!("the fixture's executor is not shared yet"));

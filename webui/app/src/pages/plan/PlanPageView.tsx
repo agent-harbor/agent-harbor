@@ -7,6 +7,7 @@
  */
 
 import { For, Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   DEFAULT_OUTPUT_DIRECTORY,
   PLAN_ITERATION_OPTIONS,
@@ -16,17 +17,24 @@ import {
 
 import type { PlanPageVM } from './plan-page-vm';
 
+/** The related-specs field's example: spec paths, shown as they are. */
+const RELATED_SPECS_EXAMPLE = 'specs/Auth.md, specs/OAuth2.md';
+
+/** The iteration values the iteration mode's help names; typed as they are. */
+const ITERATION_AUTO = 'auto';
+const ITERATION_SINGLE = '1';
+
 export function PlanPageView(props: { vm: PlanPageVM }): JSX.Element {
   const vm = props.vm;
   return (
     <div class="h-full overflow-y-auto bg-surface-page">
       <div class="mx-auto max-w-3xl px-6 py-8" data-testid="plan-page">
         <header class="mb-6">
-          <h1 class="text-xl font-semibold text-heading">Plan</h1>
+          <h1 class="text-xl font-semibold text-heading">{format(t({ ctx: 'noun' })`Plan`)}</h1>
           <p class="mt-1 text-sm text-secondary">
-            Draft a milestone file from a high-level goal. The outer agent runs the iterative
-            planning workflow until the structural and technical reviewers converge on a clean
-            milestone draft.
+            {format(
+              t`Draft a milestone file from a high-level goal. The outer agent runs the iterative planning workflow until the structural and technical reviewers converge on a clean milestone draft.`,
+            )}
           </p>
         </header>
 
@@ -39,12 +47,12 @@ export function PlanPageView(props: { vm: PlanPageVM }): JSX.Element {
         >
           <div>
             <label for="plan-goal" class="block text-sm font-medium text-heading">
-              Goal
+              {format(t`Goal`)}
             </label>
             <p class="mt-1 text-xs text-muted">
-              Describe what is being built, not how. Lines beginning with{' '}
-              <code class="font-mono">#</code> are treated as comments and stripped before
-              submission.
+              {format(
+                t`Describe what is being built, not how. Lines beginning with # are treated as comments and stripped before submission.`,
+              )}
             </p>
             <textarea
               id="plan-goal"
@@ -52,19 +60,31 @@ export function PlanPageView(props: { vm: PlanPageVM }): JSX.Element {
               class="mt-2 block h-64 w-full rounded border border-bdr bg-surface-card px-3 py-2 font-mono text-sm text-primary focus:border-brand/50 focus:outline-none"
               value={vm.state().goal}
               onInput={event => vm.setGoal(event.currentTarget.value)}
-              placeholder="Add per-tenant Postgres sharding to billing..."
+              placeholder={format(
+                t({
+                  comment: 'An example planning goal.',
+                })`Add per-tenant Postgres sharding to billing...`,
+              )}
+              dir="auto"
             />
           </div>
 
           <div class="grid grid-cols-1 gap-6 md:grid-cols-2">
             <div>
               <label for="plan-iteration" class="block text-sm font-medium text-heading">
-                Iteration mode
+                {format(t`Iteration mode`)}
               </label>
               <p class="mt-1 text-xs text-muted">
-                <span class="font-mono">auto</span> runs the convergence loop with the default
-                safety cap; <span class="font-mono">1</span> emits a single-pass draft; an explicit
-                count fixes the number of review/fix cycles.
+                {(() => {
+                  const auto = ITERATION_AUTO;
+                  const single = ITERATION_SINGLE;
+                  return format(
+                    t({
+                      comment:
+                        'auto and single are the iteration values "auto" and "1", typed as they are.',
+                    })`${auto} runs the convergence loop with the default safety cap; ${single} emits a single-pass draft; an explicit count fixes the number of review/fix cycles.`,
+                  );
+                })()}
               </p>
               <select
                 id="plan-iteration"
@@ -85,11 +105,12 @@ export function PlanPageView(props: { vm: PlanPageVM }): JSX.Element {
 
             <div>
               <label for="plan-output" class="block text-sm font-medium text-heading">
-                Output path
+                {format(t`Output path`)}
               </label>
               <p class="mt-1 text-xs text-muted">
-                Leave empty to use the inferred path. The inferred path updates as you type the
-                goal.
+                {format(
+                  t`Leave empty to use the inferred path. The inferred path updates as you type the goal.`,
+                )}
               </p>
               <input
                 id="plan-output"
@@ -99,21 +120,25 @@ export function PlanPageView(props: { vm: PlanPageVM }): JSX.Element {
                 value={vm.state().outputOverride}
                 onInput={event => vm.setOutputOverride(event.currentTarget.value)}
                 placeholder={`${DEFAULT_OUTPUT_DIRECTORY}/...`}
+                dir="ltr"
               />
               <p class="mt-2 text-xs text-secondary" data-testid="plan-output-preview">
-                Preview: <span class="font-mono">{vm.plan().outputPreview}</span>
+                {format(t({ comment: 'Followed by the path the plan is written to.' })`Preview:`)}{' '}
+                <span class="font-mono" dir="ltr">
+                  {vm.plan().outputPreview}
+                </span>
               </p>
             </div>
           </div>
 
           <div>
             <label for="plan-related-specs" class="block text-sm font-medium text-heading">
-              Related specs
+              {format(t`Related specs`)}
             </label>
             <p class="mt-1 text-xs text-muted">
-              Workspace-relative spec paths, comma- or newline-separated. Surfaced to the outer
-              agent as related reading. A dedicated multi-select picker pulling from the repository
-              spec tree is deferred — see the IP-M12 implementation notes.
+              {format(
+                t`Workspace-relative spec paths, comma- or newline-separated. Surfaced to the outer agent as related reading. A dedicated multi-select picker pulling from the repository spec tree is deferred — see the IP-M12 implementation notes.`,
+              )}
             </p>
             <textarea
               id="plan-related-specs"
@@ -121,7 +146,8 @@ export function PlanPageView(props: { vm: PlanPageVM }): JSX.Element {
               class="mt-2 block h-20 w-full rounded border border-bdr bg-surface-card px-3 py-2 font-mono text-sm text-primary focus:border-brand/50 focus:outline-none"
               value={vm.state().relatedSpecsRaw}
               onInput={event => vm.setRelatedSpecs(event.currentTarget.value)}
-              placeholder="specs/Auth.md, specs/OAuth2.md"
+              placeholder={RELATED_SPECS_EXAMPLE}
+              dir="ltr"
             />
           </div>
 
