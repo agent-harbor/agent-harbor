@@ -36835,14 +36835,14 @@
               "string",
               "null"
             ],
-            "description": "The WebUI's motion setting (`ui.motion`): \"system\", \"on\" or \"off\".\nA `PUT` with any other value is refused."
+            "description": "The WebUI's motion setting (`ui.motion`): \"system\", \"on\" or \"off\";\nstored as an opaque token (1-64 characters of `[a-z0-9-]`)."
           },
           "motion_speed": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The WebUI's motion speed (`ui.motionSpeed`): \"slow\", \"normal\" or\n\"fast\". A `PUT` with any other value is refused."
+            "description": "The WebUI's motion speed (`ui.motionSpeed`): \"slow\", \"normal\" or\n\"fast\"; stored as an opaque token (1-64 characters of `[a-z0-9-]`)."
           },
           "open_ide_preference": {
             "oneOf": [
