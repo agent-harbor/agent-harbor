@@ -19515,6 +19515,12 @@ pub struct UserPreferences {
     /// "fast"; stored as an opaque token (1-64 characters of `[a-z0-9-]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_speed: Option<String>,
+    /// The interface language (`specs/Localization.md`): a BCP 47 language
+    /// tag such as "de" or "pt-BR", or "auto" to follow the browser's
+    /// languages. Stored as written; a client negotiates it against the
+    /// catalogs it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     /// Preferred IDE for local `agent-harbor://task/...` Open IDE actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_ide_preference: Option<OpenIdePreference>,

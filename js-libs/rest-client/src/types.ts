@@ -8504,6 +8504,8 @@ export interface UserPreferences {
   motion?: string;
   /** The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or "fast" */
   motion_speed?: string;
+  /** The interface language: a BCP 47 tag, or "auto" to follow the browser */
+  locale?: string;
   /** Preferred IDE for local `agent-harbor://task/...` Open IDE actions */
   open_ide_preference?: OpenIdePreference;
   /** Persisted WebUI voice settings */

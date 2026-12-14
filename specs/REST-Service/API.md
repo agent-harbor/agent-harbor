@@ -7076,6 +7076,15 @@ are updated.
     field of `ah_rest_api_contract::UserPreferences`
     (`motion_speed: Option<String>`, merged like `theme`) and is synced by
     clients exactly as `theme` is. The account mirror below covers it too.
+  - `locale`, when set, is the user's interface language as an account
+    preference ([Localization.md](../Localization.md), L10N.T6): a BCP 47
+    language tag (`de`, `pt-BR`, `zh-Hans`) or `auto` to follow the
+    browser's languages. The server stores it as written; the WebUI
+    negotiates it against the catalogs it has and copies it into the
+    `ah-locale` cookie that server rendering reads. A `PUT` with a value
+    that is neither `auto` nor a well-formed tag (at most 35 characters of
+    letters and digits in `-`-separated parts, the first 2 to 8 letters)
+    is refused with `400` and changes nothing.
   - The server stores `motion` and `motion_speed` as opaque strings, as it
     does `theme`, so a value a newer release adds needs no server change:
     clients validate them and treat a value they do not know as unset. It

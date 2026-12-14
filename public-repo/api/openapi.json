@@ -36820,6 +36820,13 @@
             ],
             "description": "Auto-show inbox when tasks need input."
           },
+          "locale": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The interface language (`specs/Localization.md`): a BCP 47 language\ntag such as \"de\" or \"pt-BR\", or \"auto\" to follow the browser's\nlanguages. Stored as written; a client negotiates it against the\ncatalogs it has."
+          },
           "manager_default_auto_answer": {
             "type": [
               "array",

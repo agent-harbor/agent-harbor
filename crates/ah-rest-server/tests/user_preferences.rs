@@ -286,3 +286,46 @@ async fn motion_preferences_are_stored_merged_and_validated() {
         "the mixed PUT changed nothing: {preferences}"
     );
 }
+
+/// The interface language (`locale`, L10N.T6): a BCP 47 tag or "auto",
+/// stored and merged like the other fields; anything else is refused and
+/// changes nothing (specs/REST-Service/API.md § User Preferences).
+#[tokio::test(flavor = "multi_thread")]
+async fn locale_preference_is_stored_merged_and_validated() {
+    let fixture = Fixture::start().await;
+    let (status, body) = fixture.put(&json!({"locale": "pt-BR"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.get().await["locale"], json!("pt-BR"));
+    for good in ["auto", "de", "zh-Hans", "sr-Latn-RS", "en-US-x-test"] {
+        let (status, body) = fixture.put(&json!({"locale": good})).await;
+        assert_eq!(status, StatusCode::OK, "{good}: {body}");
+    }
+    let (status, _) = fixture.put(&json!({"locale": "de", "theme": "dark"})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let long = format!("en-{}", "abcdefgh-".repeat(4));
+    for bad in [
+        json!({"locale": ""}),
+        json!({"locale": "e"}),
+        json!({"locale": "en_US"}),
+        json!({"locale": "en--US"}),
+        json!({"locale": "de;"}),
+        json!({"locale": "über"}),
+        json!({"locale": long}),
+        json!({"theme": "light", "locale": "<script>"}),
+    ] {
+        let (status, body) = fixture.put(&bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    let preferences = fixture.get().await;
+    assert_eq!(
+        preferences["locale"],
+        json!("de"),
+        "unchanged: {preferences}"
+    );
+    assert_eq!(
+        preferences["theme"],
+        json!("dark"),
+        "unchanged: {preferences}"
+    );
+}

@@ -295,6 +295,29 @@ fn is_preference_token(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Whether `value` is "auto" or has the shape of a BCP 47 language tag
+/// (RFC 5646, https://www.rfc-editor.org/rfc/rfc5646): at most 35
+/// characters of ASCII letters and digits in `-`-separated subtags of 1 to 8,
+/// the first 2 to 8 letters. The client negotiates it, so a well-formed tag
+/// with no catalog behind it is fine; this keeps junk out of the cookie a
+/// client writes from it.
+fn is_locale_preference(value: &str) -> bool {
+    if value == "auto" {
+        return true;
+    }
+    if value.is_empty() || value.len() > 35 {
+        return false;
+    }
+    value.split('-').enumerate().all(|(index, subtag)| {
+        let alphanumeric = subtag.bytes().all(|b| b.is_ascii_alphanumeric());
+        if index == 0 {
+            (2..=8).contains(&subtag.len()) && subtag.bytes().all(|b| b.is_ascii_alphabetic())
+        } else {
+            (1..=8).contains(&subtag.len()) && alphanumeric
+        }
+    })
+}
+
 /// Refuses a `PUT` whose `motion` or `motion_speed` is not a preference
 /// token. The values themselves are opaque, as `theme`'s are: a value a newer
 /// client adds is stored, and clients treat one they do not know as unset.
@@ -309,6 +332,13 @@ fn validate_preferences(incoming: &UserPreferences) -> Result<(), ServerError> {
                     "{field} must be 1-64 characters of [a-z0-9-], not {value:?}"
                 )));
             }
+        }
+    }
+    if let Some(locale) = &incoming.locale {
+        if !is_locale_preference(locale) {
+            return Err(ServerError::BadRequest(format!(
+                "locale must be \"auto\" or a BCP 47 language tag, not {locale:?}"
+            )));
         }
     }
     Ok(())
@@ -329,6 +359,9 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     }
     if incoming.motion_speed.is_some() {
         existing.motion_speed = incoming.motion_speed;
+    }
+    if incoming.locale.is_some() {
+        existing.locale = incoming.locale;
     }
     if incoming.open_ide_preference.is_some() {
         existing.open_ide_preference = incoming.open_ide_preference;
@@ -591,6 +624,7 @@ mod tests {
             theme: Some("dark".to_string()),
             motion: Some("off".to_string()),
             motion_speed: Some("slow".to_string()),
+            locale: Some("de".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
             show_real_cost: Some(false),
             manager_default_auto_answer: Some(vec!["questions".to_string()]),
