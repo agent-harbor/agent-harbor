@@ -348,9 +348,15 @@ async fn a_minimax_key_and_group_are_checked_sealed_listed_shown_and_removed() {
     );
     assert_eq!(provider.minimax_calls(), 1, "exactly one check");
 
+    // The account is labelled `minimax`, but its key is sealed under the
+    // OpenCode member `minimax-coding-plan` (KeyPlan::Minimax, M22).
     let sealed = device.sealed("minimax").await;
-    assert_eq!(sealed["minimax"]["key"], KEY);
-    assert_eq!(sealed["minimax"]["group_id"], GROUP_ID);
+    assert_eq!(sealed["minimax-coding-plan"]["key"], KEY);
+    assert_eq!(sealed["minimax-coding-plan"]["group_id"], GROUP_ID);
+    assert!(
+        sealed.get("minimax").is_none(),
+        "not the pay-as-you-go member"
+    );
 
     // The same key again: nothing written, no second check.
     let again = device.ah(&log, &add_args(&["--group-id", GROUP_ID]), Some(KEY)).await;
@@ -531,7 +537,10 @@ async fn only_with_user_scope_writes_the_policy_and_seals() {
     );
     assert_eq!(outcome["policy"]["changed"], true);
     assert_eq!(provider.minimax_calls(), 1);
-    assert_eq!(device.sealed("minimax").await["minimax"]["key"], KEY);
+    assert_eq!(
+        device.sealed("minimax").await["minimax-coding-plan"]["key"],
+        KEY
+    );
 
     let table = config_core::account_policy_store::read_layer(&device.user_config())
         .expect("read the user layer");
