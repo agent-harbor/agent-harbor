@@ -25,15 +25,40 @@
  * end)` is the term), matching DOM selection and `String` indexing.
  */
 
+import { format, t } from '../l10n';
 import {
   FILTER_TERM,
   canonicalFilterQuery,
   desugarFilterTerm,
+  negationUnsupportedMessage,
   parseValues,
   splitTerms,
+  unknownFilterKeyMessage,
   type FilterQueryErrorCode,
   type FilterSigil,
 } from './filter-language.js';
+
+/** `after: takes a single date`: a date key given more than one value (the session search's too). */
+export function singleDateMessage(key: string): string {
+  return format(
+    t({ comment: 'key: a date filter key, kept as it is' })`${key}: takes a single date`,
+  );
+}
+
+/** `repo: needs a value`: a key with nothing after its `:` (the session search's too). */
+export function needsValueMessage(key: string): string {
+  return format(t({ comment: 'key: a filter key, kept as it is' })`${key}: needs a value`);
+}
+
+/** The date syntax a date key takes (the session search's too). */
+export function dateSyntaxMessage(key: string): string {
+  return format(
+    t({
+      comment:
+        'key: a date filter key, kept as it is; 7d, 4w, 6m, 1y are query syntax, kept as they are',
+    })`${key}: takes YYYY-MM-DD or a relative age such as 7d, 4w, 6m, 1y`,
+  );
+}
 
 /** The filter keys of the query language, in canonical serialization order. */
 export const HISTORY_QUERY_KEYS = [
@@ -347,7 +372,11 @@ function resolveDate(key: string, raw: string, now: Date, timeZone: string): Dat
       date.day >= 1 &&
       date.day <= daysInMonth(date.year, date.month);
     if (!validDay) {
-      return { ok: false, code: 'invalid_value', message: `${raw} is not a calendar date` };
+      return {
+        ok: false,
+        code: 'invalid_value',
+        message: format(t({ comment: 'raw: the date as typed' })`${raw} is not a calendar date`),
+      };
     }
     canonical = raw;
   } else if (relative) {
@@ -360,14 +389,14 @@ function resolveDate(key: string, raw: string, now: Date, timeZone: string): Dat
     return {
       ok: false,
       code: 'invalid_value',
-      message: `${key}: takes YYYY-MM-DD or a relative age such as 7d, 4w, 6m, 1y`,
+      message: dateSyntaxMessage(key),
     };
   }
   if (date.year < MIN_YEAR || date.year > MAX_YEAR) {
     return {
       ok: false,
       code: 'invalid_value',
-      message: `${key}:${raw} is outside ${MIN_YEAR}-${MAX_YEAR}`,
+      message: yearRangeMessage(key, raw),
     };
   }
   return {
@@ -379,6 +408,18 @@ function resolveDate(key: string, raw: string, now: Date, timeZone: string): Dat
 // =============================================================================
 // Parser
 // =============================================================================
+
+/** `after:1900-01-01 is outside 1970-2100`. */
+function yearRangeMessage(key: string, raw: string): string {
+  const min = String(MIN_YEAR);
+  const max = String(MAX_YEAR);
+  return format(
+    t({
+      comment:
+        'key: the date filter key; raw: the date as typed; min, max: the first and last years accepted',
+    })`${key}:${raw} is outside ${min}-${max}`,
+  );
+}
 
 function isKey(key: string): key is HistoryQueryKey {
   return (HISTORY_QUERY_KEYS as readonly string[]).includes(key);
@@ -421,28 +462,39 @@ function parseFilterTerm(
   const typedKey = match[2] ?? '';
   const key = typedKey.toLowerCase();
   if (!isKey(key)) {
-    return { ok: false, code: 'unknown_key', message: `Unknown filter key "${typedKey}"` };
+    return { ok: false, code: 'unknown_key', message: unknownFilterKeyMessage(typedKey) };
   }
   if (negated && key !== 'provider') {
+    const negation = negationUnsupportedMessage(key);
     return {
       ok: false,
       code: 'negation_unsupported',
-      message: `Only provider: can be negated; -${key}: is not supported`,
+      message: format(
+        t({
+          comment: 'negation: the sentence "-key: is not supported"; provider: is a filter key',
+        })`Only provider: can be negated; ${negation}`,
+      ),
     };
   }
   const valueText = text.slice(match[0].length);
   if (valueText === '') {
-    return { ok: false, code: 'missing_value', message: `${key}: needs a value` };
+    return { ok: false, code: 'missing_value', message: needsValueMessage(key) };
   }
   const parsed = parseValues(key, valueText);
   if (!parsed.ok) return parsed;
 
   if (key === 'after' || key === 'before') {
     if (parsed.values.length > 1) {
-      return { ok: false, code: 'single_value_key', message: `${key}: takes a single date` };
+      return { ok: false, code: 'single_value_key', message: singleDateMessage(key) };
     }
     if (filters[key]) {
-      return { ok: false, code: 'single_value_key', message: `${key}: may appear only once` };
+      return {
+        ok: false,
+        code: 'single_value_key',
+        message: format(
+          t({ comment: 'key: a filter key, kept as it is' })`${key}: may appear only once`,
+        ),
+      };
     }
     const resolved = resolveDate(key, parsed.values[0] ?? '', now, timeZone);
     if (!resolved.ok) return resolved;
@@ -454,10 +506,24 @@ function parseFilterTerm(
     const values = parsed.values.map(v => v.toLowerCase());
     const invalid = values.find(v => !enumeration.includes(v));
     if (invalid !== undefined) {
+      // "coding or chat": the accepted values, each as it is, the last joined by "or".
+      const expected = enumeration.reduce((joined, value) =>
+        format(
+          t({
+            comment:
+              'joined: accepted values already joined ("coding"); value: the next accepted value',
+          })`${joined} or ${value}`,
+        ),
+      );
       return {
         ok: false,
         code: 'invalid_value',
-        message: `"${invalid}" is not a valid ${key}; expected ${enumeration.join(' or ')}`,
+        message: format(
+          t({
+            comment:
+              'invalid: the value as typed; key: the filter key; expected: the accepted values',
+          })`"${invalid}" is not a valid ${key}; expected ${expected}`,
+        ),
       };
     }
     return { ok: true, key, negated, values };

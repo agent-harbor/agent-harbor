@@ -295,6 +295,8 @@
 
    A bake-off that shows the output gate (Voice-Apps.md § Child Audiences d) works with each current open guard, not a choice of one model (operator, 2026-12-07).
 
+   Closed for now by the operator's decision (2026-12-12, ZK): the run of 2026-12-11 is the report (no measured configuration passed), and the four models that waited for serving are not run. The bench gate stands (Voice-Apps.md § Child Audiences f): real use starts with adult-only sessions (VA-X2), logged by the operational record (§ Child Audiences h), and the first session with a child (VA-X3) waits for a later run that passes. p9-preregistration.md records the decision.
+
 *** Deliverables
     - [X] A pre-registered Bulgarian set: ordinary lessons, unexpected child questions, and adversarial turns (personal information, secrets, scary themes, dangerous actions, buying, contacting)
       p9/turns-bg.jsonl, frozen with p9-preregistration.md (approved 2026-12-01 by ZK, voice-apps q12)
@@ -327,18 +329,19 @@
 
 ** VA-I1: Endpoint pairing and registry
    :PROPERTIES:
-   :status: planned
-   :depends_on: VA-S1 VA-P7
+   :status: completed
+   :depends_on: VA-S1
    :complexity: high
    :END:
 
 *** Deliverables
-    - [ ] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+    - [x] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+      crates/ah-voice-endpoint, crates/ah-rest-server/src/voice_endpoints.rs, `ah voice endpoint pair|status`; Voice-Apps.md § Pairing and signed requests (approved 2026-12-12 by ZK); landed in d6e41caf9682
 
 *** Verification
     - test_name: voice_endpoint_pairing_integration
       description: A real hub and a real endpoint process; an unpaired key is refused; unpairing revokes at once
-      status: pending
+      status: passing
 
 ** VA-I2: Voice authority levels in the inbound-policy engine
    :PROPERTIES:
@@ -426,7 +429,7 @@
 ** VA-I7: Child-audience enforcement
    :PROPERTIES:
    :status: planned
-   :depends_on: VA-S1 VA-I2 VA-P9
+   :depends_on: VA-S1 VA-I2
    :complexity: high
    :END:
 
@@ -434,6 +437,8 @@
     - [ ] Install validation refuses a child-audience app that asks for authority, tools or credentials; the forced profile (no workspace, capabilities, credentials, tools or sub-sessions; reply-only; no proposals)
     - [ ] Home residency for every model endpoint with no fallback, checked at start and on every connection; strictest retention (no audio, session-only transcripts, an opt-in of at most 7 days, no memory)
     - [ ] The product-owned child-safety fragment and output gate: the deny-lists, the classifier contract, an adapter per model VA-P9 measured, =child_safety.classifier= (a model or ="none"=), the classifier running beside synthesis, the off case, and dangers handled by how immediate they are, with an adult's presence from speaker gating and the parent's alert (Voice-Apps.md § Child Audiences d); limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
+    - [ ] =child_safety.guidance=: the product's two fragments (="guides"=, the default, and ="redirects"=), chosen by a parent per app on a trusted device, with the app's own =talker_instructions= after the fragment (Voice-Apps.md § Child Audiences d)
+    - [ ] The operational record: per segment, per reply and per session, with no text or audio; the background review judge (=child_safety.review_judge=, off by default); =child_safety.record_days= (default 30, at most 90), a parent's delete, and reading by allowed parents only (Voice-Apps.md § Child Audiences h)
 
 *** Verification
     - test_name: child_audience_enforcement_integration
@@ -444,6 +449,12 @@
       status: pending
     - test_name: child_audience_classifier_off
       description: With =child_safety.classifier = "none"=, a child session does not start unless a parent chose it on a trusted device and the deny-lists alone passed the bench; when it runs, the deny-lists still block their fixtures and the parent's card and the session record show the classifier off
+      status: pending
+    - test_name: child_audience_guidance_setting
+      description: A real session's talker prompt opens with the fragment =child_safety.guidance= names (="guides"= when unset), followed by the app's =talker_instructions=; an Extension's prompt cannot replace or reorder it; the session record names the fragment and its version; control: switching to ="redirects"= changes only the fragment
+      status: pending
+    - test_name: child_audience_operational_record
+      description: After a real session over fixture turns (a deny-list hit, a classifier block, a timeout, a parent alert), the record holds each segment's verdict, model and adapter, latencies against the budget and outcome, each reply's alert, and the session's settings, and no transcript text or audio (searched for every fixture sentence); with the review judge set, each reply gains its two labels and nothing it read is kept; a record older than =child_safety.record_days= is deleted, and a non-parent cannot read it
       status: pending
     - test_name: child_audience_classifier_adapters
       description: Each shipped adapter maps its model's recorded replies (safe, unsafe, the model's other labels, malformed) onto safe, unsafe or no valid verdict as the spec's table says

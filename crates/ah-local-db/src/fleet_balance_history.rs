@@ -3,7 +3,7 @@
 
 //! The fleet balance history of an organization
 //! (`specs/Fleet-Balance/Balance-Model.md`, Balance history; milestone
-//! FBAL-M4; migration `20261211160000_fleet_balance_history`): the raw
+//! FBAL-M4; migration `20261214090000_fleet_balance_history`): the raw
 //! samples of each pool, their hourly rollups, and the waste events.
 //!
 //! A sample and a rollup are opaque JSON documents here, the shape

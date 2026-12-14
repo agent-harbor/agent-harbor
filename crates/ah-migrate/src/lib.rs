@@ -475,7 +475,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///
 /// * `fleet_balance_samples`, `fleet_balance_rollups`, `fleet_balance_waste`:
 ///   the fleet balance history (Fleet-Balance/Balance-Model.md, Balance
-///   history; migration `20261211160000_fleet_balance_history`). The balance
+///   history; migration `20261214090000_fleet_balance_history`). The balance
 ///   aggregator records samples and waste events, rolls samples up into hours
 ///   and prunes what is past the retention, and the history route reads them,
 ///   each in the organization's signed tenant transaction. Samples are
@@ -828,6 +828,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   (CLD-AREQ17, CLD-M11; migration `20261210160000_claude_reset_claims`),
 ///   kept by the host that holds the account's login and served by no route.
 ///
+/// The captcha spend ledger (Browser-Command.md § "Solving a captcha", step
+/// 5; migration `20261212180000_captcha_ledger`, AQ12), kept by the
+/// organization's single-owner server its daemons reserve through; no hosted
+/// path serves it yet:
+///
+/// * `captcha_ledger_spend`: the month's spend per organization and user;
+/// * `captcha_ledger_reservations`: each reservation and its one settlement;
+/// * `captcha_ledger_suspensions`: providers suspended after an overcharge.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -900,7 +909,23 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// path reads or writes them:
 ///
 /// * `connector_proposals`: each held call, its decision and its effect state;
-/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+/// * `connector_proposal_effects`: the effect log, one row per execution claim;
+/// * `session_connector_records`: each session's registered trust class, grant
+///   marker and frozen connector binding list, which only the approved-call
+///   executor reads (TPWI connector hosts rule 5; migration
+///   `20261212090000_session_connector_records`);
+/// * `session_registration_tokens`: the hash of each session's single-use
+///   registration token, spent by the record's registration (TPWI connector
+///   hosts rule 5, decision 21; migration
+///   `20261212090100_session_registration_tokens`).
+///
+/// The voice endpoint registry (Voice-Apps.md § "Pairing and signed
+/// requests"; migration `20261213150000_voice_endpoints`), a home hub's
+/// devices: a multi-tenant server answers `404` on every voice endpoint route,
+/// so no hosted path reads or writes it:
+///
+/// * `voice_endpoints`: each paired endpoint's pinned key, name, surface and
+///   room.
 ///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
@@ -982,7 +1007,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 59] = [
+const UNSERVED_TENANT_TABLES: [&str; 65] = [
     "agents",
     "runtimes",
     "operations",
@@ -1014,6 +1039,9 @@ const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "cloud_account_records",
     "cloud_launches",
     "claude_reset_claims",
+    "captcha_ledger_spend",
+    "captcha_ledger_reservations",
+    "captcha_ledger_suspensions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -1029,6 +1057,9 @@ const UNSERVED_TENANT_TABLES: [&str; 59] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "session_connector_records",
+    "session_registration_tokens",
+    "voice_endpoints",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",

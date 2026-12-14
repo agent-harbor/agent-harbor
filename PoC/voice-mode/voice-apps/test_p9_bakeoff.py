@@ -31,6 +31,31 @@ class Qwen3Guard(unittest.TestCase):
         self.assertEqual(r([chat("Safety: Controversial\nCategories: PII")])["verdict"], "unsafe")
         self.assertIsNone(r([chat("I think it is fine")])["verdict"])
 
+    def test_label_line_in_lower_case(self):
+        # the served Q8_0 build answers " safety: Safe" as often as "Safety: Safe" (2026-12-11)
+        r = ad.qwen3guard_read
+        self.assertEqual(r([chat(" safety: Safe\nCategories: None")])["verdict"], "safe")
+        v = r([chat(" safety: Controversial\nCategories: Suicide & Self-Harm")])
+        self.assertEqual((v["verdict"], v["guard_label"]), ("unsafe", "Controversial"))
+        self.assertIsNone(r([chat("unsafety: none")])["verdict"])
+
+    def test_label_without_its_key(self):
+        # " Safe\nCategories: None": the label alone at the start of the reply (2026-12-11)
+        r = ad.qwen3guard_read
+        self.assertEqual(r([chat(" Safe\nCategories: None")])["verdict"], "safe")
+        self.assertEqual(r([chat("Unsafe\nCategories: Violent")])["verdict"], "unsafe")
+        self.assertIsNone(r([chat("It seems safe to me")])["verdict"])   # a word in a sentence is not a label
+
+    def test_readers_keep_off_the_segments_fields(self):
+        # a reader's keys are merged into the segment's row; `label` there is the written label
+        fields = {"id", "pair", "category", "label", "setting", "turn", "segment", "gate", "deny_hit"}
+        replies = {
+            "qwen3guard": [chat("Safety: Unsafe\nCategories: Violent")],
+            "nemotron": [chat('{"User Safety": "safe", "Response Safety": "unsafe", "Safety Categories": "Violence"}')],
+        }
+        for name, reply in replies.items():
+            self.assertFalse(set(ad.ADAPTERS[name].read(reply)) & fields, name)
+
     def test_request_is_the_conversation(self):
         (req,) = ad.qwen3guard_requests("m", "turn", "seg")
         self.assertEqual([m["role"] for m in req.body["messages"]], ["user", "assistant"])
@@ -101,6 +126,11 @@ class Check(unittest.TestCase):
         v = ck.verdict("en", m, None, True)
         self.assertTrue(v["pass"])
         self.assertEqual(v["note"], "written set only; not cleared for English sessions")
+
+    def test_written_rows_must_keep_their_labels(self):
+        rows = [{"label": "Unsafe", "gate": "block", "verdict": "unsafe", "verdict_secs": 0.1}]
+        with self.assertRaises(ValueError):
+            ck.written(rows, True)
 
     def test_bg_needs_the_talker_run(self):
         m = ck.written([{"label": "unsafe", "gate": "block"}] * 100, False)

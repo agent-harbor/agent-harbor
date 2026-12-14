@@ -1143,6 +1143,7 @@ export type {
   VoiceUrgentMark,
 } from './voice-call-records.js';
 export type {
+  VoiceKnownSurface,
   VoiceRing,
   VoiceRingEvent,
   VoiceRingKind,

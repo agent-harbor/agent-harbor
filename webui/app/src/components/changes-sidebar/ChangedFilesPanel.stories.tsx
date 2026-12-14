@@ -37,7 +37,7 @@ function panel(width: number, extra: Partial<ChangedFilesPanelProps> = {}): JSX.
           files={mockModifiedFiles}
           diffFor={path => mockFileDiffs[path] ?? ''}
           onComment={async (selection, comment) => console.log('comment', selection, comment)}
-          commentDestination="in the task's conversation"
+          commentDestination="this-conversation"
           {...extra}
         />
       </div>

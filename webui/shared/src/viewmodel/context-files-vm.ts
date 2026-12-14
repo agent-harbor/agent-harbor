@@ -12,6 +12,8 @@
  * dependencies. All logic is synchronous state management.
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -73,13 +75,17 @@ export function groupByReason(files: ContextFileInfo[]): ContextFilesGrouped {
   return result;
 }
 
+/** `No files`: the empty state of a file list (also the context breakdown's). */
+export function noFilesLabel(): string {
+  return format(t`No files`);
+}
+
 /**
  * Formats a file count for display.
  */
 export function formatFileCount(count: number): string {
-  if (count === 0) return 'No files';
-  if (count === 1) return '1 file';
-  return `${count} files`;
+  if (count === 0) return noFilesLabel();
+  return format(tn('{$count} file', '{$count} files', { count }));
 }
 
 // =============================================================================

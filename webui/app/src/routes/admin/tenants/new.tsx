@@ -10,6 +10,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useNavigate } from '@solidjs/router';
 
 import { CreateTenantPageView } from '~/pages/admin/CreateTenantPageView';
@@ -21,7 +22,7 @@ export default function CreateTenantPage() {
   const vm = createCreateTenantPageVM(useAdminApi(), { navigate: path => navigate(path) });
   return (
     <>
-      <Title>Create Tenant - Agent Harbor Admin</Title>
+      <Title>{format(t`Create Tenant - Agent Harbor Admin`)}</Title>
       <CreateTenantPageView vm={vm} />
     </>
   );

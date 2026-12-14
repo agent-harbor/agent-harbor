@@ -3,26 +3,26 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-indent-snap                                               ║
+║ Agent Activity  code-indent-snap  · Everything                                 ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
+║   THOUGHT Nested code:                                                         ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Nested code:                                                           │   ║
-║   │                                                                        │   ║
-║   │   rust                                               ❐                 │   ║
-║   │   fn outer() {                                                         │   ║
-║   │       fn inner() {                                                     │   ║
-║   │           println!("deeply nested");                                   │   ║
-║   │       }                                                                │   ║
-║   │       inner();                                                         │   ║
-║   │   }                                                                    │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║       rust                                               ❐                     ║
+║       fn outer() {                                                             ║
+║           fn inner() {                                                         ║
+║               println!("deeply nested");                                       ║
+║           }                                                                    ║
+║           inner();                                                             ║
+║       }                                                                        ║
+║                                                                                ║
+║     Preserves indentation.                                                     ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

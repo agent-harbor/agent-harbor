@@ -23,6 +23,8 @@
 import { For, Show, createSignal, type Accessor, type JSX } from 'solid-js';
 
 import type { ApprovalRequest } from '@agent-harbor/rest-client';
+
+import { format, t } from '../../../l10n';
 import {
   ApprovalRequestVM,
   formatAmount,
@@ -32,6 +34,55 @@ import {
   settledByLabel,
   settledRunsAt,
 } from '../../../viewmodel/approval-request-vm.js';
+import { MESSAGE_SLOT, SlottedText } from '../../common/message-slot.js';
+import { approvalActionLabel, rejectLabel } from './card-labels.js';
+
+/**
+ * Whether `at` has passed at `nowMs`, by the rule `formatTimeLeft` uses for
+ * its "expired" (less than a second left). The card asks this instead of
+ * comparing that function's text, which is localized.
+ */
+function isPast(at: string | undefined, nowMs: number): boolean {
+  if (!at) return false;
+  const ms = Date.parse(at);
+  return !Number.isNaN(ms) && Math.floor((ms - nowMs) / 1000) <= 0;
+}
+
+/**
+ * When a granted step runs: "Runs at <time> unless cancelled." or, with a
+ * countdown, "Runs at <time> unless cancelled (in 5m)." with the parenthetical
+ * in its own element.
+ */
+function RunsAtSentence(props: { time: string; countdown: string | undefined }): JSX.Element {
+  const sentence = () => {
+    const time = props.time;
+    const countdown = MESSAGE_SLOT;
+    return format(
+      t({
+        comment:
+          'time: when the approved step runs; countdown: a parenthetical such as "(in 5m)" or "(running now)"',
+      })`Runs at ${time} unless cancelled ${countdown}.`,
+    );
+  };
+  return (
+    <Show
+      when={props.countdown}
+      fallback={(() => {
+        const time = props.time;
+        return format(
+          t({ comment: 'time: when the approved step runs' })`Runs at ${time} unless cancelled.`,
+        );
+      })()}
+    >
+      {countdown => (
+        <SlottedText
+          text={sentence()}
+          slots={[() => <span data-testid="approval-request-countdown">{countdown()}</span>]}
+        />
+      )}
+    </Show>
+  );
+}
 
 export interface ApprovalRequestCardProps {
   /** The view model driving the card(s). */
@@ -47,7 +98,7 @@ export interface ApprovalRequestCardProps {
 export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Element {
   const [tick, setTick] = createSignal(0);
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(n => n + 1);
   };
   // Any VM mutation or host revision change re-reads the VM.
   const gate = (): void => {
@@ -75,7 +126,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
         when={requests().length > 0}
         fallback={
           <div class="text-muted py-2 text-xs" data-testid="approval-request-empty">
-            No pending approval requests.
+            {format(t`No pending approval requests.`)}
           </div>
         }
       >
@@ -105,7 +156,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                     class="text-xs font-bold tracking-wider text-question-fg uppercase"
                     data-testid="approval-request-label"
                   >
-                    {granted() ? 'STEP STARTING SOON' : 'APPROVAL REQUIRED'}
+                    {granted() ? format(t`STEP STARTING SOON`) : format(t`APPROVAL REQUIRED`)}
                   </span>
                   <span
                     class="rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
@@ -116,18 +167,28 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                   <span
                     class="rounded-full border border-bdr bg-surface-hover px-2 py-0.5 text-xs text-secondary"
                     data-testid="approval-request-category"
-                    title="The Organizational-Context grant needed to decide this request"
+                    title={format(
+                      t`The Organizational-Context grant needed to decide this request`,
+                    )}
                   >
                     {request.category}
                   </span>
                   <Show when={left()}>
                     {value => (
                       <span
-                        class="ml-auto text-xs text-muted"
+                        class="ms-auto text-xs text-muted"
                         data-testid="approval-request-expiry"
                         title={request.expiresAt}
                       >
-                        {value() === 'expired' ? 'Expired' : `Expires in ${value()}`}
+                        {(() => {
+                          if (isPast(request.expiresAt, now())) return format(t`Expired`);
+                          const remaining = value();
+                          return format(
+                            t({
+                              comment: 'remaining: the time left, e.g. 1h 5m',
+                            })`Expires in ${remaining}`,
+                          );
+                        })()}
                       </span>
                     )}
                   </Show>
@@ -135,6 +196,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
 
                 <p
                   class="mb-2 text-sm font-medium break-words text-primary"
+                  dir="auto"
                   data-testid="approval-request-summary"
                 >
                   {request.step.summary}
@@ -143,22 +205,27 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                 {/* What exactly will happen */}
                 <dl class="mb-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
                   <Show when={request.step.counterparty}>
-                    <dt class="text-muted">To</dt>
+                    <dt class="text-muted">{format(t({ ctx: 'recipient' })`To`)}</dt>
                     <dd
                       class="break-words text-primary"
+                      dir="auto"
                       data-testid="approval-request-counterparty"
                     >
                       {request.step.counterparty}
                     </dd>
                   </Show>
                   <Show when={request.step.site}>
-                    <dt class="text-muted">Site</dt>
-                    <dd class="break-words text-primary" data-testid="approval-request-site">
+                    <dt class="text-muted">{format(t`Site`)}</dt>
+                    <dd
+                      class="break-words text-primary"
+                      dir="ltr"
+                      data-testid="approval-request-site"
+                    >
                       {request.step.site}
                     </dd>
                   </Show>
                   <Show when={amount()}>
-                    <dt class="text-muted">Amount</dt>
+                    <dt class="text-muted">{format(t`Amount`)}</dt>
                     <dd class="text-primary" data-testid="approval-request-amount">
                       {amount()}
                     </dd>
@@ -166,8 +233,14 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                   <For each={request.step.details ?? []}>
                     {detail => (
                       <>
-                        <dt class="text-muted">{detail.label}</dt>
-                        <dd class="break-words text-primary" data-testid="approval-request-detail">
+                        <dt class="text-muted" dir="auto">
+                          {detail.label}
+                        </dt>
+                        <dd
+                          class="break-words text-primary"
+                          dir="auto"
+                          data-testid="approval-request-detail"
+                        >
                           {detail.value}
                         </dd>
                       </>
@@ -182,6 +255,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                     fallback={
                       <pre
                         class="mb-2 max-h-60 overflow-auto rounded border border-bdr bg-surface-hover p-2 text-xs break-words whitespace-pre-wrap text-primary"
+                        dir="auto"
                         data-testid="approval-request-text"
                       >
                         {request.step.text}
@@ -190,7 +264,8 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                   >
                     <textarea
                       class="mb-2 h-32 w-full rounded border border-bdr bg-surface-hover p-2 text-xs text-primary"
-                      aria-label="Edited text"
+                      aria-label={format(t`Edited text`)}
+                      dir="auto"
                       data-testid="approval-request-edit-input"
                       value={props.vm.getEditText(request.id)}
                       onInput={e => {
@@ -204,18 +279,25 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                 {/* Evidence the agent gathered */}
                 <Show when={(request.evidence ?? []).length > 0}>
                   <div class="mb-2" data-testid="approval-request-evidence">
-                    <div class="text-xs font-semibold text-secondary">Evidence</div>
+                    <div class="text-xs font-semibold text-secondary">{format(t`Evidence`)}</div>
                     <ul class="mt-1 space-y-1 text-xs">
                       <For each={request.evidence ?? []}>
                         {item => (
                           <li data-testid="approval-request-evidence-item">
-                            <span class="text-primary">{item.label}</span>
-                            <span class="ml-1 text-muted">({item.kind})</span>
+                            <span class="text-primary" dir="auto">
+                              {item.label}
+                            </span>
+                            <span class="ms-1 text-muted">({item.kind})</span>
                             <Show when={item.reference}>
-                              <div class="break-all text-brand">{item.reference}</div>
+                              <div class="break-all text-brand" dir="ltr">
+                                {item.reference}
+                              </div>
                             </Show>
                             <Show when={item.excerpt}>
-                              <blockquote class="border-l-2 border-bdr pl-2 break-words text-secondary">
+                              <blockquote
+                                class="border-s-2 border-bdr ps-2 break-words text-secondary"
+                                dir="auto"
+                              >
                                 {item.excerpt}
                               </blockquote>
                             </Show>
@@ -228,7 +310,14 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
 
                 <Show when={request.requestedBy}>
                   <div class="mb-2 text-xs text-muted" data-testid="approval-request-requester">
-                    Raised by {request.requestedBy}
+                    {(() => {
+                      const requester = request.requestedBy;
+                      return format(
+                        t({
+                          comment: 'requester: who raised the approval request',
+                        })`Raised by ${requester}`,
+                      );
+                    })()}
                   </div>
                 </Show>
 
@@ -236,8 +325,9 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                 <Show when={mode() === 'rejecting'}>
                   <textarea
                     class="mb-2 h-20 w-full rounded border border-bdr bg-surface-hover p-2 text-xs text-primary"
-                    aria-label="Reason for rejecting"
-                    placeholder="Why is this rejected? (required)"
+                    aria-label={format(t`Reason for rejecting`)}
+                    placeholder={format(t`Why is this rejected? (required)`)}
+                    dir="auto"
                     data-testid="approval-request-reason-input"
                     value={props.vm.getReason(request.id)}
                     onInput={e => {
@@ -271,15 +361,21 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         {settledByLabel(request)}
                       </span>
                       <span class="text-xs text-secondary" data-testid="approval-request-runs-at">
-                        Runs at {settledRunsAt(request)} unless cancelled
-                        <Show when={formatTimeLeft(settledRunsAt(request), (gate(), now()))}>
-                          {value => (
-                            <span data-testid="approval-request-countdown">
-                              {value() === 'expired' ? ' (running now)' : ` (in ${value()})`}
-                            </span>
-                          )}
-                        </Show>
-                        .
+                        <RunsAtSentence
+                          time={settledRunsAt(request) ?? ''}
+                          countdown={(() => {
+                            const runsAt = settledRunsAt(request);
+                            const nowMs = (gate(), now());
+                            const remaining = formatTimeLeft(runsAt, nowMs);
+                            if (remaining === undefined) return undefined;
+                            if (isPast(runsAt, nowMs)) return format(t`(running now)`);
+                            return format(
+                              t({
+                                comment: 'remaining: the time left, e.g. 5m',
+                              })`(in ${remaining})`,
+                            );
+                          })()}
+                        />
                       </span>
                       <button
                         type="button"
@@ -288,7 +384,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-cancel-step"
                       >
-                        Cancel step
+                        {format(t`Cancel step`)}
                       </button>
                     </div>
                   }
@@ -302,7 +398,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-approve"
                       >
-                        Approve
+                        {approvalActionLabel('approve')}
                       </button>
                       <Show when={isEditableStep(request)}>
                         <button
@@ -315,7 +411,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                           class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm font-medium text-primary hover:bg-surface-active disabled:cursor-not-allowed disabled:opacity-50"
                           data-testid="approval-request-edit"
                         >
-                          Edit and approve
+                          {format(t`Edit and approve`)}
                         </button>
                       </Show>
                       <button
@@ -328,7 +424,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-reject"
                       >
-                        Reject
+                        {rejectLabel()}
                       </button>
                     </Show>
                     <Show when={mode() === 'editing'}>
@@ -341,7 +437,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         class="cursor-pointer rounded-lg border border-status-success/40 bg-status-success/20 px-3 py-1.5 text-sm font-medium text-status-success-text hover:bg-status-success/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-approve-edited"
                       >
-                        Approve edited text
+                        {format(t`Approve edited text`)}
                       </button>
                     </Show>
                     <Show when={mode() === 'rejecting'}>
@@ -352,7 +448,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         class="cursor-pointer rounded-lg border border-status-error/40 bg-status-error/20 px-3 py-1.5 text-sm font-medium text-status-error-text hover:bg-status-error/30 disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-reject-confirm"
                       >
-                        Confirm rejection
+                        {format(t`Confirm rejection`)}
                       </button>
                     </Show>
                     <Show when={mode() !== 'idle'}>
@@ -366,7 +462,7 @@ export function ApprovalRequestCard(props: ApprovalRequestCardProps): JSX.Elemen
                         class="cursor-pointer rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-secondary disabled:cursor-not-allowed disabled:opacity-50"
                         data-testid="approval-request-back"
                       >
-                        Back
+                        {format(t({ ctx: 'navigation' })`Back`)}
                       </button>
                     </Show>
                   </div>

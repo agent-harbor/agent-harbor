@@ -16,6 +16,7 @@ import {
   onMount,
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type {
   DraftTask,
@@ -185,7 +186,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
         })
         .catch(err => {
           const errorMessage =
-            err instanceof Error ? err.message : 'Failed to initialize draft store';
+            err instanceof Error ? err.message : format(t`Failed to initialize draft store`);
           setError(errorMessage);
           console.error('[DraftContext] LiveStore initialization failed:', err);
           return undefined;
@@ -302,7 +303,8 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
     try {
       await Effect.runPromise(store()!.refreshDrafts());
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to load draft tasks';
+      const errorMessage =
+        err instanceof Error ? err.message : format(t`Failed to load draft tasks`);
       setError(errorMessage);
       console.error('Failed to fetch drafts:', err);
     }
@@ -357,7 +359,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
 
       return fullDraft;
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to create draft';
+      const errorMessage = err instanceof Error ? err.message : format(t`Failed to create draft`);
       setError(errorMessage);
       console.error('Failed to create draft:', err);
       return null;
@@ -375,7 +377,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
       draftCallbacks.onDraftRemoved?.(id);
       return true;
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to delete draft';
+      const errorMessage = err instanceof Error ? err.message : format(t`Failed to delete draft`);
       setError(errorMessage);
       console.error('Failed to delete draft:', err);
       return false;
@@ -393,7 +395,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
       notifyDraftChanged();
       return true;
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to update draft';
+      const errorMessage = err instanceof Error ? err.message : format(t`Failed to update draft`);
       setError(errorMessage);
       console.error(`Failed to update draft:`, err);
       return false;
@@ -413,7 +415,7 @@ export const DraftProvider: Component<DraftProviderProps> = props => {
       notifyDraftChanged();
       return response;
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : 'Failed to create task';
+      const errorMessage = err instanceof Error ? err.message : format(t`Failed to create task`);
       setError(errorMessage);
       console.error('Failed to create task:', err);
       return null;
@@ -731,7 +733,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     const agents = selections.length > 0 ? selectionsToAgents(selections) : draft().agents;
     const repository = selectedRepository();
     if (!repository) {
-      throw new Error('No repository selected');
+      throw new Error(format(t`No repository selected`));
     }
     const launchExtensions = pendingLaunchExtensions();
     const fleet = pendingLaunchFleet();
@@ -790,10 +792,13 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
       })
     : undefined;
   const scheduleLaunch = async (options: LaunchOptions): Promise<void> => {
-    if (!scheduledTasks || !schedulingVM) throw new Error('Scheduling is not available here.');
+    if (!scheduledTasks || !schedulingVM)
+      throw new Error(format(t`Scheduling is not available here.`));
     if (!canSubmit()) {
       markSubmitAttempted();
-      throw new Error('Give the task a prompt, a repository, a branch and an agent first.');
+      throw new Error(
+        format(t`Give the task a prompt, a repository, a branch and an agent first.`),
+      );
     }
     stashLaunchOptions(options);
     const body = buildScheduledTaskBody({
@@ -891,7 +896,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
           setSpecCollapsed(false);
         }
       } catch (err) {
-        specSuggestionsVm.setError(err instanceof Error ? err.message : 'Search failed');
+        specSuggestionsVm.setError(err instanceof Error ? err.message : format(t`Search failed`));
       }
       bumpSpecVm();
     }, 500);

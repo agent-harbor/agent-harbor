@@ -297,6 +297,16 @@ jobs:
       # agent-harbor-cli is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
+      # The keys that sign the APT and YUM repositories, from packaging/keys/
+      # (specs/Packaging.md § "The release key and its keyring package"):
+      # agent-harbor depends on this package at its own version in the .deb
+      # and .rpm. Architecture-independent, and built from no Nix output.
+      - name: Build agent-harbor-archive-keyring .deb package
+        run: just bundle-archive-keyring-deb
+
+      - name: Build agent-harbor-archive-keyring .rpm package
+        run: just bundle-archive-keyring-rpm
+
       - name: Build lightweight agent-harbor-fs .deb package
         run: just bundle-deb-fs
 
@@ -345,8 +355,10 @@ jobs:
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
-      # IS-M9: the twelve nFPM packages themselves, before anything uploads
-      # them: each package in all four formats with identical files (G3),
+      # IS-M9: the fourteen nFPM packages themselves, before anything uploads
+      # them: each package in its formats with identical files (G3; the
+      # keyring package in the .deb and .rpm only, carrying exactly the keyring
+      # of packaging/keys),
       # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor (G5),
       # the Arch and apk upgrade hooks that activate the new version (G2), and
       # an `ah` that reports the release channel; BPP-M2p: no path in two
@@ -413,6 +425,16 @@ jobs:
 
       - name: Verify musl static binary on Alpine
         run: just verify-musl-alpine result-ah-musl
+
+      # Refuse an `ah` that names a machine of the internal fleet: string
+      # literals, the embedded WebUI bundle and the embedded ah-lib tree all
+      # land in the binary verbatim, and a dev-channel build once carried
+      # host names and milestone measurement notes in all three
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The names are listed once, in scripts/release-fleet-names.txt. Pinned
+      # by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in the shipped ah
+        run: just check-release-fleet-names result-ah-portable/bin/ah result-ah-musl/bin/ah
 
       # Package all portable binaries into a single tarball for easy distribution.
       # The binaries are fully static musl builds — no lib/ directory needed.
@@ -680,6 +702,16 @@ jobs:
       # tests/lightweight_packages_release_channel_test.py.
       - name: Verify portable ah serves the embedded WebUI
         run: ./scripts/assert-ah-webui-embedded.sh result-ah-portable/bin/ah
+
+      # As in build-linux: refuse an `ah` that names a machine of the internal fleet: string
+      # literals, the embedded WebUI bundle and the embedded ah-lib tree all
+      # land in the binary verbatim, and a dev-channel build once carried
+      # host names and milestone measurement notes in all three
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The names are listed once, in scripts/release-fleet-names.txt. Pinned
+      # by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in the shipped ah
+        run: just check-release-fleet-names result-ah-portable/bin/ah
 
       - name: Upload portable binaries
         uses: actions/upload-artifact@v4
@@ -2373,10 +2405,78 @@ jobs:
   #
   # See docs/Linux-Repository-Setup.md for detailed documentation.
   # --------------------------------------------------------------------------
+  # --------------------------------------------------------------------------
+  # No published artifact names a machine of the internal fleet
+  # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+  # Every artifact a later job publishes is scanned here, with every package,
+  # installer and archive in it opened (scripts/check-release-fleet-names.py),
+  # and every job that publishes or stages anything requires this job's
+  # success. tests/release_fleet_names_test.py pins the list below to the
+  # artifacts those jobs download.
+  # --------------------------------------------------------------------------
+  release-fleet-names-gate:
+    name: Refuse internal fleet host names in every published artifact
+    needs:
+      [
+        build-linux,
+        build-portable-linux-aarch64,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        build-macos,
+        build-windows-x64,
+        build-windows-arm64,
+        generate-install-script,
+      ]
+    # Runs whatever built, so a dry run proves it too; each publishing job
+    # also requires its own build jobs. A republish publishes files a gated
+    # release already published, so it skips this job.
+    if: ${{ always() && !cancelled() && inputs.republish_tag == '' }}
+    runs-on: [self-hosted, linux, x64]
+    # Every package, installer and archive is opened: 11 of the 0.6.17
+    # assets (2.5 GB) took 53 minutes on a loaded runner-class host, and a
+    # release publishes about three times as much.
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Reclaim runner disk space
+        run: |
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 30 --generations-older-than 2d
+          just sweep-cargo-target --max-age-hours=0 --orphans || true
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts/
+
+      # Windows arm64 is best-effort (see the publish job): its artifact may be
+      # absent, and is then not published either. Every other artifact listed
+      # here is required by the jobs that publish it.
+      - name: Refuse internal fleet host names in every published artifact
+        run: |
+          scan=()
+          for name in linux-packages linux-repo-packages portable-linux-x86_64 static-linux-x86_64 portable-linux-aarch64 electron-linux-x64 electron-linux-arm64 macos-cli-tarball macos-dmg electron-windows-x64 electron-windows-arm64 install-script; do
+            if [[ -d "all-artifacts/$name" ]]; then
+              scan+=("all-artifacts/$name")
+            else
+              echo "not built, so not published: $name"
+            fi
+          done
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names "${scan[@]}"
+
   build-and-upload-repos:
     name: Build and upload package repositories
     needs:
-      [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
+      [
+        build-linux,
+        build-electron-linux-x64,
+        build-electron-linux-arm64,
+        verify-electron-linux,
+        release-fleet-names-gate,
+      ]
     # The repositories carry only the nFPM packages build-linux uploaded as
     # linux-repo-packages (BPP-M2p, PKG-AREQ10: electron-builder builds no
     # Linux .deb or .rpm). The Electron jobs are still required, like the
@@ -2389,7 +2489,8 @@ jobs:
       || (needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
       && needs.build-electron-linux-arm64.result == 'success'
-      && needs.verify-electron-linux.result == 'success')) }}
+      && needs.verify-electron-linux.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     # Read-only: the job only downloads artifacts or, on a republish, the
     # release's package files. It never writes to this repository.
@@ -2495,6 +2596,12 @@ jobs:
       - name: Check that every package name is declared and unique
         run: just check-repo-package-names dist/packages
 
+      # build-apt-repo.sh and build-yum-repo.sh refuse to sign unless
+      # GPG_KEY_ID names a key in packaging/keys/, serve the keyring built from
+      # that directory (agent-harbor-archive-keyring.pgp and .asc) at each
+      # root, and verify InRelease, Release.gpg, repomd.xml.asc and every .rpm
+      # against that keyring, not against the signing key's own export
+      # (specs/Packaging.md § "The release key and its keyring package").
       - name: Import GPG signing key
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
@@ -2583,7 +2690,9 @@ jobs:
 
           # Verify required files exist
           test -f dist/apt-repo/dists/stable/InRelease || test -f dist/apt-repo/dists/stable/Release
-          test -f dist/apt-repo/gpg-key.asc
+          test -f dist/apt-repo/agent-harbor-archive-keyring.pgp
+          test -f dist/apt-repo/agent-harbor-archive-keyring.asc
+          test ! -e dist/apt-repo/gpg-key.asc
           echo "APT repository structure verified"
 
       - name: Verify YUM repository structure
@@ -2593,7 +2702,9 @@ jobs:
 
           # Verify required files exist
           test -f dist/yum-repo/repodata/repomd.xml
-          test -f dist/yum-repo/gpg-key.asc
+          test -f dist/yum-repo/agent-harbor-archive-keyring.asc
+          test -f dist/yum-repo/agent-harbor-archive-keyring.pgp
+          test ! -e dist/yum-repo/gpg-key.asc
           echo "YUM repository structure verified"
 
       # Generate index.html landing pages for each repository domain.
@@ -2637,13 +2748,17 @@ jobs:
   # --------------------------------------------------------------------------
   stage-homebrew-tap-release-assets:
     name: Stage macOS CLI tarballs and cask in Homebrew tap
-    needs: [build-macos]
+    needs: [build-macos, release-fleet-names-gate]
     # `republish_tag` stages an existing release again, from its own files:
     # the build jobs are skipped then, so this job must not wait on them.
+    # Otherwise it waits for the fleet-name gate, which scans every artifact
+    # of the release, the Linux ones included: the tap is public, and must
+    # not move to a release whose publish job cannot run.
     if: >-
       ${{ always() && !inputs.dry_run
       && (inputs.republish_tag != ''
-      || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success')) }}
+      || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     # Read-only for the same reason as build-and-upload-repos; the tap is
@@ -2765,6 +2880,11 @@ jobs:
           cp dist/install.sh dist/index.html
           printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' > dist/_headers
 
+      # This job deploys the install script itself, before the release-wide
+      # fleet-name gate runs, so it scans what it deploys first.
+      - name: Refuse internal fleet host names in the install script
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist
+
       - name: Upload install script
         uses: actions/upload-artifact@v4
         with:
@@ -2833,6 +2953,7 @@ jobs:
         stage-homebrew-tap-release-assets,
         build-and-upload-repos,
         generate-install-script,
+        release-fleet-names-gate,
       ]
     # `republish_tag` never reaches this job: it is the one that creates the
     # GitHub release and mirrors it to the public repository, and a republish
@@ -2865,6 +2986,7 @@ jobs:
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'
       && needs.build-windows-x64.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
     permissions:
@@ -3220,8 +3342,10 @@ jobs:
   # --------------------------------------------------------------------------
   stage-windows-dry-run:
     name: Stage the Windows MSI for the dry run and probe it
-    needs: build-windows-x64
-    if: ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success' }}
+    needs: [build-windows-x64, release-fleet-names-gate]
+    if: >-
+      ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success' }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     permissions:

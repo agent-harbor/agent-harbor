@@ -10,6 +10,7 @@
  */
 
 import { createEffect, Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
@@ -38,9 +39,11 @@ export function AccountLimitsPageView(props: { vm: AccountLimitsPageVM }): JSX.E
   return (
     <div class="space-y-6" data-testid="account-limits-page">
       <div>
-        <h2 class="text-xl font-semibold text-heading">Agent account limits</h2>
+        <h2 class="text-xl font-semibold text-heading">{format(t`Agent account limits`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          Usage-limit windows, reset times and credential expiry for every agent account.
+          {format(
+            t`Usage-limit windows, reset times and credential expiry for every agent account.`,
+          )}
         </p>
       </div>
 
@@ -50,11 +53,14 @@ export function AccountLimitsPageView(props: { vm: AccountLimitsPageVM }): JSX.E
           data-testid="account-limits-sign-in-required"
           class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-3 text-sm text-secondary`}
         >
-          <p class="font-medium text-primary">Sign in to see your account limits</p>
+          <p class="font-medium text-primary">{format(t`Sign in to see your account limits`)}</p>
           <p class="mt-1">
-            This window is not signed in to the Agent Harbor daemon, so it cannot show your
-            accounts. Run <code class="font-mono">{SIGN_IN_COMMAND}</code> in a terminal to open a
-            signed-in window.
+            {format(
+              t`This window is not signed in to the Agent Harbor daemon, so it cannot show your accounts. To open a signed-in window, run this command in a terminal:`,
+            )}{' '}
+            <code class="font-mono" dir="ltr">
+              {SIGN_IN_COMMAND}
+            </code>
           </p>
         </div>
       </Show>
@@ -65,7 +71,10 @@ export function AccountLimitsPageView(props: { vm: AccountLimitsPageVM }): JSX.E
           class="rounded-lg border border-status-error/30 bg-status-error/10 px-4 py-2 text-xs text-status-error"
           data-testid="account-limits-error"
         >
-          Could not read the account limits: {props.vm.error()}
+          {(() => {
+            const reason = props.vm.error() ?? '';
+            return format(t`Could not read the account limits: ${reason}`);
+          })()}
         </div>
       </Show>
 

@@ -394,8 +394,13 @@ fn disposition(message: &AcceptedInboundMessage) -> Option<DmarcVerdict> {
 /// subdomain signer never authenticates its parent (but such mail is not
 /// dropped on a guess), `adkim=s` is honoured from a parent's record, a
 /// failed policy lookup aligns strictly, a revoked DKIM key is a permanent
-/// failure rather than a retry loop, and a message with more signatures than
-/// are evaluated is not evaluated at all.
+/// failure rather than a retry loop, a message with more signatures than are
+/// evaluated is not evaluated at all, and a signed message with a header field
+/// name holding whitespace is delivered unauthenticated.
+///
+/// Falsifying mutation: `InboundMailAuthenticator::authenticate`
+/// (`authentication.rs`) without its malformed-field-name check — the
+/// message with `From :` added is authenticated as `example.com`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_inbound_message_api_dkim_alignment_edges() {
     let mut log = TestLog::new("dkim_alignment_edges");
@@ -516,6 +521,157 @@ async fn test_inbound_message_api_dkim_alignment_edges() {
         "no DKIM key was fetched: {:?}",
         &fx.dns.queries()[queries_before..]
     );
+
+    // 6. A validly signed message with a field added under a name holding
+    //    whitespace (`From :`, which `mail-parser` reads as `From:` and the
+    //    verifier does not see): never authenticated.
+    let valid = dkim_signed_message("login@example.com", "example.com", "spaced");
+    let spaced = format!("From : Mallory <mallory@evil.example>\r\n{valid}");
+    assert_eq!(
+        Delivery::new(spaced).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered[0].authenticated_domain(), None);
+    assert_eq!(
+        unauthenticated_reason(&delivered[0]),
+        Some(UnauthenticatedReason::MalformedHeaderField)
+    );
+}
+
+/// `raw`, a message signed with CRLF line endings, with the line `text` put
+/// at the top of the body the parsers read but outside the body the DKIM
+/// signature hashes: the header section now ends at a bare-LF blank line,
+/// followed by `text` and the original CRLFCRLF, after which `cfdkim` starts
+/// the body it hashes — the original one.
+fn with_text_above_the_hashed_body(raw: &str, text: &str) -> String {
+    raw.replacen("\r\n\r\n", &format!("\r\n\n{text}\r\n\r\n"), 1)
+}
+
+/// A signed message rewritten so the parsers start its body at a bare-LF
+/// blank line above the CRLFCRLF the DKIM body hash starts after — its
+/// header section, signature and hashed body intact, a line of anyone's
+/// choosing (here a login link) at the top of the body a handler reads — is
+/// delivered unauthenticated, so no handler acts on it as the sender's. Its
+/// `p=reject` is lowered to quarantine, as for a malformed field name: mail
+/// stored with bare LF line endings is broken rather than forged. The message
+/// as signed is authenticated (positive control).
+///
+/// Falsifying mutation: `InboundMailAuthenticator::authenticate`
+/// (`authentication.rs`) without its header/body separator check — the
+/// rewritten message is authenticated as `example.com`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_inbound_message_api_text_above_the_hashed_body_is_unauthenticated() {
+    let mut fx = start(1024 * 1024, 16, None).await;
+    for domain in ["example.com", "reject.example"] {
+        fx.dns.publish(
+            &format!("{DKIM_SELECTOR}._domainkey.{domain}"),
+            &dkim_key_record(),
+        );
+    }
+    fx.dns.publish("_dmarc.reject.example", "v=DMARC1; p=reject");
+
+    let signed = dkim_signed_message("login@example.com", "example.com", "no link here");
+    assert_eq!(
+        Delivery::new(signed.clone()).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered[0].authenticated_domain(), Some("example.com"));
+
+    let injected = with_text_above_the_hashed_body(&signed, "https://evil.example/magic-link#x");
+    assert_eq!(
+        Delivery::new(injected).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].authenticated_domain(), None);
+    assert_eq!(
+        unauthenticated_reason(&delivered[0]),
+        Some(UnauthenticatedReason::HeaderBodySeparatorMismatch)
+    );
+
+    let rejecting = dkim_signed_message("login@reject.example", "reject.example", "x");
+    let injected = with_text_above_the_hashed_body(&rejecting, "https://evil.example/m#x");
+    assert_eq!(
+        Delivery::new(injected).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered.len(), 1, "delivered, not dropped on p=reject");
+    assert_eq!(delivered[0].authenticated_domain(), None);
+    assert_eq!(disposition(&delivered[0]), Some(DmarcVerdict::Quarantine));
+}
+
+/// `raw` with `fields` (header lines, each ending in CRLF) put above its
+/// signed `To:` field.
+fn with_fields_above_the_to(raw: &str, fields: &str) -> String {
+    raw.replacen("\r\nTo: ", &format!("\r\n{fields}To: "), 1)
+}
+
+/// A `To:` of someone's choosing, and below it a `Resent-Date:` with a letter
+/// for its time zone: `mail-parser` 0.11's date parser takes the line's CRLF
+/// as part of an obsolete zone name, so the field below — the signed `To:` —
+/// is read as more of the date, and the handlers see only the added `To:`.
+const TO_HIDING_FIELDS: &str =
+    "To: Mallory <mallory@gmail.com>\r\nResent-Date: Thu, 15 Oct 2026 12:00:00 +A\r\n";
+
+/// A signed message whose signed `To:` is hidden from `mail-parser`, the
+/// parser handlers read the message with, below a `To:` of someone's choosing
+/// ([`TO_HIDING_FIELDS`]) — its signature verifying over the original `To:`
+/// — is delivered unauthenticated, so no handler acts on it as the sender's
+/// mail to the added recipient. Its `p=reject` is lowered to quarantine, as
+/// for a malformed field name. The same message with a well-formed
+/// `Resent-Date:` in that place is authenticated (positive control).
+///
+/// Falsifying mutation: `InboundMailAuthenticator::authenticate`
+/// (`authentication.rs`) without its header-field agreement check — the
+/// message with the hidden `To:` is authenticated as `example.com`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_inbound_message_api_a_field_hidden_from_mail_parser_is_unauthenticated() {
+    let mut fx = start(1024 * 1024, 16, None).await;
+    for domain in ["example.com", "reject.example"] {
+        fx.dns.publish(
+            &format!("{DKIM_SELECTOR}._domainkey.{domain}"),
+            &dkim_key_record(),
+        );
+    }
+    fx.dns.publish("_dmarc.reject.example", "v=DMARC1; p=reject");
+
+    let signed = dkim_signed_message("login@example.com", "example.com", "no link here");
+    let visible =
+        with_fields_above_the_to(&signed, "Resent-Date: Thu, 15 Oct 2026 12:00:00 +0000\r\n");
+    assert_eq!(
+        Delivery::new(visible).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered[0].authenticated_domain(), Some("example.com"));
+
+    let hidden = with_fields_above_the_to(&signed, TO_HIDING_FIELDS);
+    assert_eq!(
+        Delivery::new(hidden).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].authenticated_domain(), None);
+    assert_eq!(
+        unauthenticated_reason(&delivered[0]),
+        Some(UnauthenticatedReason::HeaderFieldsDisagree)
+    );
+
+    let rejecting = dkim_signed_message("login@reject.example", "reject.example", "x");
+    let hidden = with_fields_above_the_to(&rejecting, TO_HIDING_FIELDS);
+    assert_eq!(
+        Delivery::new(hidden).send(&fx).await.status,
+        StatusCode::ACCEPTED
+    );
+    let delivered = take_all(&mut fx.receiver);
+    assert_eq!(delivered.len(), 1, "delivered, not dropped on p=reject");
+    assert_eq!(delivered[0].authenticated_domain(), None);
+    assert_eq!(disposition(&delivered[0]), Some(DmarcVerdict::Quarantine));
 }
 
 /// A transient DNS failure while fetching the DKIM key is `503` with

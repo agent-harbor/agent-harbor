@@ -225,7 +225,34 @@ and no workspace lint).
   anyway, since a manager may register from a checkout other than the
   session's. Each push of a registered branch asks the queue to land
   that tip, so push work in progress to an unregistered `<b>-wip` instead (it
-  is gated like any unregistered push). The queue merges it into `agents` with
+  is gated like any unregistered push).
+
+  **Reviewed sha** (☐ Proposed (2026-12-11; audit-mgr #491/#492/#493);
+  [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md), "The landing
+  queue's trust boundary"). The queue lands a registered branch only at the
+  commit a reviewer bound, before the review expires (24 h by default, 72 h
+  at most). After reviewing the pushed tip, a reviewer whose handle is none
+  of the session's, its manager's and its registrant's (`register --as`, by
+  default the manager), that is another manager or landing-mgr, runs
+  `python3 scripts/land_queue.py review --branch <b> --sha <full sha> --reviewer <their handle>`. A tip no review names waits: it is
+  neither merged nor bounced, the session is told once (with that command),
+  `just land-status` lists it as "waiting for a review", and each later push
+  needs a new review. When this is deployed, every existing registration
+  has no review and stops landing until one is bound
+  (`land_queue.py registrations --stale` lists them); the operator can run
+  the queue with `--no-require-review` meanwhile, which it logs and
+  `land-status` shows as "REVIEW NOT REQUIRED". Deploy precondition:
+  `core.hooksPath` is unset for the queue's user on the gate host, global
+  configuration (home-manager) included, else every gate push is refused;
+  and its git is 2.40 or newer. Registering a branch another session holds,
+  or replacing its manager, is refused unless `--takeover` is given, which
+  the record keeps; a takeover or a manager change drops the review.
+  `agents`, `dev`, `main`, `master`, `stable`, `live` and `release/*` are
+  never registered. The read-only audit
+  `python3 scripts/land_queue.py registrations [--stale] [--json] [--state-dir <queue state>]`
+  lists the active registrations and
+  their reviews without changing anything; `--expire <b>...` and
+  `--expire-stale --yes` expire them, recording who did. The queue merges it into `agents` with
   other branches (up to 4), gates the merged tree once with the full pre-push
   gate, and pushes `agents`. Rules:
   - Only fast-forward your branch: no rebase, no force push (R1).
@@ -299,6 +326,10 @@ recipes), the nextest resource-guard setup script (any `cargo nextest run`),
 scripts. A new way of running tests must do the same;
 `scripts/check_test_daemon_selection.py` enforces it
 (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode").
+`ah` itself never runs a checkout's daemon start script: a daemon it cannot
+reach is reported, and the only start it performs (dev mode, opted in with
+`AH_FS_SNAPSHOTS_DAEMON_DEV_AUTOSTART=1`) runs the root-owned starter
+`just enable-agent-iteration-on-daemon` installs (same section).
 
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 

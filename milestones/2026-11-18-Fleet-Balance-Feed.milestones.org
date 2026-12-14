@@ -382,7 +382,7 @@
 
     - test_name: test_concurrent_rental_admissions_never_pass_the_caps
       description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
-      status: moved
+      status: pending
       note: Moved with admission reserves to the rental plan, which is not written yet (agent-upgrades, 2026-12-09).
 
     - test_name: test_window_rollover_records_a_quota_expired_event

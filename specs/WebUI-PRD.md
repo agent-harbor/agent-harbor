@@ -801,7 +801,7 @@ a simple, task-focused design with two main areas:
   Next skip it. It needs input once that work has ended and the agent has
   ended its turn with nothing left running.
 
-  Proposed reading, not stated by the operator and pending their decision
+  Decided by the operator, 2026-12-11
   ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
   a session needs input as soon as it asks the operator a question, a
   permission or a login, whatever runs at that time.
@@ -3814,7 +3814,9 @@ assistant's confidence with the turns it cites. A low confidence is shown first.
 - **Edit** opens the verdict's text; **Confirm** then relays the edited text.
 - **Discard** keeps the record and relays nothing.
 - A decision the user has delegated shows as "Recorded as decided", without
-  Confirm.
+  Confirm. ☐ With **Undo** for 10 s, before the Manager relays it
+  ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  _Approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
 confirm", and is listed under its call in the call history (WCALL-AREQ7).
@@ -3917,7 +3919,11 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
-    sends the call to the one chosen.
+    sends the call to the one chosen. ✓ The list leaves out the surface carrying the call's audio,
+    shows each surface by its label, and says "No other screen is open" when it is empty. It is
+    read when **Show on…** opens. Online is as the hub reports it
+    ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+    _Approved 2026-12-12 by ZK (online surfaces)._
   - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.

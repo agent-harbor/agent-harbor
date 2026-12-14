@@ -10,6 +10,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { SubscriptionPage } from '@agent-harbor/platform-contract/subscription';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
@@ -19,8 +20,11 @@ import type { SubscriptionPageVM } from './subscription-page-vm';
 
 export function SubscriptionPageView(props: { vm: SubscriptionPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="billing" featureLabel="Subscription Management">
-      <Show when={props.vm.orgId()} fallback={<NoOrganization title="Subscription Management" />}>
+    <PlatformOnly feature="billing" featureLabel={format(t`Subscription Management`)}>
+      <Show
+        when={props.vm.orgId()}
+        fallback={<NoOrganization title={t`Subscription Management`} />}
+      >
         {orgId => (
           <SubscriptionPage
             api={props.vm.api}

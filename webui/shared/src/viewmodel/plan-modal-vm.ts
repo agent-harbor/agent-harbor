@@ -27,6 +27,8 @@
  *     `/api/v1/tasks`.
  */
 
+import { format, t, tn } from '../l10n';
+
 // =============================================================================
 // Constants kept in lockstep with the Rust surface
 // =============================================================================
@@ -61,13 +63,46 @@ export const PLAN_EDITOR_TEMPLATE = [
 ].join('\n');
 
 /**
- * Fill `PLAN_EDITOR_TEMPLATE` placeholders with current modal state.
+ * `PLAN_EDITOR_TEMPLATE` in the current locale with its placeholders filled
+ * from the modal state. In English the result is the template with
+ * `{{INFERRED_OUTPUT_PATH}}` and `{{ITERATIONS}}` replaced. Each paragraph is
+ * one message, written with its `# ` comment prefixes so the lines stay
+ * comment lines (stripped by {@link stripTemplateComments}) in every locale.
  */
 export function formatPlanEditorTemplate(outputPreview: string, iteration: string): string {
-  return PLAN_EDITOR_TEMPLATE.replace('{{INFERRED_OUTPUT_PATH}}', outputPreview).replace(
-    '{{ITERATIONS}}',
-    iteration,
-  );
+  const outputPath = outputPreview;
+  const iterations = iteration;
+  return [
+    format(
+      t({
+        comment:
+          'Comment lines of the planning editor: keep every line starting with "# " (they are stripped before submission). WHAT/HOW are emphasized.',
+      })`# Please describe what you want to plan above. Be specific about
+# WHAT is being built, not HOW. The planning agent decomposes the
+# "how" into milestones.`,
+    ),
+    format(
+      t({
+        comment:
+          'Comment lines of the planning editor: keep every line starting with "# ". An example planning goal.',
+      })`# Example: "Add per-tenant Postgres sharding to the billing service,
+# including a directory shard for the tenant registry and the
+# observability hooks for the BA-M9 promotion-gate metrics."`,
+    ),
+    format(
+      t({
+        comment: 'Comment lines of the planning editor: keep every line starting with "# ".',
+      })`# An empty prompt aborts.
+# Comment lines like this are stripped before submission.`,
+    ),
+    format(
+      t({
+        comment:
+          'Comment lines of the planning editor: keep every line starting with "# "; the values are aligned. outputPath: the milestone file path the plan is written to; iterations: the iteration setting (auto, 1, 2…)',
+      })`# Output goes to:   ${outputPath}
+# Iterations:       ${iterations}`,
+    ),
+  ].join('\n#\n');
 }
 
 /**
@@ -115,11 +150,20 @@ export function planIterationAsRequestValue(p: PlanIteration): string {
 export function planIterationAsDisplayLabel(p: PlanIteration): string {
   switch (p.kind) {
     case 'single':
-      return '1 (single-pass)';
+      return format(t({ ctx: 'planning iterations' })`1 (single-pass)`);
     case 'auto':
-      return 'auto';
-    case 'fixed':
-      return `${p.n} iterations`;
+      return format(t({ ctx: 'planning iterations' })`auto`);
+    case 'fixed': {
+      const n = p.n;
+      return format(
+        tn(
+          '{$n} iteration',
+          '{$n} iterations',
+          { n },
+          { comment: 'n: number of planning iterations' },
+        ),
+      );
+    }
   }
 }
 
@@ -301,6 +345,16 @@ export function buildPlanCreateTaskRequest(inputs: PlanRequestInputs): Record<st
 // Plan modal viewmodel
 // =============================================================================
 
+/**
+ * The output-path preview shown before the goal names anything to infer a
+ * path from: `<inferred from goal>`.
+ */
+export function inferredFromGoalPlaceholder(): string {
+  return format(
+    t({ comment: 'Shown in place of a file path until the goal is written' })`<inferred from goal>`,
+  );
+}
+
 /** Source of an item in the related-spec multi-select. */
 export interface RelatedSpecItem {
   /** Workspace-relative path under the repository spec directory. */
@@ -392,7 +446,7 @@ export class PlanModalVM {
       return this.config.outputOverride;
     }
     const goal = this.strippedGoal;
-    if (goal.length === 0) return '<inferred from goal>';
+    if (goal.length === 0) return inferredFromGoalPlaceholder();
     return inferOutputPath(goal, this.directory);
   }
 
@@ -423,14 +477,16 @@ export class PlanModalVM {
   get validationErrors(): string[] {
     const errors: string[] = [];
     if (this.strippedGoal.length === 0) {
-      errors.push('Goal is required');
+      errors.push(format(t`Goal is required`));
     }
     return errors;
   }
 
   /** Display label for the submit button. */
   get submitButtonText(): string {
-    return this.isSubmitting ? 'Creating...' : 'Plan';
+    return this.isSubmitting
+      ? format(t`Creating...`)
+      : format(t({ ctx: 'button: start planning' })`Plan`);
   }
 
   // -- Cycling helpers (used by keyboard shortcuts in the page) --
@@ -507,18 +563,33 @@ export function phaseToStatusText(phase: string, iteration?: number): string {
   const canonical = phase.trim();
   switch (canonical) {
     case 'Discovery':
-      return 'Discovery';
+      return format(t({ ctx: 'plan phase' })`Discovery`);
     case 'Draft':
-      return 'Draft';
+      return format(t({ ctx: 'plan phase' })`Draft`);
     case 'Review':
-      return iteration !== undefined ? `Review ${iteration}` : 'Review';
+      return iteration !== undefined
+        ? format(
+            t({
+              ctx: 'plan phase',
+              comment: 'iteration: the review round, 1-based',
+            })`Review ${iteration}`,
+          )
+        : format(t({ ctx: 'plan phase' })`Review`);
     case 'Fix':
-      return iteration !== undefined ? `Fix ${iteration}` : 'Fix';
+      return iteration !== undefined
+        ? format(
+            t({
+              ctx: 'plan phase',
+              comment: 'iteration: the fix round, 1-based',
+            })`Fix ${iteration}`,
+          )
+        : format(t({ ctx: 'plan phase' })`Fix`);
     case 'FinalReview':
-      return 'Final Review';
+      return format(t({ ctx: 'plan phase' })`Final Review`);
     case 'Report':
-      return 'Report';
+      return format(t({ ctx: 'plan phase' })`Report`);
     default:
+      // A phase this surface does not know is the agent's own word.
       return canonical;
   }
 }

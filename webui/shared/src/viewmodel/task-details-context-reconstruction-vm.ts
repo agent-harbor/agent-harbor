@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { format, t } from '../l10n';
+
 type OptionalString = string | null | undefined;
 
 export interface TaskDetailsContextReconstructionInput {
@@ -41,7 +43,13 @@ export function buildTaskDetailsContextReconstructionHint(
   const hint: TaskDetailsContextReconstructionHintVM = {
     kind: 'context-reconstruction-hint',
     method,
-    label: method === 'replay' ? 'Context replayed' : `Context: ${method}`,
+    // `method` is the server's reconstruction-method key, shown as it is.
+    label:
+      method === 'replay'
+        ? format(t`Context replayed`)
+        : format(
+            t({ comment: 'method: the context reconstruction method key' })`Context: ${method}`,
+          ),
   };
   const warning = trimString(input?.contextReconstructionWarning);
   if (warning !== undefined) {

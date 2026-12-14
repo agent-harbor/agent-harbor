@@ -11,6 +11,7 @@
 
 import { For, Show, type JSX } from 'solid-js';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
 
 import { CredentialsManager } from '../../components/portal';
 import { ApiKeyOnboardingForm } from '../../components/portal/ApiKeyOnboardingForm';
@@ -85,9 +86,11 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
       <div class="space-y-6">
         <div class="flex items-start justify-between gap-4">
           <div>
-            <h2 class="text-xl font-semibold text-heading">Credentials &amp; Sessions</h2>
+            <h2 class="text-xl font-semibold text-heading">{format(t`Credentials & Sessions`)}</h2>
             <p class="mt-1 text-sm text-secondary">
-              Manage agent authentication: per-executor health, 2FA factors, and browser sessions.
+              {format(
+                t`Manage agent authentication: per-executor health, 2FA factors, and browser sessions.`,
+              )}
             </p>
           </div>
           <button
@@ -97,7 +100,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
             disabled={adding() || activeLogin() !== null}
             onClick={() => setShowPicker(v => !v)}
           >
-            + Add account
+            {format(t`+ Add account`)}
           </button>
         </div>
 
@@ -107,11 +110,15 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
             data-testid="credentials-sign-in-required"
             class={`rounded-lg border ${SESSION_CARD_SURFACE} px-4 py-3 text-sm text-secondary`}
           >
-            <p class="font-medium text-primary">Sign in to see your accounts</p>
+            <p class="font-medium text-primary">{format(t`Sign in to see your accounts`)}</p>
             <p class="mt-1">
-              This window is not signed in to the Agent Harbor daemon, so it cannot show your
-              accounts. Run <code class="font-mono">{SIGN_IN_COMMAND}</code> in a terminal to open a
-              signed-in window.
+              {format(
+                t`This window is not signed in to the Agent Harbor daemon, so it cannot show your accounts.`,
+              )}{' '}
+              {format(t`To open a signed-in window, run this command in a terminal:`)}{' '}
+              <code class="font-mono" dir="ltr">
+                {SIGN_IN_COMMAND}
+              </code>
             </p>
           </div>
         </Show>
@@ -131,12 +138,14 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
             class="rounded-lg border border-bdr bg-surface-elevated p-4"
             data-testid="add-account-picker"
           >
-            <p class="mb-3 text-sm font-medium text-heading">Choose a provider to sign into</p>
+            <p class="mb-3 text-sm font-medium text-heading">
+              {format(t`Choose a provider to sign into`)}
+            </p>
             <div class="flex flex-wrap gap-3">
               {providers().map(p => (
                 <button
                   type="button"
-                  class="rounded-lg border border-bdr-interactive bg-surface-elevated px-4 py-3 text-left hover:border-brand-primary/60 hover:bg-brand-light disabled:opacity-50"
+                  class="rounded-lg border border-bdr-interactive bg-surface-elevated px-4 py-3 text-start hover:border-brand-primary/60 hover:bg-brand-light disabled:opacity-50"
                   data-testid={`add-account-provider-${p.id}`}
                   disabled={adding()}
                   onClick={() => openConsent(p.id)}
@@ -153,7 +162,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
             rendered from the per-provider capability descriptor. */}
         <Show when={capsLoading()}>
           <div class="rounded-lg border border-bdr bg-surface-elevated p-4 text-sm text-secondary">
-            Loading options…
+            {format(t`Loading options…`)}
           </div>
         </Show>
         <Show when={!activeLogin() && caps()}>
@@ -178,9 +187,17 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                   class="rounded-lg border border-status-warning/40 bg-status-warning/10 p-4 text-sm text-primary"
                   data-testid="add-account-unsupported"
                 >
-                  {c().displayName} is added with “{form.label}”, which this version of the page
-                  cannot do. Run <code>ah accounts add {c().provider}</code> on the device, or
-                  update Agent Harbor.
+                  {(() => {
+                    const provider = c().displayName;
+                    const method = form.label;
+                    return format(
+                      t({
+                        comment:
+                          'provider is a product name, method the name of its sign-in method; followed by a CLI command, shown as code',
+                      })`${provider} is added with “${method}”, which this version of the page cannot do. Update Agent Harbor, or run this on the device:`,
+                    );
+                  })()}{' '}
+                  <code dir="ltr">{format(verbatim(`ah accounts add ${c().provider}`))}</code>
                 </div>
               );
             }
@@ -191,11 +208,25 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
               >
                 <div>
                   <p class="text-base font-semibold text-heading">
-                    Connect your {c().displayName} account
+                    {(() => {
+                      const provider = c().displayName;
+                      return format(
+                        t({
+                          comment: 'provider is a product name',
+                        })`Connect your ${provider} account`,
+                      );
+                    })()}
                   </p>
                   <Show when={(c().benefits ?? []).length > 0}>
                     <p class="mt-1 text-sm text-secondary">
-                      Your agents will be able to use {(c().benefits ?? []).join(', ')}.
+                      {(() => {
+                        const benefits = (c().benefits ?? []).join(', ');
+                        return format(
+                          t({
+                            comment: "benefits is the provider's comma-separated list of features",
+                          })`Your agents will be able to use ${benefits}.`,
+                        );
+                      })()}
                     </p>
                   </Show>
                 </div>
@@ -224,27 +255,29 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     />
                     <span>
                       <span class="text-sm font-medium text-heading">
-                        Keep this account signed in automatically
+                        {format(t`Keep this account signed in automatically`)}
                       </span>
-                      <span class="chip chip-brand ml-2">recommended</span>
+                      <span class="chip chip-brand ms-2">{format(t`recommended`)}</span>
                       <span class="block text-xs text-secondary">
-                        Agent Harbor renews access on its own when your session expires — your
-                        agents won't stall waiting for you to log back in. You'll approve one quick
-                        extra step during sign-in.
+                        {format(
+                          t`Agent Harbor renews access on its own when your session expires — your agents won't stall waiting for you to log back in. You'll approve one quick extra step during sign-in.`,
+                        )}
                       </span>
                     </span>
                   </label>
 
                   {/* Advanced: method picker */}
                   <Show when={keepSignedIn() && (c().keepSignedIn.methods ?? []).length > 1}>
-                    <div class="ml-7">
+                    <div class="ms-7">
                       <button
                         type="button"
                         class="text-xs text-brand hover:underline"
                         data-testid="consent-advanced-toggle"
                         onClick={() => setShowAdvanced(v => !v)}
                       >
-                        {showAdvanced() ? 'Hide method ▴' : 'Advanced: choose method ▾'}
+                        {showAdvanced()
+                          ? format(t`Hide method ▴`)
+                          : format(t`Advanced: choose method ▾`)}
                       </button>
                       <Show when={showAdvanced()}>
                         <div class="mt-2 space-y-2">
@@ -261,10 +294,10 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                                 />
                                 <span>
                                   <span class="text-xs font-medium text-heading">
-                                    {METHOD_LABEL[m]}
+                                    {format(METHOD_LABEL[m])}
                                   </span>
                                   <span class="block text-[11px] text-secondary">
-                                    {METHOD_HINT[m]}
+                                    {format(METHOD_HINT[m])}
                                   </span>
                                 </span>
                               </label>
@@ -286,11 +319,12 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     />
                     <span>
                       <span class="text-sm font-medium text-heading">
-                        Allow unattended &amp; scheduled runs
+                        {format(t`Allow unattended & scheduled runs`)}
                       </span>
                       <span class="block text-xs text-secondary">
-                        Let agents use this account during overnight/scheduled runs when you're not
-                        around to approve prompts.
+                        {format(
+                          t`Let agents use this account during overnight/scheduled runs when you're not around to approve prompts.`,
+                        )}
                       </span>
                     </span>
                   </label>
@@ -308,7 +342,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     />
                     <span>
                       <span class="text-sm font-medium text-heading">
-                        Create a long-lived access token
+                        {format(t`Create a long-lived access token`)}
                         <Show when={c().issuedToken.label}>
                           {' '}
                           <span class="text-xs font-normal text-secondary">
@@ -320,11 +354,13 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                           </span>
                         </Show>
                         <Show when={c().issuedToken.recommended}>
-                          <span class="chip chip-success ml-2">recommended</span>
+                          <span class="chip chip-success ms-2">{format(t`recommended`)}</span>
                         </Show>
                       </span>
                       <span class="block text-xs text-secondary">
-                        Mint a token so headless agents run without storing your login at all.
+                        {format(
+                          t`Mint a token so headless agents run without storing your login at all.`,
+                        )}
                       </span>
                     </span>
                   </label>
@@ -338,19 +374,26 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     data-testid="consent-details-toggle"
                     onClick={() => setShowDetails(v => !v)}
                   >
-                    {showDetails() ? 'Hide details ▴' : "What's stored & how to revoke ▾"}
+                    {showDetails()
+                      ? format(t`Hide details ▴`)
+                      : format(t`What's stored & how to revoke ▾`)}
                   </button>
                   <Show when={showDetails()}>
                     <div class="mt-2 rounded-md border border-bdr bg-surface-inset p-3 text-xs text-secondary">
                       <p>
-                        Agent Harbor stores only what the selected method needs (a passkey it
-                        controls, your 2FA code generator, or a private forwarding address), sealed
-                        in your vault. It will re-sign-in to {c().displayName} when needed and never
-                        changes your account settings.
+                        {(() => {
+                          const provider = c().displayName;
+                          return format(
+                            t({
+                              comment: 'provider is a product name',
+                            })`Agent Harbor stores only what the selected method needs (a passkey it controls, your 2FA code generator, or a private forwarding address), sealed in your vault. It will re-sign-in to ${provider} when needed and never changes your account settings.`,
+                          );
+                        })()}
                       </p>
                       <p class="mt-2">
-                        Revoke anytime by turning this off (which wipes the stored factor), or by
-                        removing the Agent Harbor passkey / forwarding address from your account.
+                        {format(
+                          t`Revoke anytime by turning this off (which wipes the stored factor), or by removing the Agent Harbor passkey / forwarding address from your account.`,
+                        )}
                       </p>
                     </div>
                   </Show>
@@ -364,7 +407,10 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     disabled={adding()}
                     onClick={confirmConsent}
                   >
-                    Continue to sign in →
+                    {format(t`Continue to sign in`)}{' '}
+                    <span class="inline-block rtl:-scale-x-100" aria-hidden="true">
+                      →
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -372,7 +418,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     data-testid="consent-cancel"
                     onClick={cancelConsent}
                   >
-                    Cancel
+                    {format(t`Cancel`)}
                   </button>
                 </div>
               </div>
@@ -389,10 +435,28 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
             >
               <div class="mb-3 flex items-center justify-between gap-4">
                 <div>
-                  <p class="text-sm font-semibold text-heading">Signing into {login().provider}</p>
+                  <p class="text-sm font-semibold text-heading">
+                    {(() => {
+                      const provider = login().provider;
+                      return format(
+                        t({
+                          comment: 'provider is a provider identifier',
+                        })`Signing into ${provider}`,
+                      );
+                    })()}
+                  </p>
                   <p class="text-xs text-secondary">
-                    Request {login().id} — status:{' '}
-                    <span data-testid="login-surface-status">{login().status}</span>
+                    {(() => {
+                      const id = login().id;
+                      return format(
+                        t({
+                          comment: "id is the login request's identifier; followed by its status",
+                        })`Request ${id} — status:`,
+                      );
+                    })()}{' '}
+                    <span data-testid="login-surface-status" dir="ltr">
+                      {login().status}
+                    </span>
                   </p>
                 </div>
                 <div class="flex items-center gap-2">
@@ -401,10 +465,12 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                       type="button"
                       class="btn btn-secondary btn-sm"
                       data-testid="login-surface-fullscreen"
-                      title="Fullscreen the remote browser and capture keyboard shortcuts (Ctrl+W, Ctrl+T…) so they go to the remote session instead of this tab."
+                      title={format(
+                        t`Fullscreen the remote browser and capture keyboard shortcuts (Ctrl+W, Ctrl+T…) so they go to the remote session instead of this tab.`,
+                      )}
                       onClick={enterFullscreenCapture}
                     >
-                      ⛶ Fullscreen &amp; capture keys
+                      ⛶ {format(t`Fullscreen & capture keys`)}
                     </button>
                   </Show>
                   <button
@@ -413,7 +479,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     data-testid="login-surface-close"
                     onClick={closeLogin}
                   >
-                    {login().status === 'completed' ? 'Done' : 'Cancel'}
+                    {login().status === 'completed' ? format(t`Done`) : format(t`Cancel`)}
                   </button>
                 </div>
               </div>
@@ -424,19 +490,31 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     class="flex h-64 items-center justify-center rounded-md border border-bdr bg-surface-inset text-sm text-secondary"
                     data-testid="login-surface-loading"
                   >
-                    Starting a secure browser session…
+                    {format(t`Starting a secure browser session…`)}
                   </div>
                 }
               >
                 <p class="mb-2 text-[11px] text-secondary">
-                  Tip: click the remote view, then use{' '}
-                  <strong>Fullscreen &amp; capture keys</strong> so shortcuts like Ctrl+W act inside
-                  the remote browser — not on this tab.
+                  {(() => {
+                    const button = format(t`Fullscreen & capture keys`);
+                    return format(
+                      t({
+                        comment: 'button is the name of the Fullscreen & capture keys button',
+                      })`Tip: click the remote view, then use “${button}” so shortcuts like Ctrl+W act inside the remote browser — not on this tab.`,
+                    );
+                  })()}
                 </p>
                 <iframe
                   ref={surfaceIframeRef}
                   src={login().handle}
-                  title={`Login surface for ${login().provider}`}
+                  title={(() => {
+                    const provider = login().provider;
+                    return format(
+                      t({
+                        comment: 'provider is a provider identifier',
+                      })`Login surface for ${provider}`,
+                    );
+                  })()}
                   class="h-[70vh] w-full rounded-md border border-bdr bg-surface-inset"
                   data-testid="login-surface-iframe"
                   allow="clipboard-read; clipboard-write; fullscreen"
@@ -464,9 +542,9 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                 </p>
                 <Show when={enrollmentModel().state === 'pending'}>
                   <p class="mt-1 text-xs text-secondary">
-                    Run this on the computer that holds your Agent Harbor browser profile and vault,
-                    with you at the screen. A browser window opens there so you can see and approve
-                    each step.
+                    {format(
+                      t`Run this on the computer that holds your Agent Harbor browser profile and vault, with you at the screen. A browser window opens there so you can see and approve each step.`,
+                    )}
                   </p>
                 </Show>
               </div>
@@ -476,7 +554,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                 data-testid="enrollment-dismiss"
                 onClick={dismissEnrollment}
               >
-                {enrollmentModel().state === 'complete' ? 'Done' : 'Hide'}
+                {enrollmentModel().state === 'complete' ? format(t`Done`) : format(t`Hide`)}
               </button>
             </div>
             <Show when={enrollmentModel().command}>
@@ -485,6 +563,7 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                   <code
                     class="flex-1 overflow-x-auto rounded-md border border-bdr bg-surface-inset px-3 py-2 font-mono text-xs text-primary"
                     data-testid="enrollment-command"
+                    dir="ltr"
                   >
                     {command()}
                   </code>
@@ -494,13 +573,13 @@ export function CredentialsPageView(props: { vm: CredentialsPageVM }): JSX.Eleme
                     data-testid="enrollment-copy"
                     onClick={() => void copyEnrollmentCommand(command())}
                   >
-                    {commandCopied() ? 'Copied' : 'Copy'}
+                    {commandCopied() ? format(t`Copied`) : format(t({ ctx: 'verb' })`Copy`)}
                   </button>
                 </div>
               )}
             </Show>
             <Show when={enrollmentModel().flagHints.length > 0}>
-              <ul class="list-disc space-y-1 pl-5 text-[11px] text-secondary">
+              <ul class="list-disc space-y-1 ps-5 text-[11px] text-secondary">
                 <For each={enrollmentModel().flagHints}>{hint => <li>{hint}</li>}</For>
               </ul>
             </Show>

@@ -36,6 +36,7 @@ import type {
   WorkspaceTemplateCatalogResponse,
   WorkspaceTemplateExtension,
 } from '@agent-harbor/rest-client';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 // =============================================================================
 // Collaborators and request
@@ -80,19 +81,22 @@ export type SubmitWorkspaceTemplate = (
 /** The two operating models, in display order, with their card-group titles. */
 const TEMPLATE_GROUPS: ReadonlyArray<{
   mode: OrgAutonomyMode;
-  title: string;
-  blurb: string;
+  title: Msg;
+  blurb: Msg;
 }> = [
   {
     mode: 'department-owner',
-    title: 'Department-Owner (1 Human Per Department)',
-    blurb: 'One human owns each department; agents escalate to them.',
+    title: t({
+      comment: 'The title of an operating model (a group of workspace templates).',
+    })`Department-Owner (1 Human Per Department)`,
+    blurb: t`One human owns each department; agents escalate to them.`,
   },
   {
     mode: 'zero-human',
-    title: 'Zero-Human Autonomous',
-    blurb:
-      'Oracle consensus answers questions; a human is paged only when a spend circuit-breaker trips.',
+    title: t({
+      comment: 'The title of an operating model (a group of workspace templates).',
+    })`Zero-Human Autonomous`,
+    blurb: t`Oracle consensus answers questions; a human is paged only when a spend circuit-breaker trips.`,
   },
 ];
 
@@ -107,8 +111,10 @@ export interface TemplateGroup {
 /** Group templates by operating model; a model with no template is omitted. */
 export function groupTemplates(templates: readonly WorkspaceTemplateExtension[]): TemplateGroup[] {
   return TEMPLATE_GROUPS.map(group => ({
-    ...group,
-    templates: templates.filter(t => t.autonomyMode === group.mode),
+    mode: group.mode,
+    title: format(group.title),
+    blurb: format(group.blurb),
+    templates: templates.filter(template => template.autonomyMode === group.mode),
   })).filter(group => group.templates.length > 0);
 }
 
@@ -130,23 +136,41 @@ function effectiveOptionValue(
 
 /** Why `value` is not acceptable for `option`, or `undefined` when it is. */
 function validateOptionValue(option: TemplateOptionNode, value: string): string | undefined {
+  // `key` is the option's identifier and the values are `--set` syntax: data.
+  const key = option.key;
   switch (option.type) {
     case 'bool':
       return value === 'true' || value === 'false'
         ? undefined
-        : `${option.key} must be true or false`;
+        : format(
+            t({
+              comment: 'key is a template option name; true and false are literal values.',
+            })`${key} must be true or false`,
+          );
     case 'int':
-      return INT_PATTERN.test(value) ? undefined : `${option.key} must be an integer`;
+      return INT_PATTERN.test(value)
+        ? undefined
+        : format(t({ comment: 'key is a template option name.' })`${key} must be an integer`);
     case 'enum': {
       const allowed = option.enumValues ?? [];
+      const values = allowed.join(', ');
       return allowed.includes(value)
         ? undefined
-        : `${option.key} must be one of: ${allowed.join(', ')}`;
+        : format(
+            t({
+              comment: 'key is a template option name; values lists its literal allowed values.',
+            })`${key} must be one of: ${values}`,
+          );
     }
     case 'duration':
       return DURATION_PATTERN.test(value)
         ? undefined
-        : `${option.key} must be a duration such as 45s, 30m, 2h or 1d`;
+        : format(
+            t({
+              comment:
+                'key is a template option name; 45s, 30m, 2h and 1d are literal value syntax.',
+            })`${key} must be a duration such as 45s, 30m, 2h or 1d`,
+          );
     default:
       return undefined;
   }
@@ -165,7 +189,14 @@ export function validateOverrides(
     }
     const option = declared.get(key);
     if (!option) {
-      problems.push(`${key} is not an option of ${template.name}`);
+      const name = template.name;
+      problems.push(
+        format(
+          t({
+            comment: 'key is an option name the operator typed; name is the template identifier.',
+          })`${key} is not an option of ${name}`,
+        ),
+      );
       continue;
     }
     const problem = validateOptionValue(option, value);
@@ -175,7 +206,8 @@ export function validateOverrides(
   }
   for (const option of template.options) {
     if (option.required && effectiveOptionValue(option, overrides) === undefined) {
-      problems.push(`${option.key} is required`);
+      const key = option.key;
+      problems.push(format(t({ comment: 'key is a template option name.' })`${key} is required`));
     }
   }
   return problems;
@@ -372,7 +404,7 @@ export class TemplatePickerVM {
 
   /** The selected template, if any. */
   selectedTemplate(): WorkspaceTemplateExtension | undefined {
-    return this.state.templates.find(t => t.name === this.state.selected);
+    return this.state.templates.find(template => template.name === this.state.selected);
   }
 
   /** The preview of the current selection, if a template is selected. */
@@ -394,10 +426,10 @@ export class TemplatePickerVM {
   /** Whether the selection can be submitted, and if not why not. */
   submitBlockedReason(): string | undefined {
     if (!this.selectedTemplate()) {
-      return 'Choose a template';
+      return format(t`Choose a template`);
     }
     if (this.state.name.trim() === '') {
-      return 'Name the workspace';
+      return format(t`Name the workspace`);
     }
     const problems = this.preview()?.problems ?? [];
     return problems.length > 0 ? problems[0] : undefined;
@@ -467,7 +499,7 @@ export class TemplatePickerVM {
     const template = this.selectedTemplate();
     const blocked = this.submitBlockedReason();
     if (!template || blocked) {
-      this.set({ submitError: blocked ?? 'Choose a template' });
+      this.set({ submitError: blocked ?? format(t`Choose a template`) });
       return;
     }
     const request: WorkspaceTemplateRequest = {

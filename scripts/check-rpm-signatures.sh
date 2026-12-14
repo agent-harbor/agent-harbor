@@ -4,11 +4,15 @@
 #
 # check-rpm-signatures.sh KEY-FILE RPM...
 #
-# Refuse any .rpm that does not carry a valid OpenPGP signature made with the
-# key in KEY-FILE (an ASCII-armoured public key, the repository's
-# gpg-key.asc). This is the release's gate for specs/Packaging.md § "RPM
-# package signatures": the YUM repository publishes only packages that a DNF
-# client with gpgcheck=1, which has imported only gpg-key.asc, will accept.
+# Refuse any .rpm that does not carry a valid OpenPGP signature made with a
+# key in KEY-FILE (ASCII-armoured public keys). The release passes the
+# archive keyring built from packaging/keys/ (the repository's
+# agent-harbor-archive-keyring.asc, the bytes of the keyring package's
+# /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor), never an export of the signing
+# key. This is the release's gate for specs/Packaging.md § "RPM package
+# signatures" and § "The release key and its keyring package": the YUM
+# repository publishes only packages that a DNF client with gpgcheck=1,
+# which trusts only the keyring package's keys, will accept.
 #
 # The packages are checked against an RPM database of their own, created in a
 # temporary directory, into which only KEY-FILE is imported, so a key that the

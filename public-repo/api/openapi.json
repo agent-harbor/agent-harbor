@@ -17700,6 +17700,20 @@
                 "description": "The session the item belongs to. Absent on an item no session raised:\nan [`InboxItemKind::UnreviewedNote`], and a\n[`InboxItemKind::CallVerdict`] of a call no session started; the\nitem's `explanation` names it then (`specs/REST-Service/API.md`\n§ Inbox)."
               }
             ]
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task of an [`InboxItemKind::AsyncFeedback`] item whose request\nnames no session (`feedback:<requestId>`): the item carries its task\nin place of a session. Absent on every item that has a session\n(`specs/REST-Service/API.md` § Inbox)."
+          },
+          "taskTitle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That task's title, its prompt's first line, beside [`Self::task_id`]."
           }
         }
       },
@@ -36805,6 +36819,16 @@
               "null"
             ],
             "description": "Auto-show inbox when tasks need input."
+          },
+          "manager_default_auto_answer": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The user's **default auto-answer set** (`specs/REST-Service/API.md`\n§ User Preferences, q7): the auto-answer categories a Manager may act\nunder on the user's requests that name no session, such as a\nhuman-response wait's feedback request. It never applies to a request\nthat names a session, whose own consent decides it. Unset means\n`questions`, `permissions`, `feedback` and `continue`."
           },
           "open_ide_preference": {
             "oneOf": [
