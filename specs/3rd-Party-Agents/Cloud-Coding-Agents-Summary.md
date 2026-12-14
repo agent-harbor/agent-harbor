@@ -264,4 +264,4 @@ Based on user's request to start with **Jules and Cursor** (already configured):
 
 ### Parent Specs
 
-- [milestones/Cloud-Providers/](../../milestones/Cloud-Providers/) - Original milestone specs
+- [Archived cloud provider records](../../docs/archive/milestone-status/Cloud-Providers/) - Original milestone records

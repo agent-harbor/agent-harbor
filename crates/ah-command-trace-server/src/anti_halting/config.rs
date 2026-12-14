@@ -1570,7 +1570,7 @@ const DEFERRED_TABLES: &[(&str, &str)] = &[
     ),
     (
         "diagnostic_agent",
-        "no milestone implements the diagnostic agent yet (milestones/Agent-Anti-Halting.status.md \
+        "no milestone implements the diagnostic agent yet (docs/archive/milestone-status/Agent-Anti-Halting.md \
          names none)",
     ),
 ];
@@ -1984,7 +1984,7 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
                         notices.push(warn(
                             dotted,
                             "is not honoured: the output guard's redirection and retention are \
-                             Agent-Anti-Halting M23's (milestones/Agent-Anti-Halting.status.md); \
+                             Agent-Anti-Halting M23's (docs/archive/milestone-status/Agent-Anti-Halting.md); \
                              the live monitor only observes command output"
                                 .into(),
                         ));

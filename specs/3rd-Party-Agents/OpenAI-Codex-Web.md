@@ -247,4 +247,4 @@ For OpenAI Codex web, Agent Harbor would need **browser automation**:
 ## Related Documentation
 
 - **Local CLI**: See [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) for local execution features
-- **Parent spec**: See [milestones/Cloud-Providers/Codex.status.md](../../milestones/Cloud-Providers/Codex.status.md) for milestone tracking
+- **Milestones**: See [Codex Cloud Environments](../../milestones/2026-12-14-Codex-Cloud-Environments.milestones.org) for environment creation and editing, and [Cloud Sessions](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for provider workflow follow-ups. The [archived Codex tracker](../../docs/archive/milestone-status/Cloud-Providers/Codex.md) preserves the original workflow and pending states.

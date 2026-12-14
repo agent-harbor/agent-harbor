@@ -1088,7 +1088,7 @@ What each related document states about localization:
   helper example lives in `components/task-details/`, imports this spec's WebUI module
   and returns `Msg` values from `msg.taskDetails` typed IDs
   ([Message API](#message-api-source-text-and-typed-ids), [Namespaces](#namespaces)).
-- [Docs-Site.status.md](../milestones/Docs-Site.status.md): the open i18n item points
+- [Docs-Site.status.md](../docs/archive/milestone-status/Docs-Site.md): the open i18n item points
   to [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom) and L10N.T8.
 - [VS-Code-Extension-PRD.md § Compatibility](Editor-Support/VS-Code-Extension-PRD.md#compatibility):
   localization sets no engine floor; `vscode.l10n` exists since VS Code 1.73.

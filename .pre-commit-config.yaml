@@ -281,6 +281,21 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: milestone-tracker-format
+        name: Milestone trackers use Org
+        entry: python3 scripts/hooks/check_milestone_tracker_format.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-milestone-tracker-format
+        name: Verify the milestone tracker format guard
+        entry: python3 -m unittest scripts.test_check_milestone_tracker_format
+        language: system
+        files: ^(\.pre-commit-config\.yaml|scripts/hooks/check_milestone_tracker_format\.py|scripts/test_check_milestone_tracker_format\.py)$
+        pass_filenames: false
+
       - id: windows-path-length
         name: tracked paths fit the Windows runners' MAX_PATH
         # Git for Windows on the self-hosted runners cannot check out a path
@@ -1020,7 +1035,8 @@ repos:
         files: \.(md)$
         # The pinned branching-policy snapshot is upstream text checked by
         # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
-        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records preserve historical wording.
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1066,7 +1082,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       - id: markdownlint-fix
@@ -1082,7 +1099,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1113,7 +1131,8 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py prettier --check --ignore-unknown --log-level warn --write --
         language: system
         types: [text]
-        exclude: (\.yarn|^third_party/)
+        # Keep line references in archived milestone records.
+        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$))
 
       # ========================================================================
       # Rust formatting

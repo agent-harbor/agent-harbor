@@ -4804,7 +4804,7 @@ The check is locked in by the packaging contract test
 The Windows package ships a working voice subsystem — both cloud and offline
 speech-to-text and offline text-to-speech — with no extra setup for the end
 user. See [Voice Backend System](Voice-Backend-System.md) and
-[Voice Local Backends](../milestones/Voice-Local-Backends.status.md) for the subsystem
+[Voice Local Backends](../docs/archive/milestone-status/Voice-Local-Backends.md) for the subsystem
 design.
 
 **`ah.exe` is built with voice features compiled in.** The

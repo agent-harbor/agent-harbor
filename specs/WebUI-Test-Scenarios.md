@@ -418,6 +418,6 @@ All tests must pass before any milestone is considered complete:
 ## References
 
 - [WebUI-PRD.md](WebUI-PRD.md) - Product requirements
-- [WebUI.status.md](../milestones/WebUI.status.md) - Implementation status
+- [WebUI.status.md](../docs/archive/milestone-status/WebUI.md) - Implementation status
 - [REST-Service/API.md](REST-Service/API.md) - API specification
 - [TOM Select Documentation](https://tom-select.js.org/) - Widget library

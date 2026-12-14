@@ -845,7 +845,7 @@ When a user selects multiple agents with instance counts in the draft task card,
 
 ### Settings Dialog
 
-**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Settings dialog is fully implemented with 4 tabs (General, Keyboard Shortcuts, Agent, Active Agents), persistence to all configuration scopes, scope selection footer, keyboard shortcut editing (replace/add-additional), and save confirmation dialog. See [TUI-Dashboard-MVP.status.md](../milestones/TUI-Dashboard-MVP.status.md) #45 for details.
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Settings dialog is fully implemented with 4 tabs (General, Keyboard Shortcuts, Agent, Active Agents), persistence to all configuration scopes, scope selection footer, keyboard shortcut editing (replace/add-additional), and save confirmation dialog. See [TUI-Dashboard-MVP.status.md](../docs/archive/milestone-status/TUI-Dashboard-MVP.md) #45 for details.
 
 The settings dialog provides comprehensive configuration management through a tabbed interface, allowing users to modify all Agent Harbor preferences. Changes are written to the user-home configuration file and take effect immediately.
 
@@ -1842,7 +1842,7 @@ The dialog style preference can be configured via `tui.selection-dialog-style`:
 
 ### Arena Mode
 
-**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Core arena flow, non-interactive mode, opponent auto-selection, keep/collapse semantics, and token display are fully implemented with 60+ automated tests and 28 DS-\* test scenarios. See [TUI-Dashboard-MVP.status.md](../milestones/TUI-Dashboard-MVP.status.md) and [TUI-Dashboard-Test-Scenarios.md](TUI-Dashboard-Test-Scenarios.md) sections P and F for detailed coverage.
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Core arena flow, non-interactive mode, opponent auto-selection, keep/collapse semantics, and token display are fully implemented with 60+ automated tests and 28 DS-\* test scenarios. See [TUI-Dashboard-MVP.status.md](../docs/archive/milestone-status/TUI-Dashboard-MVP.md) and [TUI-Dashboard-Test-Scenarios.md](TUI-Dashboard-Test-Scenarios.md) sections P and F for detailed coverage.
 
 Arena Mode enables side-by-side comparison of two AI agents working on the same task simultaneously. Users observe both agents' progress in real time and select a winner once satisfied.
 

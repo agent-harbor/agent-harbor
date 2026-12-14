@@ -185,3 +185,22 @@
     - scripts/verify-arch-repo.sh - Arch repo verification
     - docs/contributors/how-to-set-up-cloudflare-repositories.md - Maintainer docs
     - docs/Linux-Repository-Setup.md - User-facing docs
+
+** LEGACY-M21: First-release carryover legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/First.Release.md][First-release carryover historical record]].
+
+*** Deliverables
+    - [ ] R5: Exercise the existing =just manual-test-tui-remote= and =just manual-test-tui-remote-mock= entry points. The headline is checked and the recipes exist. Scenario selection, server health/teardown/logging proof, remote REST-client assertions and the developer walkthrough remain unverified in the detailed record.
+    - [ ] R8: Verify normalized output from a representative scenario across live CLI and recorder views, AHR replay, and REST logs. Retain the source's checks for normalized transcript parity, raw fallback and recorded tool output. [[file:Activity-View-Fidelity.milestones.org][Activity View Fidelity]] governs the overlapping current UI cases.
+    - [ ] R18: Verify that dynamic sandbox prompts and decisions survive recorder replay and enforce the permitted path access. [[file:2026-09-29-Sandbox-Hardening-and-Cleanup.milestones.org::*M2: macOS Dynamic Mode Path Approval Persistence][Sandbox Hardening M2]] covers macOS decision persistence. [[file:2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org::*AQ2: Approval requests on the login-request substrate][AQ2]] governs the shared approval request path.
+    - [ ] R24: Retain the schema/spec/code cross-reference and database conformance check. Apply the [[file:../specs/Database-Promotion-Gates.md::## The freeze set][migration freeze set]] and its [[file:../specs/Database-Promotion-Gates.md::## The flatten][registered flatten procedure]] if a future flatten is warranted. The original clean-slate reset assumed there were no production databases.
+    - [ ] R25: Audit remaining duplicate shared enums and their serialization, storage and CLI boundaries. Consolidate only semantically identical types that still have duplicate definitions. Preserve compatibility verification for REST, persisted data and the TUI.
+    - [ ] Retain unverified first-release acceptance for hosted setup, production packaging and install checks, and README/documentation examples. Existing release plans govern current packaging and publishing gates.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
