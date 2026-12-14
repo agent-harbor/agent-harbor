@@ -59,7 +59,11 @@ pub fn key_hint() -> String {
 /// "Resets").
 pub fn headers() -> [String; 6] {
     [
-        tr(&t!("Account", comment = "A column header: the account.")),
+        tr(&t!(
+            "Account",
+            ctx = "column header",
+            comment = "A column header: the account a row describes."
+        )),
         tr(&t!(
             "5h limit",
             comment = "A column header: the 5-hour usage limit."

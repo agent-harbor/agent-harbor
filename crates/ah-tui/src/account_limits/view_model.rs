@@ -334,47 +334,43 @@ pub fn view_line(
                 ),
                 None => t!("The hub", comment = "Starts a sentence."),
             });
-            let since = view
-                .hub_unreachable_since_ms
-                .map(|since| {
-                    format!(
-                        " {}",
-                        tr(&t!(
-                            "since {$time}",
-                            time = zone.clock(since, now_ms),
-                            comment = "Follows a hub failure (Hub ci unreachable since 12:03)."
-                        ))
-                    )
-                })
-                .unwrap_or_default();
+            let failure = hub_failure_phrase(&hub, view.reason.as_deref());
+            let copy = copy_phrase(view, now_ms, zone);
+            let time = view.hub_unreachable_since_ms.map(|since| zone.clock(since, now_ms));
             // A refused credential is the one failure the operator fixes on
-            // this device: name the catalog entry and the command.
-            let fix = if view.reason.as_deref() == Some("refused") {
-                match hub_name {
-                    Some(name) => format!(
-                        ". {}",
-                        tr(&t!(
-                            "Check its [servers.{$name}] entry, or run ah login --server {$name}",
-                            comment = "[servers.name] is a configuration section and ah login a command; keep them."
-                        ))
-                    ),
-                    None => format!(
-                        ". {}",
-                        tr(&t!(
-                            "Check its [servers] entry, or run ah login",
-                            comment = "[servers] is a configuration section and ah login a command; keep them."
-                        ))
-                    ),
-                }
-            } else {
-                String::new()
-            };
-            ViewLine {
-                text: format!(
-                    "{}{since}; {}{fix}",
-                    hub_failure_phrase(&hub, view.reason.as_deref()),
-                    copy_phrase(view, now_ms, zone)
+            // this device: the line then names the catalog entry and the
+            // command. One message per shape of the line (whether the outage's
+            // start is known, which fix it names), so a translation orders the
+            // whole line rather than receiving fragments.
+            let refused = view.reason.as_deref() == Some("refused");
+            let text = tr(&match (time, refused, hub_name) {
+                (None, false, _) => t!(
+                    "{$failure}; {$copy}",
+                    comment = "failure says how the hub failed (Hub ci unreachable); copy says which copy is shown instead."
                 ),
+                (Some(time), false, _) => t!(
+                    "{$failure} since {$time}; {$copy}",
+                    comment = "failure says how the hub failed (Hub ci unreachable); time is a clock time or date; copy says which copy is shown instead."
+                ),
+                (None, true, Some(name)) => t!(
+                    "{$failure}; {$copy}. Check its [servers.{$name}] entry, or run ah login --server {$name}",
+                    comment = "failure says how the hub failed; copy says which copy is shown instead; [servers.name] is a configuration section and ah login a command, keep them."
+                ),
+                (Some(time), true, Some(name)) => t!(
+                    "{$failure} since {$time}; {$copy}. Check its [servers.{$name}] entry, or run ah login --server {$name}",
+                    comment = "failure says how the hub failed; time is a clock time or date; copy says which copy is shown instead; [servers.name] is a configuration section and ah login a command, keep them."
+                ),
+                (None, true, None) => t!(
+                    "{$failure}; {$copy}. Check its [servers] entry, or run ah login",
+                    comment = "failure says how the hub failed; copy says which copy is shown instead; [servers] is a configuration section and ah login a command, keep them."
+                ),
+                (Some(time), true, None) => t!(
+                    "{$failure} since {$time}; {$copy}. Check its [servers] entry, or run ah login",
+                    comment = "failure says how the hub failed; time is a clock time or date; copy says which copy is shown instead; [servers] is a configuration section and ah login a command, keep them."
+                ),
+            });
+            ViewLine {
+                text,
                 warning: true,
             }
         }
@@ -480,7 +476,15 @@ fn row_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> RowView {
     } else {
         (
             reset_in(account, "rolling_5h", "5h", now_ms),
-            reset_in(account, "weekly", "wk", now_ms),
+            reset_in(
+                account,
+                "weekly",
+                &tr(&t!(
+                    "wk",
+                    comment = "Short for weekly: the weekly usage-limit window, as in wk 3d6h (time left)."
+                )),
+                now_ms,
+            ),
         )
     };
     let reading = account.refreshing.is_none() && !account.no_limit_source;
@@ -517,12 +521,22 @@ fn row_of(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> RowView {
 
 /// A factor kind in a fixed vocabulary; any other kind reads `other`, so a
 /// served free-text value is never shown.
-pub fn factor_word(kind: &str) -> &'static str {
+pub fn factor_word(kind: &str) -> String {
     match kind {
-        "totp" => "TOTP",
-        "passkey" => "passkey",
-        "email" => "email",
-        _ => "other",
+        // An acronym, the same in every language.
+        "totp" => "TOTP".to_string(),
+        "passkey" => tr(&t!(
+            "passkey",
+            comment = "A second-factor method: a passkey."
+        )),
+        "email" => tr(&t!(
+            "email",
+            comment = "A second-factor method: a code sent by email."
+        )),
+        _ => tr(&t!(
+            "other",
+            comment = "A second-factor method this version does not name."
+        )),
     }
 }
 
@@ -698,9 +712,17 @@ fn credential_line(account: &AccountLimits, now_ms: i64, zone: ClockZone) -> Opt
     if summary.hard.factor_kinds.is_empty() {
         parts.push(tr(&t!("no 2FA")));
     } else {
-        let kinds: Vec<&str> =
-            summary.hard.factor_kinds.iter().map(|kind| factor_word(kind)).collect();
-        parts.push(format!("2FA: {}", kinds.join(", ")));
+        let methods = summary
+            .hard
+            .factor_kinds
+            .iter()
+            .map(|kind| factor_word(kind))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(tr(&t!(
+            "2FA: {$methods}",
+            comment = "methods lists the account's second-factor methods (TOTP, passkey)."
+        )));
     }
     Some(parts.join(" · "))
 }
