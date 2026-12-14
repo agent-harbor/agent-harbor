@@ -22,7 +22,23 @@
 //!    [RFC 7489 §6.6.1](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.1)),
 //!    and
 //! 2. at least one `DKIM-Signature` whose `d=` domain is *aligned* with that
-//!    domain verifies.
+//!    domain verifies, and
+//! 3. every header field name is an RFC 5322 field name (no whitespace or
+//!    control character before the colon: `mail-parser`, which handlers read
+//!    the message with, takes `From :` for `From:`, while the signature
+//!    verifier does not see it at all), and
+//! 4. every line of the header section ends in CRLF and the section ends
+//!    where the signature's body hash starts (`cfdkim` hashes the body from
+//!    the first CRLFCRLF of the message, while `mailparse` and `mail-parser`
+//!    start it after the first blank line, which may end in a bare LF: text
+//!    put between the two would be read as the body under a signature that
+//!    never covered it), and
+//! 5. `mail-parser` reads the same header fields, by name and in order, as
+//!    `mailparse` and `cfdkim` do (a value `mail-parser` misreads can swallow
+//!    the line below it: a letter in the time-zone position of a `Date:` or
+//!    `Resent-Date:` takes the line's CRLF as part of the zone, so the next
+//!    field — a signed `To:`, say — is invisible to the handlers while the
+//!    signature covers it).
 //!
 //! The authenticated identity is the `From:` domain. SPF plays no part: mail
 //! reaches Agent Harbor through forwarders and adapters, so neither the
@@ -82,7 +98,7 @@ use std::sync::Arc;
 use cfdkim::dns::Lookup;
 use mailparse::{MailAddr, MailHeaderMap};
 
-use super::client::EmailError;
+use super::client::{DkimVerification, EmailError};
 use super::dkim::{DkimDomainOutcome, verify_signatures_for_domain};
 use super::dmarc::{
     DmarcAlignment, DmarcLookup, DmarcOverride, DmarcPolicy, DmarcVerdict, evaluate_dmarc_verdict,
@@ -148,6 +164,22 @@ pub enum UnauthenticatedReason {
     /// The message carries more than [`MAX_DKIM_SIGNATURES`]
     /// `DKIM-Signature` fields; none was evaluated.
     TooManyDkimSignatures,
+    /// A header field name of the message is not an RFC 5322 field name
+    /// (whitespace or a control character in it, as in `From :`): parsers
+    /// disagree on which field it is, so a signature cannot vouch for what a
+    /// handler reads. No signature was evaluated.
+    MalformedHeaderField,
+    /// The header section holds a line ending other than CRLF, or does not
+    /// end where the DKIM body hash starts: the signature and the handlers
+    /// would read different bodies
+    /// ([`has_header_body_separator_mismatch`]). No signature was evaluated.
+    HeaderBodySeparatorMismatch,
+    /// `mail-parser`, which handlers read the message with, does not read the
+    /// header fields `mailparse` and the signature verifier read, by name and
+    /// in order ([`has_header_field_disagreement`]): a field a signature
+    /// covers may be invisible to the handlers, or the reverse. No signature
+    /// was evaluated.
+    HeaderFieldsDisagree,
 }
 
 impl UnauthenticatedReason {
@@ -159,6 +191,9 @@ impl UnauthenticatedReason {
             Self::NoAlignedDkimSignature => "no_aligned_dkim_signature",
             Self::AlignedDkimFailed => "aligned_dkim_failed",
             Self::TooManyDkimSignatures => "too_many_dkim_signatures",
+            Self::MalformedHeaderField => "malformed_header_field",
+            Self::HeaderBodySeparatorMismatch => "header_body_separator_mismatch",
+            Self::HeaderFieldsDisagree => "header_fields_disagree",
         }
     }
 }
@@ -316,6 +351,24 @@ impl InboundMailAuthenticator {
         }))
     }
 
+    /// The chat-channel DKIM verdict of `raw` for `sender`, the `From:`
+    /// mailbox a handler will act on (as `mail-parser` reads it into
+    /// `ParsedEmail::from`), with what its passing signature authenticates:
+    /// [`super::dkim::verify_dkim_detailed_with_resolver`] over this
+    /// authenticator's DNS.
+    ///
+    /// [`Self::authenticate`] vouches for the `From:` domain only, as
+    /// `mailparse` reads it and with relaxed alignment; a handler that acts
+    /// for a mailbox (the Email Channel's bound senders and commands) needs
+    /// this verdict instead, whose `Pass` requires a verifying signature of
+    /// `sender`'s own domain and the message's one `From:` mailbox to be
+    /// `sender`. Where the two parsers read different senders, it is not a
+    /// `Pass`.
+    pub async fn verify_sender(&self, raw: &[u8], sender: &str) -> DkimVerification {
+        super::dkim::verify_dkim_detailed_with_resolver(raw, sender, Arc::clone(&self.resolver))
+            .await
+    }
+
     /// Authenticate `raw`, an RFC 5322 message exactly as received.
     pub async fn authenticate(&self, raw: &[u8]) -> Result<MailAuthentication, MailAuthError> {
         let parsed =
@@ -357,6 +410,53 @@ impl InboundMailAuthenticator {
                 dmarc_policy,
                 alignment,
                 UnauthenticatedReason::TooManyDkimSignatures,
+                true,
+            ));
+        }
+        // A field `mail-parser` reads under a name `mailparse` and `cfdkim`
+        // do not (`From :`) can carry a `From:` or `To:` no signature covers
+        // into what the handlers read (`has_malformed_field_name`). Possibly
+        // legitimate obsolete syntax, so a `p=reject` is lowered as for an
+        // uncertain alignment rather than dropping the message.
+        if has_malformed_field_name(&parsed) {
+            return Ok(unauthenticated(
+                from_domain,
+                Vec::new(),
+                dmarc_policy,
+                alignment,
+                UnauthenticatedReason::MalformedHeaderField,
+                true,
+            ));
+        }
+        // A header section that the parsers end at a bare-LF blank line while
+        // `cfdkim` hashes the body from a later CRLFCRLF lets text no
+        // signature covers be read as the body
+        // (`has_header_body_separator_mismatch`). Mail stored with bare LF
+        // line endings is malformed in transit rather than forged, so a
+        // `p=reject` is lowered as for a malformed field name.
+        if has_header_body_separator_mismatch(&parsed) {
+            return Ok(unauthenticated(
+                from_domain,
+                Vec::new(),
+                dmarc_policy,
+                alignment,
+                UnauthenticatedReason::HeaderBodySeparatorMismatch,
+                true,
+            ));
+        }
+        // A header section `mail-parser` reads as other fields than
+        // `mailparse` and `cfdkim` do can hide a signed field from the
+        // handlers, or show them one no signature covers
+        // (`has_header_field_disagreement`). A misread value is as likely a
+        // sender's malformed field as a forgery, so a `p=reject` is lowered
+        // as for a malformed field name.
+        if has_header_field_disagreement(&parsed) {
+            return Ok(unauthenticated(
+                from_domain,
+                Vec::new(),
+                dmarc_policy,
+                alignment,
+                UnauthenticatedReason::HeaderFieldsDisagree,
                 true,
             ));
         }
@@ -530,7 +630,22 @@ impl Lookup for UnavailableDns {
 
 /// The RFC5322.From domain, when the header section has exactly one `From:`
 /// field naming exactly one mailbox whose address has a non-empty domain.
-fn single_from_domain(parsed: &mailparse::ParsedMail<'_>) -> Option<String> {
+pub(crate) fn single_from_domain(parsed: &mailparse::ParsedMail<'_>) -> Option<String> {
+    let address = single_from_address(parsed)?;
+    let (_, domain) = address.rsplit_once('@')?;
+    normalize_domain(domain)
+}
+
+/// The RFC5322.From mailbox (`local@domain`, normalized by
+/// [`normalize_mailbox`]), when the header section has exactly one `From:`
+/// field naming exactly one mailbox.
+pub(crate) fn single_from_mailbox(parsed: &mailparse::ParsedMail<'_>) -> Option<String> {
+    normalize_mailbox(&single_from_address(parsed)?)
+}
+
+/// The address of the one mailbox the header section's one `From:` field
+/// names, as `mailparse` reads it.
+fn single_from_address(parsed: &mailparse::ParsedMail<'_>) -> Option<String> {
     let from_headers = parsed.headers.get_all_headers("From");
     let [from] = from_headers.as_slice() else {
         return None;
@@ -539,8 +654,118 @@ fn single_from_domain(parsed: &mailparse::ParsedMail<'_>) -> Option<String> {
     let [MailAddr::Single(mailbox)] = addresses.as_slice() else {
         return None;
     };
-    let (_, domain) = mailbox.addr.rsplit_once('@')?;
-    normalize_domain(domain)
+    Some(mailbox.addr.clone())
+}
+
+/// A mailbox address compared as one identity: the local part lowercased,
+/// the domain normalized by [`normalize_domain`]. `None` when either part is
+/// empty or the domain is not a plausible host name.
+pub(crate) fn normalize_mailbox(address: &str) -> Option<String> {
+    let (local, domain) = address.trim().rsplit_once('@')?;
+    if local.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{}@{}",
+        local.to_ascii_lowercase(),
+        normalize_domain(domain)?
+    ))
+}
+
+/// Whether a header field name of the message's header section is not an
+/// RFC 5322 field name: one or more printable US-ASCII characters other than
+/// the colon (`ftext`,
+/// [RFC 5322 §3.6.8](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.8)).
+///
+/// `mailparse` keeps a field's name as written up to the colon, so
+/// `From : x` is the field `"From "`, which neither `cfdkim` (it selects
+/// the fields a signature covers by exact name) nor a `From:` lookup sees,
+/// while `mail-parser` strips the whitespace and reads it as `From:` (the
+/// obsolete syntax of RFC 5322 §4.5 allows whitespace before the colon). A
+/// field added to a signed message that way is read as the sender by one
+/// parser and is invisible to the signature checked by the other, so such a
+/// message is never authenticated. A line without a colon is a field whose
+/// name holds the line's `CR`, and is caught too.
+pub(crate) fn has_malformed_field_name(parsed: &mailparse::ParsedMail<'_>) -> bool {
+    parsed.headers.iter().any(|header| {
+        let name = header.get_key_raw();
+        name.is_empty() || !name.iter().all(|&b| (33..=126).contains(&b) && b != b':')
+    })
+}
+
+/// Whether the message's header section holds a line ending other than CRLF,
+/// or ends anywhere but where the DKIM body hash starts.
+///
+/// `cfdkim` hashes as the body everything after the first CRLFCRLF of the raw
+/// message (`cfdkim` 0.3 `hash::get_body`), or nothing when there is none.
+/// `mailparse` (`parse_headers`) and `mail-parser`
+/// (`MessageStream::parse_headers`) end the header section at the first blank
+/// line, which they accept terminated by a bare LF. A message signed with
+/// CRLF line endings can therefore be rewritten as `H LF T CRLF CRLF B`: both
+/// parsers read the original header section `H` (the signature, the `From:`
+/// and every other check pass) and a body starting with `T`, while the body
+/// hash covers only `B`, which is unchanged. Whoever holds the message can put
+/// any text `T` at the top of the body a handler reads.
+///
+/// So the section must use CRLF line endings throughout (RFC 5322 §2.1: every
+/// line ends in CRLF; RFC 5322 §2.2 allows no bare CR or LF in a header
+/// field), and the offset at which `mailparse` and `mail-parser` each start
+/// the body must be the offset `cfdkim` starts it at. The parsers are asked
+/// rather than assumed, so a difference in how either reads the section is
+/// refused, not trusted.
+pub(crate) fn has_header_body_separator_mismatch(parsed: &mailparse::ParsedMail<'_>) -> bool {
+    let raw = parsed.raw_bytes;
+    let header_section = parsed.get_headers().get_raw_bytes();
+    // Every CR starts a CRLF and every LF ends one.
+    let crlf_only = header_section.iter().enumerate().all(|(index, &byte)| match byte {
+        b'\r' => header_section.get(index + 1) == Some(&b'\n'),
+        b'\n' => index > 0 && header_section[index - 1] == b'\r',
+        _ => true,
+    });
+    if !crlf_only {
+        return true;
+    }
+    let hashed_body_start =
+        raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |at| at + 4);
+    let read_body_start = mail_parser::MessageParser::default()
+        .parse(raw)
+        .map(|message| message.root_part().raw_body_offset() as usize);
+    hashed_body_start != header_section.len() || read_body_start != Some(header_section.len())
+}
+
+/// Whether `mail-parser` reads other header fields from the message's header
+/// section than `mailparse` does — and so than `cfdkim`, which selects the
+/// fields a signature covers from `mailparse`'s list: a different number of
+/// fields, or a different name at any position (names compared
+/// case-insensitively, RFC 5322 §1.2.2).
+///
+/// Both parsers end a field at a line break not followed by whitespace
+/// (RFC 5322 §2.2.3), but `mail-parser` reads each value with a parser for its
+/// kind of field, and one that consumes past the line break hides the next
+/// field from `mail-parser` alone. `mail-parser` 0.11's date parser does: a
+/// letter where the time zone belongs (`Resent-Date: Mon, 1 Jan 2024 00:00:00
+/// +A`, or an obsolete military zone `Z` ending the line) starts an obsolete
+/// zone name (RFC 5322 §4.3), of which it takes the next two bytes unchecked —
+/// the line's CRLF — and the field below becomes part of the date. Put above
+/// a signed `To:`, after a `To:` of someone's choosing, such a field leaves the
+/// signature covering the original `To:` while the handlers read the added
+/// one. The parsers are compared rather than that one defect patched, so a
+/// value either of them misreads that way is refused, not trusted.
+///
+/// Run after [`has_malformed_field_name`]: every name is then printable
+/// US-ASCII without a colon, which `mail-parser` keeps as written (a field it
+/// does not know) or spells canonically (one it does), so comparing the names
+/// case-insensitively is exact.
+pub(crate) fn has_header_field_disagreement(parsed: &mailparse::ParsedMail<'_>) -> bool {
+    let Some(message) = mail_parser::MessageParser::default().parse(parsed.raw_bytes) else {
+        return true;
+    };
+    let Some(root) = message.parts.first() else {
+        return true;
+    };
+    let read = root.headers.iter().map(|field| field.name().to_ascii_lowercase());
+    let signed = parsed.headers.iter().map(|header| header.get_key_ref().to_ascii_lowercase());
+    !read.eq(signed)
 }
 
 /// Lowercase a DNS domain, drop one trailing dot, and refuse anything that is
@@ -596,7 +821,10 @@ fn signing_domains(parsed: &mailparse::ParsedMail<'_>) -> Vec<String> {
 /// — would need the body canonicalization `cfdkim` keeps private; legitimate
 /// senders rarely use `l=` (RFC 6376 §8.2 discourages it), so the narrower
 /// rule costs little.
-fn signs_body_prefix_only(parsed: &mailparse::ParsedMail<'_>, signing_domain: &str) -> bool {
+pub(crate) fn signs_body_prefix_only(
+    parsed: &mailparse::ParsedMail<'_>,
+    signing_domain: &str,
+) -> bool {
     parsed
         .headers
         .get_all_headers("DKIM-Signature")
@@ -720,6 +948,116 @@ mod tests_unit {
 
         let none = mailparse::parse_mail(b"Subject: hi\r\n\r\nbody").unwrap();
         assert_eq!(single_from_domain(&none), None);
+    }
+
+    #[test]
+    fn single_from_mailbox_is_normalized() {
+        let one = mailparse::parse_mail(b"From: Alice <Alice@Example.COM.>\r\n\r\nbody").unwrap();
+        assert_eq!(
+            single_from_mailbox(&one).as_deref(),
+            Some("alice@example.com")
+        );
+        let two_fields =
+            mailparse::parse_mail(b"From: a@example.com\r\nFrom: b@evil.com\r\n\r\nbody").unwrap();
+        assert_eq!(single_from_mailbox(&two_fields), None);
+        assert_eq!(normalize_mailbox("@example.com"), None);
+        assert_eq!(normalize_mailbox("alice@"), None);
+    }
+
+    #[test]
+    fn malformed_field_names_are_detected() {
+        let well_formed =
+            mailparse::parse_mail(b"From: a@example.com\r\nX-Y_z.1: v\r\n\r\nbody").unwrap();
+        assert!(!has_malformed_field_name(&well_formed));
+        for raw in [
+            "From : a@example.com\r\n\r\nbody",
+            "From: a@example.com\r\nFr om: b@example.com\r\n\r\nbody",
+            "From\t: a@example.com\r\n\r\nbody",
+            "From: a@example.com\r\nno colon here\r\n\r\nbody",
+        ] {
+            let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            assert!(has_malformed_field_name(&parsed), "{raw:?}");
+        }
+    }
+
+    /// A header section is accepted only with CRLF line endings throughout
+    /// and ending where the body hash starts: a bare-LF blank line above a
+    /// later CRLFCRLF, bare-LF line endings, a bare LF ending one field and a
+    /// bare CR inside one are refused; CRLF mail, with or without a body and
+    /// with bare LFs in the body only, is not (positive controls).
+    ///
+    /// Falsifying mutation: `has_header_body_separator_mismatch` without its
+    /// CRLF-only check — the field with a bare CR in it is accepted (both
+    /// parsers and `cfdkim` agree on where its body starts).
+    #[test]
+    fn header_body_separator_mismatches_are_detected() {
+        for raw in [
+            "From: a@example.com\r\nSubject: hi\r\n\r\nbody\r\n",
+            "From: a@example.com\r\nSubject: hi\r\n\r\nbody\nwith bare LF\r\n\r\nmore",
+            "From: a@example.com\r\nSubject: hi\r\n",
+        ] {
+            let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            assert!(!has_header_body_separator_mismatch(&parsed), "{raw:?}");
+        }
+        for raw in [
+            // The parsers end the header section at the bare-LF blank line,
+            // the body hash starts after the CRLFCRLF below it.
+            "From: a@example.com\r\nSubject: hi\r\n\n/unbind\r\n\r\nbody\r\n",
+            "From: a@example.com\nSubject: hi\n\nbody\n",
+            "From: a@example.com\r\nSubject: hi\n\r\nbody\r\n",
+            "From: a@example.com\r\nSubject: hi\rthere\r\n\r\nbody\r\n",
+        ] {
+            let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            assert!(has_header_body_separator_mismatch(&parsed), "{raw:?}");
+        }
+    }
+
+    /// `mail-parser` must read the header fields `mailparse` reads, by name
+    /// and in order. A letter in the time zone of a `Resent-Date:` (`+A`) or a
+    /// `Date:` (the obsolete military zone `Z` ending the line) makes its date
+    /// parser read the line's CRLF and the next field as more of the date, so
+    /// that field is missing from what `mail-parser` reads: refused. An
+    /// ordinary header section — a folded `Received:` chain, a folded
+    /// `DKIM-Signature:`, encoded words, a quoted display name with a comma, a
+    /// folded `To:` and `Content-Type:`, an obsolete zone name `mail-parser`
+    /// reads whole (`GMT`), unknown `X-` fields and names in another case
+    /// than `mail-parser`'s canonical spelling (`Message-Id`, `MIME-version`,
+    /// `Content-type`) — is not (positive control).
+    ///
+    /// Falsifying mutation: `has_header_field_disagreement` comparing the
+    /// names case-sensitively — the positive control's `Message-Id:`, which
+    /// `mail-parser` spells `Message-ID`, is refused.
+    #[test]
+    fn header_field_disagreements_are_detected() {
+        let agreeing = "Received: from mx.example.net (mx.example.net [192.0.2.1])\r\n\
+                        \tby mx.example.org with ESMTPS id abc;\r\n\
+                        \tMon, 1 Jan 2024 00:00:00 -0700 (PDT)\r\n\
+                        Received: by 192.0.2.7 with SMTP id x; Mon, 1 Jan 2024 00:00:00 +0000\r\n\
+                        DKIM-Signature: v=1; a=rsa-sha256; d=example.com; s=s;\r\n\
+                        \th=from:to:subject; bh=x; b=y\r\n\
+                        From: =?UTF-8?Q?Al=C3=AFce?= <a@example.com>\r\n\
+                        To: \"Bot, the\" <bot@acme.com>,\r\n bob@acme.com\r\n\
+                        Subject: =?UTF-8?B?aGVsbG8=?=\r\n\
+                        Date: Mon, 1 Jan 2024 00:00:00 GMT\r\n\
+                        Message-Id: <x@example.com>\r\n\
+                        MIME-version: 1.0\r\n\
+                        Content-type: text/plain;\r\n\tcharset=utf-8\r\n\
+                        X-Mailer: Something 1.0\r\n\
+                        x-a-field-name-longer-than-thirty-bytes: v\r\n\
+                        \r\n\
+                        body\r\n";
+        let parsed = mailparse::parse_mail(agreeing.as_bytes()).unwrap();
+        assert_eq!(parsed.headers.len(), 12);
+        assert!(!has_header_field_disagreement(&parsed));
+        for raw in [
+            "From: a@example.com\r\nResent-Date: Mon, 1 Jan 2024 00:00:00 +A\r\n\
+             To: b@example.com\r\n\r\nbody\r\n",
+            "From: a@example.com\r\nDate: Mon, 1 Jan 2024 00:00:00 Z\r\n\
+             Subject: hi\r\n\r\nbody\r\n",
+        ] {
+            let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            assert!(has_header_field_disagreement(&parsed), "{raw:?}");
+        }
     }
 
     #[test]

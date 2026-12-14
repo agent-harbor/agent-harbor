@@ -307,6 +307,8 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+/// Voice endpoint pairing and the endpoint registry (VA-I1).
+pub mod voice_endpoints;
 pub mod voice_engine;
 pub mod voice_notes;
 pub mod voice_rings;

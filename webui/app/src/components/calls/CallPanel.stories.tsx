@@ -9,7 +9,8 @@
  * speaking, thinking, speaking, interrupted, reconnecting, error), the timings
  * shown, a muted microphone, ended by a hang-up, a hang-up that failed, the
  * verdict after the call (being written, to confirm, low confidence, recorded
- * as decided; WCALL-AREQ5), and the call bar.
+ * as decided; WCALL-AREQ5), Show on… with two open screens and with none
+ * (WCALL-AREQ9), and the call bar.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -23,7 +24,7 @@ import {
   createStandInCall,
   type StandInCallOptions,
 } from '~/stand-ins/calls';
-import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
+import { CallBar, CallPanel, type CallMicrophoneState, type CallShowOn } from './CallPanel';
 
 const meta: Meta<typeof CallPanel> = {
   title: 'Calls/Call panel',
@@ -40,7 +41,7 @@ const FACTS = ['fes-m13', 'upload_dialog.spec.ts', 'dev'];
 
 function panel(
   options: StandInCallOptions = {},
-  view: { microphone?: CallMicrophoneState; showTimings?: boolean } = {},
+  view: { microphone?: CallMicrophoneState; showTimings?: boolean; showOn?: CallShowOn } = {},
 ) {
   const call = createStandInCall(options);
   const vm = createCallVM(call.services, {
@@ -56,6 +57,7 @@ function panel(
         facts={FACTS}
         microphone={view.microphone}
         showTimings={view.showTimings}
+        showOn={view.showOn}
         onCollapse={() => {}}
       />
     </div>
@@ -111,6 +113,40 @@ export const WithTimings: Story = {
   play: async ({ canvasElement }) => {
     await expect(within(canvasElement).getByTestId('call-timings')).toHaveTextContent(
       'first audio: 0.42 s (prepared)',
+    );
+  },
+};
+
+/** Show on… (WCALL-AREQ9) opened: the user's two other open screens. */
+export const ShowOnTwoScreens: Story = {
+  render: () =>
+    panel(
+      {},
+      {
+        showOn: {
+          targets: async () => [
+            { id: 'tv-1', label: 'Living room TV' },
+            { id: 'desk', label: 'Desk' },
+          ],
+          show: async () => undefined,
+        },
+      },
+    ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-show-on'));
+    await expect(await canvas.findAllByTestId('call-show-on-target')).toHaveLength(2);
+  },
+};
+
+/** Show on… opened with no other screen open. */
+export const ShowOnNoOtherScreen: Story = {
+  render: () => panel({}, { showOn: { targets: async () => [], show: async () => undefined } }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(canvas.getByTestId('call-show-on'));
+    await expect(await canvas.findByTestId('call-show-on-empty')).toHaveTextContent(
+      'No other screen is open',
     );
   },
 };
