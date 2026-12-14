@@ -127,6 +127,46 @@ pub struct SpendPolicyConfig {
     /// `[spend.departments.<dept>]` budgets, keyed by team slug.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub departments: BTreeMap<String, DepartmentBudgetConfig>,
+    /// `[spend.manager_own]`: the caps of the Manager's own budget, which
+    /// Manager turns that evaluate no session are charged to, per user
+    /// (`specs/Spend-Circuit-Breakers.md` § "The Manager's own budget"). When
+    /// unset, [`MANAGER_OWN_DEFAULT_DAILY_USD`] and
+    /// [`MANAGER_OWN_DEFAULT_MONTHLY_USD`] apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_own: Option<ManagerOwnBudgetConfig>,
+}
+
+/// The Manager's own budget's daily USD cap when no layer sets one ($5.00;
+/// the operator, 2026-12-14, q9).
+pub const MANAGER_OWN_DEFAULT_DAILY_USD: f64 = 5.0;
+
+/// The Manager's own budget's monthly USD cap when no layer sets one
+/// ($50.00; the operator, 2026-12-14, q9).
+pub const MANAGER_OWN_DEFAULT_MONTHLY_USD: f64 = 50.0;
+
+/// `[spend.manager_own]`: the calendar caps of the Manager's own budget, one
+/// per user, separate from every campaign. It has no campaign or branch of
+/// its own, so it takes no `per_campaign_*` or `per_branch_*` key, and no
+/// `hard_limit_percent` (`specs/Spend-Circuit-Breakers.md` § "The Manager's
+/// own budget", item 3).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ManagerOwnBudgetConfig {
+    /// Calendar-day USD cap.
+    pub daily_usd: Option<f64>,
+    /// Calendar-week USD cap.
+    pub weekly_usd: Option<f64>,
+    /// Calendar-month USD cap.
+    pub monthly_usd: Option<f64>,
+    /// Calendar-day token cap.
+    pub daily_tokens: Option<u64>,
+    /// Calendar-week token cap.
+    pub weekly_tokens: Option<u64>,
+    /// Calendar-month token cap.
+    pub monthly_tokens: Option<u64>,
+    /// Soft warning threshold for the budget (0-100).
+    pub soft_warn_percent: Option<u8>,
 }
 
 /// `[spend.departments.<dept>]`: caps for one department (team slug).
@@ -313,6 +353,20 @@ impl DepartmentBudgetConfig {
             unpriced_model_policy: None,
             paused_process_retire_after_secs: None,
             breaker_escalation_after_secs: None,
+        })
+    }
+}
+
+impl ManagerOwnBudgetConfig {
+    /// Normalise the budget's caps: its calendar windows and its warning
+    /// threshold; no campaign or branch window.
+    pub fn ceilings(&self) -> Result<SpendCeilings, SpendPolicyError> {
+        Ok(SpendCeilings {
+            daily: window("daily", self.daily_usd, self.daily_tokens)?,
+            weekly: window("weekly", self.weekly_usd, self.weekly_tokens)?,
+            monthly: window("monthly", self.monthly_usd, self.monthly_tokens)?,
+            soft_warn_percent: percent("soft_warn_percent", self.soft_warn_percent)?,
+            ..SpendCeilings::default()
         })
     }
 }

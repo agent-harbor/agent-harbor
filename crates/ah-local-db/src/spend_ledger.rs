@@ -1417,6 +1417,11 @@ impl<'a> SpendLedgerStore<'a> {
             SpendScopeKind::Role => Some("role"),
             SpendScopeKind::Department => Some("team_id"),
             SpendScopeKind::Org => None,
+            // The Manager's own budget has no session, campaign or team of
+            // its own: its trip pages no one and fills no inbox card
+            // (`specs/Spend-Circuit-Breakers.md` § "The Manager's own
+            // budget", item 7), so it has no shares to break down.
+            SpendScopeKind::ManagerOwn => return Ok(Vec::new()),
         };
         let (window_column, range) = match key.window_kind {
             SpendWindowKind::PerBranch => (Some("session_id"), None),

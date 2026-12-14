@@ -828,15 +828,26 @@ fn level_kind(level: BudgetAncestorLevel) -> SpendScopeKind {
     }
 }
 
-/// The level of a scope kind, as `--top-up` and `topUps` name it.
-pub(crate) fn kind_level(kind: SpendScopeKind) -> BudgetAncestorLevel {
+/// The level of a scope kind, as `--top-up` and `topUps` name it; `None`
+/// for the Manager's own budget, which no approval tops up: it is raised in
+/// configuration (`specs/Spend-Circuit-Breakers.md` § "The Manager's own
+/// budget", item 7). No session's gate holds that scope and the override
+/// table refuses it, so the approval paths never meet it.
+pub(crate) fn kind_level(kind: SpendScopeKind) -> Option<BudgetAncestorLevel> {
     match kind {
-        SpendScopeKind::Branch => BudgetAncestorLevel::Branch,
-        SpendScopeKind::Campaign => BudgetAncestorLevel::Campaign,
-        SpendScopeKind::Role => BudgetAncestorLevel::Role,
-        SpendScopeKind::Department => BudgetAncestorLevel::Department,
-        SpendScopeKind::Org => BudgetAncestorLevel::Org,
+        SpendScopeKind::Branch => Some(BudgetAncestorLevel::Branch),
+        SpendScopeKind::Campaign => Some(BudgetAncestorLevel::Campaign),
+        SpendScopeKind::Role => Some(BudgetAncestorLevel::Role),
+        SpendScopeKind::Department => Some(BudgetAncestorLevel::Department),
+        SpendScopeKind::Org => Some(BudgetAncestorLevel::Org),
+        SpendScopeKind::ManagerOwn => None,
     }
+}
+
+/// The name of a scope kind's level, for a message: the `--top-up` level, or
+/// the scope kind's own name when no approval tops it up.
+pub(crate) fn level_name(kind: SpendScopeKind) -> &'static str {
+    kind_level(kind).map_or(kind.as_str(), |level| level.as_str())
 }
 
 pub(crate) fn ledger_unit(unit: BudgetTopUpUnit) -> SpendApprovalUnit {
@@ -1110,7 +1121,7 @@ pub(crate) fn absolute_top_up_refusal(
     hard_limit_percent: u8,
     fault: AbsoluteTopUpFault,
 ) -> ServerError {
-    let level_name = kind_level(level).as_str();
+    let level_name = level_name(level);
     let ceiling = format!(
         "the {} {} ceiling",
         ah_spend_gate::scope_name(level, &key.scope_id),
@@ -1166,8 +1177,11 @@ fn ancestor_gaps_refusal(
                 gap.unit.as_str()
             ));
         };
+        let Some(level) = kind_level(gap.level) else {
+            continue;
+        };
         wire.push(SpendTopUpGap {
-            level: kind_level(gap.level),
+            level,
             unit: wire_unit(gap.unit),
             minimum,
         });
@@ -1205,7 +1219,7 @@ fn ancestor_gaps_refusal(
         );
         owned.push(format!(
             "session {session}'s own {} {} ceiling {gap}",
-            kind_level(ceiling.level).as_str(),
+            level_name(ceiling.level),
             ceiling.key.window_kind.as_str()
         ));
     }
@@ -1403,7 +1417,7 @@ async fn approve(
             bound,
         } => {
             return Err(not_required(
-                kind_level(level).as_str(),
+                level_name(level),
                 level_unit.as_str(),
                 bound,
                 (level, level_unit) == (approved_kind, unit),
@@ -1440,6 +1454,9 @@ async fn approve(
     }];
     let mut ancestors = Vec::with_capacity(raised.len());
     for ancestor in &raised {
+        let Some(level) = kind_level(ancestor.level) else {
+            continue;
+        };
         let scope = ah_spend_gate::scope_name(ancestor.level, &ancestor.key.scope_id);
         let window = ancestor.key.window_kind.as_str();
         let unit = ancestor.unit.as_str();
@@ -1474,7 +1491,7 @@ async fn approve(
         });
         ancestors.push(BudgetRaisedAncestor {
             override_id: ancestor.override_id.clone(),
-            level: kind_level(ancestor.level),
+            level,
             scope,
             window: window.to_string(),
             unit: wire_unit(ancestor.unit),
@@ -1988,7 +2005,7 @@ mod tests {
             assert!(pair[0] < pair[1], "{pair:?}");
         }
         for level in BudgetAncestorLevel::ALL {
-            assert_eq!(kind_level(level_kind(level)), level);
+            assert_eq!(kind_level(level_kind(level)), Some(level));
             assert_eq!(
                 ah_spend_gate::scope_name(level_kind(level), "id").split(':').next(),
                 Some(level.as_str()),

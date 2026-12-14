@@ -453,7 +453,7 @@ pub fn usage_of_response(dialect: UsageDialect, body: &[u8]) -> Option<UsageBrea
 }
 
 /// The wire name of a scope: `branch`, `campaign`, `role:<id>`,
-/// `department:<id>` or `org`, as `specs/Spend-Circuit-Breakers.md` writes it.
+/// `department:<id>`, `org` or `manager-own:<user>`, as `specs/Spend-Circuit-Breakers.md` writes it.
 pub fn scope_name(kind: SpendScopeKind, id: &str) -> String {
     match kind {
         SpendScopeKind::Branch => "branch".to_string(),
@@ -461,6 +461,7 @@ pub fn scope_name(kind: SpendScopeKind, id: &str) -> String {
         SpendScopeKind::Role => format!("role:{id}"),
         SpendScopeKind::Department => format!("department:{id}"),
         SpendScopeKind::Org => "org".to_string(),
+        SpendScopeKind::ManagerOwn => format!("manager-own:{id}"),
     }
 }
 

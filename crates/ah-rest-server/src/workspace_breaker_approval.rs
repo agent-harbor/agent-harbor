@@ -426,15 +426,17 @@ async fn approve(
 
     let ancestors: Vec<BudgetRaisedAncestor> = raised
         .iter()
-        .map(|ceiling| BudgetRaisedAncestor {
-            override_id: ceiling.override_id.clone(),
-            level: kind_level(ceiling.level),
-            scope: ah_spend_gate::scope_name(ceiling.level, &ceiling.key.scope_id),
-            window: ceiling.key.window_kind.as_str().to_string(),
-            unit: wire_unit(ceiling.unit),
-            delta: ceiling.delta,
-            new_limit: ceiling.new_limit,
-            spent: ceiling.spent,
+        .filter_map(|ceiling| {
+            Some(BudgetRaisedAncestor {
+                override_id: ceiling.override_id.clone(),
+                level: kind_level(ceiling.level)?,
+                scope: ah_spend_gate::scope_name(ceiling.level, &ceiling.key.scope_id),
+                window: ceiling.key.window_kind.as_str().to_string(),
+                unit: wire_unit(ceiling.unit),
+                delta: ceiling.delta,
+                new_limit: ceiling.new_limit,
+                spent: ceiling.spent,
+            })
         })
         .collect();
     tracing::info!(
@@ -548,8 +550,11 @@ fn refused(
                         gap.level.as_str()
                     ));
                 };
+                let Some(level) = kind_level(gap.level) else {
+                    continue;
+                };
                 wire.push(SpendTopUpGap {
-                    level: kind_level(gap.level),
+                    level,
                     unit: wire_unit(gap.unit),
                     minimum,
                 });
@@ -609,7 +614,7 @@ fn refused(
                  {} level that would stay tripped, so that top-up raises nothing; nothing was \
                  written",
                 unit.as_str(),
-                kind_level(level).as_str()
+                crate::budget_approval::level_name(level)
             ),
             None,
         ),

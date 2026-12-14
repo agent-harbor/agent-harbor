@@ -124,6 +124,12 @@ spend_name_enum! {
         Department => "department",
         /// The whole organization.
         Org => "org",
+        /// One user's Manager's own budget: the Manager turns that evaluate
+        /// no session and act for that user, keyed by user id
+        /// (`specs/Spend-Circuit-Breakers.md` § "The Manager's own budget").
+        /// It belongs to no campaign, and nothing approves a top-up of it: it
+        /// is raised in configuration.
+        ManagerOwn => "manager-own",
     }
 }
 
