@@ -467,7 +467,13 @@ class Registration:
         if not self.reviewed_sha and self.kept_binding_sha and sha != self.kept_binding_sha:
             return (f"its tip {sha[:12]} is not {self.kept_binding_sha[:12]}, the binding by "
                     f"{self.kept_binding_by or '?'} kept across a re-registration; only it lands until a new review")
-        if not self.reviewed_sha and not self.kept_binding_sha and self.unbound_enforced(enforce_unbound_since):
+        # A binding by the registration's own session, manager or registrant
+        # binds nothing (an old copy's ``register`` turns a self-review of a
+        # new branch into a kept guard); it still narrows, by the checks above.
+        bound = self.reviewed_sha or self.kept_binding_sha
+        bound_by = self.reviewed_by if self.reviewed_sha else self.kept_binding_by
+        self_bound = bool(bound) and (not bound_by or _principal(bound_by) in self.not_reviewers())
+        if (not bound or self_bound) and self.unbound_enforced(enforce_unbound_since):
             # Enforced here too, not only by ``register``: an older copy of
             # this script registers an unbound tip without refusing or
             # recording it (the unbound landing of 2026-12-12).
@@ -1066,15 +1072,23 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
     def change(existing: Registration | None) -> Registration:
         # A binding counts only if its reviewer is none of the registration's
         # principals (for a pending record known only now): a self-review
-        # binds nothing. A failing review is dropped outright, even with
-        # --allow-unbound, never moved into the kept guard; a kept guard that
-        # fails stays a guard (it only narrows what lands) but binds nothing.
+        # binds nothing. A failing review never stays a live binding, even
+        # with --allow-unbound: it becomes the kept guard (only narrowing what
+        # lands), or goes when an older kept guard exists, which keeps
+        # guarding; a kept guard that fails stays a guard but binds nothing.
         failed = None
         if existing is not None and existing.reviewed_sha and (
                 not existing.reviewed_by or _principal(existing.reviewed_by) in new_principals):
             failed = existing.reviewed_by or "no one"
-            existing.reviewed_sha = existing.reviewed_by = existing.reviewed_at = None
-            existing.review_expires = existing.review_recorded_by = None
+            if existing.kept_binding_sha:
+                # The older kept guard keeps guarding; the failing review goes.
+                existing.reviewed_sha = existing.reviewed_by = existing.reviewed_at = None
+                existing.review_expires = existing.review_recorded_by = None
+            else:
+                # Never a live binding, but still a guard: only its sha lands
+                # (dropping it would let a hand-over to the reviewer, with
+                # --allow-unbound, lift a valid guard).
+                _clear_review(existing, stamp)
         elif existing is not None and not existing.reviewed_sha and existing.kept_binding_sha and (
                 not existing.kept_binding_by or _principal(existing.kept_binding_by) in new_principals):
             failed = existing.kept_binding_by or "no one"
@@ -4753,6 +4767,9 @@ def main(argv: list[str] | None = None) -> int:
                 managed_hook_sha256=args.managed_hook_sha256,
                 submodule_urls=tuple(args.submodule_url),
             )
+            if args.no_require_review and _dt.datetime.now(_dt.timezone.utc).date().isoformat() >= TRANSITION_ENDS:
+                print(f"land-queue: WARNING: --no-require-review is given on or after {TRANSITION_ENDS}, when the "
+                      f"transition ends: remove it from the unit", file=sys.stderr)
             if args.no_require_review:
                 print(f"land-queue: WARNING: --no-require-review: unbound registered tips land without a review; a "
                       f"binding still guards (until {TRANSITION_ENDS}) (#492); land-status shows REVIEW NOT REQUIRED",

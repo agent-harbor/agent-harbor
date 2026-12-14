@@ -219,14 +219,18 @@ recommends pushing work in progress to an unregistered `<b>-wip` first.
 (none when the branch was not on the remote), which `land-status` and
 `registrations` show; a later registration of a bound tip clears them. A
 binding whose reviewer is the new registration's session, manager or
-registrant is dropped, even with `--allow-unbound`: it never survives as a
-live `reviewed_sha` (a kept guard by them stays a guard, binding nothing).
+registrant binds nothing, even with `--allow-unbound`: it never survives as
+a live `reviewed_sha`, but it stays a guard (moved into `kept_binding_*`,
+unless an older kept guard exists, which keeps guarding), so a hand-over to
+the reviewer cannot lift it.
 
 `register` runs on the registrant's host, so an older copy of
 `land_queue.py` still registers an unbound tip without refusing or
 recording it. The queue checks it too, from a cutoff the operator chooses:
 `run --enforce-unbound-since <UTC time>` (or `all`). An active registration
-with no binding (no `reviewed_sha`, no `kept_binding_sha`) whose
+with no binding (no `reviewed_sha`, no `kept_binding_sha`), or only one whose
+reviewer is missing or is its own session, manager or registrant (such a
+binding still narrows what lands), whose
 `registered_at` is at or after the cutoff lands only if
 `registered_unbound_by` is set, and only at `registered_unbound_tip`
 (nothing when that is none); any other tip waits like an unreviewed one
@@ -237,11 +241,27 @@ nothing (the behaviour before it). The queue logs the cutoff at start and
 publishes it in its lease (`unbound_since=`), and `land-status` shows
 "unbound registrations written since <t> land only when registered unbound,
 at the recorded tip". Rollout: deploy on bare-004 together with this
-change's landing, with `--enforce-unbound-since <deploy time>` (the live
-store holds several hundred unbound registrations, which the cutoff
-grandfathers; existing unbound registrations that should stop landing are
-bound or expired first). From 2027-01-08, when review becomes required, all
-of this is moot: everything is enforced, and only a reviewed sha lands.
+change's landing. `scripts/land-queue.service` passes
+`--enforce-unbound-since 2026-12-12T20:00:00Z`, the time of this landing
+(the deployer may move it to the exact deploy time; an earlier cutoff only
+enforces more); the template unit takes it in `LAND_QUEUE_FLAGS`. After the
+2026-12-12 expiry of 391 stale registrations, 265 unbound ones remain, which
+the cutoff grandfathers; any that should stop landing are bound or expired
+first. When `--no-require-review` is removed from the unit (due 2027-01-08)
+all of this is moot: everything is enforced, and only a reviewed sha lands.
+`run` warns when it is still given on or after that date; nothing compares
+the date otherwise.
+
+Grandfathering keys on `registered_at`, which the registrant's client
+writes. That is acceptable: every `register` (of any copy) rewrites it to
+the registrant's now, re-activations and takeovers included, so a session
+cannot carry an old time through close and re-register, and an old copy's
+re-registration lands after the cutoff without `registered_unbound_by`,
+so it waits; a `registered_at` that does not parse counts as enforced.
+Staying grandfathered past a re-registration takes a host clock set back
+or a direct write to the store with its shared credential, the documented
+residual issue (issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org).
+`all` avoids the question.
 
 To bind first, `review` of a branch with no active registration (none,
 closed or expired) writes a record in state `pending` that holds only the

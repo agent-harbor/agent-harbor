@@ -182,6 +182,12 @@ The 2026-12-12 cdef landing (RegisterUnboundTests): register refuses an unbound 
     - ``review`` overwrites a non-active record's binding without keeping it.
   test_register_drops_a_binding_by_its_own_principal_even_when_unbound_is_allowed
     - ``register`` keeps a failing review with --allow-unbound.
+  test_re_registering_as_the_reviewer_keeps_the_guard
+  test_re_registering_with_the_reviewer_as_manager_keeps_the_guard
+    - ``register`` drops a failing review instead of keeping it as a guard.
+  test_a_self_bound_registration_by_an_old_copy_is_enforced_like_an_unbound_one
+    - ``landing_problem`` enforces only records with no binding at all.
+  test_a_guard_by_another_reviewer_lands_its_sha_under_enforcement (control)
   test_the_queue_enforces_unbound_registrations_written_since_the_cutoff
   test_without_the_option_nothing_is_enforced_and_with_all_everything_is
   test_a_registration_made_unbound_lands_only_its_recorded_tip
@@ -1504,7 +1510,7 @@ class RegisterUnboundTests(SecurityHarness):
         self.assertEqual(self.landed_snapshots(self.base), [later], "the new review lands its sha (control)")
 
     def test_register_drops_a_binding_by_its_own_principal_even_when_unbound_is_allowed(self) -> None:
-        """(c): a self-review never survives as a live reviewed_sha; a failing kept guard stays only a guard."""
+        """(c): a self-review never survives as a live reviewed_sha; it and a failing kept guard stay only guards."""
 
         _, tip = self.pushed()
         hand = lq.Registration(repo=self.manager_store.repo, branch="cdef", session="", state="pending",
@@ -1518,13 +1524,69 @@ class RegisterUnboundTests(SecurityHarness):
         self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
         reg = self.record()
         self.assertEqual((reg.reviewed_sha, reg.reviewed_by, reg.kept_binding_sha, reg.registered_unbound_tip),
-                         (None, None, None, tip), "dropped, not kept as a guard")
+                         (None, None, tip, tip), "no live binding; kept only as a guard")
         # A kept guard by the principal stays a guard, binding nothing.
         reg.state, reg.kept_binding_sha, reg.kept_binding_by = "closed", "c" * 40, self.SESSION
         self.manager_store.put_registration(reg, "a kept guard by the session")
         self.assertEqual(self.register_cli()[0], 1)
         self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
         self.assertEqual(self.record().kept_binding_sha, "c" * 40)
+
+    def handed_over_to_the_reviewer(self, *extra: str) -> tuple[str, str]:
+        """P6: X bound by REVIEWER and registered; Y pushed; re-registered naming the reviewer, --allow-unbound."""
+
+        s, bound = self.bound_registration()
+        later = self.push(s, ("later.rs", "fn later\n"), reviewed=False)
+        code, _, err = self.register_cli(*extra, "--allow-unbound", "--takeover")
+        self.assertEqual(code, 0, err)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_by), (None, bound, self.REVIEWER),
+                         "the guard stays")
+        for since in (None, float("-inf")):
+            q = self.make_queue(f"q-{since}", require_review=False, remote_notify=None, enforce_unbound_since=since)
+            self.assertFalse(q.step())
+            self.assertEqual(self.agents(), self.base, f"Y waits (enforce_unbound_since={since})")
+            self.assertEqual(q.state["waiting_for_review"], {"cdef": later})
+        return bound, later
+
+    def test_re_registering_as_the_reviewer_keeps_the_guard(self) -> None:
+        self.handed_over_to_the_reviewer("--as", self.REVIEWER)
+
+    def test_re_registering_with_the_reviewer_as_manager_keeps_the_guard(self) -> None:
+        self.handed_over_to_the_reviewer("--manager", self.REVIEWER)
+
+    def self_bound_old_copy(self, branch: str, registered_at: float, by_session: bool = True) -> str:
+        """P13: ``branch`` pushed at Y, its record as an old copy leaves a self-review: active, kept Y by the session."""
+
+        s = self.session(branch, register=False)
+        tip = self.push(s, (f"{branch}.rs", "fn x\n"), reviewed=False)
+        session = f"host-{branch}:{branch}@mgr"
+        reg = lq.Registration(repo=self.manager_store.repo, branch=branch, session=session,
+                              registered_at=lq._iso(registered_at), registered_by="old@copy",
+                              kept_binding_sha=tip, kept_binding_by=session if by_session else self.REVIEWER,
+                              kept_binding_at=lq._iso(registered_at))
+        self.manager_store.put_registration(reg, f"register {branch} (old copy)")
+        return tip
+
+    def test_a_self_bound_registration_by_an_old_copy_is_enforced_like_an_unbound_one(self) -> None:
+        cutoff = time.time() - 3600
+        tip = self.self_bound_old_copy("selfb", cutoff + 60)
+        for name, since in (("all", float("-inf")), ("cutoff", cutoff)):
+            q = self.make_queue(name, require_review=False, remote_notify=None, enforce_unbound_since=since)
+            self.assertFalse(q.step())
+            self.assertEqual(self.agents(), self.base, name)
+            self.assertEqual(q.state["waiting_for_review"], {"selfb": tip}, name)
+        q = self.make_queue("off", require_review=False, remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip], "without the option: as today (control)")
+
+    def test_a_guard_by_another_reviewer_lands_its_sha_under_enforcement(self) -> None:
+        """P13c: the same record with the kept guard by a real reviewer lands under ``all``."""
+
+        tip = self.self_bound_old_copy("other", time.time(), by_session=False)
+        q = self.make_queue(require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip])
 
     # -- the queue's own check, by --enforce-unbound-since --------------------
 
