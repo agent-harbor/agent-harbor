@@ -2707,7 +2707,8 @@ install script's APK route stops before any change (below).
 
 ##### The Alpine key
 
-Amended 2026-12-11 with the implementation, where the text above is silent.
+_Approved 2026-12-14 by ZK (Arch and Alpine signing)._ Amended 2026-12-11 with the implementation, where the text above is
+silent.
 
 - **The keys directory.** `packaging/keys/apk/` holds one file per key,
   `<keyname>.rsa.pub`, the PEM `PUBLIC KEY` of an RSA key of at least 4096 bits, copied
@@ -2746,6 +2747,8 @@ Amended 2026-12-11 with the implementation, where the text above is silent.
 
 ##### The install script on Arch and Alpine
 
+_Approved 2026-12-14 by ZK (Arch and Alpine signing)._
+
 - **Pacman.** The script runs `pacman-key --init` every time: pacman-key creates the local
   signing key only when the keyring has none (a fresh container image ships without one)
   and leaves an initialised keyring as it is. It then adds the checked
@@ -2763,6 +2766,8 @@ Amended 2026-12-11 with the implementation, where the text above is silent.
   names `agent-harbor-keys` for each pinned key.
 
 ##### Checks of the Arch and Alpine signing
+
+_Approved 2026-12-14 by ZK (Arch and Alpine signing)._
 
 - `tests/nfpm_package_relations_test.py` reads back each keyring package's files in its
   one format, `agent-harbor`'s versioned dependency on the format's keyring package, and
