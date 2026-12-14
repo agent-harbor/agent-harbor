@@ -227,10 +227,11 @@ breaker_escalation_after_secs = 1800
 #   the same scope
 unpriced_model_policy = "refuse"
 
-# Proposed (q9; see "The Manager's own budget"): caps on Manager turns that
-# evaluate no session, such as a feedback request with no session that the
-# Manager answers under its task creator's default auto-answer set. Counted
-# per user, separate from every campaign. Unset keys take the defaults shown.
+# The Manager's own budget (q9; see "The Manager's own budget"): caps on
+# Manager turns that evaluate no session, such as a feedback request with no
+# session that the Manager answers under its task creator's default
+# auto-answer set. Counted per user, separate from every campaign. Unset keys
+# take the defaults shown.
 [spend.manager_own]
 daily_usd = 5.00
 monthly_usd = 50.00
@@ -665,7 +666,7 @@ remote proxy service
    therefore count against the caps of the campaign it serves and against
    that task's own ceiling, as the dispatch gate admits a Manager turn into
    that campaign (§ "Boundary 2" item 1, "A Manager turn"). ☐ Not built.
-   _Proposed 2026-12-13 (ah-manager-questions q9)._ An evaluation of no
+   _Approved 2026-12-14 by ZK (q9, the Manager's own budget)._ An evaluation of no
    session records the request it answers instead. Its gate is resolved from
    the Manager's own budget of that request's user (§ "The Manager's own
    budget"), the role `manager`, and its own session as the branch. No
@@ -736,8 +737,8 @@ The Manager Agent (`crates/ah-manager-agent`) and the Task Orchestration SDK
 
    **A Manager turn.** The server's evaluation scheduler admits every Manager turn
    before the Manager is asked. The turn is a dispatch of the `manager` role into
-   the campaign of the session it evaluates. ☐ Not built. _Proposed 2026-12-13
-   (ah-manager-questions q9)._ A turn that evaluates no session, such as one
+   the campaign of the session it evaluates. ☐ Not built.
+   _Approved 2026-12-14 by ZK (q9, the Manager's own budget)._ A turn that evaluates no session, such as one
    answering a feedback request with no session, is a dispatch into the
    **Manager's own budget** of the request's user instead, separate from every
    campaign (§ "The Manager's own budget"). It needs the `manager` role's token
@@ -807,7 +808,7 @@ remainingUsd, remainingTokens }`.
 
 ### The Manager's own budget
 
-☐ Not built. _Proposed 2026-12-13 (ah-manager-questions q9)._ The operator,
+☐ Not built. _Approved 2026-12-14 by ZK (q9, the Manager's own budget)._ The operator,
 2026-12-13: "these may truly be cases where the manager is acting outside any
 particular task or campaign, so we can name this budget separately".
 
