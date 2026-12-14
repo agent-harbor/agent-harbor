@@ -391,7 +391,10 @@ mod macos {
             super::super::session::resolve_or_create_target_session(session, force_new, endpoint)
                 .await?;
 
-        let client = Mac2Client::new(target.endpoint());
+        // The server's WebDriverAgent port (SEC-764), asked for explicitly too.
+        let wda_port = super::super::macos_appium::load_record(&target.entity.id)
+            .and_then(|record| record.wda_port);
+        let client = Mac2Client::new(target.endpoint()).with_wda_port(wda_port);
         // Deliberately does *not* start a server that is not running. A read
         // has to fail when the Appium server has died, otherwise
         // `ah desktop session restart-appium` would be unobservable — every

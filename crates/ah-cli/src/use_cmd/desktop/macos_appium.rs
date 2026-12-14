@@ -465,6 +465,10 @@ fn parse_path_segment(segment: &str) -> Option<(String, usize)> {
 pub struct Mac2Client {
     base_url: String,
     http: reqwest::Client,
+    /// The WebDriverAgentMac port the server was given (SEC-764), sent as
+    /// `appium:systemPort` with every session; `None` leaves it to the server's
+    /// default capability.
+    wda_port: Option<u16>,
 }
 
 impl Mac2Client {
@@ -475,7 +479,17 @@ impl Mac2Client {
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .expect("failed to build HTTP client"),
+            wda_port: None,
         }
+    }
+
+    /// Ask every session for WebDriverAgentMac on `wda_port`: the port the
+    /// session's server was given ([`AppiumServerRecord::wda_port`]). The
+    /// server's config carries the same port as a default capability; sending
+    /// it too keeps the session on it even if that default were lost.
+    pub fn with_wda_port(mut self, wda_port: Option<u16>) -> Self {
+        self.wda_port = wda_port;
+        self
     }
 
     /// `GET /status` — is an Appium server answering at all?
@@ -510,16 +524,14 @@ impl Mac2Client {
     /// operator (or the test) already launched, and killing it would destroy
     /// the very state the caller is about to read.
     pub async fn create_session(&self, bundle_id: Option<&str>) -> Result<String> {
-        let mut always_match = serde_json::json!({
-            "platformName": "mac",
-            "appium:automationName": "Mac2",
-            "appium:noReset": true,
-            "appium:skipAppKill": true,
+        let body = serde_json::json!({
+            "capabilities": {
+                "alwaysMatch": super::appium_server::mac2_session_capabilities(
+                    bundle_id,
+                    self.wda_port,
+                )
+            }
         });
-        if let Some(bundle_id) = bundle_id {
-            always_match["appium:bundleId"] = serde_json::Value::String(bundle_id.to_string());
-        }
-        let body = serde_json::json!({ "capabilities": { "alwaysMatch": always_match } });
 
         let response = self
             .http
@@ -867,27 +879,9 @@ pub fn roles_in(tree: &AccessibilityNode) -> BTreeSet<String> {
 // Session-scoped Appium server lifecycle
 // ---------------------------------------------------------------------------
 
-/// What a desktop session knows about its Appium server.
-///
-/// Persisted next to the session's `DesktopSession` metadata rather than inside
-/// it. The domain type is a cross-platform contract with several struct-literal
-/// construction sites, and this is a macOS-substrate detail: only the macOS
-/// current-user path owns an Appium process it has to be able to find again
-/// from a *different* `ah` process. Keeping it in a sidecar means no
-/// cross-platform schema churn for a platform-local fact.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct AppiumServerRecord {
-    /// Process id of the running `appium server`.
-    pub pid: u32,
-    /// Where it listens, including the secret base path; the same value as
-    /// `DesktopSession::appium_endpoint` (SEC-498).
-    pub endpoint: String,
-    /// How many times this session's server has been restarted. Preserved
-    /// across restarts, which is how a caller can tell recovery apart from a
-    /// server that never died.
-    pub restart_count: u32,
-}
+/// What a desktop session knows about its Appium server; defined beside the
+/// launch code so its parsing is tested on every Unix host.
+pub use super::appium_server::AppiumServerRecord;
 
 /// Where a session's Appium record lives.
 pub fn record_path(session_id: &str) -> std::path::PathBuf {
@@ -921,6 +915,22 @@ fn save_record(session_id: &str, record: &AppiumServerRecord) -> Result<()> {
 
 pub fn forget_record(session_id: &str) {
     let _ = std::fs::remove_file(record_path(session_id));
+}
+
+/// The WebDriverAgent ports the servers of sessions other than `session_id`
+/// were given. WebDriverAgent binds its port only at a server's first
+/// WebDriver session, so a port probe alone would hand two servers the same
+/// one.
+fn wda_ports_of_other_sessions(session_id: &str) -> Vec<u16> {
+    let Ok(entries) = std::fs::read_dir(super::session::metadata_dir()) else {
+        return Vec::new();
+    };
+    let records = entries.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let bytes = std::fs::read(entry.path()).ok()?;
+        Some((name, bytes))
+    });
+    super::appium_server::wda_ports_held_by_others(session_id, records, process_is_alive)
 }
 
 /// Is a process still alive?
@@ -966,6 +976,17 @@ fn process_is_alive(pid: u32) -> bool {
 /// that stops it when `host_pid` is gone, so a host that dies without its
 /// teardown (SIGKILL, a crash) does not leave the operator's login session
 /// drivable ([`super::appium_server::spawn_guarded`]).
+///
+/// Each start also gives the server a fresh random WebDriverAgentMac port
+/// ([`super::appium_server::allocate_wda_port`], SEC-764). WebDriverAgent's
+/// lifetime is the server's, not a WebDriver session's: the Mac2 driver starts
+/// it (`xcodebuild test-without-building`) at the first session and keeps it
+/// across `DELETE /session` for the next one (appium-mac2-driver 4.3.5,
+/// `deleteSession` only deletes WebDriverAgent's own session), and kills it
+/// when Appium exits — on SIGTERM Appium deletes its sessions and exits, and
+/// the driver's exit handler SIGKILLs the `xcodebuild` processes. Picking a
+/// port per server rather than per WebDriver session is therefore what keeps
+/// WebDriverAgent from being rebuilt on every command.
 pub async fn start_server(
     session_id: &str,
     endpoint: &str,
@@ -1010,7 +1031,16 @@ pub async fn start_server(
         .parent()
         .ok_or_else(|| anyhow!("Appium log path {} has no parent", log_path.display()))?;
     appium_server::ensure_private_dir(private_dir)?;
-    let config = appium_server::write_server_config(private_dir, &address, &base_path)?;
+
+    // From choosing the WebDriverAgent port until the record naming it is
+    // saved, no other `ah` process may choose one: the lock covers the choice,
+    // and the record — saved now, before the up-to-90 s wait for `/status`, and
+    // removed if the server never becomes ready — is what the next chooser
+    // reads (SEC-764).
+    let port_lock = lock_wda_ports()?;
+    let wda_port = appium_server::allocate_wda_port(&wda_ports_of_other_sessions(session_id))?;
+    let config =
+        appium_server::write_server_config(private_dir, &address, &base_path, Some(wda_port))?;
 
     let pid = appium_server::spawn_guarded(&appium, &config, log_path, host_pid)?;
 
@@ -1018,11 +1048,27 @@ pub async fn start_server(
         pid,
         endpoint: endpoint.clone(),
         restart_count,
+        wda_port: Some(wda_port),
     };
+    // No WebDriver session has run yet, so no WebDriverAgent exists: the
+    // failure paths below stop Appium only.
+    if let Err(error) = save_record(session_id, &record) {
+        // Never hold the lock across an await.
+        drop(port_lock);
+        stop_pid(pid, None).await;
+        return Err(error);
+    }
+    drop(port_lock);
 
     let client = Mac2Client::new(&endpoint);
     if let Err(error) = wait_for_server(&client, pid, Duration::from_secs(90)).await {
-        stop_pid(pid).await;
+        stop_pid(pid, None).await;
+        // Only our own record: a replacement may have saved its own since.
+        let lock = lock_wda_ports();
+        if lock.is_ok() && appium_server::record_names_pid(load_record(session_id).as_ref(), pid) {
+            forget_record(session_id);
+        }
+        drop(lock);
         return Err(error).with_context(|| {
             format!(
                 "Appium server for desktop session {session_id} at {shown} did not become ready; \
@@ -1032,7 +1078,6 @@ pub async fn start_server(
         });
     }
 
-    save_record(session_id, &record)?;
     Ok(record)
 }
 
@@ -1066,33 +1111,87 @@ fn signal(pid: u32, signal: libc::c_int) -> bool {
 /// Stop a server process, escalating to SIGKILL if it does not go quietly.
 ///
 /// SIGTERM first because Appium uses it to shut the WebDriverAgentMac XCTest
-/// runner down; killing outright would strand that runner on its fixed port and
-/// the next session would inherit it.
-async fn stop_pid(pid: u32) {
-    if !process_is_alive(pid) {
-        return;
-    }
-    signal(pid, libc::SIGTERM);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while process_is_alive(pid) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// runner down. Killing Appium outright (or Appium crashing) strands that
+/// runner on its port, still listening without authentication, so afterwards
+/// the WebDriverAgent of session `wda.0` still listening on port `wda.1` is
+/// stopped too ([`stop_wda_of`]). `None` when no WebDriverAgent can exist yet.
+async fn stop_pid(pid: u32, wda: Option<(&str, u16)>) {
     if process_is_alive(pid) {
-        signal(pid, libc::SIGKILL);
+        signal(pid, libc::SIGTERM);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while process_is_alive(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if process_is_alive(pid) {
+            signal(pid, libc::SIGKILL);
+        }
     }
+    if let Some((session_id, port)) = wda {
+        stop_wda_of(session_id, port);
+    }
+}
+
+/// Take the lock that serialises choosing WebDriverAgent ports and reading
+/// them back (SEC-764), in the metadata directory, which is made this user's
+/// alone first. Bounded: a lock held for 30 s is an error, not a hang.
+fn lock_wda_ports() -> Result<std::fs::File> {
+    let metadata_dir = super::session::metadata_dir();
+    if let Some(parent) = metadata_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create the parent of {}", metadata_dir.display()))?;
+    }
+    ah_domain_types::private_dir::ensure_private_dir_tightened(&metadata_dir)
+        .with_context(|| format!("desktop session metadata dir {}", metadata_dir.display()))?;
+    super::appium_server::lock_exclusive(
+        &metadata_dir.join("wda-ports.lock"),
+        Duration::from_secs(30),
+    )
+}
+
+/// Stop the WebDriverAgent session `session_id`'s server left on `port`,
+/// unless another live session's server was given that port in the meantime
+/// (re-checked under the port lock), whose WebDriverAgent it then is.
+fn stop_wda_of(session_id: &str, port: u16) {
+    // Best effort: without the lock the check is still made, unserialised.
+    let _lock = lock_wda_ports();
+    let held_by_others = wda_ports_of_other_sessions(session_id);
+    super::appium_server::stop_wda_listeners(port, &held_by_others);
 }
 
 /// Stop the recorded Appium server, returning the pid it signalled.
 ///
 /// Synchronous because it runs on teardown paths that are not async, including
-/// the lifecycle host's exit. It does not wait for the process to go away; the
-/// caller that needs that guarantee is [`restart_server`], which waits for both
-/// the pid and the endpoint.
+/// the lifecycle host's exit. It waits up to 10 s for Appium to exit, kills it
+/// if it does not, and then stops whatever of this user's still listens on
+/// the server's WebDriverAgent port, as [`stop_pid`] does (SEC-764). It does
+/// not wait for Appium's own port to close; [`restart_server`] does.
 pub fn stop_server(session_id: &str) -> Option<u32> {
     let record = load_record(session_id)?;
     let signalled = process_is_alive(record.pid) && signal(record.pid, libc::SIGTERM);
+    if signalled {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while process_is_alive(record.pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if process_is_alive(record.pid) {
+            signal(record.pid, libc::SIGKILL);
+        }
+    }
+    if let Some(port) = record.wda_port {
+        stop_wda_of(session_id, port);
+    }
     forget_record(session_id);
     signalled.then_some(record.pid)
+}
+
+/// [`stop_server`] from async code: it blocks for up to ~15 s, so it runs on
+/// the blocking pool instead of stalling a runtime worker.
+pub async fn stop_server_async(session_id: &str) -> Option<u32> {
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || stop_server(&session_id))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Restart a session's Appium server, preserving the session's identity.
@@ -1112,7 +1211,11 @@ pub async fn restart_server(
     let restart_count = previous.as_ref().map(|r| r.restart_count + 1).unwrap_or(1);
 
     if let Some(previous) = &previous {
-        stop_pid(previous.pid).await;
+        stop_pid(
+            previous.pid,
+            previous.wda_port.map(|port| (session_id, port)),
+        )
+        .await;
     }
     forget_record(session_id);
 

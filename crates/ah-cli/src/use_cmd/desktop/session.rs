@@ -1472,7 +1472,7 @@ impl InternalSessionHostArgs {
                 fingerprint: None,
             };
             if let Err(error) = save_metadata(&metadata) {
-                super::macos_appium::stop_server(&self.id);
+                super::macos_appium::stop_server_async(&self.id).await;
                 return Err(error);
             }
         }
@@ -1554,7 +1554,7 @@ impl InternalSessionHostArgs {
                     terminate_managed_child(child, "AT-SPI WebDriver");
                 }
                 #[cfg(target_os = "macos")]
-                super::macos_appium::stop_server(&self.id);
+                super::macos_appium::stop_server_async(&self.id).await;
                 let _ = std::fs::remove_file(metadata_path(&self.id));
                 return Err(error.into());
             }
@@ -1602,7 +1602,7 @@ impl InternalSessionHostArgs {
         // implicitly when this host exits; the session that started it is the
         // one that has to stop it.
         #[cfg(target_os = "macos")]
-        super::macos_appium::stop_server(&self.id);
+        super::macos_appium::stop_server_async(&self.id).await;
         let _ = std::fs::remove_file(metadata_path(&self.id));
         Ok(())
     }
@@ -2600,6 +2600,14 @@ fn kill_one(registry: &Registry, target: &str) -> Result<()> {
     // lifetime is the session's. See `teardown_session_remote_view`.
     teardown_session_remote_view(&entity.id);
     terminate_process(entity.pid);
+    // The host's own teardown stops its Appium server and that server's
+    // WebDriverAgent (SEC-764), but `terminate_process` SIGKILLs a host that
+    // takes longer than its deadline, and the server is in a process group of
+    // its own. The server's record outlives such a host, so finish the stop
+    // here; after a completed teardown the record is gone and this does
+    // nothing. Synchronous and bounded (~15 s), like the rest of the kill.
+    #[cfg(target_os = "macos")]
+    super::macos_appium::stop_server(&entity.id);
     Ok(())
 }
 
