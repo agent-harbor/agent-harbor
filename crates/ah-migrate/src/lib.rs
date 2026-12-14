@@ -473,6 +473,17 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 ///   transaction. Nothing deletes a front-end (a revoked one stays on record),
 ///   so the request role gets no DELETE. Its text key has no sequence.
 ///
+/// * `fleet_balance_samples`, `fleet_balance_rollups`, `fleet_balance_waste`:
+///   the fleet balance history (Fleet-Balance/Balance-Model.md, Balance
+///   history; migration `20261211160000_fleet_balance_history`). The balance
+///   aggregator records samples and waste events, rolls samples up into hours
+///   and prunes what is past the retention, and the history route reads them,
+///   each in the organization's signed tenant transaction. Samples are
+///   inserted, read and deleted once rolled up (SELECT, INSERT, DELETE); an
+///   hour rolled up again is replaced, and one past the retention deleted
+///   (all four); waste is recorded once, read and pruned (SELECT, INSERT,
+///   DELETE). No text key has a sequence.
+///
 /// * `fleet_remedies`, `fleet_remedy_snoozes`, `fleet_remedy_rules`: the
 ///   Fleet Balance remedies of an organization, the snoozes its dismissals
 ///   start and its standing "Don't suggest this again" rules
@@ -543,7 +554,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 38] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 41] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -568,6 +579,9 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 38] = [
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
+    ("fleet_balance_rollups", "SELECT, INSERT, UPDATE, DELETE"),
+    ("fleet_balance_samples", "SELECT, INSERT, DELETE"),
+    ("fleet_balance_waste", "SELECT, INSERT, DELETE"),
     ("fleet_remedies", "SELECT, INSERT, UPDATE"),
     ("fleet_remedy_rules", "SELECT, INSERT, DELETE"),
     ("fleet_remedy_snoozes", "SELECT, INSERT, UPDATE"),
