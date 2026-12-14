@@ -1,0 +1,32 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-voice-endpoint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The voice endpoint protocol shared by the hub and the endpoint: the pairing code, signed requests and the endpoint's device key (specs/Voice-Apps.md § Pairing and signed requests)"
+
+[dependencies]
+# Ed25519 device keys and domain-separated context signatures (sign_context /
+# verify_context), the primitives ah-remote-holder pairs with.
+ah-vault-crypto = { workspace = true }
+# base64url (no padding) for keys, nonces and signatures on the wire.
+base64 = { workspace = true }
+chrono = { workspace = true }
+# Fresh nonces and device-key seeds.
+getrandom = "0.3"
+hex = { workspace = true }
+# HMAC-SHA256 for the pairing code (the same primitive ah-remote-holder uses).
+hmac = "0.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }

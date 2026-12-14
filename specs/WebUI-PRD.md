@@ -3919,7 +3919,7 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
-    sends the call to the one chosen. ☐ The list leaves out the surface carrying the call's audio,
+    sends the call to the one chosen. ✓ The list leaves out the surface carrying the call's audio,
     shows each surface by its label, and says "No other screen is open" when it is empty. It is
     read when **Show on…** opens. Online is as the hub reports it
     ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).

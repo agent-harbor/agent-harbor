@@ -123,6 +123,51 @@ pub enum DkimResult {
     Neutral,
     /// No DKIM-Signature header was present at all.
     None,
+    /// A signature of the sender's domain could not be checked because its
+    /// key could not be fetched for a transient reason (RFC 6376 §6.1.2
+    /// TEMPFAIL): the verdict may change on retry. Never treated as a pass;
+    /// the receiving paths leave such a message for a later attempt instead
+    /// of acting on it or dropping it.
+    TempError,
+}
+
+/// A DKIM verdict, with what its passing signature authenticates beyond the
+/// sender's domain ([`EmailApiClient::verify_dkim_detailed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkimVerification {
+    /// The verdict, as [`EmailApiClient::verify_dkim`] reports it.
+    pub result: DkimResult,
+    /// For a [`DkimResult::Pass`]: the message's one `From:` mailbox, which
+    /// the pass requires to equal the sender the caller acts on — the local
+    /// part lowercased, the domain lowercased without a trailing dot.
+    /// `None` for any other verdict.
+    pub from_mailbox: Option<String>,
+    /// For a [`DkimResult::Pass`] of a message with one `Message-ID` field
+    /// that a verifying signature of the sender's domain lists in its `h=`
+    /// tag: that field's value, without its angle brackets, as the verifier
+    /// read it. The `Message-ID` is then the sender domain's, and nobody
+    /// else can send a passing message carrying it unchanged (RFC 6376 §3.5,
+    /// §5.4). `None` otherwise.
+    pub signed_message_id: Option<String>,
+    /// For a [`DkimResult::Pass`] of a message with exactly one `Subject:`
+    /// field: whether a verifying signature of the sender's domain lists
+    /// `Subject` in its `h=` tag, so that nobody but that domain could have
+    /// written the field. A slash command is taken from the `Subject:` of a
+    /// passing message only when this is set. `false` otherwise.
+    pub subject_signed: bool,
+    /// For a [`DkimResult::Pass`] of a message with exactly one
+    /// `Content-Type:` field and at most one `Content-Transfer-Encoding:`
+    /// field: whether a verifying signature of the sender's domain lists both
+    /// in its `h=` tag (the latter even when absent, which covers its
+    /// absence), and the text body reads the same once the body's whitespace
+    /// is canonicalized as a `relaxed` signature hashes it (whitespace it
+    /// ignores can move where a nested part's body starts). A signature
+    /// authenticates the body's bytes, not how they are read as MIME: without
+    /// this, whoever holds the message can re-split or re-encode it so the
+    /// text read from it begins where they choose. A slash command is taken
+    /// from the body of a passing message only when this is set. `false`
+    /// otherwise.
+    pub body_structure_signed: bool,
 }
 
 /// Stream type the [`EmailApiClient::poll_inbox`] surface returns.
@@ -175,10 +220,30 @@ pub trait EmailApiClient: Send + Sync {
         folder: &str,
     ) -> Result<(), EmailError>;
 
-    /// Verify the DKIM signature of `raw`.  Production uses the
+    /// Verify the DKIM signature of `raw` for `sender`, the `From:`
+    /// mailbox the caller will act on (`ParsedEmail::from`): a pass requires
+    /// the message's one `From:` mailbox to be `sender`
+    /// ([`super::dkim::verify_dkim_with_resolver`]). Production uses the
     /// client's owned resolver (real DNS); tests use a static
     /// resolver seeded with the fixture's public TXT record.
-    async fn verify_dkim(&self, raw: &[u8], from_domain: &str) -> DkimResult;
+    async fn verify_dkim(&self, raw: &[u8], sender: &str) -> DkimResult;
+
+    /// [`Self::verify_dkim`], also reporting what the passing signature
+    /// authenticates ([`DkimVerification`]). The default reports no signed
+    /// `Message-ID`, no signed `Subject:` and no signed body structure, which
+    /// leaves a caller that deduplicates by the first with the message's bytes
+    /// alone and takes no command from the `Subject:` or the body of a passing
+    /// message; the clients that verify with a resolver answer all three
+    /// ([`super::dkim::verify_dkim_detailed_with_resolver`]).
+    async fn verify_dkim_detailed(&self, raw: &[u8], sender: &str) -> DkimVerification {
+        DkimVerification {
+            result: self.verify_dkim(raw, sender).await,
+            from_mailbox: None,
+            signed_message_id: None,
+            subject_signed: false,
+            body_structure_signed: false,
+        }
+    }
 
     /// Downcast support.
     fn as_any(&self) -> &dyn std::any::Any {
@@ -350,8 +415,13 @@ impl EmailApiClient for RealEmailApiClient {
         super::imap::move_uid_to_folder(&host, port, &username, &password, uid, folder).await
     }
 
-    async fn verify_dkim(&self, raw: &[u8], from_domain: &str) -> DkimResult {
-        super::dkim::verify_dkim_with_resolver(raw, from_domain, self.dkim_resolver.clone()).await
+    async fn verify_dkim(&self, raw: &[u8], sender: &str) -> DkimResult {
+        super::dkim::verify_dkim_with_resolver(raw, sender, self.dkim_resolver.clone()).await
+    }
+
+    async fn verify_dkim_detailed(&self, raw: &[u8], sender: &str) -> DkimVerification {
+        super::dkim::verify_dkim_detailed_with_resolver(raw, sender, self.dkim_resolver.clone())
+            .await
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -611,8 +681,13 @@ impl EmailApiClient for MailpitHttpEmailApiClient {
         Ok(())
     }
 
-    async fn verify_dkim(&self, raw: &[u8], from_domain: &str) -> DkimResult {
-        super::dkim::verify_dkim_with_resolver(raw, from_domain, self.dkim_resolver.clone()).await
+    async fn verify_dkim(&self, raw: &[u8], sender: &str) -> DkimResult {
+        super::dkim::verify_dkim_with_resolver(raw, sender, self.dkim_resolver.clone()).await
+    }
+
+    async fn verify_dkim_detailed(&self, raw: &[u8], sender: &str) -> DkimVerification {
+        super::dkim::verify_dkim_detailed_with_resolver(raw, sender, self.dkim_resolver.clone())
+            .await
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

@@ -469,9 +469,14 @@ impl ChatBindingStore {
     }
 
     /// Email-Channel M2: set `delivery_failed_at` on the active binding
-    /// row for `(channel_type, platform_user_id)`.  Used by the bounce
-    /// parser to record hard bounces so the dispatcher's outbound path
-    /// can suppress subsequent sends to the failed address.
+    /// row for `(channel_type, platform_user_id)` of the tenant `org_id`.
+    /// Used by the bounce parser to record hard bounces so the dispatcher's
+    /// outbound path can suppress subsequent sends to the failed address.
+    ///
+    /// Scoped to `org_id` — the tenant of the mailbox the bounce arrived at —
+    /// because a bounce is evidence about one tenant's mail only: a report
+    /// one organization's mailbox accepts must not silence another
+    /// organization's binding of the same address.
     ///
     /// Idempotent: re-marking an already-failed row updates the
     /// timestamp to the most recent bounce.  Best-effort: a missing row
@@ -481,20 +486,23 @@ impl ChatBindingStore {
         &self,
         channel_type: &str,
         platform_user_id: &str,
+        org_id: &str,
     ) -> Result<(), ChatBindingError> {
         let now = Utc::now().to_rfc3339();
-        let mut tx = self.begin_worker_operation().await?;
+        let mut tx = self.begin_tenant_operation(org_id).await?;
         sqlx::query(&portable_conn(
             tx.as_mut(),
             r#"
             UPDATE chat_user_bindings
             SET delivery_failed_at = ?
-            WHERE channel_type = ? AND platform_user_id = ? AND revoked_at IS NULL
+            WHERE channel_type = ? AND platform_user_id = ? AND org_id = ?
+              AND revoked_at IS NULL
             "#,
         ))
         .bind(&now)
         .bind(channel_type)
         .bind(platform_user_id)
+        .bind(org_id)
         .execute(tx.as_mut())
         .await?;
         tx.commit().await?;
