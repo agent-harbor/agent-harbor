@@ -624,6 +624,13 @@ user verification (Touch ID, Face ID, Windows Hello or the authenticator's PIN),
 bound to the request (operator, 2026-11-17). Until a deployment meets this
 requirement, the payment capability (APR-AREQ5) cannot be granted there.
 
+_Superseded in part 2026-12-13 by APR-AREQ17 (operator decision):_ on a local
+server, a decision an approved local front-end app (APR-AREQ16) sends with its
+app credential takes effect without an operating-system confirmation per
+decision. The rest stands: opening a request's surface and its remote view,
+and deciding from any caller that is not an approved app, still need the
+person credential confirmed by the operating system.
+
 ### APR-AREQ7: Every capability has an effect, set by the workspace admin `[status:approved]`
 
 Decided by the operator on 2026-11-24, after the operator's directive of
@@ -1007,7 +1014,16 @@ revision it was based on; a write based on an older revision is refused with
   during it. Department-SaaS-Connectors.md adds the connector-specific columns
   and badges.
 
-### APR-AREQ12: An operator-trusted front-end decides approval requests itself `[status:proposed]`
+### APR-AREQ12: An operator-trusted front-end decides approval requests itself `[status:deprecated]`
+
+_Superseded 2026-12-13 by APR-AREQ16 and APR-AREQ17 (operator decision)._ A
+local front-end app now decides approval requests as an approved app: the
+person approves its connection once, and its decisions then take effect
+without a decision key or a per-decision operating-system confirmation. A
+hosted or browser front-end is governed by
+[Third-Party Web Integration](../platform/specs/Third-Party-Web-Integration.md).
+The text below stays until the decision-key code it describes is removed or
+kept on the operator's word (Note 1450's implementation plan).
 
 <!-- cspell:ignore pkttyagent (polkit's text authentication agent) -->
 
@@ -1178,7 +1194,12 @@ the macOS decision key lives._
 > limits. It needs a signing identity and a provisioning decision for the
 > macOS build.
 
-### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:approved]`
+### APR-AREQ13: The person's user reaches the TPM through the `tss` group, with no privileged helper `[status:deprecated]`
+
+_Superseded 2026-12-13 with APR-AREQ12, whose Linux decision key it serves,
+by APR-AREQ16 and APR-AREQ17 (operator decision)._ An approved local front-end
+app decides without a decision key, so a host needs no TPM access, decision
+helper or polkit action for it.
 
 > OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "TPM
 > access: the person's user gets rw on /dev/tpmrm0 through the tss group, set
@@ -1207,7 +1228,12 @@ this requirement says, and the broker's uid in `tss`; the broker's unit sees
 decision key: each key's auth value is kept only in the broker's state
 directory, which the person's user cannot read.
 
-### APR-AREQ14: The Linux decision helper lives inside `ah-key-custody`'s broker `[status:approved]`
+### APR-AREQ14: The Linux decision helper lives inside `ah-key-custody`'s broker `[status:deprecated]`
+
+_Superseded 2026-12-13 with APR-AREQ12, whose Linux decision key it serves,
+by APR-AREQ16 and APR-AREQ17 (operator decision)._ An approved local front-end
+app decides without a decision key, so a host needs no TPM access, decision
+helper or polkit action for it.
 
 > OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045): "The
 > Linux decision-signing helper lives inside ah-key-custody's broker, not as
@@ -1244,7 +1270,12 @@ directory of the broker's state. It holds the TPM's public and private areas
 and the key's random auth value. A name that is not a plain front-end name
 reaches no file.
 
-### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:approved]`
+### APR-AREQ15: Agent Harbor's NixOS module installs the polkit action and the helper, enabled per host `[status:deprecated]`
+
+_Superseded 2026-12-13 with APR-AREQ12, whose Linux decision key it serves,
+by APR-AREQ16 and APR-AREQ17 (operator decision)._ An approved local front-end
+app decides without a decision key, so a host needs no TPM access, decision
+helper or polkit action for it.
 
 > OPERATOR DIRECTION (2026-12-06, relayed by the manager in Note 1045):
 > "Packaging: agent-harbor's NixOS module installs the polkit action
@@ -1267,6 +1298,70 @@ they belong in declarative per-host configuration the operator controls.
 `/dev/tpmrm0` reachable by the person's user. A host that does not enable it
 has none of these, and its enrolment is refused with a reason naming what is
 missing.
+
+### APR-AREQ16: A local front-end app connects only once the person approves it `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-13, relayed by the manager in Note 1450): "In
+> the local mode, agent harbor should have a configurable knob controlling
+> whether local connections require auth. If this option is on, clients try
+> to connect to agent harbor and a request to connect is registered. It names
+> the app and can be answered through a surface in the Agent Harbor app. By
+> default it also shows up immediately as a notification and the user can
+> approve the request right there in the notification. The default setting
+> of Agent Harbor is to require app connections to be approved this way."
+
+**Outcome.** A local Agent Harbor server has a setting that decides whether a
+local front-end app must be approved before it connects. It is on by
+default. With it on:
+
+- An app that connects without an approval registers a **connection
+  request** that names the app. The server gives the app nothing else until
+  the person decides.
+- The person approves or rejects the request on a surface in the Agent
+  Harbor app. By default the request also appears at once as a notification,
+  and the person can approve or reject it right there.
+- An approved app receives a credential of its own and presents it on every
+  later connection, with no new request. The person sees the approved apps in
+  the Agent Harbor app and can revoke one. A revoked app's next connection
+  registers a new request.
+
+With the setting off, a local connection needs no approval.
+
+**Rationale.** An app on the person's machine acts with the person's
+authority, so the person decides, once and visibly, which apps get it.
+
+**Observed:** with the setting at its default, a local front-end app's first
+connection appears as a request naming the app, both in the Agent Harbor app
+and as a notification. Until the person approves it, the app can read and
+decide nothing. Approved from the notification, the app then connects
+without a new request. With the setting off, the same app connects with no
+request.
+
+### APR-AREQ17: An approved local front-end app's approval decisions take effect directly `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-13, relayed by the manager in Note 1450), asked
+> "Once [a local front-end app] is an approved app, how should individual
+> approval requests be decided from it?", chose "Trust approved apps": "Once
+> you approve [a local front-end app]'s connection, its Approve and Reject
+> take effect directly, with no per-decision OS prompt." (The bracketed words
+> replace the app's name in the operator's words.)
+
+**Outcome.** On a local server, an approval-request decision that an approved
+app (APR-AREQ16) sends with its app credential takes effect directly. No
+operating-system confirmation and no decision key is asked for. The
+request's record names the app beside the person who approved it. A decision
+from an app that is not approved, or whose approval was revoked, is refused.
+An app's credential, like APR-AREQ6's person credential, is kept where an
+agent's sandbox cannot read it. This supersedes APR-AREQ12 for local
+front-end apps and APR-AREQ6's per-decision confirmation for them.
+
+**Rationale.** The person already confirmed the app when approving its
+connection; asking again for every decision adds a prompt and no protection.
+
+**Observed:** from an approved local front-end app, Approve and Reject decide
+an approval request at once, with no operating-system prompt, and the
+request's record names the app. The same decision from an app that is not
+approved, or after its approval was revoked, is refused with `403`.
 
 ## Cross-References
 
