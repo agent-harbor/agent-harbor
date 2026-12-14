@@ -902,6 +902,11 @@ struct Consent {
 enum SessionRead {
     /// This server's own session: its row and history.
     Local(Subject),
+    /// A feedback request that names no session (q6, q7): no session to
+    /// read. The Manager answers it for the user named here (its task's
+    /// creator, or the deployment owner), whose own budget the turn is charged
+    /// to (`specs/Spend-Circuit-Breakers.md` § "The Manager's own budget").
+    Task(String),
     /// Another server's session: the owner's session when the consent was
     /// read from it (the item carried no `manager`), else nothing yet.
     Remote(Option<ah_rest_api_contract::Session>),
@@ -1098,7 +1103,7 @@ impl ManagerItemEvaluator {
         let direct = crate::handlers::direct_sessions::direct_session_in_org(
             &self.state,
             &org_id,
-            &item.session_id,
+            item.session(),
         )
         .await
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -1138,7 +1143,7 @@ impl ManagerItemEvaluator {
                     self.state.daemon_channels.request_claim_item(
                         org_id,
                         device_id,
-                        &item.session_id,
+                        item.session(),
                         &item.id,
                         &self.claimant,
                     ),
@@ -1241,8 +1246,33 @@ impl ManagerItemEvaluator {
     /// before the Manager is asked. `Err` (why, for the log) when the
     /// session is gone or cannot be read: the evaluation did not decide.
     async fn consent(&self, item: &WaitingItem) -> Result<Consent, String> {
+        // A feedback request that names no session: its task creator's
+        // default auto-answer set is its consent (q7), and covers it only
+        // when the set holds `feedback` or `all`.
+        if item.session_id.is_none() {
+            let Some(task_id) = item.task_id.as_deref() else {
+                return Err("the item names no session and no task".into());
+            };
+            let tenant = ah_local_db::TenantContext::default();
+            return match crate::manager_consent::task_default_set(&self.state, &tenant, task_id)
+                .await
+            {
+                Ok(Some((user, allows))) => Ok(Consent {
+                    boundary: ConsentBoundary {
+                        allow_continue: false,
+                        allow_async_feedback: allows,
+                        allow_answer_blocking: false,
+                        allow_answer_permission: false,
+                        allow_product_decision: false,
+                    },
+                    read: SessionRead::Task(user),
+                }),
+                Ok(None) => Err("the task is gone".into()),
+                Err(error) => Err(format!("failed: {error}")),
+            };
+        }
         let Some(server) = item.server.as_deref() else {
-            return match self.state.session_store.get_session(&item.session_id).await {
+            return match self.state.session_store.get_session(item.session()).await {
                 Ok(Some(stored)) => Ok(Consent {
                     boundary: session_boundary(stored.manager_request.as_ref()),
                     read: SessionRead::Local(Subject {
@@ -1263,7 +1293,7 @@ impl ManagerItemEvaluator {
         let session = self
             .upstream(server)
             .map_err(|error| format!("the owning server could not be read: {error}"))?
-            .session(server, &item.session_id)
+            .session(server, item.session())
             .await
             .map_err(|error| {
                 format!(
@@ -1285,18 +1315,21 @@ impl ManagerItemEvaluator {
         let session = match read {
             SessionRead::Local(subject) => return Ok(subject),
             SessionRead::Remote(session) => session,
+            SessionRead::Task(_) => {
+                anyhow::bail!("an item of no session has no session to read")
+            }
         };
         let server = item.server.as_deref().unwrap_or_default();
         let upstream = self.upstream(server)?;
         let read = |error: crate::fleet_upstream::FleetUpstreamError| {
             anyhow::anyhow!(crate::error::ServerError::from(error).to_string())
         };
-        let history = upstream.session_history(server, &item.session_id);
+        let history = upstream.session_history(server, item.session());
         let (mut session, events) = match session {
             Some(session) => (session, history.await),
             None => {
                 let (session, events) =
-                    tokio::join!(upstream.session(server, &item.session_id), history);
+                    tokio::join!(upstream.session(server, item.session()), history);
                 (session.map_err(read)?, events)
             }
         };
@@ -1330,7 +1363,7 @@ impl ManagerItemEvaluator {
                 read_operator_answers(
                     &self.state.db,
                     &tenant,
-                    &item.session_id,
+                    item.session(),
                     DEFAULT_OPERATOR_ANSWERS,
                 )
                 .await?,
@@ -1340,7 +1373,7 @@ impl ManagerItemEvaluator {
             Ok(answers) => Some(answers),
             Err(error) => {
                 tracing::warn!(
-                    session = %item.session_id,
+                    session = %item.session(),
                     %error,
                     "the operator's answers to the session could not be read"
                 );
@@ -1468,7 +1501,9 @@ impl ManagerItemEvaluator {
         let session_cancelled = async {
             loop {
                 match cancellations.recv().await {
-                    Ok(session_id) if session_id == item.session_id => return,
+                    Ok(session_id) if item.session_id.as_deref() == Some(session_id.as_str()) => {
+                        return;
+                    }
                     // Another session's; or fallen behind, which the run loop
                     // makes good by checking the operator's holds.
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -1507,7 +1542,7 @@ impl ManagerItemEvaluator {
                     self.state.inbox.change_signal().notify_waiters();
                 }
             }
-            Some(site) => self.release_on(site, &item.session_id, &item.id).await,
+            Some(site) => self.release_on(site, item.session(), &item.id).await,
         }
         Evaluated {
             outcome,
@@ -1530,14 +1565,20 @@ impl ManagerItemEvaluator {
             claim_expires_at_ms,
             remote_lease_ms,
         } = evaluating;
-        let subject = match self.subject(item, consent.read).await {
-            Ok(subject) => subject,
-            Err(error) if item.server.is_some() => {
-                return Ok(EvaluationOutcome::NotEvaluated(format!(
-                    "the owning server could not be read: {error}"
-                )));
-            }
-            Err(error) => return Err(error),
+        // A feedback request that names no session has no session to read:
+        // its Manager is shown the request alone, and its turn is charged to
+        // its user's own budget.
+        let (subject, own_budget_of) = match consent.read {
+            SessionRead::Task(user) => (None, Some(user)),
+            read => match self.subject(item, read).await {
+                Ok(subject) => (Some(subject), None),
+                Err(error) if item.server.is_some() => {
+                    return Ok(EvaluationOutcome::NotEvaluated(format!(
+                        "the owning server could not be read: {error}"
+                    )));
+                }
+                Err(error) => return Err(error),
+            },
         };
         // For another server's item the consent is the session's `manager`
         // block as its owner stores it ([`Self::consent`]).
@@ -1545,7 +1586,10 @@ impl ManagerItemEvaluator {
             InboxItemKind::AsyncFeedback => feedback_answer_boundary(&consent.boundary),
             _ => consent.boundary,
         };
-        let recent = recent_messages(&subject.events);
+        let recent = subject
+            .as_ref()
+            .map(|subject| recent_messages(&subject.events))
+            .unwrap_or_default();
         // A session held on its question is waiting on a blocking RPC: any
         // message delivered to it is taken as the reply.
         let held = matches!(
@@ -1621,18 +1665,43 @@ impl ManagerItemEvaluator {
         context.spec_root = None;
         // The Draft answer's two read inputs (`specs/Manager-Agent-Invocations.md`
         // § Draft answer), from the session's record and the feedback store.
-        context.session_status = Some(session_status_of(&subject.session));
-        context.operator_answers = self.operator_answers(item, &subject.session).await;
+        if let Some(subject) = &subject {
+            context.session_status = Some(session_status_of(&subject.session));
+            context.operator_answers = self.operator_answers(item, &subject.session).await;
+        }
         // The Manager turn is a dispatch into the session's campaign, admitted
         // against every spend cap of its hierarchy before the Manager is asked
         // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2", item 1). A refused
         // turn defers the item: nothing is asked or delivered, and a top-up
         // lets a later evaluation run. An admitted turn's context carries the
         // campaign's soft spend warning (item 2).
-        let admitter =
-            crate::spend_dispatch::ManagerTurnAdmitter::new(self.state.clone(), subject.session);
-        match ah_manager_agent::spend::DispatchAdmitter::admit(&admitter, "manager.evaluate").await
-        {
+        let admitted = match (subject, own_budget_of) {
+            (Some(subject), _) => {
+                let admitter = crate::spend_dispatch::ManagerTurnAdmitter::new(
+                    self.state.clone(),
+                    subject.session,
+                );
+                ah_manager_agent::spend::DispatchAdmitter::admit(&admitter, "manager.evaluate")
+                    .await
+            }
+            // An item of no session: the Manager's own budget of its user
+            // (`specs/Spend-Circuit-Breakers.md` § "The Manager's own budget").
+            (None, Some(user)) => {
+                let admitter = crate::spend_dispatch::ManagerOwnTurnAdmitter::new(
+                    self.state.clone(),
+                    ah_local_db::TenantContext::default(),
+                    user,
+                );
+                ah_manager_agent::spend::DispatchAdmitter::admit(&admitter, "manager.evaluate")
+                    .await
+            }
+            (None, None) => {
+                return Ok(EvaluationOutcome::NotEvaluated(
+                    "the item has neither a session nor a user to charge".into(),
+                ));
+            }
+        };
+        match admitted {
             Ok(warning) => context.spend_warning = warning,
             Err(ah_manager_agent::ToolError::BudgetExhausted { detail }) => {
                 return Ok(EvaluationOutcome::Deferred(format!(
@@ -1730,10 +1799,8 @@ impl ManagerItemEvaluator {
         // an open item is not acted on (the hold), whatever was decided.
         // Opened in-process, or on a surface whose viewing heartbeat for the
         // item's session is live now.
-        let viewed = self
-            .holds
-            .viewed_until(&item.session_id)
-            .is_some_and(|until| until > decided_at);
+        let viewed =
+            self.holds.viewed_until(item.session()).is_some_and(|until| until > decided_at);
         if self.holds.is_held(&item.id) || viewed {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the operator opened the item".into(),
@@ -1808,12 +1875,19 @@ impl ManagerItemEvaluator {
         if item.kind == InboxItemKind::AsyncFeedback {
             return Ok(self.answer_feedback(item, action, at).await);
         }
+        // Only a session's item is delivered into a session: an item of no
+        // session is an async feedback request, answered above.
+        let Some(status) = item.status.clone() else {
+            return Ok(EvaluationOutcome::NotEvaluated(
+                "the item has no session to deliver into".into(),
+            ));
+        };
         // Recorded beside the decisions other servers' schedulers deliver
         // here, so that none of them answers the item again while it is
         // still listed, and so that none is delivering to it now.
         let operation_id = format!("local-{}", uuid::Uuid::new_v4().simple());
         let decision = crate::inbox_claims::DecisionFor {
-            session_id: &item.session_id,
+            session_id: item.session(),
             operation_id: &operation_id,
             item_id: &item.id,
             request_id: item.request_id.as_deref(),
@@ -1830,8 +1904,8 @@ impl ManagerItemEvaluator {
             self.state.task_controller.clone(),
             self.state.db.pool().clone(),
             ah_local_db::TenantContext::default(),
-            &item.session_id,
-            item.status.clone(),
+            item.session(),
+            status,
             &decision_point,
             &outcome,
         )
@@ -1843,7 +1917,7 @@ impl ManagerItemEvaluator {
         ledger.delivered(
             &decision,
             ah_rest_api_contract::ManagerDecisionDeliveryResponse {
-                session_id: item.session_id.clone(),
+                session_id: item.session().to_string(),
                 item_id: item.id.clone(),
                 operation_id: operation_id.clone(),
                 outcome: ManagerDecisionOutcome::Delivered,
@@ -2083,18 +2157,18 @@ impl ManagerItemEvaluator {
         }
         let waiting = state
             .inbox
-            .waiting(&item.session_id, || async {
+            .waiting(item.session(), || async {
                 crate::handlers::sessions::load_session_history(
                     state.session_store.as_ref(),
                     state.config.recordings_dir.as_deref(),
-                    &item.session_id,
+                    item.session(),
                     "evaluation_still_waiting",
                 )
                 .await
             })
             .await;
         let Some(waiting) = waiting.filter(|waiting| {
-            waiting.item_id(&item.session_id) == item.id
+            waiting.item_id(item.session()) == item.id
                 && waiting.kind == item.kind
                 // A second question inside the same wait (a new request the
                 // agent parked on) keeps the item's id and kind; an answer
@@ -2103,14 +2177,14 @@ impl ManagerItemEvaluator {
         }) else {
             return false;
         };
-        match state.session_store.get_session(&item.session_id).await {
+        match state.session_store.get_session(item.session()).await {
             Ok(Some(stored)) => {
                 !crate::inbox::status_ends_wait(waiting.kind, &stored.session.status)
             }
             // A session that is gone, or cannot be read, is not delivered to.
             Ok(None) => false,
             Err(error) => {
-                tracing::warn!(session_id = %item.session_id, %error, "evaluation scheduler: could not re-read the session before delivery");
+                tracing::warn!(session_id = %item.session(), %error, "evaluation scheduler: could not re-read the session before delivery");
                 false
             }
         }
@@ -2165,7 +2239,7 @@ impl ManagerItemEvaluator {
                 };
                 match tokio::time::timeout(
                     within,
-                    upstream.deliver_manager_decision(server, &item.session_id, &delivery),
+                    upstream.deliver_manager_decision(server, item.session(), &delivery),
                 )
                 .await
                 {
@@ -2181,7 +2255,7 @@ impl ManagerItemEvaluator {
                 self.state.daemon_channels.request_manager_decision(
                     org_id,
                     device_id,
-                    &item.session_id,
+                    item.session(),
                     delivery,
                 ),
             )
@@ -2644,7 +2718,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
         };
         let now_ms = read.unwrap_or_default();
         for (id, entry) in tracked.iter_mut().filter(|_| read.is_some()) {
-            let viewed_until = setup.holds.viewed_until(&entry.item.session_id);
+            let viewed_until = setup.holds.viewed_until(entry.item.session());
             let viewed = viewed_until.is_some_and(|until| until > now_ms);
             let in_process = setup.holds.is_held(id);
             let held = in_process || viewed;
@@ -2688,7 +2762,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             evaluating.insert(
                 id.clone(),
                 Running {
-                    session_id: entry.item.session_id.clone(),
+                    session_id: entry.item.session().to_string(),
                     cancel: cancel.clone(),
                 },
             );
@@ -2709,7 +2783,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             let finished_tx = finished_tx.clone();
             tracing::info!(
                 item = %item_id,
-                session_id = %item.session_id,
+                session_id = %item.session(),
                 reason = ?planned.evaluation.reason,
                 "evaluation scheduler: evaluating"
             );
@@ -2755,7 +2829,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             .values()
             .filter(|_| read.is_some())
             .filter(|entry| entry.timer.is_held())
-            .filter_map(|entry| setup.holds.viewed_until(&entry.item.session_id))
+            .filter_map(|entry| setup.holds.viewed_until(entry.item.session()))
             .min();
         let next = next_evaluation
             .into_iter()
@@ -2983,7 +3057,7 @@ async fn load_records(state: &AppState) -> HashMap<String, TimerRecord> {
 async fn store_record(state: &AppState, item: &WaitingItem, record: TimerRecord) {
     let stored = ah_local_db::ManagerItemEvaluationRecord {
         item_id: item.id.clone(),
-        session_id: item.session_id.clone(),
+        session_id: item.session().to_string(),
         held_total_ms: record.held_total_ms,
         held_since_ms: record.held_since_ms,
         evaluated_position_ms: record.evaluated_position.map(millis),
@@ -3023,6 +3097,11 @@ fn basis_of(item: &WaitingItem, selector: &SelectorConfig) -> Option<DeadlineBas
 /// the owner (its `GET /api/v1/sessions/{id}`) once, when the scheduler
 /// starts tracking the item.
 async fn timing_mode(state: &AppState, item: &WaitingItem) -> AutoAnswerTiming {
+    // A feedback request that names no session takes the default timing
+    // (`specs/Manager-Agent.md` § The evaluation scheduler, q7).
+    if item.session_id.is_none() {
+        return AutoAnswerTiming::default();
+    }
     if let Some(server) = item.server.as_deref() {
         if let Some(manager) = item.manager.as_ref() {
             return manager.auto_answer_timing.unwrap_or_default();
@@ -3030,19 +3109,19 @@ async fn timing_mode(state: &AppState, item: &WaitingItem) -> AutoAnswerTiming {
         let Some(upstream) = state.config.fleet_upstream.get() else {
             return AutoAnswerTiming::default();
         };
-        return match upstream.session(server, &item.session_id).await {
+        return match upstream.session(server, item.session()).await {
             Ok(session) => session
                 .manager
                 .and_then(|manager| manager.auto_answer_timing)
                 .unwrap_or_default(),
             Err(error) => {
                 let error = crate::error::ServerError::from(error);
-                tracing::warn!(session_id = %item.session_id, %server, %error, "evaluation scheduler: could not read the session's timing mode from its server");
+                tracing::warn!(session_id = %item.session(), %server, %error, "evaluation scheduler: could not read the session's timing mode from its server");
                 AutoAnswerTiming::default()
             }
         };
     }
-    let session_id = item.session_id.as_str();
+    let session_id = item.session();
     match state.session_store.get_session(session_id).await {
         Ok(Some(stored)) => stored
             .manager_request

@@ -1445,18 +1445,12 @@ impl ah_manager_agent::spend::DispatchAdmitter for ManagerTurnAdmitter {
 /// organization's admission lock, as "A Manager turn" is (§ "Boundary 2",
 /// item 1). Fail-closed: a ledger or policy it cannot read is an error, and
 /// the evaluation does not decide.
-// Only its tests use it until the evaluation scheduler admits a sessionless
-// Manager turn through it (B2c S4), which removes this allowance.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ManagerOwnTurnAdmitter {
     state: AppState,
     tenant: TenantContext,
     user: String,
 }
 
-// Only its tests use it until the evaluation scheduler admits a sessionless
-// Manager turn through it (B2c S4), which removes this allowance.
-#[cfg_attr(not(test), allow(dead_code))]
 impl ManagerOwnTurnAdmitter {
     /// The gate for Manager turns charged to `user`'s own budget in `tenant`.
     pub(crate) fn new(state: AppState, tenant: TenantContext, user: String) -> Self {

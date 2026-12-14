@@ -1056,6 +1056,117 @@ async fn async_feedback_is_not_answered_under_questions_alone() {
     );
 }
 
+/// A local server's user configuration and preferences in a fresh
+/// directory (`AH_HOME`, `AH_USER_PREFERENCES_PATH`), holding `config_toml`
+/// when given: the default auto-answer set the server reads for a request
+/// with no session (q7), without the developer's own files. Each test runs in
+/// its own process (nextest), so the variables reach no other test.
+fn isolated_user_config(config_toml: Option<&str>) -> tempfile::TempDir {
+    let home = tempfile::tempdir().expect("a temporary AH_HOME");
+    if let Some(text) = config_toml {
+        std::fs::write(home.path().join("config.toml"), text).expect("write config.toml");
+    }
+    std::env::set_var("AH_HOME", home.path());
+    std::env::set_var(
+        "AH_USER_PREFERENCES_PATH",
+        home.path().join("preferences.json"),
+    );
+    home
+}
+
+/// q7 and q9 (approved 2026-12-10 and 2026-12-14): a feedback request that
+/// names no session is answered by the Manager under its task creator's
+/// default auto-answer set. Unset, that set holds `feedback`, so the
+/// scheduler answers the request through it, its turn charged to the user's
+/// own budget.
+///
+/// Fails if the scheduler still drops an item of no session (the request
+/// stays pending), or refuses it for having no session to read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_sessionless_request_under_the_default_set() {
+    let _home = isolated_user_config(None);
+    let mut log = TestLog::new("sessionless-answered");
+    let fixture = Fixture::answering("Yes, ship it.").await;
+    let feedback = fixture.asks_sessionless_feedback(None).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, DUE, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Answered),
+        "the Manager answered the request with no session"
+    );
+}
+
+/// The negative twin: once the user narrows the default set to `questions`,
+/// a request with no session is no Manager's (q7), and the scheduler leaves
+/// it to the operator.
+///
+/// Fails if the scheduler ignores the default set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessionless_request_is_left_alone_under_a_narrowed_default_set() {
+    let _home = isolated_user_config(Some("[manager]\ndefault-auto-answer = [\"questions\"]\n"));
+    let mut log = TestLog::new("sessionless-narrowed");
+    let fixture = Fixture::answering("Yes, ship it.").await;
+    let feedback = fixture.asks_sessionless_feedback(None).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, QUIET, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Pending),
+        "a narrowed default set leaves the request to the operator"
+    );
+}
+
+/// q9: a turn on a request with no session is admitted into its user's own
+/// budget. With the day's spend already past the $5.00 default, the turn is
+/// deferred `budget_exhausted`, and the request stays the operator's.
+///
+/// Fails if the scheduler admits such a turn without the Manager's own budget
+/// (it answers the request).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessionless_request_waits_when_its_users_own_budget_is_spent() {
+    let _home = isolated_user_config(None);
+    let mut log = TestLog::new("sessionless-over-budget");
+    let fixture = Fixture::answering("Yes, ship it.").await;
+    let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+    let day = fixture
+        .now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc()
+        .timestamp_millis();
+    let today = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc()
+        .timestamp_millis();
+    // The admission reads the window of the wall clock's day; the fixture's
+    // clock is the scheduler's. Seed both, in case they differ.
+    for window_start in [day, today] {
+        sqlx::query(&format!(
+            "INSERT INTO spend_window_rollups \
+             (org_id, scope_kind, scope_id, window_kind, window_id, window_start_ms, \
+              spent_microdollars, spent_tokens) \
+             VALUES ('{org}', 'manager-own', 'deployment-owner', 'daily', '', {window_start}, \
+                     5000001, 0) \
+             ON CONFLICT DO NOTHING"
+        ))
+        .execute(fixture.harness.db.pool())
+        .await
+        .expect("seed the user's spend past the day's cap");
+    }
+    let feedback = fixture.asks_sessionless_feedback(None).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, QUIET, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Pending),
+        "a turn past the user's own budget is not taken"
+    );
+}
+
 /// A permission gate's options, as the REST ACP client reports a
 /// `session/request_permission`.
 fn gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
@@ -1478,6 +1589,49 @@ impl Fixture {
         // the scheduler among them, so this does too.
         self.harness.inbox.change_signal().notify_waiters();
         (session_id, feedback)
+    }
+
+    /// A task with no session, created by `creator` (`None`: no creator
+    /// recorded), with one pending feedback request that names no session: a
+    /// human-response wait's, the inbox's `feedback:<requestId>` item.
+    /// Returns the feedback request's id.
+    async fn asks_sessionless_feedback(&self, creator: Option<&str>) -> i64 {
+        use ah_local_db::{
+            CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestStore, FeedbackType,
+            TaskId, TaskStore, TenantContext,
+        };
+        let tenant = TenantContext::default();
+        let task_id = format!("task-wait-{}", uuid::Uuid::new_v4().simple());
+        TaskStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.clone())),
+                prompt: "wait for the operator".into(),
+                workspace_path: None,
+                created_by_user_id: creator.map(str::to_string),
+            })
+            .await
+            .expect("create the task");
+        let feedback = FeedbackRequestStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateFeedbackRequestParams {
+                questions: None,
+                task_id,
+                feedback_type: FeedbackType::Question,
+                question: "Ship the release to production?".into(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            })
+            .await
+            .expect("create the feedback request")
+            .id
+            .0;
+        self.harness.inbox.change_signal().notify_waiters();
+        feedback
     }
 
     /// The status of feedback request `feedback` once it is answered, or as

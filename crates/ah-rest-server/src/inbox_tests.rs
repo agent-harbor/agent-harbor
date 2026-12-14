@@ -2394,12 +2394,13 @@ async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
 fn local_item(session: &str, entered: u64) -> WaitingItem {
     WaitingItem {
         id: format!("{session}@{}", at(entered)),
-        session_id: session.to_string(),
+        session_id: Some(session.to_string()),
+        task_id: None,
         kind: Kind::EndedTurn,
         entered_at: time(entered),
         question: None,
         request_id: None,
-        status: SessionStatus::Running,
+        status: Some(SessionStatus::Running),
         warmth: None,
         manager_role: None,
         server: None,
@@ -2446,11 +2447,8 @@ fn scheduler_items_carry_their_server() {
     );
     assert_eq!(read.read_at, time(10));
     assert!(read.degraded.is_empty());
-    let servers: Vec<_> = read
-        .items
-        .iter()
-        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
-        .collect();
+    let servers: Vec<_> =
+        read.items.iter().map(|item| (item.session(), item.server.as_deref())).collect();
     assert_eq!(servers, [("own", None), ("hub-session", Some("hub"))]);
     let remote = &read.items[1];
     assert_eq!(remote.id, question.id);
@@ -2460,7 +2458,7 @@ fn scheduler_items_carry_their_server() {
     assert_eq!(remote.request_id.as_deref(), Some("toolu_01"));
     assert_eq!(remote.manager, question.manager);
     assert_eq!(remote.manager_role.as_deref(), Some("manager"));
-    assert_eq!(remote.status, SessionStatus::Running);
+    assert_eq!(remote.status, Some(SessionStatus::Running));
 }
 
 /// A session this server holds itself is its own item, not the hub's copy:
@@ -2499,11 +2497,8 @@ fn scheduler_items_leave_out_fleet_items_of_local_sessions() {
         ],
         &local,
     );
-    let items: Vec<_> = read
-        .items
-        .iter()
-        .map(|item| (item.session_id.as_str(), item.server.as_deref()))
-        .collect();
+    let items: Vec<_> =
+        read.items.iter().map(|item| (item.session(), item.server.as_deref())).collect();
     assert_eq!(
         items,
         [

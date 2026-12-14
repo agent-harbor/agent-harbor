@@ -3618,12 +3618,19 @@ pub(crate) async fn waiting_session_ids(
 pub(crate) struct WaitingItem {
     /// The item's id ([`Waiting::item_id`]).
     pub id: String,
-    pub session_id: String,
+    /// The session the item waits on; `None` for a feedback request that
+    /// names no session (`feedback:<requestId>`, q6), whose item waits on
+    /// [`Self::task_id`].
+    pub session_id: Option<String>,
+    /// The task of a feedback request that names no session; `None` for an
+    /// item of a session.
+    pub task_id: Option<String>,
     pub kind: ah_inbox::InboxItemKind,
     pub entered_at: DateTime<Utc>,
     pub question: Option<String>,
     pub request_id: Option<String>,
-    pub status: ah_rest_api_contract::SessionStatus,
+    /// The session's status; `None` for an item of no session.
+    pub status: Option<ah_rest_api_contract::SessionStatus>,
     /// The server's estimate, with its stake.
     pub warmth: Option<ah_llm_cost::CacheWarmth>,
     /// The role of the Manager session that waits
@@ -3642,18 +3649,28 @@ pub(crate) struct WaitingItem {
 }
 
 impl WaitingItem {
+    /// The item's session id, or `""` for an item of no session. Every
+    /// session-keyed step (a viewing hold, a cancellation, a remote claim, a
+    /// delivery) is one only a session's item reaches: the scheduler routes
+    /// an item of no session around them
+    /// ([`crate::evaluation_scheduler`]), so `""` matches no session there.
+    pub(crate) fn session(&self) -> &str {
+        self.session_id.as_deref().unwrap_or_default()
+    }
+
     /// A connected server's item, as `server` served it; `None` for an item
     /// no session raised (a note), which no Manager evaluates.
     fn from_fleet(server: &str, item: InboxItem) -> Option<Self> {
         let session = item.session?;
         Some(Self {
             id: item.id,
-            session_id: session.id,
+            session_id: Some(session.id),
+            task_id: None,
             kind: inbox_kind(item.kind),
             entered_at: item.entered_at,
             question: item.question,
             request_id: item.request_id,
-            status: session.status,
+            status: Some(session.status),
             warmth: item.cache_warmth.as_ref().map(fleet_warmth),
             manager_role: item.manager_role,
             server: Some(server.to_string()),
@@ -3689,18 +3706,31 @@ pub(crate) async fn default_inbox_items(
     let items = ranked
         .items
         .into_iter()
-        // The default inbox lists the sessions' items alone; an item without
-        // a session (a feedback request with none, until its consent is the
-        // user's default set) is none of the scheduler's yet.
+        // A session's item, with the session's status; and a feedback request
+        // that names no session, whose consent is its task creator's default
+        // auto-answer set (q7). Any other item without a session (a note) is
+        // a person's, and none of the scheduler's.
         .filter_map(|(item, context)| {
+            let session_id = item.candidate.session_id;
+            let task_id = context.task.map(|(task_id, _)| task_id);
+            let status = match &session_id {
+                Some(_) => Some(context.status?),
+                None if item.candidate.kind == ah_inbox::InboxItemKind::AsyncFeedback
+                    && task_id.is_some() =>
+                {
+                    None
+                }
+                None => return None,
+            };
             Some(WaitingItem {
                 id: item.candidate.id,
-                session_id: item.candidate.session_id?,
+                session_id,
+                task_id,
                 kind: item.candidate.kind,
                 entered_at: item.candidate.entered_at,
                 question: context.question,
                 request_id: context.request_id,
-                status: context.status?,
+                status,
                 warmth: item.candidate.warmth,
                 manager_role: context.manager_role,
                 server: None,

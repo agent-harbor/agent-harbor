@@ -38,7 +38,7 @@ const MAX_INLINE_USER_ID_BYTES: usize = 100;
 /// Document name of a caller with no user identity (the deployment owner).
 /// The encoded user documents start with `x-` or `h-`, so no user id can
 /// produce this name.
-const OWNER_DOCUMENT: &str = "deployment-owner";
+pub(crate) const OWNER_DOCUMENT: &str = "deployment-owner";
 
 const PREFERENCES_PATH_ENV: &str = "AH_USER_PREFERENCES_PATH";
 

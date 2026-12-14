@@ -462,12 +462,13 @@ fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
     };
     let item = |state: WarmthState| WaitingItem {
         id: format!("s-1@{ENTERED}"),
-        session_id: "s-1".into(),
+        session_id: Some("s-1".into()),
+        task_id: None,
         kind: InboxItemKind::EndedTurn,
         entered_at: anchor,
         question: None,
         request_id: None,
-        status: ah_rest_api_contract::SessionStatus::Running,
+        status: Some(ah_rest_api_contract::SessionStatus::Running),
         warmth: Some(warmth(state)),
         manager_role: None,
         server: None,

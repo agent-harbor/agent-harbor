@@ -91,7 +91,11 @@ async fn rotate_waiting_items(
         if !rotated.insert(item.id.clone()) {
             continue;
         }
-        let rotation = rotate(state, &org, &item.session_id, &item.id).await;
+        // A login-expired item is always a session's.
+        let Some(session_id) = item.session_id.as_deref() else {
+            continue;
+        };
+        let rotation = rotate(state, &org, session_id, &item.id).await;
         if let Some(rotation) = rotation {
             state.inbox.set_rotation(&item.id, rotation);
         }

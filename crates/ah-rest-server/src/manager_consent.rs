@@ -1091,32 +1091,47 @@ pub async fn redact_manager_response(
 /// ordinary handler behind [`enforce_manager_consent`]. They wrap the ordinary
 /// handlers instead of changing them, so those keep their signatures for their
 /// direct callers; the router mounts these.
-/// Whether the user who created `task_id` lets a Manager answer that task's
-/// feedback requests that name no session: their default auto-answer set
-/// (`manager_default_auto_answer`, or its default when unset) names
-/// `feedback` or `all` (q7, approved 2026-12-10; `specs/REST-Service/API.md`
-/// § A Manager session's own claim and § User Preferences). A task with no
-/// recorded creator reads the deployment owner's document.
-pub async fn task_creator_allows_feedback(
+/// The user a feedback request of `task_id` that names no session acts for,
+/// and whether their default auto-answer set (`manager_default_auto_answer`,
+/// or its default when unset) lets a Manager answer it: it names `feedback`
+/// or `all` (q7, approved 2026-12-10; `specs/REST-Service/API.md` § A Manager
+/// session's own claim and § User Preferences). The user is the one who
+/// created the task, or the deployment owner when the task records no
+/// creator; a Manager turn answering the request is charged to that user's
+/// own budget (`specs/Spend-Circuit-Breakers.md` § "The Manager's own
+/// budget"). `None` when the task is not in `tenant`.
+pub async fn task_default_set(
     state: &AppState,
     tenant: &TenantContext,
     task_id: &str,
-) -> ServerResult<bool> {
+) -> ServerResult<Option<(String, bool)>> {
     let task = ah_local_db::TaskStore::for_database(state.db.as_ref(), tenant)
         .get(&ah_local_db::TaskId(task_id.to_string()))
         .await
         .map_err(|error| ServerError::Internal(format!("read task {task_id}: {error}")))?;
     let Some(task) = task else {
-        return Ok(false);
+        return Ok(None);
     };
-    let preferences = crate::handlers::user::read_preferences_of(
-        &state.config,
-        tenant,
-        task.created_by_user_id.as_deref(),
-    )?;
-    Ok(crate::handlers::user::default_set_allows_feedback(
-        &preferences,
-    ))
+    let creator = task.created_by_user_id.as_deref();
+    let preferences = crate::handlers::user::read_preferences_of(&state.config, tenant, creator)?;
+    let user = creator.unwrap_or(crate::handlers::user::OWNER_DOCUMENT).to_string();
+    Ok(Some((
+        user,
+        crate::handlers::user::default_set_allows_feedback(&preferences),
+    )))
+}
+
+/// Whether the user who created `task_id` lets a Manager answer that task's
+/// feedback requests that name no session ([`task_default_set`]); `false`
+/// when the task is not in `tenant`.
+pub async fn task_creator_allows_feedback(
+    state: &AppState,
+    tenant: &TenantContext,
+    task_id: &str,
+) -> ServerResult<bool> {
+    Ok(task_default_set(state, tenant, task_id)
+        .await?
+        .is_some_and(|(_, allows)| allows))
 }
 
 pub mod guarded {
