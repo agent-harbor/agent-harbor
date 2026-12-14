@@ -1020,7 +1020,8 @@ repos:
         files: \.(md)$
         # The pinned branching-policy snapshot is upstream text checked by
         # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
-        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records preserve historical wording.
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1066,7 +1067,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       - id: markdownlint-fix
@@ -1082,7 +1084,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1113,7 +1116,8 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py prettier --check --ignore-unknown --log-level warn --write --
         language: system
         types: [text]
-        exclude: (\.yarn|^third_party/)
+        # Keep line references in archived milestone records.
+        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$))
 
       # ========================================================================
       # Rust formatting
