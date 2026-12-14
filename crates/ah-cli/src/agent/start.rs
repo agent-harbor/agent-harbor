@@ -4169,11 +4169,11 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub vm_name: Option<String>,
 
-    /// Enable seccomp filtering
+    /// No effect; see `--sandbox-mode`
     #[arg(long, value_parser = parse_bool)]
     pub seccomp: Option<bool>,
 
-    /// Enable seccomp debugging
+    /// No effect; see `--debug`
     #[arg(long, value_parser = parse_bool)]
     pub seccomp_debug: Option<bool>,
 
@@ -12397,8 +12397,7 @@ impl AgentStartArgs {
                     extras_effective_allow_network,
                     self.sandbox_settings.effective_containers(),
                     allow_kvm,
-                    self.seccomp.unwrap_or(false),
-                    self.seccomp_debug.unwrap_or(false),
+                    self.sandbox_settings.effective_debug(),
                     &extended_mount_rw,
                     &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),

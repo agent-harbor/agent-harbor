@@ -10,9 +10,9 @@
 //! Each case runs the real `ah` binary, `ah sandbox` or `ah agent start`,
 //! with one setting at a value its launch path was measured not to enforce
 //! (from inside the sandbox, against an unconfined control): `vms = false`
-//! (no launcher reads it), `debug = false` (ptrace is not denied), a
-//! `mmap-exec` policy other than `allow` or an allowlist (no launcher reads
-//! them). The setting comes from a flag, from an `AH_SANDBOX_*` variable or
+//! (no launcher reads it), a `mmap-exec` policy other than `allow` or an
+//! allowlist (no launcher reads them). The setting comes from a flag, from an
+//! `AH_SANDBOX_*` variable or
 //! from the user configuration. Each must exit `2` with
 //! `sandbox_field_not_enforced`, the field's name and "not enforced on this
 //! backend yet", and the command it was given must not have run: it would
@@ -21,16 +21,19 @@
 //! Controls: the same launch with no setting runs the command (the marker
 //! appears), so an absent marker is the refusal, not a command that could
 //! never run; and the values the path enforces are admitted and run:
-//! `--tmpfs-size` and `--allow-containers no` on both paths, `--allow-kvm
-//! yes`, and `--no-escape`, whose refusal waits on the REST `local-sandbox`
-//! substrate's specification. `ah_sandbox_enforces_tmpfs_size` and
+//! `--tmpfs-size`, `--allow-containers no` and `--debug no` on both paths,
+//! `--allow-kvm yes`, and `--no-escape`, whose refusal waits on the REST
+//! `local-sandbox` substrate's specification. `ah_sandbox_enforces_tmpfs_size` and
 //! `ah_agent_start_enforces_tmpfs_size` observe a value admitted because it
 //! is enforced: each path's private `/tmp` refuses a write beyond
 //! `--tmpfs-size` that it takes at the default size, and the host takes.
 //! `containers_false_denies_user_namespaces_on_both_paths` observes the
 //! other: under `containers = false` neither path's sandbox lets the
 //! workload create a user namespace, which it creates under `containers =
-//! true` and on the host.
+//! true` and on the host. `debug_false_denies_ptrace_on_both_paths` observes
+//! a third: under `debug = false` neither path's sandbox lets the workload
+//! `ptrace` or `process_vm_readv` its own child, which it can under `debug =
+//! true`, the default, and on the host.
 //!
 //! **Mocks, and why.** `ah agent start` launches a stand-in `claude`
 //! (`AH_CLAUDE_BINARY`, a shell script) whose only act is to create the
@@ -166,6 +169,7 @@ impl Harness {
             .env_remove("CARGO_HOME")
             .env_remove("AH_SANDBOX_PROFILE")
             .env_remove("AH_SANDBOX_DEBUG")
+            .env_remove("AH_SANDBOX_VM")
             .env_remove("AH_SANDBOX_VIA_DAEMON")
             .env_remove("AH_TASK_MANAGER_SOCKET")
             .env_remove("AH_CMDTRACE_SOCKET")
@@ -315,7 +319,6 @@ fn expect_launched(h: &mut Harness, label: &str, path: Launcher, source: Source<
 /// The unenforced values both launch paths refuse, by flag.
 const REFUSED_ON_BOTH: &[(&str, &[&str], &str)] = &[
     ("vms-no", &["--allow-vms", "no"], "nesting.vms"),
-    ("debug-no", &["--debug", "no"], "process.debug"),
     (
         "mmap-deny",
         &["--mmap-exec-policy", "deny"],
@@ -358,10 +361,10 @@ fn ah_sandbox_refuses_each_unenforced_value_before_launching() {
     }
     expect_refused(
         &mut h,
-        "sandbox-env-debug",
+        "sandbox-env-vms",
         Launcher::Sandbox,
-        Source::Env("AH_SANDBOX_DEBUG", "no"),
-        "process.debug",
+        Source::Env("AH_SANDBOX_VM", "no"),
+        "nesting.vms",
     );
     expect_refused(
         &mut h,
@@ -371,9 +374,16 @@ fn ah_sandbox_refuses_each_unenforced_value_before_launching() {
         "nesting.vms",
     );
     // What `ah sandbox` enforces (or still admits) runs; that it enforces
-    // `--tmpfs-size` is `ah_sandbox_enforces_tmpfs_size`, and that it
-    // enforces `containers = false` (from a flag or the configuration) is
-    // `containers_false_denies_user_namespaces_on_both_paths`.
+    // `--tmpfs-size` is `ah_sandbox_enforces_tmpfs_size`, that it enforces
+    // `containers = false` (from a flag or the configuration) is
+    // `containers_false_denies_user_namespaces_on_both_paths`, and that it
+    // enforces `debug = false` is `debug_false_denies_ptrace_on_both_paths`.
+    expect_launched(
+        &mut h,
+        "sandbox-env-debug",
+        Launcher::Sandbox,
+        Source::Env("AH_SANDBOX_DEBUG", "no"),
+    );
     expect_launched(
         &mut h,
         "sandbox-config-containers",
@@ -383,6 +393,7 @@ fn ah_sandbox_refuses_each_unenforced_value_before_launching() {
     for (label, flags) in [
         ("sandbox-tmpfs", &["--tmpfs-size", "8M"][..]),
         ("sandbox-containers-no", &["--allow-containers", "no"][..]),
+        ("sandbox-debug-no", &["--debug", "no"][..]),
         ("sandbox-kvm-yes", &["--allow-kvm", "yes"][..]),
         ("sandbox-no-escape", &["--no-escape"][..]),
     ] {
@@ -431,14 +442,22 @@ fn ah_agent_start_refuses_each_unenforced_value_before_launching() {
         );
     }
     // `ah agent start` sizes its private /tmp from `tmpfs-size`
-    // (`ah_agent_start_enforces_tmpfs_size`) and denies namespace creation
+    // (`ah_agent_start_enforces_tmpfs_size`), denies namespace creation
     // under `containers = false`
-    // (`containers_false_denies_user_namespaces_on_both_paths`): admitted.
+    // (`containers_false_denies_user_namespaces_on_both_paths`) and denies
+    // `ptrace` under `debug = false`
+    // (`debug_false_denies_ptrace_on_both_paths`): admitted.
     expect_launched(
         &mut h,
         "agent-containers-no",
         Launcher::AgentStart,
         Source::Flags(&["--allow-containers", "no"]),
+    );
+    expect_launched(
+        &mut h,
+        "agent-debug-no",
+        Launcher::AgentStart,
+        Source::Flags(&["--debug", "no"]),
     );
     expect_launched(
         &mut h,
@@ -452,12 +471,18 @@ fn ah_agent_start_refuses_each_unenforced_value_before_launching() {
         Launcher::AgentStart,
         Source::Config("[sandbox]\ntmpfs-size = \"64m\"\n"),
     );
-    expect_refused(
+    expect_launched(
         &mut h,
         "agent-env-debug",
         Launcher::AgentStart,
         Source::Env("AH_SANDBOX_DEBUG", "no"),
-        "process.debug",
+    );
+    expect_refused(
+        &mut h,
+        "agent-env-vms",
+        Launcher::AgentStart,
+        Source::Env("AH_SANDBOX_VM", "no"),
+        "nesting.vms",
     );
     // A memory limit alone moves `tmpfs-size`'s default, not a setting of
     // it: admitted.
@@ -842,8 +867,10 @@ fn userns_probe(py: &Path, out: &Path) -> String {
 /// `EPERM`. `ptrace(PTRACE_TRACEME)` still succeeds there: only namespace
 /// creation is denied, not what `debug` governs. Controls: all of them
 /// succeed on the host and inside the same kind of sandbox under
-/// `--allow-containers yes`, so a denial is the setting's. A host that
-/// cannot create an unprivileged user namespace records a skip.
+/// `--allow-containers yes`, so a denial is the setting's. With `--debug no`
+/// besides, on both paths, the namespace probes and `ptrace` all fail: the
+/// two settings' seccomp rules apply together. A host that cannot create an
+/// unprivileged user namespace records a skip.
 #[test]
 fn containers_false_denies_user_namespaces_on_both_paths() {
     const TEST: &str = "containers_false_denies_user_namespaces_on_both_paths";
@@ -899,6 +926,7 @@ fn containers_false_denies_user_namespaces_on_both_paths() {
     };
     const ALLOWED: [&str; 4] = ["ok", "ok", "ok", "ok"];
     const DENIED: [&str; 4] = ["denied", "errno1", "errno1", "ok"];
+    const DENIED_WITH_PTRACE: [&str; 4] = ["denied", "errno1", "errno1", "errno1"];
     let host = observe(&mut h, "userns-host", None, &[]);
     if host[0] != "ok" {
         let reason = "the host cannot create an unprivileged user namespace";
@@ -950,6 +978,20 @@ fn containers_false_denies_user_namespaces_on_both_paths() {
             Some("[sandbox]\ncontainers = false\n"),
             DENIED,
         ),
+        (
+            "userns-sandbox-no-debug-no",
+            Launcher::Sandbox,
+            &["--allow-containers", "no", "--debug", "no"][..],
+            None,
+            DENIED_WITH_PTRACE,
+        ),
+        (
+            "userns-agent-no-debug-no",
+            Launcher::AgentStart,
+            &["--allow-containers", "no", "--debug", "no"][..],
+            None,
+            DENIED_WITH_PTRACE,
+        ),
     ] {
         h.user_config(config);
         let seen = observe(&mut h, label, Some(launcher), flags);
@@ -957,6 +999,250 @@ fn containers_false_denies_user_namespaces_on_both_paths() {
             h.fail(format!(
                 "{label}: [unshare -U, clone(CLONE_NEWUSER), unshare(CLONE_NEWUSER), \
                  ptrace(PTRACE_TRACEME)] gave {seen:?}, not {expected:?}"
+            ));
+        }
+    }
+}
+
+/// The debugging probe's Python half. It forks a child that waits, then
+/// reads a marker from the child's memory with `process_vm_readv(2)`, reads
+/// it through the child's `/proc/<pid>/mem`, and attaches to the child with
+/// `ptrace(PTRACE_ATTACH)` (detaching again when that succeeds). Each is
+/// written as `ok` or its errno: `process_vm_readv=`, `proc_mem=` and
+/// `ptrace_attach=`, then `done=1`. `/proc/<pid>/mem` is recorded, not
+/// judged: the kernel grants it by the same access check `ptrace` passes,
+/// but through `open(2)` of a path, which a seccomp filter cannot tell from
+/// any other open.
+const DEBUG_PY: &str = r#"
+import ctypes, os, sys
+out = open(sys.argv[1], "a")
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+class iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+libc.process_vm_readv.argtypes = [ctypes.c_int, ctypes.POINTER(iovec), ctypes.c_ulong,
+                                  ctypes.POINTER(iovec), ctypes.c_ulong, ctypes.c_ulong]
+libc.process_vm_readv.restype = ctypes.c_ssize_t
+PTRACE_ATTACH, PTRACE_DETACH = 16, 17
+MARK = b"ah-debug-probe!!"
+secret = ctypes.create_string_buffer(MARK, len(MARK))
+ready_r, ready_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(ready_r)
+    os.write(ready_w, b"x")
+    while True:
+        os.pause()
+os.close(ready_w)
+os.read(ready_r, 1)
+local = ctypes.create_string_buffer(len(MARK))
+liov = iovec(ctypes.cast(local, ctypes.c_void_p), len(MARK))
+riov = iovec(ctypes.addressof(secret), len(MARK))
+n = libc.process_vm_readv(pid, ctypes.byref(liov), 1, ctypes.byref(riov), 1, 0)
+if n < 0:
+    out.write("process_vm_readv=errno%d\n" % ctypes.get_errno())
+else:
+    out.write("process_vm_readv=%s\n" % ("ok" if local.raw == MARK else "mismatch"))
+try:
+    with open("/proc/%d/mem" % pid, "rb", buffering=0) as mem:
+        mem.seek(ctypes.addressof(secret))
+        out.write("proc_mem=%s\n" % ("ok" if mem.read(len(MARK)) == MARK else "mismatch"))
+except OSError as e:
+    out.write("proc_mem=errno%d\n" % e.errno)
+rc = libc.ptrace(PTRACE_ATTACH, pid, None, None)
+err = ctypes.get_errno()
+if rc == 0:
+    os.waitpid(pid, 0)
+    libc.ptrace(PTRACE_DETACH, pid, None, None)
+out.write("ptrace_attach=%s\n" % ("ok" if rc == 0 else "errno%d" % err))
+os.kill(pid, 9)
+os.waitpid(pid, 0)
+out.write("done=1\n")
+"#;
+
+/// `debug = false` denies the workload `ptrace` and the cross-process memory
+/// calls on both Linux `local` launch paths: inside `ah sandbox` and inside
+/// the agent's sandbox under `ah agent start`, with the value from `--debug
+/// no`, from `AH_SANDBOX_DEBUG=no` and from a configured `debug = false`,
+/// `ptrace(PTRACE_ATTACH)` of the workload's own child and
+/// `process_vm_readv` of its memory fail with `EPERM`. Controls: both
+/// succeed on the host, and inside either kind of sandbox under `--debug
+/// yes` and with nothing set (`debug = true` is the `local` default, so an
+/// agent that debugs its children keeps working), so a denial is the
+/// setting's. A host whose Yama policy forbids even a parent to attach to
+/// its child records a skip.
+#[test]
+fn debug_false_denies_ptrace_on_both_paths() {
+    const TEST: &str = "debug_false_denies_ptrace_on_both_paths";
+    let mut h = Harness::new(TEST);
+    let py = h.scratch.path().join("debug_probe.py");
+    std::fs::write(&py, DEBUG_PY).expect("probe script");
+    let python = tool("python3");
+    let observe = |h: &mut Harness,
+                   label: &str,
+                   launcher: Option<Launcher>,
+                   flags: &[&str],
+                   env: Option<(&str, &str)>| {
+        let ws = h.workspace(label);
+        let out_file = ws.join("debug.out");
+        let probe = format!("{python} {} {}", py.display(), out_file.display());
+        let mut command = match launcher {
+            Some(Launcher::AgentStart) => agent_start(h, &ws, label, flags, &probe),
+            Some(Launcher::Sandbox) => {
+                let mut command = h.ah(&ws);
+                command
+                    .arg("sandbox")
+                    .args(flags)
+                    .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
+                    .arg(&probe);
+                command
+            }
+            None => {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", &probe]).current_dir(&ws);
+                command
+            }
+        };
+        if let Some((name, value)) = env {
+            command.env(name, value);
+        }
+        let out = command.reliable_output().expect("launch");
+        h.record(label, &out);
+        h.user_config(None);
+        let text = std::fs::read_to_string(&out_file).unwrap_or_default();
+        h.note(format!("{label}: {text}"));
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_string)
+        };
+        match (
+            field("ptrace_attach"),
+            field("process_vm_readv"),
+            field("done"),
+        ) {
+            (Some(ptrace), Some(vm_readv), Some(_)) => [ptrace, vm_readv],
+            _ => h.fail(format!(
+                "{label}: the debugging probe did not run ({}): {text:?}",
+                out_file.display()
+            )),
+        }
+    };
+    const ALLOWED: [&str; 2] = ["ok", "ok"];
+    const DENIED: [&str; 2] = ["errno1", "errno1"];
+    let host = observe(&mut h, "debug-host", None, &[], None);
+    if host[0] != "ok" {
+        let reason = "the host's Yama ptrace_scope forbids a parent to attach to its child";
+        ci_skip_tracker::record_skipped_test(TEST, reason);
+        #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+        {
+            eprintln!("SKIPPED {TEST}: {reason}");
+        }
+        return;
+    }
+    if host != ALLOWED {
+        h.fail(format!(
+            "control: on the host the probe saw {host:?}, not {ALLOWED:?} (vacuity)"
+        ));
+    }
+    type Case<'a> = (
+        &'a str,
+        Launcher,
+        &'a [&'a str],
+        Option<(&'a str, &'a str)>,
+        Option<&'a str>,
+        [&'a str; 2],
+    );
+    let cases: [Case<'_>; 10] = [
+        (
+            "debug-sandbox-default",
+            Launcher::Sandbox,
+            &[],
+            None,
+            None,
+            ALLOWED,
+        ),
+        (
+            "debug-sandbox-yes",
+            Launcher::Sandbox,
+            &["--debug", "yes"],
+            None,
+            None,
+            ALLOWED,
+        ),
+        (
+            "debug-sandbox-no",
+            Launcher::Sandbox,
+            &["--debug", "no"],
+            None,
+            None,
+            DENIED,
+        ),
+        (
+            "debug-sandbox-env-no",
+            Launcher::Sandbox,
+            &[],
+            Some(("AH_SANDBOX_DEBUG", "no")),
+            None,
+            DENIED,
+        ),
+        (
+            "debug-sandbox-config-no",
+            Launcher::Sandbox,
+            &[],
+            None,
+            Some("[sandbox]\ndebug = false\n"),
+            DENIED,
+        ),
+        (
+            "debug-agent-default",
+            Launcher::AgentStart,
+            &[],
+            None,
+            None,
+            ALLOWED,
+        ),
+        (
+            "debug-agent-yes",
+            Launcher::AgentStart,
+            &["--debug", "yes"],
+            None,
+            None,
+            ALLOWED,
+        ),
+        (
+            "debug-agent-no",
+            Launcher::AgentStart,
+            &["--debug", "no"],
+            None,
+            None,
+            DENIED,
+        ),
+        (
+            "debug-agent-env-no",
+            Launcher::AgentStart,
+            &[],
+            Some(("AH_SANDBOX_DEBUG", "no")),
+            None,
+            DENIED,
+        ),
+        (
+            "debug-agent-config-no",
+            Launcher::AgentStart,
+            &[],
+            None,
+            Some("[sandbox]\ndebug = false\n"),
+            DENIED,
+        ),
+    ];
+    for (label, launcher, flags, env, config, expected) in cases {
+        h.user_config(config);
+        let seen = observe(&mut h, label, Some(launcher), flags, env);
+        if seen != expected {
+            h.fail(format!(
+                "{label}: [ptrace(PTRACE_ATTACH), process_vm_readv] of the workload's own \
+                 child gave {seen:?}, not {expected:?}"
             ));
         }
     }

@@ -143,10 +143,10 @@ OVERRIDES (every launching command; applied over the profile under its
   restricted `host-view`, `mode`, an egress allowlist, brokered egress and the
   `pids`/`memory`/`cpu` limits, and both `ah sandbox` and `ah agent start`
   enforce `tmpfs-size` (default: half the resolved `memory-max`) and both
-  values of `allow-containers`. It refuses, with
+  values of `allow-containers` and of `debug`. It refuses, with
   `sandbox_field_not_enforced`, each value it does not enforce, naming the
-  field and the value: `allow-vms no`, `debug no`, a `mmap-exec` policy
-  other than `allow` and a `mmap-exec` allowlist on both `ah sandbox` and
+  field and the value: `allow-vms no`, a `mmap-exec` policy other than
+  `allow` and a `mmap-exec` allowlist on both `ah sandbox` and
   `ah agent start`. The defaults are always admitted, and so is
   `allow-kvm yes`. Both values of `allow-escape` are admitted, though no
   launcher reads it. It refuses an `io-max` throttle and a `confinement`
@@ -269,17 +269,17 @@ as `ah sandbox` documents them.
   Accepted for compatibility and has no effect: seccomp-based file access
   gating is the dynamic mode (`--mode dynamic`), which enables it
   ([Sandbox-Spec § The type](../Sandboxing/Sandbox-Spec.md#the-type)). It is
-  not an override flag of the shared group. `ah agent start --seccomp` /
-  `--seccomp-debug` remain that launcher's own flags until SBP-M4 lowers the
-  access mode uniformly.
+  not an override flag of the shared group. `ah agent start` accepts its own
+  `--seccomp` and `--seccomp-debug` flags, which have no effect either: its
+  `--sandbox-mode` picks the access mode and `--debug` governs `ptrace`.
 - `--debug <BOOL>`:
-  Allow in-sandbox debugging operations (e.g., `ptrace`, `/proc/<pid>/mem`). Confined strictly to child processes inside the sandbox session. Defaults to the profile's `debug` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): no seccomp filter denies `ptrace` there.
+  Allow in-sandbox debugging operations (e.g., `ptrace`, `/proc/<pid>/mem`). Confined strictly to child processes inside the sandbox session. Defaults to the profile's `debug` (`true` for the built-in `local`). On Linux `local`, under both `ah sandbox` and `ah agent start` (with the launchers built on it), `no` denies the workload, and everything it starts, `ptrace(2)`, `process_vm_readv(2)` and `process_vm_writev(2)`, which fail with `EPERM`; a debugger cannot attach and a crash reporter that reads another process's memory through them fails. `/proc/<pid>/mem` of a process the workload may trace stays readable: the kernel grants it through `open(2)`, which the seccomp filter cannot tell from another open ([Local-Sandboxing-on-Linux § 19](../Sandboxing/Local-Sandboxing-on-Linux.md#19-debugging-mechanics)). Nothing else the workload may do changes with it.
 - `--no-escape`:
   Disable the supervisor-mediated escape hatch. Guarantees no interactive privilege escalation can be requested (recommended for CI pipelines and automated test runs). On Linux `local` both values are admitted; no launcher there reads it.
 
 ### Memory & Executable Protection
 
-- `--mmap-exec-policy <deny-all|deny-with-allowlist|allow-all>`:
+- `--mmap-exec-policy <allow|deny-with-allowlist|deny>`:
   Policy governing executable memory mappings (`file-map-executable`). On Linux `local` a policy other than `allow` is refused with exit code `2` (`sandbox_field_not_enforced`): no launcher there reads it.
 - `--mmap-exec-allow <PATH>`:
   Allowlist paths permitted for executable mmaps when policy is set to `deny-with-allowlist`. May be repeated. On Linux `local` it is refused the same way.

@@ -39,7 +39,11 @@
 //! ([`sandbox_seccomp::build_deny_namespace_creation_seccomp_program`], which
 //! sandbox-core installs for a sandbox with `containers = false`) is probed
 //! the same way: it denies the same namespace calls, and `ptrace`, which the
-//! deny-risky program denies, stays allowed under it.
+//! deny-risky program denies, stays allowed under it. The debugging program
+//! (`build_workload_seccomp_program` with only `debugging`, which
+//! sandbox-core installs for a sandbox with `debug = false`) denies `ptrace`
+//! and `process_vm_readv` and leaves namespace creation alone, and the
+//! program holding both denials denies both.
 //!
 //! Each test writes its full output to a unique log under
 //! `target/test-logs/sandbox-seccomp/` and prints only the log path on
@@ -48,6 +52,7 @@
 #![cfg(target_os = "linux")]
 
 use ah_process_output::ReliableOutput;
+use sandbox_seccomp::WorkloadSyscallDenials;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -108,6 +113,9 @@ enum Probe {
     /// child into the new namespaces, so it goes after the probes it would
     /// disturb.
     Unshare { flags: u64 },
+    /// `process_vm_readv(2)` of a byte of the probe child's own memory: the
+    /// kernel lets a process read itself, so only a filter refuses it.
+    ProcessVmReadvSelf,
     /// `ptrace(PTRACE_TRACEME)`: the probe child asks to be traced by the
     /// test process. Last in a probe list: a traced child stops on every
     /// signal it is sent, which a later clone's `SIGCHLD` would be.
@@ -121,6 +129,12 @@ enum Filter {
     DenyRisky,
     /// [`sandbox_seccomp::build_deny_namespace_creation_seccomp_program`].
     NamespaceCreation,
+    /// [`sandbox_seccomp::build_workload_seccomp_program`] denying
+    /// debugging only (`debug = false`).
+    Debugging,
+    /// [`sandbox_seccomp::build_workload_seccomp_program`] denying both
+    /// (`containers = false` and `debug = false`).
+    NamespaceCreationAndDebugging,
 }
 
 /// `struct clone_args` up to `CLONE_ARGS_SIZE_VER0` (64 bytes), declared here
@@ -195,6 +209,18 @@ fn filter_program(filter: Filter) -> Vec<libc::sock_filter> {
         Filter::DenyRisky => sandbox_seccomp::build_deny_risky_seccomp_program(),
         Filter::NamespaceCreation => {
             sandbox_seccomp::build_deny_namespace_creation_seccomp_program()
+        }
+        Filter::Debugging => {
+            sandbox_seccomp::build_workload_seccomp_program(WorkloadSyscallDenials {
+                namespace_creation: false,
+                debugging: true,
+            })
+        }
+        Filter::NamespaceCreationAndDebugging => {
+            sandbox_seccomp::build_workload_seccomp_program(WorkloadSyscallDenials {
+                namespace_creation: true,
+                debugging: true,
+            })
         }
     }
     .unwrap_or_else(|e| panic!("the {filter:?} program builds: {e}"))
@@ -337,6 +363,27 @@ fn run_probes(filter: Option<Filter>, setup: ChildSetup, probes: &[Probe]) -> Ve
                         ))
                     }
                     Probe::Unshare { flags } => libc::syscall(libc::SYS_unshare, flags),
+                    Probe::ProcessVmReadvSelf => {
+                        let source = 0x5a_u8;
+                        let mut target = 0_u8;
+                        let local = libc::iovec {
+                            iov_base: (&mut target as *mut u8).cast(),
+                            iov_len: 1,
+                        };
+                        let remote = libc::iovec {
+                            iov_base: (&source as *const u8).cast_mut().cast(),
+                            iov_len: 1,
+                        };
+                        libc::syscall(
+                            libc::SYS_process_vm_readv,
+                            libc::c_long::from(libc::getpid()),
+                            &local as *const libc::iovec,
+                            1 as libc::c_ulong,
+                            &remote as *const libc::iovec,
+                            1 as libc::c_ulong,
+                            0 as libc::c_ulong,
+                        )
+                    }
                     Probe::PtraceTraceme => libc::syscall(
                         libc::SYS_ptrace,
                         libc::PTRACE_TRACEME as libc::c_long,
@@ -771,6 +818,66 @@ fn namespace_creation_filter_denies_namespaces_and_leaves_ptrace() {
         Filter::DenyRisky,
         ChildSetup::Plain,
         &cases(Some(libc::EPERM)),
+    );
+}
+
+/// The debugging program denies `ptrace(PTRACE_TRACEME)` and
+/// `process_vm_readv` with `EPERM` and leaves namespace creation alone
+/// (`clone` and `unshare` with `CLONE_NEWUSER` and `clone3` succeed under
+/// it); the program holding both denials denies all of them, `clone3` with
+/// `ENOSYS`. A plain fork works under both.
+#[test]
+fn debugging_filter_denies_ptrace_and_composes_with_namespace_creation() {
+    let mut log =
+        TestLog::new("debugging_filter_denies_ptrace_and_composes_with_namespace_creation");
+    let newuser = flag(libc::CLONE_NEWUSER);
+    let cases = |namespaces: [Option<Outcome>; 3]| {
+        [
+            (
+                "clone(CLONE_NEWUSER)",
+                Probe::Clone {
+                    flags: newuser | sigchld(),
+                },
+                namespaces[0],
+            ),
+            (
+                "clone3(CLONE_NEWUSER)",
+                Probe::Clone3 { flags: newuser },
+                namespaces[1],
+            ),
+            (
+                "clone(SIGCHLD), i.e. fork (allowed)",
+                Probe::Clone { flags: sigchld() },
+                None,
+            ),
+            (
+                "process_vm_readv(self)",
+                Probe::ProcessVmReadvSelf,
+                Some(libc::EPERM),
+            ),
+            (
+                "unshare(CLONE_NEWUSER)",
+                Probe::Unshare { flags: newuser },
+                namespaces[2],
+            ),
+            (
+                "ptrace(PTRACE_TRACEME)",
+                Probe::PtraceTraceme,
+                Some(libc::EPERM),
+            ),
+        ]
+    };
+    assert_outcomes_under(
+        &mut log,
+        Filter::Debugging,
+        ChildSetup::Plain,
+        &cases([None, None, None]),
+    );
+    assert_outcomes_under(
+        &mut log,
+        Filter::NamespaceCreationAndDebugging,
+        ChildSetup::Plain,
+        &cases([Some(libc::EPERM), Some(libc::ENOSYS), Some(libc::EPERM)]),
     );
 }
 

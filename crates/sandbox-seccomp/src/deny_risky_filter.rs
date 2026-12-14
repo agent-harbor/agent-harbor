@@ -101,6 +101,17 @@
 //! under `debug = true`, `mount`, `io_uring`, `keyctl`, the socket families,
 //! ...), which `containers` does not govern.
 //!
+//! ## The debugging denial
+//!
+//! A sandbox whose `debug` setting is off (`specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+//! §6, §19) denies the workload the deny-risky program's cross-process
+//! introspection calls ([`DEBUGGING_SYSCALLS`]: `ptrace`, `process_vm_readv`
+//! and `process_vm_writev`) with `EPERM`, and nothing else that program
+//! denies. A sandbox may deny namespace creation and debugging together; it
+//! installs one program holding both rule sets
+//! ([`build_workload_seccomp_program`] with [`WorkloadSyscallDenials`]), so
+//! neither denial depends on the order of two filters.
+//!
 //! Building this program never requires kernel privileges — `libseccomp`
 //! compiles it entirely in user space and we only *export* the bytes — so
 //! it is safe to construct in the supervisor before it forks the sandbox.
@@ -167,6 +178,12 @@ const DENIED_SYSCALLS: &[&str] = &[
     "nfsservctl",
     "personality",
 ];
+
+/// The cross-process introspection calls a sandbox without debugging
+/// denies with `EPERM`: attaching to or tracing another process, and reading
+/// or writing its memory. The deny-risky program denies them too
+/// ([`DENIED_SYSCALLS`]).
+pub const DEBUGGING_SYSCALLS: &[&str] = &["ptrace", "process_vm_readv", "process_vm_writev"];
 
 /// The syscalls that create or enter a namespace whatever their arguments,
 /// hard-denied with `EPERM` by both programs; `clone(2)` and `clone3(2)` are
@@ -316,11 +333,63 @@ pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
 /// other syscall keeps its default. Fails closed, as
 /// [`build_deny_risky_seccomp_program`] does.
 pub fn build_deny_namespace_creation_seccomp_program() -> Result<DenyRiskySeccompProgram> {
-    build_program(
-        "namespace-creation",
-        NAMESPACE_SYSCALLS,
-        add_namespace_rules,
-    )
+    build_workload_seccomp_program(WorkloadSyscallDenials {
+        namespace_creation: true,
+        debugging: false,
+    })
+}
+
+/// The denials a sandbox installs on its workload when the full deny-risky
+/// program is not used, each governed by one sandbox setting (see the module
+/// documentation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkloadSyscallDenials {
+    /// Deny the creation of namespaces (`containers = false`): the
+    /// deny-risky program's namespace rules.
+    pub namespace_creation: bool,
+    /// Deny cross-process introspection (`debug = false`):
+    /// [`DEBUGGING_SYSCALLS`].
+    pub debugging: bool,
+}
+
+impl WorkloadSyscallDenials {
+    /// Whether any denial is asked for: a program that denies nothing is
+    /// refused rather than installed.
+    pub fn any(self) -> bool {
+        self.namespace_creation || self.debugging
+    }
+}
+
+/// Build one default-allow program holding every denial `denials` asks for,
+/// on the deny-risky program's base. Fails closed, as
+/// [`build_deny_risky_seccomp_program`] does, and fails when `denials` asks
+/// for nothing (a program that denies nothing is not a sandbox).
+pub fn build_workload_seccomp_program(
+    denials: WorkloadSyscallDenials,
+) -> Result<DenyRiskySeccompProgram> {
+    /// No argument-conditioned rule: the debugging denial alone.
+    fn no_argument_rules(_ctx: scmp_filter_ctx) -> Result<usize> {
+        Ok(0)
+    }
+    let mut denied: Vec<&str> = Vec::new();
+    if denials.namespace_creation {
+        denied.extend_from_slice(NAMESPACE_SYSCALLS);
+    }
+    if denials.debugging {
+        denied.extend_from_slice(DEBUGGING_SYSCALLS);
+    }
+    let (label, argument_rules): (&str, fn(scmp_filter_ctx) -> Result<usize>) =
+        match (denials.namespace_creation, denials.debugging) {
+            (true, true) => ("namespace-creation and debugging", add_namespace_rules),
+            (true, false) => ("namespace-creation", add_namespace_rules),
+            (false, true) => ("debugging", no_argument_rules),
+            (false, false) => {
+                return Err(Error::FilterInstall(
+                    "a workload seccomp program was requested with no denial".into(),
+                ));
+            }
+        };
+    build_program(label, &denied, argument_rules)
 }
 
 /// Compile a default-allow program that denies each of `denied` with
@@ -672,6 +741,111 @@ mod tests {
             "{} instructions against the deny-risky program's {}",
             narrow.len(),
             full.len()
+        );
+    }
+
+    /// The debugging denial is the deny-risky program's introspection calls:
+    /// each resolves on this architecture and is denied by that program too.
+    /// Every combination that asks for a denial builds, the combined program
+    /// is larger than either alone, and asking for nothing is refused.
+    #[test]
+    fn workload_program_combines_the_denials_it_is_asked_for() {
+        for name in DEBUGGING_SYSCALLS {
+            assert!(DENIED_SYSCALLS.contains(name), "{name}");
+            let cname = std::ffi::CString::new(*name).unwrap();
+            let nr = unsafe { seccomp_syscall_resolve_name(cname.as_ptr()) };
+            assert_ne!(nr, __NR_SCMP_ERROR, "{name} should resolve on this arch");
+        }
+        let length = |namespace_creation, debugging| {
+            build_workload_seccomp_program(WorkloadSyscallDenials {
+                namespace_creation,
+                debugging,
+            })
+            .expect("workload program builds")
+            .instructions()
+            .expect("program reads back")
+            .len()
+        };
+        let (namespaces, debugging, both) =
+            (length(true, false), length(false, true), length(true, true));
+        assert!(
+            both > namespaces && both > debugging,
+            "{both} instructions for both against {namespaces} and {debugging}"
+        );
+        assert_eq!(
+            namespaces,
+            build_deny_namespace_creation_seccomp_program()
+                .expect("namespace-creation program builds")
+                .instructions()
+                .expect("program reads back")
+                .len()
+        );
+        assert!(!WorkloadSyscallDenials::default().any());
+        assert!(build_workload_seccomp_program(WorkloadSyscallDenials::default()).is_err());
+    }
+
+    /// The programs compared instruction for instruction. The
+    /// namespace-creation program is byte-identical to the one built before
+    /// the debugging denial existed (`build_program` over
+    /// [`NAMESPACE_SYSCALLS`] with [`add_namespace_rules`], what
+    /// [`build_deny_namespace_creation_seccomp_program`] called directly),
+    /// so `containers = false` alone installs exactly what it did. The
+    /// debugging program denies exactly `ptrace`, `process_vm_readv` and
+    /// `process_vm_writev` and has no argument rule: it equals a program
+    /// built from that literal list alone, so a name added to
+    /// [`DEBUGGING_SYSCALLS`] fails here as well as in review.
+    #[test]
+    fn workload_programs_match_their_rule_sets_instruction_for_instruction() {
+        fn no_argument_rules(_ctx: scmp_filter_ctx) -> Result<usize> {
+            Ok(0)
+        }
+        // `sock_filter` has no `PartialEq` without libc's `extra_traits`.
+        let words = |program: Result<DenyRiskySeccompProgram>| -> Vec<(u16, u8, u8, u32)> {
+            program
+                .expect("program builds")
+                .instructions()
+                .expect("program reads back")
+                .iter()
+                .map(|insn| (insn.code, insn.jt, insn.jf, insn.k))
+                .collect()
+        };
+        let before = words(build_program(
+            "namespace-creation",
+            NAMESPACE_SYSCALLS,
+            add_namespace_rules,
+        ));
+        assert_eq!(
+            words(build_deny_namespace_creation_seccomp_program()),
+            before
+        );
+        assert_eq!(
+            words(build_workload_seccomp_program(WorkloadSyscallDenials {
+                namespace_creation: true,
+                debugging: false,
+            })),
+            before
+        );
+        const EXPECTED_DEBUGGING: &[&str] = &["ptrace", "process_vm_readv", "process_vm_writev"];
+        assert_eq!(DEBUGGING_SYSCALLS, EXPECTED_DEBUGGING);
+        assert_eq!(
+            words(build_workload_seccomp_program(WorkloadSyscallDenials {
+                namespace_creation: false,
+                debugging: true,
+            })),
+            words(build_program(
+                "debugging",
+                EXPECTED_DEBUGGING,
+                no_argument_rules
+            ))
+        );
+        let mut both: Vec<&str> = NAMESPACE_SYSCALLS.to_vec();
+        both.extend_from_slice(EXPECTED_DEBUGGING);
+        assert_eq!(
+            words(build_workload_seccomp_program(WorkloadSyscallDenials {
+                namespace_creation: true,
+                debugging: true,
+            })),
+            words(build_program("both", &both, add_namespace_rules))
         );
     }
 

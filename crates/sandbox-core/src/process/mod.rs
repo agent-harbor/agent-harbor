@@ -145,6 +145,12 @@ struct LaunchOptions {
     /// The deny-risky filter already holds its rules, so it is not installed
     /// beside that one.
     deny_namespace_creation: bool,
+    /// Deny the workload cross-process introspection (`ptrace`,
+    /// `process_vm_*`) right before it execs (see
+    /// [`ProcessManager::with_debugging_denied`]). Installed in one program
+    /// with the namespace-creation rules when both are asked for; the
+    /// deny-risky filter already holds these rules too.
+    deny_debugging: bool,
     /// Put the first child in a new session (`setsid`): no controlling
     /// terminal for the workload (the `bwrap --new-session` TIOCSTI
     /// protection) and a process group the supervisor can signal as a whole.
@@ -211,8 +217,13 @@ struct LaunchOptions {
 enum SyscallFilter {
     /// See [`ProcessManager::with_risky_syscalls_denied`].
     DenyRisky,
-    /// See [`ProcessManager::with_namespace_creation_denied`].
-    NamespaceCreation,
+    /// The denials of [`ProcessManager::with_namespace_creation_denied`] and
+    /// [`ProcessManager::with_debugging_denied`] that are asked for, in one
+    /// program. At least one of the two is set.
+    Workload {
+        namespace_creation: bool,
+        debugging: bool,
+    },
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1534,6 +1545,26 @@ impl ProcessManager {
         self
     }
 
+    /// Deny the workload, and everything it starts, cross-process
+    /// introspection when `deny` is true: `ptrace`, `process_vm_readv` and
+    /// `process_vm_writev` fail with `EPERM`
+    /// (`sandbox_seccomp::DEBUGGING_SYSCALLS`), which is what a sandbox whose
+    /// `debug` setting is off denies
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §6, §19).
+    ///
+    /// The rules go in right before the workload's `execve`, as
+    /// [`Self::with_namespace_creation_denied`]'s do, and in the same
+    /// program when both are asked for
+    /// (`sandbox_seccomp::build_workload_seccomp_program`), so each denial
+    /// holds whatever the other's setting. The rest of what the deny-risky
+    /// filter denies keeps its default. The launch fails closed if the
+    /// program cannot be compiled or installed, including without
+    /// sandbox-core's `seccomp` feature.
+    pub fn with_debugging_denied(mut self, deny: bool) -> Self {
+        self.launch_options.deny_debugging = deny;
+        self
+    }
+
     /// Run in a new session and die with the supervisor. Used by the
     /// captured-execution API, which needs both for reliable teardown.
     pub(crate) fn with_supervised_lifecycle(mut self) -> Self {
@@ -1809,12 +1840,18 @@ impl ProcessManager {
             ));
         }
 
+        let (namespace_creation, debugging) = (
+            self.launch_options.deny_namespace_creation,
+            self.launch_options.deny_debugging,
+        );
         if self.launch_options.deny_risky_syscalls {
             prepared.syscall_filter = Some(Self::compile_syscall_filter(SyscallFilter::DenyRisky)?);
-        } else if self.launch_options.deny_namespace_creation {
-            prepared.syscall_filter = Some(Self::compile_syscall_filter(
-                SyscallFilter::NamespaceCreation,
-            )?);
+        } else if namespace_creation || debugging {
+            prepared.syscall_filter =
+                Some(Self::compile_syscall_filter(SyscallFilter::Workload {
+                    namespace_creation,
+                    debugging,
+                })?);
         }
 
         if self.launch_options.nested_cgroup.is_some() {
@@ -1934,9 +1971,15 @@ impl ProcessManager {
     fn compile_syscall_filter(filter: SyscallFilter) -> Result<Vec<nix::libc::sock_filter>> {
         match filter {
             SyscallFilter::DenyRisky => sandbox_seccomp::build_deny_risky_seccomp_program(),
-            SyscallFilter::NamespaceCreation => {
-                sandbox_seccomp::build_deny_namespace_creation_seccomp_program()
-            }
+            SyscallFilter::Workload {
+                namespace_creation,
+                debugging,
+            } => sandbox_seccomp::build_workload_seccomp_program(
+                sandbox_seccomp::WorkloadSyscallDenials {
+                    namespace_creation,
+                    debugging,
+                },
+            ),
         }
         .and_then(|program| program.instructions())
         .map_err(|e| {

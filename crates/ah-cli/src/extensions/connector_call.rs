@@ -256,8 +256,9 @@ async fn run_planned_call(
         true,
         plan.sandbox.allow_containers,
         plan.sandbox.allow_kvm,
-        false,
-        false,
+        // `debug`: a connector call has no spec of its own, so it keeps the
+        // `local` default, `true`, as its resource keys do below.
+        true,
         &mount_rw,
         &[],
         Some(run_dir),

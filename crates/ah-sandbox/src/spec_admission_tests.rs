@@ -65,7 +65,7 @@ fn with_row(kind: &str, row: MatrixRow) -> SandboxSpec {
         MatrixRow::Mode => doc["filesystem"]["access"] = json!("static"),
         MatrixRow::TmpfsSize => doc["filesystem"]["tmpfs_size"] = json!(1073741824u64),
         MatrixRow::Nesting => doc["nesting"]["vms"] = json!(false),
-        MatrixRow::Process => doc["process"]["debug"] = json!(false),
+        MatrixRow::Process => doc["process"]["mmap_exec"]["policy"] = json!("deny"),
         MatrixRow::Escape => doc["escape"] = json!("denied"),
         MatrixRow::NetworkAllowlist => {
             doc["network"] =
@@ -117,7 +117,7 @@ fn expected_field(row: MatrixRow) -> &'static str {
         MatrixRow::Mode => "filesystem.access",
         MatrixRow::TmpfsSize => "filesystem.tmpfs_size",
         MatrixRow::Nesting => "nesting.vms",
-        MatrixRow::Process => "process.debug",
+        MatrixRow::Process => "process.mmap_exec.policy",
         MatrixRow::Escape => "escape",
         MatrixRow::NetworkAllowlist | MatrixRow::NetworkBrokered => "network",
         MatrixRow::Limits => "limits.pids_max",
@@ -130,7 +130,7 @@ fn expected_field(row: MatrixRow) -> &'static str {
 /// Linux `local`'s still unmeasured `escape`) admits the field, a refused
 /// or gated (without a witness) cell refuses it naming the field, and
 /// nothing else is refused. [`with_row`]'s value of an until-enforced row
-/// (`vms = false`, `debug = false`) is one no launch path enforces,
+/// (`vms = false`, a `mmap_exec` policy of `deny`) is one no launch path enforces,
 /// so it is refused on Linux `local` whatever the launch path. Negative
 /// control per backend and launch path: its defaults are admitted, so a
 /// refusal is the row's field.
@@ -310,7 +310,7 @@ fn with_value(kind: &str, pointer: &str, value: &Value) -> Value {
 /// it is not enforced yet, and admits the default and each value the path
 /// enforces, carrying it into the lowering (SBP-M4, measured through `ah
 /// sandbox` and `ah agent start`). `vms` and the `mmap_exec` policy are read
-/// by no launcher; `debug = false` denies nothing; on both paths
+/// by no launcher; on both paths `debug = false` denies `ptrace`,
 /// `containers = false` denies namespace creation and `true` exposes the
 /// host's `/dev/fuse`, both paths size their private `/tmp` from
 /// `tmpfs_size` (`0`: none), and `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
@@ -340,7 +340,7 @@ fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
         ),
         ("/nesting/vms", json!(false), &[], "nesting.vms"),
         ("/nesting/kvm", json!(true), &[Sandbox, AgentStart], ""),
-        ("/process/debug", json!(false), &[], "process.debug"),
+        ("/process/debug", json!(false), &[Sandbox, AgentStart], ""),
         (
             "/process/mmap_exec",
             json!({ "policy": "deny", "allowlist": [] }),
@@ -408,12 +408,12 @@ fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
     }
     // The refusal names the value and the default.
     let refusal = admit_on_linux_host(
-        &parse(&with_value("local", "/process/debug", &json!(false))),
+        &parse(&with_value("local", "/nesting/vms", &json!(false))),
         &local_admission(Some(Sandbox)),
     )
-    .expect_err("debug = false");
+    .expect_err("vms = false");
     assert!(
-        refusal.reason.contains("process.debug = false")
+        refusal.reason.contains("nesting.vms = false")
             && refusal.reason.contains("only the default, true,"),
         "{refusal}"
     );

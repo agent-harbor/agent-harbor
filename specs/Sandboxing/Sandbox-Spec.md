@@ -188,20 +188,20 @@ and names the field. It never ignores the field. This is what makes "the same
 spec behaves the same on every command" hold across backends of differing
 capability.
 
-| Field                                        | Linux `local`                                       | macOS `local` | Windows `local` | `devcontainer` | `vm`    |
-| -------------------------------------------- | --------------------------------------------------- | ------------- | --------------- | -------------- | ------- |
-| `filesystem` path classes                    | ✓                                                   | ✓             | ✓               | refused        | refused |
-| `filesystem.host_view`                       | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
-| `filesystem.access` (`mode`)                 | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
-| `filesystem.tmpfs_size`                      | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
-| `network: Allowlist`                         | ✓ dns+nft                                           | ☐ measure     | ☐ measure       | refused        | refused |
-| `network: Brokered`                          | ✓ egress broker                                     | ☐ measure     | ☐ measure       | refused        | refused |
-| `nesting` (`containers`, `vms`, `kvm`)       | refused: `vms` off ¹                                | ☐ measure     | ☐ measure       | refused        | refused |
-| `process` (`debug`, `mmap_exec`)             | refused: `debug` off, any `mmap_exec` restriction ¹ | ☐ measure     | ☐ measure       | refused        | refused |
-| `escape`                                     | admitted, either value ¹                            | ☐ measure     | ☐ measure       | refused        | refused |
-| `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2                                        | ☐ measure     | ✓ Job Objects   | refused        | refused |
-| `limits.io_max`                              | refused                                             | ☐ measure     | ☐ measure       | refused        | refused |
-| `confinement`                                | ✓ (gated)                                           | refused       | refused         | refused        | refused |
+| Field                                        | Linux `local`                          | macOS `local` | Windows `local` | `devcontainer` | `vm`    |
+| -------------------------------------------- | -------------------------------------- | ------------- | --------------- | -------------- | ------- |
+| `filesystem` path classes                    | ✓                                      | ✓             | ✓               | refused        | refused |
+| `filesystem.host_view`                       | ✓                                      | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.access` (`mode`)                 | ✓                                      | ☐ measure     | ☐ measure       | refused        | refused |
+| `filesystem.tmpfs_size`                      | ✓                                      | ☐ measure     | ☐ measure       | refused        | refused |
+| `network: Allowlist`                         | ✓ dns+nft                              | ☐ measure     | ☐ measure       | refused        | refused |
+| `network: Brokered`                          | ✓ egress broker                        | ☐ measure     | ☐ measure       | refused        | refused |
+| `nesting` (`containers`, `vms`, `kvm`)       | refused: `vms` off ¹                   | ☐ measure     | ☐ measure       | refused        | refused |
+| `process` (`debug`, `mmap_exec`)             | refused: any `mmap_exec` restriction ¹ | ☐ measure     | ☐ measure       | refused        | refused |
+| `escape`                                     | admitted, either value ¹               | ☐ measure     | ☐ measure       | refused        | refused |
+| `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2                           | ☐ measure     | ✓ Job Objects   | refused        | refused |
+| `limits.io_max`                              | refused                                | ☐ measure     | ☐ measure       | refused        | refused |
+| `confinement`                                | ✓ (gated)                              | refused       | refused         | refused        | refused |
 
 ¹ The Linux `local` launch paths, below.
 
@@ -239,7 +239,7 @@ is admitted on that path.
 | `nesting.containers`    | ✓ both values                                      | ✓ both values    |
 | `nesting.vms`           | refused: `false`                                   | refused: `false` |
 | `nesting.kvm`           | `true` admitted                                    | `true` admitted  |
-| `process.debug`         | refused: `false`                                   | refused: `false` |
+| `process.debug`         | ✓ both values                                      | ✓ both values    |
 | `process.mmap_exec`     | refused: a policy other than `allow`, an allowlist | the same         |
 | `escape`                | both values admitted; no launcher reads it         | the same         |
 
@@ -252,6 +252,11 @@ user namespaces as on the host. With `containers = false` both paths hide
 any namespace: `unshare -U` fails, and a raw `unshare` or `clone` with a
 `CLONE_NEW*` flag fails with `EPERM`
 ([Local-Sandboxing-on-Linux § 9](Local-Sandboxing-on-Linux.md#9-nested-virtualization-optional-capability)).
+With `debug = true`, the default, the workload may trace and inspect its own
+processes. With `debug = false` both paths deny the workload, and everything
+it starts, `ptrace`, `process_vm_readv` and `process_vm_writev`, which fail
+with `EPERM` ([Local-Sandboxing-on-Linux § 19](Local-Sandboxing-on-Linux.md#19-debugging-mechanics)).
+The two settings' denials apply together when both are off.
 
 `escape` is the one field Linux `local` admits whatever its value, although
 no launcher reads it. Neither launch path has an escape hatch, so `allowed`
@@ -459,8 +464,9 @@ Windows admission is SBP-M5 and SBP-M6.
 - `ah_sandbox_refuses_each_unenforced_value_before_launching`,
   `ah_agent_start_refuses_each_unenforced_value_before_launching`,
   `ah_sandbox_enforces_tmpfs_size`, `ah_agent_start_enforces_tmpfs_size`,
-  `ah_agent_start_exposes_dev_fuse_with_containers` and
-  `containers_false_denies_user_namespaces_on_both_paths`
+  `ah_agent_start_exposes_dev_fuse_with_containers`,
+  `containers_false_denies_user_namespaces_on_both_paths` and
+  `debug_false_denies_ptrace_on_both_paths`
   ([`sandbox_unenforced_refusals_linux.rs`](../../crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs)):
   through the real `ah` binary, each refused value, from a flag, an
   `AH_SANDBOX_*` variable or the configuration, exits `2` with
@@ -475,7 +481,11 @@ Windows admission is SBP-M5 and SBP-M6.
   with `containers = false` (a flag or the configuration) neither path's
   workload creates a user namespace (`unshare -U`, a raw `clone` and
   `unshare` with `CLONE_NEWUSER` fail with `EPERM`) while `ptrace` still
-  works, and with `containers = true` and on the host it creates one.
+  works, and with `containers = true` and on the host it creates one; with
+  `debug = false` (a flag, `AH_SANDBOX_DEBUG` or the configuration) neither
+  path's workload can `ptrace` or `process_vm_readv` its own child (`EPERM`),
+  which it can with `debug = true`, with nothing set and on the host, and
+  with both settings off both denials hold.
 
 ## Workspace write boundary
 

@@ -441,13 +441,14 @@ fails with `EROFS`, and passes after.
   - Host `yama` setting respected (e.g., `ptrace_scope=1`); `PR_SET_PTRACER` used as needed.
 
   - Option to disable debugging globally (`--no-debug`) or per session.
-    No Linux launch path denies `ptrace`, so `debug = false`
-    (`--debug no`) is refused before launch with exit code `2`
-    (`sandbox_field_not_enforced`), naming `process.debug`, rather than
+    `debug = false` (`--debug no`) denies the workload, and everything it
+    starts, `ptrace` and `process_vm_*` on both Linux launch paths
+    (`ah sandbox` and `ah agent start`; §19).
+    A `mmap-exec` policy other than `allow`, or an allowlist, which no Linux
+    launcher reads (`process.mmap_exec`), is refused before launch with exit
+    code `2` (`sandbox_field_not_enforced`), naming the field, rather than
     accepted and ignored
     ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
-    So is a `mmap-exec` policy other than `allow`, or an allowlist, which no
-    Linux launcher reads (`process.mmap_exec`).
 
 - Prevent tracing/inspection of the supervisor/helper (they run outside and are non‑dumpable).
 
@@ -534,6 +535,8 @@ fails with `EROFS`, and passes after.
 
   - **Namespace‑creation program.** A sandbox with `containers = false` (§9) built by `ah sandbox` or `ah agent start` installs [`build_deny_namespace_creation_seccomp_program`](../../crates/sandbox-seccomp/src/deny_risky_filter.rs): the deny‑risky program's namespace rules alone (`unshare` and `setns` with `EPERM`, `clone` with a `CLONE_NEW*` flag with `EPERM`, every `clone3` with `ENOSYS`), on the same default‑allow, native‑architecture base, at the same point of the launch (`ProcessManager::with_namespace_creation_denied`). A launch that cannot compile or install it fails rather than running without it.
 
+  - **Debugging denial.** A sandbox with `debug = false` (§19) built by `ah sandbox` or `ah agent start` denies the workload the deny‑risky program's cross‑process introspection calls alone (`ptrace`, `process_vm_readv` and `process_vm_writev` with `EPERM`; `DEBUGGING_SYSCALLS`), on the same base and at the same point of the launch (`ProcessManager::with_debugging_denied`). With `containers = false` too, one program holds both rule sets ([`build_workload_seccomp_program`](../../crates/sandbox-seccomp/src/deny_risky_filter.rs)), so each denial holds whatever the other's setting. It fails closed in the same way.
+
 - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
 
 - **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user).
@@ -595,10 +598,11 @@ fails with `EROFS`, and passes after.
 
 - **Refused toggles.** A value no Linux launch path enforces is refused
   before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
-  field and the value, never ignored: `--debug no`, `--allow-containers no`,
-  `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
-  `--mmap-exec-allow` on every launch path. Both `ah sandbox` and
-  `ah agent start` apply `--tmpfs-size`. The same values are refused from
+  field and the value, never ignored: `--allow-vms no`, a
+  `--mmap-exec-policy` other than `allow` and `--mmap-exec-allow` on every
+  launch path. Both `ah sandbox` and
+  `ah agent start` apply `--tmpfs-size` and both values of
+  `--allow-containers` and of `--debug`. The same values are refused from
   `AH_SANDBOX_*` variables, configuration keys and profiles
   ([CLI/sandbox.md](../CLI/sandbox.md),
   [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
@@ -742,10 +746,10 @@ fails with `EROFS`, and passes after.
 
 - **Yama**: keep `ptrace_scope=1`; when attaching to non‑children, require the tracee to set `PR_SET_PTRACER`.
 
-- **Seccomp toggles**:
-  - Normal: deny `ptrace`, `process_vm_*`.
+- **Seccomp toggles** (`debug`, `--debug`):
+  - `debug = false`: the workload's seccomp program denies `ptrace`, `process_vm_readv` and `process_vm_writev` with `EPERM` (§10, "Debugging denial"), on both `ah sandbox` and `ah agent start`. `/proc/<pid>/mem` of a process the workload may trace stays readable: the kernel grants it by the same access check as `ptrace`, but through `open(2)` of a path, which a seccomp program cannot tell from another open.
 
-  - Debug mode: allow `ptrace` (and optionally `process_vm_*`) for the session; keep other risky syscalls denied.
+  - `debug = true` (the default): `ptrace` and `process_vm_*` are allowed for the session; the other risky syscalls the launch denies stay denied.
 
 - **Supervisor/launcher**: outside the sandbox and **non‑dumpable** to prevent attachment.
 

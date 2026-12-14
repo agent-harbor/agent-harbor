@@ -191,3 +191,53 @@
     (notes that =ah sandbox= in static mode installs no filter).
   - [[file:../milestones/2026-09-29-Sandbox-Profiles.milestones.org][Sandbox Profiles milestones]],
     SBP-M4 (Linux =local= admission and its measurement).
+
+* Notes
+
+** 2026-12-12: =debug = false= is enforced; the dynamic mode and =/proc/<pid>/mem= remain
+
+   Resolved: =--debug no= / =debug = false= now denies the workload, and
+   everything it starts, =ptrace=, =process_vm_readv= and
+   =process_vm_writev= (=EPERM=) on =ah sandbox= and =ah agent start=.
+   =create_sandbox= calls sandbox-core's =Sandbox::with_debugging_denied=,
+   which installs those rules right before the workload's =execve=, in one
+   seccomp program with the namespace-creation rules when =containers= is
+   off too (=sandbox_seccomp::build_workload_seccomp_program=). =ah agent
+   start= takes the value from its lowered =[sandbox]= settings, no longer
+   from =--seccomp-debug=. The dead =#[cfg(feature = "seccomp")]= block and
+   its three =#[allow(unexpected_cfgs)]= are removed. Linux =local= admits
+   both values of =process.debug= on both launch paths. Measured by
+   =debug_false_denies_ptrace_on_both_paths=
+   (=crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs=).
+
+   Still open:
+
+   - The dynamic mode installs no seccomp file-access gating, and wiring the
+     block would not have changed that. =Sandbox::with_seccomp= stores a
+     =SeccompManager= that only =Sandbox::start= consults, and no =ah-cli=
+     launch path calls =start= (they call =exec_process*=, which build the
+     process manager without it). =SeccompManager::install_filters= would
+     also load the notify filter into the calling process, with no listener
+     for it, and its errors are swallowed. Gating a workload needs the
+     filter installed in the workload before =execve= with
+     =SECCOMP_FILTER_FLAG_NEW_LISTENER=, the listener descriptor handed back
+     to the launcher, and a supervisor that answers the notifications
+     (=sbx-helper= has the same TODO: nothing reads its supervisor channel).
+     specs/CLI/sandbox.md still says =--mode dynamic= enables seccomp-based
+     file access gating (=--seccomp=).
+   - =ah agent start --seccomp= and =--seccomp-debug= are accepted and have
+     no effect (their help and specs/CLI/sandbox.md say so); =--seccomp yes=
+     asks for a filter it does not get.
+   - =/proc/<pid>/mem= of a process the workload may trace stays readable
+     under =debug = false=: the kernel checks the same ptrace access, but the
+     workload reaches it through =open(2)= of a path, which a seccomp
+     program cannot tell from another open. specs/CLI/sandbox.md (=--debug=)
+     and Local-Sandboxing-on-Linux §19 state this, but specs/Configuration.md
+     (the =[sandbox]= notes, "=debug= defaults to =false=") gives reading
+     =/proc/<pid>/mem= as one of the things =debug = false= prevents. With
+     Yama =ptrace_scope=1= the workload can read the memory of its own
+     descendants this way; with =ptrace_scope=0=, of any process in its
+     sandbox. Closing it needs a mechanism that sees the path, such as a
+     BPF LSM hook or a user-notify supervisor on =open=; the same note says
+     =debug= defaults to =false=, while the built-in =local= profile's
+     default is =true=.

@@ -99,6 +99,8 @@ pub struct Sandbox {
     nested_sandboxes: bool,
     /// See [`Sandbox::with_namespace_creation_denied`].
     deny_namespace_creation: bool,
+    /// See [`Sandbox::with_debugging_denied`].
+    deny_debugging: bool,
 }
 
 impl Default for Sandbox {
@@ -166,6 +168,7 @@ impl Sandbox {
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
+            deny_debugging: false,
         }
     }
 
@@ -207,6 +210,7 @@ impl Sandbox {
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
             deny_namespace_creation: false,
+            deny_debugging: false,
         }
     }
 
@@ -281,6 +285,15 @@ impl Sandbox {
     /// namespace.
     pub fn with_namespace_creation_denied(mut self, deny: bool) -> Self {
         self.deny_namespace_creation = deny;
+        self
+    }
+
+    /// Deny the workload `ptrace` and the cross-process memory calls when
+    /// `deny` is true: the sandbox of a launch whose `debug` setting is off
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §6, §19). See
+    /// [`process::ProcessManager::with_debugging_denied`].
+    pub fn with_debugging_denied(mut self, deny: bool) -> Self {
+        self.deny_debugging = deny;
         self
     }
 
@@ -651,7 +664,8 @@ impl Sandbox {
             .with_namespace_config(self.namespace_config.clone())
             .with_environment_policy(self.process_environment_policy)
             .with_mount_namespace_scope(self.mount_namespace_scope)
-            .with_namespace_creation_denied(self.deny_namespace_creation);
+            .with_namespace_creation_denied(self.deny_namespace_creation)
+            .with_debugging_denied(self.deny_debugging);
         if self.launcher_lifecycle {
             process_manager = process_manager.with_launcher_lifecycle();
         } else if self.die_with_launcher {

@@ -421,14 +421,17 @@ impl Unenforced {
 /// | ---------------------- | ---------------------------- | -------------------------------- |
 /// | `nesting.vms`          | every value                  | every value                      |
 /// | `nesting.kvm`          | `false`                      | `false`                          |
-/// | `process.debug`        | `false`                      | `false`                          |
 /// | `process.mmap_exec`    | a policy other than `allow`, any allowlist | the same           |
 ///
 /// `nesting.containers` is enforced on both paths, so neither value is in
 /// the table: `containers_false_denies_user_namespaces_on_both_paths`
 /// (`crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs`) observes
 /// `unshare -U` failing inside either path's sandbox under `false` and
-/// succeeding under `true` and on the host.
+/// succeeding under `true` and on the host. So is `process.debug`:
+/// `debug_false_denies_ptrace_on_both_paths` (same file) observes `ptrace`
+/// and `process_vm_readv` of the workload's own child failing with `EPERM`
+/// inside either path's sandbox under `false` and succeeding under `true`
+/// and on the host.
 ///
 /// A default that is itself in the table (`kvm = false`, `vms = true`)
 /// cannot be refused: it is what a spec that sets nothing holds. Both paths
@@ -467,16 +470,12 @@ fn linux_local_unenforced(
             }
         }
         MatrixRow::Process => {
+            // `debug` is enforced either way on both paths: `false` denies
+            // the workload `ptrace` and `process_vm_*` (sandbox-core's
+            // debugging seccomp rules), `true` installs nothing for it.
             let (process, default) = (&spec.process, &defaults.process);
             let (policy, default_policy) = (process.mmap_exec.policy, default.mmap_exec.policy);
-            if process.debug != default.debug && !process.debug {
-                Some(Unenforced::new(
-                    "process.debug",
-                    process.debug.to_string(),
-                    default.debug.to_string(),
-                    "no seccomp filter denies ptrace in the Linux local launch paths",
-                ))
-            } else if policy != default_policy && policy != MmapExecPolicy::Allow {
+            if policy != default_policy && policy != MmapExecPolicy::Allow {
                 Some(Unenforced::new(
                     "process.mmap_exec.policy",
                     policy.as_str().to_string(),

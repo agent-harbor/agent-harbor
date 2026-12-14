@@ -1793,8 +1793,6 @@ impl SandboxRunArgs {
         #[allow(unused_variables)]
         let debug_enabled = effective_config.effective_debug();
         #[allow(unused_variables)]
-        let seccomp = effective_config.mode == Some(SandboxMode::Dynamic);
-        #[allow(unused_variables)]
         let mount_rw: Vec<PathBuf> = effective_config
             .rw_paths
             .iter()
@@ -1848,7 +1846,6 @@ impl SandboxRunArgs {
         let _ = (
             &allow_containers,
             &allow_kvm,
-            &seccomp,
             &debug_enabled,
             &mount_rw,
             &overlay,
@@ -2392,7 +2389,6 @@ impl SandboxRunArgs {
                 allow_network = allow_network,
                 allow_containers = allow_containers,
                 allow_kvm = allow_kvm,
-                seccomp = seccomp,
                 debug_enabled = debug_enabled,
                 mount_rw = ?mount_rw,
                 overlay = ?overlay,
@@ -2455,8 +2451,7 @@ impl SandboxRunArgs {
                 allow_network,
                 allow_containers,
                 allow_kvm,
-                seccomp,
-                seccomp_debug: debug_enabled,
+                debug: debug_enabled,
                 mount_rw: &mount_rw,
                 overlay: &overlay,
                 working_dir: Some(sandbox_working_dir.as_path()),
@@ -5210,8 +5205,9 @@ pub struct SandboxArgs<'a> {
     pub allow_network: bool,
     pub allow_containers: bool,
     pub allow_kvm: bool,
-    pub seccomp: bool,
-    pub seccomp_debug: bool,
+    /// The spec's `process.debug`: `false` denies the workload `ptrace` and
+    /// the cross-process memory calls ([`create_sandbox`]).
+    pub debug: bool,
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
     /// The process cwd, bound writable; `mount_rw` also binds the workspace.
@@ -5502,7 +5498,6 @@ fn drain_handoff_env(
 
 // New API with single config struct to reduce argument count
 #[cfg(target_os = "linux")]
-#[allow(unexpected_cfgs)] // seccomp feature may not be defined in all configurations
 pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     use sandbox_core::NamespaceConfig;
 
@@ -5558,10 +5553,6 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     let mut sandbox = sandbox_core::Sandbox::with_namespace_config(namespace_config);
 
-    #[allow(unexpected_cfgs)]
-    #[cfg(not(feature = "seccomp"))]
-    let _ = (args.seccomp, args.seccomp_debug);
-
     sandbox = sandbox.with_cgroups(args.cgroup);
     if args.allow_nested_sandbox {
         sandbox = sandbox.allowing_nested_sandboxes();
@@ -5582,21 +5573,6 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         sandbox = sandbox.with_network(net_config);
     }
 
-    #[allow(unexpected_cfgs)]
-    #[cfg(feature = "seccomp")]
-    if args.seccomp {
-        let root_dir = working_dir
-            .map(|dir| dir.to_path_buf())
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-
-        let seccomp_config = sandbox_seccomp::SeccompConfig {
-            debug_mode: args.seccomp_debug,
-            supervisor_tx: None,
-            root_dir,
-        };
-        sandbox = sandbox.with_seccomp(seccomp_config);
-    }
-
     // `containers = false` denies the user namespace a rootless container
     // runtime starts with (Local-Sandboxing-on-Linux §9), on every launch
     // path built here. The mechanism is sandbox-core's namespace-creation
@@ -5612,6 +5588,20 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     // `containers = true` nothing is installed and a rootless runtime
     // creates its user namespace as on the host (§23).
     sandbox = sandbox.with_namespace_creation_denied(!args.allow_containers);
+
+    // `debug = false` denies the workload, and everything it starts,
+    // `ptrace`, `process_vm_readv` and `process_vm_writev` (EPERM), on every
+    // launch path built here (Local-Sandboxing-on-Linux §6, §19). The rules
+    // go in right before the workload's `execve`, in the same seccomp
+    // program as the namespace-creation rules when `containers` is off too,
+    // so each holds whatever the other's setting. `debug = true`, the
+    // default, installs nothing for it, so debuggers inside the sandbox work.
+    //
+    // This builder installs no seccomp file-access gating: sandbox-core's
+    // `Sandbox::with_seccomp` supervisor is consulted only by
+    // `Sandbox::start`, which no launch path here calls, so the dynamic mode
+    // is the writable-where-DAC-allows posture alone (§5.4.1).
+    sandbox = sandbox.with_debugging_denied(!args.debug);
 
     if args.allow_containers || args.allow_kvm {
         if args.allow_containers && args.allow_kvm {
@@ -5718,8 +5708,10 @@ pub fn create_sandbox_from_args(
         allow_network,
         allow_containers,
         allow_kvm,
-        seccomp,
-        seccomp_debug,
+        // A seccomp filter without its debug mode denied `ptrace`: that is
+        // `debug = false`. File-access gating has no equivalent here (see
+        // `create_sandbox`).
+        !seccomp || seccomp_debug,
         mount_rw,
         overlay,
         working_dir,
@@ -5785,8 +5777,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     allow_network: bool,
     allow_containers: bool,
     allow_kvm: bool,
-    seccomp: bool,
-    seccomp_debug: bool,
+    debug: bool,
     mount_rw: &[PathBuf],
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
@@ -5804,8 +5795,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         allow_network,
         allow_containers,
         allow_kvm,
-        seccomp,
-        seccomp_debug,
+        debug,
         mount_rw,
         overlay,
         working_dir,
@@ -12229,8 +12219,7 @@ exit 0"#;
             allow_network: false,
             allow_containers: false,
             allow_kvm: false,
-            seccomp: false,
-            seccomp_debug: false,
+            debug: true,
             mount_rw: &[],
             overlay: &[],
             working_dir: Some(&workspace),
@@ -12255,8 +12244,7 @@ exit 0"#;
             false,
             false,
             false,
-            false,
-            false,
+            true,
             &[],
             &[],
             Some(&workspace),
@@ -12300,8 +12288,7 @@ exit 0"#;
             false,
             false,
             false,
-            false,
-            false,
+            true,
             &[],
             &[],
             Some(&workspace),
