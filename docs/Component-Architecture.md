@@ -1986,11 +1986,7 @@ The `ProviderRegistry::with_defaults()` (same file) registers all
 four; `detect(LoginSelector)` returns the matches for an origin
 and `get(id)` looks up by stable id. Each adapter also maps
 browser-driver `DriverEvent`s into `ProviderEvent { Stage |
-Stream | Result }` via `decode_provider_event`. Per-cloud status
-docs at
-[`milestones/Cloud-Providers/`](../milestones/Cloud-Providers/)
-(one `.status.md` per adapter); the broader story is
-[`Cloud-Automation.status.md`](archive/milestone-status/Cloud-Automation.md).
+Stream | Result }` via `decode_provider_event`. The [Cloud Sessions plan](../milestones/2026-11-19-Cloud-Sessions.milestones.org) tracks current work. The archive retains the [provider records](archive/milestone-status/Cloud-Providers/) and the [cloud automation record](archive/milestone-status/Cloud-Automation.md).
 
 ## 4.35 `EditorHost` (IDE E2E harness plug-in)
 

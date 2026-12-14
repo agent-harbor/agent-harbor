@@ -716,4 +716,4 @@ ignoreDefaultArgs: ['--enable-automation'],
 - [Kimi Official Site (Chinese)](https://kimi.moonshot.cn)
 - [Kimi Official Site (English)](https://kimi.ai)
 - [Moonshot AI](https://www.moonshot.cn)
-- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md)
+- [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)

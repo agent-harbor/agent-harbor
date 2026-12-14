@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Add and verify the tracked milestone format check and retire the obsolete migration helper.
+  :next_steps: Manager review and registered-branch landing.
   :last_updated: 2026-12-14
   :current_milestone: MILEORG-M2
   :manager: @milestone-org-mgr
@@ -15,6 +15,8 @@
   :initiative_goals: Establish one active tracker per scope and prevent Markdown trackers from returning to the milestone directory.
   :related_specs: [[file:../ah-lib/specs/Milestones-Files.md::### Authoritative requirements][Milestone file requirements MILEORG-AREQ1 and MILEORG-AREQ2]]
   :END:
+
+  [[file:../docs/archive/milestone-status/README.md][Migration inventory and archived evidence]]
 
 ** Executor table
    | Milestone  | Executor                                         | Workspace                    | Depends on |
@@ -46,19 +48,19 @@
 
 ** MILEORG-M2: Enforce the milestone tracker format
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: MILEORG-M1
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Implement the repository check covering MILEORG-AREQ2 through the normal change gates.
-    - [ ] Retire the obsolete status migration helper and stale instructions to create Markdown trackers.
+    - [X] Implement the repository check covering MILEORG-AREQ2 through the normal change gates.
+    - [X] Retire the obsolete status migration helper and stale instructions to create Markdown trackers.
 
 *** Verification
     - test_name: milestone_tracker_format_rejects_legacy_paths
       description: Exercise the production check in a temporary Git repository. It rejects a staged Markdown tracker at the root and in a nested milestone directory, reports the path, and accepts an Org plan and archival Markdown.
-      status: pending
+      status: passing
     - test_name: milestone_tracker_format_passes_the_migrated_repository
       description: Run the production check against the migrated checkout, and verify that the hook invokes it for a synthetic forbidden change.
-      status: pending
+      status: passing
