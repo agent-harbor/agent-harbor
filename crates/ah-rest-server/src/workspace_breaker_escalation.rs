@@ -693,6 +693,7 @@ async fn workspace_escalation(
         department: None,
         campaign: None,
         workspace_uid: Some(row.workspace_uid.clone()),
+        manager_own_user: None,
     };
     let caps = Box::pin(crate::spend_dispatch::scope_caps(state, &target, &[]))
         .await

@@ -91,6 +91,10 @@ pub(crate) struct DispatchTarget {
     /// Workspace-Template circuit breaker it is weighed against
     /// ([`crate::workspace_breaker`]); `None` for work of no workspace.
     pub(crate) workspace_uid: Option<String>,
+    /// The user whose Manager's own budget the work is charged to: a
+    /// Manager turn that evaluates no session (`specs/Spend-Circuit-Breakers.md`
+    /// § "The Manager's own budget"); `None` for all other work.
+    pub(crate) manager_own_user: Option<String>,
 }
 
 /// The target of work dispatched into `task_id`.
@@ -145,6 +149,7 @@ async fn target_of(
         department,
         campaign: Some(task_id.to_string()),
         workspace_uid,
+        manager_own_user: None,
     })
 }
 
@@ -225,6 +230,7 @@ pub(crate) async fn session_target(
                 department: None,
                 campaign: None,
                 workspace_uid,
+                manager_own_user: None,
             })
         }
     }
@@ -397,12 +403,18 @@ fn push_limit(
 /// Caps keyed by a department's team slug or a role's id.
 type CapsByKey = BTreeMap<String, SpendCeilings>;
 
-/// The caps one layer document declares for departments and roles.
+/// The caps one layer document declares for departments, roles and the
+/// Manager's own budget.
 ///
-/// Returns `(departments, roles)`, each keyed by the department's team slug
-/// or the role's id. A malformed section is an error, never an absent cap.
-fn scope_caps_of(document: &serde_json::Value) -> Result<(CapsByKey, CapsByKey), String> {
+/// Returns `(departments, roles, manager_own)`: the first two keyed by the
+/// department's team slug or the role's id, the last the layer's
+/// `[spend.manager_own]`, if it has one. A malformed section is an error,
+/// never an absent cap.
+fn scope_caps_of(
+    document: &serde_json::Value,
+) -> Result<(CapsByKey, CapsByKey, Option<SpendCeilings>), String> {
     let mut departments = BTreeMap::new();
+    let mut manager_own = None;
     if let Some(spend) = document.get("spend") {
         let policy: SpendPolicyConfig =
             serde_json::from_value(spend.clone()).map_err(|error| format!("[spend]: {error}"))?;
@@ -411,6 +423,10 @@ fn scope_caps_of(document: &serde_json::Value) -> Result<(CapsByKey, CapsByKey),
                 .ceilings()
                 .map_err(|error| format!("[spend.departments.{team}]: {error}"))?;
             departments.insert(team.clone(), ceilings);
+        }
+        if let Some(own) = &policy.manager_own {
+            manager_own =
+                Some(own.ceilings().map_err(|error| format!("[spend.manager_own]: {error}"))?);
         }
     }
     let mut roles = BTreeMap::new();
@@ -426,7 +442,52 @@ fn scope_caps_of(document: &serde_json::Value) -> Result<(CapsByKey, CapsByKey),
             }
         }
     }
-    Ok((departments, roles))
+    Ok((departments, roles, manager_own))
+}
+
+/// The limits of `user`'s Manager's own budget: each calendar window's cap,
+/// the tightest any layer of `layers` sets, and where no layer sets a USD
+/// cap for the day or the month, the spec's default ($5.00 a day, $50.00 a
+/// month; `specs/Spend-Circuit-Breakers.md` § "The Manager's own budget",
+/// item 3). Its warning threshold is the tightest `soft_warn_percent` a layer
+/// sets, else the organization's; its hard threshold the organization's.
+fn manager_own_limits(
+    user: &str,
+    layers: &[SpendCeilings],
+    soft_org: u8,
+    hard_org: u8,
+) -> Vec<SpendLimit> {
+    use ah_config_types::spend::{
+        MANAGER_OWN_DEFAULT_DAILY_USD, MANAGER_OWN_DEFAULT_MONTHLY_USD, usd_to_microdollars,
+    };
+    let declared: Vec<&SpendCeilings> = layers.iter().collect();
+    let soft = merged_percent(declared.iter().map(|c| c.soft_warn_percent))
+        .unwrap_or(soft_org)
+        .min(hard_org);
+    let default_usd = |window: SpendWindowKind| match window {
+        SpendWindowKind::Daily => {
+            usd_to_microdollars("daily_usd", MANAGER_OWN_DEFAULT_DAILY_USD).ok()
+        }
+        SpendWindowKind::Monthly => {
+            usd_to_microdollars("monthly_usd", MANAGER_OWN_DEFAULT_MONTHLY_USD).ok()
+        }
+        _ => None,
+    };
+    let mut limits = Vec::new();
+    for window in CALENDAR_WINDOWS {
+        let mut cap = merged_window(&declared, window);
+        if cap.usd_microdollars.is_none() {
+            cap.usd_microdollars = default_usd(window);
+        }
+        push_limit(
+            &mut limits,
+            (SpendScopeKind::ManagerOwn, user),
+            window,
+            cap,
+            (soft, hard_org),
+        );
+    }
+    limits
 }
 
 /// The caps one scope declares across the layers, and its thresholds: the
@@ -481,13 +542,15 @@ pub(crate) async fn scope_caps(
     let mut policies: Vec<SpendLayerPolicy> = Vec::new();
     let mut department_layers: Vec<BTreeMap<String, SpendCeilings>> = Vec::new();
     let mut role_layers: Vec<BTreeMap<String, SpendCeilings>> = Vec::new();
+    let mut manager_own_layers: Vec<SpendCeilings> = Vec::new();
     for (layer, document) in &documents {
         if let Some(policy) = budget::spend_layer_from_document(*layer, document).map_err(fail)? {
             policies.push(policy);
         }
-        let (departments, roles) = scope_caps_of(document).map_err(fail)?;
+        let (departments, roles, manager_own) = scope_caps_of(document).map_err(fail)?;
         department_layers.push(departments);
         role_layers.push(roles);
+        manager_own_layers.extend(manager_own);
     }
 
     let resolved = resolve_spend_policy(&policies);
@@ -568,6 +631,16 @@ pub(crate) async fn scope_caps(
                 thresholds,
             ),
         );
+    }
+
+    // A Manager turn that evaluates no session: its user's own budget.
+    if let Some(user) = &target.manager_own_user {
+        limits.extend(manager_own_limits(
+            user,
+            &manager_own_layers,
+            soft_org,
+            hard_org,
+        ));
     }
 
     let policy = SpendEnforcerPolicy {
@@ -1363,6 +1436,88 @@ impl ah_manager_agent::spend::DispatchAdmitter for ManagerTurnAdmitter {
     }
 }
 
+/// The gate for a Manager turn that evaluates no session, such as one
+/// answering a feedback request with no session under its task creator's
+/// default auto-answer set (`specs/Spend-Circuit-Breakers.md` § "The
+/// Manager's own budget"). The turn is charged to the Manager's own budget of
+/// `user`, separate from every campaign. It is weighed against that budget,
+/// the organization's calendar caps and the `manager` role's, under the
+/// organization's admission lock, as "A Manager turn" is (§ "Boundary 2",
+/// item 1). Fail-closed: a ledger or policy it cannot read is an error, and
+/// the evaluation does not decide.
+// Only its tests use it until the evaluation scheduler admits a sessionless
+// Manager turn through it (B2c S4), which removes this allowance.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct ManagerOwnTurnAdmitter {
+    state: AppState,
+    tenant: TenantContext,
+    user: String,
+}
+
+// Only its tests use it until the evaluation scheduler admits a sessionless
+// Manager turn through it (B2c S4), which removes this allowance.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ManagerOwnTurnAdmitter {
+    /// The gate for Manager turns charged to `user`'s own budget in `tenant`.
+    pub(crate) fn new(state: AppState, tenant: TenantContext, user: String) -> Self {
+        Self {
+            state,
+            tenant,
+            user,
+        }
+    }
+
+    /// The scopes the turn falls under: the organization, the user's own
+    /// budget, and no campaign, department or workspace.
+    fn target(&self) -> DispatchTarget {
+        DispatchTarget {
+            org_id: self.tenant.org_id().as_str().to_string(),
+            team_id: None,
+            department: None,
+            campaign: None,
+            workspace_uid: None,
+            manager_own_user: Some(self.user.clone()),
+        }
+    }
+
+    /// Admit one Manager turn, returning the soft warning to put in its
+    /// context, or refuse it with the budget refusal.
+    pub(crate) async fn admit_turn(&self) -> ServerResult<Option<BudgetWarning>> {
+        let target = self.target();
+        let _locks =
+            crate::spend_admission::AdmissionLocks::take(&self.state, &target.org_id, None).await?;
+        let read = read_scope(&self.state, &self.tenant, &target, &[]).await?;
+        let request = DispatchRequest {
+            role: MANAGER_ROLE,
+            usd_microdollars: Some(0),
+            model: "",
+            tokens: budget::role_estimate_tokens(MANAGER_ROLE) as u64,
+        };
+        admit_dispatch(&self.state, &target, &read.in_flight, &request).await?;
+        warning_for(&self.state, &target, &[MANAGER_ROLE.to_string()]).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_manager_agent::spend::DispatchAdmitter for ManagerOwnTurnAdmitter {
+    async fn admit(
+        &self,
+        tool_name: &str,
+    ) -> Result<Option<BudgetWarning>, ah_manager_agent::ToolError> {
+        match self.admit_turn().await {
+            Ok(warning) => Ok(warning),
+            Err(ServerError::BudgetExhausted(refusal)) => {
+                Err(ah_manager_agent::ToolError::BudgetExhausted {
+                    detail: format!("{tool_name}: {}", refusal.detail),
+                })
+            }
+            Err(other) => Err(ah_manager_agent::ToolError::Internal {
+                detail: other.to_string(),
+            }),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The budget report
 
@@ -1603,8 +1758,9 @@ pub(crate) async fn task_budget_report(
 
 #[cfg(test)]
 mod tests {
-    //! Pure reservation arithmetic over hand-built facts; no store is
-    //! involved, so nothing is mocked.
+    //! Reservation and limit arithmetic over hand-built facts, and the
+    //! Manager's own budget admitted against the server's real store (a
+    //! SQLite file under a temporary `AH_HOME`). Nothing is mocked.
 
     use super::*;
 
@@ -1676,6 +1832,156 @@ mod tests {
         assert!(task_ceiling_limit("task-a", &ceiling(BudgetUnit::Tokens, None), 80).is_none());
     }
 
+    fn ceilings(
+        daily_usd: Option<u64>,
+        monthly_usd: Option<u64>,
+        soft: Option<u8>,
+    ) -> SpendCeilings {
+        SpendCeilings {
+            daily: WindowCeiling {
+                usd_microdollars: daily_usd,
+                tokens: None,
+            },
+            monthly: WindowCeiling {
+                usd_microdollars: monthly_usd,
+                tokens: None,
+            },
+            soft_warn_percent: soft,
+            ..SpendCeilings::default()
+        }
+    }
+
+    fn usd_of(limits: &[SpendLimit], window: SpendWindowKind) -> Option<u64> {
+        limits
+            .iter()
+            .find(|limit| limit.window == window)
+            .and_then(|limit| limit.usd_microdollars)
+    }
+
+    /// q9: with no `[spend.manager_own]` the user's budget is $5.00 a day and
+    /// $50.00 a month, with no weekly or token cap, no campaign or branch
+    /// window, keyed by the user, at the organization's thresholds.
+    ///
+    /// Fails if the defaults are not applied (the budget is then uncapped),
+    /// or are keyed by anything but the user.
+    #[test]
+    fn the_managers_own_budget_defaults_to_five_dollars_a_day_and_fifty_a_month() {
+        let limits = manager_own_limits("user-1", &[], 80, 100);
+        assert_eq!(usd_of(&limits, SpendWindowKind::Daily), Some(5_000_000));
+        assert_eq!(usd_of(&limits, SpendWindowKind::Monthly), Some(50_000_000));
+        assert_eq!(usd_of(&limits, SpendWindowKind::Weekly), None);
+        assert_eq!(limits.len(), 2, "{limits:?}");
+        for limit in &limits {
+            assert_eq!(limit.scope_kind, SpendScopeKind::ManagerOwn);
+            assert_eq!(limit.scope_id, "user-1");
+            assert_eq!(limit.tokens, None);
+            assert_eq!(
+                (limit.soft_warn_percent, limit.hard_limit_percent),
+                (80, 100)
+            );
+        }
+    }
+
+    /// A layer that sets a cap replaces the default, looser or tighter; across
+    /// layers the tightest cap and warning threshold win, and a window no
+    /// layer sets keeps its default.
+    #[test]
+    fn a_configured_cap_replaces_the_default_and_the_tightest_layer_wins() {
+        let looser =
+            manager_own_limits("user-1", &[ceilings(Some(20_000_000), None, None)], 80, 100);
+        assert_eq!(usd_of(&looser, SpendWindowKind::Daily), Some(20_000_000));
+        assert_eq!(usd_of(&looser, SpendWindowKind::Monthly), Some(50_000_000));
+
+        let layered = manager_own_limits(
+            "user-1",
+            &[
+                ceilings(Some(8_000_000), Some(60_000_000), Some(90)),
+                ceilings(Some(3_000_000), None, Some(70)),
+            ],
+            80,
+            100,
+        );
+        assert_eq!(usd_of(&layered, SpendWindowKind::Daily), Some(3_000_000));
+        assert_eq!(usd_of(&layered, SpendWindowKind::Monthly), Some(60_000_000));
+        assert!(layered.iter().all(|limit| limit.soft_warn_percent == 70));
+    }
+
+    /// The start of the current UTC day, Unix milliseconds: the daily
+    /// window a turn admitted now is weighed in.
+    fn today_start_ms() -> i64 {
+        chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_utc()
+            .timestamp_millis()
+    }
+
+    /// q9: a Manager turn that evaluates no session is admitted while its
+    /// user's own budget has room and refused, `budget_exhausted` naming
+    /// `manager-own:<user>`, once the day's spend is past the cap. That is
+    /// the dispatch gate's rule for every Manager turn, which reserves no USD:
+    /// a USD cap refuses it once committed spend has filled the cap
+    /// (`specs/Spend-Circuit-Breakers.md` § "Boundary 2", item 1). Each user
+    /// has their own budget: one user's spend does not refuse another's turn.
+    ///
+    /// Real store: the server's own database (a SQLite file under a temporary
+    /// `AH_HOME`), its ledger seeded with the day's spend. Nothing is mocked.
+    ///
+    /// Fails if the admitter weighs no `manager-own` scope (the turn past the
+    /// cap is admitted), or keys it by anything but the user (the other user
+    /// is refused).
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_manager_turn_with_no_session_is_refused_past_its_users_cap() {
+        let home = tempfile::tempdir().expect("a temporary AH_HOME");
+        // Nextest runs each test in its own process, and this test is
+        // `serial(env)`, so the variable reaches no other test.
+        std::env::set_var("AH_HOME", home.path());
+        let state = crate::dependencies::DefaultServerDependencies::new(
+            crate::config::ServerConfig::default(),
+        )
+        .await
+        .expect("the server's dependencies")
+        .into_state();
+        let tenant = TenantContext::default();
+        let org = tenant.org_id().as_str().to_string();
+        let day = today_start_ms();
+        let seed = |user: &str, spent: u64| {
+            format!(
+                "INSERT INTO spend_window_rollups \
+                 (org_id, scope_kind, scope_id, window_kind, window_id, window_start_ms, \
+                  spent_microdollars, spent_tokens) \
+                 VALUES ('{org}', 'manager-own', '{user}', 'daily', '', {day}, {spent}, 0)"
+            )
+        };
+        for (user, spent) in [("user-under", 4_000_000), ("user-past", 5_000_001)] {
+            sqlx::query(&seed(user, spent))
+                .execute(state.db.pool())
+                .await
+                .expect("seed the day's spend");
+        }
+        let admit = |user: &str| {
+            ManagerOwnTurnAdmitter::new(state.clone(), tenant.clone(), user.to_string())
+        };
+
+        admit("user-under")
+            .admit_turn()
+            .await
+            .expect("a turn under the user's cap is admitted");
+        admit("user-fresh")
+            .admit_turn()
+            .await
+            .expect("another user's spend does not refuse this user");
+        match admit("user-past").admit_turn().await {
+            Err(ServerError::BudgetExhausted(refusal)) => {
+                let named = format!("{:?} {}", refusal.scope, refusal.detail);
+                assert!(named.contains("manager-own:user-past"), "{named}");
+            }
+            other => panic!("a turn past the user's cap is refused budget_exhausted: {other:?}"),
+        }
+    }
+
     #[test]
     fn another_campaigns_work_holds_shared_windows_but_not_this_campaigns_own() {
         let target = DispatchTarget {
@@ -1684,6 +1990,7 @@ mod tests {
             department: Some("platform".to_string()),
             campaign: Some("task-a".to_string()),
             workspace_uid: None,
+            manager_own_user: None,
         };
         let rows = reservation_rows(
             &target,

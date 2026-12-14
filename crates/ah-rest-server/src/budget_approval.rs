@@ -1801,6 +1801,7 @@ mod tests {
             department: Some("platform".to_string()),
             campaign: Some("task-1".to_string()),
             workspace_uid: None,
+            manager_own_user: None,
         }
     }
 
