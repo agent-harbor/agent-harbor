@@ -281,6 +281,21 @@ repos:
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
 
+      - id: milestone-tracker-format
+        name: Milestone trackers use Org
+        entry: python3 scripts/hooks/check_milestone_tracker_format.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-milestone-tracker-format
+        name: Verify the milestone tracker format guard
+        entry: python3 -m unittest scripts.test_check_milestone_tracker_format
+        language: system
+        files: ^(\.pre-commit-config\.yaml|scripts/hooks/check_milestone_tracker_format\.py|scripts/test_check_milestone_tracker_format\.py)$
+        pass_filenames: false
+
       - id: windows-path-length
         name: tracked paths fit the Windows runners' MAX_PATH
         # Git for Windows on the self-hosted runners cannot check out a path
