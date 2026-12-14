@@ -25,6 +25,14 @@
 
 import { createSignal, Show, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
+
+/**
+ * "Fork here": the action that starts a session from a point of the timeline,
+ * shared by this indicator and the activity strip's popup and menu.
+ */
+export const forkHereLabel = (): string => format(t`Fork here`);
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -66,6 +74,15 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
 
   // Show indicator when hovered, focused, or always visible
   const showIndicator = () => props.alwaysVisible || isHovered() || isFocused();
+
+  const forkLabel = () => {
+    const position = props.position;
+    return format(
+      t({
+        comment: 'position: the index of the point in the timeline',
+      })`Fork from position ${position}`,
+    );
+  };
 
   // Handle click action
   const handleClick = () => {
@@ -118,7 +135,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
             ${isClicking() ? 'scale-95' : 'hover:scale-[1.02]'}
             focus:outline-none focus-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface-page
           `}
-          aria-label={`Fork from position ${props.position}`}
+          aria-label={forkLabel()}
           data-testid="branch-insertion-button"
         >
           {/* Background line */}
@@ -181,7 +198,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
                 ${props.disabled ? 'text-muted' : 'text-brand'}
               `}
             >
-              Fork here
+              {forkHereLabel()}
             </span>
 
             {/* Plus icon */}

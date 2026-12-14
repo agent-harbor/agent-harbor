@@ -140,6 +140,11 @@ struct LaunchOptions {
     /// Install the deny-risky seccomp filter on the workload right before it
     /// execs (the filter the retired bubblewrap provider installed).
     deny_risky_syscalls: bool,
+    /// Install the namespace-creation seccomp filter on the workload right
+    /// before it execs (see [`ProcessManager::with_namespace_creation_denied`]).
+    /// The deny-risky filter already holds its rules, so it is not installed
+    /// beside that one.
+    deny_namespace_creation: bool,
     /// Put the first child in a new session (`setsid`): no controlling
     /// terminal for the workload (the `bwrap --new-session` TIOCSTI
     /// protection) and a process group the supervisor can signal as a whole.
@@ -199,6 +204,15 @@ struct LaunchOptions {
     /// namespace and a writable `cgroup2` mount, so a sandbox can run inside
     /// it (see [`ProcessManager::with_nested_cgroup_delegation`]).
     nested_cgroup: Option<NestedCgroupPlacement>,
+}
+
+/// The seccomp program a launch installs on its workload.
+#[derive(Clone, Copy, Debug)]
+enum SyscallFilter {
+    /// See [`ProcessManager::with_risky_syscalls_denied`].
+    DenyRisky,
+    /// See [`ProcessManager::with_namespace_creation_denied`].
+    NamespaceCreation,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1394,8 +1408,9 @@ impl ProcessManager {
     /// mounts a writable `cgroup2` at `/sys/fs/cgroup` once the tree is
     /// sealed. The caller must not attach the launcher to the sandbox's
     /// cgroup. The launch is refused without a user, mount and PID namespace
-    /// and the full sandbox tree, and with the minimal `/dev` or the
-    /// deny-risky filter, which would leave a nested sandbox unable to start.
+    /// and the full sandbox tree, and with the minimal `/dev`, the
+    /// deny-risky filter or the namespace-creation filter, which would leave
+    /// a nested sandbox unable to start.
     pub fn with_nested_cgroup_delegation(mut self, placement: NestedCgroupPlacement) -> Self {
         self.launch_options.nested_cgroup = Some(placement);
         self
@@ -1495,6 +1510,27 @@ impl ProcessManager {
     /// elsewhere in the dependency graph).
     pub fn with_risky_syscalls_denied(mut self, deny: bool) -> Self {
         self.launch_options.deny_risky_syscalls = deny;
+        self
+    }
+
+    /// Install the namespace-creation seccomp filter on the workload
+    /// immediately before it execs: `unshare` and `setns` fail with `EPERM`,
+    /// as does `clone` with any `CLONE_NEW*` flag, and `clone3` answers
+    /// `ENOSYS` (`sandbox_seccomp::build_deny_namespace_creation_seccomp_program`).
+    /// The workload, and everything it starts, cannot create a user
+    /// namespace, which is what a sandbox whose `containers` setting is off
+    /// denies (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §9).
+    ///
+    /// It is the deny-risky filter's namespace rules alone, not that whole
+    /// filter: `containers` governs namespaces, and the rest of what the
+    /// deny-risky filter denies (`ptrace` among it, which `debug` governs)
+    /// keeps its default. The setup before the `execve` is not affected: it
+    /// creates the sandbox's own namespaces before the filter goes in. The
+    /// launch fails closed if the filter cannot be compiled or installed,
+    /// including without sandbox-core's `seccomp` feature, as
+    /// [`Self::with_risky_syscalls_denied`] does.
+    pub fn with_namespace_creation_denied(mut self, deny: bool) -> Self {
+        self.launch_options.deny_namespace_creation = deny;
         self
     }
 
@@ -1774,7 +1810,11 @@ impl ProcessManager {
         }
 
         if self.launch_options.deny_risky_syscalls {
-            prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
+            prepared.syscall_filter = Some(Self::compile_syscall_filter(SyscallFilter::DenyRisky)?);
+        } else if self.launch_options.deny_namespace_creation {
+            prepared.syscall_filter = Some(Self::compile_syscall_filter(
+                SyscallFilter::NamespaceCreation,
+            )?);
         }
 
         if self.launch_options.nested_cgroup.is_some() {
@@ -1880,25 +1920,36 @@ impl ProcessManager {
                  every nested sandbox needs",
             );
         }
+        if self.launch_options.deny_namespace_creation {
+            return refuse(
+                "cannot deny namespace creation (containers = false), which denies the \
+                 unshare(2) every nested sandbox needs",
+            );
+        }
         Ok(())
     }
 
-    /// Compile the deny-risky seccomp filter into cBPF instructions.
+    /// Compile `filter` into cBPF instructions.
     #[cfg(feature = "seccomp")]
-    fn compile_syscall_filter() -> Result<Vec<nix::libc::sock_filter>> {
-        sandbox_seccomp::build_deny_risky_seccomp_program()
-            .and_then(|program| program.instructions())
-            .map_err(|e| {
-                Error::Execution(format!(
-                    "seccomp filter setup failed (refusing to launch an unfiltered sandbox): {e}"
-                ))
-            })
+    fn compile_syscall_filter(filter: SyscallFilter) -> Result<Vec<nix::libc::sock_filter>> {
+        match filter {
+            SyscallFilter::DenyRisky => sandbox_seccomp::build_deny_risky_seccomp_program(),
+            SyscallFilter::NamespaceCreation => {
+                sandbox_seccomp::build_deny_namespace_creation_seccomp_program()
+            }
+        }
+        .and_then(|program| program.instructions())
+        .map_err(|e| {
+            Error::Execution(format!(
+                "seccomp filter setup failed (refusing to launch an unfiltered sandbox): {e}"
+            ))
+        })
     }
 
     /// Without the `seccomp` feature there is no filter compiler, so a launch
     /// that requested the filter fails closed.
     #[cfg(not(feature = "seccomp"))]
-    fn compile_syscall_filter() -> Result<Vec<nix::libc::sock_filter>> {
+    fn compile_syscall_filter(_filter: SyscallFilter) -> Result<Vec<nix::libc::sock_filter>> {
         Err(Error::Execution(
             "seccomp filtering requested but sandbox-core was built without the `seccomp` \
              feature; refusing to launch an unfiltered sandbox"

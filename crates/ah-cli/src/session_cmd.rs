@@ -3946,9 +3946,14 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // An async channel: this function runs on the runtime, and waiting here
     // must not take a worker thread from it.
     let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    // Closed when the follower thread is done, its runtime and tasks
+    // dropped: the viewer's exit waits on it with a bound.
+    let (bridge_done_tx, bridge_done_rx) = tokio::sync::oneshot::channel::<()>();
     let bridge = std::thread::Builder::new()
         .name("ah-session-view-follower".to_string())
         .spawn(move || {
+            // Declared first, so it is dropped last.
+            let _bridge_done = bridge_done_tx;
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
@@ -4064,11 +4069,23 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // The event stream follows a live session indefinitely; the viewer is gone.
     event_feed.abort();
     moment_index_fetch.abort();
-    // The follower thread exits when its stdio pipes close (viewer dropped) or the
-    // remote session ends; join best-effort so we don't leak it.
-    join_bridge(bridge).await;
+    // The follower stops once the viewer is gone (its keystroke sender
+    // closed) or has already stopped with the session. Its end is waited for
+    // with a bound, so a follower that does not stop never keeps `ah` from
+    // exiting (`specs/CLI/session.md` § "Leaving the viewer").
+    match tokio::time::timeout(SESSION_VIEW_FOLLOWER_STOP_WAIT, bridge_done_rx).await {
+        Ok(_) => join_bridge(bridge).await,
+        Err(_) => tracing::warn!(
+            wait = ?SESSION_VIEW_FOLLOWER_STOP_WAIT,
+            "session view: the follower did not stop after the viewer closed; exiting without it"
+        ),
+    }
     result
 }
+
+/// How long `ah session view` waits, once its viewer has closed, for the
+/// follower to stop (`specs/CLI/session.md` § "Leaving the viewer").
+const SESSION_VIEW_FOLLOWER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `session_id`'s agent and its version, from the session record; the viewer
 /// names the agent by its concise display name
@@ -4592,14 +4609,18 @@ pub async fn follow_session_view_stream(
         sent: Arc::clone(&chunks_sent),
     };
 
-    // Keystroke pump: crossbeam-free tokio mpsc → follower stdin.
-    let keystroke_pump = tokio::spawn(async move {
+    // Keystroke pump: crossbeam-free tokio mpsc → follower stdin. It returns
+    // `true` once every keystroke sender is gone, which is how the follower
+    // learns that the viewer has gone (`specs/CLI/session.md` § "Leaving the
+    // viewer"), and `false` when the follower stopped reading its stdin.
+    let mut keystroke_pump = tokio::spawn(async move {
         while let Some(bytes) = keystroke_rx.recv().await {
             if stdin_writer.write_all(&bytes).await.is_err() {
-                break;
+                return false;
             }
             let _ = stdin_writer.flush().await;
         }
+        true
     });
 
     // The follower reports a size after it wrote the output before it, so
@@ -4621,7 +4642,7 @@ pub async fn follow_session_view_stream(
         stdin: follower_stdin,
         stdout: follower_stdout,
     };
-    let result = run_follower_with_options(
+    let follower = run_follower_with_options(
         stream,
         stdio,
         FollowerOptions {
@@ -4637,8 +4658,24 @@ pub async fn follow_session_view_stream(
             request_screen_backlog: true,
             ..FollowerOptions::default()
         },
-    )
-    .await;
+    );
+    // The follower by itself ends only when the session does. A viewer that
+    // detaches from a quiet session gives it nothing to notice: its output
+    // channel fails only on the next write, and its stdin closing only stops
+    // its writer. So the viewer's leaving ends it here.
+    let viewer_gone = async {
+        match (&mut keystroke_pump).await {
+            Ok(true) => {}
+            _ => std::future::pending::<()>().await,
+        }
+    };
+    let result = tokio::select! {
+        result = follower => result,
+        () = viewer_gone => {
+            tracing::debug!("session view: the viewer has gone; stopping its follower");
+            Ok(())
+        }
+    };
     keystroke_pump.abort();
     result
 }

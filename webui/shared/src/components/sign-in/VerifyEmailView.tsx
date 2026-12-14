@@ -13,6 +13,7 @@ import { Match, Switch } from 'solid-js';
 
 import { SignInMessage } from './SignInParts.js';
 import { SignInShell } from './SignInShell.js';
+import { format, t } from '../../l10n';
 
 export type VerifyEmailViewState = 'idle' | 'submitting' | 'success' | 'error';
 
@@ -29,7 +30,7 @@ const BARE_STATUS = /^HTTP \d{3}$/;
 export function VerifyEmailView(props: VerifyEmailViewProps): JSX.Element {
   const signInHref = () => props.signInHref ?? '/auth/login';
   return (
-    <SignInShell heading="Verify your email" testId="verify-email">
+    <SignInShell heading={format(t`Verify your email`)} testId="verify-email">
       <Switch>
         <Match when={props.state === 'idle' || props.state === 'submitting'}>
           <p role="status" class="flex items-center gap-2.5 text-sm text-text-secondary">
@@ -37,25 +38,28 @@ export function VerifyEmailView(props: VerifyEmailViewProps): JSX.Element {
               class="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-brand border-t-transparent"
               aria-hidden="true"
             />
-            Checking your verification link…
+            {format(t`Checking your verification link…`)}
           </p>
         </Match>
         <Match when={props.state === 'success'}>
-          <SignInMessage tone="success" role="status" title="Your email is verified.">
-            You can now sign in to your account.
+          <SignInMessage tone="success" role="status" title={format(t`Your email is verified.`)}>
+            {format(t`You can now sign in to your account.`)}
           </SignInMessage>
           <a href={signInHref()} class="btn btn-primary h-10 w-full">
-            Continue to sign in
+            {format(t`Continue to sign in`)}
           </a>
         </Match>
         <Match when={props.state === 'error'}>
-          <SignInMessage tone="error" title="This verification link is invalid or has expired.">
+          <SignInMessage
+            tone="error"
+            title={format(t`This verification link is invalid or has expired.`)}
+          >
             {props.message && !BARE_STATUS.test(props.message)
               ? props.message
-              : 'Use the link from your most recent verification email.'}
+              : format(t`Use the link from your most recent verification email.`)}
           </SignInMessage>
           <a href={signInHref()} class="btn btn-secondary h-10 w-full">
-            Back to sign in
+            {format(t`Back to sign in`)}
           </a>
         </Match>
       </Switch>

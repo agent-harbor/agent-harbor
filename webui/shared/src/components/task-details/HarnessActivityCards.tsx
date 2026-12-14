@@ -22,6 +22,7 @@ import { For, Show, type JSX } from 'solid-js';
 import { ActivityCard } from './ActivityCard.js';
 import { STATUS_DOT_CLASS, STATUS_TEXT_CLASS, statusTone } from '../common/status-tone.js';
 import { modelDisplayName } from '../../lib/model-display-name.js';
+import { format, t, tn } from '../../l10n';
 
 // =============================================================================
 // SubAgentActivityCard
@@ -53,13 +54,32 @@ export interface SubAgentActivityCardProps {
   onDrillDown?: (subAgentId: string) => void;
 }
 
-/** A sub-agent's status in words, toned by the one status map (status-tone.ts). */
-const SUB_AGENT_STATUS: Record<NonNullable<SubAgentActivityCardProps['status']>, string> = {
+type SubAgentStatus = NonNullable<SubAgentActivityCardProps['status']>;
+
+/**
+ * A sub-agent's status in English words: what the agent's own activity text
+ * says when it only repeats the status (compared, never shown).
+ */
+const SUB_AGENT_STATUS_WORD: Record<SubAgentStatus, string> = {
   spawned: 'Starting',
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',
 };
+
+/** A sub-agent's status in words, toned by the one status map (status-tone.ts). */
+function subAgentStatusLabel(status: SubAgentStatus): string {
+  switch (status) {
+    case 'spawned':
+      return format(t({ ctx: 'sub-agent status' })`Starting`);
+    case 'running':
+      return format(t({ ctx: 'sub-agent status' })`Running`);
+    case 'completed':
+      return format(t({ ctx: 'sub-agent status' })`Completed`);
+    case 'failed':
+      return format(t({ ctx: 'sub-agent status' })`Failed`);
+  }
+}
 
 /**
  * Activity card for sub-agent lifecycle events.
@@ -71,14 +91,26 @@ const SUB_AGENT_STATUS: Record<NonNullable<SubAgentActivityCardProps['status']>,
 export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Element {
   const status = () => props.status ?? 'spawned';
   const tone = () => statusTone(status() === 'spawned' ? 'starting' : status());
-  const word = () => SUB_AGENT_STATUS[status()];
+  const word = () => subAgentStatusLabel(status());
+  const statusName = () => {
+    // The status key, as the accessible name has always said it.
+    const state = status();
+    return format(
+      t({ comment: 'state: the sub-agent status key (spawned, running, ...)' })`Status: ${state}`,
+    );
+  };
+  const eventsText = () => {
+    // The English text does not vary with the count; a translation may.
+    const count = props.eventCount ?? 0;
+    return format(tn('{$count} events', '{$count} events', { count }));
+  };
   const activity = () => {
     const text = props.latestActivity.trim();
     const bare = text
       .replace(/^status:\s*/i, '')
       .replace(/[.\u2026]+$/, '')
       .toLowerCase();
-    return bare === status() || bare === word().toLowerCase() ? '' : text;
+    return bare === status() || bare === SUB_AGENT_STATUS_WORD[status()].toLowerCase() ? '' : text;
   };
 
   return (
@@ -92,22 +124,30 @@ export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Elem
         <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           <span
             class={`inline-block size-2 flex-none rounded-full ${STATUS_DOT_CLASS[tone()]}`}
-            aria-label={`Status: ${status()}`}
+            aria-label={statusName()}
           />
           <span class={`font-medium ${STATUS_TEXT_CLASS[tone()]}`}>{word()}</span>
           <Show when={props.eventCount && props.eventCount > 0}>
             <span class="text-muted" aria-hidden="true">
               {'\u00B7'}
             </span>
-            <span class="text-muted">{props.eventCount} events</span>
+            <span class="text-muted">{eventsText()}</span>
           </Show>
         </div>
         <Show when={activity()}>
-          <p class="text-xs text-secondary break-words">{activity()}</p>
+          <p class="text-xs text-secondary break-words" dir="auto">
+            {activity()}
+          </p>
         </Show>
         <Show when={props.activityLines?.length}>
           <ul class="space-y-0.5 text-xs text-muted">
-            <For each={props.activityLines}>{line => <li class="min-w-0 truncate">{line}</li>}</For>
+            <For each={props.activityLines}>
+              {line => (
+                <li class="min-w-0 truncate" dir="auto">
+                  {line}
+                </li>
+              )}
+            </For>
           </ul>
         </Show>
         <Show when={props.onDrillDown}>
@@ -116,8 +156,13 @@ export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Elem
             onClick={() => props.onDrillDown?.(props.subAgentId)}
             data-testid="sub-agent-drill-down"
           >
-            <span>View activity</span>
-            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <span>{format(t`View activity`)}</span>
+            <svg
+              class="w-3.5 h-3.5 rtl:-scale-x-100"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
               <path
                 stroke-linecap="round"
                 stroke-linejoin="round"
@@ -162,7 +207,34 @@ export interface DelegationActivityCardProps {
 export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.Element {
   // The header says the phase once (`Delegation · Started`); the body the
   // counts, the description and the progress.
-  const title = () => props.kind.charAt(0).toUpperCase() + props.kind.slice(1);
+  // A known phase is said in the current locale; another kind is the server's
+  // word, capitalized.
+  const title = () => {
+    switch (props.kind) {
+      case 'started':
+        return format(t({ ctx: 'delegation phase' })`Started`);
+      case 'step':
+        return format(t({ ctx: 'delegation phase' })`Step`);
+      case 'completed':
+        return format(t({ ctx: 'delegation phase' })`Completed`);
+      default:
+        return props.kind.charAt(0).toUpperCase() + props.kind.slice(1);
+    }
+  };
+  const agentsText = () => {
+    const total = props.totalSubAgents;
+    const active = props.activeSubAgents;
+    return format(
+      tn(
+        '{$active}/{$total} agents',
+        '{$active}/{$total} agents',
+        { total, active },
+        {
+          comment: 'active: the sub-agents running now; total: all sub-agents of the delegation',
+        },
+      ),
+    );
+  };
 
   return (
     <ActivityCard
@@ -173,11 +245,11 @@ export function DelegationActivityCard(props: DelegationActivityCardProps): JSX.
     >
       <div class="min-w-0 space-y-2" data-testid="delegation-card">
         <Show when={props.description}>
-          <p class="text-sm text-primary break-words">{props.description}</p>
+          <p class="text-sm text-primary break-words" dir="auto">
+            {props.description}
+          </p>
         </Show>
-        <p class="text-xs text-muted">
-          {props.activeSubAgents}/{props.totalSubAgents} agents
-        </p>
+        <p class="text-xs text-muted">{agentsText()}</p>
         {/* Progress bar */}
         <div class="h-1 w-full rounded-full bg-surface-hover overflow-hidden">
           <div
@@ -205,11 +277,11 @@ export function displayOrchestrationKind(kind: string): string {
     case 'session_log_warn':
     case 'session_log_error':
     case 'session_log_debug':
-      return 'session log';
+      return format(t({ ctx: 'orchestration event kind' })`session log`);
     case 'tool_started':
-      return 'tool started';
+      return format(t({ ctx: 'orchestration event kind' })`tool started`);
     case 'tool_finished':
-      return 'tool finished';
+      return format(t({ ctx: 'orchestration event kind' })`tool finished`);
     default:
       return kind.replace(/_/g, ' ');
   }
@@ -269,7 +341,16 @@ function LogText(props: { text: string }): JSX.Element {
  */
 export function OrchestrationActivityCard(props: OrchestrationActivityCardProps): JSX.Element {
   const displayKind = () => displayOrchestrationKind(props.kind);
-  const title = () => `${displayKind()}: ${props.description}`;
+  const title = () => {
+    const kind = displayKind();
+    const description = props.description;
+    return format(
+      t({
+        comment:
+          'kind: the orchestration action (session log, tool started, ...); description: what it did',
+      })`${kind}: ${description}`,
+    );
+  };
 
   return (
     <ActivityCard
@@ -283,19 +364,24 @@ export function OrchestrationActivityCard(props: OrchestrationActivityCardProps)
       <div class="min-w-0 space-y-2" data-testid="orchestration-card">
         <Show
           when={isSessionLogKind(props.kind)}
-          fallback={<p class="text-sm text-primary break-words">{props.description}</p>}
+          fallback={
+            <p class="text-sm text-primary break-words" dir="auto">
+              {props.description}
+            </p>
+          }
         >
           <pre
             class="max-h-80 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded border border-bdr bg-surface-inset p-2 font-mono text-xs leading-relaxed text-secondary"
             data-testid="session-log-message"
+            dir="ltr"
           >
             <LogText text={props.description} />
           </pre>
         </Show>
         <Show when={props.targetSessionId}>
           <div class="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted">
-            <span>Target:</span>
-            <span class="min-w-0 break-all font-mono text-status-waiting-text">
+            <span>{format(t`Target:`)}</span>
+            <span class="min-w-0 break-all font-mono text-status-waiting-text" dir="ltr">
               {props.targetSessionId}
             </span>
           </div>

@@ -79,6 +79,11 @@ impl LaunchAccountAffinity {
         let Some(path) = db_path.filter(|path| path.is_file()) else {
             return Self::detached();
         };
+        if crate::daemon::direct_db_open::skip_direct_daemon_db_open(
+            "reading account affinity and live account counts",
+        ) {
+            return Self::detached();
+        }
         // Bounded like the launch's other optional opens: a database held by
         // another process's migration must not stop the agent from starting
         // (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
@@ -701,6 +706,24 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, a launch reads no account affinity from the daemon's
+    /// database: it launches detached (no live counts, no persisted binding),
+    /// as it does when the registry cannot be read.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_a_running_daemons_registry_is_not_opened_for_affinity() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let affinity =
+            LaunchAccountAffinity::open(Some(daemon.database()), Some("a-session")).await;
+        daemon.assert_untouched("LaunchAccountAffinity::open");
+        assert!(
+            affinity.db.is_none(),
+            "the launch is detached from the registry"
+        );
+    }
 
     /// SDS7 on the remote LLM proxy launch path: the proxy host's account is
     /// recorded through `record_remote_launch`, and the directories granted

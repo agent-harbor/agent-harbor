@@ -82,6 +82,7 @@ pub mod task;
 pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
+pub mod windows_state_hiding;
 pub mod workspace;
 pub mod workspace_starting_point;
 

@@ -474,6 +474,10 @@ scripts:
 # command when an earlier package's removal left it disabled (BPP-M2p;
 # packaging/nfpm/scripts/posttrans-rpm.sh).
 rpm:
+  # The RPM header records a build host, os.Hostname() unless set, so a fleet
+  # machine's name would be published:
+  # issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org
+  buildhost: agent-harbor
   group: 'Development/Tools'
   compression: xz
   scripts:

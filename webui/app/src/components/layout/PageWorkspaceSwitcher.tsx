@@ -46,7 +46,7 @@ export function PageWorkspaceSwitcher(props: PageWorkspaceSwitcherProps): JSX.El
       />
       <Show when={props.separator}>
         <svg
-          class="hidden h-3 w-3 flex-none text-muted sm:block"
+          class="hidden h-3 w-3 flex-none text-muted sm:block rtl:-scale-x-100"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"

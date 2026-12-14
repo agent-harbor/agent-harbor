@@ -11,6 +11,8 @@
 
 import { Match, Switch, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { appInstallOffer, type InstallOffer } from '../../lib/pwa/install-offer';
 
 export interface InstallAppBannerProps {
@@ -23,7 +25,7 @@ export function InstallAppBanner(props: InstallAppBannerProps): JSX.Element {
   const frame = (body: JSX.Element) => (
     <div
       role="region"
-      aria-label="Install the app"
+      aria-label={format(t`Install the app`)}
       data-testid="install-app-banner"
       data-offer={offer.current()}
       // Above the page, clear of the phone's home indicator.
@@ -37,7 +39,7 @@ export function InstallAppBanner(props: InstallAppBannerProps): JSX.Element {
         data-testid="install-app-not-now"
         onClick={() => offer.dismiss()}
       >
-        Not now
+        {format(t`Not now`)}
       </button>
     </div>
   );
@@ -46,14 +48,14 @@ export function InstallAppBanner(props: InstallAppBannerProps): JSX.Element {
       <Match when={offer.current() === 'prompt'}>
         {frame(
           <div class="flex items-center gap-3">
-            <span class="flex-1">Install Agent Harbor on this phone.</span>
+            <span class="flex-1">{format(t`Install Agent Harbor on this phone.`)}</span>
             <button
               type="button"
               class="btn btn-sm btn-primary"
               data-testid="install-app-install"
               onClick={() => void offer.install()}
             >
-              Install
+              {format(t({ ctx: 'verb' })`Install`)}
             </button>
           </div>,
         )}
@@ -61,8 +63,13 @@ export function InstallAppBanner(props: InstallAppBannerProps): JSX.Element {
       <Match when={offer.current() === 'ios-guide'}>
         {frame(
           <span data-testid="install-app-ios-guide">
-            To install Agent Harbor, tap <strong>Share</strong>, then{' '}
-            <strong>Add to Home Screen</strong>.
+            {/* One sentence; Share and Add to Home Screen are iOS's own labels. */}
+            {format(
+              t({
+                comment:
+                  'Share and Add to Home Screen are the labels of Safari’s share sheet on iOS; use the labels iOS shows in your language',
+              })`To install Agent Harbor, tap Share, then Add to Home Screen.`,
+            )}
           </span>,
         )}
       </Match>

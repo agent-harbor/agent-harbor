@@ -18,6 +18,7 @@
 import { Show } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { usePlatform } from '~/contexts/PlatformContext';
 
 export default function PageNotFoundRoute() {
@@ -28,25 +29,31 @@ export default function PageNotFoundRoute() {
   const signInPath = () => (platform.authRequired() ? '/auth/login' : '/auth/password');
   return (
     <>
-      <Title>Page not found - Agent Harbor</Title>
+      <Title>
+        {format(
+          t({
+            comment: 'The browser tab title of the page-not-found page.',
+          })`Page not found - Agent Harbor`,
+        )}
+      </Title>
       <main data-testid="page-not-found" class="mx-auto flex max-w-sm flex-col gap-4 p-6">
-        <h1 class="text-xl font-semibold">Page not found</h1>
-        <p class="text-sm">This address names no Agent Harbor page.</p>
+        <h1 class="text-xl font-semibold">{format(t`Page not found`)}</h1>
+        <p class="text-sm">{format(t`This address names no Agent Harbor page.`)}</p>
         <ul class="flex flex-col gap-2 text-sm">
           <li>
             <A href="/" class="underline">
-              Open Agent Harbor
+              {format(t`Open Agent Harbor`)}
             </A>
           </li>
           <li>
             <A href="/dashboard" class="underline">
-              Open the dashboard
+              {format(t`Open the dashboard`)}
             </A>
           </li>
           <Show when={!platform.loading()}>
             <li>
               <A href={signInPath()} class="underline">
-                Sign in
+                {format(t`Sign in`)}
               </A>
             </li>
           </Show>

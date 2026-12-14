@@ -26,6 +26,7 @@ import {
 import { useLazyLoad, useLazyLoadBatch } from '../../hooks/useLazyLoad.js';
 import { type HighlightRange } from '../../viewmodel/diff-viewer-vm.js';
 import { highlightLines, languageFromPath } from '../../lib/syntax-highlighter.js';
+import { format, t, tn } from '../../l10n';
 
 // =============================================================================
 // Types
@@ -378,7 +379,7 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
       data-line={props.line.newNumber ?? props.line.oldNumber}
     >
       <div
-        class="sticky left-0 z-[1] flex flex-none select-none border-r border-bdr text-right text-[12px] tabular-nums text-muted"
+        class="sticky start-0 z-[1] flex flex-none select-none border-e border-bdr text-end text-[12px] tabular-nums text-muted"
         // Opaque (the row's fill), so code scrolled under it does not show through.
         style={{ background: 'inherit' }}
         data-diff-gutter
@@ -399,7 +400,7 @@ function DiffLine(props: { line: DiffLineProps; digits?: number }): JSX.Element 
       >
         {MARKERS[lineType()]}
       </div>
-      <div class="flex-1 pr-3" role="cell" data-diff-code>
+      <div class="flex-1 pe-3" role="cell" data-diff-code>
         {renderLineContent(
           props.line.content,
           props.line.highlightRanges,
@@ -477,7 +478,7 @@ function HunkExpander(): JSX.Element {
   return (
     <div
       class="group flex min-h-6 cursor-pointer items-center gap-2 px-3 text-[11px] text-muted transition-colors hover:bg-surface-hover hover:text-brand"
-      title="Expand to show more context lines"
+      title={format(t`Expand to show more context lines`)}
     >
       <div class="flex-1 border-t border-dashed border-bdr group-hover:border-brand/40" />
       <span class="flex items-center gap-1 font-mono">
@@ -489,7 +490,7 @@ function HunkExpander(): JSX.Element {
             d="M19 9l-7 7-7-7"
           />
         </svg>
-        Show more context
+        {format(t`Show more context`)}
       </span>
       <div class="flex-1 border-t border-dashed border-bdr group-hover:border-brand/40" />
     </div>
@@ -501,11 +502,22 @@ function HunkExpander(): JSX.Element {
 // =============================================================================
 
 function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
+  // The English text does not vary with the count; a translation may.
+  const loadingName = () => {
+    const count = props.lineCount;
+    return format(
+      tn('Loading {$count} diff lines...', 'Loading {$count} diff lines...', { count }),
+    );
+  };
+  const moreText = () => {
+    const count = props.lineCount - 5;
+    return format(tn('{$count} more lines...', '{$count} more lines...', { count }));
+  };
   return (
     <div
       class="flex flex-col gap-1 p-4 bg-surface-elevated rounded"
       role="status"
-      aria-label={`Loading ${props.lineCount} diff lines...`}
+      aria-label={loadingName()}
     >
       <For each={Array.from({ length: Math.min(5, props.lineCount) })}>
         {() => (
@@ -516,7 +528,7 @@ function DiffPlaceholder(props: { lineCount: number }): JSX.Element {
         )}
       </For>
       <Show when={props.lineCount > 5}>
-        <div class="text-center text-sm text-muted mt-2">{props.lineCount - 5} more lines...</div>
+        <div class="text-center text-sm text-muted mt-2">{moreText()}</div>
       </Show>
     </div>
   );
@@ -635,6 +647,30 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
   const remainingLines = createMemo(() => totalLineCount() - visibleCount());
 
+  // The lazy-load texts. Their English does not vary with the count; a
+  // translation may. The button's accessible name is two whole sentences.
+  const loadMoreName = () => {
+    const count = Math.min(batchSize(), remainingLines());
+    const remaining = remainingLines();
+    const load = format(tn('Load {$count} more lines.', 'Load {$count} more lines.', { count }));
+    const left = format(
+      tn('{$remaining} lines remaining.', '{$remaining} lines remaining.', { remaining }),
+    );
+    return `${load} ${left}`;
+  };
+  const loadMoreText = () => {
+    const remaining = remainingLines();
+    return format(
+      tn('Load more ({$remaining} lines remaining)', 'Load more ({$remaining} lines remaining)', {
+        remaining,
+      }),
+    );
+  };
+  const allLoadedText = () => {
+    const count = totalLineCount();
+    return format(tn('All {$count} lines loaded', 'All {$count} lines loaded', { count }));
+  };
+
   // The lines in hunks (a hunk header starts one). Each hunk scrolls sideways
   // on its own, so a long line is read by scrolling its hunk, not clipped.
   const hunks = createMemo(() => {
@@ -652,7 +688,9 @@ export const DiffViewer = (props: DiffViewerProps) => {
       // A container: the gutter shows both line numbers from 480 px (RSB-33).
       class="@container font-mono text-(length:--content-code-size) leading-(--content-code-line)"
       role="table"
-      aria-label="Diff content"
+      aria-label={format(t`Diff content`)}
+      // A diff reads left to right in every locale.
+      dir="ltr"
       aria-rowcount={totalLineCount()}
     >
       <For each={hunks()}>
@@ -673,12 +711,8 @@ export const DiffViewer = (props: DiffViewerProps) => {
           ref={setSentinelRef}
           class="flex items-center justify-center p-4 bg-surface-elevated border-t border-bdr"
         >
-          <button
-            onClick={loadMore}
-            class="btn btn-secondary btn-sm"
-            aria-label={`Load ${Math.min(batchSize(), remainingLines())} more lines. ${remainingLines()} lines remaining.`}
-          >
-            Load more ({remainingLines()} lines remaining)
+          <button onClick={loadMore} class="btn btn-secondary btn-sm" aria-label={loadMoreName()}>
+            {loadMoreText()}
           </button>
         </div>
       </Show>
@@ -688,7 +722,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
           class="flex items-center justify-center p-2 text-sm text-muted bg-surface-elevated border-t border-bdr"
           role="status"
         >
-          All {totalLineCount()} lines loaded
+          {allLoadedText()}
         </div>
       </Show>
     </div>

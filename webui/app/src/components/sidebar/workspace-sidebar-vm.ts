@@ -31,6 +31,8 @@ import {
 } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import {
   emptyHistoryFacets,
   type HistoryFacets,
@@ -150,11 +152,18 @@ export interface TreeReadError {
 }
 
 const TREE_READS = ['conversations', 'initiatives', 'sessions'] as const;
-const TREE_READ_NAMES = {
-  conversations: 'conversations',
-  initiatives: 'active branches',
-  sessions: 'sessions',
-} as const;
+/**
+ * The error's title when some of the lists failed, keyed by the failed lists
+ * in `TREE_READS` order (all three failed: "Couldn't load the sidebar").
+ */
+const TREE_READ_TITLES: Record<string, Msg> = {
+  conversations: t`Couldn't load conversations`,
+  initiatives: t`Couldn't load active branches`,
+  sessions: t`Couldn't load sessions`,
+  'conversations,initiatives': t`Couldn't load conversations or active branches`,
+  'conversations,sessions': t`Couldn't load conversations or sessions`,
+  'initiatives,sessions': t`Couldn't load active branches or sessions`,
+};
 
 function treeReadError(results: PromiseSettledResult<unknown>[]): TreeReadError | undefined {
   const failed = TREE_READS.filter((_, i) => results[i]?.status === 'rejected');
@@ -163,11 +172,14 @@ function treeReadError(results: PromiseSettledResult<unknown>[]): TreeReadError 
   const detail = reasons.join('\n');
   const status = /\b([45]\d\d)\b/.exec(reasons[0] ?? '')?.[1];
   return {
-    title:
+    title: format(
       failed.length === TREE_READS.length
-        ? "Couldn't load the sidebar"
-        : `Couldn't load ${failed.map(name => TREE_READ_NAMES[name]).join(' or ')}`,
-    summary: status ? `Server error ${status}` : 'The server did not answer.',
+        ? t`Couldn't load the sidebar`
+        : (TREE_READ_TITLES[failed.join(',')] ?? t`Couldn't load the sidebar`),
+    ),
+    summary: status
+      ? format(t({ comment: 'status is an HTTP status code such as 500' })`Server error ${status}`)
+      : format(t`The server did not answer.`),
     detail,
     failed: new Set(failed),
   };
@@ -545,8 +557,8 @@ export function createWorkspaceSidebarVM(
 
   /** Every session the tree holds, so the history list does not repeat one. */
   const treeSessionIds = createMemo(() => {
-    const t = tree();
-    const forests = [...t.initiatives.flatMap(initiativeSessions), ...t.history];
+    const current = tree();
+    const forests = [...current.initiatives.flatMap(initiativeSessions), ...current.history];
     return new Set(flattenSessions(forests).map(entry => entry.node.id));
   });
 
@@ -678,14 +690,30 @@ export function createWorkspaceSidebarVM(
     /** The REST record a session's card draws. */
     cardRecord: sessionCardRecord,
     stopSession: (id: string) => {
-      services.cards
-        .stop(id)
-        .catch(error => setNotice({ kind: 'error', message: `Stop failed: ${message(error)}` }));
+      services.cards.stop(id).catch(error => {
+        const reason = message(error);
+        setNotice({
+          kind: 'error',
+          message: format(
+            t({
+              comment: 'reason is the error the server or the browser reported',
+            })`Stop failed: ${reason}`,
+          ),
+        });
+      });
     },
     cancelSession: (id: string) => {
-      services.cards
-        .cancel(id)
-        .catch(error => setNotice({ kind: 'error', message: `Cancel failed: ${message(error)}` }));
+      services.cards.cancel(id).catch(error => {
+        const reason = message(error);
+        setNotice({
+          kind: 'error',
+          message: format(
+            t({
+              comment: 'reason is the error the server or the browser reported',
+            })`Cancel failed: ${reason}`,
+          ),
+        });
+      });
     },
     notice,
     notify: (kind: 'success' | 'error', text: string) => setNotice({ kind, message: text }),

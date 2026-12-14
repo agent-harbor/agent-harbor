@@ -148,6 +148,16 @@ export const F = (p: { ready: boolean; label?: string }) => (
     expect(joined).not.toContain('not a component prop');
   });
 
+  it("recognises webui/shared's relative imports of the runtime", () => {
+    const file = 'webui/shared/src/components/fixture/Card.tsx';
+    const code = (from: string) =>
+      `import { format, t } from '${from}';\nexport const C = () => <h1>Agent activity</h1>;\n`;
+    expect(lint(code('../../l10n'), file)).toHaveLength(1);
+    expect(lint(code('../../l10n/index'), file)).toHaveLength(1);
+    // A relative import of something else does not turn the rule on.
+    expect(lint(code('../../lib/format'), file)).toEqual([]);
+  });
+
   it('passes localized text, code and attributes nobody reads', () => {
     const clean = `${IMPORT}
 export const B = (props: { name: string }) => (

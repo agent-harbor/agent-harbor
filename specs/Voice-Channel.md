@@ -1161,6 +1161,15 @@ The commands, in any mode:
   "next, but tell Alice first" goes to the conversation.
 - While a verdict read-back is pending, "next" is asked about: "Confirm, change or discard this
   one first?". "Skip" leaves the item waiting, with no verdict.
+- ☐ "Back" to an item whose verdict was confirmed reopens the item's discussion. The confirmed
+  verdict stands, since it may already be relayed. A new verdict written for the item is reviewed
+  as a change to it ("Change the decision to …?"), and once confirmed it is relayed as the user's
+  revision of the first.
+- ☐ A decision the user delegated is read back once, as "Recorded: <the decision>", with no
+  question. "Undo" within 10 s takes it back, and the Manager relays it only after those 10 s. A
+  surface with a screen shows it as "Recorded as decided" (WCALL-AREQ5), with Undo for the same
+  10 s.
+  _These two: approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 ### Surface capabilities
 
@@ -1203,6 +1212,13 @@ inputs act on them as the audio surface's would.
 The hub keeps each surface's latest declaration, and uses it to choose the verdict flow, to list
 the targets of **Show on…** (WCALL-AREQ9) and to find the surface that carries a companion
 display's audio.
+
+✓ A surface is **online** while at least one page is subscribed to the user's ring stream as it
+(`?surface=<id>`). The hub counts those subscriptions as they open and close, so a closed tab is
+offline at once, and a hub restart starts every surface offline until its pages reconnect. The last
+seen time says when a surface last subscribed; it cannot say whether it still is, so it is not used
+for this. **Show on…** lists only online surfaces, since only an open page receives the call.
+_Approved 2026-12-12 by ZK (online surfaces)._
 
 _The three subsections above, the review paragraph of The Inbox Voice Mode and
 `[voice.inbox_mode]`: approved 2026-11-30 by ZK (call-surfaces q4)._

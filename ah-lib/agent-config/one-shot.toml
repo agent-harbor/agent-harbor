@@ -7,7 +7,7 @@
 # replace it without a rebuild.
 #
 # Every row is grounded in the agent's installed `--help` and in its output
-# measured through `ah <agent> --non-interactive` (xps-nixos, 2026-12-08/09).
+# measured through `ah <agent> --non-interactive` (2026-12-08/09).
 # A row applies from its `min-version` on; an agent with no row, or installed
 # below every row's `min-version`, cannot serve one-shot calls
 # (`no_one_shot_mode`). Keep the rows current per agent version, like the

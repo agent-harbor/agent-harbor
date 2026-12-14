@@ -7,7 +7,14 @@
 import 'solid-devtools';
 import { mount, StartClient } from '@solidjs/start/client';
 
+import { setLocale } from '@agent-harbor/webui-shared/l10n';
+
 import { applyWindowControls } from './lib/window-controls';
+
+// The interface language the server rendered with (its `<html lang>`), so
+// hydration renders the same text (specs/Localization.md § WebUI, "Server
+// rendering").
+setLocale([document.documentElement.lang || 'en'], {});
 
 // The OS window controls' safe area (the desktop app on every OS: the
 // controls overlay a corner of the window), before the first render, so the

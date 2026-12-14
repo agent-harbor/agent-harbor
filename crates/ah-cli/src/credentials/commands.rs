@@ -27,7 +27,7 @@ use crossterm::style::Stylize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Args)]
 pub struct CredentialsArgs {
@@ -815,7 +815,9 @@ pub struct ImportArgs {
     /// The service credential kind (with `--service`).
     #[arg(long, value_enum)]
     pub kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
-    /// Read the service secret from this file (with `--service`).
+    /// Read the service secret from this file (with `--service`), or, with
+    /// `import muse`, the Muse `auth.json` to import instead of Muse's own
+    /// (`${XDG_CONFIG_HOME:-~/.config}/muse/auth.json`).
     #[arg(long)]
     pub secret_file: Option<PathBuf>,
     /// The secret material inline (with `--service`); falls back to
@@ -1211,6 +1213,11 @@ pub enum AgentKind {
     /// `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`; `import` reads
     /// Copilot's plaintext `config.json` login.
     Copilot,
+    /// Muse Code: `add` stores a Meta API key read from stdin (or typed
+    /// without echo); `import` reads Muse's file-backend `auth.json`
+    /// (`${XDG_CONFIG_HOME:-~/.config}/muse/auth.json`, or `--secret-file`):
+    /// an API key, or a Meta-account login that stays on this device.
+    Muse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1537,16 +1544,30 @@ impl CredentialsArgs {
                             "`import` requires an agent (or `--service <name>` for a service credential)"
                         )
                     })?;
+                    // `--secret-file` names Muse's `auth.json` for `import muse`;
+                    // any other agent reads its own login, so the flag would
+                    // be ignored there: refuse it rather than import another
+                    // login than the one the operator named.
+                    if secret_file.is_some() && !matches!(agent, AgentKind::Muse) {
+                        anyhow::bail!(
+                            "`--secret-file` is read with `--service`, or as Muse's auth.json \
+                             with `import muse`; `import {}` reads the agent's own login",
+                            agent_kind_to_software(&agent).cli_arg()
+                        );
+                    }
                     let pass =
                         maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
                     import_account(
                         agent,
                         name,
-                        encrypted,
-                        pass.as_deref(),
-                        vault_passphrase,
+                        ImportOptions {
+                            encrypted,
+                            passphrase: pass.as_deref(),
+                            vault_passphrase,
+                            json_output: self.json,
+                            source_file: secret_file.as_deref(),
+                        },
                         &credentials_config,
-                        self.json,
                     )
                     .await
                 }
@@ -3360,6 +3381,21 @@ async fn add_account(
                 )
                 .await?
         }
+        // A Meta API key for Muse Code, read from stdin or typed without
+        // echo (CRED-AREQ14, CRED-AREQ11): no login flow runs. It is a static
+        // key, sealed for every device below.
+        AgentKind::Muse => {
+            let payload = crate::credentials::muse::api_key_payload_for_add()?;
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    payload,
+                    encrypted,
+                    passphrase,
+                )
+                .await?
+        }
         // An Amp API key, supplied by the operator (G6): no login flow runs.
         AgentKind::Amp => {
             let payload = crate::credentials::amp::api_key_payload_for_add()?;
@@ -3842,6 +3878,18 @@ async fn refuse_family_name_conflict(
     Ok(())
 }
 
+/// The note `ah credentials import muse` prints for a Meta-account login,
+/// which stays on this device (`specs/Credential-Automation.md` CRED-AREQ14).
+fn muse_login_kept_local_note(label: &str) -> String {
+    format!(
+        "{label} is a Muse Meta-account login. Each holder of it mints its own Meta API key from \
+         its access token, and whether a mint on one host revokes another host's key is not \
+         measured yet, so it is kept on this device and not sealed for the other devices of the \
+         vault (CRED-AREQ14). `ah muse` on this device uses it; another host needs a Meta API \
+         key (`ah credentials add muse`, which is synced to every device) or its own login."
+    )
+}
+
 /// Convert CLI AgentKind to AgentSoftware
 fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
     match agent {
@@ -3857,6 +3905,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Goose => ah_credentials::AgentSoftware::Goose,
         AgentKind::Qwen => ah_credentials::AgentSoftware::Qwen,
         AgentKind::Copilot => ah_credentials::AgentSoftware::Copilot,
+        AgentKind::Muse => ah_credentials::AgentSoftware::Muse,
     }
 }
 
@@ -3872,11 +3921,14 @@ pub(crate) async fn import_for_onboarding(
     import_account(
         agent,
         Some(account_name.to_owned()),
-        false,
-        None,
-        None,
+        ImportOptions {
+            encrypted: false,
+            passphrase: None,
+            vault_passphrase: None,
+            json_output: true,
+            source_file: None,
+        },
         config,
-        true,
     )
     .await
 }
@@ -3905,21 +3957,39 @@ pub(crate) async fn reauth_for_onboarding(
     .await
 }
 
+/// The options of one `ah credentials import <agent>`.
+struct ImportOptions<'a> {
+    /// Store the credential encrypted at rest.
+    encrypted: bool,
+    /// The at-rest passphrase, with `encrypted`.
+    passphrase: Option<&'a str>,
+    /// The vault passphrase for the seal (flag, else the usual sources).
+    vault_passphrase: Option<String>,
+    /// Print the JSON report.
+    json_output: bool,
+    /// The file to import instead of the agent's own (`--secret-file`; read
+    /// by `import muse` only).
+    source_file: Option<&'a Path>,
+}
+
 /// Import existing credentials from the system without re-authenticating.
 ///
 /// This reads credentials from the user's home directory, keychain, or environment
 /// variables (depending on the agent) and stores them in AH's credential storage.
-#[allow(clippy::too_many_arguments)]
 async fn import_account(
     agent: AgentKind,
     name: Option<String>,
-    encrypted: bool,
-    passphrase: Option<&str>,
-    vault_passphrase: Option<String>,
+    options: ImportOptions<'_>,
     config: &CredentialsConfig,
-    json_output: bool,
 ) -> Result<()> {
     use ah_credentials::{Account, storage::write_account_credentials};
+    let ImportOptions {
+        encrypted,
+        passphrase,
+        vault_passphrase,
+        json_output,
+        source_file,
+    } = options;
 
     if matches!(agent, AgentKind::Opencode) {
         return crate::credentials::import_opencode::import_opencode(
@@ -4086,6 +4156,12 @@ async fn import_account(
         AgentKind::Amp => (
             crate::credentials::amp::import_payload(proxy_device.is_some()).await?,
             ah_credentials::AgentSoftware::Amp,
+        ),
+        // Muse's file-backend `auth.json` (CRED-AREQ14): its Meta entry,
+        // verbatim. The proxy does not serve Muse, so no custody applies.
+        AgentKind::Muse => (
+            crate::credentials::muse::import_payload(source_file, &account_name)?,
+            ah_credentials::AgentSoftware::Muse,
         ),
     };
 
@@ -4268,8 +4344,14 @@ async fn import_account(
         }
     }
     // The rotating notice goes to stderr in both modes, so `--json` stdout
-    // stays a single JSON document.
-    if matches!(seal, None | Some(vault_bridge::SealAfterStore::KeptLocal)) {
+    // stays a single JSON document. A Muse Meta-account login has no
+    // refresh-token hazard and no LLM proxy custody, so its note says what
+    // keeps it on this device instead (CRED-AREQ14).
+    let muse_login = agent_software == ah_credentials::AgentSoftware::Muse
+        && ah_credentials::muse_login::is_account_login(&credentials);
+    if muse_login && matches!(seal, None | Some(vault_bridge::SealAfterStore::KeptLocal)) {
+        eprintln!("  Note: {}", muse_login_kept_local_note(&label));
+    } else if matches!(seal, None | Some(vault_bridge::SealAfterStore::KeptLocal)) {
         eprintln!(
             "  Note: {}",
             vault_bridge::rotating_credential_warning(&label)

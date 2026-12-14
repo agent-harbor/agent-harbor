@@ -31,6 +31,11 @@
  * ```
  */
 
+import { format, t } from '../l10n';
+
+/** The message shown when the branch list could not be fetched (two call sites). */
+const failedToLoadBranches = () => format(t`Failed to load branches`);
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -411,7 +416,7 @@ export class BranchSelectorVM {
    */
   setLoadingState(state: BranchLoadingState, error?: string): void {
     this._loadingState = state;
-    this._loadingError = state === 'error' ? (error ?? 'Failed to load branches') : null;
+    this._loadingError = state === 'error' ? (error ?? failedToLoadBranches()) : null;
   }
 
   /**
@@ -564,7 +569,8 @@ export class BranchSelectorVM {
    */
   setValidationState(state: BranchValidationState, error?: string): void {
     this._validationState = state;
-    this._validationError = state === 'invalid' ? (error ?? 'Branch does not exist') : null;
+    this._validationError =
+      state === 'invalid' ? (error ?? format(t`Branch does not exist`)) : null;
   }
 
   /**
@@ -736,23 +742,26 @@ export class BranchSelectorVM {
    */
   get emptyStateMessage(): string {
     if (!this.hasRepository) {
-      return 'Select a repository first';
+      return format(t`Select a repository first`);
     }
 
     if (this.isLoading) {
-      return 'Loading branches...';
+      return format(t`Loading branches...`);
     }
 
     if (this.hasLoadingError) {
-      return this._loadingError ?? 'Failed to load branches';
+      return this._loadingError ?? failedToLoadBranches();
     }
 
     if (this.isFilterResultEmpty) {
-      return `No branches matching "${this._filterQuery}"`;
+      const query = this._filterQuery;
+      return format(
+        t({ comment: 'query: the filter text the user typed' })`No branches matching "${query}"`,
+      );
     }
 
     if (this.isBranchListEmpty) {
-      return 'No branches found in repository';
+      return format(t`No branches found in repository`);
     }
 
     return '';

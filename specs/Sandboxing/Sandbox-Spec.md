@@ -196,7 +196,7 @@ capability.
 | `filesystem.tmpfs_size`                      | ✓                                                   | ☐ measure     | ☐ measure       | refused        | refused |
 | `network: Allowlist`                         | ✓ dns+nft                                           | ☐ measure     | ☐ measure       | refused        | refused |
 | `network: Brokered`                          | ✓ egress broker                                     | ☐ measure     | ☐ measure       | refused        | refused |
-| `nesting` (`containers`, `vms`, `kvm`)       | refused: `containers` or `vms` off ¹                | ☐ measure     | ☐ measure       | refused        | refused |
+| `nesting` (`containers`, `vms`, `kvm`)       | refused: `vms` off ¹                                | ☐ measure     | ☐ measure       | refused        | refused |
 | `process` (`debug`, `mmap_exec`)             | refused: `debug` off, any `mmap_exec` restriction ¹ | ☐ measure     | ☐ measure       | refused        | refused |
 | `escape`                                     | admitted, either value ¹                            | ☐ measure     | ☐ measure       | refused        | refused |
 | `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2                                        | ☐ measure     | ✓ Job Objects   | refused        | refused |
@@ -236,7 +236,7 @@ is admitted on that path.
 | Field                   | `ah sandbox`                                       | `ah agent start` |
 | ----------------------- | -------------------------------------------------- | ---------------- |
 | `filesystem.tmpfs_size` | ✓ every value                                      | ✓ every value    |
-| `nesting.containers`    | refused: `false`                                   | refused: `false` |
+| `nesting.containers`    | ✓ both values                                      | ✓ both values    |
 | `nesting.vms`           | refused: `false`                                   | refused: `false` |
 | `nesting.kvm`           | `true` admitted                                    | `true` admitted  |
 | `process.debug`         | refused: `false`                                   | refused: `false` |
@@ -246,7 +246,12 @@ is admitted on that path.
 On both paths `tmpfs_size` is the size of the private `/tmp`: a write
 beyond it fails, and the same write succeeds at the default, which is half
 the resolved `memory_max` on both. With `containers = true`, the default,
-both paths expose the host's `/dev/fuse` to the workload.
+both paths expose the host's `/dev/fuse` to the workload, which can create
+user namespaces as on the host. With `containers = false` both paths hide
+`/dev/fuse` and deny the workload, and everything it starts, the creation of
+any namespace: `unshare -U` fails, and a raw `unshare` or `clone` with a
+`CLONE_NEW*` flag fails with `EPERM`
+([Local-Sandboxing-on-Linux § 9](Local-Sandboxing-on-Linux.md#9-nested-virtualization-optional-capability)).
 
 `escape` is the one field Linux `local` admits whatever its value, although
 no launcher reads it. Neither launch path has an escape hatch, so `allowed`
@@ -453,8 +458,9 @@ Windows admission is SBP-M5 and SBP-M6.
   `local` launch path's table.
 - `ah_sandbox_refuses_each_unenforced_value_before_launching`,
   `ah_agent_start_refuses_each_unenforced_value_before_launching`,
-  `ah_sandbox_enforces_tmpfs_size`, `ah_agent_start_enforces_tmpfs_size` and
-  `ah_agent_start_exposes_dev_fuse_with_containers`
+  `ah_sandbox_enforces_tmpfs_size`, `ah_agent_start_enforces_tmpfs_size`,
+  `ah_agent_start_exposes_dev_fuse_with_containers` and
+  `containers_false_denies_user_namespaces_on_both_paths`
   ([`sandbox_unenforced_refusals_linux.rs`](../../crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs)):
   through the real `ah` binary, each refused value, from a flag, an
   `AH_SANDBOX_*` variable or the configuration, exits `2` with
@@ -465,7 +471,11 @@ Windows admission is SBP-M5 and SBP-M6.
   default is half its `--memory-max` and, with nothing set, the same as
   `ah sandbox`'s; with `containers = true` (the default, a flag or the
   configuration) the agent's `/dev/fuse` is the host's device, as in
-  `ah sandbox`, while the always-hidden `/dev/mem` reads as hidden there.
+  `ah sandbox`, while the always-hidden `/dev/mem` reads as hidden there;
+  with `containers = false` (a flag or the configuration) neither path's
+  workload creates a user namespace (`unshare -U`, a raw `clone` and
+  `unshare` with `CLONE_NEWUSER` fail with `EPERM`) while `ptrace` still
+  works, and with `containers = true` and on the host it creates one.
 
 ## Workspace write boundary
 

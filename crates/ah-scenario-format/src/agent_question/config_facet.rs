@@ -563,7 +563,7 @@ pub(super) const NO_PATHS: &[&str] = &[];
 
 /// Where the SAC-M2 measurements are recorded.
 const SAC_M2_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M2 Implementation \
-     Details: Measurements (nixos-ci-bare-004, 2026-12-04)";
+     Details: Measurements (2026-12-04)";
 
 /// Where the SAC-M8 measurements of Copilot CLI's command, subagent and
 /// permission forms are recorded.
@@ -1062,7 +1062,7 @@ pub const COMMAND_RECORDS: &[ConfigFacetEntry] = &[
 
 /// Where the SAC-M4 measurements are recorded.
 const SAC_M4_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M4 Implementation \
-     Details: Measurements (nixos-ci-bare-003, 2026-12-05 and 2026-12-06)";
+     Details: Measurements (2026-12-05 and 2026-12-06)";
 
 /// The native-forms table of the subagents page, for rows with no measurement.
 const SUBAGENTS_TABLE: Basis = Basis::Documented {
@@ -1302,7 +1302,7 @@ pub const SUBAGENT_RECORDS: &[ConfigFacetEntry] = &[
         known_paths: NO_PATHS,
         basis: Basis::Documented {
             source: "cursor-agent 2026.11.10-731fb78 bundle (index.js: computeAgentsDirs and \
-                     the readonly executors), read on nixos-ci-bare-003",
+                     the readonly executors)",
             date: "2026-12-05",
         },
     },
@@ -1502,7 +1502,7 @@ pub const RULE_UNDER_UNATTENDED: &str = "unattended";
 
 /// Where the SAC-M6 measurements are recorded.
 const SAC_M6_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M6 Implementation \
-     Details: Measurements (nixos-ci-bare-003, 2026-12-06)";
+     Details: Measurements (2026-12-06)";
 
 /// The `strict` key: a check Agent Harbor makes before launching, so no
 /// agent needs a form for it.
