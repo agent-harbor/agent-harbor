@@ -115,6 +115,14 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
     return state;
   };
   const ended = () => vm.endedReason() !== undefined;
+  // Show on… sends this call; the list leaves out this tab, which carries its audio.
+  const showOnServices = props.services.showOn;
+  const showOn = showOnServices
+    ? {
+        targets: () => showOnServices.targets(),
+        show: (surfaceId: string) => showOnServices.show(answered.callId, surfaceId),
+      }
+    : undefined;
   const panelOpen = () => !collapsed() || ended();
   createEffect(() => props.onPanelOpen?.(panelOpen()));
   onCleanup(() => props.onPanelOpen?.(false));
@@ -128,6 +136,7 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           microphone={microphone()}
           showTimings={props.showTimings}
           activation={ended() ? undefined : activation}
+          showOn={ended() ? undefined : showOn}
           onCollapse={ended() ? undefined : () => setCollapsed(true)}
         />
       </div>

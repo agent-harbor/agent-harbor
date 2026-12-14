@@ -133,6 +133,8 @@ pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod voice_call_records;
+/// The voice endpoint registry (Voice-Apps.md § Pairing and signed requests).
+pub mod voice_endpoints;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -700,6 +702,7 @@ pub use telemetry_badges::{
     PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
     badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
+pub use voice_endpoints::{PinOutcome, VoiceEndpointRow, VoiceEndpointStore};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

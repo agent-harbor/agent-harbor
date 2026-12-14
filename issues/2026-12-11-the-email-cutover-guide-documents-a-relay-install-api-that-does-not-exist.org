@@ -1,0 +1,48 @@
+#+TITLE: The email cutover guide documents a relay-mode install and transport switch through an API that does not exist
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc
+  :area: docs/operations/email-cutover.md, crates/ah-rest-server/src/handlers/email_oauth.rs
+  :END:
+
+* Observed
+
+  =docs/operations/email-cutover.md= § 4.1 creates a relay-mode install with
+  =POST /api/v1/chat/email/install= carrying ="transport": "relay"=,
+  =relay_provider= and =relay_signing_secret=, and says the response
+  carries the =webhook_secret=. § 6 switches an install to relay mode with
+  =PATCH /api/v1/chat/email/install/<install-id>=. At this revision
+  =InstallRequest= has no =transport=, =relay_provider= or
+  =relay_signing_secret= field (and requires the IMAP fields),
+  =InstallResponse= has no =webhook_secret=, and the router serves only
+  =POST /chat/email/install= and =DELETE /chat/email/install/:id=. An
+  operator has no supported way to write relay credentials, so nothing can
+  validate them when they are written: the relay webhook validates them on
+  every request instead (=RelayCredentials::from_install_metadata=).
+
+* Expected
+
+  The runbook describes the API the server serves. A relay install API, when
+  it lands, refuses credentials that break the relay-secret rule
+  (=specs/Communication-Channels.md= § "Inbound authentication", "Relay
+  credentials", proposed 2026-12-11) when they are written, not only when
+  the first webhook arrives.
+
+* Evidence
+
+  =crates/ah-rest-server/src/handlers/email_oauth.rs= (=InstallRequest=,
+  =InstallResponse=); =crates/ah-rest-server/src/server.rs= (the
+  =/chat/email/install= routes).
+
+* Suggested direction
+
+  Either implement relay installs (and the transport switch) with
+  =RelayCredentials::from_install_metadata= as their validation, or mark the
+  two runbook passages as planned. The first needs a spec change.
+
+* Related
+
+  =specs/Communication-Channels.md= § "Inbound authentication".

@@ -203,7 +203,13 @@ pub async fn tenant_middleware(
 ) -> Response {
     // Skip tenant resolution for certain paths that don't require tenant context
     let path = req.uri().path();
-    if is_tenant_exempt_path(path) || is_llm_proxy_service_request(req.method(), path) {
+    if is_tenant_exempt_path(path)
+        || is_llm_proxy_service_request(req.method(), path)
+        // Voice-Apps.md § "Pairing and signed requests": an unpaired
+        // endpoint's pairing request (limited per source address) and its
+        // signed status request authenticate themselves.
+        || crate::handlers::voice_endpoints::is_endpoint_request(req.method(), path)
+    {
         // Still inject a default tenant context for compatibility. The
         // TeamContext extension is injected on ALL paths (OT2) so handlers can
         // always extract it; exempt paths carry the org-level default.
