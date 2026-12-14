@@ -2408,6 +2408,10 @@ pub struct AppState {
     /// installs none and answers `501`. Tests may instead publish scripted
     /// snapshots through [`crate::fleet_balance::fleet_balance_channel`].
     pub fleet_balance: Option<crate::fleet_balance::FleetBalanceSource>,
+    /// The stored changes of the Fleet Balance remedies, which the fleet
+    /// event stream sends as `remedy` events (Remedies.md § REST; FBAL-M4,
+    /// [`crate::fleet_remedies`]).
+    pub fleet_remedy_events: crate::fleet_remedies::RemedyEvents,
 
     /// Multi-server tray aggregator (Remote-Mode M4).
     ///
@@ -2576,6 +2580,10 @@ pub struct AppState {
     /// ends each (`crate::voice_rings`), and the bridge to the call engine
     /// that runs the answered ones (`crate::voice_engine`).
     pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
+
+    /// Waiting voice endpoint pairings and the signed requests' replay
+    /// window (`crate::voice_endpoints`); the registry itself is in `db`.
+    pub voice_endpoints: Arc<crate::voice_endpoints::VoiceEndpoints>,
 
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,

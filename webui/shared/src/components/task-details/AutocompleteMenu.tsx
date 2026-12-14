@@ -20,16 +20,26 @@ import {
   type CompletionKind,
   type ComposerMode,
 } from '../../viewmodel/autocomplete-vm.js';
+import { format, t } from '../../l10n';
 
-const KIND_WORD: Record<CompletionKind, string> = {
-  'workspace-file': 'file',
-  file: 'file',
-  directory: 'folder',
-  workflow: 'workflow',
-  'agent-command': 'agent',
-  command: 'shell',
-  term: 'term',
-};
+/** The word naming a candidate's kind, in the current locale. */
+function kindWord(kind: CompletionKind): string {
+  switch (kind) {
+    case 'workspace-file':
+    case 'file':
+      return format(t({ ctx: 'completion kind' })`file`);
+    case 'directory':
+      return format(t({ ctx: 'completion kind' })`folder`);
+    case 'workflow':
+      return format(t({ ctx: 'completion kind' })`workflow`);
+    case 'agent-command':
+      return format(t({ ctx: 'completion kind' })`agent`);
+    case 'command':
+      return format(t({ ctx: 'completion kind' })`shell`);
+    case 'term':
+      return format(t({ ctx: 'completion kind' })`term`);
+  }
+}
 
 /** A 14 px stroke icon per kind, in the composer's icon set. */
 function KindIcon(props: { kind: CompletionKind }): JSX.Element {
@@ -115,6 +125,16 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
   let list: HTMLUListElement | undefined;
   const title = () => props.state.token?.trigger.title ?? '';
   const needle = () => props.state.token?.needle ?? '';
+  const emptyText = () => {
+    const typed = needle();
+    return typed
+      ? format(
+          t({
+            comment: 'typed: the text typed after the completion trigger',
+          })`Nothing matches “${typed}”.`,
+        )
+      : format(t`Nothing to offer here.`);
+  };
 
   // Keep the highlighted row in view as the arrows move it.
   createEffect(() => {
@@ -126,7 +146,7 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
 
   return (
     <div
-      class="@container absolute bottom-full left-0 z-40 mb-1 w-full max-w-[min(560px,100%)] overflow-hidden rounded-lg border border-bdr-interactive bg-surface-overlay text-xs shadow-lg"
+      class="@container absolute bottom-full start-0 z-40 mb-1 w-full max-w-[min(560px,100%)] overflow-hidden rounded-lg border border-bdr-interactive bg-surface-overlay text-xs shadow-lg"
       data-testid="autocomplete-menu"
       data-status={props.state.status}
       data-trigger={props.state.token?.trigger.kind}
@@ -139,23 +159,28 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
           {title()}
         </span>
         <span class="min-w-0 truncate text-muted" data-testid="autocomplete-scope">
-          {props.mode === 'session' ? 'in this session' : 'for the new task'}
+          {props.mode === 'session'
+            ? format(t({ ctx: 'completion scope' })`in this session`)
+            : format(t({ ctx: 'completion scope' })`for the new task`)}
         </span>
         <span
-          class="ml-auto hidden flex-none gap-2 text-muted @min-[520px]:flex"
+          class="ms-auto hidden flex-none gap-2 text-muted @min-[520px]:flex"
           aria-hidden="true"
         >
           <span>
-            <kbd class="kbd">↑↓</kbd> choose
+            <kbd class="kbd">↑↓</kbd> {format(t({ ctx: 'completion key hint' })`choose`)}
           </span>
           <span>
-            <kbd class="kbd">Tab</kbd> complete
+            <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Tab`)}</kbd>{' '}
+            {format(t({ ctx: 'completion key hint' })`complete`)}
           </span>
           <span>
-            <kbd class="kbd">Enter</kbd> insert
+            <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Enter`)}</kbd>{' '}
+            {format(t({ ctx: 'completion key hint' })`insert`)}
           </span>
           <span>
-            <kbd class="kbd">Esc</kbd> close
+            <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Esc`)}</kbd>{' '}
+            {format(t({ ctx: 'completion key hint' })`close`)}
           </span>
         </span>
       </div>
@@ -166,12 +191,12 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
               class="h-3 w-3 flex-none animate-spin rounded-full border-2 border-brand border-t-transparent motion-reduce:animate-none"
               aria-hidden="true"
             />
-            Searching…
+            {format(t`Searching…`)}
           </p>
         </Match>
         <Match when={props.state.status === 'empty'}>
           <p class="px-2.5 py-2 text-secondary" role="status" data-testid="autocomplete-empty">
-            {needle() ? `Nothing matches “${needle()}”.` : 'Nothing to offer here.'}
+            {emptyText()}
           </p>
         </Match>
         <Match when={props.state.status === 'unavailable'}>
@@ -193,7 +218,8 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
               <path d="M12 8v4m0 4h.01" />
             </svg>
             <span>
-              <span class="text-primary">Completion is unavailable.</span> {props.state.reason}
+              <span class="text-primary">{format(t`Completion is unavailable.`)}</span>{' '}
+              {props.state.reason}
             </span>
           </p>
         </Match>
@@ -228,7 +254,7 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
                   <span class="text-secondary">
                     <KindIcon kind={item.kind} />
                   </span>
-                  <span class="min-w-0 flex-1 truncate font-mono text-[12px]">
+                  <span class="min-w-0 flex-1 truncate font-mono text-[12px]" dir="ltr">
                     <Highlighted label={item.label} needle={needle()} />
                   </span>
                   <Show when={item.detail}>
@@ -236,7 +262,7 @@ export function AutocompleteMenu(props: AutocompleteMenuProps): JSX.Element {
                       {item.detail}
                     </span>
                   </Show>
-                  <span class="flex-none text-[11px] text-muted">{KIND_WORD[item.kind]}</span>
+                  <span class="flex-none text-[11px] text-muted">{kindWord(item.kind)}</span>
                 </li>
               )}
             </For>
@@ -268,7 +294,8 @@ export function GhostText(props: {
       aria-hidden="true"
       data-testid="autocomplete-ghost"
     >
-      <div style={{ transform: `translateY(${-props.scrollTop}px)` }}>
+      {/* `dir="auto"` as the field's: the same text, so the same direction. */}
+      <div dir="auto" style={{ transform: `translateY(${-props.scrollTop}px)` }}>
         <span class="invisible">{props.text.slice(0, props.caret)}</span>
         <span class="text-muted opacity-60" data-testid="autocomplete-ghost-shared">
           {props.shared}

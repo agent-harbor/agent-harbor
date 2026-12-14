@@ -234,10 +234,19 @@ fn read_file(repo_path: &Path, filename: &str) -> String {
 ///
 /// Returns the base URL (e.g., `http://127.0.0.1:12345`) and a join handle
 /// for the server task. The server binds to an ephemeral port.
+///
+/// The handler applies a delta only for the owner's authenticated REST
+/// credential and only inside the server's workspace roots
+/// (`specs/REST-Service/API.md` § Workspace Delta Application). This router
+/// stands in for the data-auth layer by marking every request as the owner's,
+/// and confines the handler to the system temporary directory, where these
+/// tests create their checkouts; `crates/ah-rest-server/tests/delta_apply_authorization.rs`
+/// tests the authorization itself on the real router.
 async fn spawn_delta_server() -> (String, tokio::task::JoinHandle<()>) {
-    use axum::{Router, routing::post};
+    use axum::{Extension, Router, routing::post};
 
-    let config = ah_rest_server::ServerConfig::default();
+    let mut config = ah_rest_server::ServerConfig::default();
+    config.execution.allowed_workspace_prefixes = Some(vec![std::env::temp_dir()]);
     let deps = ah_rest_server::mock_dependencies::MockServerDependencies::new(config)
         .await
         .expect("mock deps");
@@ -248,6 +257,9 @@ async fn spawn_delta_server() -> (String, tokio::task::JoinHandle<()>) {
             "/api/v1/delta/apply",
             post(ah_rest_server::handlers::delta::apply_delta_handler),
         )
+        .layer(Extension(
+            ah_rest_server::data_auth::DataPrincipal::RestCredential,
+        ))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

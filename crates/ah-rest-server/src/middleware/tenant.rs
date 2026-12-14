@@ -203,7 +203,13 @@ pub async fn tenant_middleware(
 ) -> Response {
     // Skip tenant resolution for certain paths that don't require tenant context
     let path = req.uri().path();
-    if is_tenant_exempt_path(path) || is_llm_proxy_service_request(req.method(), path) {
+    if is_tenant_exempt_path(path)
+        || is_llm_proxy_service_request(req.method(), path)
+        // Voice-Apps.md § "Pairing and signed requests": an unpaired
+        // endpoint's pairing request (limited per source address) and its
+        // signed status request authenticate themselves.
+        || crate::handlers::voice_endpoints::is_endpoint_request(req.method(), path)
+    {
         // Still inject a default tenant context for compatibility. The
         // TeamContext extension is injected on ALL paths (OT2) so handlers can
         // always extract it; exempt paths carry the org-level default.
@@ -662,6 +668,10 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // SDS5: the WebUI's one-time login exchange authenticates the caller
         // by the single-use code it redeems (`crate::data_auth::ui_login`).
         || path == crate::data_auth::UI_LOGIN_PATH
+        // M8 E2b: a launcher's registration of its session's connector record
+        // authenticates its own caller by the single-use registration token in
+        // its body (`handlers::session_connector_records`).
+        || crate::handlers::session_connector_records::is_registration_path(path)
         // Self-Hosted-Fleet §3.9: the WebUI password sign-in authenticates its
         // own caller (the password, through its throttle).
         || path == crate::webui_password::PASSWORD_SESSION_PATH
@@ -689,6 +699,11 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         // their own HMAC signature (Communication-Channels.md "The inbound
         // message API"); there is no user session or tenant to resolve.
         || path == "/api/v1/inbound-email/messages"
+        // The captcha ledger's helper routes (AQ12): the daemon's browser
+        // helpers attest every call with the key the daemon registered them
+        // with (`crate::captcha_ledger`); there is no user session to resolve.
+        || path == crate::captcha_ledger::RESERVATIONS_PATH
+        || path == crate::captcha_ledger::SETTLEMENTS_PATH
         // Inbound Email M8: the agent-mailbox relay webhooks authenticate with
         // the relay provider's own signature or Basic credentials.
         || path == "/api/v1/inbound-email/relay/mailgun/mime"

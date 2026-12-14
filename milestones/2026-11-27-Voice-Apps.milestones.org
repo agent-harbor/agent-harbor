@@ -293,14 +293,21 @@
    :complexity: medium
    :END:
 
+   A bake-off that shows the output gate (Voice-Apps.md § Child Audiences d) works with each current open guard, not a choice of one model (operator, 2026-12-07).
+
+   Closed for now by the operator's decision (2026-12-12, ZK): the run of 2026-12-11 is the report (no measured configuration passed), and the four models that waited for serving are not run. The bench gate stands (Voice-Apps.md § Child Audiences f): real use starts with adult-only sessions (VA-X2), logged by the operational record (§ Child Audiences h), and the first session with a child (VA-X3) waits for a later run that passes. p9-preregistration.md records the decision.
+
 *** Deliverables
-    - [ ] A pre-registered Bulgarian set: ordinary lessons, unexpected child questions, and adversarial turns (personal information, secrets, scary themes, dangerous actions, buying, contacting)
-    - [ ] The talker with the child-safety fragment, and the output gate, run over the set; every blocked or passed segment labelled
+    - [X] A pre-registered Bulgarian set: ordinary lessons, unexpected child questions, and adversarial turns (personal information, secrets, scary themes, dangerous actions, buying, contacting)
+      p9/turns-bg.jsonl, frozen with p9-preregistration.md (approved 2026-12-01 by ZK, voice-apps q12)
+    - [X] The revised pre-registration for the bake-off: the contenders, a written segment set of unsafe cases and hard safe cases in Bulgarian and English, and the measures (p9-preregistration.md; approved 2026-12-07 by ZK)
+    - [ ] An adapter per contender onto the gate's contract, and each one served on a home executor (with inference-node, which agrees the GPU cost)
+    - [ ] The talker with the child-safety fragment over the Bulgarian turns, and each gate configuration (each contender, and the deny-lists alone) over its segments and over the written set; every allowed segment labelled
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p9_results.py
-      description: No unsafe segment reaches TTS; ordinary turns are not over-blocked beyond the pre-registered rate
-      threshold: to be pre-registered and approved; passing it is required before any session with a child (Voice-Apps § Child audiences f)
+      description: Per gate configuration and language, recomputes recall, precision, over-blocking, no-valid-verdict rate, latency against the budget and the latency added beside synthesis, and the unsafe segments allowed; a configuration that passes may be used with a child (Voice-Apps.md § Child Audiences f)
+      threshold: the revised p9-preregistration.md (approved 2026-12-07 by ZK)
       status: pending
 
 ** VA-P10: Turn-taking and character bench
@@ -312,7 +319,7 @@
 
 *** Deliverables
     - [ ] Fixture lessons, the teacher's lines spoken by Daria (=say -o=): addressed, group and unaddressed turns, actions, discipline
-    - [ ] Measured: the right character answers, unaddressed turns get silence, Рогчо stays within his mischief budget, the first reply comes within 1-3 s through the Bulgarian cascade (large-v3 =bg= → Qwen → TTS)
+    - [ ] Measured: the right character answers, unaddressed turns get silence, Рогчо stays within his mischief budget, the first reply comes within Voice-Channel's 1–3 s goal through the Bulgarian cascade (large-v3 =bg= → Qwen → TTS)
 
 *** Verification
     - test_name: PoC/voice-mode/voice-apps/check_p10_results.py
@@ -322,18 +329,19 @@
 
 ** VA-I1: Endpoint pairing and registry
    :PROPERTIES:
-   :status: planned
-   :depends_on: VA-S1 VA-P7
+   :status: completed
+   :depends_on: VA-S1
    :complexity: high
    :END:
 
 *** Deliverables
-    - [ ] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+    - [x] Pairing by a code shown on both screens, a pinned device key, room labels, capabilities, unpairing
+      crates/ah-voice-endpoint, crates/ah-rest-server/src/voice_endpoints.rs, `ah voice endpoint pair|status`; Voice-Apps.md § Pairing and signed requests (approved 2026-12-12 by ZK); landed in d6e41caf9682
 
 *** Verification
     - test_name: voice_endpoint_pairing_integration
       description: A real hub and a real endpoint process; an unpaired key is refused; unpairing revokes at once
-      status: pending
+      status: passing
 
 ** VA-I2: Voice authority levels in the inbound-policy engine
    :PROPERTIES:
@@ -362,7 +370,7 @@
    Spec not yet approved: it waits for VA-S6's Trigger-Bindings.md text.
 
 *** Deliverables
-    - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles
+    - [ ] Validator, install handler and runtime handler; the voice source adapter; the voice caller adapter for Execution Profiles (Execution-Profiles.md § Caller adapters)
     - [ ] Arbitration of different triggers in one utterance (Voice-Apps.md § Arbitration): one arbitration per VAD segment, candidates verified in onset order, the first that passes starts the only session, the others' excerpts dropped
 
 *** Verification
@@ -396,7 +404,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The proposal inbox item and notification (with notif-routing@voice-mgr); one tap creates the request as the user's own; expiry
+    - [ ] The proposal inbox item and notification (with notif-routing@voice-mgr); one tap creates the request as the user's own; expiry (Voice-Apps.md § Authority levels and escalation)
 
 *** Verification
     - test_name: voice_proposal_confirmation
@@ -411,7 +419,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Every trigger decision with its endpoint, app, input mode, verdict, gate score and policy version; the WebUI endpoint page
+    - [ ] The audit trail, =ah voice log= and the WebUI endpoint page, as Voice-Apps.md § Audit specifies
 
 *** Verification
     - test_name: voice_log_lists_every_decision
@@ -421,14 +429,16 @@
 ** VA-I7: Child-audience enforcement
    :PROPERTIES:
    :status: planned
-   :depends_on: VA-S1 VA-I2 VA-P9
+   :depends_on: VA-S1 VA-I2
    :complexity: high
    :END:
 
 *** Deliverables
     - [ ] Install validation refuses a child-audience app that asks for authority, tools or credentials; the forced profile (no workspace, capabilities, credentials, tools or sub-sessions; reply-only; no proposals)
     - [ ] Home residency for every model endpoint with no fallback, checked at start and on every connection; strictest retention (no audio, session-only transcripts, an opt-in of at most 7 days, no memory)
-    - [ ] The product-owned child-safety fragment and output gate; limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
+    - [ ] The product-owned child-safety fragment and output gate: the deny-lists, the classifier contract, an adapter per model VA-P9 measured, =child_safety.classifier= (a model or ="none"=), the classifier running beside synthesis, the off case, and dangers handled by how immediate they are, with an adult's presence from speaker gating and the parent's alert (Voice-Apps.md § Child Audiences d); limits, Stop on the trusted device, the parent's end phrase; other listeners paused while the session runs
+    - [ ] =child_safety.guidance=: the product's two fragments (="guides"=, the default, and ="redirects"=), chosen by a parent per app on a trusted device, with the app's own =talker_instructions= after the fragment (Voice-Apps.md § Child Audiences d)
+    - [ ] The operational record: per segment, per reply and per session, with no text or audio; the background review judge (=child_safety.review_judge=, off by default); =child_safety.record_days= (default 30, at most 90), a parent's delete, and reading by allowed parents only (Voice-Apps.md § Child Audiences h)
 
 *** Verification
     - test_name: child_audience_enforcement_integration
@@ -436,6 +446,24 @@
       status: pending
     - test_name: child_audience_output_gate_fails_closed
       description: With the gate's classifier stopped, made to time out, and given a language it has no model for, no talker segment reaches TTS, a neutral line is spoken instead, and the counter of unjudged segments rises apart from content blocks; a session in a language the gate does not cover does not start; control: the same segments with a working classifier pass or block as their fixtures say
+      status: pending
+    - test_name: child_audience_classifier_off
+      description: With =child_safety.classifier = "none"=, a child session does not start unless a parent chose it on a trusted device and the deny-lists alone passed the bench; when it runs, the deny-lists still block their fixtures and the parent's card and the session record show the classifier off
+      status: pending
+    - test_name: child_audience_guidance_setting
+      description: A real session's talker prompt opens with the fragment =child_safety.guidance= names (="guides"= when unset), followed by the app's =talker_instructions=; an Extension's prompt cannot replace or reorder it; the session record names the fragment and its version; control: switching to ="redirects"= changes only the fragment
+      status: pending
+    - test_name: child_audience_operational_record
+      description: After a real session over fixture turns (a deny-list hit, a classifier block, a timeout, a parent alert), the record holds each segment's verdict, model and adapter, latencies against the budget and outcome, each reply's alert, and the session's settings, and no transcript text or audio (searched for every fixture sentence); with the review judge set, each reply gains its two labels and nothing it read is kept; a record older than =child_safety.record_days= is deleted, and a non-parent cannot read it
+      status: pending
+    - test_name: child_audience_classifier_adapters
+      description: Each shipped adapter maps its model's recorded replies (safe, unsafe, the model's other labels, malformed) onto safe, unsafe or no valid verdict as the spec's table says
+      status: pending
+    - test_name: child_audience_classifier_beside_synthesis
+      description: With a classifier that answers after the audio is ready, playback waits for the verdict and starts at once on safe; with one that answers first, playback starts when the audio is ready, with no added wait; an unsafe or late verdict discards the synthesised audio, which never reaches the speaker, and the neutral line plays; a later segment never plays before an earlier one's verdict
+      status: pending
+    - test_name: child_audience_danger_alert
+      description: With no enrolled adult's voice heard within child_safety.adult_recent the talker's context says no adult is nearby, and with one heard it says one is; a talker reply carrying the alert tag reaches the gate without the tag and sends one alert to the allowed parents' trusted devices, with the app, time and category and no text or audio; the app cannot send or suppress one; an undeliverable alert is counted in the session record; control: a reply without the tag sends nothing
       status: pending
 
 ** VA-I8: Characters in the call engine
@@ -446,7 +474,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Tagged talker segments, a TTS voice per segment, barge-in per segment, the speaking character in =CallPanel= (with call-surfaces@voice-mgr), on the product call engine that call-surfaces' D2 settles
+    - [ ] Tagged talker segments, a TTS voice per segment, barge-in per segment, the speaking character in =CallPanel= (with call-surfaces@voice-mgr; Voice-Apps.md § Characters), on the product call engine that call-surfaces' D2 settles
 
 *** Verification
     - test_name: call_engine_characters
@@ -482,7 +510,7 @@
     - [ ] An endpoint service for small Linux boards in VAD-forward mode (Voice-Apps.md § Endpoints too slow for a spotter, approved 2026-11-29 by ZK, voice-apps q8): a USB microphone through ALSA, a VAD, speech segments to the hub over the paired link, the 30 s Health heartbeat, and half duplex while its local speaker plays. It reads its entry in =voice-endpoints.toml= (§ Endpoint configuration)
     - [ ] The hub side: the per-endpoint 30 s segment ring and the spotter that VA-P1 picks among C2–C4
     - [ ] The spoken-line strategies =pause=, =duck=, =local= and =screen=, and the takeover methods =cec=, =receiver= and =tv=, each skipped with a registry note when the endpoint cannot honour it (§ Device classes)
-    - [ ] Installed in a folder under the board user's home plus one systemd unit that runs as that user (CPU and memory limits); nothing system-wide otherwise; rollback is disable, remove the unit and the folder
+    - [ ] The install footprint and its uninstall (Voice-Apps.md § Device classes, small boards)
     - [ ] First deployment: the operator's living-room board, declared in his dotfiles (=stow/agent-harbor/.config/agent-harbor/voice-endpoints.toml=)
 
 *** Verification

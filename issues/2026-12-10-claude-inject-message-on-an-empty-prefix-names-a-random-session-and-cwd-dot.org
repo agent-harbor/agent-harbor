@@ -1,10 +1,13 @@
 #+TITLE: A Claude fork at the first event writes its injected turn under a random session id and cwd ".", not the fork's
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: provisional
   :recorded: 2026-12-10
-  :observed_in: agent-harbor agents 0abed1535a29 (read, not run)
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
   :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ the Claude Code writer); =inject_message= in =crates/ah-agents/src/claude_code/session_writer.rs=; =SessionForker::fork_session_in_place= in =crates/ah-core/src/session_forker.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
   :END:
 
 * Observed
@@ -31,11 +34,9 @@
 
 * Evidence
 
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
   - =grep -n -A30 'fn inject_message' crates/ah-agents/src/claude_code/session_writer.rs=
-  - Test idea: =fork_session_in_place(timeline, 0, ["hi"], ClaudeCode, …)=,
-    then parse the written JSONL and assert the entry's =sessionId= equals
-    =fork_session_id= and =cwd= equals the working directory (today: a
-    different UUID and =".").
 
   Severity: low (narrow trigger; the in-place path has no production caller
   yet).
@@ -43,4 +44,13 @@
 * Related
 
   - =2026-12-10-the-forking-spec-appends-every-injected-message-as-a-user-turn-time-travel-makes-the-last-the-prompt.org=
-  - Audit ledger =Measurements/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: =fork_session_in_place(timeline, 0, ["hi"], ClaudeCode, …)=,
+  then parse the written JSONL and assert the entry's =sessionId= equals
+  =fork_session_id= and =cwd= equals the working directory (today: a
+  different UUID and =".").

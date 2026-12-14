@@ -697,6 +697,7 @@ fn frame(event: &RingEvent) -> Event {
         RingEvent::RingStarted { .. } => "ring_started",
         RingEvent::RingUpdated { .. } => "ring_updated",
         RingEvent::RingEnded { .. } => "ring_ended",
+        RingEvent::Display { .. } => "display",
     };
     let mut data = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
     if let Some(object) = data.as_object_mut() {
@@ -716,34 +717,40 @@ pub struct RingStreamQuery {
 /// still ringing, then every change of the caller's rings. A subscriber too
 /// slow to keep up is disconnected; it reconnects and gets the snapshot.
 /// `?surface=<id>` names the subscribing surface, which refreshes when it was
-/// last seen; a surface not declared yet is declared with
-/// `PUT /voice/surfaces/{surfaceId}` first.
+/// last seen and is online while the stream lasts; a surface not declared yet
+/// is declared with `PUT /voice/surfaces/{surfaceId}` first.
 pub async fn stream_ring_events(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<RingStreamQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let tenant = tenant_key(&tenant);
-    if let Some(surface) = query.surface.as_deref().filter(|surface| !surface.is_empty()) {
+    // The subscription counts its surface online until the stream ends: the
+    // guard lives in the stream's state and drops with it.
+    let online = query.surface.as_deref().filter(|surface| !surface.is_empty()).map(|surface| {
         state.voice_rings.surfaces.seen(&tenant, surface, Utc::now());
-    }
+        state.voice_rings.surfaces.open(&tenant, surface)
+    });
     let (snapshot, receiver) = state.voice_rings.rings.subscribe(&tenant);
     let snapshot = snapshot.into_iter().map(|ring| Ok(frame(&RingEvent::RingStarted { ring })));
-    let live = stream::unfold((receiver, tenant), |(mut receiver, tenant)| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(change) if change.tenant == tenant => {
-                    return Some((Ok(frame(&change.event)), (receiver, tenant)));
+    let live = stream::unfold(
+        (receiver, tenant, online),
+        |(mut receiver, tenant, online)| async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(change) if change.tenant == tenant => {
+                        return Some((Ok(frame(&change.event)), (receiver, tenant, online)));
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "a ring stream subscriber fell behind; closing it");
+                        return None;
+                    }
+                    Err(RecvError::Closed) => return None,
                 }
-                Ok(_) => {}
-                Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "a ring stream subscriber fell behind; closing it");
-                    return None;
-                }
-                Err(RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
     Sse::new(stream::iter(snapshot).chain(live)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
 }
 

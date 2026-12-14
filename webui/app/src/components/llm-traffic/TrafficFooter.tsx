@@ -9,6 +9,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { TrafficTotals } from '~/viewmodel/llm-traffic-table';
 import { CacheBar } from './CacheBar';
 
@@ -17,7 +19,9 @@ export function TrafficFooter(props: { totals: TrafficTotals; line: string }): J
     <div
       class="flex h-7 flex-none items-center gap-2 border-t border-bdr-subtle px-2 font-mono text-xs tabular-nums text-secondary"
       data-shown={props.totals.shown}
-      title="Totals of the visible exchanges; cost, cache share and savings are computed (savings: the same calls priced without the prompt cache)"
+      title={format(
+        t`Totals of the visible exchanges; cost, cache share and savings are computed (savings: the same calls priced without the prompt cache)`,
+      )}
     >
       <Show when={props.totals.prompt > 0 && props.totals.cached + props.totals.written > 0}>
         <CacheBar

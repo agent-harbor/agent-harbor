@@ -5,7 +5,7 @@
  * The call panel and the call bar (specs/WebUI-PRD.md WCALL-AREQ4) over a
  * scripted call: the state and the time, the microphone always shown, the
  * transcript apart from the assistant's rows, the decisions, the timings only
- * when turned on, and Hang up.
+ * when turned on, Hang up, and Show on… (WCALL-AREQ9).
  *
  * Mocks: the call's services are the stand-in (stand-ins/calls.ts), a
  * scripted event stream, because the units under test are the components;
@@ -19,13 +19,18 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-li
 import { createCallVM } from '~/lib/voice/calls/call';
 import { createCallActivation } from '~/lib/voice/calls/activation';
 import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
-import { CallBar, CallPanel, type CallMicrophoneState } from '../CallPanel';
+import { CallBar, CallPanel, type CallMicrophoneState, type CallShowOn } from '../CallPanel';
 
 afterEach(cleanup);
 
 function mount(
   options: StandInCallOptions = {},
-  view: { microphone?: CallMicrophoneState; showTimings?: boolean; onCollapse?: () => void } = {},
+  view: {
+    microphone?: CallMicrophoneState;
+    showTimings?: boolean;
+    onCollapse?: () => void;
+    showOn?: CallShowOn;
+  } = {},
 ) {
   const call = createStandInCall(options);
   const vm = createCallVM(call.services, {
@@ -41,6 +46,7 @@ function mount(
       microphone={view.microphone}
       showTimings={view.showTimings}
       onCollapse={view.onCollapse}
+      showOn={view.showOn}
     />
   ));
   return { call, vm };
@@ -120,6 +126,98 @@ describe('CallPanel', { timeout: 20_000 }, () => {
     cleanup();
     mount();
     expect(screen.queryByTestId('call-collapse')).toBeNull();
+  });
+});
+
+describe('CallPanel, Show on… (WCALL-AREQ9)', { timeout: 20_000 }, () => {
+  const tv = { id: 'tv-1', label: 'Living room TV' };
+  const desk = { id: 'desk', label: 'Desk' };
+  const showOn = (targets: () => Promise<{ id: string; label: string }[]>) => ({
+    targets: vi.fn(targets),
+    show: vi.fn(async (_surfaceId: string) => undefined),
+  });
+
+  it('wcall_areq9_show_on_lists_the_screens_when_opened_and_sends_the_call', async () => {
+    const services = showOn(async () => [tv, desk]);
+    mount({}, { showOn: services });
+    expect(services.targets).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() =>
+      expect(screen.getAllByTestId('call-show-on-target').map(b => b.textContent)).toEqual([
+        'Living room TV',
+        'Desk',
+      ]),
+    );
+    fireEvent.click(screen.getAllByTestId('call-show-on-target')[0]!);
+    expect(services.show).toHaveBeenCalledWith('tv-1');
+    await waitFor(() =>
+      expect(screen.getByTestId('call-show-on-status').textContent).toBe(
+        'Showing on Living room TV',
+      ),
+    );
+    expect(screen.queryByTestId('call-show-on-list')).toBeNull();
+  });
+
+  it('wcall_areq9_show_on_says_when_no_other_screen_is_open', async () => {
+    mount({}, { showOn: showOn(async () => []) });
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-show-on-empty').textContent).toBe('No other screen is open'),
+    );
+    expect(screen.queryAllByTestId('call-show-on-target')).toHaveLength(0);
+  });
+
+  it('wcall_areq9_show_on_reads_the_list_again_each_time_it_opens', async () => {
+    let open = [tv];
+    const services = showOn(async () => open);
+    mount({}, { showOn: services });
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() => expect(screen.getAllByTestId('call-show-on-target')).toHaveLength(1));
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    expect(screen.queryByTestId('call-show-on-list')).toBeNull();
+    open = [tv, desk];
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() => expect(screen.getAllByTestId('call-show-on-target')).toHaveLength(2));
+    expect(services.targets).toHaveBeenCalledTimes(2);
+  });
+
+  it('a refused Show on… is said, and a list that cannot be read too', async () => {
+    const services = showOn(async () => [tv]);
+    services.show.mockRejectedValueOnce(new Error('that surface has no screen'));
+    mount({}, { showOn: services });
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() => expect(screen.getAllByTestId('call-show-on-target')).toHaveLength(1));
+    fireEvent.click(screen.getAllByTestId('call-show-on-target')[0]!);
+    await waitFor(() =>
+      expect(screen.getByTestId('call-show-on-status').textContent).toBe(
+        'Could not show it on Living room TV: that surface has no screen',
+      ),
+    );
+    services.targets.mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-show-on-error').textContent).toBe(
+        'Could not list your screens: offline',
+      ),
+    );
+  });
+
+  it('wcall_areq10_back_closes_the_show_on_list_without_collapsing_the_panel', async () => {
+    const onCollapse = vi.fn();
+    mount({}, { showOn: showOn(async () => [tv]), onCollapse });
+    fireEvent.click(screen.getByTestId('call-show-on'));
+    await waitFor(() => expect(screen.getAllByTestId('call-show-on-target')).toHaveLength(1));
+    const target = screen.getAllByTestId('call-show-on-target')[0]!;
+    target.focus();
+    fireEvent.keyDown(target, { key: 'Escape' });
+    expect(screen.queryByTestId('call-show-on-list')).toBeNull();
+    expect(onCollapse).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByTestId('call-show-on'));
+  });
+
+  it('offers no Show on… without its service', () => {
+    mount();
+    expect(screen.queryByTestId('call-show-on')).toBeNull();
   });
 });
 
@@ -271,7 +369,7 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     expect(screen.getByTestId('call-verdict-writing').textContent).toBe('Writing the verdict…');
     call.emit(toConfirm());
     expect(screen.queryByTestId('call-verdict-writing')).toBeNull();
-    expect(screen.getByTestId('call-verdict-text').textContent).toBe('Hold the branch.');
+    expect(screen.getByTestId('call-verdict-text').textContent?.trim()).toBe('Hold the branch.');
     expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
     expect(screen.getByTestId('call-verdict-edit')).toBeTruthy();
     expect(screen.getByTestId('call-verdict-discard')).toBeTruthy();
@@ -302,7 +400,7 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     fireEvent.input(editor, { target: { value: 'Hold the branch until Monday.' } });
     fireEvent.click(screen.getByTestId('call-verdict-confirm'));
     await waitFor(() =>
-      expect(screen.getByTestId('call-verdict-text').textContent).toBe(
+      expect(screen.getByTestId('call-verdict-text').textContent?.trim()).toBe(
         'Hold the branch until Monday.',
       ),
     );
@@ -317,7 +415,7 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
         'Discarded: nothing was relayed',
       ),
     );
-    expect(screen.getByTestId('call-verdict-text').textContent).toBe('Hold the branch.');
+    expect(screen.getByTestId('call-verdict-text').textContent?.trim()).toBe('Hold the branch.');
     expect(call.log).toContain('verdict call-1 1 discard');
   });
 

@@ -17,6 +17,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 export interface LargeRingBannerProps {
   kind: 'urgent' | 'call_request';
   title: string;
@@ -25,42 +27,59 @@ export interface LargeRingBannerProps {
   decline: () => void;
 }
 
+/** A ring's headline, its kind and its title: the banner's, and the ring toast's announcement. */
+export function ringHeadline(urgent: boolean, title: string): string {
+  return urgent
+    ? format(t({ comment: 'title is the call title the agent wrote' })`Urgent call: ${title}`)
+    : format(t({ comment: 'title is the call title the agent wrote' })`Call request: ${title}`);
+}
+
+function whyNowText(reason: string): string {
+  return format(
+    t({ comment: 'reason is the agent-written reason the call is urgent' })`Why now: ${reason}`,
+  );
+}
+
 const button =
-  'inline-flex min-h-[3.75vw] items-center justify-center rounded-lg bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring focus-visible:ring-offset-[0.3vw] focus-visible:ring-offset-surface-page';
+  'inline-flex min-h-[3.75vw] items-center justify-center gap-[0.5vw] rounded-lg bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring focus-visible:ring-offset-4 focus-visible:ring-offset-surface-page';
 
 export function LargeRingBanner(props: LargeRingBannerProps): JSX.Element {
   const urgent = () => props.kind === 'urgent';
   return (
     <section
       role="region"
-      aria-label={`${urgent() ? 'Urgent call' : 'Call request'}: ${props.title}`}
-      class="flex w-full items-center gap-[1.5vw] rounded-xl border-[0.2vw] border-border-interactive bg-surface-page px-[2vw] py-[1.2vw] text-[1.667vw] text-primary"
+      aria-label={ringHeadline(urgent(), props.title)}
+      class="flex w-full flex-col gap-[1vw] rounded-xl border-[0.2vw] border-border-interactive bg-surface-page px-[2vw] py-[1.2vw] text-[1.667vw] text-primary"
       data-testid="large-ring-banner"
     >
-      <div class="min-w-0 flex-1">
-        <p class="font-semibold">
+      <div class="min-w-0">
+        <p class="font-semibold" dir="auto">
           <span aria-hidden="true">☎ </span>
-          {urgent() ? 'Urgent call' : 'Call request'}: {props.title}
+          {ringHeadline(urgent(), props.title)}
         </p>
-        <Show when={urgent() && props.whyNow}>{whyNow => <p>Why now: {whyNow()}</p>}</Show>
+        <Show when={urgent() && props.whyNow}>
+          {whyNow => <p dir="auto">{whyNowText(whyNow())}</p>}
+        </Show>
       </div>
-      <button
-        type="button"
-        class={`${button} border-[0.3vw] border-status-success`}
-        onClick={() => props.answer()}
-        data-testid="large-ring-answer"
-      >
-        <span aria-hidden="true">☎ </span>
-        {urgent() ? 'Answer' : 'Accept'}
-      </button>
-      <button
-        type="button"
-        class={`${button} border-[0.2vw] border-border-interactive`}
-        onClick={() => props.decline()}
-        data-testid="large-ring-decline"
-      >
-        Decline
-      </button>
+      <div class="flex gap-[1vw]">
+        <button
+          type="button"
+          class={`${button} border-[0.3vw] border-status-success`}
+          onClick={() => props.answer()}
+          data-testid="large-ring-answer"
+        >
+          <span aria-hidden="true">☎</span>
+          {urgent() ? format(t({ ctx: 'call' })`Answer`) : format(t({ ctx: 'call' })`Accept`)}
+        </button>
+        <button
+          type="button"
+          class={`${button} border-[0.2vw] border-border-interactive`}
+          onClick={() => props.decline()}
+          data-testid="large-ring-decline"
+        >
+          {format(t({ ctx: 'call' })`Decline`)}
+        </button>
+      </div>
     </section>
   );
 }

@@ -22,6 +22,8 @@ import type {
   FilterCompletionLanguage,
 } from '@agent-harbor/webui-shared/lib/history-completion';
 import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 
 import type {
   LlmTrafficExchangeSummary,
@@ -68,9 +70,16 @@ export function cachedShare(tokens: PromptTokens | undefined): number {
 /** `92.1k`, `640`, `1.21M`. */
 export function compactNumber(value: number | undefined): string {
   if (value === undefined) return '–';
-  if (value >= 1e6) return `${(value / 1e6).toFixed(value >= 1e7 ? 1 : 2)}M`;
-  if (value >= 1e4) return `${(value / 1e3).toFixed(1)}k`;
-  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}k`;
+  // Decimals in the interface locale; the k and M suffixes are messages, so
+  // a translation can use its own abbreviations.
+  if (value >= 1e6) {
+    const millions = formatDecimal(value / 1e6, value >= 1e7 ? 1 : 2);
+    return format(t({ comment: 'millions, abbreviated: 1.21M' })`${millions}M`);
+  }
+  if (value >= 1e3) {
+    const thousands = formatDecimal(value / 1e3, 1);
+    return format(t({ comment: 'thousands, abbreviated: 92.1k' })`${thousands}k`);
+  }
   return String(Math.round(value));
 }
 
@@ -78,9 +87,12 @@ export function compactNumber(value: number | undefined): string {
 export function formatCost(usd: number | undefined): string {
   if (usd === undefined) return '–';
   if (usd === 0) return '$0';
-  if (usd < 0.001) return '<$0.001';
-  if (usd < 1) return `$${usd.toFixed(3)}`;
-  return `$${usd.toFixed(2)}`;
+  if (usd < 0.001) {
+    const least = formatDecimal(0.001, 3);
+    return format(t({ comment: 'an amount in US dollars below the least shown' })`<$${least}`);
+  }
+  const amount = formatDecimal(usd, usd < 1 ? 3 : 2);
+  return format(t({ comment: 'an amount in US dollars: $1.20' })`$${amount}`);
 }
 
 /** The WebUI's one byte format (`812 B`, `~88 KB`, `~12 MB`; webui-shared lib/pipe-bytes.ts). */
@@ -89,23 +101,37 @@ export { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 /** `0.3s`, `2.1s`, `1m12s`. */
 export function formatSeconds(ms: number | undefined): string {
   if (ms === undefined) return '–';
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  if (ms < 60_000) {
+    const secs = formatDecimal(ms / 1000, ms < 10_000 ? 1 : 0);
+    return format(t({ comment: 'a duration in seconds, abbreviated: 2.1s' })`${secs}s`);
+  }
   const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes}m${String(seconds).padStart(2, '0')}s`;
+  const seconds = String(Math.round((ms % 60_000) / 1000)).padStart(2, '0');
+  return format(
+    t({ comment: 'a duration in minutes and seconds, abbreviated: 1m12s' })`${minutes}m${seconds}s`,
+  );
 }
 
 /** `+41.2s`, `+3m05s`, relative to the session's first exchange. */
 export function relativeTime(ms: number | undefined, origin: number | undefined): string {
   if (ms === undefined || origin === undefined) return '–';
   const delta = Math.max(0, ms - origin);
-  if (delta < 60_000) return `+${(delta / 1000).toFixed(1)}s`;
-  if (delta < 3_600_000) {
-    const m = Math.floor(delta / 60_000);
-    return `+${m}m${String(Math.floor((delta % 60_000) / 1000)).padStart(2, '0')}s`;
+  if (delta < 60_000) {
+    const secs = formatDecimal(delta / 1000, 1);
+    return format(t({ comment: 'time since the first exchange, abbreviated: +41.2s' })`+${secs}s`);
   }
-  const h = Math.floor(delta / 3_600_000);
-  return `+${h}h${String(Math.floor((delta % 3_600_000) / 60_000)).padStart(2, '0')}m`;
+  if (delta < 3_600_000) {
+    const minutes = Math.floor(delta / 60_000);
+    const seconds = String(Math.floor((delta % 60_000) / 1000)).padStart(2, '0');
+    return format(
+      t({ comment: 'time since the first exchange, abbreviated: +3m05s' })`+${minutes}m${seconds}s`,
+    );
+  }
+  const hours = Math.floor(delta / 3_600_000);
+  const minutes = String(Math.floor((delta % 3_600_000) / 60_000)).padStart(2, '0');
+  return format(
+    t({ comment: 'time since the first exchange, abbreviated: +1h05m' })`+${hours}h${minutes}m`,
+  );
 }
 
 /** The time before the first byte of the response. */
@@ -134,19 +160,43 @@ export interface TrafficRow {
 
 export type TrafficBadge = 'slow-first-byte' | 'max-tokens' | 'cache-miss' | 'retried';
 
+// The labels and titles are getters, formatted when read, so they follow the
+// current locale. `max_tokens` is the API's stop reason, shown as is.
 export const BADGE_LABELS: Record<TrafficBadge, { glyph: string; label: string; title: string }> = {
   'slow-first-byte': {
     glyph: '◔',
-    label: 'slow',
-    title: 'Slow first byte (over 5 s waiting)',
+    get label() {
+      return format(t({ comment: 'Badge: the response was slow to start' })`slow`);
+    },
+    get title() {
+      return format(t`Slow first byte (over 5 s waiting)`);
+    },
   },
-  'max-tokens': { glyph: '⤒', label: 'max_tokens', title: 'Stopped at the max_tokens limit' },
+  'max-tokens': {
+    glyph: '⤒',
+    label: 'max_tokens',
+    get title() {
+      return format(t`Stopped at the max_tokens limit`);
+    },
+  },
   'cache-miss': {
     glyph: '○',
-    label: 'cache miss',
-    title: 'Cache miss: most of the prompt was not cached',
+    get label() {
+      return format(t({ comment: 'Badge: the prompt cache was not hit' })`cache miss`);
+    },
+    get title() {
+      return format(t`Cache miss: most of the prompt was not cached`);
+    },
   },
-  retried: { glyph: '↻', label: 'retried', title: 'A retry of the previous call, which failed' },
+  retried: {
+    glyph: '↻',
+    get label() {
+      return format(t({ comment: 'Badge: this call retries a failed one' })`retried`);
+    },
+    get title() {
+      return format(t`A retry of the previous call, which failed`);
+    },
+  },
 };
 
 /** A first byte later than this is slow. */
@@ -254,12 +304,18 @@ export interface TrafficColumnSpec {
   sortable: boolean;
 }
 
-/** LTV-AREQ2's columns, in display order, with their priorities. */
+/**
+ * LTV-AREQ2's columns, in display order, with their priorities. The labels
+ * and titles are getters, formatted when read; `#`, `Δ` and the lane gutter's
+ * empty label are symbols, not words.
+ */
 export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   {
     id: 'lane',
     label: '',
-    title: 'Thread lanes',
+    get title() {
+      return format(t`Thread lanes`);
+    },
     width: 0,
     priority: 1,
     align: 'left',
@@ -268,7 +324,9 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   {
     id: 'seq',
     label: '#',
-    title: 'Exchange number',
+    get title() {
+      return format(t`Exchange number`);
+    },
     width: 22,
     priority: 2,
     align: 'right',
@@ -276,8 +334,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'time',
-    label: 'time',
-    title: 'Since the first exchange (click: absolute)',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list' })`time`);
+    },
+    get title() {
+      return format(t`Since the first exchange (click: absolute)`);
+    },
     width: 46,
     priority: 3,
     align: 'right',
@@ -285,8 +347,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'thread',
-    label: 'thread',
-    title: 'Thread, when it changes or is not main',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list' })`thread`);
+    },
+    get title() {
+      return format(t`Thread, when it changes or is not main`);
+    },
     width: 46,
     priority: 4,
     align: 'left',
@@ -294,8 +360,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'model',
-    label: 'model',
-    title: 'Model',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list' })`model`);
+    },
+    get title() {
+      return format(t`Model`);
+    },
     width: 90,
     priority: 5,
     align: 'left',
@@ -303,8 +373,14 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'status',
-    label: 'st',
-    title: 'HTTP status or state',
+    get label() {
+      return format(
+        t({ comment: 'Column header of the LLM traffic list: abbreviation of status' })`st`,
+      );
+    },
+    get title() {
+      return format(t`HTTP status or state`);
+    },
     // The state glyph (◐, ⚠) and three digits, whole (VIEW-23).
     width: 40,
     priority: 6,
@@ -313,8 +389,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'prompt',
-    label: 'prompt',
-    title: 'Prompt tokens; the bar: cache read, cache write, uncached',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list: prompt tokens' })`prompt`);
+    },
+    get title() {
+      return format(t`Prompt tokens; the bar: cache read, cache write, uncached`);
+    },
     width: 70,
     priority: 7,
     align: 'right',
@@ -323,7 +403,9 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   {
     id: 'delta',
     label: 'Δ',
-    title: 'Prompt growth since the previous exchange of the thread (computed)',
+    get title() {
+      return format(t`Prompt growth since the previous exchange of the thread (computed)`);
+    },
     width: 40,
     priority: 8,
     align: 'right',
@@ -331,8 +413,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'out',
-    label: 'out',
-    title: 'Output tokens',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list: output tokens' })`out`);
+    },
+    get title() {
+      return format(t`Output tokens`);
+    },
     width: 36,
     priority: 9,
     align: 'right',
@@ -340,8 +426,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'cost',
-    label: 'cost',
-    title: 'API-equivalent cost (computed)',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list' })`cost`);
+    },
+    get title() {
+      return format(t`API-equivalent cost (computed)`);
+    },
     width: 42,
     priority: 10,
     align: 'right',
@@ -349,8 +439,14 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'dur',
-    label: 'dur',
-    title: 'Duration; the dark part is the wait for the first byte',
+    get label() {
+      return format(
+        t({ comment: 'Column header of the LLM traffic list: abbreviation of duration' })`dur`,
+      );
+    },
+    get title() {
+      return format(t`Duration; the dark part is the wait for the first byte`);
+    },
     width: 64,
     priority: 11,
     align: 'left',
@@ -358,8 +454,12 @@ export const TRAFFIC_COLUMNS: readonly TrafficColumnSpec[] = [
   },
   {
     id: 'summary',
-    label: 'summary',
-    title: 'Tools called, then the preview',
+    get label() {
+      return format(t({ comment: 'Column header of the LLM traffic list' })`summary`);
+    },
+    get title() {
+      return format(t`Tools called, then the preview`);
+    },
     width: 80,
     priority: 12,
     align: 'left',
@@ -520,15 +620,47 @@ export function visibleTotals(rows: readonly TrafficRow[], of: number): TrafficT
 
 /** The footer's line: `23 of 41 · 1.21M prompt (87% cached) · 18.4k out · $0.41 · 3m12s in calls`. */
 export function totalsLine(totals: TrafficTotals): string {
-  const parts = [`${totals.shown} of ${totals.of}`];
+  const { shown, of } = totals;
+  const parts = [
+    format(t({ comment: 'Footer: rows shown of all rows, e.g. "23 of 41"' })`${shown} of ${of}`),
+  ];
   if (totals.prompt > 0) {
     const share = Math.round((totals.cached / totals.prompt) * 100);
-    const savedNote = totals.saved >= 0.0005 ? `, saved ${formatCost(totals.saved)}` : '';
-    parts.push(`${compactNumber(totals.prompt)} prompt (${share}% cached${savedNote})`);
+    const prompt = compactNumber(totals.prompt);
+    if (totals.saved >= 0.0005) {
+      const saved = formatCost(totals.saved);
+      parts.push(
+        format(
+          t({
+            comment:
+              'Footer: prompt tokens (e.g. 1.21M), the percentage read from the cache, and what the cache saved (e.g. $0.12)',
+          })`${prompt} prompt (${share}% cached, saved ${saved})`,
+        ),
+      );
+    } else {
+      parts.push(
+        format(
+          t({
+            comment: 'Footer: prompt tokens (e.g. 1.21M) and the percentage read from the cache',
+          })`${prompt} prompt (${share}% cached)`,
+        ),
+      );
+    }
   }
-  if (totals.out > 0) parts.push(`${compactNumber(totals.out)} out`);
+  if (totals.out > 0) {
+    const out = compactNumber(totals.out);
+    parts.push(format(t({ comment: 'Footer: output tokens, e.g. "18.4k out"' })`${out} out`));
+  }
+  // The cost, `+` when some shown exchange has no price.
   if (totals.cost > 0) parts.push(`${formatCost(totals.cost)}${totals.unpriced ? '+' : ''}`);
-  if (totals.callMs > 0) parts.push(`${formatSeconds(totals.callMs)} in calls`);
+  if (totals.callMs > 0) {
+    const calls = formatSeconds(totals.callMs);
+    parts.push(
+      format(
+        t({ comment: 'Footer: time spent in LLM calls, e.g. "3m12s in calls"' })`${calls} in calls`,
+      ),
+    );
+  }
   return parts.join(' · ');
 }
 
@@ -564,23 +696,51 @@ export type TrafficFilterKey = (typeof TRAFFIC_FILTER_KEYS)[number];
 export const trafficFilterSpec: FilterLanguageSpec = {
   keys: TRAFFIC_FILTER_KEYS,
   sigils: { '#': 'thread', '@': 'model', '!': 'state' },
+  // Getters, formatted when read; the lists of bare values (state, api, has)
+  // are filter syntax and stay as they are.
   describe: {
-    thread: 'Thread: main, sub-agent-1, aux (#)',
-    model: 'Model name (@)',
+    get thread() {
+      return format(t`Thread: main, sub-agent-1, aux (#)`);
+    },
+    get model() {
+      return format(t`Model name (@)`);
+    },
     state: 'error, incomplete, partial, complete (!)',
-    tool: 'A tool called or answered',
-    status: 'HTTP status or class: 529, 5xx',
-    stop: 'Stop reason: max_tokens, tool_use',
+    get tool() {
+      return format(t`A tool called or answered`);
+    },
+    get status() {
+      return format(t`HTTP status or class: 529, 5xx`);
+    },
+    get stop() {
+      return format(t`Stop reason: max_tokens, tool_use`);
+    },
     api: 'anthropic-messages, openai-responses, openai-chat, gemini',
     has: 'thinking, tool_error, tools, cache_write',
-    kind: 'inference (default) or other',
-    body: 'Search the request and response bodies (server)',
-    tokens: 'Prompt and output tokens: tokens:>50k',
-    prompt: 'Prompt tokens: prompt:>100k',
-    out: 'Output tokens: out:>2k',
-    cost: 'API-equivalent cost: cost:>0.05',
-    dur: 'Duration: dur:>10s',
-    size: 'Request and response bytes: size:>1mb',
+    get kind() {
+      return format(t`inference (default) or other`);
+    },
+    get body() {
+      return format(t`Search the request and response bodies (server)`);
+    },
+    get tokens() {
+      return format(t`Prompt and output tokens: tokens:>50k`);
+    },
+    get prompt() {
+      return format(t`Prompt tokens: prompt:>100k`);
+    },
+    get out() {
+      return format(t`Output tokens: out:>2k`);
+    },
+    get cost() {
+      return format(t`API-equivalent cost: cost:>0.05`);
+    },
+    get dur() {
+      return format(t`Duration: dur:>10s`);
+    },
+    get size() {
+      return format(t`Request and response bytes: size:>1mb`);
+    },
   },
   enumerations: {
     state: ['complete', 'incomplete', 'error', 'partial'],
@@ -744,11 +904,11 @@ export function toggleTerm(text: string, term: string): string {
   const target = parseTrafficQuery(term).terms[0];
   if (!target || target.type !== 'filter') return text;
   const present = parsed.terms.find(
-    t =>
-      t.type === 'filter' &&
-      t.key === target.key &&
-      t.negated === target.negated &&
-      target.values.every(value => t.values.includes(value)),
+    term =>
+      term.type === 'filter' &&
+      term.key === target.key &&
+      term.negated === target.negated &&
+      target.values.every(value => term.values.includes(value)),
   );
   if (present && present.type === 'filter') {
     const rest = present.values.filter(value => !target.values.includes(value));
@@ -775,7 +935,9 @@ export function hasTerm(text: string, term: string): boolean {
 /** The thread values `t` cycles through, then back to none (the TUI's `t`). */
 export function cycleThread(text: string, threads: readonly LlmTrafficThread[]): string {
   const parsed = parseTrafficQuery(text);
-  const current = parsed.terms.find(t => t.type === 'filter' && t.key === 'thread' && !t.negated);
+  const current = parsed.terms.find(
+    term => term.type === 'filter' && term.key === 'thread' && !term.negated,
+  );
   const labels = threads
     .filter(thread => thread.kind !== 'other')
     .map(thread => normalizeThread(thread.label));

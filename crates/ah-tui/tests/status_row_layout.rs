@@ -33,6 +33,7 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ah_domain_types::AgentSoftware;
 use ah_recorder::TerminalState;
@@ -43,13 +44,15 @@ use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::FsSnapshotMode;
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
-use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{SessionViewerMode, SessionViewerViewModel};
 use ah_tui::workspace_tools::{ToolOpening, WorkspaceTool, WorkspaceToolError, WorkspaceTools};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthStr;
+
+#[path = "support/viewer_dependencies.rs"]
+mod viewer_dependencies;
 
 // ---------------------------------------------------------------------------
 // Logging (AGENTS.md "Test writing guidelines")
@@ -128,22 +131,7 @@ impl TerminalModeSwitch for NoSwitch {
 }
 
 fn make_native(width: u16, mode: SessionViewerMode) -> SessionViewerViewModel {
-    use ah_core::WorkspaceFilesEnumerator;
-    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
-
-    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
-        Arc::new(ah_repo::VcsRepo::new(PathBuf::from(".")).unwrap());
-    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
-        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
-    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
-        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
-    );
-    let autocomplete_deps = Arc::new(AutocompleteDependencies {
-        workspace_files,
-        workspace_workflows,
-        workspace_terms,
-        settings: Settings::default(),
-    });
+    let autocomplete_deps = viewer_dependencies::viewer_dependencies(Settings::default());
     let task_entry = SessionViewerViewModel::build_task_entry_view_model(
         &autocomplete_deps,
         "status-row",
@@ -162,13 +150,81 @@ fn make_native(width: u16, mode: SessionViewerMode) -> SessionViewerViewModel {
     )
 }
 
+/// M16b: the status-row tests' viewers and Activity models get the
+/// dependencies `ah session view` gives a viewer outside any repository, so
+/// that none indexes the agent-harbor checkout
+/// (`support/viewer_dependencies.rs`). That index took four of these tests
+/// past nextest's 60-second limit.
+///
+/// Falsifying mutation: `viewer_dependencies` enumerating the working
+/// directory (`ah_repo::VcsRepo::new(".")`, as the helpers did before M16b)
+/// fails the first assertion with the checkout's tracked-file count.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_row_fixtures_do_not_index_the_checkout() {
+    use futures::StreamExt as _;
+
+    let mut log = TestLog::new("the_status_row_fixtures_do_not_index_the_checkout");
+    let deps = viewer_dependencies::viewer_dependencies(Settings::default());
+    let files = deps
+        .workspace_files
+        .stream_repository_files()
+        .await
+        .expect("the workspace file stream")
+        .count()
+        .await;
+    log.line(format!("workspace files: {files}"));
+    assert_eq!(
+        files, 0,
+        "the status-row viewers enumerate the workspace's files"
+    );
+    // The term index of an empty workspace is ready at once. The bound is
+    // generous for a loaded host; the checkout's index takes tens of seconds
+    // in a debug build.
+    let started = Instant::now();
+    while !deps.workspace_terms.is_ready() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the workspace term index was not ready in 10 s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    log.line(format!("term index ready in {:?}", started.elapsed()));
+}
+
+/// M16b: building, drawing and dropping a live status-row session costs
+/// milliseconds, so a test that narrows the row one column at a time (about
+/// 400 sessions) stays well inside nextest's 60-second limit. Twenty in 5 s
+/// leaves a wide margin for a loaded host. With an Activity model that
+/// indexes the checkout they took 19.4 s on gpu-server-002 (2026-12-13), and
+/// the narrowing test 428 s.
+///
+/// Falsifying mutation: `make_activity` passing no autocomplete dependencies
+/// (the Activity model then indexes the working directory,
+/// `viewer::default_autocomplete_dependencies`) fails it.
+#[test]
+fn twenty_live_status_row_sessions_take_seconds_not_minutes() {
+    let mut log = TestLog::new("twenty_live_status_row_sessions_take_seconds_not_minutes");
+    let started = Instant::now();
+    for width in 100..120u16 {
+        let mut session = live_session(width, AgentSoftware::Claude, FsSnapshotMode::Enabled);
+        let row = status_row(&mut session, width);
+        log.line(format!("{width}: {:?} {row:?}", started.elapsed()));
+    }
+    let elapsed = started.elapsed();
+    log.line(format!("twenty sessions in {elapsed:?}"));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "twenty live sessions took {elapsed:?}"
+    );
+}
+
 fn make_activity() -> AgentSessionViewModel {
     AgentSessionViewModel::new(
         "status-row",
         Vec::new(),
         HEIGHT as usize - 4,
         Settings::default(),
-        None,
+        Some(viewer_dependencies::viewer_dependencies(Settings::default())),
         Theme::default(),
     )
 }

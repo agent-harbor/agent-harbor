@@ -249,8 +249,11 @@ pub struct SiteRule {
     /// (`source`): `site-pack:<extension>/<pack>` for the rule enabling a
     /// bundled site pack wrote, the pack's declared default mode for one of
     /// its domains (SITE-AREQ4's "stated reason"). It never changes what the
-    /// rule matches or allows; disabling the pack removes exactly the rules
-    /// carrying its source.
+    /// rule matches or which requests its mode allows, but such a rule never
+    /// lets a daemon-hosted browser reach a local address (the Electron
+    /// host's `siteModesAdmitLocalHost`; Browser-Command.md § "From inside a
+    /// sandbox"); disabling the pack removes exactly the rules carrying its
+    /// source.
     pub source: Option<String>,
 }
 

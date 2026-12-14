@@ -1,0 +1,127 @@
+#+TITLE: The REST Extension add, remove, get, browse and plan routes take no owner check, and a purge deletes directories outside the store
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ c6725f1631
+  :area: crates/ah-rest-server/src/handlers/extensions.rs, crates/ah-rest-server/src/handlers/extension_install.rs, crates/ah-extensions/src/manage.rs, crates/ah-extensions/src/store.rs
+  :kind: gap
+  :severity: medium
+  :source: tm-ah-supply, threat-model audit, 2026-12-10
+  :class: security
+  :spec: specs/Extensions.md § Where the owner grant lives, docs/Security-Review-Threat-Model.md § Local Credential Storage (canonical identifiers)
+  :END:
+
+* Observed
+
+  - *No role check.* These handlers take no principal at all:
+    - =browse_marketplace=, =get_extra=, =add_extra=, =remove_extra=
+      (=crates/ah-rest-server/src/handlers/extensions.rs:180=, =:227=,
+      =:246-266=, =:293-310=);
+    - =plan_install= (=crates/ah-rest-server/src/handlers/extension_install.rs:117=).
+    The router adds no role layer: its layers are session team scope, SDK
+    auth, rate limit, tenant and data-endpoint auth
+    (=crates/ah-rest-server/src/server.rs:1361-1372=). The routes are
+    mounted unconditionally (=:1651-1697=). In the same module family,
+    install, uninstall, grants and update call =require_org_admin=
+    (=handlers/extension_install.rs:32-42=, =:165=, =:258=, =:350=,
+    =:464=). The defaults route that writes the same enablement is
+    admin-gated (=handlers/extensions_defaults.rs:315-332=).
+  - *What add and remove change.* They write the server host's own
+    =[extensions] default= config (=crates/ah-extensions/src/manage.rs:85-96=,
+    =:501-520=). With =from=, =add_extra= replaces =<store>/<name>= with an
+    unsigned tree from a server path. That store is shared by every
+    organization: =installed_anywhere= and practice resources resolve every
+    org against =extensions_store_roots()=
+    (=crates/ah-rest-server/src/extension_install.rs:434=;
+    =crates/ah-rest-server/src/practice_resources/scopes.rs:108-115=).
+  - *Purge escapes the store.* =DELETE /api/v1/extensions/{name}?purge=true=
+    passes the path segment to =manage::remove_extra= unparsed
+    (=handlers/extensions.rs:293-301=). That calls =store_dir_for(name)=
+    (=manage.rs:370-372=), which builds =root.join(name)= with no check
+    beyond "a manifest file exists there" (=store.rs:63-73=), then
+    =remove_dir_all= (=manage.rs:636-640=). A name that is not a single
+    normal path component therefore resolves outside the store, and a
+    purge can delete any directory holding a manifest file that the
+    server user can delete: registry version directories, the built-ins
+    cache, or a tree another org relies on. =ExtensionRef= would accept
+    such a name anyway
+    (=crates/ah-extensions/src/resolver.rs:35-60=). The add-with-=from= path
+    cannot traverse, because the manifest name must pass
+    =validate_registry_component= (=crates/ah-extensions/src/schema.rs:2283-2297=).
+
+  Actor: any authenticated member of any organization on a multi-tenant
+  hub, whatever their role. SDK tokens cannot reach these routes
+  (=crates/ah-rest-server/src/sdk_auth.rs:933-962=). Live in multi-tenant
+  mode. In single-user mode every principal is =owner=
+  (=crates/ah-rest-server/src/middleware/tenant.rs:862-875=), so only the
+  purge escape goes beyond what the caller may already do.
+
+* Expected
+
+  - specs/Extensions.md:578-583: the install, approve and revoke routes are
+    "each authorized as an organization owner or operator", and the org's
+    =extensions= fragment is the administrator ceiling. Adding an unsigned
+    tree to the shared store and editing the host's enablement are install
+    and enablement actions.
+  - docs/Security-Review-Threat-Model.md:107-109: identifiers "must be
+    canonical before path construction"; dot segments and path separators
+    must not escape the store.
+  - specs/Extensions.md:1926-1927: names and versions are safe single
+    components before path construction.
+
+* Evidence
+
+  Found by reading code at c6725f1631; nothing was run.
+  - handlers/extensions.rs:180-191, 227, 246-266, 293-310.
+  - handlers/extension_install.rs:32-42, 117-120, 165, 258, 350, 464.
+  - server.rs:1361-1372, 1651-1697.
+  - manage.rs:85-96, 370-372, 501-520, 626-642.
+  - store.rs:63-73; resolver.rs:35-60; schema.rs:2283-2297.
+  - That axum 0.7's =Path<String>= decodes an encoded separator into the
+    segment was read from the dependency's behaviour, not exercised.
+  - Confirmed by an independent second reader at the same sha.
+  - At the current origin/agents (021fbcf905) the cited code is unchanged:
+    =add_extra= and =remove_extra= (=handlers/extensions.rs:246-310=),
+    =get_extra= (=:227=) and =browse_marketplace= (=:180=) take no
+    principal; =plan_install= (=handlers/extension_install.rs:117=) takes
+    none; =store_dir_for= (=manage.rs:370-372=), the join in
+    =store.rs:63-73= and the purge in =manage.rs:635-640= are as read.
+
+* Suggested direction
+
+  - Require =require_org_admin= (owner/operator) on add, remove, get,
+    browse and plan. For a multi-tenant hub, consider refusing add and
+    remove of the shared store outright and routing them through the
+    per-org install/uninstall.
+  - Parse the =name= segment with the registry component validator before
+    any path is built, and have =DirExtensionStore::extension_dir= refuse
+    any name that is not a single normal component. Fixing it in the store
+    covers every caller (=--with= names included).
+  - Stop taking server filesystem paths (=from=, =marketplace=) from a
+    request body.
+
+* Related
+
+  - The publish half (=publish_extra= authorizing a =requester= named in
+    the body and writing to client-chosen paths) is filed by another audit,
+    in a record not yet in =issues/=. This issue covers the other routes.
+  - issues/2026-12-10-ah-extensions-add-and-remove-edit-the-default-array-not-the-enabled-key-so-remove-does-not-disable.org:
+    what add and remove write, not who may call them.
+  - =issues/2026-12-10-the-marketplace-browse-route-lists-any-server-filesystem-path-the-client-names.org=:
+    the browse route also takes its registry path from the client.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Tests (fail today, pass when fixed), on a multi-tenant server test
+  harness:
+  - A =member=-role principal calls =POST /api/v1/extensions= and
+    =DELETE /api/v1/extensions/x=; assert 403 and no change to the
+    store or config.
+  - An owner's purge of a name that is not a single normal component and
+    would resolve to a directory with a manifest beside the store root is
+    refused with 400, and that directory still exists.
+  - Control: an owner removing and purging a real installed name succeeds.

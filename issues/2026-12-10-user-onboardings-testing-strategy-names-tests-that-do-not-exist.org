@@ -1,0 +1,81 @@
+#+TITLE: User-Onboarding.md § Testing Strategy names fifteen TUI and GUI tests that do not exist, and three of the behaviours they stand for have no test at all
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: specs/User-Onboarding.md § Testing Strategy; crates/ah-core/src/onboard/*.rs tests, crates/ah-cli/src/onboard/wizard.rs tests, crates/ah-cli/tests/onboard_wizard_e2e.rs, crates/ah-cli/src/main.rs tests, electron-app/tests/e2e/onboarding-*.spec.ts
+  :spec: specs/User-Onboarding.md § Testing Strategy (TUI Onboarding Tests, GUI Onboarding Tests)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Each name below was searched over =crates/=, =tests/=, =scripts/= and
+  =electron-app/= (=rg -l <name>=); none exists. Where a test with another name
+  covers the behaviour, it is given:
+
+  | Spec name (=specs/User-Onboarding.md=)                                      | What exists @3ea0520f0                                                                                                  |
+  |-----------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------|
+  | =test_detect_multiplexers_returns_expected_format= (:2598)                    | =test_parse_multiplexer_status_*=, =test_display_name_for_multiplexer= (=ah-core/src/onboard/detection.rs:664-695=)       |
+  | =test_detect_agents_checks_registry_and_marks_vault_synced= (:2599)           | =test_detect_agents_identifies_vault_synced_and_local_registry_credentials= (=detection.rs:876=)                       |
+  | =test_detect_browser_profiles_marks_already_synced_services= (:2600)          | =test_detect_browser_profiles_marks_services_already_in_managed_profile= (=detection.rs:768=)                          |
+  | =test_step_plan_puts_connect_and_modes_first_and_skips_synced_browser_step= (:2601) | =test_step_plan_orders_connect_and_run_modes_before_mux_agents_and_browser= (=ah-cli/src/onboard/wizard.rs:3857=) |
+  | =test_persist_selections_writes_config_file_and_onboarding_completed_metadata= (:2602) | =test_persist_selections_writes_onboarding_completed_metadata= (=ah-core/src/onboard/config.rs:848=)          |
+  | =test_config_roundtrip_idempotent= (:2603)                                    | none                                                                                                                    |
+  | =test_first_use_auto_triggers_onboarding_wizard= (:2607, an e2e)              | only the unit test of the decision function, =test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints= (=ah-cli/src/main.rs:1778=) |
+  | =test_onboard_wizard_completes_without_crash= (:2609)                         | the e2e runs complete the wizard (e.g. =e2e_onboard_skip_sign_in_stays_local=, =onboard_wizard_e2e.rs:276=)              |
+  | =test_onboard_with_no_multiplexers_fails_gracefully= (:2610)                  | none                                                                                                                    |
+  | =test_onboard_with_no_agents_fails_gracefully= (:2611)                        | none                                                                                                                    |
+  | =test_onboard_allows_unauthenticated_agents_before_login_step= (:2612)        | =test_onboard_starts_when_installed_agents_are_not_yet_authenticated= (=onboard_wizard_e2e.rs:343=)                    |
+  | =e2e_onboard_login_syncs_vault_and_skips_already_imported_credentials= (:2613) | =e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials= (=onboard_wizard_e2e.rs:938=)                    |
+  | =test_wizard_flow_macos_fresh_install= (:2669)                                | partly =should complete full wizard flow= (=electron-app/tests/e2e/onboarding-wizard.spec.ts:148=)                     |
+  | =test_wizard_skip_completed_steps= (:2677)                                    | partly =should skip already-completed system setup steps= (=onboarding-wizard.spec.ts:440=)                            |
+  | =test_wizard_resume_after_restart= (:2681)                                    | partly =should persist wizard state across restarts= (=onboarding-wizard.spec.ts:259=)                                 |
+
+  Three behaviours have no test under any name:
+  - the precondition failures: ="No supported terminal multiplexer found"= and
+    ="No supported coding agent found"= occur only in
+    =crates/ah-cli/src/onboard/mod.rs= (=rg -l= over =crates/= finds no test);
+  - an =ah= / =ah tui= launch that runs the wizard first and then enters the
+    UI on the reloaded configuration (=main.rs:858-885=): only the predicate is
+    tested;
+  - a configuration read-write round trip that leaves the file unchanged.
+
+  The GUI resume test closes the app before the agent step saves anything, so
+  it does not cover a resume after that save (see Related).
+
+* Expected
+
+  =specs/User-Onboarding.md:2594-2631@3ea0520f0= and =:2659-2684@3ea0520f0= name
+  the tests above as the TUI unit and integration tests and the GUI
+  integration tests. A reader should find them under those names, and the
+  behaviours they describe should be tested.
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - =rg -l '<name>' crates tests scripts electron-app= for each spec name (only
+    =specs/User-Onboarding.md= matches); =grep -n 'fn test_\|fn e2e_'= over the
+    test files listed above.
+  - The install-script tests of § Install Script Tests are a known gap with
+    their own issue (Related) and are not repeated here.
+
+* Related
+
+  - issues/2026-11-19-packaging-md-and-user-onboarding-md-cite-a-nonexistent-scripts-test-install-nix-sh.org (§ Install Script Tests)
+  - issues/2026-12-10-the-desktop-app-never-re-offers-a-wizard-abandoned-after-its-agent-step.org (the resume case the GUI test misses)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea for the uncovered behaviours: an =onboard_wizard_e2e.rs= case per
+  precondition (an empty =PATH= apart from =ah=; then a multiplexer but no
+  agent) asserting the exit status and the first line of the guidance, and a
+  pty test that launches =ah tui= in a fresh home and sees the onboarding
+  header before the dashboard.

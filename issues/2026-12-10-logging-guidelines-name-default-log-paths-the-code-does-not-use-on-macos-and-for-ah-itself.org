@@ -1,0 +1,58 @@
+#+TITLE: Logging-Guidelines names default log paths the code does not use: no agent-harbor/ directory on macOS, and ah logs to agent-harbor.log, not ah.log
+# cspell:ignore initialises
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-logging/src/lib.rs= (=primary_log_dir_with=, =get_standard_log_path_for_component=), =crates/ah-cli/src/main.rs=
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  - macOS: =primary_log_dir_with= (crates/ah-logging/src/lib.rs:737-747@0abed1535a) returns
+    =$HOME/Library/Logs= with no =agent-harbor/= component, and
+    =get_standard_log_path_for_component= (:615-628) puts =<component>.log= directly in it. The
+    =agent-harbor/= component is added only for a dev-mode worktree namespace (=log_dir_for=,
+    :796-802), whose doc comment calls =~/Library/Logs= "shared with every other program".
+  - File name: =ah= initialises logging as component ="agent-harbor"= (crates/ah-cli/src/main.rs:796@0abed1535a),
+    so its file is =agent-harbor.log=; an access-point run uses =acp-access-point.log= (:781).
+    A Linux host's =~/.local/share/agent-harbor/= holds =agent-harbor.log= and no =ah.log=.
+
+* Expected
+
+  specs/Logging-Guidelines.md@0abed1535a, § Platform-Specific Log Locations:
+  - :316 "**macOS**: `~/Library/Logs/agent-harbor/{binary-name}.log`", :317-318 the same
+    =/{binary-name}.log= for Linux and Windows;
+  - :495 "`ah` logs to `~/.local/share/agent-harbor/ah.log`".
+
+  The spec also disagrees with itself and with Local-State-Channels on macOS: :799 says
+  "(e.g., `~/Library/Logs/agent-harbor.log` on macOS)", and specs/Local-State-Channels.md:78-79@0abed1535a
+  speaks of "the primary's `~/Library/Logs/daemon.log`", which matches the code. The spec should
+  state one macOS location and the real file names (=agent-harbor.log=, =acp-access-point.log=,
+  =daemon.log=), or the code should move.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged when re-checked at 61eecd26de (code read, not run). No
+  test covers the primary macOS path.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. Reproduction that would show the expected behaviour (macOS): =ah server
+  start= writes its log under =~/Library/Logs/agent-harbor/=; today it writes
+  =~/Library/Logs/acp-access-point.log=, not =~/Library/Logs/agent-harbor/…=. On Linux, any =ah=
+  command with file logging is expected to write =~/.local/share/agent-harbor/ah.log=; today it
+  writes =~/.local/share/agent-harbor/agent-harbor.log=. A unit test of
+  =get_standard_log_path_for_component= in =crates/ah-logging= with a fixed =$HOME= can assert
+  both paths on each platform. Control: the dev-mode worktree namespace path from =log_dir_for=
+  already carries the =agent-harbor/= component, which passes today. The spec disagrees with
+  itself (:316 against :799) and with Local-State-Channels, so the governing location must be
+  chosen first.

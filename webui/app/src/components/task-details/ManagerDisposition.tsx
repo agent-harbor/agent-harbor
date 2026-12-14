@@ -9,6 +9,7 @@
 
 import { Show, type JSX } from 'solid-js';
 import { RoleDisc } from '@agent-harbor/webui-shared/components/task-details/AgentAvatar';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { MANAGER_CHIP_LABEL, type ManagerChipKind } from '../../viewmodel/reframed-question-vm';
 
@@ -20,7 +21,7 @@ export function ManagerDispositionChip(props: { kind: ManagerChipKind }): JSX.El
   return (
     <span class="chip chip-manager" data-testid="manager-disposition-chip" data-kind={props.kind}>
       <RoleDisc role="manager" />
-      {MANAGER_CHIP_LABEL[props.kind]}
+      {format(MANAGER_CHIP_LABEL[props.kind])}
     </span>
   );
 }
@@ -44,18 +45,18 @@ export function ManagerComposing(props: { onStop?: () => void; stopping?: boolea
           aria-hidden="true"
         />
         <RoleDisc role="manager" />
-        Manager composing
+        {format(t`Manager composing`)}
       </span>
       <Show when={props.onStop}>
         <button
           type="button"
           class="btn btn-secondary btn-sm h-6"
           disabled={props.stopping}
-          aria-label="Stop the Manager composing"
+          aria-label={format(t`Stop the Manager composing`)}
           data-testid="manager-composing-stop"
           onClick={() => props.onStop?.()}
         >
-          {props.stopping ? 'Stopping…' : 'Stop'}
+          {props.stopping ? format(t`Stopping…`) : format(t({ ctx: 'verb' })`Stop`)}
         </button>
       </Show>
     </span>
@@ -69,7 +70,11 @@ export function ManagerComposing(props: { onStop?: () => void; stopping?: boolea
  */
 export function ManagerNote(props: { note: string }): JSX.Element {
   return (
-    <p class="m-0 break-words px-2 pt-1.5 text-xs text-secondary" data-testid="manager-note">
+    <p
+      class="m-0 break-words px-2 pt-1.5 text-xs text-secondary"
+      data-testid="manager-note"
+      dir="auto"
+    >
       {props.note}
     </p>
   );

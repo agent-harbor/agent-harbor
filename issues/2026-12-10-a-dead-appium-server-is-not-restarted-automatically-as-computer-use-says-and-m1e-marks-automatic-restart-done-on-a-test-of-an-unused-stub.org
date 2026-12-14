@@ -1,0 +1,78 @@
+#+TITLE: A dead Appium server is not restarted automatically as Computer-Use.md says, and M1.e marks automatic restart done on the strength of a test of an unused stub
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f
+  :area: specs/Computer-Use/Computer-Use.md (§ Appium Topology), crates/ah-cli/src/use_cmd/desktop/provider.rs (the Mac2 status check), crates/ah-cli/src/use_cmd/desktop/session.rs (=RestartAppiumArgs=), crates/ah-cli/src/use_cmd/desktop/appium_manager.rs (=AppiumManager=), milestones/Computer-Use/Computer-Use.milestones.org (M1.e)
+  :spec: specs/Computer-Use/Computer-Use.md § Capability Model and Session Contract, Appium Topology; § Desktop Session Object (invariants)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sac, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  On the native substrate (the default on macOS, opt-in on Linux) nothing restarts a session's
+  automation server when it dies. The design in the code is the opposite, on purpose: the macOS
+  read path checks the Mac2 server's status and fails with "no Appium server is answering at
+  ... Start or recover it with =ah desktop session restart-appium --session <id>=", because "A
+  read has to fail when the Appium server has died, otherwise =ah desktop session
+  restart-appium= would be unobservable"; =RestartAppiumArgs= is documented as "The public
+  recovery surface ... precisely so that a read can keep failing while the server is down".
+  Recovery therefore needs a caller to notice the failure and run =restart-appium=. An agent
+  that only has the desktop MCP tools has no tool for it.
+
+  M1.e is =done= with the deliverables "[X] Implement crash detection and automatic restart in
+  the session supervisor" and "[X] Crash recovery must preserve sessionId and re-bind to the same
+  session without user intervention", verified by =e2e_linux_appium_crash_recovery_preserves_session=
+  (=status: passing=). That test drives =AppiumManager=, an in-memory state machine
+  (=simulate_crash=, =recover=) whose own documentation says "Actual process launch is deferred
+  to M2.a1"; nothing outside =appium_manager.rs= uses =AppiumManager=, and no process is killed
+  or restarted by the test.
+
+* Expected
+
+  Computer-Use.md § Appium Topology: "The session manager handles crash recovery: if Appium
+  dies, it is restarted and re-bound to the same session without changing =sessionId=." § Desktop
+  Session Object: "Remote-view attach/detach, browser login continuation, and Appium restarts
+  MUST preserve =sessionId=."
+
+  The code's choice (a crash is visible, and recovery is an explicit operation that keeps the
+  =sessionId=) is a defensible trade-off, but the spec does not record it, and the milestone
+  reports the spec's version as built. Not specified which side moves. Proposed: record the
+  explicit-recovery design (and its cost: an MCP-only agent cannot recover) in § Appium
+  Topology, correct M1.e, or else build the automatic restart the spec describes.
+
+* Evidence
+
+  Found by reading code at 3ea0520f; nothing was run.
+
+  At agents 3ea0520f, inferred from reading; nothing was run:
+  - =specs/Computer-Use/Computer-Use.md=: lines 799-812.
+  - =crates/ah-cli/src/use_cmd/desktop/provider.rs=: lines 36-47 (why liveness is a property
+    of a server process), 394-405 (no restart on read; the =restart-appium= hint).
+  - =crates/ah-cli/src/use_cmd/desktop/session.rs=: lines 254-262 (=RestartAppiumArgs=
+    rationale).
+  - =crates/ah-cli/src/use_cmd/desktop/appium_manager.rs=: lines 1-12 (module documentation,
+    launch deferred), 249-290 (=simulate_crash=, =recover=), 487-520 (the "e2e" test);
+    =rg AppiumManager crates/= finds no use outside this file.
+  - =crates/ah-cli/src/use_cmd/desktop/mcp_tools.rs=: =desktop_mcp_tools= lists no recovery tool.
+  - =milestones/Computer-Use/Computer-Use.milestones.org= (object store): lines 1267-1292
+    (M1.e).
+
+* Related
+
+  - milestones/Computer-Use/Computer-Use.milestones.org M7.b1 (planned: a deterministic error
+    with a recovery hint after the session host dies), which fits the explicit-recovery design.
+
+* Confirmation
+
+  Not yet confirmed. On macOS with a native current-user session (the setup of
+  =crates/ah-cli/tests/desktop_macos_current_user.rs=, which already restarts the driver): create
+  a session, read the tree, kill the session's Mac2 server process, wait the spec's recovery
+  window, and read again. Today the second read fails with the =restart-appium= hint and no
+  server is started (the process list shows none on the session's port). Negative control:
+  after =ah desktop session restart-appium --session <id>= the read succeeds with the same
+  =sessionId=. A milestone check is a reading: M1.e's verification names no process.

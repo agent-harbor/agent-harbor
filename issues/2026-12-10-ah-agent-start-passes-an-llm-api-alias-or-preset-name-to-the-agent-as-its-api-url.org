@@ -1,0 +1,66 @@
+#+TITLE: =ah agent start --llm-api= passes an alias or =[[llm-provider]]= preset name to the agent verbatim as its API URL
+# cspell:ignore nosuchalias
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/start.rs= (=AgentStartArgs::llm_api=, launch config), =crates/ah-cli/src/common_agent_flags.rs= (=CommonAgentFlags::resolve_llm_api_alias=)
+  :spec: =specs/CLI/server.md= § ah agent start, OPTIONS lines 2527-2528 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The alias and preset resolution lives in
+  =CommonAgentFlags::resolve_llm_api_alias=
+  (=crates/ah-cli/src/common_agent_flags.rs:939-974@0abed1535a=), which maps
+  a preset name to its =base_url= (and model, API key) and a built-in alias
+  (=builtin_llm_api_alias=, line 153: =ollama=, =openai=, =anthropic=,
+  =openrouter=, ...) to a URL, and refuses anything else. It is called only by
+  the direct launchers (=crates/ah-cli/src/agent_launchers.rs:4245,4307=),
+  =ah acp= (=acp.rs:126=) and =ah code= (=code.rs=).
+
+  =ah agent start= never calls it: the =AgentCommands::Start= dispatch
+  (=crates/ah-cli/src/main.rs:1023-1066=) and =AgentStartArgs= do not, and
+  =start.rs:14861-14866= hands =self.llm_api= to =config.api_server(...)= as
+  is. So =ah agent start --llm-api openrouter= gives the agent the API
+  server ="openrouter"=, and an unknown word is not refused. The "see below"
+  in the spec points at no alias list in server.md either.
+
+* Expected
+
+  =specs/CLI/server.md:2527-2528@0abed1535a= (§ ah agent start, OPTIONS):
+
+  #+begin_example
+  --llm-api <ALIAS|URL>         LLM API endpoint: a URL, a [[llm-provider]]
+                                 preset name, or a built-in alias (see below)
+  #+end_example
+
+  The same wording as =specs/CLI/direct-launchers.md:126=, where it is implemented.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =grep -n "resolve_llm_api_alias\|presets" crates/ah-cli/src/agent/start*.rs crates/ah-cli/src/main.rs=
+  finds no call on the =ah agent start= path; =start.rs:14861= uses the raw value.
+
+* Related
+
+  - =issues/2026-12-09-a-launch-pinned-to-an-llm-provider-drops-its-api-style-so-the-proxy-cannot-convert-for-it.org= (preset handling on the launcher path; different defect).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A unit test that runs the =ah agent start= launch-config build with
+  =--agent codex --llm-api openrouter= and reads the =AgentLaunchConfig='s
+  =api_server=: it is the
+  literal =openrouter=, where =ah codex --llm-api openrouter= resolves it to
+  =https://openrouter.ai/api/v1=. =--llm-api nosuchalias= is accepted
+  instead of refused.

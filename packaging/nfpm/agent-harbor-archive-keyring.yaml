@@ -1,0 +1,79 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nfpm configuration for agent-harbor-archive-keyring: the keys a host trusts
+# for the Agent Harbor APT and YUM repositories (specs/Packaging.md § "The
+# release key and its keyring package"; metacraft-dev-guidelines
+# policies/package-repository-keys.md).
+#
+# Contents, built from packaging/keys/ by scripts/archive_keyring.py into
+# ${KEYRING_DIR} (scripts/build-lightweight-packages.sh does it):
+#   .deb  /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+#         a binary OpenPGP keyring, the file the APT source names in
+#         `signed-by=` (Debian's wiki requires the binary form under
+#         /usr/share/keyrings for a package-managed key,
+#         https://wiki.debian.org/DebianRepository/UseThirdParty)
+#   .rpm  /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+#         the same keys armoured, the file the .repo names in `gpgkey=`. A
+#         plain file, not %config, so every upgrade replaces it (a %config
+#         file an administrator touched would be kept as it was, and a rotation
+#         would never reach that host).
+#
+# The package carries only keys. It has no maintainer script: no package of
+# Agent Harbor writes a keyring, a `signed-by=` line or a `gpgkey=` line, and
+# no RPM scriptlet runs `rpm --import` (a scriptlet cannot take the RPM
+# database lock; DNF imports the key from the `gpgkey=` file the first time it
+# needs it). agent-harbor depends on it at its own version, so every installed
+# host gets a changed key set through an ordinary upgrade.
+#
+# Architecture-independent (`all`: the .deb's Architecture: all, the .rpm's
+# noarch), and built as .deb and .rpm only: the Arch and Alpine repositories
+# are not signed with these keys.
+#
+# Build with:
+#   ./scripts/build-lightweight-packages.sh deb agent-harbor-archive-keyring dist/
+#   ./scripts/build-lightweight-packages.sh rpm agent-harbor-archive-keyring dist/
+#
+# See: https://nfpm.goreleaser.com/configuration/
+
+name: agent-harbor-archive-keyring
+arch: all
+version: ${VERSION}
+release: 1
+epoch: 0
+maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
+description: |
+  Agent Harbor archive keyring
+
+  The OpenPGP public keys that sign the Agent Harbor APT and YUM
+  repositories. The repository configuration names this package's file, so a
+  changed key reaches the host through an ordinary upgrade.
+vendor: 'Schelling Point Labs Inc'
+homepage: 'https://github.com/agent-harbor/agent-harbor-public'
+license: 'AGPL-3.0-only'
+section: 'misc'
+priority: 'optional'
+
+contents:
+  - src: ${KEYRING_DIR}/agent-harbor-archive-keyring.pgp
+    dst: /usr/share/keyrings/agent-harbor-archive-keyring.pgp
+    packager: deb
+    file_info:
+      mode: 0644
+
+  - src: ${KEYRING_DIR}/agent-harbor-archive-keyring.asc
+    dst: /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor
+    packager: rpm
+    file_info:
+      mode: 0644
+
+rpm:
+  # The RPM header records a build host, os.Hostname() unless set, so a fleet
+  # machine's name would be published:
+  # issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org
+  buildhost: agent-harbor
+  group: 'System Environment/Base'
+  compression: xz
+
+deb:
+  compression: xz

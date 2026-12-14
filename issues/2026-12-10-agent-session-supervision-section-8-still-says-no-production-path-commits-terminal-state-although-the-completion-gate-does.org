@@ -1,0 +1,65 @@
+#+TITLE: Agent Session Supervision §8 still says no production path commits terminal state, although SS-15 and the completion gate do
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Session-Supervision.md, crates/ah-rest-server/src/executor/completion_gate.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Session-Supervision.md vs ah-rest-server completion gate
+  :END:
+
+* Observed
+  The spec contradicts itself about whether terminal state is committed in production.
+
+  - =specs/Agent-Session-Supervision.md= § 8 "Completion proof", closing *Implementation* paragraph,
+    lines 2332-2340@0abed1535a: "The REST server's ACP bridge (=classify_acp_execution_end=) and the
+    daemon's recorder (=RecordingAggregator::supervised_execution_ends=) judge every end they observe
+    ... and =SessionObligationStore::commit_terminal= judges the evidence again (SS-14); no production
+    path commits terminal state yet."
+  - The same spec, § 5 SS-15, bullet "Unless the task declared completion criteria", lines
+    1395-1401@0abed1535a: "A met verdict is the authorized terminal action =complete= ... AH commits it
+    and publishes =completed= (TCC-AREQ6). ... _Amendment (2026-12-05, implemented): the first
+    production caller of =commit_terminal=._"
+  - Code: =crates/ah-rest-server/src/executor/completion_gate.rs=, =CompletionGate::commit_action=
+    (line 348@0abed1535a) builds an =AuthorizedTerminalAcceptance= and calls
+    =store.commit_terminal(&state, obligation.claim_epoch)= at line 452@0abed1535a; it is reached
+    from =complete_by_criteria= (line 463) and the abandon path (line 507), which the executor's
+    completion gate runs at a supervised exit (line 555). A search
+    =rg -n '\.commit_terminal(_judged)?\(' --type rust crates= outside =session_obligations.rs= and
+    test directories finds only this call.
+
+* Expected
+  The § 8 paragraph should agree with SS-15 and the code: one production path (the completion-criteria
+  gate of the REST executor, an authorized =complete= / =abandon= action) commits terminal state; no
+  path commits a completion proof yet. Readers who use § 8 to judge whether invariant 2 of § 14
+  ("completion requires proof") can be exercised in production are misled.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: =specs/Agent-Session-Supervision.md=
+  §§ 5 and 8, =crates/ah-rest-server/src/executor/completion_gate.rs=,
+  =crates/ah-local-db/src/session_obligations.rs= (=commit_terminal=, =commit_terminal_judged=).
+  =milestones/Agent-Session-Supervision.milestones.org= lines 1594 and 1753 also still say "no
+  production path commits terminal state yet" (status notes dated 2026-11-22 and 2026-11-19, before
+  the 2026-12-05 amendment).
+  Re-checked at f358c1fb7f: still present. The § 8 sentence is at line 2354 of the tip and the
+  SS-15 amendment at line 1415; =completion_gate.rs= is unchanged.
+
+* Suggested direction
+  Fix the spec: replace the last sentence of the § 8 *Implementation* paragraph with "the only
+  production caller of =commit_terminal= is the completion-criteria gate
+  (=crates/ah-rest-server/src/executor/completion_gate.rs=), which commits an authorized terminal
+  action; no path commits a completion proof yet." The milestone's requirement/traceability entry
+  for § 14 invariant 2 (line 1753) may then need revisiting.
+
+* Related
+  specs/Task-Completion-Criteria.md (TCC-AREQ6..8); milestones/Agent-Session-Supervision.milestones.org M3, M5.
+
+* Confirmation
+  Not yet confirmed. Test idea: a doc-consistency check is enough here. Alternatively, an
+  integration test in =crates/ah-rest-server/src/executor/tests/completion_criteria.rs= that
+  launches a supervised task with met completion criteria and asserts that afterwards
+  =SessionObligationStore::get(session).desired_progress() == Terminal= with
+  =terminal_evidence_kind = authorized_action= (exact comparison; Linux, where supervised launches
+  publish an epoch). That proves a production commit exists and the § 8 sentence is wrong.

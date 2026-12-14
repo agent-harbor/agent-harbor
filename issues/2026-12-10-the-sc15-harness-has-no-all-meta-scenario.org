@@ -1,0 +1,41 @@
+#+TITLE: The SC15 harness has no "all" meta-scenario and prints no summary
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: tests/sc15-incus/run.sh (run_scenario, run_all_scenarios)
+  :spec: =specs/SC15-NixOS-Incus-E2E.md= "Scenarios"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =run.sh <name>= runs =scenarios/<name>.sh= and fails with "scenario 'all'
+  not found" for =all= (=tests/sc15-incus/run.sh:263-267@421bab188b=). There is
+  no =scenarios/all.sh=. Running with no argument calls =run_all_scenarios=
+  (line 296), which prints one PASS/FAIL/SKIP line per scenario and no
+  summary. The CI workflow's =workflow_dispatch= input passes any name
+  straight through (=.github/workflows/sc15-e2e-incus.yml=).
+
+* Expected
+  specs/SC15-NixOS-Incus-E2E.md:129-130@421bab188b: "A meta-scenario =all=
+  runs every scenario in sequence and prints a summary."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched issues/ for "sc15", "meta-scenario".
+
+* Confirmation
+  Not yet confirmed. =./tests/sc15-incus/run.sh all= exits 1 with
+  "[sc15:FAIL] scenario 'all' not found". Expected: every scenario, then a
+  summary such as "3 PASS, 1 SKIP, 0 FAIL". Control: =run.sh= with no
+  argument runs every scenario today (one line each, no summary), and
+  =run.sh <name>= for an existing scenario is found, so only =all= is
+  missing.

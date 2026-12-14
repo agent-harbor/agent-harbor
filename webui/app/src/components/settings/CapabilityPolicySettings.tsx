@@ -16,6 +16,7 @@
 
 import { For, Show, createSignal, onMount, type JSX } from 'solid-js';
 import type { PolicyEffect, PolicyEntry, PolicyPreset } from '@agent-harbor/rest-client';
+import { format, t, tn, verbatim } from '@agent-harbor/webui-shared/l10n';
 import {
   CapabilityPolicyVM,
   describeChange,
@@ -65,7 +66,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
     return get();
   };
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(n => n + 1);
   };
   async function run(action: () => Promise<unknown>): Promise<void> {
     const pending = action();
@@ -118,10 +119,11 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
   return (
     <section class="space-y-6" data-testid="capability-policy">
       <div>
-        <h2 class="text-base font-semibold text-heading">Capability policy</h2>
+        <h2 class="text-base font-semibold text-heading">{format(t`Capability policy`)}</h2>
         <p class="mt-1 text-sm text-secondary">
-          What every step and connector operation of this workspace's agents may do: run unattended,
-          wait for a person, or be denied. The CLI shows this policy; it is changed only here.
+          {format(
+            t`What every step and connector operation of this workspace's agents may do: run unattended, wait for a person, or be denied. The CLI shows this policy; it is changed only here.`,
+          )}
         </p>
       </div>
 
@@ -142,7 +144,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
 
       <div class="flex flex-wrap items-center gap-3">
         <label class="text-sm text-secondary" for="capability-policy-preset">
-          Preset
+          {format(t`Preset`)}
         </label>
         <select
           id="capability-policy-preset"
@@ -163,20 +165,38 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
           </For>
         </select>
         <span class="text-xs text-muted" data-testid="capability-policy-revision">
-          Revision {read(() => vm.policy?.revision ?? 0)}
-          <Show when={read(() => vm.policy?.inherited)}> (the tenant default)</Show>
+          {(() => {
+            const revision = read(() => vm.policy?.revision ?? 0);
+            return read(() => vm.policy?.inherited)
+              ? format(
+                  t({
+                    comment: 'revision is the policy revision number',
+                  })`Revision ${revision} (the tenant default)`,
+                )
+              : format(
+                  t({ comment: 'revision is the policy revision number' })`Revision ${revision}`,
+                );
+          })()}
         </span>
       </div>
 
-      <table class="w-full text-left text-sm" data-testid="capability-policy-table">
+      <table class="w-full text-start text-sm" data-testid="capability-policy-table">
         <thead>
           <tr class="text-xs uppercase text-secondary">
-            <th class="py-1">Family</th>
-            <th class="py-1">Capability</th>
-            <th class="py-1">Class</th>
-            <th class="py-1">Session</th>
-            <th class="py-1">Trigger</th>
-            <th class="py-1">Workspace default</th>
+            <th class="py-1">{format(t`Family`)}</th>
+            <th class="py-1">{format(t`Capability`)}</th>
+            <th class="py-1">
+              {format(t({ comment: 'The capability class column, e.g. spend or binding' })`Class`)}
+            </th>
+            <th class="py-1">
+              {format(t({ comment: 'The column of effects inside an agent session' })`Session`)}
+            </th>
+            <th class="py-1">
+              {format(
+                t({ comment: 'The column of effects when a trigger runs the capability' })`Trigger`,
+              )}
+            </th>
+            <th class="py-1">{format(t`Workspace default`)}</th>
             <th class="py-1" />
           </tr>
         </thead>
@@ -189,7 +209,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
                 data-capability={row.capability}
               >
                 <td class="py-1 text-secondary">{row.family}</td>
-                <td class="py-1">
+                <td class="py-1" dir="ltr">
                   {row.capability}
                   <Show when={row.tier}>{tier => <span class="text-muted"> [{tier()}]</span>}</Show>
                 </td>
@@ -212,7 +232,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
                   </Show>
                 </td>
                 <td class="py-1 text-secondary" data-testid="capability-policy-default">
-                  {row.defaultGrant ? 'granted to every session' : '—'}
+                  {row.defaultGrant ? format(t`granted to every session`) : '—'}
                 </td>
                 <td class="py-1">
                   <button
@@ -221,7 +241,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
                     data-testid="capability-policy-edit"
                     onClick={() => editEntry(row.capability, vm.effects[row.capability])}
                   >
-                    Edit
+                    {format(t({ ctx: 'verb' })`Edit`)}
                   </button>
                 </td>
               </tr>
@@ -234,19 +254,27 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
         class="space-y-2 rounded border border-bdr p-3"
         data-testid="capability-policy-entry"
       >
-        <legend class="px-1 text-sm font-medium">Entry</legend>
+        <legend class="px-1 text-sm font-medium">
+          {format(t({ comment: 'A capability policy entry' })`Entry`)}
+        </legend>
         <div class="flex flex-wrap gap-2">
           <input
             class="rounded border border-bdr px-2 py-1 text-sm"
-            placeholder="pay, class:spend, family:cms, tier:read_only or *"
-            aria-label="Entry key"
+            dir="ltr"
+            placeholder={format(
+              t({
+                comment:
+                  'Example entry keys; pay, class:spend, family:cms, tier:read_only and * are policy syntax and stay as they are',
+              })`pay, class:spend, family:cms, tier:read_only or *`,
+            )}
+            aria-label={format(t`Entry key`)}
             data-testid="capability-policy-entry-key"
             value={key()}
             onInput={event => setKey(event.currentTarget.value)}
           />
           <select
             class="rounded border border-bdr px-2 py-1 text-sm"
-            aria-label="Effect"
+            aria-label={format(t`Effect`)}
             data-testid="capability-policy-entry-effect"
             value={effect()}
             onChange={event => setEffect(event.currentTarget.value as PolicyEffect)}
@@ -255,32 +283,36 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
           </select>
           <input
             class="w-28 rounded border border-bdr px-2 py-1 text-sm"
-            placeholder="cancel window (s)"
-            aria-label="Cancel window in seconds"
+            placeholder={format(t`cancel window (s)`)}
+            aria-label={format(t`Cancel window in seconds`)}
             data-testid="capability-policy-entry-window"
             value={window()}
             onInput={event => setWindow(event.currentTarget.value)}
           />
           <input
             class="w-28 rounded border border-bdr px-2 py-1 text-sm"
-            placeholder="per step (minor)"
-            aria-label="Per-step cap in minor units"
+            placeholder={format(
+              t({ comment: "minor: the currency's minor unit, e.g. cents" })`per step (minor)`,
+            )}
+            aria-label={format(t`Per-step cap in minor units`)}
             data-testid="capability-policy-entry-per-step"
             value={perStep()}
             onInput={event => setPerStep(event.currentTarget.value)}
           />
           <input
             class="w-28 rounded border border-bdr px-2 py-1 text-sm"
-            placeholder="per day (minor)"
-            aria-label="Cap per day in minor units"
+            placeholder={format(
+              t({ comment: "minor: the currency's minor unit, e.g. cents" })`per day (minor)`,
+            )}
+            aria-label={format(t`Cap per day in minor units`)}
             data-testid="capability-policy-entry-period"
             value={period()}
             onInput={event => setPeriod(event.currentTarget.value)}
           />
           <input
             class="w-20 rounded border border-bdr px-2 py-1 text-sm"
-            placeholder="EUR"
-            aria-label="Currency"
+            placeholder={format(verbatim('EUR'))}
+            aria-label={format(t`Currency`)}
             data-testid="capability-policy-entry-currency"
             value={currency()}
             onInput={event => setCurrency(event.currentTarget.value)}
@@ -291,7 +323,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
             data-testid="capability-policy-entry-apply"
             onClick={applyEntry}
           >
-            Set entry
+            {format(t`Set entry`)}
           </button>
           <button
             type="button"
@@ -302,7 +334,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
               bump();
             }}
           >
-            Remove entry
+            {format(t`Remove entry`)}
           </button>
         </div>
       </fieldset>
@@ -315,7 +347,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
           data-testid="capability-policy-review"
           onClick={() => void run(() => vm.review())}
         >
-          Review changes
+          {format(t`Review changes`)}
         </button>
       </div>
 
@@ -325,12 +357,14 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
             class="space-y-2 rounded border border-bdr p-3"
             data-testid="capability-policy-review-panel"
           >
-            <h3 class="text-sm font-semibold">These effects change when you save</h3>
+            <h3 class="text-sm font-semibold">{format(t`These effects change when you save`)}</h3>
             <Show
               when={preview().change.effective.length > 0}
-              fallback={<p class="text-sm text-secondary">No capability's effect changes.</p>}
+              fallback={
+                <p class="text-sm text-secondary">{format(t`No capability's effect changes.`)}</p>
+              }
             >
-              <ul class="list-disc pl-5 text-sm" data-testid="capability-policy-changes">
+              <ul class="list-disc ps-5 text-sm" dir="ltr" data-testid="capability-policy-changes">
                 <For each={preview().change.effective}>
                   {change => (
                     <li data-testid="capability-policy-change">{describeChange(change)}</li>
@@ -340,17 +374,26 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
             </Show>
             <Show when={preview().uncapped.length > 0}>
               <p class="text-sm text-status-warning" data-testid="capability-policy-uncapped">
-                Unattended with no limits: {preview().uncapped.join(', ')}.
+                {(() => {
+                  const capabilities = preview().uncapped.join(', ');
+                  return format(
+                    t({
+                      comment: 'capabilities is a comma-separated list of capability identifiers',
+                    })`Unattended with no limits: ${capabilities}.`,
+                  );
+                })()}
               </p>
             </Show>
             <Show when={preview().confirmation}>
               {how => (
                 <p class="text-sm text-status-warning" data-testid="capability-policy-confirmation">
-                  This makes a capability that spends money or binds the organization run
-                  unattended.{' '}
                   {how() === 'passkey'
-                    ? 'Saving asks you to confirm with your passkey.'
-                    : 'Saving asks you to confirm it is you (Touch ID, Windows Hello or your password).'}
+                    ? format(
+                        t`This makes a capability that spends money or binds the organization run unattended. Saving asks you to confirm with your passkey.`,
+                      )
+                    : format(
+                        t`This makes a capability that spends money or binds the organization run unattended. Saving asks you to confirm it is you (Touch ID, Windows Hello or your password).`,
+                      )}
                 </p>
               )}
             </Show>
@@ -361,7 +404,7 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
               data-testid="capability-policy-save"
               onClick={() => void run(() => vm.save())}
             >
-              Save
+              {format(t({ ctx: 'verb' })`Save`)}
             </button>
           </div>
         )}
@@ -374,9 +417,16 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
             data-testid="capability-policy-pending"
           >
             <p class="text-sm">
-              {count()} pending request{count() === 1 ? '' : 's'} would be settled by the new
-              policy. Approving the ones you select records each as your own approval, confirmed one
-              by one.
+              {(() => {
+                const pending = count();
+                return format(
+                  tn(
+                    '{$pending} pending request would be settled by the new policy. Approving the ones you select records each as your own approval, confirmed one by one.',
+                    '{$pending} pending requests would be settled by the new policy. Approving the ones you select records each as your own approval, confirmed one by one.',
+                    { pending },
+                  ),
+                );
+              })()}
             </p>
             <ul class="space-y-1 text-xs text-secondary">
               <For each={read(() => vm.pendingSettlements?.items ?? [])}>
@@ -394,8 +444,18 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
                           bump();
                         }}
                       />
-                      {item.summary}
-                      <Show when={!item.approvable}> — stays pending: {item.whyNot}</Show>
+                      <span dir="auto">{item.summary}</span>
+                      <Show when={!item.approvable}>
+                        {(() => {
+                          const reason = item.whyNot;
+                          return format(
+                            t({
+                              comment:
+                                "Follows a pending request's summary; reason is the server's explanation",
+                            })`— stays pending: ${reason}`,
+                          );
+                        })()}
+                      </Show>
                     </label>
                   </li>
                 )}
@@ -408,21 +468,39 @@ export function CapabilityPolicySettings(props: CapabilityPolicySettingsProps): 
               data-testid="capability-policy-settle-pending"
               onClick={() => void run(() => vm.settlePending())}
             >
-              Settle the {read(() => vm.selectedCount)} selected request
-              {read(() => vm.selectedCount) === 1 ? '' : 's'}
+              {(() => {
+                const selected = read(() => vm.selectedCount);
+                return format(
+                  tn(
+                    'Settle the {$selected} selected request',
+                    'Settle the {$selected} selected requests',
+                    { selected },
+                  ),
+                );
+              })()}
             </button>
           </div>
         )}
       </Show>
 
       <div>
-        <h3 class="text-sm font-semibold">Audit trail</h3>
+        <h3 class="text-sm font-semibold">{format(t`Audit trail`)}</h3>
         <ul class="mt-1 space-y-1 text-xs text-secondary" data-testid="capability-policy-audit">
           <For each={read(() => vm.auditTrail)}>
             {entry => (
               <li data-testid="capability-policy-audit-entry">
-                {entry.at} {entry.actor ?? ''}: revision {entry.change.revisionBefore} →{' '}
-                {entry.change.revisionAfter}
+                {(() => {
+                  const at = entry.at;
+                  const actor = entry.actor ?? '';
+                  const before = entry.change.revisionBefore;
+                  const after = entry.change.revisionAfter;
+                  return format(
+                    t({
+                      comment:
+                        'An audit line: at is a timestamp, actor who changed the policy, before and after the revision numbers',
+                    })`${at} ${actor}: revision ${before} → ${after}`,
+                  );
+                })()}
                 <Show when={entry.change.effective.length > 0}>
                   {' '}
                   ({entry.change.effective.map(describeChange).join('; ')})

@@ -1,0 +1,82 @@
+#+TITLE: Long-Horizon's [code_review] config names reviewers that ah review does not know
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =specs/Long-Horizon-Task-Execution.md= ([code_review] example), =crates/ah-cli/src/review/invocation.rs= (=all_reviewer_names=, =validate_reviewers=)
+  :spec: =specs/Long-Horizon-Task-Execution.md= § configuration example =[code_review]=; =specs/CLI/review.md= § OPTIONS =--reviewers=
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  The reviewer IDs the implementation accepts are
+  =all_reviewer_names= (=crates/ah-cli/src/review/invocation.rs:845-867@70a2eb2ca=)
+  and =allReviewerNames= (=ah-lib/loops/review-prompts.ts:372-394@70a2eb2ca=):
+  =goal-adherence=, =test-integrity=, =security=, ..., =duplication=,
+  =performance=, =idioms=, ... (=_= normalised to =-=, =invocation.rs:841-843=).
+  =validate_reviewers= (=:114-124=) refuses any other name with "unknown
+  built-in reviewer". No code reads a =[code_review]= table
+  (=git grep -n code_review origin/agents -- crates ah-lib/loops= is empty).
+
+  Severity: low. The key is not implemented, but a reader copying it gets
+  reviewer names that =--reviewers= rejects and that map to no prompt.
+
+* Expected
+
+  =specs/Long-Horizon-Task-Execution.md:2734-2763@70a2eb2ca= documents:
+  #+begin_example
+  [code_review]
+  agents = ["goal_verification", "security_review", "code_quality", "performance_review", "idiom_review"]
+  ...
+  [code_review.models]
+  goal_verification = "sonnet"
+  #+end_example
+  None of =goal_verification=, =security_review=, =code_quality=,
+  =performance_review=, =idiom_review= is a reviewer name (after =_=→=-=
+  normalisation they would still be refused), and =code_quality= matches no
+  reviewer prompt at all. The same spec's own table
+  (=:2396-2411=) and the per-reviewer files use =[code_review.goal_adherence]=,
+  =[code_review.performance]=, =[code_review.idioms]= (e.g.
+  =ah-lib/review-agents/Goal-Adherence-Reviewer.md:114=), and =specs/CLI/review.md:63-72=
+  lists the hyphenated IDs.
+
+  The same spec's reviewer list at =:2396-2411@70a2eb2ca= names only the
+  base Security reviewer; the six focused security reviewers that
+  =--security-suite= selects (=invocation.rs:41-48=) and that
+  =Code-Review-Agents-Overview.md:60-68= lists as blocking are absent from
+  the long-horizon flow.
+
+  Proposed: rename the example to the =--reviewers= IDs (=goal-adherence=,
+  =security=, =duplication=/=architecture= for "code_quality", =performance=,
+  =idioms=) and mark the =[code_review]= table as not implemented until a
+  config key exists (see the =[code_review.*]= issue in Related); list the
+  focused security reviewers (or =--security-suite=) at =:2396-2411=.
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show origin/agents:specs/Long-Horizon-Task-Execution.md | sed -n 2734,2763p
+  git show origin/agents:crates/ah-cli/src/review/invocation.rs | sed -n 841,866p
+  #+end_src
+
+* Related
+
+  - issues/2026-12-10-reviewer-prompt-placeholders-reach-the-reviewer-unrendered-and-the-code-review-config-sections-are-read-by-nothing.org
+
+* Confirmation
+
+  Not yet confirmed. Run =ah review changes HEAD~1..HEAD --reviewers
+  goal_verification,security_review,code_quality,performance_review,idiom_review
+  --dry-run= in any repository: each name is refused with "unknown built-in
+  reviewer" (=validate_reviewers=, =crates/ah-cli/src/review/invocation.rs=).
+  As a lasting check, a unit test in =invocation.rs= that reads the
+  =[code_review]= example of =specs/Long-Horizon-Task-Execution.md= and
+  asserts that every =agents= entry passes =validate_reviewers=; it fails
+  today and passes once the example uses the =--reviewers= IDs.

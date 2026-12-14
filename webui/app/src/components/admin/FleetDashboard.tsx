@@ -26,9 +26,11 @@ import {
   getFleetHealthSummary,
   groupByOs,
   type FleetHost,
+  type FleetHostStatus,
   type FleetStatus,
 } from '@agent-harbor/webui-shared/viewmodel/fleet-vm';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 // =============================================================================
 // Types
@@ -76,18 +78,27 @@ function syncStateBannerClass(syncState: string): string {
   }
 }
 
-function syncStateLabel(syncState: string): string {
+function syncStateLabel(syncState: string): Msg {
   switch (syncState) {
     case 'idle':
-      return 'Idle';
+      return t`Idle`;
     case 'syncing':
-      return 'Syncing...';
+      return t`Syncing...`;
     case 'fenced':
-      return 'Sync Fenced';
+      return t`Sync Fenced`;
     default:
-      return syncState;
+      // A state this build does not know yet: shown as the server names it.
+      return verbatim(syncState);
   }
 }
+
+/** A host's status as its card reads it (shown capitalized by CSS). */
+const HOST_STATUS_LABEL: Record<FleetHostStatus, Msg> = {
+  online: t({ comment: 'A fleet host status.' })`online`,
+  offline: t({ comment: 'A fleet host status.' })`offline`,
+  syncing: t({ comment: 'A fleet host status.' })`syncing`,
+  error: t({ comment: 'A fleet host status.' })`error`,
+};
 
 // =============================================================================
 // Sub-components
@@ -127,7 +138,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
         w-full p-3 rounded-lg border transition-all duration-base
         ${SESSION_CARD_SURFACE}
         hover:bg-surface-hover
-        text-left cursor-pointer
+        text-start cursor-pointer
         focus:outline-none focus-ring
       `}
       data-testid={`host-card-${props.host.id}`}
@@ -139,7 +150,9 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
         {/* Host info */}
         <div class="flex-1 min-w-0">
           <div class="flex items-center gap-2">
-            <span class="text-sm font-medium text-primary truncate">{props.host.hostname}</span>
+            <span class="text-sm font-medium text-primary truncate" dir="ltr">
+              {props.host.hostname}
+            </span>
             {/* Role badge */}
             <span class={`chip ${props.host.role === 'leader' ? 'chip-brand' : 'chip-neutral'}`}>
               {getRoleLabel(props.host.role)}
@@ -147,13 +160,15 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
           </div>
 
           {/* Architecture */}
-          <div class="text-xs text-muted mt-0.5">
+          <div class="text-xs text-muted mt-0.5" dir="ltr">
             {props.host.os} / {props.host.arch}
           </div>
 
           {/* Current task */}
           <Show when={props.host.currentTask}>
-            <div class="mt-1 truncate text-xs text-secondary">{props.host.currentTask}</div>
+            <div class="mt-1 truncate text-xs text-secondary" dir="auto">
+              {props.host.currentTask}
+            </div>
           </Show>
 
           {/* Last seen */}
@@ -163,7 +178,9 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
         {/* Status indicator */}
         <div class="flex items-center gap-1.5 flex-shrink-0">
           <div class={`w-2 h-2 rounded-full ${hostStatusDotClass(statusColor())}`} />
-          <span class="text-xs text-muted capitalize">{props.host.status}</span>
+          <span class="text-xs text-muted capitalize">
+            {format(HOST_STATUS_LABEL[props.host.status] ?? verbatim(props.host.status))}
+          </span>
         </div>
       </div>
     </button>
@@ -190,6 +207,26 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
   const leader = createMemo(() => props.fleet.hosts.find(h => h.role === 'leader'));
   const followers = createMemo(() => props.fleet.hosts.filter(h => h.role === 'follower'));
 
+  /** "(3 active tests)" beside the sync state. */
+  const activeTestsLabel = () => {
+    const count = props.fleet.activeTests;
+    return format(tn('({$count} active test)', '({$count} active tests)', { count }));
+  };
+
+  /** One entry of the health bar: how many hosts are in a status. */
+  const healthCount = (count: number, status: FleetHostStatus): string => {
+    switch (status) {
+      case 'online':
+        return format(tn('{$count} online', '{$count} online', { count }));
+      case 'syncing':
+        return format(tn('{$count} syncing', '{$count} syncing', { count }));
+      case 'offline':
+        return format(tn('{$count} offline', '{$count} offline', { count }));
+      case 'error':
+        return format(tn('{$count} error', '{$count} error', { count }));
+    }
+  };
+
   return (
     <div class="w-full" data-testid="fleet-dashboard">
       {/* Sync state banner */}
@@ -207,36 +244,36 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
             />
           </svg>
         </Show>
-        <span class="text-sm font-medium">{syncStateLabel(props.fleet.syncState)}</span>
+        <span class="text-sm font-medium">{format(syncStateLabel(props.fleet.syncState))}</span>
         <Show when={props.fleet.activeTests > 0}>
-          <span class="text-xs text-muted">({props.fleet.activeTests} active tests)</span>
+          <span class="text-xs text-muted">{activeTestsLabel()}</span>
         </Show>
       </div>
 
       {/* Fleet health summary bar */}
       <div class="flex items-center gap-4 px-1 mb-4">
-        <span class="text-sm font-medium text-primary">Fleet Health</span>
+        <span class="text-sm font-medium text-primary">{format(t`Fleet Health`)}</span>
         <div class="flex items-center gap-3 text-xs">
           <div class="flex items-center gap-1">
             <div class="w-2 h-2 rounded-full bg-status-success" />
-            <span class="text-muted">{healthSummary().online} online</span>
+            <span class="text-muted">{healthCount(healthSummary().online, 'online')}</span>
           </div>
           <Show when={healthSummary().syncing > 0}>
             <div class="flex items-center gap-1">
               <div class="w-2 h-2 rounded-full bg-status-waiting" />
-              <span class="text-muted">{healthSummary().syncing} syncing</span>
+              <span class="text-muted">{healthCount(healthSummary().syncing, 'syncing')}</span>
             </div>
           </Show>
           <Show when={healthSummary().offline > 0}>
             <div class="flex items-center gap-1">
               <div class="w-2 h-2 rounded-full bg-muted" />
-              <span class="text-muted">{healthSummary().offline} offline</span>
+              <span class="text-muted">{healthCount(healthSummary().offline, 'offline')}</span>
             </div>
           </Show>
           <Show when={healthSummary().error > 0}>
             <div class="flex items-center gap-1">
               <div class="w-2 h-2 rounded-full bg-status-error" />
-              <span class="text-muted">{healthSummary().error} error</span>
+              <span class="text-muted">{healthCount(healthSummary().error, 'error')}</span>
             </div>
           </Show>
         </div>
@@ -281,7 +318,7 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
       {/* Empty state */}
       <Show when={props.fleet.hosts.length === 0}>
         <div class="text-center py-8 text-muted text-sm">
-          No hosts in fleet. Enroll executors to get started.
+          {format(t`No hosts in fleet. Enroll executors to get started.`)}
         </div>
       </Show>
     </div>

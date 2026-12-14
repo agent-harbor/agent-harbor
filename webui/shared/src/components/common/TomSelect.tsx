@@ -14,6 +14,11 @@ import {
 } from 'solid-js';
 import TomSelect from 'tom-select';
 
+import { format, t } from '../../l10n';
+
+/** The placeholder of a select whose caller gives none. */
+const selectPlaceholder = (): string => format(t`Select...`);
+
 type TomSelectProps<T = string> = {
   items: T[];
   selectedItem?: T | null;
@@ -64,7 +69,7 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
       create: false,
       maxItems: 1,
       openOnFocus: false,
-      placeholder: props.placeholder || 'Select...',
+      placeholder: props.placeholder || selectPlaceholder(),
       searchField: props.getSearchTokens ? ['text', 'searchTokens'] : ['text'],
       maxOptions: 100,
       // TOM Select 2 hands the custom scorer the RAW QUERY STRING:
@@ -218,14 +223,31 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
   // before they descend into the combobox child.
   const ariaLabel = () => {
     const sel = props.selectedItem;
-    const base = props.placeholder || 'Select';
+    const label = props.placeholder;
     if (sel) {
-      return `${base}: ${props.getDisplayText(sel)}`;
+      const selection = props.getDisplayText(sel);
+      return label
+        ? format(
+            t({
+              comment:
+                'label: what the select chooses (its placeholder); selection: the chosen item',
+            })`${label}: ${selection}`,
+          )
+        : format(t({ comment: 'selection: the chosen item' })`Select: ${selection}`);
     }
-    return base;
+    return label || format(t({ ctx: 'noun: a select control' })`Select`);
   };
 
-  const toggleLabel = () => `Toggle ${props.placeholder || 'Select'} options`;
+  const toggleLabel = () => {
+    const label = props.placeholder;
+    return label
+      ? format(
+          t({
+            comment: 'label: what the select chooses (its placeholder)',
+          })`Toggle ${label} options`,
+        )
+      : format(t`Toggle Select options`);
+  };
   const openDropdown = () => {
     if (!tomSelectInstance || tomSelectInstance.isDisabled) return;
     tomSelectInstance.open();
@@ -259,10 +281,10 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
       class={`${props.class ?? ''} relative`}
       data-testid={props.testId}
       aria-label={ariaLabel()}
-      title="Type to filter, arrow keys to navigate, Enter to select, Esc to close"
+      title={format(t`Type to filter, arrow keys to navigate, Enter to select, Esc to close`)}
     >
       <select ref={selectRef} id={props.id} class="tom-select-input" aria-label={props.placeholder}>
-        <option value="">{props.placeholder || 'Select...'}</option>
+        <option value="">{props.placeholder || selectPlaceholder()}</option>
         <For each={props.items}>
           {item => <option value={props.getKey(item)}>{props.getDisplayText(item)}</option>}
         </For>
@@ -274,7 +296,7 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
         aria-expanded={dropdownOpen()}
         aria-haspopup="listbox"
         aria-controls={dropdownId}
-        class="absolute inset-y-0 right-0 z-10 w-8 cursor-pointer rounded-r-md bg-transparent text-transparent focus-ring disabled:cursor-default"
+        class="absolute inset-y-0 end-0 z-10 w-8 cursor-pointer rounded-e-md bg-transparent text-transparent focus-ring disabled:cursor-default"
         title={toggleLabel()}
         onPointerDown={event => event.preventDefault()}
         onClick={toggleDropdown}

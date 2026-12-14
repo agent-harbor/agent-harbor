@@ -1,0 +1,60 @@
+#+TITLE: server.md says =ah agent fs snapshot= notifies the recorder before the snapshot and fails on IPC errors; ah-agent-record.md (and the code) notify after, best-effort
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/CLI/server.md= § ah agent fs snapshot; =crates/ah-snapshot-service/src/lib.rs= (=take_snapshot=)
+  :spec: =specs/CLI/server.md= § ah agent fs snapshot, lines 4088, 4092, 4107 @0abed1535a; =specs/ah-agent-record.md= § Integration with =ah agent fs snapshot=, lines 1716-1736 @0abed1535a
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =take_snapshot= (=crates/ah-snapshot-service/src/lib.rs:152@70a2eb2cae=, called from =crates/ah-cli/src/agent/fs.rs:644=)
+  creates the snapshot first and only then, when a recorder socket is set,
+  sends =SnapshotTaken= (falling back to the legacy =Snapshot=). A failed
+  notification is logged with =warn!= ("Recorder notification is best-effort")
+  and the command still exits 0.
+
+* Expected
+
+  The two specs disagree:
+
+  - =specs/CLI/server.md:4088@0abed1535a= (§ ah agent fs snapshot, Behavior):
+    "notifies the recorder process … before creating the snapshot"; line 4092
+    (Implementation notes): "MUST notify the recorder … before creating the
+    snapshot"; line 4107: non-zero exit "on … IPC communication errors".
+  - =specs/ah-agent-record.md:1718-1736@0abed1535a=: the command "Creates the
+    filesystem snapshot through the selected provider", then "Notifies the
+    recorder via IPC with =SnapshotTaken=, naming the provider's snapshot id";
+    "a =REC_SNAPSHOT= record is written only for a snapshot that already
+    exists … The notification is best-effort: when it fails, the command warns
+    and the snapshot exists with no =REC_SNAPSHOT= record".
+
+  The code follows ah-agent-record.md; server.md's ordering and exit-code
+  clause look stale (the =SnapshotTaken= payload carries the provider's
+  snapshot id, which exists only after creation).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Spec text quoted above; code order inferred from reading =take_snapshot=
+  (snapshot at lines 184-227, notification at 229-254, =warn!= on failure at 253).
+
+* Related
+
+  - =specs/CLI/server.md= § ah agent record, "Recorder IPC Socket".
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Docs-only: compare the two sections. Behavioural check: run
+  =ah agent fs snapshot --fs-snapshots git --recorder-socket /nonexistent.sock=
+  in a Git checkout; it prints =snapshot:<id>= and exits 0.

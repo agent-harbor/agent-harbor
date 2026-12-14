@@ -1,0 +1,83 @@
+#+TITLE: The onboarding run-modes step never shows the Linux lingering note (start at login, not at boot) in either wizard
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: crates/ah-cli/src/onboard/wizard.rs (=render_run_modes_step=), electron-app/src/main/onboarding-wizard/fleet-steps.ts (=showsLingerNote=), crates/ah-core/src/resident/mod.rs (=ModeStatus=), crates/ah-rest-server/src/handlers/onboard.rs (=ModeStatusBody=)
+  :spec: specs/User-Onboarding.md § Step 2 (TUI), § GUI Step 4 Behavior 3
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The autostart engine knows the lingering state:
+  =AutostartStatus= carries =start_scope= and =linger=
+  (=crates/ah-core/src/resident/autostart.rs:1050-1055@3ea0520f0=), and
+  =ah server autostart status= reports them. Onboarding does not carry them:
+
+  - =ModeStatus= has only =enabled=, =unavailable_reason= and =registration=
+    (=crates/ah-core/src/resident/mod.rs:142-154@3ea0520f0=), and
+    =From<&AutostartStatus> for ModeStatus= drops the rest (=:229-241=).
+  - The TUI's run-modes step renders, under each checkbox, either the mode's
+    help text or its unavailability hint, nothing else
+    (=crates/ah-cli/src/onboard/wizard.rs:2045-2117@3ea0520f0=). There is no
+    lingering note and no =loginctl enable-linger= text anywhere in
+    =crates/ah-cli/src/onboard/=.
+  - The REST =ModeStatusBody= is ={ enabled, available, reason? }=
+    (=crates/ah-rest-server/src/handlers/onboard.rs:434-451@3ea0520f0=), where
+    =reason= is =ModeUnavailable::message()=: "Not available on this system",
+    "Not available in this installation", "Sign in to enable", or a policy
+    detail.
+  - The GUI shows the note only when a toggle is unavailable AND its reason
+    contains "linger"
+    (=electron-app/src/main/onboarding-wizard/fleet-steps.ts:124-126@3ea0520f0=,
+    =showsLingerNote=). No reason the backend produces contains that word, and
+    lingering does not make autostart unavailable in the first place. The unit
+    test that covers it builds such a reason by hand
+    (=electron-app/src/main/onboarding-wizard/__tests__/fleet-steps.test.ts:166-176=).
+
+  So on a Linux machine with lingering off, neither wizard tells the user that
+  "Start Agent Harbor automatically" means at login and not at boot, or shows
+  the command that would change it.
+
+* Expected
+
+  =specs/User-Onboarding.md:870-873@3ea0520f0= (TUI Step 2): "On Linux, when user
+  lingering is disabled, the step notes that Agent Harbor will start at
+  *login* rather than at *boot*, and shows the =loginctl enable-linger= command
+  as copyable text. It never runs it".
+
+  =specs/User-Onboarding.md:1619-1621@3ea0520f0= (GUI Step 4, Behavior 3): "On
+  Linux with lingering disabled, an inline note explains that Agent Harbor will
+  start at login rather than at boot, and shows =loginctl enable-linger= as
+  copyable text. The wizard does not run it."
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: the files above; =rg -n -i linger crates/ah-cli/src/onboard/
+    electron-app/src/renderer/onboarding/ crates/ah-rest-server/src/handlers/onboard.rs=
+    finds nothing in the TUI or the REST handler.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-11-05-mode-unavailable-unmanaged-is-in-the-code-but-not-in-the-specs-list.org (the same =ModeStatus= surface)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: on Linux with =loginctl show-user $USER --property=Linger=
+  answering =Linger=no=, run =ah onboard= and open the Desktop App wizard: the
+  run-modes step shows the autostart checkbox with its help text only. =ah
+  server autostart status= on the same machine does report the lingering state.
+
+  Test idea: carry the start scope (or a note) through =ModeStatus= and
+  =ModeStatusBody=, and test both wizards with an autostart status whose
+  =linger= is off.

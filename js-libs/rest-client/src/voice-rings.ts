@@ -33,6 +33,20 @@ export interface VoiceSurfaceCapabilities {
   shared?: boolean;
 }
 
+/**
+ * A surface as the hub keeps it (`GET /api/v1/voice/surfaces`;
+ * specs/Voice-Channel.md § Surface capabilities).
+ */
+export interface VoiceKnownSurface extends VoiceSurface, VoiceSurfaceCapabilities {
+  /** RFC 3339: when it last declared itself or subscribed to the ring stream. */
+  lastSeenAt: string;
+  /**
+   * A page is subscribed to the ring stream as this surface now. A hub that
+   * does not report it is read as offline.
+   */
+  online: boolean;
+}
+
 /** A declaration of a surface (`PUT /api/v1/voice/surfaces/{surfaceId}`). */
 export interface VoiceSurfaceDeclaration extends VoiceSurfaceCapabilities {
   label: string;
@@ -71,7 +85,9 @@ export type VoiceRingEvent =
       ringId: string;
       outcome: VoiceRingOutcome;
       by?: VoiceSurface | undefined;
-    };
+    }
+  /** Show on… (WebUI-PRD.md WCALL-AREQ9): show call `callId` on surface `surface`. */
+  | { event: 'display'; callId: string; title: string; surface: string };
 
 /** What a response came to: won (with the call an answer opened), or lost to
  * an earlier response, whose outcome and surface the hub's `409` names. */
@@ -84,10 +100,14 @@ export const VOICE_RING_SSE_EVENTS = {
   started: 'ring_started',
   updated: 'ring_updated',
   ended: 'ring_ended',
+  display: 'display',
 } as const;
 
 const OUTCOMES: readonly string[] = ['answered', 'declined', 'later', 'text_me', 'unanswered'];
 const KINDS: readonly string[] = ['call_request', 'urgent_call'];
+const SURFACE_KINDS: readonly string[] = ['browser', 'app', 'pwa', 'endpoint'];
+const SCREENS: readonly string[] = ['none', 'small', 'desktop', 'large'];
+const INPUTS: readonly string[] = ['keyboard', 'pointer', 'touch', 'dpad', 'voice'];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -161,7 +181,51 @@ export function parseVoiceRingEvent(name: string, data: string): VoiceRingEvent 
     const by = readSurface(body['by']);
     return by ? { event: name, ringId, outcome, by } : { event: name, ringId, outcome };
   }
+  if (name === VOICE_RING_SSE_EVENTS.display) {
+    const { callId, title, surface } = body;
+    return typeof callId === 'string' && typeof title === 'string' && typeof surface === 'string'
+      ? { event: name, callId, title, surface }
+      : null;
+  }
   return null;
+}
+
+/**
+ * A surface the hub lists, checked: an id, a label and a last-seen time are
+ * required; each capability is kept only when it is one the spec lists.
+ */
+function readKnownSurface(value: unknown): VoiceKnownSurface | null {
+  if (!isRecord(value)) return null;
+  const { id, label, lastSeenAt, online, kind, mic, speaker, screen, inputs, shared } = value;
+  if (typeof id !== 'string' || typeof label !== 'string' || typeof lastSeenAt !== 'string') {
+    return null;
+  }
+  const surface: VoiceKnownSurface = { id, label, lastSeenAt, online: online === true };
+  if (typeof kind === 'string' && SURFACE_KINDS.includes(kind)) {
+    surface.kind = kind as NonNullable<VoiceSurfaceCapabilities['kind']>;
+  }
+  if (typeof mic === 'boolean') surface.mic = mic;
+  if (typeof speaker === 'boolean') surface.speaker = speaker;
+  if (typeof screen === 'string' && SCREENS.includes(screen)) {
+    surface.screen = screen as NonNullable<VoiceSurfaceCapabilities['screen']>;
+  }
+  if (Array.isArray(inputs)) {
+    surface.inputs = inputs.filter(
+      (input): input is NonNullable<VoiceSurfaceCapabilities['inputs']>[number] =>
+        typeof input === 'string' && INPUTS.includes(input),
+    );
+  }
+  if (typeof shared === 'boolean') surface.shared = shared;
+  return surface;
+}
+
+/** Reads the list `GET /api/v1/voice/surfaces` returns, dropping malformed surfaces. */
+export function readVoiceSurfaces(body: unknown): VoiceKnownSurface[] {
+  if (!isRecord(body) || !Array.isArray(body['surfaces'])) return [];
+  return body['surfaces'].flatMap(value => {
+    const surface = readKnownSurface(value);
+    return surface ? [surface] : [];
+  });
 }
 
 /** Reads the list `GET /api/v1/voice/rings` returns, dropping malformed rings. */

@@ -1,0 +1,51 @@
+#+TITLE: The =ah ask= multi-provider header is documented as =[ChatGPT]= in one place and =[Chatgpt]= in another; the binary prints =[Chatgpt]=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/ask.rs= (=AskArgs::output_multi=, =capitalize=)
+  :spec: =specs/CLI/ai-workflow.md= "Multi-provider output format"; "ah ask" DESCRIPTION "Missing capabilities"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =AskArgs::output_multi= prints =[{}] ({}, {})= with
+  =capitalize(&result.provider)= (crates/ah-cli/src/ask.rs:724-729@0abed1535a),
+  and =capitalize= (ask.rs:763-769) upper-cases only the first character. The
+  provider names are lower-case (=chatgpt=, =claude=, ...), so the header is
+  =[Chatgpt]=, =[Claude]=, =[Gemini]=, =[Grok]=.
+
+* Expected
+
+  The spec disagrees with itself (CONTRADICTS):
+  - specs/CLI/ai-workflow.md:900-909@0abed1535a ("Multi-provider output
+    format", =--all=): =[ChatGPT] (gpt-4o, 3.2s)=.
+  - specs/CLI/ai-workflow.md:115-116@0abed1535a ("ah ask", Missing
+    capabilities): "the result header names the substitution, e.g.
+    =[Chatgpt] (Extra High (Pro unavailable: quota_exhausted), 41.2s)=".
+
+  The second matches the binary. A script grepping for =[ChatGPT]= per the
+  output-format section finds nothing.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test: =output_multi= over two =ProviderResult= with providers
+  =chatgpt= and =claude=; assert the documented header. Pick one spelling
+  (a display-name table, or fix the format section to =[Chatgpt]=).

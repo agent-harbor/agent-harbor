@@ -1,0 +1,39 @@
+#+TITLE: The conversation page's title shows a bare "…" while the conversation loads, where HOME-1 requires a title skeleton
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/pages/home/HomePageView.tsx= (=HomePageView=, the =PageTitleCrumbs= title)
+  :spec: =specs/Design-System/WebUI/home.md= HOME-1, § 2.1 Top bar on these pages
+  :severity: low -- a transient state, but the spec names "a bare …" explicitly as a failure
+  :END:
+
+* Observed
+
+  HomePageView.tsx:388-394@0abed1535a:
+
+  : title={ vm.conversationId() ? vm.missing() ? 'Conversation not found' : (vm.conversation()?.title ?? '…') : 'New conversation' }
+
+  While =/c/<id>= is loading (=conversation()= undefined and not yet =missing=), the title is the
+  string "…". The not-found half of HOME-1 is fixed ("Conversation not found").
+
+* Expected
+
+  home.md:60-65@0abed1535a, HOME-1: "the conversation's title on `/c/<id>`; while loading a title
+  placeholder (skeleton ≥ 120 px wide), never a bare "…"".
+
+* Evidence
+
+  Read of the ternary above. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Add =pages-home--conversation-loading= (listed as needed, home.md:337-338) with a conversation read that
+  never resolves; assert the top bar's title region has no text "…" and contains a skeleton element
+  >= 120 px wide (e.g. =bg-surface-skeleton=).
+
+* Related
+
+  HOME-23 (the /c/<id> loading story is missing).

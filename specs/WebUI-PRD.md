@@ -801,7 +801,7 @@ a simple, task-focused design with two main areas:
   Next skip it. It needs input once that work has ended and the agent has
   ended its turn with nothing left running.
 
-  Proposed reading, not stated by the operator and pending their decision
+  Decided by the operator, 2026-12-11
   ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
   a session needs input as soon as it asks the operator a question, a
   permission or a login, whatever runs at that time.
@@ -831,6 +831,38 @@ a simple, task-focused design with two main areas:
     matches the expected states at any time."
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
+
+  ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
+
+  _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr.
+
+  A turn that ends because the agent's login expired puts the session in
+  `waiting_on_operator` with the wait reason `login_expired`. It is shown as
+  "Needs your input", it is an inbox item of kind `login_expired`, and Prev /
+  Next stop on it, as for the other wait reasons (a question, a permission
+  gate, a login request, an ended turn). It is never shown as `idle`, and it is
+  not answered by typing a reply: its item is routed to credential rotation,
+  which renews or replaces the session's login and then resumes the session
+  by itself with a continuation prompt. A Manager may run the whole rotation.
+  The detector recognises the expiry from the agent's own expired-login
+  message and from the `401` the LLM proxy passed to the agent
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  - _Rationale:_ on 2026-12-08 four Claude Code sessions on home-pc ended
+    their turns on "Login reached its time limit · Please run /login" and were
+    reported as IDLE, so nothing showed that they needed the operator or that
+    a credential had to be renewed.
+  - _Consistency:_ `login_expired` is the agent's own login lapsing mid-session.
+    It differs from `login_request`, a login Agent Harbor itself needs
+    ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), and from
+    a sign-in dialog the agent shows on its screen, which is an
+    [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`
+    (`promptKind: login`). Credential rotation can raise a `login_request`, and
+    `/login` can make the agent show its `login` prompt. Each is then its own
+    wait, and the `login_expired` wait stays open until the session is resumed.
+  - _Observed by:_ a scenario of NI-AREQ2 that plays Claude Code's
+    expired-login transcript line and a proxy-passed `401`, and expects
+    `waiting_on_operator` / `login_expired` after the turn end and `working`
+    after the resume.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
     The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
@@ -3782,7 +3814,9 @@ assistant's confidence with the turns it cites. A low confidence is shown first.
 - **Edit** opens the verdict's text; **Confirm** then relays the edited text.
 - **Discard** keeps the record and relays nothing.
 - A decision the user has delegated shows as "Recorded as decided", without
-  Confirm.
+  Confirm. ☐ With **Undo** for 10 s, before the Manager relays it
+  ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  _Approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
 confirm", and is listed under its call in the call history (WCALL-AREQ7).
@@ -3885,8 +3919,12 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
-    sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+    sends the call to the one chosen. ✓ The list leaves out the surface carrying the call's audio,
+    shows each surface by its label, and says "No other screen is open" when it is empty. It is
+    read when **Show on…** opens. Online is as the hub reports it
+    ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+    _Approved 2026-12-12 by ZK (online surfaces)._
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
     _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
@@ -4085,7 +4123,10 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 ### Accessibility and i18n
 
 - WCAG AA color contrast; keyboard navigation; ARIA landmarks.
-- Strings externalized for localization; LTR/RTL aware layouts.
+- Strings externalized for localization and layouts right-to-left ready, as
+  [Localization.md](Localization.md) specifies (L10N-AREQ1; runtime in
+  [§ WebUI](Localization.md#webui), right to left in
+  [§ Right-to-left layouts](Localization.md#right-to-left-layouts)).
 - **Keyboard navigation**: Full keyboard control of timeline and dialogs
 - **Screen reader support**: ARIA labels for activity cards and controls
 - **Focus management**: Logical focus order through components

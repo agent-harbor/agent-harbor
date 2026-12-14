@@ -1382,7 +1382,7 @@ async fn vcp_1e_call_records_outlive_a_restart() {
     let settled = |records: &[Value]| {
         records.len() == 2
             && records[0]["endReason"] == "user_requested"
-            && records[0]["verdicts"] == json!([{ "n": 1, "state": "confirmed" }])
+            && records[0]["verdicts"][0]["state"] == "confirmed"
     };
     let before = call_records_until(&hub, settled).await;
     log.line(format!("before: {}", Value::Array(before.clone())));
@@ -1396,6 +1396,20 @@ async fn vcp_1e_call_records_outlive_a_restart() {
     assert_eq!(urgent["outcome"], "answered");
     assert_eq!(urgent["callId"], call.as_str());
     assert_eq!(urgent["answeredOn"], "phone");
+    // What its page shows after the call: the transcript, the brief, the verdict.
+    assert_eq!(
+        urgent["verdicts"],
+        json!([{ "n": 1, "state": "confirmed", "text": "# Verdict\n\nHold the branch.\n" }])
+    );
+    assert_eq!(urgent["brief"], "# Call brief: A force-push to dev\n");
+    assert!(
+        urgent["transcript"].as_array().is_some_and(|turns| turns
+            .iter()
+            .any(|turn| turn["role"] == "assistant"
+                && turn["turn"] == 0
+                && turn["text"] == "This is Harbor.")),
+        "the opening is in the transcript: {urgent}"
+    );
     for at in ["rangAt", "answeredAt", "endedAt"] {
         assert!(
             urgent[at].is_string(),
@@ -1497,4 +1511,84 @@ async fn vcp_1e_an_urgent_call_is_marked_and_listed_apart() {
         .filter_map(|r| r["recordId"].as_str())
         .collect();
     assert_eq!(ids, [urgent.as_str()], "only the urgent calls: {body}");
+}
+
+/// Show on… (WebUI-PRD.md WCALL-AREQ9; API.md `POST /voice/calls/{callId}/display`,
+/// approved 2026-12-09 by ZK): the hub tells the chosen surface on the ring
+/// stream with a `display` event, and refuses a surface it does not know, one
+/// with no screen, the one carrying the call's audio, and a call that is unknown
+/// or over.
+#[tokio::test]
+async fn vcp_m1k_show_on_sends_the_call_to_a_surface_with_a_screen() {
+    let (engine_addr, engine) = scripted_engine_with(Script::KeepsOpenAfterVerdict).await;
+    let hub = Hub::start(&format!("ws://{engine_addr}/engine")).await;
+    for (id, screen) in [("tv", "large"), ("speaker", "none"), ("phone", "small")] {
+        let status = hub
+            .client
+            .put(hub.url(&format!("/voice/surfaces/{id}")))
+            .json(&json!({ "label": id, "kind": "browser", "screen": screen }))
+            .send()
+            .await
+            .expect("declare a surface")
+            .status();
+        assert!(status.is_success(), "declare {id}: {status}");
+    }
+    let mut tv = Frames::open(&hub.client, hub.url("/voice/rings/events?surface=tv")).await;
+    let ring = hub.urgent_call().await;
+    let (call, _media) = hub.answered_ring(&engine, "phone", &ring).await;
+
+    let (status, body) = hub
+        .post(
+            &format!("/voice/calls/{call}/display"),
+            json!({ "surface": "tv" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let display = tv.until("display").await;
+    assert_eq!(
+        display.data,
+        json!({ "callId": call, "title": "A force-push to dev", "surface": "tv" })
+    );
+
+    for surface in ["speaker", "phone", "no-such-surface"] {
+        let (status, body) = hub
+            .post(
+                &format!("/voice/calls/{call}/display"),
+                json!({ "surface": surface }),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{surface}: {body}"
+        );
+    }
+    let (status, body) = hub
+        .post(
+            "/voice/calls/no-such-call/display",
+            json!({ "surface": "tv" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A call that is over is not shown anywhere.
+    let (status, body) = hub.post(&format!("/voice/calls/{call}/hangup"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, _) = hub
+            .post(
+                &format!("/voice/calls/{call}/display"),
+                json!({ "surface": "tv" }),
+            )
+            .await;
+        if status == StatusCode::NOT_FOUND {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ended call is still shown: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

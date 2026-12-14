@@ -1,0 +1,55 @@
+#+TITLE: The shared scenario format has no userEdits, userCommand or participantLeave event, so a scenario that uses one fails to load
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scenario-format/src/model.rs (TimelineEvent)
+  :spec: =specs/Scenario-Format.md= "User Action Events (userActions)", "Sharing and roster events"
+  :severity: medium
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =TimelineEvent= is an untagged enum
+  (=crates/ah-scenario-format/src/model.rs:1193-1405@421bab188b=). It has no
+  variant for =userEdits=, =userCommand= or =participantLeave=. A timeline item
+  whose only key is one of these matches no variant, so
+  =serde_yaml::from_value= in =Scenario::from_file_with_symbols=
+  (=crates/ah-scenario-format/src/loader.rs:154=) fails and the whole file is
+  refused. =UserEditsEvent= and =UserCommandEvent= exist as standalone structs
+  (=model.rs:2626-2636=) but nothing uses them.
+
+  The scenarios that do use =userCommand=
+  (=tests/scenarios/task-workflows/*.yaml=, 8 files) are read by a private
+  struct in =crates/ah-cli/tests/task_scenario_tests.rs:218= with another
+  shape (=program=, =args=, =expect.exit_code=), not the spec's =cmd=/=cwd=.
+  No code anywhere handles =participantLeave=.
+
+* Expected
+  specs/Scenario-Format.md:911-916@421bab188b define =userEdits= (=patch=)
+  and =userCommand= (=cmd=, =cwd=) as timeline events; lines 1300-1305 and
+  1384-1388 say the test executor applies them. Line 974 and line 995 define
+  =participantLeave= ("a participant's access ends. Fields: =as=").
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched issues/ and milestones/ for "userEdits",
+  "userCommand", "participantLeave".
+
+* Confirmation
+  Not yet confirmed. A test in =crates/ah-scenario-format= runs
+  =Scenario::from_file= on
+  =name: t\ntimeline:\n  - userCommand: {cmd: "true"}\n= (or
+  =- userEdits: {patch: p.diff}=, or =- participantLeave: {as: bob}=).
+  Expected: a scenario with one event. Actual (inferred): "data did not match
+  any variant of untagged enum TimelineEvent". Control: the same file with its
+  one timeline item replaced by an event kind =TimelineEvent= already has a
+  variant for loads today, so the failure comes from the missing variants and
+  not from the file's framing.

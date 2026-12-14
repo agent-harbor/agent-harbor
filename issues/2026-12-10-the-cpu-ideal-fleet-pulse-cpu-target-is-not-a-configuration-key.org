@@ -1,0 +1,68 @@
+#+TITLE: The CPU ideal fleet.pulse.cpu-target is not a configuration key, and both presentations hard-code 0.75
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: webui/shared/src/lib/fleet-summary/cpu-profile.ts (=CPU_TARGET=), crates/ah-background/src/fleet_popup/derive.rs (=CPU_TARGET=), crates/ah-config-types/src/fleet_balance.rs (=FleetBalanceConfig=)
+  :spec: specs/Fleet-Balance/Fleet-Summary.md § Fleet CPU over time, § Fleet CPU profile
+  :kind: gap
+  :severity: low
+  :source: audit-ah-fb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The ideal CPU load is a constant in each presentation: =CPU_TARGET = 0.75=
+  in =cpu-profile.ts= and =CPU_TARGET: f64 = 0.75= in the tray's =derive.rs=.
+  =CpuLoadChart= and =CpuProfile= accept a =target= prop, but no caller
+  passes one.
+
+  No configuration key =fleet.pulse.cpu-target= exists. =git grep= at the
+  tip finds the name only in Fleet-Summary.md and in three code comments.
+  =ah-config-types='s =FleetBalanceConfig= has the burn priors only, and no
+  =fleet.pulse= section exists. An operator whose fleet should run at, say,
+  60 % cannot move the ideal. The strip, the dialog, the tray, the
+  under-used rule (=util= below half the target) and the overload shading
+  all stay at 75 %.
+
+* Expected
+
+  Fleet CPU over time (lines 580-583): "the ideal (=fleet.pulse.cpu-target=,
+  75 %) is the thin solid reference line".
+
+  Fleet CPU profile (line 657): "length = demand / target, target =
+  fleet.pulse.cpu-target (0.75)". In this suite a dotted backticked name
+  such as =fleet.balance.remedies.offer-count= or
+  =fleet.balance.unknown-limit= is a configuration key with its default.
+
+  Either add the key (served to the presentations, for example with the
+  snapshot or a settings read), or amend the spec to call 75 % a fixed
+  constant.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - =specs/Fleet-Balance/Fleet-Summary.md=: lines 580-583, 657, 670
+  - =webui/shared/src/lib/fleet-summary/cpu-profile.ts=: lines 44-45 (=CPU_TARGET = 0.75=), 52-53 (=UNDERUSED_SHARE=)
+  - =webui/shared/src/components/charts/CpuLoadChart.tsx=: lines 54-55, 87 (=props.target ?? CPU_TARGET=; no caller passes it)
+  - =crates/ah-background/src/fleet_popup/derive.rs=: lines 546-547
+  - =crates/ah-config-types/src/fleet_balance.rs=: line 44 (=FleetBalanceConfig=; no such key)
+
+* Related
+
+  None found (searched issues/ and =git grep= at the tip for
+  "cpu-target", "fleet.pulse").
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A config test that sets =fleet.pulse.cpu-target = 0.6= in a host layer,
+  plus a strip story or VM test: the ideal rule sits at 0.6 of
+  =1.5 × 0.6=, and an executor at 70 % util reads above the ideal. Today it
+  fails: there is no key, and the rule stays at 75 %. Negative control:
+  unset, the ideal stays at 0.75.

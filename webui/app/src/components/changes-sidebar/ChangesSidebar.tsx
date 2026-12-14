@@ -33,6 +33,8 @@ import {
   statusTone,
 } from '@agent-harbor/webui-shared/components/common/status-tone';
 import { Markdown } from '@agent-harbor/webui-shared/components/markdown/Markdown';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type {
   Areq,
@@ -85,10 +87,15 @@ import { documentFileSummary, specDocuments, type SpecDocument } from './spec-re
 import {
   areqFilterItem,
   areqsInScope,
+  changedFilesHeading,
+  changeKindLabel,
   chooseInitialTab,
+  commentDestination,
   groupFilterItem,
   milestoneFilterItem,
   filterAreqs,
+  scopeStageText,
+  statusText,
   filterMilestones,
   filterScopeGroups,
   filesForTab,
@@ -160,7 +167,7 @@ interface OpenSpecDocument {
 /** Wrapper clients without `sendToManager` post through the REST routes directly. */
 function sendToManagerFallback(input: ManagerCommentInput): Promise<ManagerCommentResult> {
   const send = createHttpChangesApi().sendToManager;
-  if (!send) return Promise.reject(new Error('Sending to the Manager is not available'));
+  if (!send) return Promise.reject(new Error(format(t`Sending to the Manager is not available`)));
   return send(input);
 }
 
@@ -195,7 +202,8 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
     props.initialSpecDocument ? { key: props.initialSpecDocument.key } : undefined,
   );
 
-  const tabs = sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
+  // A function, so a locale change relabels the tabs.
+  const tabs = () => sidebarTabs({ keepImplementationDetails: KEEP_IMPLEMENTATION_DETAILS_TAB });
   // Below 420 px (the tab bar's short-label width) the filter box's placeholder
   // takes the short noun too, so "Type ? for help" is never clipped (RSB-6).
   const [narrow, setNarrow] = createSignal(false);
@@ -229,12 +237,12 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
   const shownMilestones = createMemo(() => milestonesFor(filter()));
   // Each category counts under its own filter (the tab bar's badges).
   const tabCounts = Object.fromEntries(
-    tabs.map(t => [
-      t.id,
+    tabs().map(tab => [
+      tab.id,
       createMemo(() => {
-        const text = filterFor(t.id);
+        const text = filterFor(tab.id);
         return tabCount(
-          t.id,
+          tab.id,
           ledgerFor(text).needsApproval.length,
           groupsFor(text),
           milestonesFor(text),
@@ -384,7 +392,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           lines up with the left sidebar's (RSB-1, the operator, 2026-11-19 and
           2026-11-24). Nothing sits above it, not even the error notice. */}
       <ChangesTabBar
-        tabs={tabs}
+        tabs={tabs()}
         current={currentTab()}
         count={id => tabCounts[id]?.() ?? 0}
         onSelect={id => {
@@ -408,8 +416,8 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
           onChange={setFilter}
           facets={NO_FACETS}
           placeholder={filterPlaceholder(currentTab(), narrow())}
-          inputLabel="Filter the changes"
-          advancedLabel="Filter options"
+          inputLabel={format(t`Filter the changes`)}
+          advancedLabel={format(t`Filter options`)}
           testId="changes-filter"
           inputTestId="changes-filter-input"
           toggleTestId="changes-filter-advanced-toggle"
@@ -436,7 +444,13 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
             class="mx-inset-panel mb-inset-panel rounded-lg border border-status-error/60 bg-status-error/[0.08] px-3 py-2 text-xs text-primary"
             role="alert"
           >
-            Changes unavailable: {message()}
+            {(() => {
+              // The server's or the network's own words.
+              const reason = message();
+              return format(
+                t({ comment: 'reason: the error, as reported' })`Changes unavailable: ${reason}`,
+              );
+            })()}
           </div>
         )}
       </Show>
@@ -450,7 +464,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
         {/* The page's own Code view does not wait for the changes service. */}
         <Show
           when={loaded() || (currentTab() === 'code' && props.renderCode !== undefined)}
-          fallback={<p class="p-2 text-xs text-muted">Loading changes…</p>}
+          fallback={<p class="p-2 text-xs text-muted">{format(t`Loading changes…`)}</p>}
         >
           <Switch>
             <Match when={currentTab() === 'areqs'}>
@@ -495,9 +509,7 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   onSend={text =>
                     sendToManager({ conversationId: managerConversation() ?? null, text })
                   }
-                  sendDestination={
-                    managerConversation() ? 'in this conversation' : 'in a new conversation'
-                  }
+                  sendDestination={commentDestination(managerConversation() !== undefined)}
                   {...(props.initialSpecDocument?.key === opened().doc.key
                     ? {
                         ...(props.initialSpecDocument.mode
@@ -540,10 +552,8 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
                   tab={currentTab()}
                   groups={groups()}
                   onComment={commentOnDiff}
-                  commentDestination={
-                    managerConversation() ? 'in this conversation' : 'in a new conversation'
-                  }
-                  {...(currentTab() === 'code' ? {} : { heading: 'Changed files' })}
+                  commentDestination={commentDestination(managerConversation() !== undefined)}
+                  {...(currentTab() === 'code' ? {} : { heading: changedFilesHeading() })}
                 />
               </div>
             </Match>
@@ -559,14 +569,23 @@ export function ChangesSidebar(props: ChangesSidebarProps): JSX.Element {
  * help"; a narrow sidebar shortens the noun, never the help (RSB-6).
  */
 function filterPlaceholder(tab: SidebarTabId, narrow = false): string {
-  const what: Record<SidebarTabId, string> = {
-    areqs: narrow ? 'reqs' : 'requirements',
-    spec: 'specs',
-    implementation: narrow ? 'details' : 'implementation details',
-    tests: 'tests',
-    code: 'code',
-  };
-  return `Filter ${what[tab]}… Type ? for help`;
+  // Whole sentences, never a noun spliced into one (§ Message format and message IDs).
+  switch (tab) {
+    case 'areqs':
+      return narrow
+        ? format(t({ comment: 'reqs: short for requirements' })`Filter reqs… Type ? for help`)
+        : format(t`Filter requirements… Type ? for help`);
+    case 'spec':
+      return format(t`Filter specs… Type ? for help`);
+    case 'implementation':
+      return narrow
+        ? format(t`Filter details… Type ? for help`)
+        : format(t`Filter implementation details… Type ? for help`);
+    case 'tests':
+      return format(t`Filter tests… Type ? for help`);
+    case 'code':
+      return format(t`Filter code… Type ? for help`);
+  }
 }
 
 function tabCount(
@@ -602,12 +621,17 @@ function FileLink(props: { path: string; onOpenFile: ((path: string) => void) | 
   return (
     <Show
       when={props.onOpenFile}
-      fallback={<span class="truncate font-mono text-[11px] text-muted">{props.path}</span>}
+      fallback={
+        <span class="truncate font-mono text-[11px] text-muted" dir="ltr">
+          {props.path}
+        </span>
+      }
     >
       {open => (
         <button
           type="button"
-          class="truncate text-left font-mono text-[11px] text-brand/80 hover:text-brand hover:underline"
+          dir="ltr"
+          class="truncate text-start font-mono text-[11px] text-brand/80 hover:text-brand hover:underline"
           onClick={() => open()(props.path)}
         >
           {props.path}
@@ -644,8 +668,8 @@ function SpecSummaries(props: {
   );
   return (
     <Show when={rows().length > 0}>
-      <section data-testid="spec-summaries" aria-label="Spec changes">
-        <SectionHeading count={rows().length}>Spec changes</SectionHeading>
+      <section data-testid="spec-summaries" aria-label={format(t`Spec changes`)}>
+        <SectionHeading count={rows().length}>{format(t`Spec changes`)}</SectionHeading>
         <ul class={PROSE_CARD_GRID}>
           <For each={rows()}>
             {row => {
@@ -659,20 +683,24 @@ function SpecSummaries(props: {
                   {/* The whole card opens the document; its path is the title (RSB-24). */}
                   <button
                     type="button"
-                    class="block w-full min-w-0 rounded-lg px-2.5 py-2 text-left hover:bg-surface-hover/50 focus-ring"
+                    class="block w-full min-w-0 rounded-lg px-2.5 py-2 text-start hover:bg-surface-hover/50 focus-ring"
                     data-testid={`spec-open-${row.doc.key}`}
-                    aria-label={`Open ${row.doc.key}`}
+                    aria-label={(() => {
+                      const document = row.doc.key;
+                      return format(t({ comment: 'document: a spec file path' })`Open ${document}`);
+                    })()}
                     onClick={() => props.onOpen(row.group, row.doc)}
                   >
                     <span class="flex min-w-0 items-center gap-2">
                       <span
                         class="min-w-0 flex-1 truncate font-mono text-xs font-medium text-heading"
+                        dir="ltr"
                         title={row.doc.key}
                       >
                         {row.doc.key}
                       </span>
                       <span class="flex-none text-[11px] text-brand" aria-hidden="true">
-                        Open ›
+                        {format(t({ comment: 'opens a spec document' })`Open ›`)}
                       </span>
                     </span>
                     <span class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -680,7 +708,7 @@ function SpecSummaries(props: {
                         <span class="chip chip-brand">{rendererFor(row.doc.kind).label}</span>
                       </Show>
                       <Show when={row.wideBlastRadius}>
-                        <span class="chip chip-warning">wide blast radius</span>
+                        <span class="chip chip-warning">{format(t`wide blast radius`)}</span>
                       </Show>
                       <span class="min-w-0 truncate text-[11px] text-muted">{row.group.label}</span>
                     </span>
@@ -693,7 +721,10 @@ function SpecSummaries(props: {
                               class="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-secondary"
                               data-testid={`spec-areq-${a.id}`}
                             >
-                              <span class={`chip ${CHANGE_CHIP[a.change]}`}>{a.change}</span> {a.id}
+                              <span class={`chip ${CHANGE_CHIP[a.change]}`}>
+                                {changeKindLabel(a.change)}
+                              </span>{' '}
+                              {a.id}
                             </span>
                           )}
                         </For>
@@ -719,13 +750,25 @@ function TestsByMilestone(props: {
   const counts = createMemo(() => verificationCounts(withTests()));
   return (
     <Show when={withTests().length > 0}>
-      <section data-testid="tests-by-milestone" aria-label="Tests by milestone">
+      <section data-testid="tests-by-milestone" aria-label={format(t`Tests by milestone`)}>
         <SectionHeading count={counts().passing + counts().failing + counts().pending}>
-          Verification
+          {format(t({ ctx: 'milestone verification entries' })`Verification`)}
         </SectionHeading>
         <p class="mb-2 text-[11px] text-muted" data-testid="tests-counts">
-          {counts().failing} failing · {counts().pending} pending · {counts().passing} passing
-          <Show when={counts().added > 0}> · {counts().added} added by these changes</Show>
+          {(() => {
+            const { failing, pending, passing, added } = counts();
+            return added > 0
+              ? format(
+                  t({
+                    comment: 'numbers of verification entries in each state',
+                  })`${failing} failing · ${pending} pending · ${passing} passing · ${added} added by these changes`,
+                )
+              : format(
+                  t({
+                    comment: 'numbers of verification entries in each state',
+                  })`${failing} failing · ${pending} pending · ${passing} passing`,
+                );
+          })()}
         </p>
         <div class={CARD_GRID}>
           <For each={withTests()}>
@@ -733,7 +776,9 @@ function TestsByMilestone(props: {
               <div class={`${SIDEBAR_CARD} min-w-0 p-2.5`} data-testid={`tests-milestone-${m.id}`}>
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
-                  <span class="min-w-0 flex-1 truncate">{m.title}</span>
+                  <span class="min-w-0 flex-1 truncate" dir="auto">
+                    {m.title}
+                  </span>
                 </h4>
                 <ul class="space-y-1">
                   <For each={sortVerifications(m.verifications)}>
@@ -744,18 +789,24 @@ function TestsByMilestone(props: {
                             class={`h-2 w-2 flex-none rounded-full ${STATUS_DOT_CLASS[statusTone(v.status)]}`}
                             aria-hidden="true"
                           />
-                          <span class="min-w-0 flex-1 truncate text-primary">{v.name}</span>
+                          <span class="min-w-0 flex-1 truncate text-primary" dir="ltr">
+                            {v.name}
+                          </span>
                           <Show when={v.added}>
-                            <span class="chip chip-brand">added</span>
+                            <span class="chip chip-brand">
+                              {format(t({ ctx: 'verification entry' })`added`)}
+                            </span>
                           </Show>
                           <StatusChip status={v.status} />
                         </div>
                         <Show when={v.description}>
-                          <p class="ml-3.5 text-[11px] text-muted">{v.description}</p>
+                          <p class="ms-3.5 text-[11px] text-muted" dir="auto">
+                            {v.description}
+                          </p>
                         </Show>
                         <Show when={v.file}>
                           {file => (
-                            <div class="ml-3.5 flex min-w-0">
+                            <div class="ms-3.5 flex min-w-0">
                               <FileLink path={file()} onOpenFile={props.onOpenFile} />
                             </div>
                           )}
@@ -775,11 +826,11 @@ function TestsByMilestone(props: {
 
 /** A milestone's or a check's status as the shared chip in its tone, in words (`In progress`). */
 function StatusChip(props: { status: string }): JSX.Element {
-  const label = () => {
-    const words = props.status.replace(/[_-]+/g, ' ').trim();
-    return words.charAt(0).toUpperCase() + words.slice(1);
-  };
-  return <span class={`flex-none ${STATUS_PILL_CLASS[statusTone(props.status)]}`}>{label()}</span>;
+  return (
+    <span class={`flex-none ${STATUS_PILL_CLASS[statusTone(props.status)]}`}>
+      {statusText(props.status)}
+    </span>
+  );
 }
 
 /** RS-AREQ6: each milestone's Implementation Details as written, and its Key Source Files. */
@@ -792,8 +843,13 @@ function ImplementationByMilestone(props: {
   );
   return (
     <Show when={described().length > 0}>
-      <section data-testid="implementation-by-milestone" aria-label="Implementation details">
-        <SectionHeading count={described().length}>Implementation details</SectionHeading>
+      <section
+        data-testid="implementation-by-milestone"
+        aria-label={format(t`Implementation details`)}
+      >
+        <SectionHeading count={described().length}>
+          {format(t`Implementation details`)}
+        </SectionHeading>
         <div class={PROSE_CARD_GRID}>
           <For each={described()}>
             {m => (
@@ -803,7 +859,9 @@ function ImplementationByMilestone(props: {
               >
                 <h4 class="mb-1 flex items-center gap-2 text-xs text-heading">
                   <span class="font-mono text-muted">{m.id}</span>
-                  <span class="min-w-0 flex-1 truncate">{m.title}</span>
+                  <span class="min-w-0 flex-1 truncate" dir="auto">
+                    {m.title}
+                  </span>
                   <StatusChip status={m.status} />
                 </h4>
                 <Show when={m.implementationDetails}>
@@ -817,7 +875,7 @@ function ImplementationByMilestone(props: {
                 </Show>
                 <Show when={m.keySourceFiles.length > 0}>
                   <h5 class="mt-2 text-[11px] font-semibold uppercase text-muted">
-                    Key source files
+                    {format(t`Key source files`)}
                   </h5>
                   <ul class="flex flex-col">
                     <For each={m.keySourceFiles}>
@@ -860,12 +918,12 @@ function ChangesFilterPanel(props: {
     const clause = parseChangesQuery(props.filter).clauses.find(c => c.key === key && !c.negated);
     return clause?.values[0] ?? '';
   };
-  const termSelect = (key: 'status' | 'branch', label: string) => (
+  const termSelect = (key: 'status' | 'branch', label: string, ariaLabel: string) => (
     <AdvancedPanelSection title={label}>
       <select
         data-testid={`changes-filter-${key}`}
-        aria-label={`Filter by ${key}`}
-        class="h-7 w-full min-w-0 pl-2 text-xs"
+        aria-label={ariaLabel}
+        class="h-7 w-full min-w-0 ps-2 text-xs"
         value={chosen(key)}
         onChange={e =>
           props.onFilter(
@@ -878,7 +936,7 @@ function ChangesFilterPanel(props: {
           )
         }
       >
-        <option value="">Any</option>
+        <option value="">{format(t({ ctx: 'filter value' })`Any`)}</option>
         <For each={props.values(key, props.filter)}>
           {v => <option value={v.value}>{v.value}</option>}
         </For>
@@ -887,27 +945,39 @@ function ChangesFilterPanel(props: {
   );
   return (
     <div id={props.id} class={ADVANCED_PANEL_FRAME} data-testid="changes-filter-panel">
-      <AdvancedPanelSection title="Group by">
+      <AdvancedPanelSection title={format(t`Group by`)}>
         <Show
           when={props.scope === 'branch'}
-          fallback={<span class="text-xs text-secondary">Branch (the Manager's scope)</span>}
+          fallback={
+            <span class="text-xs text-secondary">{format(t`Branch (the Manager's scope)`)}</span>
+          }
         >
           <AdvancedPanelSegmented
-            name="Group changes by"
+            name={format(t`Group changes by`)}
             testIdPrefix="changes-grouping"
             options={[
-              { value: 'milestone', label: 'Milestone' },
-              { value: 'commit', label: 'Commit' },
+              { value: 'milestone', label: format(t({ ctx: 'group by' })`Milestone`) },
+              { value: 'commit', label: format(t({ ctx: 'group by' })`Commit`) },
             ]}
             selected={props.grouping}
             onSelect={props.onGrouping}
           />
         </Show>
       </AdvancedPanelSection>
-      {termSelect('status', 'Status (!)')}
-      {termSelect('branch', 'Branch (#)')}
+      {termSelect(
+        'status',
+        format(t({ comment: '(!) is the filter shorthand for status' })`Status (!)`),
+        format(t`Filter by status`),
+      )}
+      {termSelect('branch', CHANGES_FILTER_SPEC.describe!['branch']!, format(t`Filter by branch`))}
+
       <p class="text-[11px] text-muted">
-        Type ? for the keys; #branch, @agent, !status; - excludes.
+        {format(
+          t({
+            comment:
+              'filter syntax help: keep "?", "#branch", "@agent", "!status" and "-" as written',
+          })`Type ? for the keys; #branch, @agent, !status; - excludes.`,
+        )}
       </p>
       <AdvancedPanelClear
         testId="changes-filter-clear"
@@ -928,7 +998,7 @@ function SectionHeading(props: { children: JSX.Element; count: number }): JSX.El
   return (
     <h3 class={`mb-1.5 ${SIDEBAR_HEADING}`}>
       {props.children}
-      <span class="ml-1 text-muted">{props.count}</span>
+      <span class="ms-1 text-muted">{props.count}</span>
     </h3>
   );
 }
@@ -965,13 +1035,15 @@ function AreqsTab(props: {
 
   return (
     <div class="space-y-4">
-      <section data-testid="areqs-needs-approval" aria-label="Needs your approval">
+      <section data-testid="areqs-needs-approval" aria-label={format(t`Needs your approval`)}>
         <SectionHeading count={props.ledger.needsApproval.length}>
-          Needs your approval
+          {format(t`Needs your approval`)}
         </SectionHeading>
         <Show
           when={props.ledger.needsApproval.length > 0}
-          fallback={<p class="text-xs text-muted">No AREQ is waiting for your approval.</p>}
+          fallback={
+            <p class="text-xs text-muted">{format(t`No AREQ is waiting for your approval.`)}</p>
+          }
         >
           <div class={PROSE_CARD_GRID}>
             <For each={props.ledger.needsApproval}>{card}</For>
@@ -979,11 +1051,11 @@ function AreqsTab(props: {
         </Show>
       </section>
 
-      <section data-testid="areqs-in-scope" aria-label="In this scope">
-        <SectionHeading count={inScope().length}>In this scope</SectionHeading>
+      <section data-testid="areqs-in-scope" aria-label={format(t`In this scope`)}>
+        <SectionHeading count={inScope().length}>{format(t`In this scope`)}</SectionHeading>
         <Show
           when={inScope().length > 0}
-          fallback={<p class="text-xs text-muted">No AREQ changes in this scope.</p>}
+          fallback={<p class="text-xs text-muted">{format(t`No AREQ changes in this scope.`)}</p>}
         >
           {/* The approval cards' grid and gutter, so their columns line up;
               tonal rows, no frame (Design-System.md, "Borders"). */}
@@ -995,16 +1067,22 @@ function AreqsTab(props: {
                   data-testid={`areq-scope-${group.key}-${scoped.id}`}
                 >
                   <div class="flex items-center gap-2 text-xs">
-                    <span class={`chip ${CHANGE_CHIP[scoped.change]}`}>{scoped.change}</span>
+                    <span class={`chip ${CHANGE_CHIP[scoped.change]}`}>
+                      {changeKindLabel(scoped.change)}
+                    </span>
                     {/* An id never breaks at its hyphens; the title truncates instead. */}
                     <span class="flex-none whitespace-nowrap font-mono text-heading">
                       {scoped.id}
                     </span>
                     <Show when={scoped.areq}>
-                      {a => <span class="min-w-0 truncate text-secondary">{a().title}</span>}
+                      {a => (
+                        <span class="min-w-0 truncate text-secondary" dir="auto">
+                          {a().title}
+                        </span>
+                      )}
                     </Show>
                   </div>
-                  <div class="flex min-w-0 gap-2 font-mono text-[11px] text-muted">
+                  <div class="flex min-w-0 gap-2 font-mono text-[11px] text-muted" dir="ltr">
                     <span class="min-w-0 flex-1 truncate" title={scoped.path}>
                       {scoped.path}
                     </span>
@@ -1019,28 +1097,31 @@ function AreqsTab(props: {
         </Show>
       </section>
 
-      <section data-testid="areqs-undelivered-section" aria-label="Undelivered">
+      <section data-testid="areqs-undelivered-section" aria-label={format(t`Undelivered`)}>
         <div class="flex items-center gap-2">
           <button
             type="button"
-            class="flex-1 text-left text-xs font-semibold uppercase tracking-wide text-secondary hover:text-heading"
+            class="flex-1 text-start text-xs font-semibold uppercase tracking-wide text-secondary hover:text-heading"
             data-testid="areqs-undelivered-toggle"
             aria-expanded={props.undeliveredOpen}
             onClick={props.onToggleUndelivered}
           >
-            {props.undeliveredOpen ? '▾' : '▸'} Undelivered
-            <span class="ml-1 text-muted">{props.ledger.undelivered.length}</span>
+            <span class="rtl:-scale-x-100 inline-block" aria-hidden="true">
+              {props.undeliveredOpen ? '▾' : '▸'}
+            </span>{' '}
+            {format(t`Undelivered`)}
+            <span class="ms-1 text-muted">{props.ledger.undelivered.length}</span>
           </button>
           <Show when={props.undeliveredOpen}>
             <select
               data-testid="areqs-undelivered-grouping"
-              aria-label="Group undelivered by"
+              aria-label={format(t`Group undelivered by`)}
               class="h-6 rounded border border-bdr-interactive bg-surface-input px-1 text-xs text-secondary"
               value={props.undeliveredBy}
               onChange={e => props.onUndeliveredBy(e.currentTarget.value as UndeliveredGrouping)}
             >
-              <option value="stage">By stage</option>
-              <option value="initiative">By initiative</option>
+              <option value="stage">{format(t`By stage`)}</option>
+              <option value="initiative">{format(t`By initiative`)}</option>
             </select>
           </Show>
         </div>
@@ -1051,11 +1132,11 @@ function AreqsTab(props: {
                 <div>
                   <h4 class="mb-1 text-[11px] font-medium text-muted">
                     {g.key === ''
-                      ? 'No initiative'
+                      ? format(t`No initiative`)
                       : props.undeliveredBy === 'stage'
                         ? stageLabel(g.key as Areq['stage'])
                         : g.key}
-                    <span class="ml-1">{g.items.length}</span>
+                    <span class="ms-1">{g.items.length}</span>
                   </h4>
                   <div class={PROSE_CARD_GRID}>
                     <For each={g.items}>{card}</For>
@@ -1078,7 +1159,7 @@ function FilesTab(props: {
     selection: SelectedRange<DiffRange>,
     comment: string,
   ) => Promise<void>;
-  commentDestination: string;
+  commentDestination: CommentDestination;
   /** A heading over the groups (the categories that show milestone data above them). */
   heading?: string;
 }): JSX.Element {
@@ -1095,7 +1176,7 @@ function FilesTab(props: {
   return (
     <Show
       when={visible().length > 0}
-      fallback={<p class="p-2 text-xs text-muted">No changes in this category.</p>}
+      fallback={<p class="p-2 text-xs text-muted">{format(t`No changes in this category.`)}</p>}
     >
       <div class="space-y-3">
         <Show when={props.heading}>
@@ -1120,7 +1201,9 @@ function FilesTab(props: {
                 class={`overflow-hidden ${SIDEBAR_CARD}`}
                 title={g.label}
                 subtitle={g.subtitle}
-                {...(g.stageLabel ? { status: g.stageLabel } : {})}
+                {...(g.stageLabel
+                  ? { status: g.stageLabel, statusLabel: scopeStageText(g.stageLabel) }
+                  : {})}
                 files={files().map(toModifiedFile)}
                 diffFor={path => patches().get(path) ?? ''}
                 onComment={(selection, comment) => props.onComment(g, selection, comment)}
@@ -1128,10 +1211,12 @@ function FilesTab(props: {
                 notice={
                   <Show when={wide(g.record).length > 0}>
                     <div class="border-b border-bdr-subtle bg-[color-mix(in_oklab,var(--status-warning)_8%,transparent)] px-3 py-1.5">
-                      <span class="chip chip-warning">Wide blast radius</span>
+                      <span class="chip chip-warning">{format(t`Wide blast radius`)}</span>
                       <For each={wide(g.record)}>
                         {f => (
-                          <div class="truncate font-mono text-[11px] text-secondary">{f.path}</div>
+                          <div class="truncate font-mono text-[11px] text-secondary" dir="ltr">
+                            {f.path}
+                          </div>
                         )}
                       </For>
                     </div>

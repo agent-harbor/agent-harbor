@@ -1,0 +1,56 @@
+#+TITLE: The recorder counts a configured AH_LLM_API_PROXY_BIN that does not exist as available, so it falls back to another llm-api-proxy and claims capture at session start
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-tui/src/record.rs= (=executable_available=, =request_capture_wrapper_prereqs_available=)
+  :severity: low
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =request_capture_wrapper_prereqs_available= (crates/ah-tui/src/record.rs:1029@0abed1535a,
+  :1047@455b516656) calls =executable_available("llm-api-proxy",
+  &["AH_LLM_API_PROXY_BIN", "LLM_API_PROXY"])=. =executable_available=
+  (:987@0abed1535a, :1005@455b516656) skips a configured path that is not a
+  file and goes on to the sibling =llm-api-proxy= next to the current executable
+  and then to =PATH=. With =AH_LLM_API_PROXY_BIN=/nonexistent= and any
+  =llm-api-proxy= on =PATH=, the recorder decides the command is wrapped
+  (=capture_wraps_the_command=, record.rs:665@0abed1535a, :676@455b516656),
+  allocates a notification socket and writes a start capability event with
+  =llm_request_capture: true=. The session-end event later supersedes it.
+
+  The launcher does what the spec says: =find_llm_api_proxy_bin=
+  (crates/ah-cli/src/agent_launchers.rs:2036@455b516656) returns =None= for a
+  configured path that does not resolve and never substitutes another binary. So
+  the recorder and the launcher disagree on the same launch.
+
+* Expected
+
+  specs/LLM-Request-Capture.md:1307-1309@0abed1535a (§ Current Implementation
+  Status, fail-open bullet): "An explicitly configured =AH_LLM_API_PROXY_BIN=
+  that does not exist counts as unresolved; it is never replaced by another
+  binary."
+
+* Evidence
+
+  Code reading at 0abed1535a; re-checked at 455b516656, code read, not run. =record.rs=
+  changed at 455b516656, but =executable_available= and its call site are unchanged. No
+  test covers a configured path that does not exist.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in crates/ah-tui (next to the
+  record.rs capture tests) that sets =AH_LLM_API_PROXY_BIN=/nonexistent= with
+  =llm-api-proxy= on =PATH=, runs =ah agent record ... ah agent start --agent claude=,
+  and reads the first capability event. Expected: the recorder treats the binary as
+  unresolved, as the launcher does, so the event does not claim =llm_request_capture:
+  true=; today it does. Control: the same launch with =AH_LLM_API_PROXY_BIN= unset and
+  =llm-api-proxy= on =PATH= reports capture, and passes.

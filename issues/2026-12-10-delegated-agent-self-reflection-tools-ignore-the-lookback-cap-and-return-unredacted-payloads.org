@@ -1,0 +1,54 @@
+#+TITLE: Delegated-agent self-reflection tools ignore the lookback cap, take no =since/kind/thread_scope=, and return unredacted payloads
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-delegated-agent-session/src/self_reflection.rs, crates/ah-local-db/src/delegated_agents.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =recent_activity(limit)= and =thread_history(scope_key, limit)= take no
+  other arguments; the store queries (=delegated_agents.rs:1448=,
+  =:1560@3f2dea326c=) apply no time bound and return the raw payload.
+  =self_reflection_max_lookback_days= is stored and read by nothing.
+
+  Severity: medium (privacy).
+
+* Expected
+
+  =specs/Delegated-Agent-Layer.md= (:785-800, :172-173@3f2dea326c):
+  "since: ISO timestamp (default = now - 7d, capped at
+  self_reflection_max_lookback_days)", =kind=, =thread_scope=, and results
+  "with sensitive fields redacted". Milestone F.12 is completed and silent
+  on the gap.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item DAL-4 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A test in =crates/ah-delegated-agent-session/tests=: an agent with
+  =self_reflection_max_lookback_days = 1=; insert an audit row 30 days old
+  and one an hour old whose payload carries a field the spec's redaction
+  covers; call =recent_activity=. Assert that the old row is not returned
+  and that the sensitive field of the recent row is redacted. It fails
+  today: both rows come back with the raw payload. Control: the hour-old
+  row is returned. A second test passes =since=, =kind= and
+  =thread_scope= and asserts each narrows the result.

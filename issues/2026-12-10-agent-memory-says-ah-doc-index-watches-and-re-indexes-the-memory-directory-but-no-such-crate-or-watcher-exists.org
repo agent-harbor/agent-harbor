@@ -1,0 +1,52 @@
+#+TITLE: Agent Memory says ah-doc-index watches and re-indexes .ah/memory automatically, but no such crate or watcher exists
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Memory.md, specs/Semantic-Index.md, crates/ah-semantic-index
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Memory.md vs ah-semantic-index
+  :END:
+
+* Observed
+  - =specs/Agent-Memory.md= § "Semantic Index Integration", line 220@0abed1535a: "The Semantic Index
+    watches the =.ah/memory/= directory for changes and re-indexes files automatically." § "Crate
+    Architecture", lines 276 and 280@0abed1535a: "The Semantic Index (via =ah-doc-index=) indexes
+    memory files ..."; "*=ah-doc-index=* — indexes =.ah/memory/= files as =doc_type: \"memory\"=,
+    watches the directory for changes, and serves search queries."
+  - =specs/Semantic-Index.md= § "Watched Paths", line 414@0abed1535a: "Watching is planned; the keys
+    below are not accepted yet."
+  - Code: there is no =ah-doc-index= crate (=ls crates=; =rg 'ah-doc-index|ah_doc_index'= over
+    =*.rs, *.toml, *.nix= finds nothing). The index is =crates/ah-semantic-index=; its scanner
+    includes =.ah/memory= (=scanner.rs= line 83, classified =DocType::Memory= at line 231). No file
+    in =crates/ah-semantic-index/src= contains "watch" or "notify"; the index is refreshed by
+    =ah search reindex= or by the first =ah search= that finds no index (=crates/ah-cli/src/search.rs=
+    around line 528).
+
+* Expected
+  Agent-Memory should agree with Semantic-Index and the code: memory files are indexed by
+  =ah-semantic-index= on reindex; automatic watching is planned (Semantic-Index.md § Watched Paths).
+  Today an agent that writes a memory note and then searches with =ah search --memory= does not find
+  it until someone reindexes, while the spec tells it the index follows the directory.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: the cited sections of both specs,
+  =crates/ah-semantic-index/src/{scanner.rs,lib.rs,workspace.rs}=, =crates/ah-cli/src/search.rs=.
+  Semantic-Index.md §§ "ah-doc-index" (line 504 onward) and line 616 use the same stale crate name.
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Fix the spec: name =ah-semantic-index=, and say that memory files are re-indexed on =ah search
+  reindex= until Semantic-Index's watcher exists. The same rename in Semantic-Index.md belongs to that
+  spec's owner.
+
+* Related
+  specs/Semantic-Index.md (Watched Paths, Crate structure); milestones/2026-11-24-Semantic-Index-Embeddings.milestones.org.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-cli/tests=, Linux/macOS): in a temp workspace run
+  =ah search reindex=, then write =.ah/memory/decisions.md= containing a unique token, wait 5 s, run
+  =ah search --memory <token> --format json=; the spec expects one hit, the code (no watcher) returns
+  none until a second =reindex=. Exact comparison of hit count.

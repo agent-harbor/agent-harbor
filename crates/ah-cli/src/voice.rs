@@ -262,10 +262,17 @@ pub enum VoiceCommands {
         #[arg(long, default_value = "auto")]
         measurement_mode: BenchMeasurementModeArg,
     },
+    /// Act as a voice endpoint: pair with a hub, or check the pairing
+    /// (Voice-Apps.md § Pairing and signed requests)
+    Endpoint {
+        #[command(subcommand)]
+        command: crate::voice_endpoint::EndpointCommands,
+    },
 }
 
 pub async fn run(args: &VoiceArgs, repo_root: &std::path::Path) -> anyhow::Result<()> {
     match &args.command {
+        VoiceCommands::Endpoint { command } => crate::voice_endpoint::run(command).await,
         VoiceCommands::Record { output, duration } => run_record(output, *duration).await,
         VoiceCommands::Transcribe {
             backend,

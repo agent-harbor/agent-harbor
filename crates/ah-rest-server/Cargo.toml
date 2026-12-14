@@ -198,9 +198,14 @@ ah-rest-api-contract = { workspace = true }
 # session-view store and the snapshots daemon's ZFS provider
 # (`named_starting_point_maintenance`).
 ah-session-subset = { workspace = true }
+# The Ed25519 verifying key of a pinned endpoint.
+ah-vault-crypto = { workspace = true }
 # VAM-M1: the VCS activity metrics consumer of the repository state fetcher
 # (`vcs_activity_consumer`).
 ah-vcs-activity = { workspace = true }
+# Voice endpoint pairing (Voice-Apps.md § Pairing and signed requests): the
+# pairing code, signed requests and their bodies, shared with the endpoint.
+ah-voice-endpoint = { workspace = true }
 # The stored session reports' outcomes are held in memory and kept current
 # by a watcher on their directory (`report_outcomes`, Hub Hot-Path
 # Performance L5): inotify on Linux, FSEvents on macOS (not kqueue: see
@@ -208,6 +213,9 @@ ah-vcs-activity = { workspace = true }
 notify = { version = "8", default-features = false, features = [
   "macos_fsevent",
 ] }
+# Writes an endpoint's entry in voice-endpoints.toml, keeping the user's
+# comments and other keys.
+toml_edit = { workspace = true }
 
 # HTTP client for internal calls
 ah-composer-complete = { workspace = true }
@@ -369,6 +377,8 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",
   "blocking",
+  # FHA-M9 (G2): a forwarded attachment streams both ways between replicas.
+  "stream",
 ] }
 rusqlite = { workspace = true }
 rust-embed = { workspace = true }

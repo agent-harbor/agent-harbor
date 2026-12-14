@@ -1,0 +1,66 @@
+#+TITLE: A scheduled task's consecutive_failure_count is never incremented and always reads 0
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-local-db/src/scheduled_tasks.rs (ScheduledTasksStore::record_fire, finish_running_run), crates/ah-scheduled-tasks-runtime/src/runner.rs (Runner::fail_run)
+  :spec: =specs/Scheduled-Tasks.md= "Scheduled tasks (CRUD)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The REST create handler sets the field to 0
+  (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs:466@421bab188b=,
+  =create_scheduled_task=: =consecutive_failure_count: 0,=). Nothing in the
+  code writes it after that.
+
+  - =ScheduledTasksStore::record_fire=
+    (=crates/ah-local-db/src/scheduled_tasks.rs:1346@421bab188b=) writes only
+    =last_fire_at=, =last_run_state=, =next_fire_at=, =status= and =updated_at=.
+  - =ScheduledTasksStore::set_last_run_state= (line 1412) writes only
+    =last_run_state=.
+  - =Runner::fail_run= (=crates/ah-scheduled-tasks-runtime/src/runner.rs:611@421bab188b=)
+    and =Runner::track_running_runs= (line 840) end runs and update the task
+    through those two calls only.
+  - The only SQL that names the column is =update_task= (line 533), which
+    writes back whatever the caller read, and the insert. No caller adds to
+    the value or resets it.
+
+  =git grep -n consecutive_failure_count origin/agents -- crates= finds no
+  increment and no reset anywhere.
+
+* Expected
+  =specs/Scheduled-Tasks.md:620@421bab188b= ("Scheduled tasks (CRUD)", the
+  server-maintained fields of =ScheduledTask=):
+  "=consecutive_failure_count= | integer | Consecutive failing terminal runs."
+  The domain type's own doc agrees
+  (=crates/ah-domain-types/src/scheduled_task.rs:90@421bab188b=:
+  "Number of consecutive failing terminal runs. Reset to 0 on any successful
+  run.").
+
+  A client that reads the field to spot a schedule that keeps failing always
+  sees 0.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  None found. Searched =issues/= and =milestones/= at 421bab188b for
+  =consecutive_failure= and "consecutive failure".
+  =milestones/Scheduled-Tasks.milestones.org= mentions the field only as 0 on
+  POST. The audit-claim ledger had no claim on it.
+
+* Confirmation
+  Not yet confirmed. Create a task whose target fails to
+  dispatch (for example a =task= payload the task endpoint rejects), let the
+  Runner fire it twice, then =GET /api/v1/scheduled-tasks/{id}=. Expected
+  =consecutive_failure_count: 2=. The code returns 0. A later successful run
+  should reset it to 0. Control: in the same test, =last_run_state= on the
+  task reads the failed state after each fire today (=record_fire= writes
+  it), which shows the runs did fail and were recorded.

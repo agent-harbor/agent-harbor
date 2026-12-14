@@ -30,6 +30,8 @@
  * the tests run it without a microphone or a speaker.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import {
   startBrowserVoiceCapture,
   type VoiceCaptureController,
@@ -41,6 +43,13 @@ import {
   StreamingPcmPlayer,
   type StreamingPcmPlayerStats,
 } from './pcm-stream';
+
+/** The page's error line when the answer could not open the microphone. */
+function microphoneFailedText(detail: string): string {
+  return format(
+    t({ comment: 'detail is the browser error' })`the microphone could not be opened: ${detail}`,
+  );
+}
 
 export type CallDemoKind = 'urgent' | 'call_request';
 /** A talker id: 'minicpm', 'cascade', or one the server is configured with (its hello lists them). */
@@ -331,7 +340,7 @@ export function createCallDemoClient(
     else ringer.stop();
   };
   socket.onerror = () =>
-    options.onEvent({ type: 'error', message: 'the call server connection failed' });
+    options.onEvent({ type: 'error', message: format(t`the call server connection failed`) });
   socket.onmessage = event => {
     if (event.data instanceof ArrayBuffer) {
       if (phase === 'in-call') {
@@ -350,7 +359,7 @@ export function createCallDemoClient(
     } catch {
       options.onEvent({
         type: 'error',
-        message: 'the call server sent something that is not JSON',
+        message: format(t`the call server sent something that is not JSON`),
       });
       return;
     }
@@ -418,7 +427,8 @@ export function createCallDemoClient(
       } catch (error) {
         options.onEvent({
           type: 'error',
-          message: `the microphone could not be opened: ${String(error)}`,
+          // Shown in the page's error list, beside the call server's own messages.
+          message: microphoneFailedText(String(error)),
         });
         sendJson({ type: 'decline', call_id: answered.call_id });
         ring = null;

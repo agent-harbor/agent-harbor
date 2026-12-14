@@ -20,6 +20,7 @@ import type {
   ApplyWorkspaceTemplateRequest,
   ApplyWorkspaceTemplateResponse,
 } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import type {
   WorkspaceTemplateRequest,
@@ -44,6 +45,37 @@ export function applyRequestOf(request: WorkspaceTemplateRequest): ApplyWorkspac
   };
 }
 
+/** How many configuration keys an apply changed. */
+function keysChanged(count: number): string {
+  return format(
+    tn(
+      '{$count} configuration key changed',
+      '{$count} configuration keys changed',
+      { count },
+      { comment: 'The first half of "… changed and … created." after a template is applied.' },
+    ),
+  );
+}
+
+/** How many directories and READMEs an apply created. */
+function directoriesCreated(count: number): string {
+  return format(
+    tn(
+      '{$count} directory or README created',
+      '{$count} directories and READMEs created',
+      { count },
+      { comment: 'The second half of "… changed and … created." after a template is applied.' },
+    ),
+  );
+}
+
+/** How many setup hints an apply left to follow up. */
+function hintsToFollowUp(count: number): string {
+  return format(
+    tn('{$count} setup hint to follow up.', '{$count} setup hints to follow up.', { count }),
+  );
+}
+
 /** One sentence on what a successful apply did. */
 export function describeApplied(answer: ApplyWorkspaceTemplateResponse): string {
   const changed = answer.plan.configuration.changes.filter(
@@ -53,8 +85,22 @@ export function describeApplied(answer: ApplyWorkspaceTemplateResponse): string 
     (answer.applied?.directories_created.length ?? 0) +
     (answer.applied?.readmes_created.length ?? 0);
   const hints = answer.plan.hints.length;
-  const hintText = hints > 0 ? ` ${hints} setup hint${hints === 1 ? '' : 's'} to follow up.` : '';
-  return `${changed} configuration key${changed === 1 ? '' : 's'} changed and ${created} director${created === 1 ? 'y or README' : 'ies and READMEs'} created.${hintText}`;
+  const keys = keysChanged(changed);
+  const directories = directoriesCreated(created);
+  const done = format(
+    t({
+      comment:
+        'What applying a template did: "3 configuration keys changed" and "2 directories and READMEs created".',
+    })`${keys} and ${directories}.`,
+  );
+  if (hints === 0) return done;
+  const followUp = hintsToFollowUp(hints);
+  return format(
+    t({
+      comment:
+        'Two sentences: what applying a template did, then the setup hints left to follow up.',
+    })`${done} ${followUp}`,
+  );
 }
 
 /**
@@ -67,19 +113,33 @@ export async function createWorkspaceAndApplyTemplate(
   request: WorkspaceTemplateRequest,
 ): Promise<WorkspaceTemplateSubmitResult> {
   const workspace = await client.createWorkspace({ name: request.name });
+  const name = workspace.name;
+  const id = workspace.id;
+  const template = request.template;
   try {
     const answer = await client.applyWorkspaceTemplate(workspace.id, applyRequestOf(request));
+    const summary = describeApplied(answer);
     return {
       workspaceId: workspace.id,
       applied: true,
-      notice: `Workspace "${workspace.name}" (${workspace.id}) was created and the ${request.template} template was applied: ${describeApplied(answer)}`,
+      notice: format(
+        t({
+          comment:
+            'Placeholders: the workspace name, its id, the template id, then a summary of what applying it did.',
+        })`Workspace "${name}" (${id}) was created and the ${template} template was applied: ${summary}`,
+      ),
     };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return {
       workspaceId: workspace.id,
       applied: false,
-      notice: `Workspace "${workspace.name}" (${workspace.id}) was created, but the server did not apply the ${request.template} template: ${reason}`,
+      notice: format(
+        t({
+          comment:
+            "Placeholders: the workspace name, its id, the template id, then the server's reason, verbatim.",
+        })`Workspace "${name}" (${id}) was created, but the server did not apply the ${template} template: ${reason}`,
+      ),
     };
   }
 }

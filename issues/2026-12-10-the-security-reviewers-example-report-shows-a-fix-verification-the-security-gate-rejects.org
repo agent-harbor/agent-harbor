@@ -1,0 +1,80 @@
+#+TITLE: The security reviewer's example report shows a fix verification the security gate rejects
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2ca
+  :area: =ah-lib/review-agents/Security-Reviewer.md= § EXAMPLE OUTPUT (=specs/Code-Review-Agents/Security-Reviewer.md= is a symlink to it); =ah-lib/loops/review-gates.ts= (=securityFixVerificationIsStrong=, =validateSecurityReviewReport=)
+  :spec: specs/Code-Review-Agents/Security-Reviewer.md § Prompt "EXAMPLE OUTPUT"; Shared-Review-Harness.md § OPERATIONAL PROTOCOL step 2, § SAFETY & LIMITS "Security verification gate"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cra, spec-vs-implementation audit of specs/Code-Review-Agents, 2026-12-10
+  :END:
+
+* Observed
+
+  The only worked example every security reviewer sees (the base prompt is
+  layered under all six focused reviewers, ah-lib/loops/review-prompts.ts:334-343@70a2eb2ca)
+  verifies its one fix with:
+
+  #+begin_example
+  "verification": "Verified script tags are rendered as text in output"
+  #+end_example
+  (ah-lib/review-agents/Security-Reviewer.md:140@70a2eb2ca)
+
+  That string names no test and no command. =securityFixVerificationIsStrong=
+  (ah-lib/loops/review-gates.ts:163-205@70a2eb2ca) finds none of its strong
+  markers in it (='automated'=, ='regression test'=, ='unit test'=,
+  ='cargo test'=, …), so on a passing report =validateSecurityReviewReport=
+  (:212-227) throws "security fix #0 for src/views/profile.html does not cite
+  automated verification". The example escapes the gate only because its
+  =verdict= is ="fail"=.
+
+  The example's Markdown is also broken, and the whole file is sent to the
+  reviewer (=composeReviewerPrompt=, review-prompts.ts:480-491): the
+  =```json= fence opened at Security-Reviewer.md:133 is never closed; the
+  four-backtick fence at :162 closes the prompt, and a stray four-backtick
+  fence at :164 turns the following "## Configuration" heading and its TOML
+  (:166-174) into a code block. The harness tells the reviewer "Do not wrap it
+  in Markdown fences" (Shared-Review-Harness.md:67-68).
+
+  Severity: low. Every security reviewer is shown an example it may imitate; a
+  passing report in that shape is rejected and costs a nudge round.
+
+* Expected
+
+  - Shared-Review-Harness.md:22@70a2eb2ca: "For security fixes, manual
+    inspection is not verification. Cite the automated test or exact test
+    command that proves the vulnerable or unauthorized code path is blocked
+    after the fix."
+  - Security-Reviewer.md:118-119 (ACTION RULES): "Verify: Run the new
+    regression test and the relevant broader suite".
+  - Harness example (Shared-Review-Harness.md:81): "Added regression test X
+    and ran the project-scoped test command that exercises X; it passes".
+
+  Proposed: change the example's =verification= to name the regression test
+  and the command run, and fix the fences (close the =```json= block, delete
+  the stray four-backtick line at :164).
+
+* Evidence
+
+  Found by reading code at 70a2eb2ca; nothing was run.
+
+  #+begin_src sh
+  git show 70a2eb2ca:ah-lib/review-agents/Security-Reviewer.md | grep -n '^```\|Verified script tags'
+  git show 70a2eb2ca:ah-lib/loops/review-gates.ts | sed -n '163,227p'
+  #+end_src
+
+* Related
+
+  - issues/2026-12-10-the-security-verification-gate-is-a-keyword-match-that-accepts-no-automated-test-and-rejects-a-poc.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction idea: in =ah-lib/tests/review-gates.test.ts=, parse the JSON
+  example out of Security-Reviewer.md, set =verdict= to "pass", and call
+  =validateReviewReport('security', …)=: it throws. Inferred from code
+  reading, not run.

@@ -5,6 +5,8 @@
  * Pure route-breadcrumb helpers for the Task Details page.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 export type TaskDetailsRouteBreadcrumbKind = 'workspace' | 'session' | 'task';
 
 export interface TaskDetailsRouteBreadcrumbLabel {
@@ -28,8 +30,15 @@ export function buildTaskDetailsSessionOptionLabel(input: {
   role: string | null | undefined;
   id: string;
 }): string {
-  const role = input.role?.trim() || 'session';
-  return `${role} ${compactTaskDetailsOpaqueId(input.id.trim())}`;
+  const compactId = compactTaskDetailsOpaqueId(input.id.trim());
+  // The role is the server's word for the session and stays as sent.
+  const role = input.role?.trim();
+  if (role) return `${role} ${compactId}`;
+  return format(
+    t({
+      comment: 'A session selector entry for a session with no role; compactId is its shortened id',
+    })`session ${compactId}`,
+  );
 }
 
 function buildSessionLabel(taskId: string): string {
@@ -54,10 +63,18 @@ export function buildTaskDetailsRouteBreadcrumbLabels(
   const taskId = input.taskId?.trim();
   if (!taskId) return [];
 
-  const workspaceName = input.workspaceName?.trim() || 'Unknown';
+  const workspaceName =
+    input.workspaceName?.trim() ||
+    format(t({ ctx: 'workspace', comment: 'The breadcrumb of a workspace with no name' })`Unknown`);
+  const compactId = compactTaskDetailsOpaqueId(taskId);
   return [
     { kind: 'workspace', label: workspaceName },
     { kind: 'session', label: buildSessionLabel(taskId) },
-    { kind: 'task', label: `Task ${compactTaskDetailsOpaqueId(taskId)}` },
+    {
+      kind: 'task',
+      label: format(
+        t({ comment: "A task's breadcrumb; compactId is its shortened id" })`Task ${compactId}`,
+      ),
+    },
   ];
 }

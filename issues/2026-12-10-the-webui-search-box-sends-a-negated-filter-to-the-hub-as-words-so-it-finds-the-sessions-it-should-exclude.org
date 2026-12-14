@@ -104,6 +104,8 @@
 
 * Confirmation
 
+  Not yet confirmed.
+
   Seed a hub with two sessions that both hold the word =flaky=. Session A
   also mentions =home-pc= in a turn and ran on host =ci-1=. Session B ran
   on =home-pc= and never names it in its text.

@@ -19,6 +19,8 @@
 
 import { createSignal, onCleanup, type Accessor } from 'solid-js';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 /** The call states of Voice-Channel.md, as the engine names them. */
 export type CallState =
   | 'connecting'
@@ -458,42 +460,38 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
 }
 
 /** The call state's words (Voice-Channel.md's states). */
+const CALL_STATE_LABELS: Record<CallState, Msg> = {
+  connecting: t`Connecting`,
+  listening: t`Listening`,
+  user_speaking: t`You're speaking`,
+  thinking: t`Thinking`,
+  speaking: t`Speaking`,
+  interrupted: t`Interrupted`,
+  reconnecting: t`Reconnecting`,
+  ended: t`Call ended`,
+  error: t({ ctx: 'call state' })`Error`,
+};
+
+/** The call state's words, in the current locale. */
 export function callStateLabel(state: CallState): string {
-  switch (state) {
-    case 'connecting':
-      return 'Connecting';
-    case 'listening':
-      return 'Listening';
-    case 'user_speaking':
-      return "You're speaking";
-    case 'thinking':
-      return 'Thinking';
-    case 'speaking':
-      return 'Speaking';
-    case 'interrupted':
-      return 'Interrupted';
-    case 'reconnecting':
-      return 'Reconnecting';
-    case 'ended':
-      return 'Call ended';
-    case 'error':
-      return 'Error';
-  }
+  return format(CALL_STATE_LABELS[state]);
 }
 
-/** Why a call ended, in words. */
+/** Why a call ended, in words, in the current locale. */
 export function endedReasonText(reason: string): string {
   switch (reason) {
     case 'user_requested':
-      return 'You hung up.';
+      return format(t`You hung up.`);
     case 'client_closed':
-      return 'The call ended when this page closed.';
+      return format(t`The call ended when this page closed.`);
     case 'engine_unavailable':
-      return 'The call could not be connected.';
+      return format(t`The call could not be connected.`);
     case 'declined':
-      return 'The call was declined.';
+      return format(t`The call was declined.`);
     default:
-      return `The call ended (${reason}).`;
+      return format(
+        t({ comment: 'reason is the server end-reason identifier' })`The call ended (${reason}).`,
+      );
   }
 }
 

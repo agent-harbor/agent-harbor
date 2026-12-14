@@ -76,38 +76,6 @@ else
   RUNTIME_BASE="${XDG_RUNTIME_DIR:-/run/user/$REAL_UID}"
 fi
 
-is_mount_point_mounted() {
-  local mount_point="$1"
-  grep -Fq " $mount_point " /proc/self/mountinfo 2>/dev/null
-}
-
-prepare_mount_point_for_mount() {
-  local mount_point="$1"
-
-  if is_mount_point_mounted "$mount_point"; then
-    echo "Detected existing mount at $mount_point; attempting to unmount stale mount..."
-    sudo fusermount -u "$mount_point" >/dev/null 2>&1 || sudo umount "$mount_point" >/dev/null 2>&1 || true
-  fi
-
-  if is_mount_point_mounted "$mount_point"; then
-    echo "Mount point $mount_point is already mounted and could not be unmounted"
-    return 1
-  fi
-
-  if [ -d "$mount_point" ] && find "$mount_point" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-    local backup="${mount_point}.stale.$(date +%Y%m%d-%H%M%S)"
-    echo "Mount point $mount_point is non-empty; moving existing contents to $backup"
-    mkdir -p "$backup"
-    while IFS= read -r -d '' entry; do
-      if ! mv "$entry" "$backup/" 2>/dev/null; then
-        sudo mv "$entry" "$backup/"
-      fi
-    done < <(find "$mount_point" -mindepth 1 -maxdepth 1 -print0)
-  fi
-
-  return 0
-}
-
 # ── Paths ────────────────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -119,6 +87,10 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 # Record the launched daemon's PID so the stop scripts signal only it.
 source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
+# The fixed root PATH the daemon runs with (ah_root_path).
+source "$SCRIPT_DIR/lib/root-owned-install.sh"
+# prepare_mount_point_for_mount: sets an earlier run's leftovers aside.
+source "$SCRIPT_DIR/lib/stale-mount-point.sh"
 
 # ── FUSE availability detection ──────────────────────────────────────────────
 # macOS mounts the AgentHarborFS dev filesystem via *interpose* (a userspace dylib
@@ -136,19 +108,62 @@ source "$SCRIPT_DIR/lib/detect-fuse.sh"
 # to only operate on test datasets (preventing accidental host snapshots).
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 
+# Root on the developer's behalf. Run as root (the root-owned copy the
+# agent-iteration sudoers drop-in names runs this script without a password,
+# for any process running as the developer), nothing below lets a path the
+# developer can write or redirect steer a root operation: every step on the
+# developer's runtime, log and mount directories runs as the developer
+# (ah_run_as_real_user), the launch records live in root's own state directory
+# (ahfsd_record_base), and the mount point's owner is changed through an open
+# descriptor (ah_chown_fuse_mount_root). An unprivileged run escalates single
+# steps with sudo, which asks for the password.
+AS_ROOT=0
+[ "$(id -u)" != "0" ] || AS_ROOT=1
+
+# How single steps escalate. As root they run directly (SUDO is empty). An
+# unprivileged run uses sudo by its absolute, root-owned path
+# (ah_sudo_command), never the first `sudo` on the caller's PATH, which in a
+# dev shell starts with directories the developer can write (a planted sudo
+# would be handed the password). When no such sudo is found, every step that
+# needs one fails with a message (ah_no_sudo). The daemon's background launch
+# without systemd-run (`sudo -b`) uses the same sudo in either case.
+ah_no_sudo() {
+  echo "ERROR: no root-owned sudo found (or AH_TEST_SUDO_STUB refused); cannot run: $*" >&2
+  return 1
+}
+if SUDO_BIN="$(ah_sudo_command)"; then
+  SUDO_BG=("$SUDO_BIN" -b)
+else
+  SUDO_BIN=""
+  SUDO_BG=(ah_no_sudo -b)
+fi
+if [ "$AS_ROOT" = "1" ]; then
+  SUDO=()
+elif [ -n "$SUDO_BIN" ]; then
+  SUDO=("$SUDO_BIN")
+else
+  SUDO=(ah_no_sudo)
+fi
+
 # Ensure btrfs qgroups are enabled on the test mount so the bench's
 # per-snapshot byte counter (Milestone 4, commit b2ac6fab2) returns
 # real numbers instead of None. Idempotent — re-enabling on an
-# already-enabled fs is a no-op + warning that we swallow. Runs
-# under sudo because this script has passwordless sudo via the
-# agent-iteration drop-in; we never have a separate sudoers entry
-# for `btrfs quota`. Skipped silently when the test mount or btrfs
-# binary aren't present (host without btrfs / pre-bootstrap state).
-if [ -d "$CACHE_DIR/btrfs_mount/test_subvol" ] && command -v btrfs >/dev/null 2>&1; then
-  sudo btrfs quota enable "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+# already-enabled fs is a no-op + warning that we swallow. Skipped
+# silently when the test mount or btrfs binary aren't present (host
+# without btrfs / pre-bootstrap state).
+#
+# Not as root: $CACHE_DIR is under the developer's $HOME, so
+# "$CACHE_DIR/btrfs_mount" can be made to name any btrfs file system on the
+# host, and root would enable and rescan quotas there with no password.
+# scripts/create-test-filesystems.sh enables them when it creates the test
+# mount (with the password); an unprivileged start re-enables them here.
+if [ "$AS_ROOT" = "1" ]; then
+  : # see above
+elif [ -d "$CACHE_DIR/btrfs_mount/test_subvol" ] && command -v btrfs >/dev/null 2>&1; then
+  "${SUDO[@]}" btrfs quota enable "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
   # `rescan -w` blocks until counts catch up with existing content;
   # without it, fresh qgroups report 0 until the next snapshot.
-  sudo btrfs quota rescan -w "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
+  "${SUDO[@]}" btrfs quota rescan -w "$CACHE_DIR/btrfs_mount" 2>/dev/null || true
 fi
 
 # Restore terminal settings in case a previous daemon corrupted them.
@@ -158,7 +173,10 @@ DAEMON_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemon"
 CLI_BIN="$TARGET_ROOT/$BUILD_MODE/ah-fs-snapshots-daemonctl"
 HOST_BIN="${AGENTHARBORFS_FUSE_HOST_BIN:-$TARGET_ROOT/$BUILD_MODE/agentharborfs-fuse-host}"
 INTERPOSE_DAEMON_BIN="${AGENTHARBORFS_INTERPOSE_DAEMON_BIN:-$TARGET_ROOT/$BUILD_MODE/agentharborfs-daemon}"
-RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentharborfs-interpose}"
+# The daemon's default interpose runtime directory. Empty unless the caller
+# names one: the daemon then defaults to `<per-user root>/interpose`, the only
+# place it serves (a directory outside the per-user root is refused).
+RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-}"
 
 NEED_SUDO=1
 if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "0" ]; then
@@ -166,9 +184,9 @@ if [ "$OS_NAME" = "Darwin" ] && [ "$DO_MOUNT" = "0" ]; then
 fi
 
 # ── Sudo ─────────────────────────────────────────────────────────────────────
-if [ "$NEED_SUDO" = "1" ] && ! sudo -n true >/dev/null 2>&1; then
+if [ "$NEED_SUDO" = "1" ] && [ "$AS_ROOT" != "1" ] && ! "${SUDO[@]}" -n true >/dev/null 2>&1; then
   echo "sudo authentication required to start the AgentHarborFS snapshots daemon..."
-  if ! sudo -v; then
+  if ! "${SUDO[@]}" -v; then
     echo "sudo auth failed; cannot start daemon"
     exit 1
   fi
@@ -178,7 +196,10 @@ fi
 # Previous runs of this script (before the "build as $SUDO_USER" fix) may have
 # left target/ artefacts owned by root, which would block the user-side cargo
 # build below.  Idempotently restore ownership when running as root via sudo.
-if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
+# Only before a build: with --no-build the binaries may be the root-owned
+# copies scripts/manage-agent-iteration-sudoers.sh installs, which must stay
+# root's.
+if [ "$DO_BUILD" = "1" ] && [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
   TARGET_DIR="$TARGET_ROOT/$BUILD_MODE"
   if [ -d "$TARGET_DIR" ] && find "$TARGET_DIR" -user 0 -print -quit 2>/dev/null | grep -q .; then
     echo "Reclaiming root-owned artefacts under $TARGET_DIR for $SUDO_USER ..."
@@ -199,7 +220,7 @@ if [ "$DO_BUILD" = "1" ]; then
   # the build step so artefacts stay owned by the invoking developer.
   CARGO_PREFIX=()
   if [ "$(id -u)" = "0" ] && [ -n "${SUDO_USER:-}" ]; then
-    CARGO_PREFIX=(sudo -u "$SUDO_USER" -H -E)
+    CARGO_PREFIX=("${SUDO_BIN:-ah_no_sudo}" -u "$SUDO_USER" -H -E)
   fi
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package ah-fs-snapshots-daemon --bins
   "${CARGO_PREFIX[@]}" cargo build "${CARGO_FLAGS[@]}" --package agentharborfs-daemon
@@ -232,7 +253,15 @@ fi
 # IMPORTANT: We deliberately ignore AH_FS_SNAPSHOTS_DAEMON_SOCKET here because
 # that env var may point to the system-wide (systemd socket-activated) daemon.
 # These dev scripts must only target the worktree-specific dev daemon.
-SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
+# AH_ITERATION_SOCKET_PATH is that same worktree socket, computed by the
+# developer's daemonctl when scripts/manage-agent-iteration-sudoers.sh
+# installed the root-owned copy of this script; its wrapper sets it, so root
+# never derives the worktree from whatever directory sudo was run in.
+if [ -n "${AH_ITERATION_SOCKET_PATH:-}" ]; then
+  SOCKET_PATH="$AH_ITERATION_SOCKET_PATH"
+else
+  SOCKET_PATH="$(env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET "$CLI_BIN" print-socket-path)"
+fi
 
 if [ -n "${AGENTHARBORFS_FUSE_RUNTIME_DIR:-}" ]; then
   FUSE_RUNTIME_DIR="$AGENTHARBORFS_FUSE_RUNTIME_DIR"
@@ -246,25 +275,29 @@ else
   LOG_DIR="$("$CLI_BIN" print-log-dir)"
 fi
 
-mkdir -p "$LOG_DIR"
+# The developer's directories are created, cleared and tightened as the
+# developer (ah_run_as_real_user runs the command as is when we are not root).
+ah_run_as_real_user mkdir -p -- "$LOG_DIR"
 
-# Clear previous daemon/interpose logs (they may be root-owned).
+# Clear previous daemon/interpose logs (they may be root-owned). As root this
+# is the developer's removal: the logs sit in the developer's directories,
+# where unlinking needs no access to the (root-owned) files themselves.
 echo "Clearing previous AgentHarborFS daemon logs in $LOG_DIR ..."
-if [ "$NEED_SUDO" = "1" ]; then
-  sudo rm -f "$LOG_DIR"/*.log 2>/dev/null || true
-  sudo rm -f "$FUSE_RUNTIME_DIR/agentharborfs-fuse-host.log" 2>/dev/null || true
+# shellcheck disable=SC2016 # expanded by that shell
+CLEAR_LOGS='rm -f -- "$1"/*.log "$2/agentharborfs-fuse-host.log"'
+if [ "$AS_ROOT" = "1" ] || [ "$NEED_SUDO" != "1" ]; then
+  ah_run_as_real_user /bin/sh -c "$CLEAR_LOGS" sh "$LOG_DIR" "$FUSE_RUNTIME_DIR" 2>/dev/null || true
 else
-  rm -f "$LOG_DIR"/*.log 2>/dev/null || true
-  rm -f "$FUSE_RUNTIME_DIR/agentharborfs-fuse-host.log" 2>/dev/null || true
+  "${SUDO[@]}" /bin/sh -c "$CLEAR_LOGS" sh "$LOG_DIR" "$FUSE_RUNTIME_DIR" 2>/dev/null || true
 fi
 
 # Ensure socket directory exists and is private
 SOCKET_DIR="$(dirname "$SOCKET_PATH")"
-mkdir -p "$SOCKET_DIR"
-chmod 700 "$SOCKET_DIR" || true
+ah_run_as_real_user mkdir -p -- "$SOCKET_DIR"
+ah_run_as_real_user chmod 700 -- "$SOCKET_DIR" || true
 
 # Ensure FUSE runtime directory exists
-mkdir -p "$FUSE_RUNTIME_DIR"
+ah_run_as_real_user mkdir -p -- "$FUSE_RUNTIME_DIR"
 
 # ── Pre-flight checks ────────────────────────────────────────────────────────
 if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
@@ -275,15 +308,22 @@ fi
 # The launched daemon's PID and start time. The stop scripts signal only the
 # process recorded here, and only while it is still that process; they never
 # look the daemon up by name or command line (see
-# scripts/lib/recorded-daemon-process.sh). The record sits next to the socket,
-# in this worktree's own runtime directory. It must not be `$SOCKET_PATH.pid`:
-# that is the daemon's own PID sidecar (socket_path.with_extension("pid") in
+# scripts/lib/recorded-daemon-process.sh). An unprivileged run keeps the
+# record next to the socket, in this worktree's own runtime directory; a run
+# as root keeps it in root's state directory (ahfsd_record_base), where the
+# developer can neither plant nor redirect it. It must not be
+# `$SOCKET_PATH.pid`: that is the daemon's own PID sidecar
+# (socket_path.with_extension("pid") in
 # crates/ah-fs-snapshots-daemon/src/main.rs), which the daemon overwrites with
 # a bare PID at startup and deletes on exit.
-DAEMON_RECORD="$SOCKET_PATH.launched"
+if ! RECORD_BASE="$(ahfsd_record_base "$SOCKET_PATH")"; then
+  echo "ERROR: no root-owned directory for the daemon's launch records; not starting it."
+  exit 1
+fi
+DAEMON_RECORD="$RECORD_BASE.launched"
 # Written by the launched process itself (`echo $$` before it execs the
 # daemon) when it is started through `sudo -b`, which does not report the PID.
-LAUNCH_PID_FILE="$SOCKET_PATH.launch-pid"
+LAUNCH_PID_FILE="$RECORD_BASE.launch-pid"
 
 # A daemon this script launched earlier that no longer answers its socket
 # (wedged, or still starting) would be orphaned by a second launch: the new
@@ -300,10 +340,10 @@ ahfsd_remove_file "$LAUNCH_PID_FILE"
 # Clean up stale socket if it exists
 if [ -e "$SOCKET_PATH" ]; then
   echo "Warning: found stale socket, removing..."
-  if [ "$NEED_SUDO" = "1" ]; then
-    sudo rm -f "$SOCKET_PATH"
+  if [ "$AS_ROOT" = "1" ] || [ "$NEED_SUDO" != "1" ]; then
+    ah_run_as_real_user rm -f -- "$SOCKET_PATH"
   else
-    rm -f "$SOCKET_PATH"
+    "${SUDO[@]}" rm -f "$SOCKET_PATH"
   fi
 fi
 
@@ -318,11 +358,30 @@ echo "FUSE runtime: $FUSE_RUNTIME_DIR"
 echo "Log dir: $LOG_DIR"
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 
-# On NixOS, the fusermount3 binary in /nix/store lacks the suid bit required for
-# non-root users to mount FUSE filesystems. The suid wrapper lives at
-# /run/wrappers/bin/fusermount3. Prepend it to PATH so that the fuser crate's
-# detect_fusermount_bin() finds the suid wrapper first.
-DAEMON_PATH="/run/wrappers/bin:$PATH"
+# The daemon runs as root and spawns zfs, btrfs, chown, mount, umount and
+# fusermount3 by bare name (crates/ah-fs-snapshots-daemon/src/operations.rs,
+# the fuser crate's detect_fusermount_bin()), so its PATH decides which
+# binaries run as root. It is never the caller's PATH: a dev shell puts the
+# checkout's tracked dev-bin/ and node_modules/.bin first, and a `zfs` planted
+# there would run as root. ah_root_path is a fixed list of system directories
+# (NixOS's setuid wrappers in /run/wrappers/bin first, so the suid fusermount3
+# is found before the plain store copy) that exist here and that only root
+# can write.
+DAEMON_PATH="$(ah_root_path)"
+if [ -z "$DAEMON_PATH" ]; then
+  echo "ERROR: none of $AH_ROOT_PATH_CANDIDATES is a root-owned directory; cannot give the daemon a PATH."
+  exit 1
+fi
+echo "Daemon PATH: $DAEMON_PATH"
+# The absolute paths the daemon's tools resolve to on that PATH. A tool that is
+# only in a dev shell is not on it: install it system-wide instead.
+for tool in zfs btrfs chown mount umount fusermount3; do
+  if tool_path="$(PATH="$DAEMON_PATH" command -v "$tool")"; then
+    echo "  $tool: $tool_path"
+  else
+    echo "  $tool: not on the daemon's PATH"
+  fi
+done
 
 # Determine allowed ZFS dataset(s) based on native vs file-backed mode.
 ALLOWED_ZFS_ARGS=()
@@ -352,14 +411,14 @@ ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$ZFS_POOL/test_dataset")
 # eventual SIGKILL).  Stop script reads the chosen name from $SOCKET_PATH.unit.
 UNIT_TAG="$(date +%s)-$$"
 UNIT_NAME="ah-fs-snapshots-daemon-$REAL_UID-$UNIT_TAG.service"
-UNIT_TRACK_FILE="$SOCKET_PATH.unit"
+UNIT_TRACK_FILE="$RECORD_BASE.unit"
 
 if command -v systemd-run >/dev/null 2>&1; then
   # Best-effort cleanup of the legacy fixed-name unit, in case an older
   # script version left it around.  Not required for correctness.
-  sudo systemctl reset-failed "ah-fs-snapshots-daemon-$REAL_UID.service" 2>/dev/null || true
-  sudo systemctl stop --no-block "ah-fs-snapshots-daemon-$REAL_UID.service" 2>/dev/null || true
-  sudo systemd-run \
+  "${SUDO[@]}" systemctl reset-failed "ah-fs-snapshots-daemon-$REAL_UID.service" 2>/dev/null || true
+  "${SUDO[@]}" systemctl stop --no-block "ah-fs-snapshots-daemon-$REAL_UID.service" 2>/dev/null || true
+  "${SUDO[@]}" systemd-run \
     --system \
     --slice=system.slice \
     --unit="$UNIT_NAME" \
@@ -382,7 +441,7 @@ if command -v systemd-run >/dev/null 2>&1; then
     "${ALLOWED_ZFS_ARGS[@]}" \
     --allowed-btrfs-path "$CACHE_DIR/btrfs_mount"
   # Record which unit name was used so the stop script can target it.
-  printf '%s\n' "$UNIT_NAME" | sudo tee "$UNIT_TRACK_FILE" >/dev/null
+  printf '%s\n' "$UNIT_NAME" | ahfsd_write_file "$UNIT_TRACK_FILE" || true
   # The unit's main process is the daemon. `systemctl show` needs no
   # privileges; MainPID stays 0 until systemd has forked it.
   LAUNCHED_PID=""
@@ -403,7 +462,7 @@ else
       # shell writes its own PID, then execs the daemon (through `env`, which
       # execs too), so the PID it wrote is the daemon's.
       # shellcheck disable=SC2016 # $$ and $@ are expanded by the inner shell.
-      sudo -b \
+      "${SUDO_BG[@]}" \
         /bin/sh -c 'echo "$$" >"$0"; exec "$@"' "$LAUNCH_PID_FILE" \
         env \
         PATH="$DAEMON_PATH" \
@@ -438,7 +497,7 @@ else
     # As on macOS, the launched shell writes its PID and execs the chain;
     # prlimit and choom exec the daemon, so that PID is the daemon's.
     # shellcheck disable=SC2016 # $$ and $@ are expanded by the inner shell.
-    sudo -b \
+    "${SUDO_BG[@]}" \
       PATH="$DAEMON_PATH" \
       RUST_LOG="${AH_DAEMON_RUST_LOG:-info}" \
       AGENTHARBORFS_FUSE_HOST_BIN="$HOST_BIN" \
@@ -503,16 +562,43 @@ fi
 # Platform detection - choose mount mode (FUSE on Linux, interpose on macOS)
 AUTOMOUNT="${AGENTHARBORFS_FUSE_AUTOMOUNT:-1}"
 
-# Worktree-isolated mount point: compute BEFORE running sudo.
+# The daemon just started serves a mount point or interpose runtime
+# directory only strictly beneath the caller's per-user root
+# (`<base>/<uid>/`, `/run/agentharborfsd-users/<uid>/` for this root daemon), which
+# it names and makes once it is up (`print-user-root`). Ask the daemon on
+# $SOCKET_PATH, not the default socket: the mount point printed is beneath
+# the root of the daemon this script started. The root and everything above
+# what the daemon hands the caller are the daemon's, so nothing is made here.
+# A daemon that predates per-user roots answers nothing: the former paths.
+# `print-user-root`/`print-mount-point` name the real user's root (SUDO_UID)
+# for the FUSE mount, which passes `--uid "$REAL_UID"`; the interpose mount
+# names this process's uid, so its root is asked for without SUDO_UID.
+USER_ROOT="$("$CLI_BIN" --socket-path "$SOCKET_PATH" print-user-root 2>/dev/null || true)"
+SELF_USER_ROOT="$(env -u SUDO_UID -u SUDO_GID "$CLI_BIN" --socket-path "$SOCKET_PATH" print-user-root 2>/dev/null || true)"
 if [ -n "${AGENTHARBORFS_FUSE_MOUNT_POINT:-}" ]; then
   MOUNT_POINT="$AGENTHARBORFS_FUSE_MOUNT_POINT"
 else
-  MOUNT_POINT="$("$CLI_BIN" print-mount-point)"
+  MOUNT_POINT="$("$CLI_BIN" --socket-path "$SOCKET_PATH" print-mount-point)"
 fi
 
-RUNTIME_INTERPOSE_DIR="${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentharborfs-interpose}"
+if [ -n "${AGENTHARBORFS_INTERPOSE_RUNTIME_DIR:-}" ]; then
+  RUNTIME_INTERPOSE_DIR="$AGENTHARBORFS_INTERPOSE_RUNTIME_DIR"
+elif [ -n "$SELF_USER_ROOT" ]; then
+  RUNTIME_INTERPOSE_DIR="$SELF_USER_ROOT/interpose-sessions/start-script"
+else
+  RUNTIME_INTERPOSE_DIR="$RUNTIME_BASE/agentharborfs-interpose"
+fi
 
-mkdir -p "$(dirname "$MOUNT_POINT")" "$RUNTIME_INTERPOSE_DIR"
+# Make only what lies outside a per-user root (an explicit path, or the
+# former location an older daemon serves), as the real user: the daemon makes
+# and owns everything beneath a per-user root.
+under_user_root() {
+  local path="$1"
+  { [ -n "$USER_ROOT" ] && [[ "$path" == "$USER_ROOT"/* ]]; } ||
+    { [ -n "$SELF_USER_ROOT" ] && [[ "$path" == "$SELF_USER_ROOT"/* ]]; }
+}
+under_user_root "$MOUNT_POINT" || ah_run_as_real_user mkdir -p -- "$(dirname "$MOUNT_POINT")"
+under_user_root "$RUNTIME_INTERPOSE_DIR" || ah_run_as_real_user mkdir -p -- "$RUNTIME_INTERPOSE_DIR"
 # `allow_other` is required for sandbox tests because the sandbox creates a user
 # namespace with UID remapping. Without `allow_other`, the FUSE kernel module rejects
 # access from the remapped UID. Requires `user_allow_other` in `/etc/fuse.conf`.
@@ -534,7 +620,7 @@ if [ "$AUTOMOUNT" = "1" ]; then
       echo "Failed to prepare mount point $MOUNT_POINT for AgentHarborFS FUSE"
       exit 1
     fi
-    [ "$BACKSTORE" = "hostfs" ] && mkdir -p "$HOSTFS_ROOT"
+    [ "$BACKSTORE" = "hostfs" ] && ah_run_as_real_user mkdir -p -- "$HOSTFS_ROOT"
     echo "Requesting AgentHarborFS FUSE mount at $MOUNT_POINT via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" fuse mount --mount-point "$MOUNT_POINT")
     [ "$ALLOW_OTHER" = "1" ] && MOUNT_CMD+=(--allow-other)
@@ -559,9 +645,14 @@ if [ "$AUTOMOUNT" = "1" ]; then
       exit 1
     fi
 
-    # Only chown the mount point itself, not contents.
+    # Only chown the mount point itself, not contents. As root, through the
+    # open mount root (see ah_chown_fuse_mount_root), never by name.
     echo "Ensuring $MOUNT_POINT is owned by $REAL_USER for test runs..."
-    sudo chown "$REAL_USER:$REAL_GID" "$MOUNT_POINT" 2>/dev/null || true
+    if [ "$AS_ROOT" = "1" ]; then
+      ah_chown_fuse_mount_root "$MOUNT_POINT" "$REAL_UID" "$REAL_GID" || true
+    else
+      "${SUDO[@]}" chown "$REAL_USER:$REAL_GID" "$MOUNT_POINT" 2>/dev/null || true
+    fi
   else
     echo "Requesting AgentHarborFS interpose mount via daemonctl..."
     MOUNT_CMD=("$CLI_BIN" --socket-path "$SOCKET_PATH" interpose mount --runtime-dir "$RUNTIME_INTERPOSE_DIR" --repo-root "${AGENTHARBORFS_REPO_ROOT:-$REPO_ROOT}")
@@ -569,8 +660,19 @@ if [ "$AUTOMOUNT" = "1" ]; then
       echo "Daemon interpose mount request failed; inspect the logs and rerun manually."
       exit 1
     fi
-    # Ensure runtime dir and socket are accessible to the invoking user for CLI/tests
-    sudo chown -R "$REAL_USER:$REAL_GID" "$RUNTIME_INTERPOSE_DIR" || true
+    # Ensure runtime dir and socket are accessible to the invoking user for
+    # CLI/tests. Under a per-user root the daemon already gave them to the
+    # caller, and the directories above them must stay the daemon's. Never as
+    # root: `chown -R` of a path in the developer's directories follows
+    # whatever they planted at it, and the root-owned copies the
+    # agent-iteration drop-in names do not support macOS.
+    if under_user_root "$RUNTIME_INTERPOSE_DIR"; then
+      :
+    elif [ "$AS_ROOT" = "1" ]; then
+      echo "Not changing the owner of $RUNTIME_INTERPOSE_DIR as root; run the unprivileged start script on macOS." >&2
+    else
+      "${SUDO[@]}" chown -R "$REAL_USER:$REAL_GID" "$RUNTIME_INTERPOSE_DIR" || true
+    fi
   fi
 fi
 

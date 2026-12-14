@@ -1,0 +1,87 @@
+#+TITLE: The AgentHarborFS control transport and framing sections describe a wire the code does not speak, and contradict each other
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/transport.rs= (=send_fuse_control_request=, =send_fskit_control_request=, =send_winfsp_control_request=); =crates/agentharborfs-fuse-host/src/adapter.rs= (=extract_framed_payload=, =ioctl=); =crates/agentharborfs-proto/src/validation.rs=; =crates/agentharborfs-winfsp-host/src/main.rs=
+  :spec: =specs/AgentHarborFS/AgentHarborFS-Control-Messages.md= (Operations, Schemas, Transports by Platform, Versioning); =specs/AgentHarborFS/AgentHarborFS-CLI.md= (Purpose, Transport Details by Platform, Implementation Notes)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - *Framing.* Every transport frames a request as =(length: u32 LE, ssz_bytes)=
+    in a 4096-byte buffer (=crates/ah-cli/src/transport.rs:195-204@3ea0520f05=;
+    =crates/agentharborfs-fuse-host/src/adapter.rs:2536-2548=). The version is a
+    string field inside each SSZ request (="1"=, or ="2"= for the lists), and
+    =validate_request= checks it (=crates/agentharborfs-proto/src/validation.rs:131-145=).
+    Nothing carries a =u16= version prefix.
+  - *Windows.* There is one control code, =0x8000_2000=
+    (=CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)=), and the client
+    issues it on a handle to the file =X:\.agentharborfs\control=, not to the
+    volume =\\.\X:= (=transport.rs:381-414=). There are no per-operation
+    =IOCTL_AGENTHARBORFS_*= codes. The WinFsp host refuses =branch.bind= ("not
+    supported in WinFSP path mode",
+    =crates/agentharborfs-winfsp-host/src/main.rs:3136-3141=).
+  - *FSKit.* The client sends =setxattr= / =getxattr= of =user.afs.rpc= on the
+    mount *root*, because "the synthetic =.agentharborfs/control= pseudo-file is
+    read-only and rejects =setxattr= (EPERM)". It uses the control file only as a
+    liveness marker (=transport.rs:259-268=). There is no XPC client.
+  - *Errors.* The FUSE host answers a refused or failed operation with a framed
+    =Response::Error { error, code }= and a *successful* ioctl (=reply.ioctl(0, ...)=,
+    =adapter.rs:4537-4545=). It returns =-errno= only for a malformed frame or
+    an undecodable request. Clients read the errno from the SSZ body.
+
+  Severity: a documentation defect, but anyone writing a second client or
+  adapter from these specs would build a wire that does not interoperate.
+
+* Expected
+
+  - =AgentHarborFS-Control-Messages.md:22@3ea0520f05= and =:225=: the prefix is
+    =(version: u16, length: u32, ssz_bytes)=, "Current version: =1=".
+    =AgentHarborFS-CLI.md:100,157= says the same.
+    =AgentHarborFS-Control-Messages.md:60= says "Versioning is handled via the
+    message prefix, not a version field". Yet =:227-228= says "In the SSZ encoding
+    the version is carried by each request (its =version= field, ="1"=)", and
+    =:236= adds version ="2"=. The section contradicts itself, and only =:227= matches
+    the code.
+  - =AgentHarborFS-CLI.md:89-99,158@3ea0520f05= and
+    =AgentHarborFS-Control-Messages.md:77-84=: =CreateFile("\\\\.\\X:")= and one
+    IOCTL per operation (=IOCTL_AGENTHARBORFS_SNAPSHOT_CREATE= ... =FD_OPEN=).
+  - =AgentHarborFS-Control-Messages.md:86=: the WinFsp server calls
+    "=FsCore::{...|bind_process_to_branch}=". =:20= of the same file says
+    =branch.bind= "does not exist in FUSE, FSKit, or WinFsp modes".
+  - =AgentHarborFS-CLI.md:15,121,160@3ea0520f05=: FSKit's "Primary mechanism: XPC
+    to the FS extension", with a control-file fallback.
+    =AgentHarborFS-Control-Messages.md:102-108= says XPC is "not available" and
+    that RPC is =setxattr= on =<MOUNT>/.agentharborfs/control=. The code uses
+    neither: it calls =setxattr= on the mount root.
+  - =AgentHarborFS-CLI.md:114@3ea0520f05= ("success indicated by 0 ... errors
+    mapped to =-errno=") and =AgentHarborFS-Control-Messages.md:67,95=
+    ("adapter returns =-errno=; any SSZ body is optional"): an operation's
+    error is =-errno=. In the code it is an SSZ body under a zero return.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  Proposed: Control-Messages owns the wire (framing, codes, per-platform
+  endpoints). The CLI spec links to it instead of repeating it. Fix the
+  framing description, the single Windows IOCTL and its target file, the FSKit
+  xattr target, and the stale WinFsp =bind_process_to_branch= line.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Read side by side. A conformance test could take the framing from one place
+  (a constant in =agentharborfs-proto=) and assert that it is the one the specs
+  quote.
