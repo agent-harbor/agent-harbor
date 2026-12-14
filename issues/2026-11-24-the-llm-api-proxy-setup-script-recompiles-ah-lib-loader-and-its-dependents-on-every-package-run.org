@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: resolved
+  :status: resolved (2026-12-14) by ca8274051a
   :recorded: 2026-11-24
   :resolved: 2026-12-14
   :observed_in: agent-harbor =ews9-s2c= at =c984e90aef= (=origin/agents= =4bfae60bc2= merged with the EWS9 tip), =just test-rust-package ah-cli= on high-mem-server (load 150-370) and nixos-ci-bare-003 (load 60-80), cargo 1.94.1, cargo-nextest 0.9.143
