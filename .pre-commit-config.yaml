@@ -271,6 +271,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
         pass_filenames: false
 
+      - id: webui-sw-notes-bundle
+        name: the service worker's notes bundle compiles its t tags
+        # Builds the worker's AHNotes bundle with webui/app/sw-notes.config.ts
+        # through Vite (seconds) and requires its `t` tags compiled, with the
+        # l10n plugin removed as the negative control (specs/Localization.md
+        # § Message API). A plain esbuild bundle broke every hermetic WebUI
+        # build (issues/2026-12-14-the-service-workers-notes-bundle-*). Needs
+        # the workspace's node_modules, like eslint.
+        entry: node tests/webui-sw-notes-bundle.test.mjs
+        language: system
+        files: ^(?:tests/webui-sw-notes-bundle\.test\.mjs|webui/app/(?:sw-notes\.config\.ts|source-aliases\.ts|scripts/build-csr\.sh|src/lib/notes/note-queue\.ts)|webui/shared/src/l10n/.*)$
+        pass_filenames: false
+
       - id: webui-csr-deps-contract
         name: the WebUI dependency oracle agrees with nix/webui-csr.nix
         # The oracle hard-codes both pins; a repin that moves only the Nix
