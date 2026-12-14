@@ -12,12 +12,17 @@
 //! - **Unix.** A file is `0600` or tighter, and a directory `0700` or tighter
 //!   (no group or other bit). Both are owned by the process's effective uid.
 //! - **Windows.** The DACL is protected, so it inherits nothing, and its owner
-//!   is the process's user. Its only allow entries are for that user and,
-//!   where present, LocalSystem. A missing (NULL) DACL is refused, and deny
-//!   entries are accepted. A directory is created with one allow entry for
-//!   the user, inheritable by what is created inside it, so a new file is
-//!   owner-only from its first byte. A file is then given its own protected
-//!   DACL.
+//!   is the process's user. Its entries, in order: a deny of all access for
+//!   the Windows sandbox SID (`ah_domain_types::windows_state_hiding::hidden_sid`),
+//!   an allow of all access for the user, and an `OWNER RIGHTS` allow of
+//!   `READ_CONTROL | WRITE_DAC`, which takes away the owner's implicit right to
+//!   rewrite the DACL (a sandboxed workload runs as the owner). The check
+//!   refuses a DACL without that deny, with an allow entry before it, or
+//!   without the `OWNER RIGHTS` entry, and any allow entry for anyone but the
+//!   user and LocalSystem; a missing (NULL) DACL is refused, and further deny
+//!   entries are accepted. A directory is created with these entries,
+//!   inheritable by what is created inside it, so a new file is owner-only
+//!   from its first byte; a file is then given its own protected DACL.
 //!
 //! The verdicts ([`unix_mode::verdict`], [`dacl::verdict`]) are pure, so each
 //! platform's rule is tested on every platform.
