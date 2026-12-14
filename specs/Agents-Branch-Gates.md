@@ -244,10 +244,9 @@ at the recorded tip". Rollout: deploy on bare-004 together with this
 change's landing. `scripts/land-queue.service` passes
 `--enforce-unbound-since 2026-12-12T20:00:00Z`, the time of this landing
 (the deployer may move it to the exact deploy time; an earlier cutoff only
-enforces more); the template unit takes it in `LAND_QUEUE_FLAGS`. After the
-2026-12-12 expiry of 391 stale registrations, 265 unbound ones remain, which
-the cutoff grandfathers; any that should stop landing are bound or expired
-first. When `--no-require-review` is removed from the unit (due 2027-01-08)
+enforces more); the template unit takes it in `LAND_QUEUE_FLAGS`.
+Unbound registrations written before the cutoff stay grandfathered (see
+SEC-492); any that should stop landing are bound or expired first. When `--no-require-review` is removed from the unit (due 2027-01-08)
 all of this is moot: everything is enforced, and only a reviewed sha lands.
 `run` warns when it is still given on or after that date; nothing compares
 the date otherwise.
@@ -258,10 +257,8 @@ the registrant's now, re-activations and takeovers included, so a session
 cannot carry an old time through close and re-register, and an old copy's
 re-registration lands after the cutoff without `registered_unbound_by`,
 so it waits; a `registered_at` that does not parse counts as enforced.
-Staying grandfathered past a re-registration takes a host clock set back
-or a direct write to the store with its shared credential, the documented
-residual issue (issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org).
-`all` avoids the question.
+The remaining gaps are recorded as SEC-492 and, for the shared credential,
+SEC-820. `all` avoids the question.
 
 To bind first, `review` of a branch with no active registration (none,
 closed or expired) writes a record in state `pending` that holds only the
@@ -270,7 +267,12 @@ registrant (for a closed or expired record, its last registration's), and
 separation is checked again when the branch is registered, against that
 registration. A review never erases a binding: one that replaces a binding
 on a non-active record moves the old one into `kept_binding_*`, so a session
-cannot close its registration and lift its guard. The queue never lands a pending
+cannot close its registration and lift its guard. A kept guard that failed
+the separation check (its reviewer was a principal of a registration it
+guarded, as `register` found) is marked (`kept_binding_failed_separation_by`)
+and never binds again, whoever registers the branch later: it still narrows
+what lands to its sha, under `--enforce-unbound-since` it lands nothing that
+was not registered unbound, and only a new `review` clears it. The queue never lands a pending
 record: its collection, its re-check before each push and the pre-push
 check act on `active` records only. `land-status` shows it as "pending:
 bound, not registered", `registrations` lists it (stale once its review
@@ -301,8 +303,8 @@ unit restarts.
 
 The record store's credential is shared, so every name in these records is
 what its writer says: the separation of reviewer and registrant is
-advisory until registrations and reviews are signed per session
-(`issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org`).
+advisory until registrations and reviews are signed per session (SEC-820,
+`issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org`).
 
 `land_queue.py registrations` lists the active registrations, their last
 known tip (from the queue's state, or `--ls-remote`), their review and the

@@ -388,6 +388,11 @@ class Registration:
     kept_binding_sha: str | None = None
     kept_binding_by: str | None = None
     kept_binding_at: str | None = None
+    #: The kept binding failed the separation check: its reviewer (or "no
+    #: one") was a principal of a registration it guarded, as ``register``
+    #: found. Such a guard still narrows what lands but never binds, whoever
+    #: registers the branch later; only a new ``review`` clears it (SEC-492).
+    kept_binding_failed_separation_by: str | None = None
     #: A registration that replaced another session's (``--takeover``): whose
     #: it was, who took it over, when.
     taken_over_from: str | None = None
@@ -472,7 +477,8 @@ class Registration:
         # new branch into a kept guard); it still narrows, by the checks above.
         bound = self.reviewed_sha or self.kept_binding_sha
         bound_by = self.reviewed_by if self.reviewed_sha else self.kept_binding_by
-        self_bound = bool(bound) and (not bound_by or _principal(bound_by) in self.not_reviewers())
+        self_bound = bool(bound) and (not bound_by or _principal(bound_by) in self.not_reviewers()
+                                      or (not self.reviewed_sha and bool(self.kept_binding_failed_separation_by)))
         if (not bound or self_bound) and self.unbound_enforced(enforce_unbound_since):
             # Enforced here too, not only by ``register``: an older copy of
             # this script registers an unbound tip without refusing or
@@ -994,6 +1000,7 @@ def _clear_review(reg: Registration, stamp: float) -> None:
 
     if reg.reviewed_sha:
         reg.kept_binding_sha, reg.kept_binding_by, reg.kept_binding_at = reg.reviewed_sha, reg.reviewed_by, _iso(stamp)
+        reg.kept_binding_failed_separation_by = None
     reg.reviewed_sha = reg.reviewed_by = reg.reviewed_at = reg.review_expires = reg.review_recorded_by = None
 
 
@@ -1020,7 +1027,9 @@ def unbound_tip_problem(branch: str, tip: str | None, existing: Registration | N
 
     binding = None
     if existing is not None:
-        binding = existing.reviewed_sha or existing.kept_binding_sha
+        # A kept guard that once failed the separation check binds nothing.
+        kept = None if existing.kept_binding_failed_separation_by else existing.kept_binding_sha
+        binding = existing.reviewed_sha or kept
     if tip is not None and tip == binding:
         return None
     advice = (f"Push work in progress to an unregistered `{branch}-wip` branch first; register {branch} once its "
@@ -1087,11 +1096,14 @@ def register(store: Store, branch: str, session: str, by: str, now: float | None
             else:
                 # Never a live binding, but still a guard: only its sha lands
                 # (dropping it would let a hand-over to the reviewer, with
-                # --allow-unbound, lift a valid guard).
+                # --allow-unbound, lift a valid guard). Marked as failed, it
+                # never binds later either, whoever registers next.
                 _clear_review(existing, stamp)
+                existing.kept_binding_failed_separation_by = failed
         elif existing is not None and not existing.reviewed_sha and existing.kept_binding_sha and (
                 not existing.kept_binding_by or _principal(existing.kept_binding_by) in new_principals):
             failed = existing.kept_binding_by or "no one"
+            existing.kept_binding_failed_separation_by = existing.kept_binding_failed_separation_by or failed
         if failed is not None:
             unbound = (f"its binding is by {failed}, who would be its session ({session}), its manager "
                        f"({manager or 'none'}) or its registrant ({new_registrant}). Another manager, or landing-mgr, "
@@ -1155,8 +1167,8 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
     manager, or landing-mgr, reviews it. ``$USER@host`` (``by``, recorded as
     ``review_recorded_by``) is no principal: every session on a host shares
     it. All of these are what the writer says: with the record store's
-    shared credential the separation is advisory, not enforced
-    (issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org).
+    shared credential the separation is advisory, not enforced (SEC-820,
+    issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org).
     A review holds for at most ``REVIEW_TTL_MAX_SECONDS``.
     """
 
@@ -1196,7 +1208,7 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
                 # Never erased: a replaced binding becomes the kept guard, so a
                 # review of an ended registration cannot lift what it bound.
                 existing.kept_binding_sha, existing.kept_binding_by = existing.reviewed_sha, existing.reviewed_by
-                existing.kept_binding_at = _iso(stamp)
+                existing.kept_binding_at, existing.kept_binding_failed_separation_by = _iso(stamp), None
             existing.state, existing.expired_by, existing.expired_at = "pending", None, None
         elif _principal(reviewer) in existing.not_reviewers():
             raise LandQueueError(
@@ -1210,6 +1222,7 @@ def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: flo
             # A review of a registration lifts its kept guard; a pending
             # record keeps it (above) until the branch is registered.
             existing.kept_binding_sha = existing.kept_binding_by = existing.kept_binding_at = None
+            existing.kept_binding_failed_separation_by = None
         return existing
 
     reg = update_registration(store, branch, change, f"landing: review {store.repo} {branch} {sha[:12]} by {reviewer}")
@@ -1286,6 +1299,7 @@ def audit_registrations(store: Store, now: float, tips: dict[str, str], tip_sour
             "kept_binding_sha": reg.kept_binding_sha,
             "kept_binding_by": reg.kept_binding_by,
             "kept_binding_at": reg.kept_binding_at,
+            "kept_binding_failed_separation_by": reg.kept_binding_failed_separation_by,
             "tip_is_reviewed": bool(reg.reviewed_sha and tip == reg.reviewed_sha) if tip else None,
             "stale": stale_reasons(reg, tip, now),
         })
@@ -1296,7 +1310,7 @@ def audit_registrations(store: Store, now: float, tips: dict[str, str], tip_sour
 
 def expire_registrations(store: Store, branches: Sequence[str], by: str, now: float,
                          only: Callable[[Registration], bool] | None = None) -> list[str]:
-    """Sets ``state = "expired"`` on each named active or pending record, recording who and when (#492).
+    """Sets ``state = "expired"`` on each named active or pending record, recording who and when (SEC-492).
 
     Read and written inside the store's compare-and-swap; with ``only``, a
     registration is expired only if it still qualifies there. Returns the
@@ -1334,6 +1348,9 @@ def _describe(row: dict) -> str:
     if row.get("kept_binding_sha") and not row["reviewed_sha"]:
         reviewed += (f"; kept binding {row['kept_binding_sha'][:12]} by {row['kept_binding_by']} (dropped at "
                      f"{row['kept_binding_at']}): only it lands until a new review while review is not required")
+        if row.get("kept_binding_failed_separation_by"):
+            reviewed += (f"; it failed the separation check (by {row['kept_binding_failed_separation_by']}), so it "
+                         "binds nothing: it only narrows what lands")
     stale = f"; STALE: {', '.join(row['stale'])}" if row["stale"] else ""
     if row.get("state") == "pending":
         return f"{row['branch']}: pending: bound, not registered; {tip}; {reviewed}{stale}"

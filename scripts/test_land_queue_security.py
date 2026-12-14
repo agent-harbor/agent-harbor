@@ -1532,6 +1532,68 @@ class RegisterUnboundTests(SecurityHarness):
         self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
         self.assertEqual(self.record().kept_binding_sha, "c" * 40)
 
+    def test_a_guard_that_failed_separation_never_binds_a_later_registration(self) -> None:
+        """SEC-492: a self-review kept as a guard binds nothing, also after another session re-registers.
+
+        The sequence of the regression: the session reviews its own tip, registers it with --allow-unbound (the
+        failing review becomes the kept guard), then another session registers the branch without --allow-unbound.
+        """
+
+        _, tip = self.pushed()
+        hand = lq.Registration(repo=self.manager_store.repo, branch="cdef", session="", state="pending",
+                               reviewed_sha=tip, reviewed_by=self.SESSION, reviewed_at=lq._iso(time.time()),
+                               review_expires=lq._iso(time.time() + 3600))
+        self.manager_store.put_registration(hand, "a self-review written by hand")
+        self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_failed_separation_by),
+                         (None, tip, self.SESSION), "kept as a guard, marked as failing the separation check")
+        other = "host-other:other@mgr2"
+        code, _, err = self.register_cli("--takeover", session=other)
+        self.assertEqual(code, 1, "another session may not register the self-reviewed tip as bound")
+        self.assertIn("is bound by no review", err)
+        self.assertEqual(self.record().session, self.SESSION, "refused: nothing written")
+        # An older copy writes that re-registration without refusing it: the queue still lands nothing.
+        reg = self.record()
+        reg.session, reg.registered_at, reg.registered_as = other, lq._iso(time.time()), None
+        reg.registered_unbound_by = reg.registered_unbound_at = reg.registered_unbound_tip = None
+        self.manager_store.put_registration(reg, "re-registered by another session (old copy)")
+        q = self.make_queue("all", require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base, "the self-reviewed tip does not land under all")
+        self.assertEqual(q.state["waiting_for_review"], {"cdef": tip})
+        self.assertIn("failed the separation check", self.cli("registrations"))
+        # Control: the same record with the guard by a real reviewer lands.
+        reg = self.record()
+        reg.kept_binding_by, reg.kept_binding_failed_separation_by = self.REVIEWER, None
+        self.manager_store.put_registration(reg, "the guard by a real reviewer")
+        q = self.make_queue("control", require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip])
+
+    def test_a_failing_review_goes_and_an_older_kept_guard_keeps_guarding(self) -> None:
+        """A self-review over an older guard by a real reviewer is dropped; the older guard stays, unmarked."""
+
+        _, tip = self.pushed()
+        older, now = "d" * 40, time.time()
+        hand = lq.Registration(repo=self.manager_store.repo, branch="cdef", session="", state="pending",
+                               reviewed_sha=tip, reviewed_by=self.SESSION, reviewed_at=lq._iso(now),
+                               review_expires=lq._iso(now + 3600), kept_binding_sha=older,
+                               kept_binding_by=self.REVIEWER, kept_binding_at=lq._iso(now - 60))
+        self.manager_store.put_registration(hand, "a self-review over an older guard")
+        code, _, err = self.register_cli()
+        self.assertEqual(code, 1)
+        self.assertIn(f"its binding is by {self.SESSION}, who would be its session", err)
+        self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_by,
+                          reg.kept_binding_failed_separation_by), (None, older, self.REVIEWER, None),
+                         "the failing review goes; the older guard keeps guarding")
+        q = self.make_queue(require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base, "only the older guard's sha may land")
+        self.assertEqual(q.state["waiting_for_review"], {"cdef": tip})
+
     def handed_over_to_the_reviewer(self, *extra: str) -> tuple[str, str]:
         """P6: X bound by REVIEWER and registered; Y pushed; re-registered naming the reviewer, --allow-unbound."""
 
