@@ -1146,12 +1146,68 @@ fn grpc_messages(mut body: &[u8]) -> Vec<Vec<u8>> {
 /// - `GetConversation`: no message, trailers `grpc-status: 5`
 ///   (`NOT_FOUND`) with a `grpc-message`;
 /// - any call carrying the placeholder bearer: `grpc-status: 16`
-///   (`UNAUTHENTICATED`), as Google answers the placeholder.
+///   (`UNAUTHENTICATED`), as Google answers the placeholder;
+/// - the bidirectional methods (`StreamVoice`, `StreamAudioTranscription`,
+///   `BidiGenerateContent`), full duplex ([`AicodeSim::answer_bidi`]): the
+///   answer to the first message is sent before the request stream ends,
+///   and each call is recorded as a [`BidiCall`].
 struct AicodeSim {
     addr: SocketAddr,
     ca_pem: String,
     calls: Arc<std::sync::Mutex<Vec<GrpcCall>>>,
+    bidi: Arc<std::sync::Mutex<Vec<BidiCall>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// The bidirectional methods of agy 1.5.18 on `aicode.googleapis.com`.
+const BIDI_METHODS: [&str; 3] = [
+    "StreamVoice",
+    "StreamAudioTranscription",
+    "BidiGenerateContent",
+];
+
+/// One bidirectional call the simulated `aicode.googleapis.com` served.
+#[derive(Debug, Clone)]
+struct BidiCall {
+    path: String,
+    authorization: String,
+    te: String,
+    /// The request messages received, unframed.
+    messages: Vec<Vec<u8>>,
+    /// The request stream was still open when the first message arrived:
+    /// the proxy forwarded it before the agent ended its request.
+    first_message_while_open: bool,
+    /// How the request stream ended after the first answer: `"end"` (its
+    /// end of stream after the second message), `"reset"`, or `"eof"` (an
+    /// end of stream with no second message).
+    ended: &'static str,
+}
+
+/// The next gRPC message of `body`, unframed, reading DATA frames (and
+/// releasing their flow-control capacity) into `buf` until one is whole;
+/// `None` at the end of the stream.
+async fn next_grpc_message(
+    body: &mut h2::RecvStream,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, h2::Error> {
+    loop {
+        if buf.len() >= 5 {
+            let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+            if buf.len() >= 5 + len {
+                let message = buf[5..5 + len].to_vec();
+                buf.drain(..5 + len);
+                return Ok(Some(message));
+            }
+        }
+        match body.data().await {
+            Some(chunk) => {
+                let chunk = chunk?;
+                let _ = body.flow_control().release_capacity(chunk.len());
+                buf.extend_from_slice(&chunk);
+            }
+            None => return Ok(None),
+        }
+    }
 }
 
 impl Drop for AicodeSim {
@@ -1184,11 +1240,14 @@ impl AicodeSim {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind aicode sim");
         let addr = listener.local_addr().expect("aicode sim addr");
         let calls: Arc<std::sync::Mutex<Vec<GrpcCall>>> = Arc::default();
+        let bidi: Arc<std::sync::Mutex<Vec<BidiCall>>> = Arc::default();
         let recorded = calls.clone();
+        let recorded_bidi = bidi.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let recorded = recorded.clone();
+                let recorded_bidi = recorded_bidi.clone();
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(stream).await else {
                         return;
@@ -1198,8 +1257,14 @@ impl AicodeSim {
                     };
                     while let Some(Ok((request, respond))) = connection.accept().await {
                         let recorded = recorded.clone();
+                        let recorded_bidi = recorded_bidi.clone();
                         tokio::spawn(async move {
-                            let _ = Self::answer(request, respond, recorded).await;
+                            let method = request.uri().path().rsplit('/').next().unwrap_or("");
+                            if BIDI_METHODS.contains(&method) {
+                                let _ = Self::answer_bidi(request, respond, recorded_bidi).await;
+                            } else {
+                                let _ = Self::answer(request, respond, recorded).await;
+                            }
                         });
                     }
                 });
@@ -1209,8 +1274,85 @@ impl AicodeSim {
             addr,
             ca_pem: ca.cert_pem,
             calls,
+            bidi,
             task,
         }
+    }
+
+    /// A bidirectional call, full duplex as Google's voice methods are: read
+    /// the first message, answer it (`<method>:reply-1`) with the request
+    /// stream still open, then read on. A second message is answered by
+    /// `<method>:reply-2` and, once the request stream ends, the trailers
+    /// `grpc-status: 0`, `grpc-message` and a custom `x-sim-trailer`. The
+    /// call is recorded when its request stream has ended or been reset.
+    async fn answer_bidi(
+        request: http::Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        recorded: Arc<std::sync::Mutex<Vec<BidiCall>>>,
+    ) -> Result<(), h2::Error> {
+        let (parts, mut body) = request.into_parts();
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let path = parts.uri.path().to_string();
+        let method = path.rsplit('/').next().unwrap_or_default().to_string();
+        let mut buf = Vec::new();
+        let mut messages: Vec<Vec<u8>> =
+            next_grpc_message(&mut body, &mut buf).await?.into_iter().collect();
+        let first_message_while_open = !messages.is_empty() && !body.is_end_stream();
+        let mut call = BidiCall {
+            path,
+            authorization: header("authorization"),
+            te: header("te"),
+            messages: Vec::new(),
+            first_message_while_open,
+            ended: "eof",
+        };
+        let head = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("head");
+        let mut stream = respond.send_response(head, false)?;
+        if call.authorization.contains(PLACEHOLDER) {
+            call.messages = messages;
+            recorded.lock().expect("bidi calls").push(call);
+            let mut map = http::HeaderMap::new();
+            map.insert("grpc-status", "16".parse().expect("status"));
+            return stream.send_trailers(map);
+        }
+        stream.send_data(grpc_frame(format!("{method}:reply-1").as_bytes()), false)?;
+        let second = next_grpc_message(&mut body, &mut buf).await;
+        call.ended = match second {
+            Ok(Some(message)) => {
+                messages.push(message);
+                // The request stream must end after the second message.
+                match next_grpc_message(&mut body, &mut buf).await {
+                    Ok(None) => "end",
+                    Ok(Some(_)) => "more",
+                    Err(_) => "reset",
+                }
+            }
+            Ok(None) => "eof",
+            Err(_) => "reset",
+        };
+        call.messages = messages;
+        let ended = call.ended;
+        recorded.lock().expect("bidi calls").push(call);
+        if ended != "end" {
+            return Ok(());
+        }
+        stream.send_data(grpc_frame(format!("{method}:reply-2").as_bytes()), false)?;
+        let mut map = http::HeaderMap::new();
+        map.insert("grpc-status", "0".parse().expect("status"));
+        map.insert("grpc-message", "voice ok".parse().expect("message"));
+        map.insert("x-sim-trailer", "bidi-ok".parse().expect("trailer"));
+        stream.send_trailers(map)
     }
 
     async fn answer(
@@ -1286,6 +1428,24 @@ impl AicodeSim {
 
     fn calls(&self) -> Vec<GrpcCall> {
         self.calls.lock().expect("calls").clone()
+    }
+
+    fn bidi_calls(&self) -> Vec<BidiCall> {
+        self.bidi.lock().expect("bidi calls").clone()
+    }
+
+    /// The bidirectional calls, once `count` have been recorded (a call is
+    /// recorded when its request stream ends, which can follow the answer
+    /// the device read), or what was recorded by [`STEP_TIMEOUT`].
+    async fn bidi_calls_when(&self, count: usize) -> Vec<BidiCall> {
+        let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+        loop {
+            let calls = self.bidi_calls();
+            if calls.len() >= count || tokio::time::Instant::now() >= deadline {
+                return calls;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -1648,6 +1808,339 @@ async fn e2e_remote_proxy_aicode_grpc_http2_injection() {
     assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
 }
 
+/// How long the device waits for the answer to its first message while its
+/// request stream is still open. A proxy that forwards a request only once
+/// its body has ended never answers, so this bounds that failure.
+const BIDI_FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Open a bidirectional gRPC call as agy's Go client does (`POST`,
+/// `application/grpc`, `te: trailers`, the placeholder bearer) and send
+/// `first` WITHOUT ending the request stream: the call stays open for the
+/// messages the device sends after reading answers.
+async fn open_bidi_call(
+    send: &mut h2::client::SendRequest<bytes::Bytes>,
+    path: &str,
+    first: &[u8],
+) -> (h2::client::ResponseFuture, h2::SendStream<bytes::Bytes>) {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("https://{AICODE_HOST}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .header("grpc-accept-encoding", "identity")
+        .body(())
+        .expect("request");
+    let ready = timeout(STEP_TIMEOUT, send.clone().ready())
+        .await
+        .expect("h2 ready timed out")
+        .expect("h2 ready");
+    *send = ready;
+    let (response, mut body) = send.send_request(request, false).expect("send request head");
+    body.send_data(grpc_frame(first), false).expect("send the first message");
+    (response, body)
+}
+
+/// The status and whole body of the answer to a call whose request stream
+/// is still open (a refusal, which the proxy sends on the request head).
+async fn answer_while_open(response: h2::client::ResponseFuture) -> (u16, Vec<u8>) {
+    let answer = timeout(BIDI_FIRST_REPLY_TIMEOUT, response)
+        .await
+        .expect("the answer arrives while the request is open")
+        .expect("answer head");
+    let status = answer.status().as_u16();
+    let mut body = answer.into_body();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = timeout(STEP_TIMEOUT, body.data()).await.expect("answer body") {
+        bytes.extend_from_slice(&chunk.expect("answer data"));
+    }
+    (status, bytes)
+}
+
+/// What a full-duplex call returned to the device.
+#[derive(Debug, Default)]
+struct FullDuplex {
+    status: u16,
+    /// The answer to the first message, read while the device's request
+    /// stream was still open; `None` when none came within
+    /// [`BIDI_FIRST_REPLY_TIMEOUT`].
+    reply_while_open: Option<Vec<u8>>,
+    /// The messages that came after the device ended its request stream.
+    replies_after_close: Vec<Vec<u8>>,
+    trailers: http::HeaderMap,
+}
+
+impl FullDuplex {
+    fn trailer(&self, name: &str) -> &str {
+        self.trailers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    }
+}
+
+/// A full-duplex call: send `first` with the request stream open, read the
+/// answer to it, only then send `second` and end the request stream, and
+/// read the rest of the answer and its trailers.
+async fn full_duplex_call(
+    send: &mut h2::client::SendRequest<bytes::Bytes>,
+    path: &str,
+    first: &[u8],
+    second: &[u8],
+) -> FullDuplex {
+    let (response, mut request) = open_bidi_call(send, path, first).await;
+    let mut answer = FullDuplex::default();
+    let Ok(Ok(response)) = timeout(BIDI_FIRST_REPLY_TIMEOUT, response).await else {
+        return answer;
+    };
+    answer.status = response.status().as_u16();
+    let mut body = response.into_body();
+    let mut buf = Vec::new();
+    let Ok(Ok(Some(reply))) = timeout(
+        BIDI_FIRST_REPLY_TIMEOUT,
+        next_grpc_message(&mut body, &mut buf),
+    )
+    .await
+    else {
+        return answer;
+    };
+    answer.reply_while_open = Some(reply);
+    request.send_data(grpc_frame(second), true).expect("send the second message");
+    while let Some(reply) = timeout(STEP_TIMEOUT, next_grpc_message(&mut body, &mut buf))
+        .await
+        .expect("reply timed out")
+        .expect("reply")
+    {
+        answer.replies_after_close.push(reply);
+    }
+    if let Some(trailers) = timeout(STEP_TIMEOUT, body.trailers())
+        .await
+        .expect("trailers timed out")
+        .expect("response trailers")
+    {
+        answer.trailers = trailers;
+    }
+    answer
+}
+
+/// RLP-AREQ9, M3: agy's bidirectional voice and live-input calls through the
+/// real device relay and the real `serve-remote`, full duplex. The device
+/// sends its first message without ending the request stream and receives
+/// the answer to it while the stream is still open (a proxy that held the
+/// request until its end would never answer); only then does it send the
+/// second message and end the stream, and the second answer and the
+/// trailers (`grpc-status`, `grpc-message`, a custom trailer) reach it
+/// intact. Upstream receives the login's real access token, `te: trailers`
+/// and both messages, the first while the request was open. A device's
+/// reset of an open call resets the upstream call. A minting method is
+/// still refused `403` on its request head, with its stream open, before
+/// anything is forwarded, and a session on another agent's account is
+/// refused the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_aicode_grpc_bidirectional_streaming() {
+    use llm_api_proxy::remote::relay::{DeviceRelay, RelayCredential, RelayTarget};
+    let mut log = TestLog::new("e2e_remote_proxy_aicode_grpc_bidirectional_streaming");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let aicode = AicodeSim::start().await;
+    let login = sim.new_login(Style::Google);
+    let setup = aicode_setup(
+        work.path(),
+        &sim,
+        &aicode,
+        with_fake_client(login.agy_stored_token()),
+    )
+    .await;
+    let proxy = setup.start(&mut log, "aicode-bidi").await;
+    let ca_pem = setup.ca_pem();
+    let mut device = Device::new();
+    let opened = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;
+    log.check(
+        opened.status == 201,
+        format!(
+            "capture session for the agy account: {}",
+            opened.body_text()
+        ),
+    );
+    let url = ah_config_types::llm_proxy::LlmProxyUrl::parse(&format!(
+        "https://{PUBLIC_NAME}:{}",
+        proxy.addr().port()
+    ))
+    .expect("proxy URL");
+    let relay = DeviceRelay::bind(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        RelayTarget {
+            url,
+            ca_pem: ca_pem.clone(),
+            credential: RelayCredential::new(capture_session_id(&opened), VALID_TOKEN.to_string())
+                .expect("credential"),
+            dial: None,
+        },
+        &[TOKEN_HOST, IDENTITY_HOST],
+    )
+    .await
+    .expect("bind the device relay");
+    let relay_addr = relay.local_addr().expect("relay address");
+    let _relay = relay.spawn().expect("serve the device relay");
+    let mut send = aicode_h2_through_relay(relay_addr, &ca_pem).await;
+
+    // Full duplex: StreamVoice.
+    let voice = full_duplex_call(
+        &mut send,
+        &format!("{JETSKI}/StreamVoice"),
+        b"voice:frame-1",
+        b"voice:frame-2",
+    )
+    .await;
+    log.line(format!("StreamVoice: {voice:?}"));
+    log.check(
+        voice.status == 200
+            && voice.reply_while_open.as_deref() == Some(&b"StreamVoice:reply-1"[..]),
+        "the answer to the first message reaches the device while its request stream is open",
+    );
+    log.check(
+        voice.replies_after_close == vec![b"StreamVoice:reply-2".to_vec()],
+        "the answer to the second message reaches the device after it ended its request",
+    );
+    log.check(
+        voice.trailer("grpc-status") == "0"
+            && voice.trailer("grpc-message") == "voice ok"
+            && voice.trailer("x-sim-trailer") == "bidi-ok",
+        format!("the call's trailers reach the device: {:?}", voice.trailers),
+    );
+
+    // Full duplex: PredictionService/BidiGenerateContent, on the same
+    // connection.
+    let live = full_duplex_call(
+        &mut send,
+        "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent",
+        b"live:frame-1",
+        b"live:frame-2",
+    )
+    .await;
+    log.line(format!("BidiGenerateContent: {live:?}"));
+    log.check(
+        live.reply_while_open.as_deref() == Some(&b"BidiGenerateContent:reply-1"[..])
+            && live.replies_after_close == vec![b"BidiGenerateContent:reply-2".to_vec()]
+            && live.trailer("grpc-status") == "0",
+        "BidiGenerateContent is served full duplex",
+    );
+
+    // The device resets an open call: the upstream call is reset too, not
+    // left open nor ended as if the request were whole.
+    let (response, mut request) = open_bidi_call(
+        &mut send,
+        &format!("{JETSKI}/StreamAudioTranscription"),
+        b"audio:frame-1",
+    )
+    .await;
+    let response = timeout(BIDI_FIRST_REPLY_TIMEOUT, response).await.ok().and_then(Result::ok);
+    log.check(
+        response.as_ref().is_some_and(|response| response.status() == 200),
+        "StreamAudioTranscription is answered while its request stream is open",
+    );
+    if let Some(response) = response {
+        let mut body = response.into_body();
+        let mut buf = Vec::new();
+        let reply = timeout(
+            BIDI_FIRST_REPLY_TIMEOUT,
+            next_grpc_message(&mut body, &mut buf),
+        )
+        .await;
+        log.check(
+            matches!(&reply, Ok(Ok(Some(reply))) if reply == b"StreamAudioTranscription:reply-1"),
+            format!("the transcription's first answer reaches the device: {reply:?}"),
+        );
+    }
+    request.send_reset(h2::Reason::CANCEL);
+
+    // What upstream received: three bidirectional calls, each with the
+    // login's real token and `te: trailers`, each first message forwarded
+    // while its request was open.
+    let calls = aicode.bidi_calls_when(3).await;
+    log.line(format!("bidirectional calls upstream: {calls:?}"));
+    log.check(
+        calls.len() == 3,
+        format!("three bidirectional calls reached aicode: {}", calls.len()),
+    );
+    let issued = sim.issued_tokens();
+    log.check(
+        calls.iter().all(|call| {
+            call.authorization.strip_prefix("Bearer ").is_some_and(|token| {
+                token == login.access_token || issued.iter().any(|t| t == token)
+            }) && !call.authorization.contains(PLACEHOLDER)
+        }),
+        "every bidirectional call carried the agy login's real access token",
+    );
+    log.check(
+        calls.iter().all(|call| call.te == "trailers" && call.first_message_while_open),
+        "te: trailers reached the upstream and every first message was forwarded before the \
+         device ended its request",
+    );
+    let by_path = |method: &str| calls.iter().find(|call| call.path.ends_with(method));
+    log.check(
+        by_path("/StreamVoice").is_some_and(|call| {
+            call.messages == vec![b"voice:frame-1".to_vec(), b"voice:frame-2".to_vec()]
+                && call.ended == "end"
+        }),
+        "StreamVoice's two messages and its end of stream reached the upstream",
+    );
+    log.check(
+        by_path("/BidiGenerateContent").is_some_and(|call| {
+            call.messages == vec![b"live:frame-1".to_vec(), b"live:frame-2".to_vec()]
+                && call.ended == "end"
+        }),
+        "BidiGenerateContent's two messages and its end of stream reached the upstream",
+    );
+    log.check(
+        by_path("/StreamAudioTranscription").is_some_and(|call| {
+            call.messages == vec![b"audio:frame-1".to_vec()] && call.ended == "reset"
+        }),
+        "the device's reset of StreamAudioTranscription reset the upstream call",
+    );
+
+    // Negative control: a minting method is refused on its request head,
+    // with its request stream still open, and is not forwarded.
+    let (response, _request) = open_bidi_call(
+        &mut send,
+        &format!("{JETSKI}/GeneratePluginAccessToken"),
+        b"plugin",
+    )
+    .await;
+    let (status, refusal) = answer_while_open(response).await;
+    log.check(
+        status == 403 && String::from_utf8_lossy(&refusal).contains("remote_proxy_path_refused"),
+        format!(
+            "a minting method is refused: {status} {}",
+            String::from_utf8_lossy(&refusal)
+        ),
+    );
+    log.check(
+        aicode.calls().is_empty() && aicode.bidi_calls().len() == 3,
+        "the refused call reached no upstream",
+    );
+
+    // Negative control: a session on another agent's account is not served
+    // the host.
+    let claude = proxy.session_auth_for(&ca_pem, "claude").await;
+    let other = connect_answer(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{AICODE_HOST}:443"),
+        &claude,
+    )
+    .await;
+    log.check(
+        other.status == 403 && error_code(&other) == "remote_proxy_host_not_served_by_account",
+        format!(
+            "a Claude session is refused aicode: {} {}",
+            other.status,
+            other.body_text()
+        ),
+    );
+    assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+}
+
 /// RLP-AREQ9 and the per-host CA rule (Q26): a CA from before
 /// `aicode.googleapis.com` joined the intercepted set keeps serving agy's
 /// Cloud Code requests, refuses a `CONNECT` to aicode with
@@ -1852,7 +2345,24 @@ async fn an_agy_login_without_the_aicode_scope_is_refused_aicode_with_the_fix() 
             && message.contains("ah credentials import agy"),
         format!("the refusal names the scope, the account and the fix: {message}"),
     );
-    log.check(aicode.calls().is_empty(), "nothing reached aicode");
+    // The voice methods are refused the same way, on the request head of a
+    // call whose request stream is still open (M3).
+    let (response, _voice) = open_bidi_call(
+        &mut send,
+        &format!("{JETSKI}/StreamVoice"),
+        b"voice:frame-1",
+    )
+    .await;
+    let (status, voice) = answer_while_open(response).await;
+    let voice: serde_json::Value = serde_json::from_slice(&voice).unwrap_or_default();
+    log.check(
+        status == 403 && voice["error"] == "remote_proxy_google_login_scope_missing",
+        format!("a voice call without the scope is refused: {status} {voice}"),
+    );
+    log.check(
+        aicode.calls().is_empty() && aicode.bidi_calls().is_empty(),
+        "nothing reached aicode",
+    );
     log.check(
         proxy.output().contains("remote_proxy_google_login_scope_missing"),
         "the proxy log names the missing scope at the refresh",

@@ -230,12 +230,29 @@ The production-grade path is transparent capture:
    ([gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md);
    RLP-AREQ9 in `specs/Remote-LLM-Proxy.md`). Every other `TE` stays
    hop-by-hop. A gRPC request's DATA frames are streamed upstream as they
-   arrive, so a bidirectional-streaming call works (RLP-AREQ9, operator
-   2026-12-15). Planned: M3 of
-   `milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org`; until it
-   lands, the HTTP/2 path forwards a request once its body has ended, which
-   serves unary and server-streaming calls only
-   (`issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org`).
+   arrive, so a client-streaming or bidirectional call works (RLP-AREQ9,
+   operator 2026-12-15): a gRPC request is one whose `content-type` is
+   `application/grpc`, alone or with a `+<format>` suffix or parameters
+   (gRPC-Web is not one). Every check on the request head (the route, the
+   path allowlist, the collection rule, the headers' rewrite and its
+   refusals, a missing scope among them) runs before the upstream stream
+   opens; then each DATA frame is forwarded as it arrives and its HTTP/2
+   flow-control capacity released once it is queued for the upstream, the
+   upstream answer's head, DATA frames and trailers reach the agent while
+   the request still streams, the agent's end of stream ends the upstream
+   request, and its reset resets the upstream stream (an exchange that ends
+   first never presents the upstream with a whole request). Three kinds of
+   request are still read whole first, because a stage needs the whole
+   body: an inference request (secret shielding, the notes and the
+   bootstrap, prefix normalization, the Manager feed, usage and the spend
+   gate), a request the remote proxy's allowlist decides by its body (Amp's
+   `/api/internal`), and every request to an auth host the remote proxy
+   answers itself. A streamed request is sent once: a `401`, `403` or `429`
+   answer to it is passed on (its status still observed, a `401` counting
+   against the login's health), never replayed on another account; the
+   request reaches the traffic capture and the plaintext recorder without
+   its body, and its exchange counts the bytes forwarded. Request trailers,
+   which gRPC clients do not send, are not forwarded.
    A request body that carries a `Content-Encoding`
    ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)) is
    read decoded: `gzip`, `deflate`, `br`, `zstd`
@@ -1862,7 +1879,12 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       files, triggers, plugins, permission grants); the `ManagementService`
       reads `FetchConfig`, `FetchLicenses`, `GetUserInfo` and
       `GetUserSettings`; `PredictionService/GenerateContent`,
-      `/StreamGenerateContent` and `/FetchQuotaStatus`.
+      `/StreamGenerateContent` and `/FetchQuotaStatus`; agy's bidirectional
+      voice and live-input methods (operator 2026-12-15: "I don't see a good
+      reason to break agy's voice features"),
+      `JetskiRemoteAgentProxyService/StreamVoice`,
+      `/StreamAudioTranscription` and `PredictionService/BidiGenerateContent`,
+      served full duplex (MITM step 4).
     - Refused: the Remote Agents methods that mint, store or delete
       credentials (`GeneratePluginAccessToken`, `SaveUserCredential`,
       `DeleteUserCredential`, `RenewTriggerCredentials`,
@@ -1871,14 +1893,6 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `ManagementService/UpdateUserSettings`), `DeleteAllUserData`,
       `PredictionService/ClaimBankedQuotaReset` (spends a banked quota
       reset), and every other service and path.
-    - Allowed, agy's voice RPCs (bidirectional streaming; operator
-      2026-12-15): `JetskiRemoteAgentProxyService/StreamVoice`,
-      `/StreamAudioTranscription` and `PredictionService/BidiGenerateContent`.
-      Planned (M3 of
-      `milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org`): until
-      the HTTP/2 path streams request bodies they are refused with
-      `remote_proxy_path_refused` (`403`) instead of hanging
-      (`issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org`).
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):

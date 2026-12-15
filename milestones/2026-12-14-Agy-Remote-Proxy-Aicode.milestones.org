@@ -25,7 +25,7 @@
    |-----------+--------------------------------+-----------+------------|
    | M1 host allowlist, CA, injection, path policy | arch:agy-remote-proxy-aicode@agy-cloud-mgr | ~/ah/agy-remote-proxy-aicode | none |
    | M2 H2/gRPC end-to-end verification, scope diagnostics, docs & issue closure | arch:agy-remote-proxy-aicode@agy-cloud-mgr | ~/ah/agy-remote-proxy-aicode | M1 |
-   | M3 bidirectional HTTP/2 gRPC request streaming, agy voice RPCs | TBD@agy-cloud-mgr | TBD | M2 |
+   | M3 bidirectional HTTP/2 gRPC request streaming, agy voice RPCs | nixos-ci-bare-002:agy-proxy-bidi-grpc@agy-cloud-mgr | ~/campaigns/agy-proxy-bidi-grpc | M2 |
 
 * Milestones
 
@@ -52,7 +52,7 @@
       negative_control: No other agent routes aicode.googleapis.com, and it is not session-scoped
     - test_name: aicode_remote_agent_paths_are_allowed_and_the_rest_refused
       file: crates/llm-api-proxy/src/remote/path_policy.rs
-      description: path_policy admits POST JetskiRemoteAgentProxyService/* and the read and inference methods of ManagementService and PredictionService on aicode.googleapis.com, and refuses the minting, credential-storing, account-settings, account-deletion, quota-reset and bidirectional methods, other services, nested paths and GET
+      description: path_policy admits POST JetskiRemoteAgentProxyService/* and the read and inference methods of ManagementService and PredictionService on aicode.googleapis.com, and refuses the minting, credential-storing, account-settings, account-deletion and quota-reset methods, other services, nested paths and GET; from M3 it admits the bidirectional StreamVoice, StreamAudioTranscription and BidiGenerateContent
       status: passing
       vacuity_guard: Asserts has_policy(aicode.googleapis.com) and that each listed allowed path passes before checking refusals
       negative_control: GET of an allowed path, another service and a Cloud Code path on the aicode host are refused
@@ -97,7 +97,7 @@
       negative_control: Cloud Code on the same pre-rotation CA is served (200)
     - test_name: an_agy_login_without_the_aicode_scope_is_refused_aicode_with_the_fix
       file: crates/llm-api-proxy/tests/remote_google_login.rs
-      description: an agy login whose refresh answer lacks https://www.googleapis.com/auth/aicode keeps serving Cloud Code and is refused on aicode with 403 remote_proxy_google_login_scope_missing naming the scope, the account and ah credentials import agy, before forwarding; a re-imported login with the scope is served
+      description: an agy login whose refresh answer lacks https://www.googleapis.com/auth/aicode keeps serving Cloud Code and is refused on aicode with 403 remote_proxy_google_login_scope_missing naming the scope, the account and ah credentials import agy, before forwarding; a re-imported login with the scope is served; from M3, a StreamVoice call opened with its request stream still open is refused the same way on its request head
       status: passing
       negative_control: A login whose refresh answer grants the scope is served the same call (grpc-status 0)
     - test_name: just test-rust-package-focused llm-api-proxy -E '(binary_id(=llm-api-proxy) & (test(path_policy) | test(te_trailers) | test(injection::tests) | test(ca::tests) | test(mitm::tests))) | binary_id(=llm-api-proxy::remote_google_login)'
@@ -154,8 +154,8 @@
        cloud project without =401=, and =agy --remote-control= lists
        instances; then remove any =agy= entry from =[llm-proxy] direct-agents=.
 
-    Not served until M3: agy's bidirectional voice RPCs
-    (=issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org=).
+    agy's bidirectional voice RPCs are served from M3 on (no extra rollout
+    step beyond deploying a build that contains it).
 
 ** M3: Bidirectional HTTP/2 gRPC request streaming and agy voice RPCs
    :PROPERTIES:
@@ -165,13 +165,38 @@
    :END:
 
 *** Deliverables
-    - [ ] Stream HTTP/2 request DATA frames upstream as they arrive in =crates/llm-api-proxy/src/mitm.rs= (=handle_h2_request=) for gRPC requests, so a full-duplex bidirectional call neither buffers its whole body nor hangs, with h2 flow-control capacity released as frames are forwarded and response trailers forwarded as in M2.
-    - [ ] Admit =JetskiRemoteAgentProxyService/StreamVoice=, =/StreamAudioTranscription= and =PredictionService/BidiGenerateContent= on =aicode.googleapis.com= in =crates/llm-api-proxy/src/remote/path_policy.rs= (remove the =TODO(M3)= refusals).
-    - [ ] Add a hermetic full-duplex bidirectional gRPC end-to-end test in =crates/llm-api-proxy/tests/remote_google_login.rs=: the server's reply 1 reaches the client before the client ends its request stream, then client message 2 is answered by reply 2 and the trailers, with a vacuity guard, a negative control and a falsifying mutation.
-    - [ ] Update =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=), =specs/LLM-Request-Capture.md= and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to verified, and close =issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org=.
+    - [X] Stream HTTP/2 request DATA frames upstream as they arrive in =crates/llm-api-proxy/src/mitm.rs= (=handle_h2_request=) for gRPC requests, so a full-duplex bidirectional call neither buffers its whole body nor hangs, with h2 flow-control capacity released as frames are forwarded and response trailers forwarded as in M2.
+    - [X] Admit =JetskiRemoteAgentProxyService/StreamVoice=, =/StreamAudioTranscription= and =PredictionService/BidiGenerateContent= on =aicode.googleapis.com= in =crates/llm-api-proxy/src/remote/path_policy.rs= (remove the =TODO(M3)= refusals).
+    - [X] Add a hermetic full-duplex bidirectional gRPC end-to-end test in =crates/llm-api-proxy/tests/remote_google_login.rs=: the server's reply 1 reaches the client before the client ends its request stream, then client message 2 is answered by reply 2 and the trailers, with a vacuity guard, a negative control and a falsifying mutation.
+    - [X] Update =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=), =specs/LLM-Request-Capture.md= and =specs/3rd-Party-Agents/AntiGravity-Cloud.md= to verified, and close =issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org=.
 
 *** Verification
     - test_name: e2e_remote_proxy_aicode_grpc_bidirectional_streaming
       file: crates/llm-api-proxy/tests/remote_google_login.rs
-      description: a bidirectional gRPC call to aicode.googleapis.com through the device relay and serve-remote receives reply 1 before the client ends its request stream, then reply 2 and the trailers after message 2
-      status: pending
+      description: hermetic end to end through the real DeviceRelay and serve-remote over HTTP/2 (ALPN h2, placeholder agy-google login) to a simulated aicode.googleapis.com; StreamVoice and BidiGenerateContent each send message 1 with the request stream open and receive reply 1 before ending it, then message 2 is answered by reply 2 and the trailers (grpc-status 0, grpc-message, a custom trailer); upstream receives the login's real access token, te trailers, both messages and message 1 while the request was open; a device reset of an open StreamAudioTranscription resets the upstream call
+      status: passing
+      vacuity_guard: Asserts exactly three bidirectional calls reached the simulator, that each recorded first_message_while_open, and the exact messages and end of each (end, end, reset), not merely that the calls succeeded
+      negative_control: GeneratePluginAccessToken opened as a bidirectional call is refused 403 remote_proxy_path_refused on its request head while its stream is open and reaches no upstream; a Claude session's CONNECT to aicode is refused remote_proxy_host_not_served_by_account
+      falsifying_mutation: Forcing streams_body to false in handle_h2_request (mitm.rs; every gRPC body read whole first) turns the test red at "the answer to the first message reaches the device while its request stream is open" after the 10 s bound (run 2026-12-15 on nixos-ci-bare-002)
+    - test_name: only_amp_internal_is_decided_by_its_body
+      file: crates/llm-api-proxy/src/remote/path_policy.rs
+      description: rpc_reads_body is true only for Amp's /api/internal, so the remote proxy never streams a request its allowlist decides by the body
+      status: passing
+      negative_control: aicode's StreamVoice and another Amp path are not body-decided
+    - test_name: just test-rust-package-focused llm-api-proxy -E '(binary_id(=llm-api-proxy) & (test(path_policy) | test(te_trailers) | test(injection::tests) | test(ca::tests) | test(mitm::tests))) | binary_id(=llm-api-proxy::remote_google_login)'
+      description: the touched llm-api-proxy unit suites and the Google-login integration tests (139 tests) pass; the llm-api-proxy package suite passes; clippy and prek pass on the changed files
+      status: passing
+
+*** Spec Changes
+    - spec: specs/Remote-LLM-Proxy.md
+      sections: RLP-AREQ9
+      summary: Status: unary, server-streaming and bidirectional gRPC implemented and verified (M1-M3); agy's voice RPCs are served full duplex, minting methods and a missing aicode scope still refused on the request head.
+      approval: within the approved RLP-AREQ9 (operator 2026-12-15); status update
+    - spec: specs/LLM-Request-Capture.md
+      sections: MITM step 4; Remote proxy service (Path allowlist, aicode.googleapis.com)
+      summary: Which requests stream (application/grpc[+fmt][;params], not gRPC-Web) and which are still read whole (inference requests, Amp's body-decided /api/internal, auth hosts the proxy answers); head checks run before the upstream opens; flow-control release, reset propagation, no clean end for a cut request; a streamed request is sent once (a 401/403/429 is passed on, not replayed on another account, its status still observed); traffic capture and plaintext recorder get it without its body; request trailers are not forwarded. The three voice methods move to Allowed.
+      approval: amendment reported to agy-cloud-mgr for operator review (implementation detail within RLP-AREQ9)
+    - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
+      sections: Through the Remote LLM Proxy (RLP-AREQ9), item 6
+      summary: Voice is served full duplex.
+      approval: editorial

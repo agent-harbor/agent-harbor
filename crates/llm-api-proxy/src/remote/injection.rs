@@ -4812,6 +4812,20 @@ impl UpstreamRequestHooks for ConnectionInjection {
         }
     }
 
+    /// RLP-AREQ9: a gRPC request is streamed unless its path is one the
+    /// allowlist decides by the body ([`super::path_policy::rpc_reads_body`]).
+    /// Nothing else this connection does before forwarding reads the body:
+    /// the cursor exchange and the identity rule ([`Self::answer_locally`])
+    /// decide by method, path and headers; switch adoption
+    /// ([`Self::observe_agent_request`]) ignores a request whose body it
+    /// cannot fingerprint, and the in-flight context hold keeps only JSON
+    /// bodies. A streamed request is not replayed on a `401`, `403` or `429`
+    /// ([`Self::replays_on`]): its answer is passed on, and its status still
+    /// observed.
+    fn streams_request_body(&self, origin_host: &str, _method: &str, path: &str) -> bool {
+        !super::path_policy::rpc_reads_body(origin_host, path)
+    }
+
     /// Decision Q42: a request outside its host's allowlist
     /// ([`super::path_policy`]) is refused before any credential is looked
     /// up. The identity host keeps its own, stricter rule

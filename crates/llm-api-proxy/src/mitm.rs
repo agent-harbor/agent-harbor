@@ -2131,6 +2131,20 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         None
     }
 
+    /// Whether a gRPC request to `origin_host`'s `path` may be forwarded
+    /// with its body streamed upstream as it arrives (RLP-AREQ9, a
+    /// bidirectional call reads answers before it ends its request stream),
+    /// instead of read whole first. A streamed request reaches
+    /// [`UpstreamRequestHooks::observe_agent_request`] and
+    /// [`UpstreamRequestHooks::answer_locally`] with an empty body, and is
+    /// sent once: its answer cannot be replayed
+    /// ([`UpstreamRequestHooks::replay_decision`]). So hooks answer `true`
+    /// only for requests they decide on without the body. `false` (the
+    /// default) reads every body whole.
+    fn streams_request_body(&self, _origin_host: &str, _method: &str, _path: &str) -> bool {
+        false
+    }
+
     /// Answer a request without sending anything upstream: `Some(answer)` is
     /// written to the agent as the response and nothing is forwarded; `None`
     /// forwards the request as usual. Called once the whole request body has
@@ -4390,7 +4404,7 @@ async fn handle_h2_request(
     mut respond: h2::server::SendResponse<Bytes>,
     context: MitmProxyContext,
 ) -> Result<()> {
-    let (parts, mut body_stream) = request.into_parts();
+    let (parts, body_stream) = request.into_parts();
     let method = parts.method.to_string();
     let target = parts.uri.path_and_query().map(|path| path.as_str()).unwrap_or("/");
     let authority = parts
@@ -4444,23 +4458,28 @@ async fn handle_h2_request(
         return Ok(());
     }
 
-    let mut request_body = Vec::new();
-    while let Some(chunk) = body_stream.data().await {
-        let chunk = chunk.context("read h2 request body")?;
-        if request_body.len() + chunk.len() > MAX_BODY_BYTES {
-            bail!("HTTP body exceeds {} bytes", MAX_BODY_BYTES);
-        }
-        request_body.extend_from_slice(&chunk);
-        // h2 leaves flow control to the application: received DATA consumes
-        // the stream and connection windows and WINDOW_UPDATEs go out only
-        // for explicitly released capacity (RFC 9113 §6.9). Without this
-        // release the peer stalls after the 64 KiB initial window, so any
-        // request body larger than that hangs forever with both sides idle.
-        body_stream
-            .flow_control()
-            .release_capacity(chunk.len())
-            .context("release h2 flow-control window")?;
-    }
+    // RLP-AREQ9: a gRPC call's request body is streamed upstream as it
+    // arrives, so a client-streaming or bidirectional call (agy's voice
+    // methods) is served full duplex instead of waiting for a request stream
+    // that ends only after the answers it reads. Only where no stage needs
+    // the whole body: inference requests (secret shielding, the Manager feed,
+    // prefix normalization, the notes and the bootstrap, usage and the
+    // spend gate read it) and the requests the connection's hooks decide by
+    // their body ([`UpstreamRequestHooks::streams_request_body`]) are read
+    // whole, as every other request is. Every check above, on the request
+    // head, has run, and the headers are rewritten (credential injection,
+    // its refusals) below before anything is sent upstream.
+    let streams_body = !inference_endpoint
+        && is_grpc_request(&request_headers)
+        && context.upstream_hooks.as_ref().is_none_or(|hooks| {
+            hooks.streams_request_body(&origin_host, &method, upstream_url.path())
+        });
+    let (request_body, mut streamed_body) = if streams_body {
+        (Vec::new(), Some(body_stream))
+    } else {
+        let mut body_stream = body_stream;
+        (read_h2_request_body(&mut body_stream).await?, None)
+    };
     if let Some(holder) = &context.context_holder {
         holder.hold_in_flight(ah_context_channel::LOCAL_SESSION_KEY, &request_body);
     }
@@ -4654,18 +4673,40 @@ async fn handle_h2_request(
     // Session-Analytics M0 agent-wait-time capture (see the HTTP/1.1 path).
     let request_started_at_ns = now_unix_nanos();
     let request_started = std::time::Instant::now();
-    let (sent, overload) = send_upstream_absorbing_overload(
-        &context,
-        &origin_host,
-        &method,
-        &upstream_url,
-        &request_headers,
-        &request_body,
-        first_headers,
-        "forward upstream h2 request",
-        inference_endpoint && is_responses_inference_request(&method, target),
-    )
-    .await?;
+    // A streamed body's pump runs until the exchange ends (it is aborted
+    // when `request_pump` drops), so the request and the answer flow at
+    // once.
+    let mut request_pump = None;
+    let (sent, overload) = match streamed_body.take() {
+        Some(body) => {
+            let (sent, pump) = send_upstream_streaming(
+                &context,
+                &origin_host,
+                &method,
+                &upstream_url,
+                body,
+                first_headers,
+                "forward upstream h2 streamed request",
+            )
+            .await?;
+            request_pump = Some(pump);
+            (sent, MitmOverloadOutcome::default())
+        }
+        None => {
+            send_upstream_absorbing_overload(
+                &context,
+                &origin_host,
+                &method,
+                &upstream_url,
+                &request_headers,
+                &request_body,
+                first_headers,
+                "forward upstream h2 request",
+                inference_endpoint && is_responses_inference_request(&method, target),
+            )
+            .await?
+        }
+    };
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
@@ -4742,7 +4783,9 @@ async fn handle_h2_request(
         method,
         path: target.to_string(),
         status: status.as_u16(),
-        request_body_bytes: request_body.len(),
+        request_body_bytes: request_pump
+            .as_ref()
+            .map_or(request_body.len(), StreamedRequestBody::forwarded_bytes),
         response_body_bytes,
         timing: RequestTiming {
             request_started_at_ns,
@@ -4856,6 +4899,202 @@ async fn handle_h2_request(
     }
 
     Ok(())
+}
+
+/// Read an HTTP/2 request body whole, up to [`MAX_BODY_BYTES`].
+async fn read_h2_request_body(body_stream: &mut h2::RecvStream) -> Result<Vec<u8>> {
+    let mut request_body = Vec::new();
+    while let Some(chunk) = body_stream.data().await {
+        let chunk = chunk.context("read h2 request body")?;
+        if request_body.len() + chunk.len() > MAX_BODY_BYTES {
+            bail!("HTTP body exceeds {} bytes", MAX_BODY_BYTES);
+        }
+        request_body.extend_from_slice(&chunk);
+        // h2 leaves flow control to the application: received DATA consumes
+        // the stream and connection windows and WINDOW_UPDATEs go out only
+        // for explicitly released capacity (RFC 9113 §6.9). Without this
+        // release the peer stalls after the 64 KiB initial window, so any
+        // request body larger than that hangs forever with both sides idle.
+        body_stream
+            .flow_control()
+            .release_capacity(chunk.len())
+            .context("release h2 flow-control window")?;
+    }
+    Ok(request_body)
+}
+
+/// Whether a request is a gRPC call: its `content-type` is
+/// `application/grpc`, alone or with a `+<format>` suffix or parameters
+/// (<https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md>,
+/// "Content-Type"). gRPC-Web (`application/grpc-web…`) is another
+/// protocol and is not one.
+fn is_grpc_request(headers: &[(String, String)]) -> bool {
+    header_value(headers, "content-type").is_some_and(|value| {
+        let value = value.trim().to_ascii_lowercase();
+        value
+            .strip_prefix("application/grpc")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('+') || rest.starts_with(';'))
+    })
+}
+
+/// DATA frames of a streamed request held between the agent and the
+/// upstream request: a few, so the agent's flow-control window, released as
+/// frames enter this queue, is what holds a fast sender back.
+const STREAMED_REQUEST_QUEUE_FRAMES: usize = 4;
+
+/// The pump of a request body streamed upstream as it arrives (RLP-AREQ9):
+/// a task reading the agent's HTTP/2 request stream into the upstream
+/// request's body. The pump is aborted when this is dropped, at the end of
+/// the exchange.
+struct StreamedRequestBody {
+    pump: tokio::task::JoinHandle<()>,
+    forwarded: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StreamedRequestBody {
+    /// Start pumping `recv` into the returned upstream body. Each DATA frame
+    /// is forwarded as it arrives, and its flow-control capacity released
+    /// once it is queued for the upstream (RFC 9113 §6.9), so the agent can
+    /// send the next one. The agent's end of stream ends the upstream body;
+    /// its reset, or a failed read, fails the upstream body, which resets
+    /// the upstream stream. The pump stops when the upstream request no
+    /// longer reads the body (its stream ended or was reset). Request
+    /// trailers, which gRPC clients do not send (a call's request ends with
+    /// its last DATA frame), are not forwarded: the upstream body ends
+    /// without them.
+    fn start(mut recv: h2::RecvStream) -> (Self, reqwest::Body) {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(STREAMED_REQUEST_QUEUE_FRAMES);
+        let forwarded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = forwarded.clone();
+        // Set when the agent's request stream ended and every frame was
+        // queued. A pump aborted before (the exchange ended first) drops its
+        // sender all the same; the upstream body then fails rather than
+        // ending, so a cut request never reaches the upstream as a whole one.
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ended_by_agent = ended.clone();
+        let pump = tokio::spawn(async move {
+            loop {
+                // `RecvStream::data` is cancel safe: a frame not taken stays
+                // in the stream's buffer.
+                let next = tokio::select! {
+                    next = recv.data() => next,
+                    () = tx.closed() => return,
+                };
+                match next {
+                    Some(Ok(chunk)) => {
+                        let len = chunk.len();
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            return;
+                        }
+                        counted.fetch_add(len, std::sync::atomic::Ordering::SeqCst);
+                        if let Err(error) = recv.flow_control().release_capacity(len) {
+                            tracing::debug!(%error, "release a streamed h2 request's window");
+                            let _ = tx.send(Err(std::io::Error::other(error))).await;
+                            return;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        let _ = tx.send(Err(std::io::Error::other(error))).await;
+                        return;
+                    }
+                    None => break,
+                }
+            }
+            match recv.trailers().await {
+                Ok(None) => {}
+                Ok(Some(trailers)) => tracing::debug!(
+                    count = trailers.len(),
+                    "a streamed h2 request's trailers are not forwarded"
+                ),
+                Err(error) => {
+                    let _ = tx.send(Err(std::io::Error::other(error))).await;
+                }
+            }
+            ended_by_agent.store(true, std::sync::atomic::Ordering::SeqCst);
+            // `tx` drops here: the upstream body ends.
+        });
+        let mut failed = false;
+        let body = reqwest::Body::wrap_stream(futures::stream::poll_fn(move |cx| {
+            match rx.poll_recv(cx) {
+                std::task::Poll::Ready(None)
+                    if !failed && !ended.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    failed = true;
+                    std::task::Poll::Ready(Some(Err(std::io::Error::other(
+                        "the agent's request stream was cut before its end",
+                    ))))
+                }
+                polled => polled,
+            }
+        }));
+        (Self { pump, forwarded }, body)
+    }
+
+    /// The request body bytes forwarded so far.
+    fn forwarded_bytes(&self) -> usize {
+        self.forwarded.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for StreamedRequestBody {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
+}
+
+/// Send a request whose body is streamed from the agent's `body` as it
+/// arrives (see [`StreamedRequestBody`]) upstream with the headers `first`
+/// (already rewritten), once. The answer is returned when its head arrives,
+/// while the body may still be streaming. It cannot be replayed (the body
+/// is gone): its status is observed as final, as a WebSocket upgrade's is,
+/// and it is passed on.
+async fn send_upstream_streaming(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    method: &str,
+    upstream_url: &reqwest::Url,
+    body: h2::RecvStream,
+    first: (RewrittenHeaders, Option<u64>),
+    what: &'static str,
+) -> Result<(UpstreamSend, StreamedRequestBody)> {
+    let ((forwarded_headers, active_credential), credential_generation) = first;
+    let builder = upstream_request_builder(
+        &context.http_client,
+        method,
+        upstream_url.clone(),
+        forwarded_headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+        context.credential_broker.as_ref(),
+    )?;
+    let (pump, upstream_body) = StreamedRequestBody::start(body);
+    let response = builder.body(upstream_body).send().await.context(what)?;
+    let status = response.status().as_u16();
+    observe_upstream_status(
+        context,
+        origin_host,
+        status,
+        UpstreamAttempt {
+            credential_generation,
+            detour: None,
+            replayable: false,
+        },
+    )
+    .await;
+    if let Some(hooks) = &context.upstream_hooks {
+        let answer_headers: Vec<(String, String)> = header_pairs(response.headers())
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        hooks.observe_upstream_response(origin_host, status, &answer_headers, None);
+    }
+    Ok((
+        UpstreamSend::Response {
+            response,
+            forwarded_headers,
+            active_credential,
+            detour: None,
+        },
+        pump,
+    ))
 }
 
 /// Tee one intercepted request body into the consolidated

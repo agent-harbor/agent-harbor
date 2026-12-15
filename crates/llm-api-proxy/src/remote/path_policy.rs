@@ -353,8 +353,10 @@ const CLOUD_CODE_DENIED: &[Rule] = &[
 /// - `PredictionService`: inference (`GenerateContent`, the server-streaming
 ///   `StreamGenerateContent`) and the quota read (`FetchQuotaStatus`); not
 ///   `ClaimBankedQuotaReset`, which spends one of the account's banked
-///   quota resets, nor, until M3, the bidirectional `BidiGenerateContent`
-///   (see [`AICODE_DENIED`] on client streaming).
+///   quota resets, and the bidirectional `BidiGenerateContent` (agy's live
+///   input), which the MITM forwards full duplex: a gRPC request's DATA
+///   frames are streamed upstream as they arrive (`crate::mitm`,
+///   `handle_h2_request`).
 const AICODE: &[Rule] = &[
     rule(
         POST,
@@ -388,8 +390,10 @@ const AICODE: &[Rule] = &[
         POST,
         "/google.gca.aicode.v1main.PredictionService/FetchQuotaStatus",
     ),
-    // TODO(M3): `PredictionService/BidiGenerateContent` (bidirectional), see
-    // [`AICODE_DENIED`].
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent",
+    ),
 ];
 
 /// The `JetskiRemoteAgentProxyService` methods refused although the service
@@ -402,27 +406,13 @@ const AICODE: &[Rule] = &[
 /// (`DeleteAllUserData`). A credential minted or stored through the device
 /// would defeat the rule that devices hold only placeholders.
 ///
-/// Also refused, for now: the two bidirectional voice methods,
-/// `StreamVoice` and `StreamAudioTranscription`. The MITM's HTTP/2 path
-/// forwards a request once its body has ended, which a unary or
-/// server-streaming gRPC call does after its one message, but a
-/// bidirectional call never does before it has read responses: admitted, it
-/// would hang. RLP-AREQ9 requires them served (operator, 2026-12-15).
-// TODO(M3): admit StreamVoice, StreamAudioTranscription and
-// PredictionService/BidiGenerateContent once handle_h2_request streams
-// request DATA frames upstream
-// (issues/2026-12-15-the-mitm-http2-path-cannot-forward-a-bidirectional-grpc-call.org).
+/// The service's two bidirectional voice methods, `StreamVoice` and
+/// `StreamAudioTranscription`, are not refused: the MITM streams a gRPC
+/// request's DATA frames upstream as they arrive, so a call that reads
+/// answers before it ends its request stream is served full duplex
+/// (RLP-AREQ9; operator, 2026-12-15: "I don't see a good reason to break
+/// agy's voice features").
 const AICODE_DENIED: &[Rule] = &[
-    // TODO(M3): admit once the HTTP/2 path streams request bodies.
-    rule(
-        POST,
-        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamVoice",
-    ),
-    // TODO(M3): admit once the HTTP/2 path streams request bodies.
-    rule(
-        POST,
-        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamAudioTranscription",
-    ),
     rule(
         POST,
         "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/GeneratePluginAccessToken",
@@ -1054,6 +1044,16 @@ pub fn has_policy(host: &str) -> bool {
     POLICIES.iter().any(|policy| policy.host == host)
 }
 
+/// Whether [`rpc_allowed`] decides a request to `host`'s `path` by its body
+/// (Amp's `/api/internal`). Such a request is read whole before it is
+/// decided and forwarded, never streamed upstream as it arrives: the MITM
+/// streams a gRPC request's body only where this is `false`
+/// (`crate::mitm`, `handle_h2_request`; RLP-AREQ9).
+pub fn rpc_reads_body(host: &str, path: &str) -> bool {
+    crate::mitm::normalize_host(host) == ah_domain_types::REMOTE_PROXY_AMP_HOST
+        && path == "/api/internal"
+}
+
 /// For a request whose path [`is_allowed`], whether the operation it names
 /// in its query or body is allowed too: on Amp's `POST /api/internal`, the
 /// method named first in the query (`?getUserInfo`, `?getUserInfo&...`),
@@ -1065,9 +1065,7 @@ pub fn has_policy(host: &str) -> bool {
 /// wins) or names a non-string method is refused. Every other request names
 /// no operation beyond its path: `true`.
 pub fn rpc_allowed(host: &str, path: &str, query: Option<&str>, body: &[u8]) -> bool {
-    if crate::mitm::normalize_host(host) != ah_domain_types::REMOTE_PROXY_AMP_HOST
-        || path != "/api/internal"
-    {
+    if !rpc_reads_body(host, path) {
         return true;
     }
     let allowed = |name: &str| AMP_INTERNAL_METHODS.contains(&name);
@@ -1381,6 +1379,11 @@ mod tests {
             "/google.gca.aicode.v1main.PredictionService/GenerateContent",
             "/google.gca.aicode.v1main.PredictionService/StreamGenerateContent",
             "/google.gca.aicode.v1main.PredictionService/FetchQuotaStatus",
+            // agy's bidirectional voice and live-input methods (RLP-AREQ9,
+            // M3): the MITM streams their request bodies full duplex.
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamVoice",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamAudioTranscription",
+            "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent",
         ] {
             assert!(is_allowed(HOST, "POST", path), "POST {path}");
             assert!(!is_allowed(HOST, "GET", path), "GET {path}");
@@ -1391,9 +1394,13 @@ mod tests {
             "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/GeneratePluginAccessToken",
             "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteAllUserData",
             "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StartLocalPluginSignIn",
-            // Client streaming, which the HTTP/2 path cannot forward.
-            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamVoice",
-            "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SaveUserCredential",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteUserCredential",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/RenewTriggerCredentials",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/CompleteLocalPluginSignIn",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SetUserAccountSettings",
+            // A voice method's name under another service is not admitted.
+            "/google.gca.aicode.v1main.ManagementService/StreamVoice",
             // Another service, a nested path, the bare service, a Cloud Code
             // method on the wrong host.
             "/google.gca.aicode.v1main.OtherService/Anything",
@@ -1628,6 +1635,21 @@ mod tests {
         ] {
             assert!(!is_allowed(host, method, &path), "{method} {host}{path}");
         }
+    }
+
+    /// Only Amp's `/api/internal` is decided by its body, so only it must be
+    /// read whole before it is forwarded; a gRPC call to aicode (agy's voice
+    /// methods included) may be streamed.
+    #[test]
+    fn only_amp_internal_is_decided_by_its_body() {
+        assert!(rpc_reads_body("ampcode.com", "/api/internal"));
+        assert!(rpc_reads_body("AmpCode.com.", "/api/internal"));
+        assert!(!rpc_reads_body("ampcode.com", "/api/other"));
+        assert!(!rpc_reads_body("aicode.googleapis.com", "/api/internal"));
+        assert!(!rpc_reads_body(
+            "aicode.googleapis.com",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamVoice"
+        ));
     }
 
     #[test]
