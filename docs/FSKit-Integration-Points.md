@@ -340,7 +340,7 @@ FsProviderArg::AgentHarborFsFskit => {
 - `specs/CLI.md` - Add `agentharborfs-fskit` to `--fs-snapshots` values
 - `specs/AgentHarborFS/AgentHarborFS.md` - Add FSKit overview
 - `specs/Repository-Layout.md` - Document FSKit components
-- `milestones/AgentHarborFS/AgentHarborFS.status.md` - Update with FSKit progress
+- [FSKit Transport Integration plan](../milestones/AgentHarborFS/FSKit-Transport-Integration.plan.org) - Update with FSKit progress
 
 ## Build and Configuration
 

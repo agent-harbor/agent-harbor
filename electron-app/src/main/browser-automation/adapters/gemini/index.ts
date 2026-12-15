@@ -29,7 +29,8 @@
  * - Gems for custom personas
  * - URL structure: /app for main, /app/{id} for conversations
  *
- * @see Gemini.status.md for the full design specification and milestones
+ * @see ../docs/Gemini.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import type { Frame } from 'playwright';

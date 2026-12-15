@@ -1809,8 +1809,13 @@ impl SandboxRunArgs {
         #[allow(unused_variables)]
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
+        // Only the Linux sandbox mounts a private `/tmp` and resolves its size
+        // against the host; elsewhere the setting is only logged, as set.
+        #[cfg(target_os = "linux")]
         #[allow(unused_variables)]
         let tmpfs_size = resolved_tmpfs_size(&effective_config)?;
+        #[cfg(not(target_os = "linux"))]
+        let tmpfs_size = effective_config.tmpfs_size.clone().unwrap_or_default();
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -5764,6 +5769,8 @@ fn launch_resources(
 /// # Errors
 ///
 /// The settings were not resolved for this host (no `tmpfs-size`).
+// Its callers, the test among them, are all Linux-only.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
     resources
         .tmpfs_size

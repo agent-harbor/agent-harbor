@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Develop comprehensive integration tests for the LLM API Proxy using ACP-driven scenarios with real third-party agents, starting with OpenCode. Tests operate at the Rust level by directly instantiating ACP client types, reading scenarios via ah-scenario-format, and verifying that received ACP events match scenario prescriptions. Terminal/filesystem commands are executed using existing code from the ACP client module.
-  :related_specs: [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:../specs/3rd-Party-Agents/OpenCode.md][OpenCode.md]], [[file:First.Release.status.md][First.Release.status.md (R21)]]
+  :related_specs: [[file:../specs/Scenario-Format.md][Scenario-Format.md]], [[file:../specs/3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:../specs/3rd-Party-Agents/OpenCode.md][OpenCode.md]], [[file:../docs/archive/milestone-status/First.Release.md][First.Release.status.md (R21)]]
   :END:
 
   This initiative extends the work specified in R21 of First.Release.status.md by introducing

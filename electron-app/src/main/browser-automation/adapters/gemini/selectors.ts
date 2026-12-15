@@ -14,7 +14,8 @@
  * - Google Workspace integration (Gmail, Drive, Calendar, Docs)
  * - Google Account authentication instead of service-specific auth
  *
- * @see Gemini.status.md for the full selector specification
+ * @see ../docs/Gemini.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import { selector } from '../selector.js';

@@ -2894,6 +2894,20 @@
       description: The harness fails loudly if a mocked executor, a mocked task manager, or a stubbed enrollment channel is wired into the acceptance path
       status: passing
 
+** LEGACY-M26: Multi OS Testing legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Multi-OS-Testing.md][Multi OS Testing historical record]].
+
+*** Deliverables
+    - [ ] Retain M4.6 real VM execution, M5 cross-platform VM simulation and M9 observability/REST verification. Existing VM fleet, executor enrollment and the CLI fleet plans retain their newer state.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
 
   - [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]] §2.4 (automatic

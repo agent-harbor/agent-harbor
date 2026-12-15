@@ -33,6 +33,7 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod fleet_balance;
+pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fleet_servers;
 pub mod inbox_cursors;

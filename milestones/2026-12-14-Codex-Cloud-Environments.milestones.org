@@ -1,0 +1,41 @@
+#+TITLE: Codex Cloud Environment Management Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Identify the Codex Cloud interface for creating, editing, and publishing a reusable environment. Use a test workspace for verification.
+  :last_updated: 2026-12-14
+  :current_milestone: CODEX-M1
+  :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Deliver the Codex Cloud environment management required by CODEX-AREQ1 and CODEX-AREQ2.
+  :related_specs: [[file:../specs/Browser-Automation/Codex.md::### Authoritative requirements][Codex automation requirements]]
+  :END:
+
+** Executor table
+   | Milestone | Executor   | Workspace | Depends on |
+   |-----------+------------+-----------+------------|
+   | CODEX-M1  | Unassigned |           |            |
+
+* Milestones
+
+** CODEX-M1: Automate reusable environment creation and editing
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
+    - [ ] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
+    - [ ] Run both verification scenarios against Codex Cloud using a test environment.
+
+*** Verification
+    - test_name: codex_cloud_creates_and_uses_a_published_environment
+      description: Create and publish an environment through Agent Harbor with a test setting. Launch a Codex Cloud session using that environment and verify the setting inside the session.
+      status: pending
+    - test_name: codex_cloud_republishes_changes_to_an_existing_environment
+      description: Start with a published environment that has two test settings. Edit one setting and republish through Agent Harbor. Launch a new Codex Cloud session using that environment and verify both values.
+      status: pending

@@ -694,6 +694,12 @@ test-nixos-hub-pg-backup-restore:
 test-hub-database-modules-nix:
     system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
 
+# The always-on listener's read-back (finding 138) on GNOME and Plasma 6
+# (Wayland) in NixOS VMs, against the packaged ah-background and its
+# read-back candidate build. Not built by any workflow.
+test-nixos-voice-read-back-desktop:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-voice-read-back-desktop-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -2994,7 +3000,7 @@ browser-real-sites *args:
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
 # Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
-# See milestones/Cloud-Automation.status.md for details.
+# See milestones/2026-11-19-Cloud-Sessions.milestones.org for details.
 test-live-framework:
     cd electron-app && yarn test --project=unit --grep "Live Test Framework"
 
@@ -4922,7 +4928,8 @@ webui-test-storybook *args: webui-build-libs
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
 specs/WebUI-PRD.md
-milestones/WebUI.status.md
+milestones/WebUI-E2E-Testing.plan.org
+docs/archive/milestone-status/WebUI.md
 specs/REST-Service.md
 specs/REST-Service.status.md
 specs/Configuration.md
@@ -4960,7 +4967,8 @@ repomix-agent-questions *args:
 # Create repomix bundle of Multi-OS fleet specs and related status/plans
 REPOMIX_MULTI_OS_FLEET_PATTERNS := replace("""
 specs/Multi-OS-Testing.md
-milestones/Multi-OS-Testing.status.md
+milestones/Fleet-Connect.milestones.org
+docs/archive/milestone-status/Multi-OS-Testing.md
 specs/FS-Snapshots/FS-Snapshots-Overview.md
 specs/Agent-Time-Travel.md
 specs/Lima-VM-Images.md
@@ -5738,6 +5746,11 @@ test-darwin-devshell-eval:
 # ordinary one passes.
 test-webui-csr-assets-contract:
     @bash "{{root-dir}}/tests/webui-csr-assets-contract"
+
+# The service worker's notes bundle (webui/app/sw-notes.config.ts) compiles its
+# `t` tags: built through Vite with and without the l10n plugin.
+test-webui-sw-notes-bundle:
+    @node "{{root-dir}}/tests/webui-sw-notes-bundle.test.mjs"
 
 # notify must not resolve with macos_kqueue for macOS: ah-agents names
 # notify::FsEventWatcher, which kqueue removes (checked from Linux).
@@ -6716,7 +6729,8 @@ test-fskit-basic-mount:
 REPOMIX_TUI_PATTERNS := replace("""
 specs/AGENTS.md
 specs/TUI-PRD.md
-milestones/TUI.status.md
+milestones/2026-12-09-TUI-Round4-Design.milestones.org
+docs/archive/milestone-status/TUI.md
 specs/TUI-Testing-Architecture.md
 specs/REST-Service.md
 specs/REST-Service.status.md
@@ -6793,7 +6807,8 @@ crates/agentharborfs-e2e-tests/**
 REPOMIX_CLOUD_AUTOMATION_PATTERNS := replace("""
 specs/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Browser-Automation/**
-milestones/Cloud-Automation.status.md
+milestones/2026-11-19-Cloud-Sessions.milestones.org
+docs/archive/milestone-status/Cloud-Automation.md
 """, "\n", ",")
 
 # AgentHarborFS specs-only include patterns as a multiline string
@@ -6856,7 +6871,8 @@ REPOMIX_COMPUTER_USE_PATTERNS := replace("""
 specs/Computer-Use/**
 specs/Browser-Automation/**
 specs/Agent-Browsers/Agent-Browser-Profiles.md
-milestones/Cloud-Automation.status.md
+milestones/2026-11-19-Cloud-Sessions.milestones.org
+docs/archive/milestone-status/Cloud-Automation.md
 specs/Milestone-Files.md
 specs/Executor-Enrollment.md
 specs/Multi-OS-Testing.md
@@ -7295,7 +7311,8 @@ launch-browser-profile profile *args:
 
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
-milestones/R9.status.md
+milestones/Command-Output-Capture.milestones.org
+docs/archive/milestone-status/R9.md
 specs/R9.md
 crates/ah-command-trace-shim/**
 crates/ah-command-trace-client/**
@@ -10170,6 +10187,10 @@ computer-use-wpf-fixture-build:
 # Smoke test: verify the Appium Mac2 driver is Nix-pinned and loads without network access
 computer-use-macos-appium-mac2:
     tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh
+
+# Smoke test (SEC-828, runs on Linux): the WebDriverAgentMac Origin/Host patch applies to the pinned Mac2 driver sources
+computer-use-mac2-wda-sec828-patch:
+    tests/computer-use/smoke_mac2_wda_sec828_patch_applies_to_pinned_sources.sh
 
 # Smoke test: verify Xcode tooling works in the dev shell while cargo keeps the Nix-pinned SDK
 computer-use-macos-xcode-toolchain:

@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Complete the AcpAgentSession unified implementation so both access point and TUI use a single ACP client implementation
-  :related_specs: [[file:../specs/Session-Events.md][Session-Events.md]], [[file:ACP.client.status.md][ACP.client.status.md]]
+  :related_specs: [[file:../specs/Session-Events.md][Session-Events.md]], [[file:../docs/archive/milestone-status/ACP.client.md][ACP.client.status.md]]
   :END:
 
   This status file tracks implementation gaps identified during the refactoring of ACP
@@ -34,7 +34,7 @@
   | AcpAgentSession | acp_session.rs | ~1,424 | Single-session client with pull/push event modes |
   | TUI Client | acp_client.rs | ~1,164 | TuiAcpSession-based client for TUI |
 
-  *Current state:* The ACP unification is complete (see ~milestones/ACP-Unification.status.md~).
+  *Current state:* The ACP unification is complete (see ~docs/archive/milestone-status/ACP-Unification.md~).
   All three integration paths (Access Point, ACP Pool/Session, TUI Session) now share robust
   common infrastructure (~UnifiedSessionEntry~, ~MessageRoutingContext~, ~AgentInit~,
   ~MessageRewriter~, ~TerminalExecutor~, ~terminal_interceptor~). TUI client uses ~TuiAcpSession~
@@ -543,6 +543,22 @@
       file: crates/ah-agents/src/pending_request.rs
       status: passing
 
+** LEGACY-M2: ACP client legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/ACP.client.md][ACP client historical record]].
+
+*** Deliverables
+    - [ ] Verify loadSession advertisement, history replay, live streaming and scenario matching; the source explicitly corrects these tests to unimplemented.
+    - [ ] Resolve unverified stdio resilience, terminal streaming/resource controls and permission-policy/recorder parity from the legacy Outstanding Tasks section. ACP Sandbox Integration Gaps owns the terminal sandbox implementation and snapshot work.
+    - [ ] Verify third-party interoperability where the current ACP test matrix leaves a gap. Keep legacy M1 recorder smoke results as evidence.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * Code Duplication Summary
 
   | Location | Type | Lines | Status |
@@ -557,7 +573,7 @@
 
 * References
   - [[file:../specs/Session-Events.md][Session-Events.md]] - Main architecture document for unified event model
-  - [[file:ACP.client.status.md][ACP.client.status.md]] - ACP client implementation status
+  - [[file:../docs/archive/milestone-status/ACP.client.md][ACP.client.status.md]] - ACP client implementation status
   - [[file:../specs/Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - TUI requirements
   - crates/ah-agents/README.md - ah-agents crate documentation
   - crates/ah-acp-bridge/src/lib.rs - Event translation utilities

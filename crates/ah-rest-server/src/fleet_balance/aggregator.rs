@@ -100,6 +100,8 @@ async fn run(
     interval: std::time::Duration,
 ) {
     let mut models: BTreeMap<String, BalanceModel> = BTreeMap::new();
+    // When each organization's history was last maintained.
+    let mut maintained: BTreeMap<String, chrono::DateTime<Utc>> = BTreeMap::new();
     // The loop samples before its first wait, so the first tick is an
     // interval away (`interval`'s own first tick is immediate, which would
     // sample twice at start-up).
@@ -117,7 +119,15 @@ async fn run(
         tokio::pin!(inbox_changed);
         inbox_changed.as_mut().enable();
 
-        sample_all(&state, &source, &settings, idle, &mut models).await;
+        sample_all(
+            &state,
+            &source,
+            &settings,
+            idle,
+            &mut models,
+            &mut maintained,
+        )
+        .await;
 
         let changed = tokio::select! {
             _ = ticker.tick() => false,
@@ -197,6 +207,7 @@ async fn sample_all(
     settings: &FleetBalanceSettings,
     idle: std::time::Duration,
     models: &mut BTreeMap<String, BalanceModel>,
+    maintained: &mut BTreeMap<String, chrono::DateTime<Utc>>,
 ) {
     let orgs = organizations(state, source, idle).await;
     // An organization no longer sampled forgets its hysteresis.
@@ -219,10 +230,11 @@ async fn sample_all(
         // The only state the sample mutates is the organization's model,
         // which is dropped after a panic, so observing it no further makes
         // `AssertUnwindSafe` sound.
-        let sampled =
-            std::panic::AssertUnwindSafe(sample_one(state, source, settings, &org, model))
-                .catch_unwind()
-                .await;
+        let sampled = std::panic::AssertUnwindSafe(sample_one(
+            state, source, settings, &org, model, maintained,
+        ))
+        .catch_unwind()
+        .await;
         // Sampled (or tried) since it was last asked about: from now on it
         // may be dropped as idle (`FleetBalanceSource::forget_idle`).
         source.mark_sampled(&org);
@@ -252,6 +264,7 @@ async fn sample_one(
     settings: &FleetBalanceSettings,
     org: &str,
     model: &mut BalanceModel,
+    maintained: &mut BTreeMap<String, chrono::DateTime<Utc>>,
 ) {
     let now = Utc::now();
     let inputs = match Box::pin(gather_inputs(state, settings, org, now)).await {
@@ -262,9 +275,53 @@ async fn sample_one(
         }
     };
     match model.snapshot(&inputs, now) {
-        Ok(snapshot) => source.publish(org, snapshot),
+        Ok(snapshot) => {
+            source.publish(org, snapshot.clone());
+            record_history(state, settings, org, &snapshot, maintained).await;
+        }
         Err(error) => {
             tracing::warn!(org_id = %org, %error, "fleet balance: the model refused the sample");
+        }
+    }
+}
+
+/// The balance history of one published snapshot (Balance-Model.md, Balance
+/// history): its samples, and once an hour the maintenance
+/// ([`super::history::maintain`]: `quota_expired`, hour events, rollups,
+/// retention).
+/// A failure is logged: the history never stops the balance.
+async fn record_history(
+    state: &AppState,
+    settings: &FleetBalanceSettings,
+    org: &str,
+    snapshot: &ah_rest_api_contract::fleet_balance::FleetBalanceSnapshot,
+    maintained: &mut BTreeMap<String, chrono::DateTime<Utc>>,
+) {
+    use super::history;
+    let interval = settings.config.sample_interval;
+    if let Err(error) = history::record_snapshot(&state.db, org, snapshot, interval).await {
+        tracing::warn!(org_id = %org, %error, "fleet balance history: the sample was not stored");
+    }
+    let due = maintained
+        .get(org)
+        .is_none_or(|last| snapshot.at - *last >= history::MAINTENANCE_INTERVAL);
+    if due {
+        match history::maintain(
+            &state.db,
+            org,
+            interval,
+            snapshot.at,
+            history::DEFAULT_RETENTION,
+            &settings.burn_priors,
+        )
+        .await
+        {
+            Ok(_) => {
+                maintained.insert(org.to_string(), snapshot.at);
+            }
+            Err(error) => {
+                tracing::warn!(org_id = %org, %error, "fleet balance history: maintenance failed");
+            }
         }
     }
 }
