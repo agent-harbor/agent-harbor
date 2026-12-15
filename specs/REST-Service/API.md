@@ -7082,8 +7082,9 @@ are updated.
     browser's languages. The server stores it as written; the WebUI
     negotiates it against the catalogs it has and copies it into the
     `ah-locale` cookie that server rendering reads. A `PUT` with a value
-    that is neither `auto` nor a well-formed tag (at most 35 characters of
-    letters and digits in `-`-separated parts, the first 2 to 8 letters)
+    that is neither `auto` nor a well-formed tag (at most 35 ASCII letters
+    and digits in `-`-separated parts of 1 to 8 characters, the first 2 to
+    8 letters)
     is refused with `400` and changes nothing.
   - The server stores `motion` and `motion_speed` as opaque strings, as it
     does `theme`, so a value a newer release adds needs no server change:

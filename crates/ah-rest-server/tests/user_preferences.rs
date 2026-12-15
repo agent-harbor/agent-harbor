@@ -296,14 +296,26 @@ async fn locale_preference_is_stored_merged_and_validated() {
     let (status, body) = fixture.put(&json!({"locale": "pt-BR"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(fixture.get().await["locale"], json!("pt-BR"));
-    for good in ["auto", "de", "zh-Hans", "sr-Latn-RS", "en-US-x-test"] {
+    // The longest tag accepted: 35 characters, every part well formed.
+    let longest = format!("en{}-abcde", "-abcdefgh".repeat(3));
+    assert_eq!(longest.len(), 35);
+    for good in [
+        "auto",
+        "de",
+        "zh-Hans",
+        "sr-Latn-RS",
+        "en-US-x-test",
+        &longest,
+    ] {
         let (status, body) = fixture.put(&json!({"locale": good})).await;
         assert_eq!(status, StatusCode::OK, "{good}: {body}");
     }
     let (status, _) = fixture.put(&json!({"locale": "de", "theme": "dark"})).await;
     assert_eq!(status, StatusCode::OK);
 
-    let long = format!("en-{}", "abcdefgh-".repeat(4));
+    // Refused only for its length (38): every part is well formed.
+    let long = format!("en{}", "-abcdefgh".repeat(4));
+    assert_eq!(long.len(), 38);
     for bad in [
         json!({"locale": ""}),
         json!({"locale": "e"}),
@@ -328,4 +340,11 @@ async fn locale_preference_is_stored_merged_and_validated() {
         json!("dark"),
         "unchanged: {preferences}"
     );
+
+    // A PUT without a locale keeps the stored one.
+    let (status, _) = fixture.put(&json!({"theme": "light"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let preferences = fixture.get().await;
+    assert_eq!(preferences["locale"], json!("de"), "kept: {preferences}");
+    assert_eq!(preferences["theme"], json!("light"), "{preferences}");
 }
