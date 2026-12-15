@@ -1,4 +1,4 @@
-# chat.z.ai Adapter Status
+# chat.z.ai Adapter Design
 
 ## Service Information
 
@@ -9,9 +9,9 @@
 - **Authentication**: Email/OAuth (TBD)
 - **Last Updated**: 2026-01-25
 
-## Current Status
+## Historical scope
 
-🚧 **PENDING** - Awaiting user login and service investigation
+> Archived design from 2026-01-25. The [migration inventory](../../../../../../docs/archive/milestone-status/adapters.md#chatzai) links to the active plan. All observations, prerequisites and checklists below describe the original proposal.
 
 ## Overview
 
@@ -410,7 +410,7 @@ npx ts-node scripts/chat-sync.ts sync chatzai --limit 3
 - Detect new conversation threads
 - Support `--incremental` flag in chat-sync.ts
 
-**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -444,7 +444,7 @@ interface ChatZAIAttachment {
 - **Only service with documented limits**: 10 files max, 50 MB per file
 - These limits should be reflected in export validation
 
-**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -466,7 +466,7 @@ interface ChatZAIAttachment {
 - Can slides be downloaded/exported?
 - What file formats are used (PDF, PPTX, HTML)?
 
-**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -496,7 +496,7 @@ X-Thought-Process-Collapsed: false
 - Must detect expanded/collapsed state in UI
 - Similar to DeepSeek's collapsible thinking
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -519,7 +519,7 @@ X-Thought-Process-Collapsed: false
 - Are intermediate steps visible and exportable?
 - What is the structure of the final report?
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -550,7 +550,7 @@ X-Sources: [{"url": "...", "title": "...", "snippet": "..."}]
 - Mode used should be tracked in metadata
 - Citation format needs investigation
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -573,7 +573,7 @@ X-Sources: [{"url": "...", "title": "...", "snippet": "..."}]
 - Are branches created automatically on edit?
 - Is there branch navigation UI?
 
-**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 

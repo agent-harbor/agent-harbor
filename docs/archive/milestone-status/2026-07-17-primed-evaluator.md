@@ -1,5 +1,5 @@
 # Status: Primed Cross-Spec Evaluator for `ah spec refine` (task #55)
-
+> Historical record through 2026-07-17. See the [current disposition](remaining.md).
 **Branch**: platform-spec-bump
 **Foundation commit**: 14b498721 (typed-org findings schema + `--review-only`)
 **Started**: 2026-07-17

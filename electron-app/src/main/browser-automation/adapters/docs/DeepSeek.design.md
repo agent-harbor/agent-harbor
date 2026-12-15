@@ -1,4 +1,4 @@
-# DeepSeek Chat Adapter Status
+# DeepSeek Chat Adapter Design
 
 ## Service Information
 
@@ -9,9 +9,9 @@
 - **Authentication**: Email/OAuth
 - **Last Updated**: 2026-01-25
 
-## Current Status
+## Historical scope
 
-🚧 **PENDING** - Awaiting user login and DOM investigation
+> Archived design from 2026-01-25. The [migration inventory](../../../../../../docs/archive/milestone-status/adapters.md#deepseek) links to the active plan. All observations, prerequisites and checklists below describe the original proposal.
 
 ## Overview
 
@@ -337,7 +337,7 @@ npx ts-node scripts/chat-sync.ts sync deepseek --limit 3
 - Detect new conversation threads
 - Support `--incremental` flag in chat-sync.ts
 
-**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 **DeepSeek-Specific Notes**:
 
@@ -370,7 +370,7 @@ interface DeepSeekAttachment {
 }
 ```
 
-**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -380,7 +380,7 @@ interface DeepSeekAttachment {
 
 Code appears inline in markdown, not in separate artifacts.
 
-**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -412,7 +412,7 @@ X-Thinking-Collapsed: false
 - Must detect expanded/collapsed state in UI
 - Thinking duration is valuable performance metadata
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -442,7 +442,7 @@ X-Sources: [{"url": "...", "title": "...", "snippet": "..."}]
 - May differ from Gemini's numbered citations `[1][2]`
 - Search toggle must be enabled before sending message
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md (search sources bundled with thoughts)
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) (search sources bundled with thoughts)
 
 ---
 
@@ -465,7 +465,7 @@ X-Sources: [{"url": "...", "title": "...", "snippet": "..."}]
 - Are branches created automatically on edit?
 - Is there branch navigation UI?
 
-**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 

@@ -1,9 +1,9 @@
 # Grok Adapter Design Document
 
-## Status: MUST IMPLEMENT
+## Historical scope
 
-This document specifies the xAI Grok adapter implementation. Implementers MUST follow
-this design and complete all milestones with their associated automated tests.
+> Design snapshot at `61cf092f1f`. The [migration inventory](../../../../../../docs/archive/milestone-status/adapters.md#grok) links to the active plan.
+> Treat the code, UI observations and acceptance checklists below as historical evidence.
 
 ## Service Overview
 
@@ -808,7 +808,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Detect new conversation threads
 - Support `--incremental` flag in chat-sync.ts
 
-**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -823,7 +823,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Include attachment metadata (filename, path, type, size, URL) in JSON
 - Handle inline images and document references
 
-**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -831,7 +831,7 @@ The following advanced features extend the Maildir-based chat export system. See
 
 **Applicable**: ❌ No (Grok does not have Canvas or Artifacts features)
 
-**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -847,7 +847,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Map to email headers (X-Reasoning, X-Sources, X-Search-Query)
 - Include search queries and X data context in metadata
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 **Grok-Specific Notes**:
 
@@ -872,7 +872,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Create index.json with conversation tree structure
 - Support multi-level branching
 
-**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -968,8 +968,8 @@ X-Moved-To-Project-At: 2026-01-15T14:30:00Z
 
 ## References
 
-- [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
-- [Grok.status.md](../../../../../../specs/Cloud-Providers/Grok.status.md) - Status tracking
+- [ChatServiceAdapter.design.md](./ChatServiceAdapter.design.md) - Shared interface design
+- [Active work](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) - LEGACY-M10
 - [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Advanced export features
 - [xAI Grok](https://x.ai/grok) - Official Grok page
 - [Grok Model Card](https://data.x.ai/) - Model documentation

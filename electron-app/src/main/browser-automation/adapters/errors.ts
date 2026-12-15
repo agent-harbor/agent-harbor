@@ -6,7 +6,8 @@
  * Provides a structured error class with error codes and factory methods
  * for common error scenarios.
  *
- * @see ChatServiceAdapter.status.md for the full design specification
+ * @see docs/ChatServiceAdapter.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import { ChatFeature, type CapabilityNotice } from './types.js';

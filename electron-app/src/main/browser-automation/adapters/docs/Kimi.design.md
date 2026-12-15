@@ -1,4 +1,4 @@
-# Kimi Chat Adapter Status
+# Kimi Chat Adapter Design
 
 ## Service Information
 
@@ -9,9 +9,9 @@
 - **Authentication**: Phone/WeChat/Email
 - **Last Updated**: 2026-01-25
 
-## Current Status
+## Historical scope
 
-🚧 **PENDING** - Awaiting user login and DOM investigation
+> Archived design from 2026-01-25. The [migration inventory](../../../../../../docs/archive/milestone-status/adapters.md#kimi) links to the active plan. All observations, prerequisites and checklists below describe the original proposal.
 
 ## Overview
 
@@ -423,7 +423,7 @@ npx ts-node scripts/chat-sync.ts sync kimi --limit 3
 - Detect new conversation threads
 - Support `--incremental` flag in chat-sync.ts
 
-**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -459,7 +459,7 @@ interface KimiAttachment {
 - Large documents must be preserved correctly
 - Document analysis results should be captured
 
-**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -482,7 +482,7 @@ interface KimiAttachment {
 - Are they rendered separately from chat messages?
 - Can they be downloaded/exported?
 
-**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -514,7 +514,7 @@ X-Thinking-Style: unified-agent
 - Reasoning may appear inline or in separate section
 - Must detect which model was used (K2 vs K2 Thinking)
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -542,7 +542,7 @@ X-Thinking-Style: unified-agent
 - Long-context support (200k tokens) enables comprehensive research
 - May leverage full web page analysis
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -576,7 +576,7 @@ X-Analysis-Token-Count: 45000
 - Citation format needs investigation
 - May include token count for analyzed content
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -598,7 +598,7 @@ X-Analysis-Token-Count: 45000
 - Are branches created automatically on edit?
 - Is there branch navigation UI?
 
-**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 

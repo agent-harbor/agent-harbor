@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-10
+  :last_updated: 2026-12-15
   :current_milestone: CLD-M6 (live full login) on the critical path to the first real batch; CLD-M8, CLD-M10/M11 and CLD-M13 in parallel
   :manager: @cloud-mgr
   :next_steps: The operator cleared the accounts and the canary exists (2026-12-10): agent-harbor/ah-cloud-canary. Live onboarding of the 28 accounts runs on m1-mini (cloud-accounts@cloud-mgr, ~/ah/cloud-ops). CLD-M6 makes the full-login mint work live and moves the canary's branch deletion to the launch host; CLD-M8 reads sign-in mail from Apple Mail; CLD-M10/M11 read and claim banked resets and drain several accounts at once; CLD-M13/M14 wrap cloud and web sessions as ACP agents. CLD-M7, CLD-M9 and CLD-M12 follow. The earlier live checks of CLD-M1..M5 now run on the cleared accounts.
@@ -617,12 +617,33 @@
 
    Source and original verification evidence: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud automation historical record]].
 
+   The [[file:../docs/archive/milestone-status/adapters.md][adapter inventory]] maps the original IDs to design sections, code and tests.
+   Each group below retains the linked sections' dependencies, test cases,
+   acceptance lists and output schemas. The dated UI measurements are examples.
+   Use the [[file:../specs/CLI/ai-workflow.md][ask contract]] for capability fallback, privacy and final reports.
+   Live checks require separate authorization. A skipped case remains unverified.
+
 *** Deliverables
-    - [ ] The record's current-status banner reports M0/M1, chat adapters and Maildir shipped despite older pending headings. Retain unverified live adapter coverage, synchronization/monitoring and advanced provider behavior. CLD-M13/M14 govern the ACP integration that supersedes per-provider submission and polling for the providers in CLD-AREQ20.
+    - [ ] Retain synchronization, monitoring and live coverage from Cloud Automation. CLD-M13/M14 govern the ACP integration that supersedes per-provider submission and polling for the providers in CLD-AREQ20.
+    - [ ] For all seven designs, cover 0–5 under the [[file:../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.design.md::## Testing Strategy][shared test strategy]]. After M0.L, verify login and expiry, listing before loading, new chat before submission, then response streaming. Preserve each dependency graph and tier condition. For DeepSeek, Kimi and ChatZAI, establish M0.V, restart persistence and DOM findings before relying on selectors. Their export scripts do not provide interactive RPC support.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.design.md::## Implementation Milestones][M-ChatGPT-6–10]]. Verify model change, persistent search toggle, Plus/Pro agent tool events and research plan, citations and finished report. Reject temporary-chat research explicitly. Locate Data Controls export. Trigger and confirmation remain optional.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/Claude.design.md::## Implementation Milestones][M-Claude-6–12]]. Verify model, Pro/Max Effort selection, thinking deltas and content (the legacy token budget is optional only where exposed), artifact type, content, opening, stream and HTML preview, refusal for unknown or unpreviewable artifacts, project selection and context, privacy export control and each connector state. Preserve the Pro/Max prerequisites and =FeatureNotSupported= where connectors are unavailable.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/Gemini.design.md::## Implementation Milestones][M-Gemini-6–9]]. Confirm the checked quality row and subsequent reply, research plan, sources and final report, Gem listing and selection with =ElementNotFound= for unknown IDs, and each requested Workspace connection in settings. Retain the Advanced prerequisites for research and Workspace.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/Grok.design.md::## Implementation Milestones][M-Grok-6–10]]. Verify model, Think deltas and content, DeepSearch sources and citations, Premium Imagine image URLs and real-time X results. Record substitutions separately from native mode evidence.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/DeepSeek.design.md::## Implementation Milestones][M-DeepSeek-6–10]]. Verify model changes, DeepThink expansion and reasoning, search and citations, uploads and references, edit scope, branch creation and navigation.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/Kimi.design.md::## Implementation Milestones][M-Kimi-6–12]]. Establish interface language and model/context selection. Check K2 thinking, Researcher stages, URL analysis and search, file and document handling, Slides, Kimi Code, OK Computer, edits and branches.
+    - [ ] [[file:../electron-app/src/main/browser-automation/adapters/docs/ChatZAI.design.md::## Implementation Milestones][M-ChatZAI-6–12]]. Document actual capabilities and model selection, Deep Think expansion, research stages, Single and Advanced search, upload limits and generated files, AI Slides, Full-Stack, Magic Design, Write Code, edits and branches.
+    - [ ] M-DeepSeek-11, M-Kimi-13 and M-ChatZAI-13. Verify configured discovery including scrolling and special UI, download, resume and schema-valid Markdown in Maildir. Check Kimi in both languages with UTF-8, messages over 10k tokens and the proposed 200k context.
+    - [ ] Merge repeated Export-Incr, Files, Canvas/Artifacts, Thoughts and Branches into [[file:../docs/archive/milestone-status/adapters.md::## Shared export acceptance][the shared export checks]]. Retain ChatGPT Apps and Projects, Claude MCP and Projects, Gemini Extensions and Grok workspace metadata, including provider-specific headers and membership. Defer Gemini Projects until general availability, DeepSeek/Kimi/ChatZAI Projects and Grok/DeepSeek Canvas until native support is established.
+    - [ ] Retain Export-Search for DeepSeek, Kimi and ChatZAI. Investigate edits before assuming branches. For Kimi and ChatZAI investigate artifact-like output and research workflows, preserve mode metadata, plans and sources where exposed, and check Kimi Export-LongContext.
 
 *** Verification
-    Unverified acceptance cases in the source remain pending. The recorded
-    results and the existing milestones' verification states retain their scope.
+    - test_name: chat_adapter_contract_and_provider_cases
+      description: Check selector, capability and mock integration cases per original ID, including empty history, role and ID extraction, Markdown and code blocks, ready input, timeouts, started/delta/completed ordering and reconstructed response. Exercise the actual RPC path and distinguish unavailable features from missing elements or silent no-ops. Keep dated and live results separate for each provider, mode and tier.
+      status: pending
+    - test_name: provider_maildir_round_trip
+      description: Compare full, interrupted and incremental runs through new, tmp and cur. Check new and changed threads, counts, sync timestamps, bytes and attachment paths, versioned canvas or artifacts, reasoning, source and tool headers, separate EML versions and indexed parent trees. Compare the linked provider-specific fields and limits on disk for each applicable case.
+      status: pending
 
 ** LEGACY-M12: Codex provider workflows legacy follow-ups
    :PROPERTIES:

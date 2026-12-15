@@ -1,6 +1,6 @@
 ### Overview
 
-This document tracks the implementation status of the CLI Cloud Automation functionality and serves as the single source of truth for the execution plan, milestones, automated success criteria, and integration points.
+This historical record preserves the original execution plan and results. See [Cloud Sessions](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) LEGACY-M10 for current adapter work and the [adapter inventory](adapters.md) for evidence.
 
 **Goal**: Deliver production-ready cloud agent execution support with Playwright-driven browser automation workers, real-time streaming, provider-specific adapters, and seamless integration with agent browser profiles for authenticated cloud platform access.
 
@@ -24,15 +24,15 @@ This infrastructure supports automation of two categories of AI services:
 
 Used by the research agent in [Long-Horizon Task Execution](../../../specs/Long-Horizon-Task-Execution.md) for external AI queries.
 
-| Service           | Domain            | Status File                                                                                        |
+| Service           | Domain            | Historical design                                                                                        |
 | ----------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
-| **ChatGPT**       | chatgpt.com       | [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md)   |
-| **Claude.ai**     | claude.ai         | [Claude.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md)     |
-| **Google Gemini** | gemini.google.com | [Gemini.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md)     |
-| **xAI Grok**      | grok.com          | [Grok.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md)         |
-| **DeepSeek**      | chat.deepseek.com | [DeepSeek.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/DeepSeek.status.md) |
-| **Kimi**          | kimi.moonshot.cn  | [Kimi.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Kimi.status.md)         |
-| **chat.z.ai**     | chat.z.ai         | [ChatZAI.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatZAI.status.md)   |
+| **ChatGPT**       | chatgpt.com       | [ChatGPT.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.design.md)   |
+| **Claude.ai**     | claude.ai         | [Claude.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Claude.design.md)     |
+| **Google Gemini** | gemini.google.com | [Gemini.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Gemini.design.md)     |
+| **xAI Grok**      | grok.com          | [Grok.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Grok.design.md)         |
+| **DeepSeek**      | chat.deepseek.com | [DeepSeek.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/DeepSeek.design.md) |
+| **Kimi**          | kimi.moonshot.cn  | [Kimi.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Kimi.design.md)         |
+| **chat.z.ai**     | chat.z.ai         | [ChatZAI.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatZAI.design.md)   |
 
 #### Coding Agents (for task execution)
 
@@ -138,16 +138,16 @@ Each milestone is designed so that:
 
 > **Note**: There are two parallel implementation efforts for chat service adapters:
 >
-> 1. **TypeScript Implementation** (electron-app): ✅ Complete - Functional adapters with live testing
+> 1. **Historical TypeScript report** (electron-app). See [Cloud Sessions](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10) for outstanding work and live verification.
 > 2. **Rust Design** (crates/cloud-providers): 🚧 Pending - Design documents for future Rust implementation
 
 **TypeScript Implementation** - `electron-app/src/main/browser-automation/adapters/docs/`:
 
-- [ChatServiceAdapter.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md) - Shared interfaces and abstract base class
-- [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) - ChatGPT implementation
-- [Claude.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Claude.status.md) - Claude.ai implementation
-- [Gemini.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md) - Gemini implementation
-- [Grok.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/Grok.status.md) - Grok implementation
+- [ChatServiceAdapter.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.design.md) - Shared interfaces and abstract base class
+- [ChatGPT.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.design.md) - ChatGPT implementation
+- [Claude.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Claude.design.md) - Claude.ai implementation
+- [Gemini.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Gemini.design.md) - Gemini implementation
+- [Grok.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/Grok.design.md) - Grok implementation
 
 **Rust Design Documents** - `crates/cloud-providers/docs/`:
 
@@ -1161,7 +1161,7 @@ ah profile verify chatgpt-main
 
 **Goal**: Define abstractions for chat-based AI services that handle prompt submission, response extraction, chat history management, and service-specific features.
 
-**TypeScript Implementation**: [ChatServiceAdapter.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.status.md)
+**TypeScript Implementation**: [ChatServiceAdapter.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatServiceAdapter.design.md)
 
 **Rust Design**: [ChatInterface-Design.md](../../../crates/cloud-providers/docs/ChatInterface-Design.md)
 
@@ -1352,7 +1352,7 @@ Each service adapter is tracked in its own status file under `specs/Cloud-Provid
 - [ ] `ChatGptChatAdapter` passes interface tests
 - [ ] Response text is correctly extracted from mock
 
-**See**: [ChatGPT.status.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md) for full details.
+**See**: [ChatGPT.design.md](../../../electron-app/src/main/browser-automation/adapters/docs/ChatGPT.design.md) for full details.
 
 ---
 
