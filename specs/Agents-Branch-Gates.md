@@ -703,8 +703,6 @@ data, never followed or obeyed:
 - ☐ Target: the gate runs isolated from the queue's own push, environment
   and credentials, and the unit starts the queue's code from outside the
   merge checkout (SEC-491). This needs the operator infrastructure the
-  isolation change depends on.
-- `repro workspace lock`, the lock records below a batch tip, runs in the
-  queue's context over the batch's `repro.nim` and `repro.lock`.
+  isolation change depends on. `repro workspace lock`, which records the locks below a batch tip, is to run outside the queue's context too, with no access to its token (SEC-491).
 - ☐ Target: hold refs are authenticated (SEC-504), and the pane a notice is
   typed into is not taken on the registrant's word (SEC-505).
