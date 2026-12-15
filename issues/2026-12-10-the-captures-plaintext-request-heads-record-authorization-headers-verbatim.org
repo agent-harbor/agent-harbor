@@ -58,8 +58,12 @@
 
   The operator decided on 2026-12-11 to fix it (agent-harbor
   332cf56b4ab5). The rule is now in [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]]
-  § "Captured Data Model": the per-request =plaintext/= files never hold a
-  credential.
+  § "Captured Data Model": the per-request =plaintext/= files redact
+  credential headers, credential-named query parameters and the bodies of
+  recognised credential exchanges. A secret anywhere else (an ordinary body,
+  or an exchange the rules do not recognise) is still written as it is; that
+  gap is open as
+  =issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org=.
 
   - =PlaintextRecorder= / =PlaintextExchange= (=crates/llm-api-proxy/src/mitm.rs=)
     write every credential header of a request or response head (the names
