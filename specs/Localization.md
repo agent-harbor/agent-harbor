@@ -498,7 +498,10 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   no string literal satisfies.
 - **The source-text form takes only a literal.** `t!` is a procedural macro and accepts a
   string literal only; the TypeScript `t` tag is rewritten at build time by a Vite (and
-  Vitest) plugin and the build fails on a tag whose strings are not static. Options:
+  Vitest) plugin and the build fails on a tag whose strings are not static. Every bundle
+  of WebUI code runs that plugin and resolves `@agent-harbor/webui-shared` to its sources
+  as the app does, the service worker's notes bundle included: a tag the plugin did not
+  rewrite throws at run time. Options:
   `ctx` (gettext's `msgctxt`), `comment` (a translator note), `id` (an explicit key for a
   message whose wording will change), `vars` (arguments the source does not render but a
   translation may select on).
@@ -1088,7 +1091,7 @@ What each related document states about localization:
   helper example lives in `components/task-details/`, imports this spec's WebUI module
   and returns `Msg` values from `msg.taskDetails` typed IDs
   ([Message API](#message-api-source-text-and-typed-ids), [Namespaces](#namespaces)).
-- [Docs-Site.status.md](../milestones/Docs-Site.status.md): the open i18n item points
+- [Docs-Site.status.md](../docs/archive/milestone-status/Docs-Site.md): the open i18n item points
   to [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom) and L10N.T8.
 - [VS-Code-Extension-PRD.md § Compatibility](Editor-Support/VS-Code-Extension-PRD.md#compatibility):
   localization sets no engine floor; `vscode.l10n` exists since VS Code 1.73.

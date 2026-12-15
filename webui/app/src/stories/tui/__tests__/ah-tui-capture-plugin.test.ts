@@ -112,11 +112,15 @@ function fakeCapture(steps?: string[], code = 0) {
   });
 }
 
-function cache(spawnCapture: ReturnType<typeof fakeCapture>) {
+function cache(
+  spawnCapture: ReturnType<typeof fakeCapture>,
+  replayHelp = () => 'Usage: ah agent replay [OPTIONS]\n      --ui <UI>  activity or native\n',
+) {
   return createTuiCaptureCache({
     repoRoot: root,
     recordings: recordings(),
     spawnCapture: spawnCapture as unknown as NonNullable<TuiCaptureCacheOptions['spawnCapture']>,
+    replayHelp,
   });
 }
 
@@ -141,6 +145,15 @@ describe('ah-tui-capture cache (WTA-AREQ15)', () => {
     const again = fakeCapture();
     await cache(again).capture(ref('solarized-dark'));
     expect(again).not.toHaveBeenCalled();
+  });
+
+  it('an ah without `agent replay --ui` fails early, by name, and captures nothing', async () => {
+    const spawn = fakeCapture();
+    const old = cache(spawn, () => 'Usage: ah agent replay [OPTIONS]\n      --theme <THEME>\n');
+    await expect(old.capture(ref('solarized-dark'))).rejects.toThrow(
+      /ah 1\.0\) has no `ah agent replay --ui`.*set AH/,
+    );
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it('the theme, the key script and a rebuilt ah each change the key', () => {

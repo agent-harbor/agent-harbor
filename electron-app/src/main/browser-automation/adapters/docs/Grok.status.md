@@ -795,7 +795,7 @@ M-Grok-0 (Login Verification)
 
 ## Maildir Export Advanced Features
 
-The following advanced features extend the Maildir-based chat export system. See [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) for detailed specifications.
+The following advanced features extend the Maildir-based chat export system. See [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) for detailed specifications.
 
 ### M-Grok-Export-Incr: Incremental Updates
 
@@ -942,7 +942,7 @@ X-Moved-To-Project-At: 2026-01-15T14:30:00Z
 
 - [Grok Workspace Launch (Dec 30, 2025)](https://x.ai/blog/grok-workspace)
 - [AI-Chat-Services-Feature-Matrix.md](./AI-Chat-Services-Feature-Matrix.md) - Section 11
-- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md)
+- [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 **Grok-Specific Notes**:
 
@@ -970,6 +970,6 @@ X-Moved-To-Project-At: 2026-01-15T14:30:00Z
 
 - [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
 - [Grok.status.md](../../../../../../specs/Cloud-Providers/Grok.status.md) - Status tracking
-- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Advanced export features
+- [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Advanced export features
 - [xAI Grok](https://x.ai/grok) - Official Grok page
 - [Grok Model Card](https://data.x.ai/) - Model documentation

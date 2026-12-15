@@ -1272,8 +1272,8 @@ crates/cloud-providers/
 
 ## References
 
-- [Cloud-Automation.status.md](../../../milestones/Cloud-Automation.status.md) - Overall status tracking
+- [Cloud-Automation.status.md](../../../docs/archive/milestone-status/Cloud-Automation.md) - Overall status tracking
 - [ChatGPT.status.md](../../../specs/Cloud-Providers/ChatGPT.status.md) - ChatGPT milestones
-- [Claude-Code-Web.status.md](../../../milestones/Cloud-Providers/Claude-Code-Web.status.md) - Claude milestones
+- [Claude-Code-Web.status.md](../../../docs/archive/milestone-status/Cloud-Providers/Claude-Code-Web.md) - Claude milestones
 - [Gemini.status.md](../../../specs/Cloud-Providers/Gemini.status.md) - Gemini milestones
 - [Grok.status.md](../../../specs/Cloud-Providers/Grok.status.md) - Grok milestones

@@ -922,4 +922,4 @@
 - [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]] — MailpitFixture pattern reused by A.5
 - [[file:Extras.milestones.org][Extras.milestones.org]] — EX19/EX20 consume A.8 for Marketplace update conditions and the Updates tab
 - [[file:Plugin-Framework.milestones.org][Plugin-Framework.milestones.org]] — X10 owns the generic PluginHost and injected health-sink contract consumed by A.9
-- [[file:Auto-Daemonization.status.md][Auto-Daemonization.status.md]] — M12j owns Tier-1 attention consumption and the sole-tray runtime migration
+- [[file:2026-11-18-Slint-Tray-and-Launcher.milestones.org::*STL-M18: One owner for the tray and global shortcuts][STL-M18]] owns the sole-tray runtime migration; the [[file:../docs/archive/milestone-status/Auto-Daemonization.md][Auto-Daemonization archive]] preserves M12j and its Tier-1 attention notes

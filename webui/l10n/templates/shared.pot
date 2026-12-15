@@ -212,7 +212,7 @@ msgctxt "file status"
 msgid "Modified"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:646
+#: webui/shared/src/viewmodel/voice-vm.ts:651
 msgid "Microphone unavailable"
 msgstr ""
 
@@ -484,7 +484,7 @@ msgctxt "session state"
 msgid "Resuming"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:393
+#: webui/shared/src/viewmodel/voice-vm.ts:398
 msgctxt "microphone mode"
 msgid "Hold-to-talk"
 msgstr ""
@@ -580,7 +580,7 @@ msgstr ""
 msgid "{$score}× ideal pace"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:279
+#: webui/shared/src/viewmodel/voice-vm.ts:284
 msgctxt "voice call state"
 msgid "Reconnecting"
 msgstr ""
@@ -590,7 +590,7 @@ msgctxt "pipeline stage status"
 msgid "skipped"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:494
+#: webui/shared/src/viewmodel/voice-vm.ts:499
 msgid "No active call"
 msgstr ""
 
@@ -669,7 +669,7 @@ msgid ""
 "* {{used {$count} tools}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:428
+#: webui/shared/src/viewmodel/voice-vm.ts:433
 msgctxt "screen-context mode"
 msgid "Screen off"
 msgstr ""
@@ -734,7 +734,7 @@ msgstr ""
 msgid "Answering “{$answer}” lets the agent run this command:"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:546
+#: webui/shared/src/viewmodel/voice-vm.ts:551
 msgid "Selected voice backend is unavailable"
 msgstr ""
 
@@ -1139,7 +1139,7 @@ msgctxt "activity verbosity level"
 msgid "Detailed"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:267
+#: webui/shared/src/viewmodel/voice-vm.ts:272
 msgctxt "voice call state"
 msgid "Connecting"
 msgstr ""
@@ -1312,7 +1312,7 @@ msgstr ""
 msgid "Allow Shared Session"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:377
+#: webui/shared/src/viewmodel/voice-vm.ts:382
 msgctxt "voice transcript speaker"
 msgid "You"
 msgstr ""
@@ -1348,7 +1348,7 @@ msgstr ""
 msgid "auto-following"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:391
+#: webui/shared/src/viewmodel/voice-vm.ts:396
 msgctxt "microphone mode"
 msgid "Push-to-talk"
 msgstr ""
@@ -1498,7 +1498,7 @@ msgstr ""
 msgid "Prompt parts"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:432
+#: webui/shared/src/viewmodel/voice-vm.ts:437
 msgctxt "screen-context mode"
 msgid "Screenshot/OCR"
 msgstr ""
@@ -1582,7 +1582,7 @@ msgid "ordering decided this binding"
 msgstr ""
 
 #. Describes the hold-to-talk microphone mode
-#: webui/shared/src/viewmodel/voice-vm.ts:409
+#: webui/shared/src/viewmodel/voice-vm.ts:414
 msgid "Held capture"
 msgstr ""
 
@@ -1671,7 +1671,7 @@ msgctxt "account switch disabled"
 msgid "pinned"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:275
+#: webui/shared/src/viewmodel/voice-vm.ts:280
 msgctxt "voice call state"
 msgid "Assistant speaking"
 msgstr ""
@@ -1763,7 +1763,7 @@ msgid "{$amount}/h"
 msgstr ""
 
 #. Voice call detail; callId: the call identifier
-#: webui/shared/src/viewmodel/voice-vm.ts:493
+#: webui/shared/src/viewmodel/voice-vm.ts:498
 msgid "Call {$callId}"
 msgstr ""
 
@@ -2039,7 +2039,7 @@ msgstr ""
 msgid "Subscription-equivalent: a subscription request costs its share of the plan's price for the quota it used; an API-key request costs what it was charged at API rates."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:585
+#: webui/shared/src/viewmodel/voice-vm.ts:590
 msgid "Selected TTS engine has no configured voices"
 msgstr ""
 
@@ -2088,7 +2088,7 @@ msgstr ""
 msgid "Answered."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:591
+#: webui/shared/src/viewmodel/voice-vm.ts:596
 msgid "No TTS engine"
 msgstr ""
 
@@ -3143,7 +3143,7 @@ msgstr ""
 msgid "Not configured. Add a {$table} table to the server configuration to export traces and metrics."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:436
+#: webui/shared/src/viewmodel/voice-vm.ts:441
 msgctxt "screen-context mode"
 msgid "Screen context"
 msgstr ""
@@ -3668,7 +3668,7 @@ msgstr ""
 msgid "Use the left and right arrow keys to read each machine."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:676
+#: webui/shared/src/viewmodel/voice-vm.ts:681
 msgctxt "permission action"
 msgid "Check"
 msgstr ""
@@ -4239,7 +4239,7 @@ msgctxt "browser handoff timing"
 msgid "Requested"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:672
+#: webui/shared/src/viewmodel/voice-vm.ts:677
 msgid "Open browser settings"
 msgstr ""
 
@@ -4881,7 +4881,7 @@ msgstr ""
 msgid "the session has ended, so its request is no longer held"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:456
+#: webui/shared/src/viewmodel/voice-vm.ts:461
 msgid "Leader and wake phrases are required"
 msgstr ""
 
@@ -5100,7 +5100,7 @@ msgctxt "cited sources"
 msgid "Sources"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:273
+#: webui/shared/src/viewmodel/voice-vm.ts:278
 msgctxt "voice call state"
 msgid "Thinking"
 msgstr ""
@@ -5458,7 +5458,7 @@ msgid ""
 "# \"how\" into milestones."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:297
+#: webui/shared/src/viewmodel/voice-vm.ts:302
 msgctxt "voice backend availability"
 msgid "available"
 msgstr ""
@@ -6085,12 +6085,12 @@ msgstr ""
 msgid "Not refreshed: probes are turned off for this account (credentials.account-limits.probe.exclude-accounts)"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:269
+#: webui/shared/src/viewmodel/voice-vm.ts:274
 msgctxt "voice call state"
 msgid "Listening"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:277
+#: webui/shared/src/viewmodel/voice-vm.ts:282
 msgctxt "voice call state"
 msgid "Interrupted"
 msgstr ""
@@ -6215,7 +6215,7 @@ msgstr ""
 msgid "{$percent}%"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:640
+#: webui/shared/src/viewmodel/voice-vm.ts:645
 msgid "Microphone granted"
 msgstr ""
 
@@ -6584,7 +6584,7 @@ msgstr ""
 msgid "stale: a newer request finished; press Refresh"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:670
+#: webui/shared/src/viewmodel/voice-vm.ts:675
 msgctxt "permission action"
 msgid "Allow"
 msgstr ""
@@ -6631,7 +6631,7 @@ msgid "unknown"
 msgstr ""
 
 #. Describes the always-on microphone mode, which listens for a spoken leader phrase
-#: webui/shared/src/viewmodel/voice-vm.ts:412
+#: webui/shared/src/viewmodel/voice-vm.ts:417
 msgid "Leader wake"
 msgstr ""
 
@@ -6778,7 +6778,7 @@ msgstr ""
 msgid "Enter a schedule (a cron expression) to schedule the task."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:283
+#: webui/shared/src/viewmodel/voice-vm.ts:288
 msgctxt "voice call state"
 msgid "Error"
 msgstr ""
@@ -7022,7 +7022,7 @@ msgctxt "activity row fact"
 msgid "Tool"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:655
+#: webui/shared/src/viewmodel/voice-vm.ts:660
 msgid "Screen context needs permission"
 msgstr ""
 
@@ -7081,7 +7081,7 @@ msgid "User message"
 msgstr ""
 
 #. Voice call detail; nextSequence: number of the next audio chunk
-#: webui/shared/src/viewmodel/voice-vm.ts:511
+#: webui/shared/src/viewmodel/voice-vm.ts:516
 msgid "next chunk {$nextSequence}"
 msgstr ""
 
@@ -7148,7 +7148,7 @@ msgstr ""
 msgid "{$route} on your own daemon (G8)"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:659
+#: webui/shared/src/viewmodel/voice-vm.ts:664
 msgid "Screen context unavailable"
 msgstr ""
 
@@ -8430,7 +8430,7 @@ msgid ""
 "* {{{$minutes} min ago}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:644
+#: webui/shared/src/viewmodel/voice-vm.ts:649
 msgid "Microphone blocked"
 msgstr ""
 
@@ -8864,7 +8864,7 @@ msgctxt "agent role"
 msgid "Research"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:668
+#: webui/shared/src/viewmodel/voice-vm.ts:673
 msgctxt "permission state"
 msgid "Ready"
 msgstr ""
@@ -8921,7 +8921,7 @@ msgctxt "image cleanup state"
 msgid "clear"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:657
+#: webui/shared/src/viewmodel/voice-vm.ts:662
 msgid "Screen context blocked"
 msgstr ""
 
@@ -9192,7 +9192,7 @@ msgstr ""
 msgid "image {$artifact}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:379
+#: webui/shared/src/viewmodel/voice-vm.ts:384
 msgctxt "voice transcript speaker"
 msgid "Agent"
 msgstr ""
@@ -9303,7 +9303,7 @@ msgstr ""
 msgid "Fork Instructions, from {$time}: scroll down to the fork point"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:509
+#: webui/shared/src/viewmodel/voice-vm.ts:514
 msgctxt "voice call"
 msgid "closed"
 msgstr ""
@@ -9689,11 +9689,11 @@ msgid "Re-authenticate {$name}"
 msgstr ""
 
 #. Describes the push-to-talk microphone mode
-#: webui/shared/src/viewmodel/voice-vm.ts:407
+#: webui/shared/src/viewmodel/voice-vm.ts:412
 msgid "Single turn"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:265
+#: webui/shared/src/viewmodel/voice-vm.ts:270
 msgctxt "voice call state"
 msgid "Idle"
 msgstr ""
@@ -9786,7 +9786,7 @@ msgstr ""
 msgid "Access token"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:395
+#: webui/shared/src/viewmodel/voice-vm.ts:400
 msgctxt "microphone mode"
 msgid "Always-on"
 msgstr ""
@@ -10141,7 +10141,7 @@ msgid ""
 "* {{K {$k} ({$interval}, {$state}, {$observations} observations)}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:430
+#: webui/shared/src/viewmodel/voice-vm.ts:435
 msgctxt "screen-context mode"
 msgid "Metadata only"
 msgstr ""
@@ -10208,7 +10208,7 @@ msgstr ""
 msgid "Embed in a README"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:661
+#: webui/shared/src/viewmodel/voice-vm.ts:666
 msgctxt "permission"
 msgid "Screen context"
 msgstr ""
@@ -10218,7 +10218,7 @@ msgstr ""
 msgid "Test export failed: {$error}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:674
+#: webui/shared/src/viewmodel/voice-vm.ts:679
 msgctxt "permission state"
 msgid "Unavailable"
 msgstr ""
@@ -10274,7 +10274,7 @@ msgstr ""
 msgid "{$label}, {$time}, fork point"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:586
+#: webui/shared/src/viewmodel/voice-vm.ts:591
 msgid "Selected TTS engine is unavailable"
 msgstr ""
 
@@ -11518,7 +11518,7 @@ msgstr ""
 msgid "The agent requested to run `{$command}` as {$user} in order to: '{$reason}'"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:434
+#: webui/shared/src/viewmodel/voice-vm.ts:439
 msgctxt "screen-context mode"
 msgid "Vision summary"
 msgstr ""
@@ -11577,7 +11577,7 @@ msgstr ""
 msgid "Search or filter… Type ? for help"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:648
+#: webui/shared/src/viewmodel/voice-vm.ts:653
 msgctxt "permission"
 msgid "Microphone"
 msgstr ""
@@ -11642,7 +11642,7 @@ msgctxt "feature field"
 msgid "Effort"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:397
+#: webui/shared/src/viewmodel/voice-vm.ts:402
 msgctxt "microphone mode"
 msgid "Voice"
 msgstr ""
@@ -11761,7 +11761,7 @@ msgstr ""
 msgid "A turn cites sources"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:281
+#: webui/shared/src/viewmodel/voice-vm.ts:286
 msgctxt "voice call state"
 msgid "Ended"
 msgstr ""
@@ -11791,7 +11791,7 @@ msgstr ""
 msgid "File deleted"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:551
+#: webui/shared/src/viewmodel/voice-vm.ts:556
 msgid "No voice backend"
 msgstr ""
 
@@ -11809,7 +11809,7 @@ msgstr ""
 msgid "Agent is required"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:593
+#: webui/shared/src/viewmodel/voice-vm.ts:598
 msgid "No voice"
 msgstr ""
 
@@ -12045,7 +12045,7 @@ msgid "Claude subscription"
 msgstr ""
 
 #. Voice call detail; turns: completed conversation turns
-#: webui/shared/src/viewmodel/voice-vm.ts:497
+#: webui/shared/src/viewmodel/voice-vm.ts:502
 msgid ""
 ".local $__n = {$turns :number}\n"
 ".match $__n\n"
@@ -12201,7 +12201,7 @@ msgctxt "feature field"
 msgid "Technical description"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:291
+#: webui/shared/src/viewmodel/voice-vm.ts:296
 msgctxt "voice state or speaker"
 msgid "Unknown"
 msgstr ""
@@ -12500,7 +12500,7 @@ msgctxt "scheduled task status"
 msgid "Paused"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:653
+#: webui/shared/src/viewmodel/voice-vm.ts:658
 msgid "Screen context granted"
 msgstr ""
 
@@ -12547,7 +12547,7 @@ msgctxt "feature change"
 msgid "new"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:642
+#: webui/shared/src/viewmodel/voice-vm.ts:647
 msgid "Microphone needs permission"
 msgstr ""
 
@@ -12696,12 +12696,12 @@ msgstr ""
 msgid "Reason (optional)"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:298
+#: webui/shared/src/viewmodel/voice-vm.ts:303
 msgctxt "voice backend availability"
 msgid "unavailable"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:271
+#: webui/shared/src/viewmodel/voice-vm.ts:276
 msgctxt "voice call state"
 msgid "User speaking"
 msgstr ""

@@ -1338,7 +1338,7 @@ The following questions from earlier drafts have been resolved:
 - [VM-Powered-Computer-Use](VM-Powered-Computer-Use.md) — Visual-only driving of a guest VM through its hypervisor's screen
 - [Browser-Automation](../Browser-Automation/README.md) — Web application automation via Playwright
 - [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
-- [Cloud-Automation](../../milestones/Cloud-Automation.status.md) — Cloud agent integration status
+- [Cloud-Automation](../../docs/archive/milestone-status/Cloud-Automation.md) — Cloud agent integration status
 - [CLI](../CLI.md) — Command-line interface specification
 - [Configuration](../Configuration.md) — Configuration system
 

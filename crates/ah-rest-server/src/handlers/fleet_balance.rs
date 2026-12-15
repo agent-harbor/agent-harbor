@@ -207,6 +207,65 @@ pub async fn get_balance(
     Json(snapshot.as_ref().clone().with_detail(detail)).into_response()
 }
 
+/// The problem type of a malformed history query.
+const INVALID_HISTORY_QUERY_TYPE: &str =
+    "https://docs.agent-harbor.com/errors/fleet-balance/invalid-history-query";
+
+/// `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=`: the caller's
+/// organization's balance history (Balance-Model.md, Balance history;
+/// [`crate::fleet_balance::history::read_history`]), with the snapshot's
+/// visibility and `501` on a server that does not compute the balance.
+pub async fn get_balance_history(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    use crate::fleet_balance::history::{HistoryError, read_history};
+    let query = match ah_rest_api_contract::fleet_balance_history::HistoryQuery::parse(
+        raw_query.as_deref(),
+        chrono::Utc::now(),
+    ) {
+        Ok(query) => query,
+        Err(error) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                INVALID_HISTORY_QUERY_TYPE,
+                error.to_string(),
+            );
+        }
+    };
+    let Some(source) = state.fleet_balance.as_ref() else {
+        return not_computed("the fleet balance is not computed on this server");
+    };
+    let org_id = match visible_org(&state, &team_ctx, &principal) {
+        Ok(org_id) => org_id,
+        Err(refusal) => return refusal,
+    };
+    // A scripted source has no settings; its history, if any, was sampled
+    // at the default interval.
+    let interval = source
+        .settings()
+        .map(|settings| settings.config.sample_interval)
+        .unwrap_or_else(|| ah_fleet_balance::BalanceConfig::default().sample_interval);
+    match read_history(&state.db, &org_id, &query, interval).await {
+        Ok(history) => Json(history).into_response(),
+        Err(error @ HistoryError::TooManySteps(_)) => problem(
+            StatusCode::BAD_REQUEST,
+            INVALID_HISTORY_QUERY_TYPE,
+            error.to_string(),
+        ),
+        Err(error) => {
+            tracing::error!(%error, "fleet balance history");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "https://docs.agent-harbor.com/errors/fleet-balance/history-unavailable",
+                "the balance history could not be read".to_string(),
+            )
+        }
+    }
+}
+
 /// `GET /api/v1/fleet/events`: a `balance` event with the caller's
 /// organization's current snapshot on connect (when there is one), then the
 /// published snapshots of that organization at the rate the module docs

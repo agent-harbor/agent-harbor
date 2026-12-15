@@ -774,7 +774,7 @@ Based on feature complexity and user value:
 
 ## References
 
-- [Cloud-Automation.status.md](../../../../../milestones/Cloud-Automation.status.md) - Overall export architecture
+- [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Overall export architecture
 - [Browser-Automation-Development-Guide.md](../../../docs/Browser-Automation-Development-Guide.md) - Exploration workflow
 - Service-specific status files:
   - [ChatGPT.status.md](ChatGPT.status.md)
