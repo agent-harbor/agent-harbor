@@ -354,6 +354,19 @@ repos:
         files: \.(rs|ts|tsx|toml|org|md)$
         types: [file]
 
+      - id: hard-credential-spec
+        name: hard-credential spec statuses follow the shipped CLI
+        # scripts/check-hard-credential-spec.py keeps the M20/M23 status rows,
+        # the sealed browser-profile object name and the batch-mint wording of
+        # specs/Hard-Credential-Enrollment-and-Transfer.md in step with the
+        # clap sources it reads. It runs when the spec, one of those sources or
+        # the check itself changes; `--self-test` first proves each scanner
+        # flags its sample, so "read nothing" never passes as "found nothing".
+        entry: python3 scripts/check-hard-credential-spec.py --self-test
+        language: system
+        files: ^(specs/Hard-Credential-Enrollment-and-Transfer\.md|crates/ah-cli/src/credentials/(commands|email_forwarding)\.rs|scripts/check-hard-credential-spec\.py)$
+        pass_filenames: false
+
       - id: migrations-append-only
         name: migrations in the freeze set are frozen (comment edits excepted)
         # The commit gate of specs/Database-Promotion-Gates.md § Gates by
