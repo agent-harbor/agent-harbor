@@ -1134,13 +1134,7 @@ pub async fn start_server(
     use super::appium_server;
 
     let address = appium_server::parse_endpoint(endpoint)?;
-    if address.host != "127.0.0.1" && address.host != "localhost" && address.host != "::1" {
-        bail!(
-            "refusing to start an Appium server for desktop session {session_id} on {}: \
-             it drives the operator's login session and must listen on loopback only",
-            address.host
-        );
-    }
+    appium_server::check_server_address(session_id, &address)?;
     let base_path = address.base_path.clone().unwrap_or_else(appium_server::new_base_path);
     let endpoint = appium_server::endpoint_with_base_path(&address, &base_path);
     let shown = appium_server::redacted_endpoint(&endpoint);
@@ -1354,7 +1348,7 @@ pub async fn restart_server(
     host_pid: u32,
 ) -> Result<AppiumServerRecord> {
     let previous = load_record(session_id);
-    let restart_count = previous.as_ref().map(|r| r.restart_count + 1).unwrap_or(1);
+    let restart_count = previous.as_ref().map(|r| r.restart_count.saturating_add(1)).unwrap_or(1);
 
     if let Some(previous) = &previous {
         stop_pid(session_id, previous, true).await;

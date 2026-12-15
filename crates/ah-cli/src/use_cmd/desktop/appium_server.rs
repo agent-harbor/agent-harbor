@@ -417,7 +417,8 @@ pub fn stop_admitted_servers<C: Copy>(
 }
 
 /// What the argv of the Appium server [`spawn_guarded`] starts for
-/// `session_dir` contains.
+/// `session_dir` contains. The `--address` and `--port` that follow it are not
+/// part of the marker.
 pub fn server_argv_marker(session_dir: &str) -> String {
     format!("server --config /dev/fd/3 --tmp {session_dir}")
 }
@@ -963,6 +964,30 @@ pub fn parse_endpoint(endpoint: &str) -> Result<ServerAddress> {
     })
 }
 
+/// Refuse an address the macOS `start_server` must not listen on: one off loopback,
+/// or a port outside [`RESERVED_APPIUM_PORTS`], the
+/// range the agent sandbox denies (SEC-764).
+pub fn check_server_address(session_id: &str, address: &ServerAddress) -> Result<()> {
+    if address.host != "127.0.0.1" && address.host != "localhost" && address.host != "::1" {
+        bail!(
+            "refusing to start an Appium server for desktop session {session_id} on {}: \
+             it drives the operator's login session and must listen on loopback only",
+            address.host
+        );
+    }
+    if !RESERVED_APPIUM_PORTS.contains(&address.port) {
+        bail!(
+            "refusing to start an Appium server for desktop session {session_id} on port {}: \
+             it drives the operator's login session and must listen on a port in {}-{}, \
+             the range the agent sandbox denies",
+            address.port,
+            RESERVED_APPIUM_PORTS.start(),
+            RESERVED_APPIUM_PORTS.end()
+        );
+    }
+    Ok(())
+}
+
 /// `origin` with `base_path` appended: the endpoint a client must use.
 pub fn endpoint_with_base_path(address: &ServerAddress, base_path: &str) -> String {
     format!("http://{}:{}{}", address.host, address.port, base_path)
@@ -1103,20 +1128,22 @@ pub fn open_private_log(path: &Path) -> Result<std::fs::File> {
 }
 
 /// The launcher script: run Appium in the background with the config it reads
-/// from its stdin (moved to descriptor 3, `--config /dev/fd/3`), leave a
+/// from its stdin (moved to descriptor 3, `--config /dev/fd/3`) and the
+/// config's own address and port repeated on its command line, leave a
 /// watcher that stops it once the host process is gone, and print Appium's
 /// pid.
 ///
 /// `$0` the Appium executable, `$1` the session's private Appium directory
 /// (Appium's `--tmp`, and the marker by which the session's server is
 /// recognised in a process listing), `$2` the log, `$3` the pid of the
-/// process whose life bounds the server. Only Appium keeps descriptor 3. The watcher compares the host's
+/// process whose life bounds the server, `$4` and `$5` the address and port
+/// to listen on. Only Appium keeps descriptor 3. The watcher compares the host's
 /// start time (`ps -o lstart=`) on every tick, so a pid reused by an unrelated
 /// process does not keep the server alive. If the host is already gone when
 /// the watcher starts, the server is stopped at once. The watcher ends with
 /// the server: it never signals a pid after Appium itself has exited.
 const GUARDED_LAUNCHER: &str = r#"exec 3<&0 </dev/null
-"$0" server --config /dev/fd/3 --tmp "$1" </dev/null >>"$2" 2>&1 &
+"$0" server --config /dev/fd/3 --tmp "$1" --address "$4" --port "$5" </dev/null >>"$2" 2>&1 &
 apid=$!
 exec 3<&-
 (
@@ -1131,8 +1158,26 @@ exec 3<&-
 ) </dev/null >/dev/null 2>&1 &
 printf %s "$apid""#;
 
+/// The address and port `config` ([`server_config`]) tells Appium to listen
+/// on. [`spawn_guarded`] also passes them on Appium's command line, so an
+/// Appium that read no config from its pipe still listens there, never on its
+/// default `0.0.0.0:4723` (SEC-764). Neither is secret; the base path is
+/// never taken from here.
+pub fn config_listen_address(config: &serde_json::Value) -> Result<(String, u16)> {
+    let server = &config["server"];
+    let host = server["address"]
+        .as_str()
+        .ok_or_else(|| anyhow!("the Appium config names no server address"))?;
+    let port = server["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .ok_or_else(|| anyhow!("the Appium config names no server port"))?;
+    Ok((host.to_string(), port))
+}
+
 /// Start `appium` detached, configured by `config` (handed over through a
-/// pipe, never a file: [`server_config`]), with `dir` (the session's private
+/// pipe, never a file: [`server_config`]; its address and port also on the
+/// command line, [`config_listen_address`]), with `dir` (the session's private
 /// Appium directory) as its `--tmp`, logging to `log`, and bounded by the life
 /// of process `host_pid`; return Appium's pid.
 ///
@@ -1155,6 +1200,7 @@ pub fn spawn_guarded(
     if host_pid <= 1 {
         bail!("refusing to bound an Appium server by pid {host_pid}");
     }
+    let (host, port) = config_listen_address(config)?;
     ensure_private_dir(dir)?;
     // Create (or narrow) the log before the shell appends to it.
     drop(open_private_log(log)?);
@@ -1168,6 +1214,8 @@ pub fn spawn_guarded(
         .arg(dir)
         .arg(log)
         .arg(host_pid.to_string())
+        .arg(host)
+        .arg(port.to_string())
         .stdin(Stdio::from(config))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1198,6 +1246,33 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
+
+    /// SEC-764: the server listens only on loopback and only on a port the
+    /// agent sandbox denies; a user `--endpoint` or a recorded one with any
+    /// other port is refused.
+    #[test]
+    fn the_server_address_must_be_loopback_and_reserved() {
+        let check =
+            |endpoint: &str| check_server_address("d-1", &parse_endpoint(endpoint).unwrap());
+        for port in [*RESERVED_APPIUM_PORTS.start(), *RESERVED_APPIUM_PORTS.end()] {
+            assert!(
+                check(&format!("http://127.0.0.1:{port}/ah-x")).is_ok(),
+                "{port}"
+            );
+            assert!(check(&format!("http://localhost:{port}")).is_ok(), "{port}");
+        }
+        for endpoint in [
+            "http://127.0.0.1:4723",
+            "http://127.0.0.1:47229",
+            "http://127.0.0.1:47246",
+            "http://localhost:10100",
+        ] {
+            let error = check(endpoint).unwrap_err().to_string();
+            assert!(error.contains("47230-47245"), "{endpoint}: {error}");
+        }
+        assert!(check("http://0.0.0.0:47230").is_err());
+        assert!(check("http://192.168.1.2:47230").is_err());
+    }
 
     fn alive(pid: u32) -> bool {
         // A zombie still answers signal 0; the processes here are reparented
@@ -1299,7 +1374,9 @@ mod tests {
     /// The secret base path reaches Appium only through a pipe (SEC-498,
     /// SEC-764): argv (readable by other users with `ps`) names
     /// `--config /dev/fd/3`, never the path, and no config file is written
-    /// anywhere — the session's directory holds only the log.
+    /// anywhere — the session's directory holds only the log. The address and
+    /// port are in argv too, so an Appium that read no config still listens on
+    /// the reserved loopback port (SEC-764).
     #[test]
     fn the_base_path_travels_in_a_pipe_not_in_argv_nor_a_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1334,6 +1411,10 @@ mod tests {
         assert!(
             argv.contains("--config\n/dev/fd/3\n"),
             "Appium was not given its config through the pipe: {argv}"
+        );
+        assert!(
+            argv.contains("--address\n127.0.0.1\n--port\n47231\n"),
+            "Appium was not given its address and port in argv: {argv}"
         );
         assert!(
             !argv.contains(&base),
@@ -1984,7 +2065,10 @@ mod tests {
             (10, "/bin/zsh".to_string()),
             (
                 11,
-                format!("node /nix/store/x/appium {}", server_argv_marker(dir)),
+                format!(
+                    "node /nix/store/x/appium {} --address 127.0.0.1 --port 47230",
+                    server_argv_marker(dir)
+                ),
             ),
             (
                 12,
@@ -2133,7 +2217,12 @@ mod tests {
     fn a_forged_record_pid_is_never_signalled() {
         use ah_domain_types::owned_process::{PidRefusal, process_start_time, validate_owned_pid};
         let config = "/tmp/ah-desktop-artifacts/d-1/appium";
-        let ours = |_: u32| Some(format!("node /nix/x/appium {}", server_argv_marker(config)));
+        let ours = |_: u32| {
+            Some(format!(
+                "node /nix/x/appium {} --address 127.0.0.1 --port 47230",
+                server_argv_marker(config)
+            ))
+        };
         let record = |pid: u32, start: Option<u64>| AppiumServerRecord {
             pid,
             endpoint: "e".into(),
@@ -2315,6 +2404,26 @@ mod tests {
                 "port {port} reached the config: {parsed}"
             );
         }
+    }
+
+    /// SEC-764: the address and port put on Appium's command line are the
+    /// config's own, and a config without them starts no server.
+    #[test]
+    fn the_command_line_address_is_the_configs_own() {
+        let address = ServerAddress {
+            host: "127.0.0.1".into(),
+            port: 47231,
+            base_path: None,
+        };
+        let config = server_config(&address, "/ah-x", None);
+        assert_eq!(
+            config_listen_address(&config).unwrap(),
+            ("127.0.0.1".to_string(), 47231)
+        );
+        assert!(config_listen_address(&serde_json::json!({})).is_err());
+        let mut wide = config.clone();
+        wide["server"]["port"] = serde_json::json!(70000);
+        assert!(config_listen_address(&wide).is_err());
     }
 
     /// SEC-764: a full range is an error, never a port outside it; ports
