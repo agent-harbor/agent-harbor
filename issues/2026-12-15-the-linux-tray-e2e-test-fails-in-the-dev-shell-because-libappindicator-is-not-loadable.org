@@ -1,0 +1,42 @@
+#+TITLE: The Linux tray end-to-end test fails in the dev shell: libappindicator is not loadable
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor @ 4080dba34a (and with the voice read-back change applied)
+  :area: crates/ah-background/tests/linux_sni_tray.rs, crates/ah-background/src/tray.rs, nix/devshell.nix
+  :kind: bug
+  :severity: low
+  :END:
+
+* Observed
+
+  `ah-background::linux_sni_tray e2e_linux_status_notifier_item_appears_with_menu`
+  fails every time in the repo's dev shell (`just test-rust-package-focused
+  ah-background`) with "timed out waiting for the item registering with the
+  watcher" after 60 s: 3 of 3 at 4080dba34a on an idle NixOS host, and 3 of 3
+  (plus the full-suite run) with the voice read-back change applied on a
+  loaded one. The test's `ah-background` stays running but never registers a
+  StatusNotifierItem.
+
+  In the same environment neither `libayatana-appindicator3.so.1` nor
+  `libappindicator3.so.1` is on `LD_LIBRARY_PATH` (GTK 3, glib, D-Bus and the
+  X libraries are) and neither is known to `ldconfig`. The tray
+  (`tray-icon` -> `libappindicator-sys`) loads that library at run time, and
+  `SystemTray::install` failing is not fatal: the app logs it and runs on
+  without a tray, which matches the symptom. `nix/devshell.nix` has
+  `libappindicator-gtk3` as a build input but not on the runtime library path.
+
+* Expected
+
+  The test passes in the dev shell: put the appindicator library (ayatana or
+  libappindicator-gtk3) on the dev shell's runtime library path, and have the
+  test print the app's log (it is lost with the test's temporary directory) or
+  fail fast when the tray install reports an error.
+
+* Evidence
+
+  Base runs (bare-004, 2026-12-15 03:26-03:45), TREE-headed logs kept with the
+  private gate records; the library-path check from a diagnostic launch in the
+  dev shell on high-mem (2026-12-15 01:24).
