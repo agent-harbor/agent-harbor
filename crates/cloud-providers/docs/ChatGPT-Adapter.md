@@ -45,7 +45,7 @@ menu's "Deep research" item, which a temporary chat does not offer. Which steps
 an account offers is recorded per profile
 (`specs/Agent-Browsers/Agent-Browser-Profiles.md`, "Account capabilities"). The
 observed controls are in
-`electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md`,
+`electron-app/src/main/browser-automation/adapters/docs/ChatGPT.design.md`,
 "Live UI state".
 
 ## Selectors
@@ -832,5 +832,5 @@ M-ChatGPT-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [ChatGPT.status.md](../../../specs/Cloud-Providers/ChatGPT.status.md) - Status tracking
+- [ChatGPT milestones](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
 - [OpenAI Platform](https://platform.openai.com/docs) - API documentation (for reference)

@@ -1,9 +1,9 @@
 # Gemini Adapter Design Document
 
-## Status: MUST IMPLEMENT
+## Historical scope
 
-This document specifies the Google Gemini adapter implementation. Implementers MUST follow
-this design and complete all milestones with their associated automated tests.
+> Design snapshot at `61cf092f1f`. The [migration inventory](../../../../../../docs/archive/milestone-status/adapters.md#gemini) links to the active plan.
+> Treat the code, UI observations and acceptance checklists below as historical evidence.
 
 ## Service Overview
 
@@ -731,7 +731,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Detect new conversation threads
 - Support `--incremental` flag in chat-sync.ts
 
-**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in Cloud-Automation.status.md
+**References**: Phase 4 (M-Export-Incr-0 through M-Export-Incr-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -746,7 +746,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Include attachment metadata (filename, path, type, size, URL) in JSON
 - Handle inline images and document references
 
-**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in Cloud-Automation.status.md
+**References**: Phase 5 (M-Export-Files-0 through M-Export-Files-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -761,7 +761,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Store in `canvas/{chatid}/` subdirectory with version history
 - Link Canvas documents to messages in JSON metadata
 
-**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in Cloud-Automation.status.md
+**References**: Phase 6 (M-Export-Canvas-0 through M-Export-Canvas-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 **Gemini-Specific Notes**:
 
@@ -782,7 +782,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Map to email headers (X-Reasoning, X-Sources, X-Research-Plan)
 - Include search queries and research steps in metadata
 
-**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in Cloud-Automation.status.md
+**References**: Phase 7 (M-Export-Thoughts-0 through M-Export-Thoughts-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 **Gemini-Specific Notes**:
 
@@ -807,7 +807,7 @@ The following advanced features extend the Maildir-based chat export system. See
 - Create index.json with conversation tree structure
 - Support multi-level branching
 
-**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in Cloud-Automation.status.md
+**References**: Phase 8 (M-Export-Branches-0 through M-Export-Branches-3) in [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
 
 ---
 
@@ -932,7 +932,7 @@ Extension usage stored as structured data in message metadata.
 
 ## References
 
-- [ChatServiceAdapter-Design.md](./ChatServiceAdapter-Design.md) - Shared interface design
-- [Gemini.status.md](../../../../../../specs/Cloud-Providers/Gemini.status.md) - Status tracking
+- [ChatServiceAdapter.design.md](./ChatServiceAdapter.design.md) - Shared interface design
+- [Active work](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) - LEGACY-M10
 - [archived cloud automation record](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Advanced export features
 - [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs

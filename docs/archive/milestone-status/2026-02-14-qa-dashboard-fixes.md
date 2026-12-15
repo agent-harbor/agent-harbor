@@ -1,5 +1,5 @@
 # QA Status: Dashboard Fixes (scrolling, highlighting, status, buttons, layout, agent death)
-
+> Historical record through 2026-02-14. See the [current disposition](remaining.md).
 <!-- cspell:ignore ROWM terminfo -->
 
 **Branch**: feat/ghostty-dashboard-arena-rebased
