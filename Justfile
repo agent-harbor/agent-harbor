@@ -1443,11 +1443,16 @@ test-url-handler-e2e *args: clean-ci-skipped-tests
 # run against the stand-in, with the observed reason) are reported by name
 # (the skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a
 # missing agent fails. The capture wrapper and the stand-in are `llm-api-proxy`
-# beside `ah`, built first.
+# beside `ah`, built first, with the command-trace shim the wrapper preloads
+# into a native agent to redirect its connections: without it `ah` launches a
+# native agent uncaptured, straight to its real provider (gpu-server-002,
+# 2026-12-15, a fresh target directory: Claude Code, Codex and MiniMax Code
+# sent their dummy keys to their real providers).
 [doc("Run the SAC-M8 real-agent matrix: each installed agent launched through ah with the shared configuration and dummy credentials, routed through the capture to a local stand-in provider, and checked against the requests it sent")]
 [positional-arguments]
 test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
