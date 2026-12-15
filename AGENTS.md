@@ -254,7 +254,7 @@ and no workspace lint).
   queue. A binding by the registration's own principals counts as none
   there. Rollout: deploy on bare-004 together with this landing;
   `scripts/land-queue.service` passes
-  `--enforce-unbound-since 2026-12-12T20:00:00Z`, and the template unit
+  `--enforce-unbound-since 2026-12-15T05:00:00Z`, and the template unit
   (`land-queue@.service`) takes it in `LAND_QUEUE_FLAGS`. Existing unbound
   registrations that must stop are bound or expired first. When
   `--no-require-review` is removed from the unit (due 2027-01-08),

@@ -3502,7 +3502,7 @@ class UnitFileTests(unittest.TestCase):
             "gate_lease_width": "4:4",
             "app_key": None,
             "no_require_review": True,
-            "enforce_unbound_since": "2026-12-12T20:00:00Z",  # the grandfather cutoff
+            "enforce_unbound_since": "2026-12-15T05:00:00Z",  # the grandfather cutoff (at or before the deploy)
             "managed_hook_sha256": None,
             "submodule_url": [],
         })

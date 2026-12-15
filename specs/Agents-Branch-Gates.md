@@ -242,9 +242,10 @@ publishes it in its lease (`unbound_since=`), and `land-status` shows
 "unbound registrations written since <t> land only when registered unbound,
 at the recorded tip". Rollout: deploy on bare-004 together with this
 change's landing. `scripts/land-queue.service` passes
-`--enforce-unbound-since 2026-12-12T20:00:00Z`, the time of this landing
-(the deployer may move it to the exact deploy time; an earlier cutoff only
-enforces more); the template unit takes it in `LAND_QUEUE_FLAGS`.
+`--enforce-unbound-since 2026-12-15T05:00:00Z`, at or before this
+change's deploy (the deployer may move it earlier, never later than the
+deploy; an earlier cutoff only enforces more); the template unit takes it
+in `LAND_QUEUE_FLAGS`.
 Unbound registrations written before the cutoff stay grandfathered (see
 SEC-492); any that should stop landing are bound or expired first. When `--no-require-review` is removed from the unit (due 2027-01-08)
 all of this is moot: everything is enforced, and only a reviewed sha lands.

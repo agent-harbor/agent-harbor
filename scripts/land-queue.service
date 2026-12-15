@@ -33,10 +33,11 @@ WorkingDirectory=%h/ah/land-queue/agent-harbor
 # --enforce-unbound-since: an unbound registration written at or after this
 # time lands only when registered with --allow-unbound, and only at the tip
 # it recorded; older ones land as in the transition (landing-mgr's grandfather
-# ruling, 2026-12-12; "Bind before register" in the spec). The time is this
-# check's landing; an earlier cutoff only enforces more. It matters only
-# until --no-require-review is removed (due 2027-01-08).
-ExecStart=/usr/bin/env direnv exec . python3 scripts/land_queue.py run --checkout . --store ../.repro/records --state-dir %h/.local/state/agent-harbor-land-queue --metrics %h/.local/state/node-exporter-textfile/agent_harbor_landing_queue.prom --gate-lease-width 4:4 --gate-lease-memory 22GiB --remote-notify "%h/.local/bin/fleet-campaign send {host} {window} {message}" --no-require-review --enforce-unbound-since 2026-12-12T20:00:00Z
+# ruling, 2026-12-12; "Bind before register" in the spec). The time is at
+# or before this check's deploy on bare-004, never later; an earlier cutoff
+# only enforces more. It matters only until --no-require-review is removed
+# (due 2027-01-08).
+ExecStart=/usr/bin/env direnv exec . python3 scripts/land_queue.py run --checkout . --store ../.repro/records --state-dir %h/.local/state/agent-harbor-land-queue --metrics %h/.local/state/node-exporter-textfile/agent_harbor_landing_queue.prom --gate-lease-width 4:4 --gate-lease-memory 22GiB --remote-notify "%h/.local/bin/fleet-campaign send {host} {window} {message}" --no-require-review --enforce-unbound-since 2026-12-15T05:00:00Z
 # The gate host (nixos-ci-bare-004, 32 cores, 31 GB, policy §8). At 32 jobs
 # a gate ran two 4.5 GB clippy-drivers beside cargo, the service reached
 # 11.7 GB with no limit, and the host ran out of memory (2026-11-27 11:44).
