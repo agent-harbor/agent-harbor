@@ -463,7 +463,9 @@ pub(crate) fn bind_monitor_drain_endpoint(
 /// ([`crate::notification_drain::database_accepts_writes`]): inside an
 /// enclosing sandbox that declared no session it cannot.
 pub(crate) async fn own_monitor_can_record(agent_in_local_sandbox: bool, database: &Path) -> bool {
-    !agent_in_local_sandbox && crate::notification_drain::database_accepts_writes(database).await
+    !agent_in_local_sandbox
+        && !crate::daemon::direct_db_open::skip_monitor_write_probe()
+        && crate::notification_drain::database_accepts_writes(database).await
 }
 
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
@@ -577,6 +579,9 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
         // Hidden here (a Linux sandbox's `/dev/null`, a Seatbelt deny), or
         // unreadable for another reason.
         _ => return None,
+    }
+    if crate::daemon::direct_db_open::skip_monitor_bootstrap_check() {
+        return None;
     }
     let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
     let unknown = |error: &dyn std::fmt::Display| {
@@ -13109,6 +13114,10 @@ impl AgentStartArgs {
                     ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
                 ));
 
+                // Local-Sandboxing-on-Windows.md § 5.3.1 (SEC-699).
+                let hiding =
+                    super::windows_state_hiding::prepare(&self.sandbox_settings, &config).await?;
+
                 // The agent runs from here: the stop-signal handling of a row this
                 // launch registered stops acting (no signal settles the row `stopped`
                 // or ends the launch before its cleanup; `Self::run` settles it from
@@ -13116,11 +13125,12 @@ impl AgentStartArgs {
                 // without that handling (the default action, or the arm's own forwarder).
                 self.release_launch_stop_signals(true).await;
                 launch_preparation.handoff();
-                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
+                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls_hiding_state(
                     &full_cmd,
                     &config.working_dir,
                     &env_vars,
                     &interpose_dll_refs,
+                    &hiding,
                 )
                 .map_err(|e| anyhow::anyhow!("Windows sandbox failed: {e}"))?;
 

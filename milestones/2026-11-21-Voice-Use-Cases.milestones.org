@@ -1581,3 +1581,16 @@
     - test_name: vuc_f1_every_number_in_an_export
       description: Every measured number appears in a results export, and every spec amendment names its finding
       status: pending
+
+** LEGACY-M42B: Consented human audio for the L10 seed corpus
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Extend the L10 seed corpus with repository-appropriate, consented human-spoken WAV recordings and checksums, as described in the [[file:../docs/archive/milestone-status/Voice-Local-Backends.md][Voice Local Backends archive]].
+    - [ ] Preserve the frozen VUC-T1 synthetic baseline and follow VUC-T7a for real-use data collection. Record which samples are human-spoken and which checks exercise them.
+
+*** Verification
+    The human-spoken corpus addition remains pending. The archive retains the
+    L10 seed-corpus validation and VUC-T1 retains its synthetic results.

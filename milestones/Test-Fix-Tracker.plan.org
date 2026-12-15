@@ -772,7 +772,7 @@
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+    Related docs: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud-Automation.status.md]]
 
 ** M042: cloud-automation-core::tests::driver_mock_provider_streams_events
    :PROPERTIES:
@@ -790,7 +790,7 @@
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+    Related docs: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud-Automation.status.md]]
 
 ** M043: cloud-automation-core::tests::playwright_streams_console_output
    :PROPERTIES:
@@ -808,7 +808,7 @@
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+    Related docs: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud-Automation.status.md]]
 
 ** M044: cloud-worker::tests::worker_emits_provider_events_in_mock_mode
    :PROPERTIES:
@@ -826,7 +826,7 @@
       status: passing
 
 *** Implementation Details
-    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+    Related docs: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud-Automation.status.md]]
 
 ** M045: ah-repo-providers::local::tests::test_search_repositories_by_path
    :PROPERTIES:

@@ -1,0 +1,65 @@
+#+TITLE: An address whose mail has no aligned DKIM signature cannot be bound to the Email Channel by any path, and the token's minter is not told why
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc
+  :area: crates/ah-rest-server/src/email_inbound.rs, crates/ah-rest-server/src/handlers/chat_onboarding.rs
+  :END:
+
+* Observed
+
+  =ProductionEmailDispatcher::handle_command= refuses =/bind= and
+  =/bind-project= unless the message carries a DKIM pass aligned with its
+  =From:= domain, whatever =install_metadata.dkim_unsigned_opt_out= says
+  (decided 2026-12-11 by landing-mgr, pending operator review, item 108). A
+  refusal burns the token and logs a notice at WARN; nothing is mailed,
+  because the only address to answer is the unauthenticated =From:=.
+
+  The only way to create an email binding is that command:
+  =POST /api/v1/chat/start-tokens= mints a token, and only mail redeems an
+  email token; =/api/v1/chat/bindings= lists and deletes bindings but cannot
+  create one. So an address whose provider does not sign with its own domain
+  — a Microsoft 365 custom domain without custom DKIM signing, a
+  distribution list that rewrites or re-signs =From:= — cannot be bound at
+  all, and the opt-out that is meant to let its unsigned mail through once it
+  is bound is disabled for now
+  (=issues/2026-12-11-the-email-dkim-opt-out-is-disabled-until-binding-lookups-are-organization-scoped.org=).
+
+  The user who minted the token learns of the refusal only if an operator
+  reads the server log: the dispatcher has no channel to the minter (it
+  holds the binding stores, not the notification inbox).
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Binding
+  commands", states the limitation and that it is tracked here. Not
+  specified. Proposed: a bind path for email addresses that does not rely on
+  the mail's own authentication — for example binding an address from an
+  authenticated WebUI or CLI session after a confirmation the address must
+  act on (a link mailed to it, whose click proves control of the mailbox
+  rather than of the =From:= header) — and a notification to the token's
+  minter, through the notification inbox, when a =/bind= with their token is
+  refused, naming the address and the reason.
+
+* Evidence
+
+  =crates/ah-rest-server/src/handlers/chat_onboarding.rs= (endpoints:
+  start tokens, list, get and delete bindings);
+  =crates/ah-rest-server/src/email_inbound.rs=
+  (=refuse_unauthenticated_bind=, =bind_refusal_notice=); the test
+  =crates/ah-rest-server/tests/email_bind_refusal_notice.rs=.
+
+* Suggested direction
+
+  A confirmation-link bind needs a spec change (a new endpoint and a mailed
+  link with its own replay and expiry rules), so it is not done in passing.
+  The minter notification needs the dispatcher to hold a notification
+  publisher; =ProductionEmailDispatcher= is built in one place
+  (=production_email_dispatcher=), so the seam is small.
+
+* Related
+
+  =specs/Communication-Channels.md= § "Inbound authentication";
+  =docs/operations/email-cutover.md= § 7.

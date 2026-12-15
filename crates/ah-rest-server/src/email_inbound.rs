@@ -31,19 +31,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::state::AppState;
+use ah_bot_manager::adapters::email::bound_sender::{
+    BoundSenderDkimDecision, BoundSenderDkimPolicy,
+};
 use ah_bot_manager::adapters::email::client::DkimResult;
 use ah_bot_manager::adapters::email::events::{ParsedEmailEvent, parse_email_event};
 use ah_bot_manager::adapters::email::smtp::build_reply;
 use ah_bot_manager::{
     CHAT_PROJECT_BIND_SCOPE, CHAT_USER_BIND_SCOPE, ChatBindingStore, ChatOrgInstall,
-    ChatOrgInstallStore, ChatProjectBindingStore, CreateProjectBindingParams, DmarcOverride,
-    DmarcPolicy, DmarcVerdict, EmailApiClient, EmailBounceKind, JtiSeenSet, OrgInstall,
-    OutboundEmail, ParsedEmailMessage, StartTokenError, StartTokenSigner, evaluate_dmarc_verdict,
+    ChatOrgInstallStore, ChatProjectBindingStore, ClaimToken, CreateProjectBindingParams,
+    DeliveryClaim, DmarcOverride, DmarcPolicy, DmarcVerdict, EmailApiClient, EmailBounceKind,
+    JtiSeenSet, OrgInstall, OutboundEmail, ParsedEmailMessage, StartTokenError, StartTokenSigner,
+    evaluate_dmarc_verdict,
 };
 use futures::StreamExt;
 use std::str::FromStr;
 
-use crate::email_agent_threads::{AgentThread, AgentThreads, ConversationEmailDispatcher};
+use crate::email_agent_threads::{
+    AgentThread, AgentThreads, BounceOutcome, ConversationEmailDispatcher,
+};
 
 /// Trait implemented by the per-tenant dispatcher that consumes a
 /// parsed Email event.  Tests inject a [`ScriptedEmailDispatcher`];
@@ -379,21 +385,23 @@ impl EmailInboundDispatcher for ScriptedEmailDispatcher {
 /// 1. **DKIM Fail** → drop (logged WARN).
 /// 2. **Bounce / ARF complaint** → mark `chat_user_bindings.delivery_failed_at`
 ///    on the failed recipient; skip agent invocation.
-/// 3. **`/bind` slash command** → consume the start-token JWT
-///    (`scope = user-bind`).  On success: upsert
+/// 3. **`/bind` slash command** → only with DKIM `Pass` (below); consume
+///    the start-token JWT (`scope = user-bind`).  On success: upsert
 ///    `chat_user_bindings` keyed by `(channel_type="email",
 ///    platform_user_id=<sender>)`; send confirmation reply.
 ///    On replay (JTI seen): drop silently (no reply).
 ///    On invalid / expired: send "your link expired" reply.
-/// 4. **`/bind-project` slash command** → consume the project-bind JWT
-///    (`scope = project-bind`); insert `chat_project_bindings`
-///    keyed by `(channel_type="email", platform_project_id=<sender>)`;
-///    send confirmation reply.
-/// 5. **`/unbind`** → revoke the sender's active binding; reply.
+/// 4. **`/bind-project` slash command** → only with DKIM `Pass`; consume
+///    the project-bind JWT (`scope = project-bind`); insert
+///    `chat_project_bindings` keyed by `(channel_type="email",
+///    platform_project_id=<sender>)`; send confirmation reply.
+/// 5. **`/unbind`** → only past the bound-sender DKIM gate (below); revoke
+///    the sender's active binding; reply.
 /// 6. **`/help`** → reply with static help text.
-/// 7. **Project-bound sender** → delegate to inner (project context).
-/// 8. **User-bound sender (allowlist)** → delegate to inner (user
-///    context).
+/// 7. **Project-bound sender** → past the bound-sender DKIM gate, delegate
+///    to inner (project context).
+/// 8. **User-bound sender (allowlist)** → past the bound-sender DKIM gate,
+///    delegate to inner (user context).
 /// 9. **Unbound sender replying to an agent thread** (AQ1) → delegate to
 ///    the inner dispatcher's `dispatch_thread_reply`, for the thread's
 ///    owner.  Requires a DKIM-authenticated message.
@@ -404,6 +412,25 @@ impl EmailInboundDispatcher for ScriptedEmailDispatcher {
 ///     inner dispatcher would reply, we'd need to short-circuit.  We
 ///     instead refuse to invoke the inner dispatcher entirely so the
 ///     reply never happens — the rationale is documented above.
+///
+/// **The bound-sender DKIM gate** (`specs/Communication-Channels.md`
+/// § "Inbound authentication", "Bound senders"). `From:` is whatever the
+/// sender typed, so a message acts for a bound address only with an aligned
+/// DKIM pass ([`DkimResult::Pass`]). Unsigned (`None`), `Neutral` and `Fail`
+/// mail from a bound address — and a `/unbind` the gate refuses — is
+/// dropped: logged at WARN, marked seen, not dispatched and not answered (a
+/// reply would go to an address the message may have forged). The install's
+/// `install_metadata.dkim_unsigned_opt_out` is parsed but not honoured until
+/// binding lookups are scoped by organization
+/// ([`Self::bound_sender_decision`]). `/bind` and `/bind-project` change who
+/// an address acts for, so they need `Pass` whatever the opt-out says
+/// (decided 2026-12-11, pending operator review);
+/// a refused one burns its token and is logged with [`bind_refusal_notice`].
+/// A hard bounce marks a binding delivery-failed only when proven to concern
+/// mail sent to that address ([`bounce_from_reporting_mta`], or the agent
+/// threads' recorded `Message-ID`). A
+/// [`DkimResult::TempError`] verdict is returned as
+/// [`DkimTemporarilyUnavailable`], so the caller retries the message.
 pub struct ProductionEmailDispatcher {
     /// Inner dispatcher: invoked only for "real" agent traffic from
     /// bound senders.
@@ -433,6 +460,9 @@ pub struct ProductionEmailDispatcher {
     /// ([`Self::attach_agent_threads`]) where agents send mail; without it a
     /// message from an unbound sender is always dropped (the M2 behavior).
     agent_threads: std::sync::OnceLock<AgentThreads>,
+    /// The installs whose `dkim_unsigned_opt_out` has been reported as
+    /// ignored ([`Self::bound_sender_decision`]): once per install.
+    opt_out_ignored_reported: std::sync::Mutex<std::collections::HashSet<i64>>,
 }
 
 impl ProductionEmailDispatcher {
@@ -458,6 +488,7 @@ impl ProductionEmailDispatcher {
             quarantine: Arc::new(QuarantineStore::new()),
             deliveries: None,
             agent_threads: std::sync::OnceLock::new(),
+            opt_out_ignored_reported: std::sync::Mutex::default(),
         })
     }
 
@@ -532,6 +563,7 @@ impl ProductionEmailDispatcher {
             quarantine,
             deliveries,
             agent_threads: std::sync::OnceLock::new(),
+            opt_out_ignored_reported: std::sync::Mutex::default(),
         })
     }
 
@@ -596,7 +628,7 @@ impl ProductionEmailDispatcher {
         parsed: &ParsedEmailMessage,
         body: &str,
     ) -> anyhow::Result<()> {
-        if self.is_suppressed(&parsed.from).await {
+        if self.is_suppressed(&install.org_id, &parsed.from).await {
             tracing::warn!(
                 install_id = install.id,
                 to = %parsed.from,
@@ -619,12 +651,13 @@ impl ProductionEmailDispatcher {
         Ok(())
     }
 
-    /// True when the sender address is marked `delivery_failed_at`
-    /// in any active binding.  Lookup is keyed by `(email, sender)`.
-    async fn is_suppressed(&self, sender: &str) -> bool {
+    /// True when the sender address is marked `delivery_failed_at` in
+    /// the active binding of the tenant `org_id` (the tenant whose mailbox
+    /// would reply): a bounce is evidence about that tenant's mail only.
+    async fn is_suppressed(&self, org_id: &str, sender: &str) -> bool {
         match self
             .chat_bindings
-            .get_active(EMAIL_CHANNEL_TYPE, &normalize_address(sender))
+            .get_active_for_tenant(EMAIL_CHANNEL_TYPE, &normalize_address(sender), org_id)
             .await
         {
             Ok(Some(b)) => b.delivery_failed_at.is_some(),
@@ -679,9 +712,138 @@ const BIND_PROJECT_OK_REPLY: &str = "This distribution list is now bound to the 
 const UNBIND_OK_REPLY: &str =
     "Your binding has been revoked. Future emails will be dropped silently until you rebind.";
 
+/// Whether a bounce comes from a reporting MTA that can speak for mail to
+/// `failed_recipient`: its DKIM verdict is a pass (so its `From:` domain is
+/// genuine), its `From:` is a domain's bounce mailbox (`MAILER-DAEMON` or
+/// `postmaster`, RFC 5321 §4.5.1 and RFC 3464 practice — reserved names an
+/// ordinary user of a shared mail provider cannot register), and that domain
+/// is aligned (equal, parent or child) with the failed recipient's domain or
+/// the bot's own domain (`install_metadata.bot_email_address`), whose MTA
+/// reports failed deliveries of the bot's replies.
+fn bounce_from_reporting_mta(
+    install: &ChatOrgInstall,
+    event: &ParsedEmailEvent,
+    failed_recipient: &str,
+) -> bool {
+    if event.dkim != DkimResult::Pass {
+        return false;
+    }
+    let sender = normalize_address(&event.parsed.from);
+    let Some((local, sender_domain)) = sender.rsplit_once('@') else {
+        return false;
+    };
+    if !matches!(local, "mailer-daemon" | "postmaster") {
+        return false;
+    }
+    let domain_of = |address: &str| {
+        normalize_address(address)
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.to_string())
+    };
+    let bot_address = install
+        .metadata_json()
+        .get("bot_email_address")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    [
+        domain_of(failed_recipient),
+        bot_address.as_deref().and_then(domain_of),
+    ]
+    .iter()
+    .flatten()
+    .any(|domain| domains_aligned(sender_domain, domain))
+}
+
+/// Whether two domains are equal, or one is a subdomain of the other; both
+/// must have at least two labels, so a bare top-level domain aligns with
+/// nothing.
+fn domains_aligned(a: &str, b: &str) -> bool {
+    let a = a.trim_end_matches('.');
+    let b = b.trim_end_matches('.');
+    if !a.contains('.') || !b.contains('.') {
+        return false;
+    }
+    a == b
+        || a.strip_suffix(b).is_some_and(|prefix| prefix.ends_with('.'))
+        || b.strip_suffix(a).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// The operator-facing notice of a refused `/bind` or `/bind-project`
+/// (`command`) from `address`, naming its DKIM verdict `dkim`; `token_owner`
+/// is the AH user who minted the token, when it was valid (it is now spent).
+/// Logged, never mailed: a reply would go to the unauthenticated `From:`.
+pub fn bind_refusal_notice(
+    command: &str,
+    address: &str,
+    dkim: DkimResult,
+    token_owner: Option<&str>,
+) -> String {
+    let domain = address.rsplit_once('@').map_or(address, |(_, domain)| domain);
+    let token = match token_owner {
+        Some(owner) => format!("its token, minted by AH user {owner}, is now spent"),
+        None => "its token was not valid".to_string(),
+    };
+    // What the verdict means for the sender, in the operator's words.
+    let verdict = match dkim {
+        DkimResult::Pass => "a pass",
+        DkimResult::None => "unsigned",
+        DkimResult::Neutral => "signed by other domains only",
+        DkimResult::Fail => "a failing signature, or one covering only part of the body (l=)",
+        DkimResult::TempError => "not verifiable for now (the key lookup failed)",
+    };
+    format!(
+        "email_inbound: refused {command} for {address}: binding an address by email needs \
+         a DKIM signature aligned with {domain} that covers the whole message, and this \
+         message's verdict is {verdict}; {token}. To bind it, enable DKIM signing for \
+         {domain} at its mail provider, mint a new token and send {command} again; there is \
+         no non-email bind path yet"
+    )
+}
+
 /// Normalize an email address (lowercase, trim).
 fn normalize_address(addr: &str) -> String {
     addr.trim().to_ascii_lowercase()
+}
+
+/// The slash command of `event` ([`ah_bot_manager::parse_email_command`]:
+/// its `Subject:`, then the first line of its body).
+///
+/// The `Subject:` of a message with a DKIM `Pass` counts only when the
+/// passing signature covers it ([`ParsedEmailEvent::subject_signed`]): a
+/// signature that leaves `Subject` out of its `h=` tag lets anyone holding
+/// the message put a `Subject: /unbind` (or a `/bind` with their own token)
+/// on it without failing the signature, and the command would then act for
+/// the signed sender.
+///
+/// The body of a message with a DKIM `Pass` counts only when the passing
+/// signature covers how it is read as MIME
+/// ([`ParsedEmailEvent::body_structure_signed`]): the signature covers the
+/// body's bytes, but a `Content-Type:` or `Content-Transfer-Encoding:` it
+/// leaves out of `h=` lets anyone holding the message re-split it (a
+/// top-level `multipart/mixed` whose boundary matches a line of the signed
+/// text) or re-encode it, so that the first body line is whatever they
+/// choose; under a `relaxed` body canonicalization, whitespace the signature
+/// ignores can likewise move where a nested part's body starts, so the body
+/// must also read the same with that whitespace canonicalized. Such a
+/// message is still handled as the sender's ordinary mail (its text reaches
+/// the agent as it would without a command), but no command is taken from
+/// its body.
+///
+/// A message without a pass acts for nobody — its binding commands are
+/// refused and their tokens burned, its `/unbind` is dropped — so its
+/// `Subject:` and body are read as before.
+fn email_command(event: &ParsedEmailEvent) -> Option<ah_bot_manager::EmailParsedCommand> {
+    let subject = if event.dkim != DkimResult::Pass || event.subject_signed {
+        event.parsed.subject.as_str()
+    } else {
+        ""
+    };
+    let body = if event.dkim != DkimResult::Pass || event.body_structure_signed {
+        event.parsed.text_body.as_str()
+    } else {
+        ""
+    };
+    ah_bot_manager::parse_email_command(subject, body)
 }
 
 #[async_trait::async_trait]
@@ -692,6 +854,27 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
         event: ParsedEmailEvent,
         client: Arc<dyn EmailApiClient>,
     ) -> anyhow::Result<()> {
+        // A verdict that may change on retry is neither trusted nor dropped:
+        // the receiving paths retry such a message before it gets here, and
+        // the error makes any other caller do the same.
+        if event.dkim == DkimResult::TempError {
+            return Err(DkimTemporarilyUnavailable.into());
+        }
+        // A binding command without a DKIM pass goes to its refusal before
+        // the DMARC handling below drops failing mail, so every refused
+        // `/bind` or `/bind-project` burns its token and logs its notice,
+        // whatever its verdict.
+        if event.dkim != DkimResult::Pass {
+            if let Some(cmd) = email_command(&event) {
+                if matches!(
+                    cmd,
+                    ah_bot_manager::EmailParsedCommand::Bind { .. }
+                        | ah_bot_manager::EmailParsedCommand::BindProject { .. }
+                ) {
+                    return self.handle_command(install, event, client, cmd).await;
+                }
+            }
+        }
         // 1. DKIM Fail → consult DMARC policy.  When the dispatcher
         //    has no DMARC resolver wired, fall back to M1/M2 behavior
         //    (drop on Fail).  Otherwise the policy gates the action.
@@ -769,31 +952,21 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                 kind = ?bounce.kind,
                 "email_inbound: bounce detected"
             );
-            if !bounce.failed_recipient.is_empty() && matches!(bounce.kind, EmailBounceKind::Hard) {
-                if let Err(err) = self
-                    .chat_bindings
-                    .mark_delivery_failed(EMAIL_CHANNEL_TYPE, &bounce.failed_recipient)
-                    .await
-                {
-                    tracing::warn!(
-                        install_id = install.id,
-                        error = %err,
-                        recipient = %bounce.failed_recipient,
-                        "email_inbound: mark_delivery_failed failed"
-                    );
-                }
-            }
             // An address an agent wrote to (EML-AREQ2) is suppressed for the
             // organization, bound or not: a later send to it is refused before
             // any SMTP traffic.
+            let mut proven_by_threads = false;
             if let Some(threads) = self.agent_threads.get() {
                 match threads.learn_from_bounce(&install, &bounce, event.dkim).await {
-                    Ok(outcome) => tracing::info!(
-                        install_id = install.id,
-                        recipient = %bounce.failed_recipient,
-                        outcome = ?outcome,
-                        "email_inbound: bounce applied to the organization's suppressions"
-                    ),
+                    Ok(outcome) => {
+                        proven_by_threads = matches!(outcome, BounceOutcome::Suppressed(_));
+                        tracing::info!(
+                            install_id = install.id,
+                            recipient = %bounce.failed_recipient,
+                            outcome = ?outcome,
+                            "email_inbound: bounce applied to the organization's suppressions"
+                        )
+                    }
                     Err(err) => tracing::warn!(
                         install_id = install.id,
                         error = %err,
@@ -802,16 +975,53 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                     ),
                 }
             }
+            // Marking a binding delivery-failed stops every reply to it, so a
+            // report must prove it is about mail sent to that address: either
+            // it names a message this mailbox sent there (the agent-thread
+            // proof above), or it comes, DKIM-signed, from the bounce mailbox
+            // of the recipient's own mail domain or of the bot's
+            // ([`bounce_from_reporting_mta`]). A DKIM pass alone proves only
+            // the sender's domain: anyone with a mailbox that signs can send
+            // a report naming any address.
+            if !bounce.failed_recipient.is_empty() && matches!(bounce.kind, EmailBounceKind::Hard) {
+                if proven_by_threads
+                    || bounce_from_reporting_mta(&install, &event, &bounce.failed_recipient)
+                {
+                    if let Err(err) = self
+                        .chat_bindings
+                        .mark_delivery_failed(
+                            EMAIL_CHANNEL_TYPE,
+                            &bounce.failed_recipient,
+                            &install.org_id,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            install_id = install.id,
+                            error = %err,
+                            recipient = %bounce.failed_recipient,
+                            "email_inbound: mark_delivery_failed failed"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        install_id = install.id,
+                        dkim = ?event.dkim,
+                        sender = %sender,
+                        recipient = %bounce.failed_recipient,
+                        "email_inbound: hard bounce not proven to concern mail sent to the recipient; not marking the binding delivery-failed"
+                    );
+                }
+            }
             // Mark seen so the poll loop doesn't redeliver.
             let org = install_to_org(&install);
             let _ = client.mark_as_seen(&org, event.uid).await;
             return Ok(());
         }
 
-        // 3. Slash-command parsing.  Subject + first body line.
-        if let Some(cmd) =
-            ah_bot_manager::parse_email_command(&event.parsed.subject, &event.parsed.text_body)
-        {
+        // 3. Slash-command parsing.  Subject (when it counts, see
+        //    `email_command`) + first body line.
+        if let Some(cmd) = email_command(&event) {
             return self.handle_command(install, event, client, cmd).await;
         }
 
@@ -823,6 +1033,11 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
             .await
             .unwrap_or(None);
         if let Some(_pb) = project_binding {
+            if !self.bound_sender_decision(&install, &sender, event.dkim).is_accepted() {
+                return self
+                    .drop_unauthenticated(&install, &event, &client, &sender, "project_binding")
+                    .await;
+            }
             // Project-bound — delegate to inner for agent invocation
             // in the workspace context.
             tracing::info!(
@@ -838,6 +1053,11 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
             self.chat_bindings.get_active(EMAIL_CHANNEL_TYPE, &sender).await.unwrap_or(None);
         match user_binding {
             Some(b) if b.is_active() => {
+                if !self.bound_sender_decision(&install, &sender, event.dkim).is_accepted() {
+                    return self
+                        .drop_unauthenticated(&install, &event, &client, &sender, "user_binding")
+                        .await;
+                }
                 // Bound — delegate to inner.
                 tracing::info!(
                     install_id = install.id,
@@ -902,11 +1122,47 @@ impl ProductionEmailDispatcher {
         use ah_bot_manager::EmailParsedCommand;
         let sender = normalize_address(&event.parsed.from);
         match cmd {
+            // Binding an address needs proof that the message came from it:
+            // a DKIM pass, which the unsigned-mail opt-out does not replace.
+            // Otherwise anyone could bind any address to their own account
+            // with their own token.
+            EmailParsedCommand::Bind { token } if !matches!(event.dkim, DkimResult::Pass) => {
+                self.refuse_unauthenticated_bind(
+                    &install,
+                    &event,
+                    &client,
+                    &sender,
+                    &token,
+                    CHAT_USER_BIND_SCOPE,
+                    "/bind",
+                )
+                .await
+            }
+            EmailParsedCommand::BindProject { token }
+                if !matches!(event.dkim, DkimResult::Pass) =>
+            {
+                self.refuse_unauthenticated_bind(
+                    &install,
+                    &event,
+                    &client,
+                    &sender,
+                    &token,
+                    CHAT_PROJECT_BIND_SCOPE,
+                    "/bind-project",
+                )
+                .await
+            }
             EmailParsedCommand::Bind { token } => {
                 self.handle_bind(install, event, client, &sender, &token).await
             }
             EmailParsedCommand::BindProject { token } => {
                 self.handle_bind_project(install, event, client, &sender, &token).await
+            }
+            EmailParsedCommand::Unbind
+                if !self.bound_sender_decision(&install, &sender, event.dkim).is_accepted() =>
+            {
+                self.drop_unauthenticated(&install, &event, &client, &sender, "unbind_command")
+                    .await
             }
             EmailParsedCommand::Unbind => {
                 if let Err(err) = self.chat_bindings.revoke(EMAIL_CHANNEL_TYPE, &sender).await {
@@ -928,6 +1184,116 @@ impl ProductionEmailDispatcher {
                 Ok(())
             }
         }
+    }
+
+    /// The bound-sender DKIM gate's decision for a message from `sender`
+    /// whose DKIM verdict is `dkim`: every bound sender needs a DKIM `Pass`.
+    ///
+    /// `install_metadata.dkim_unsigned_opt_out` is still parsed — a
+    /// malformed one is reported, and a configuration carrying one keeps
+    /// loading — but is **not honoured**: binding lookups and `/unbind` are
+    /// not yet scoped by organization, so an opt-out configured on one
+    /// organization's install would let unsigned mail act on the binding an
+    /// address has in another organization
+    /// (`issues/2026-12-11-the-email-dkim-opt-out-is-disabled-until-binding-lookups-are-organization-scoped.org`).
+    /// An install that lists addresses is reported once, at warn level.
+    fn bound_sender_decision(
+        &self,
+        install: &ChatOrgInstall,
+        sender: &str,
+        dkim: DkimResult,
+    ) -> BoundSenderDkimDecision {
+        let policy = BoundSenderDkimPolicy::from_install_metadata(&install.metadata_json())
+            .unwrap_or_else(|err| {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "email_inbound: ignoring a malformed DKIM opt-out; bound senders need a DKIM pass"
+                );
+                BoundSenderDkimPolicy::require_pass()
+            });
+        if policy != BoundSenderDkimPolicy::require_pass() {
+            self.report_opt_out_ignored(install.id);
+        }
+        BoundSenderDkimPolicy::require_pass().decide(sender, dkim)
+    }
+
+    /// Log, once per install, that its `dkim_unsigned_opt_out` is ignored
+    /// ([`Self::bound_sender_decision`]).
+    fn report_opt_out_ignored(&self, install_id: i64) {
+        let first = match self.opt_out_ignored_reported.lock() {
+            Ok(mut reported) => reported.insert(install_id),
+            // A poisoned set only repeats the warning.
+            Err(poisoned) => poisoned.into_inner().insert(install_id),
+        };
+        if first {
+            tracing::warn!(
+                install_id,
+                "email_inbound: install_metadata.dkim_unsigned_opt_out is ignored until binding \
+                 lookups are scoped by organization; every bound sender needs a DKIM pass \
+                 (issues/2026-12-11-the-email-dkim-opt-out-is-disabled-until-binding-lookups-are-organization-scoped.org)"
+            );
+        }
+    }
+
+    /// Refuse a `/bind` or `/bind-project` (`command`) whose message has no
+    /// DKIM pass. The token is burned — consumed without binding — because
+    /// the message may be a forgery carrying a leaked or guessed-at token,
+    /// and a token that survived a refusal could still be spent by whoever
+    /// holds it. Nothing is answered: the only address to answer is the
+    /// unauthenticated `From:`. The refusal is logged at WARN with
+    /// [`bind_refusal_notice`], which says what happened and what to do.
+    #[allow(clippy::too_many_arguments)]
+    async fn refuse_unauthenticated_bind(
+        &self,
+        install: &ChatOrgInstall,
+        event: &ParsedEmailEvent,
+        client: &Arc<dyn EmailApiClient>,
+        sender: &str,
+        token: &str,
+        scope: &str,
+        command: &'static str,
+    ) -> anyhow::Result<()> {
+        let token_owner = self
+            .start_token_signer
+            .consume(token, scope, self.start_token_seen.as_ref())
+            .ok()
+            .map(|claims| claims.ah_user_id);
+        let notice = bind_refusal_notice(command, sender, event.dkim, token_owner.as_deref());
+        tracing::warn!(
+            install_id = install.id,
+            sender = %sender,
+            dkim = ?event.dkim,
+            message_id = %event.parsed.message_id,
+            "{notice}"
+        );
+        let org = install_to_org(install);
+        let _ = client.mark_as_seen(&org, event.uid).await;
+        Ok(())
+    }
+
+    /// Drop a message the bound-sender DKIM gate refused (`action` names
+    /// what it would have done): logged at WARN, marked seen so it is not
+    /// fetched again, not dispatched, and not answered.
+    async fn drop_unauthenticated(
+        &self,
+        install: &ChatOrgInstall,
+        event: &ParsedEmailEvent,
+        client: &Arc<dyn EmailApiClient>,
+        sender: &str,
+        action: &'static str,
+    ) -> anyhow::Result<()> {
+        tracing::warn!(
+            install_id = install.id,
+            sender = %sender,
+            dkim = ?event.dkim,
+            message_id = %event.parsed.message_id,
+            action,
+            "email_inbound: no DKIM pass from the sender's domain; not acting for the address, dropping"
+        );
+        let org = install_to_org(install);
+        let _ = client.mark_as_seen(&org, event.uid).await;
+        Ok(())
     }
 
     async fn handle_bind(
@@ -1103,6 +1469,7 @@ pub fn spawn_mailbox_poll_loop(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let org = install_to_org(&install);
+        let mut temp_errors = TempErrorRetries::default();
         loop {
             tokio::time::sleep(tick).await;
             let stream = match client.poll_inbox(&org).await {
@@ -1144,21 +1511,39 @@ pub fn spawn_mailbox_poll_loop(
                     }
                 };
                 // Parse + DKIM-verify + dispatch.
-                let parsed =
-                    match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw.raw) {
-                        Some(p) => p,
-                        None => {
-                            tracing::warn!(
-                                install_id = install.id,
-                                uid,
-                                "email poll_loop: MIME parse failed"
-                            );
-                            continue;
-                        }
-                    };
-                let from_domain =
-                    parsed.from.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
-                let dkim = client.verify_dkim(&raw.raw, &from_domain).await;
+                let parsed = match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(
+                    &raw.raw,
+                ) {
+                    Some(p) => p,
+                    None => {
+                        // `BODY.PEEK[]` left it unseen: without marking
+                        // it, every pass would fetch it again, forever.
+                        tracing::warn!(
+                            install_id = install.id,
+                            uid,
+                            "email poll_loop: MIME parse failed; marking the message seen, not processing it"
+                        );
+                        let _ = client.mark_as_seen(&org, uid).await;
+                        continue;
+                    }
+                };
+                let retry_key = TempErrorRetries::key_of(&raw.raw);
+                if !temp_errors.should_verify(retry_key, std::time::Instant::now()) {
+                    // Waiting out its backoff after a transient verdict.
+                    continue;
+                }
+                let verified = client.verify_dkim_detailed(&raw.raw, &parsed.from).await;
+                let dkim = temp_errors.verdict(retry_key, verified.result);
+                if dkim == DkimResult::TempError {
+                    // Left unseen and unclaimed: the next poll verifies it
+                    // again, when the key may be reachable.
+                    tracing::warn!(
+                        install_id = install.id,
+                        uid,
+                        "email poll_loop: DKIM key lookup failed transiently; retrying later"
+                    );
+                    continue;
+                }
 
                 // Message-ID dedup: if we've already dispatched this
                 // Message-ID, skip.  Empty Message-IDs (malformed
@@ -1193,7 +1578,9 @@ pub fn spawn_mailbox_poll_loop(
                 }
 
                 let event = match parse_email_event(uid, &raw.raw, dkim) {
-                    Some(e) => e,
+                    Some(e) => e
+                        .with_subject_signed(verified.subject_signed)
+                        .with_body_structure_signed(verified.body_structure_signed),
                     None => continue,
                 };
 
@@ -1206,6 +1593,7 @@ pub fn spawn_mailbox_poll_loop(
                     );
                 }
             }
+            temp_errors.end_pass();
         }
     })
 }
@@ -1404,6 +1792,7 @@ async fn run_install_worker(
     let mut backoff = INITIAL_RECONNECT_BACKOFF;
     let client = resolver.resolve(&install);
     let org = install_to_org(&install);
+    let mut temp_errors = TempErrorRetries::default();
     loop {
         if cancel.is_cancelled() {
             break;
@@ -1428,6 +1817,7 @@ async fn run_install_worker(
             client.clone(),
             dispatcher.clone(),
             deliveries.clone(),
+            &mut temp_errors,
         )
         .await;
 
@@ -1497,6 +1887,7 @@ async fn run_one_poll_cycle(
     client: Arc<dyn EmailApiClient>,
     dispatcher: Arc<dyn EmailInboundDispatcher>,
     deliveries: Arc<ah_bot_manager::ChatWebhookDeliveryStore>,
+    temp_errors: &mut TempErrorRetries,
 ) -> Result<(), String> {
     let stream = client.poll_inbox(org).await.map_err(|e| e.to_string())?;
     let mut s = stream;
@@ -1519,17 +1910,33 @@ async fn run_one_poll_cycle(
         let parsed = match ah_bot_manager::adapters::email::mime::ParsedEmail::parse(&raw.raw) {
             Some(p) => p,
             None => {
+                // `BODY.PEEK[]` left it unseen: without marking it, every
+                // cycle would fetch it again, forever.
                 tracing::warn!(
                     install_id = install.id,
                     uid,
-                    "email supervisor: MIME parse failed"
+                    "email supervisor: MIME parse failed; marking the message seen, not processing it"
                 );
+                let _ = client.mark_as_seen(org, uid).await;
                 continue;
             }
         };
-        let from_domain =
-            parsed.from.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
-        let dkim = client.verify_dkim(&raw.raw, &from_domain).await;
+        let retry_key = TempErrorRetries::key_of(&raw.raw);
+        if !temp_errors.should_verify(retry_key, std::time::Instant::now()) {
+            // Waiting out its backoff after a transient verdict.
+            continue;
+        }
+        let verified = client.verify_dkim_detailed(&raw.raw, &parsed.from).await;
+        let dkim = temp_errors.verdict(retry_key, verified.result);
+        if dkim == DkimResult::TempError {
+            // Left unseen and unclaimed: the next cycle verifies it again.
+            tracing::warn!(
+                install_id = install.id,
+                uid,
+                "email supervisor: DKIM key lookup failed transiently; retrying later"
+            );
+            continue;
+        }
         let dedup_key = if parsed.message_id.is_empty() {
             format!("email-no-msgid-uid-{uid}")
         } else {
@@ -1551,13 +1958,16 @@ async fn run_one_poll_cycle(
             continue;
         }
         let event = match parse_email_event(uid, &raw.raw, dkim) {
-            Some(e) => e,
+            Some(e) => e
+                .with_subject_signed(verified.subject_signed)
+                .with_body_structure_signed(verified.body_structure_signed),
             None => continue,
         };
         if let Err(err) = dispatcher.dispatch(install.clone(), event, client.clone()).await {
             tracing::warn!(install_id = install.id, error = %err, "email supervisor: dispatch error");
         }
     }
+    temp_errors.end_pass();
     Ok(())
 }
 
@@ -1581,10 +1991,251 @@ fn jitter(backoff: Duration) -> Duration {
 // M3: Dispatch a raw email (used by the relay-mode webhook handler).
 // ---------------------------------------------------------------------------
 
+/// How long the mailbox poll leaves a message whose DKIM key lookup keeps
+/// failing transiently ([`DkimResult::TempError`]) for later passes before it
+/// processes the message as failing DKIM: a key that has not come back in an
+/// hour is not a passing outage, and the message must not wait forever. The
+/// relay webhooks need no such bound: the provider stops retrying.
+pub const DKIM_TEMP_ERROR_GIVE_UP: Duration = Duration::from_secs(60 * 60);
+
+/// How long the mailbox poll waits before verifying a message again after
+/// its first transient DKIM verdict. The wait doubles after each further
+/// transient verdict (1, 2, 4, … minutes), so a message is verified about
+/// seven times before [`DKIM_TEMP_ERROR_GIVE_UP`], not on every pass.
+pub const DKIM_TEMP_ERROR_FIRST_RETRY: Duration = Duration::from_secs(60);
+
+/// The most messages one mailbox pass verifies again after a transient DKIM
+/// verdict. The others that are due wait for a later pass, so a mailbox full
+/// of messages whose sender's DNS fails cannot make every pass a burst of key
+/// lookups.
+pub const DKIM_TEMP_ERROR_RETRIES_PER_PASS: usize = 16;
+
+/// One message waiting in [`TempErrorRetries`].
+#[derive(Debug, Clone, Copy)]
+struct PendingRetry {
+    /// When its first transient verdict was met.
+    first_seen: std::time::Instant,
+    /// When it may be verified again.
+    next_retry: std::time::Instant,
+    /// The wait before `next_retry`, doubled after each transient verdict.
+    delay: Duration,
+}
+
+/// One mailbox's memory of the messages left for a later pass because their
+/// DKIM key lookup failed transiently, keyed by the SHA-256 of the message
+/// (not its UID, which a mailbox whose UIDVALIDITY changes reuses). It is
+/// held in memory by the poll task: a restart starts every message's hour
+/// again. A message no longer in the mailbox is forgotten at the end of the
+/// next pass ([`Self::end_pass`]).
+///
+/// A waiting message is verified again only once its backoff has passed
+/// ([`DKIM_TEMP_ERROR_FIRST_RETRY`], doubling), and at most
+/// [`DKIM_TEMP_ERROR_RETRIES_PER_PASS`] waiting messages are verified again
+/// in one pass ([`Self::should_verify`]).
+#[derive(Debug, Default)]
+pub(crate) struct TempErrorRetries {
+    pending: HashMap<[u8; 32], PendingRetry>,
+    seen_this_pass: std::collections::HashSet<[u8; 32]>,
+    retried_this_pass: usize,
+}
+
+impl TempErrorRetries {
+    /// The key a message is remembered by: the SHA-256 of its raw bytes.
+    fn key_of(raw: &[u8]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(raw).into()
+    }
+
+    /// Whether to verify the message `key` in this pass. A message not
+    /// waiting is always verified. A waiting one is verified when its
+    /// backoff has passed and this pass has verified fewer than
+    /// [`DKIM_TEMP_ERROR_RETRIES_PER_PASS`] waiting messages; otherwise the
+    /// caller leaves it unseen for a later pass, and it stays remembered.
+    fn should_verify(&mut self, key: [u8; 32], now: std::time::Instant) -> bool {
+        let Some(pending) = self.pending.get(&key) else {
+            return true;
+        };
+        self.seen_this_pass.insert(key);
+        if now < pending.next_retry || self.retried_this_pass >= DKIM_TEMP_ERROR_RETRIES_PER_PASS {
+            return false;
+        }
+        self.retried_this_pass += 1;
+        true
+    }
+
+    /// The verdict to act on for the message `key` whose verification gave
+    /// `dkim`: a definite verdict as it is (forgetting the message);
+    /// `TempError` while the message has kept failing transiently for less
+    /// than [`DKIM_TEMP_ERROR_GIVE_UP`], so the caller leaves it for a later
+    /// pass; `Fail` once it has kept failing for longer.
+    fn verdict(&mut self, key: [u8; 32], dkim: DkimResult) -> DkimResult {
+        self.verdict_at(
+            key,
+            dkim,
+            std::time::Instant::now(),
+            DKIM_TEMP_ERROR_GIVE_UP,
+        )
+    }
+
+    fn verdict_at(
+        &mut self,
+        key: [u8; 32],
+        dkim: DkimResult,
+        now: std::time::Instant,
+        give_up: Duration,
+    ) -> DkimResult {
+        if dkim != DkimResult::TempError {
+            self.pending.remove(&key);
+            return dkim;
+        }
+        self.seen_this_pass.insert(key);
+        let pending = self.pending.entry(key).or_insert(PendingRetry {
+            first_seen: now,
+            next_retry: now,
+            delay: Duration::ZERO,
+        });
+        if now.saturating_duration_since(pending.first_seen) >= give_up {
+            self.pending.remove(&key);
+            tracing::warn!(
+                "email: DKIM key lookup kept failing transiently; processing the message as failing DKIM"
+            );
+            return DkimResult::Fail;
+        }
+        pending.delay = if pending.delay.is_zero() {
+            DKIM_TEMP_ERROR_FIRST_RETRY
+        } else {
+            pending.delay.saturating_mul(2)
+        };
+        // The last retry falls on the give-up time, not past it.
+        pending.next_retry = (now + pending.delay).min(pending.first_seen + give_up);
+        DkimResult::TempError
+    }
+
+    /// End a pass over the mailbox: forget the messages that were not met
+    /// with a transient verdict during it (gone from the mailbox, or
+    /// resolved), so the memory holds only messages still waiting, and
+    /// reset the pass's retry count.
+    fn end_pass(&mut self) {
+        let seen = std::mem::take(&mut self.seen_this_pass);
+        self.pending.retain(|key, _| seen.contains(key));
+        self.retried_this_pass = 0;
+    }
+}
+
+/// A message's DKIM verdict could not be reached because a key lookup failed
+/// transiently ([`DkimResult::TempError`]). The message was neither acted on
+/// nor recorded as delivered, so the sender's retry is processed afresh; the
+/// relay webhook answers it `503`.
+#[derive(Debug, thiserror::Error)]
+#[error("the sender's DKIM key could not be fetched (transient failure); retry later")]
+pub struct DkimTemporarilyUnavailable;
+
+/// Another dispatch of the same delivery is in progress
+/// ([`dispatch_verified_email`]); the sender should retry, and the relay
+/// webhook answers `503`.
+#[derive(Debug, thiserror::Error)]
+#[error("this delivery is being dispatched; retry later")]
+pub struct DeliveryInProgress;
+
+/// The delivery-dedup key of a raw message delivered to one install — by the
+/// relay webhook, or to an agent mailbox
+/// (`inbound_email::handlers::EmailChannelHandler`): the SHA-256 of the raw
+/// message, scoped by install. A provider's retry carries
+/// the same bytes and is deduplicated; a different message is never taken
+/// for it, whatever its `Message-ID` (which the sender chooses: a forged
+/// message reusing a legitimate one's id must not swallow it), and the same
+/// message delivered to two installs reaches both.
+fn relay_dedup_key(install_id: i64, raw: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!(
+        "email-relay:{install_id}:sha256:{}",
+        hex::encode(Sha256::digest(raw))
+    )
+}
+
+/// The second delivery-dedup key of a raw message (as [`relay_dedup_key`])
+/// whose `Message-ID` its sender's domain signed
+/// ([`ah_bot_manager::EmailDkimVerification::signed_message_id`]): the
+/// `Message-ID`, scoped by install and by the verified `From:` mailbox
+/// ([`ah_bot_manager::EmailDkimVerification::from_mailbox`]). The byte key
+/// alone lets anyone holding a signed message replay it with a header added
+/// (or a `Received:` line, as every relay adds): DKIM still passes and the
+/// bytes differ. A message carrying a signed `Message-ID` again under the
+/// same verified sender is that message again, unless the sender's own
+/// domain signed another message with it — the replay of a `/unbind`
+/// revokes nothing a second time. Scoped by the sender's mailbox, not only
+/// its domain, so that nobody else — another domain, or another user of a
+/// shared domain whose mail that domain signs — can claim the key first by
+/// sending their own message with a copied `Message-ID`; unsigned mail has
+/// the byte key only.
+fn relay_message_id_dedup_key(install_id: i64, sender: &str, message_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    // Hashed: both parts come from the message, and the delivery id has a
+    // fixed shape whatever they hold.
+    let identity = format!(
+        "{}\n{}",
+        sender.trim().to_ascii_lowercase(),
+        message_id.trim()
+    );
+    format!(
+        "email-relay:{install_id}:message-id:{}",
+        hex::encode(Sha256::digest(identity.as_bytes()))
+    )
+}
+
+/// The delivery-dedup keys of the raw message `raw` for the install
+/// `install_id`, given its verification by the verifier the Email Channel acts
+/// on ([`ah_bot_manager::EmailDkimVerification`]): the byte key
+/// ([`relay_dedup_key`]) and, when its sender's domain signed its
+/// `Message-ID`, also that, scoped by the verified sender
+/// ([`relay_message_id_dedup_key`]). It is a duplicate when either key was
+/// dispatched before. Shared by the relay webhook ([`dispatch_raw_email`]) and
+/// the agent-mailbox handoff (`inbound_email::handlers::EmailChannelHandler`).
+pub fn raw_email_dedup_keys(
+    install_id: i64,
+    raw: &[u8],
+    verification: &ah_bot_manager::EmailDkimVerification,
+) -> Vec<String> {
+    let mut dedup_keys = vec![relay_dedup_key(install_id, raw)];
+    // Both from the verifier's own parse of the message: the `From:`
+    // mailbox it matched against the sender, and the `Message-ID` field its
+    // signature covers — never `mail-parser`'s readings of them.
+    if let (Some(sender), Some(message_id)) = (
+        verification.from_mailbox.as_deref(),
+        verification.signed_message_id.as_deref(),
+    ) {
+        dedup_keys.push(relay_message_id_dedup_key(install_id, sender, message_id));
+    }
+    dedup_keys
+}
+
+/// The longest the dispatch of a claimed delivery may run
+/// ([`dispatch_verified_email`]): below the claim's takeover time
+/// ([`ah_bot_manager::webhook_deliveries::PENDING_CLAIM_TTL_SECS`]), with
+/// two minutes to settle, so a claim is never taken over — and the message
+/// dispatched a second time — while its first dispatch still runs. A
+/// dispatch that outlasts it is cancelled at its next `.await` and its claim
+/// released, so the sender's retry dispatches it again; whatever the
+/// cancelled dispatch had already done (a reply sent) may then be done
+/// twice.
+pub const CLAIMED_DISPATCH_TIMEOUT: Duration =
+    Duration::from_secs((ah_bot_manager::webhook_deliveries::PENDING_CLAIM_TTL_SECS - 120) as u64);
+
+// The dispatch bound must stay below the claim TTL (above).
+const _: () = assert!(
+    CLAIMED_DISPATCH_TIMEOUT.as_secs()
+        < ah_bot_manager::webhook_deliveries::PENDING_CLAIM_TTL_SECS as u64
+);
+
 /// Process a raw MIME blob received via a relay-mode webhook.  The
 /// pipeline mirrors the IMAP-pull worker's: parse → DKIM verify →
 /// dedup → dispatch.  The caller passes a synthetic `uid` for the
-/// audit trail.
+/// audit trail. A transient DKIM verdict is returned as
+/// [`DkimTemporarilyUnavailable`] before anything is recorded.
+///
+/// The delivery is deduplicated by [`raw_email_dedup_keys`]: by its bytes
+/// and, when its sender's domain signed its `Message-ID`, also by that,
+/// scoped by the verified sender.
 pub async fn dispatch_raw_email(
     install: ChatOrgInstall,
     client: Arc<dyn EmailApiClient>,
@@ -1599,14 +2250,13 @@ pub async fn dispatch_raw_email(
             anyhow::bail!("MIME parse failed");
         }
     };
-    let from_domain = parsed.from.split_once('@').map(|(_, d)| d.to_string()).unwrap_or_default();
-    let dkim = client.verify_dkim(&raw_bytes, &from_domain).await;
-    let dedup_key = if parsed.message_id.is_empty() {
-        format!("email-relay-uid-{synthetic_uid}")
-    } else {
-        parsed.message_id.clone()
-    };
-    dispatch_verified_email(
+    let verification = client.verify_dkim_detailed(&raw_bytes, &parsed.from).await;
+    let dkim = verification.result;
+    if dkim == DkimResult::TempError {
+        return Err(DkimTemporarilyUnavailable.into());
+    }
+    let dedup_keys = raw_email_dedup_keys(install.id, &raw_bytes, &verification);
+    dispatch_verified_email_within(
         VerifiedEmail {
             install,
             client,
@@ -1615,8 +2265,11 @@ pub async fn dispatch_raw_email(
             raw: &raw_bytes,
             uid: synthetic_uid,
             dkim,
+            subject_signed: verification.subject_signed,
+            body_structure_signed: verification.body_structure_signed,
         },
-        &dedup_key,
+        &dedup_keys,
+        CLAIMED_DISPATCH_TIMEOUT,
     )
     .await
 }
@@ -1637,26 +2290,361 @@ pub struct VerifiedEmail<'a> {
     pub uid: u32,
     /// The DKIM verdict.
     pub dkim: DkimResult,
+    /// Whether the verdict's passing signature covers the message's one
+    /// `Subject:` ([`ah_bot_manager::EmailDkimVerification::subject_signed`]);
+    /// a command is taken from the `Subject:` of a passing message only then.
+    pub subject_signed: bool,
+    /// Whether the verdict's passing signature covers how the body is read as
+    /// MIME
+    /// ([`ah_bot_manager::EmailDkimVerification::body_structure_signed`]); a
+    /// command is taken from the body of a passing message only then.
+    pub body_structure_signed: bool,
 }
 
 /// The shared tail of every raw-message path into the Email Channel: claim
-/// `dedup_key` (a delivery seen before is acknowledged without dispatch), then
-/// parse the event and hand it to the install's dispatcher.
+/// `dedup_keys` ([`raw_email_dedup_keys`]; a delivery dispatched before under
+/// any of them is acknowledged without dispatch), then parse the event and
+/// hand it to the install's dispatcher.
+/// The claim is pending while the message is dispatched: a concurrent
+/// duplicate gets [`DeliveryInProgress`] (the relay answers it `503`, so the
+/// provider retries) — never an acknowledgement of a dispatch that may still
+/// fail. The claim is completed when the dispatch succeeds and released when
+/// it fails, so the sender's retry is processed. A dispatch that failed after
+/// sending a command's reply (`/help`, `/unbind`) sends it again on the
+/// retry. The dispatch is bounded by [`CLAIMED_DISPATCH_TIMEOUT`].
 pub async fn dispatch_verified_email(
     email: VerifiedEmail<'_>,
-    dedup_key: &str,
+    dedup_keys: &[String],
 ) -> anyhow::Result<()> {
-    let fresh = email
-        .deliveries
-        .record_if_new(dedup_key, "email", Some(email.install.id), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("dedup: {e}"))?;
-    if !fresh {
-        return Ok(());
+    dispatch_verified_email_within(email, dedup_keys, CLAIMED_DISPATCH_TIMEOUT).await
+}
+
+/// [`dispatch_verified_email`] under several dedup keys, with the dispatch
+/// bounded by `timeout`. Every key is claimed before the dispatch: a key
+/// already dispatched makes the message a duplicate (the keys this call
+/// claimed are completed, so a later copy under them is one too), and a key
+/// whose dispatch is in progress makes it [`DeliveryInProgress`] (the keys
+/// this call claimed are released). The keys are settled together.
+async fn dispatch_verified_email_within(
+    email: VerifiedEmail<'_>,
+    dedup_keys: &[String],
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deliveries = Arc::clone(&email.deliveries);
+    let install_id = email.install.id;
+    let mut held: Vec<(&str, ClaimToken)> = Vec::with_capacity(dedup_keys.len());
+    for key in dedup_keys {
+        let claim = match deliveries.claim(key, "email", Some(install_id)).await {
+            Ok(claim) => claim,
+            Err(err) => {
+                settle_claims(&deliveries, &held, false).await;
+                return Err(anyhow::anyhow!("dedup: {err}"));
+            }
+        };
+        match claim {
+            DeliveryClaim::Claimed(token) => held.push((key.as_str(), token)),
+            DeliveryClaim::Done => {
+                settle_claims(&deliveries, &held, true).await;
+                return Ok(());
+            }
+            DeliveryClaim::InProgress => {
+                settle_claims(&deliveries, &held, false).await;
+                return Err(DeliveryInProgress.into());
+            }
+        }
     }
-    let event = match parse_email_event(email.uid, email.raw, email.dkim) {
-        Some(e) => e,
-        None => anyhow::bail!("parse_email_event returned None"),
+    let outcome = match parse_email_event(email.uid, email.raw, email.dkim) {
+        Some(event) => {
+            let event = event
+                .with_subject_signed(email.subject_signed)
+                .with_body_structure_signed(email.body_structure_signed);
+            let dispatch = email.dispatcher.dispatch(email.install, event, email.client);
+            match tokio::time::timeout(timeout, dispatch).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(anyhow::anyhow!(
+                    "the dispatch did not finish within {timeout:?}; cancelled, claim released"
+                )),
+            }
+        }
+        None => Err(anyhow::anyhow!("parse_email_event returned None")),
     };
-    email.dispatcher.dispatch(email.install, event, email.client).await
+    settle_claims(&deliveries, &held, outcome.is_ok()).await;
+    outcome
+}
+
+/// Complete (`dispatched`) or release the claims `held`. A claim that cannot
+/// be settled is logged: a retry then waits for it to expire.
+async fn settle_claims(
+    deliveries: &ah_bot_manager::ChatWebhookDeliveryStore,
+    held: &[(&str, ClaimToken)],
+    dispatched: bool,
+) {
+    for (key, token) in held {
+        let settled = if dispatched {
+            deliveries.complete(key, token).await
+        } else {
+            deliveries.release(key, token).await
+        };
+        if let Err(err) = settled {
+            tracing::warn!(
+                error = %err,
+                dispatched,
+                "email: settling the delivery claim failed; a retry waits for the claim to expire"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod temp_error_tests {
+    use super::*;
+
+    /// A transient verdict is retried within the give-up window and becomes
+    /// `Fail` after it; a definite verdict ends the retries for its message,
+    /// and a message not met during a pass is forgotten at its end.
+    ///
+    /// Falsifying mutations: `verdict_at` returning `TempError` forever — the
+    /// message past the window is never processed; `end_pass` keeping every
+    /// entry — the memory grows with messages long gone.
+    #[test]
+    fn transient_dkim_verdict_is_retried_then_given_up() {
+        let mut retries = TempErrorRetries::default();
+        let start = std::time::Instant::now();
+        let window = Duration::from_secs(60);
+        let (a, b, gone) = ([7u8; 32], [8u8; 32], [9u8; 32]);
+        assert_eq!(
+            retries.verdict_at(a, DkimResult::TempError, start, window),
+            DkimResult::TempError
+        );
+        assert_eq!(
+            retries.verdict_at(a, DkimResult::TempError, start + window / 2, window),
+            DkimResult::TempError
+        );
+        assert_eq!(
+            retries.verdict_at(a, DkimResult::TempError, start + window, window),
+            DkimResult::Fail,
+            "past the window the message is processed as failing DKIM"
+        );
+        assert_eq!(
+            retries.verdict_at(b, DkimResult::TempError, start, window),
+            DkimResult::TempError
+        );
+        assert_eq!(
+            retries.verdict_at(b, DkimResult::Pass, start + window / 2, window),
+            DkimResult::Pass
+        );
+        assert!(
+            retries.pending.is_empty(),
+            "resolved messages are forgotten"
+        );
+
+        retries.verdict_at(gone, DkimResult::TempError, start, window);
+        retries.end_pass();
+        assert_eq!(retries.pending.len(), 1, "met during the pass: kept");
+        retries.end_pass();
+        assert!(
+            retries.pending.is_empty(),
+            "not met during a pass: forgotten"
+        );
+    }
+
+    /// A message with a transient verdict is not verified again on every
+    /// pass: it waits `DKIM_TEMP_ERROR_FIRST_RETRY`, then twice as long after
+    /// each further transient verdict, so it is verified a handful of times
+    /// before the hour is up — the last time at the give-up time, which makes
+    /// it `Fail`. A message waiting out its backoff is still remembered at
+    /// the end of the pass.
+    ///
+    /// Falsifying mutations in `TempErrorRetries`: `should_verify` ignoring
+    /// `next_retry` — the message is verified again 30 seconds after its
+    /// first transient verdict; the delay not doubling (always
+    /// `DKIM_TEMP_ERROR_FIRST_RETRY`) — it is verified again a minute after
+    /// its second, and about sixty times in the hour.
+    #[test]
+    fn transient_dkim_verdict_backs_off_exponentially() {
+        let mut retries = TempErrorRetries::default();
+        let t0 = std::time::Instant::now();
+        let key = [1u8; 32];
+        let first = DKIM_TEMP_ERROR_FIRST_RETRY;
+        let give_up = DKIM_TEMP_ERROR_GIVE_UP;
+
+        assert!(retries.should_verify(key, t0), "a new message is verified");
+        assert_eq!(
+            retries.verdict_at(key, DkimResult::TempError, t0, give_up),
+            DkimResult::TempError
+        );
+        assert!(
+            !retries.should_verify(key, t0 + first / 2),
+            "not before its first retry time"
+        );
+        retries.end_pass();
+        assert_eq!(
+            retries.pending.len(),
+            1,
+            "a message waiting out its backoff is kept"
+        );
+
+        assert!(retries.should_verify(key, t0 + first));
+        assert_eq!(
+            retries.verdict_at(key, DkimResult::TempError, t0 + first, give_up),
+            DkimResult::TempError
+        );
+        retries.end_pass();
+        assert!(
+            !retries.should_verify(key, t0 + first + first),
+            "the wait doubled: not one minute after the second verdict"
+        );
+        retries.end_pass();
+        assert!(retries.should_verify(key, t0 + first * 3));
+
+        // Verify it whenever it is due until it is given up.
+        let mut now = t0 + first * 3;
+        let mut verifications = 2;
+        loop {
+            verifications += 1;
+            let verdict = retries.verdict_at(key, DkimResult::TempError, now, give_up);
+            if verdict == DkimResult::Fail {
+                break;
+            }
+            assert_eq!(verdict, DkimResult::TempError);
+            now = retries.pending[&key].next_retry;
+            retries.end_pass();
+            assert!(retries.should_verify(key, now), "due at its retry time");
+        }
+        assert_eq!(
+            now,
+            t0 + give_up,
+            "the last retry falls on the give-up time"
+        );
+        assert!(
+            verifications <= 8,
+            "verified {verifications} times in the hour, not on every pass"
+        );
+    }
+
+    /// One pass verifies at most `DKIM_TEMP_ERROR_RETRIES_PER_PASS` waiting
+    /// messages again; the others that are due wait for the next pass, and
+    /// are remembered meanwhile. Messages not waiting are always verified.
+    ///
+    /// Falsifying mutation: `should_verify` without its per-pass cap — every
+    /// due message is verified in the same pass.
+    #[test]
+    fn transient_dkim_retries_are_capped_per_pass() {
+        let mut retries = TempErrorRetries::default();
+        let t0 = std::time::Instant::now();
+        let give_up = DKIM_TEMP_ERROR_GIVE_UP;
+        let keys: Vec<[u8; 32]> =
+            (0..=DKIM_TEMP_ERROR_RETRIES_PER_PASS).map(|i| [i as u8; 32]).collect();
+        for key in &keys {
+            retries.verdict_at(*key, DkimResult::TempError, t0, give_up);
+        }
+        retries.end_pass();
+
+        let due = t0 + DKIM_TEMP_ERROR_FIRST_RETRY;
+        let verified: Vec<bool> = keys.iter().map(|key| retries.should_verify(*key, due)).collect();
+        assert_eq!(
+            verified.iter().filter(|v| **v).count(),
+            DKIM_TEMP_ERROR_RETRIES_PER_PASS,
+            "one pass verifies at most the cap"
+        );
+        assert!(
+            !verified[DKIM_TEMP_ERROR_RETRIES_PER_PASS],
+            "the last one waits"
+        );
+        assert!(
+            retries.should_verify([0xEE; 32], due),
+            "a new message is verified"
+        );
+        retries.end_pass();
+        assert_eq!(
+            retries.pending.len(),
+            keys.len(),
+            "the deferred one is kept"
+        );
+        assert!(
+            retries.should_verify(keys[DKIM_TEMP_ERROR_RETRIES_PER_PASS], due),
+            "and verified in the next pass"
+        );
+    }
+}
+
+#[cfg(test)]
+mod claimed_dispatch_tests {
+    use super::*;
+
+    /// A dispatcher that never finishes, as one stuck on a hung agent.
+    struct Hung;
+
+    #[async_trait::async_trait]
+    impl EmailInboundDispatcher for Hung {
+        async fn dispatch(
+            &self,
+            _install: ChatOrgInstall,
+            _event: ParsedEmailEvent,
+            _client: Arc<dyn EmailApiClient>,
+        ) -> anyhow::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    fn install() -> ChatOrgInstall {
+        ChatOrgInstall {
+            id: 7,
+            channel_id: "channel".to_string(),
+            channel_type: "email".to_string(),
+            platform_org_id: "bot@acme.com".to_string(),
+            platform_base_url: None,
+            access_token_enc: Vec::new(),
+            org_id: "tenant".to_string(),
+            installed_by_ah_user_id: "installer".to_string(),
+            installed_at: "2026-12-11T00:00:00Z".to_string(),
+            revoked_at: None,
+            install_metadata: None,
+            enterprise_id: None,
+        }
+    }
+
+    /// A claimed delivery's dispatch is bounded: one that does not finish is
+    /// cancelled and its claim released, before the claim could be taken
+    /// over, so the sender's retry dispatches it — never two dispatches at
+    /// once.
+    ///
+    /// Falsifying mutation: `dispatch_verified_email_within` awaiting the
+    /// dispatch without `tokio::time::timeout` — the dispatch never returns
+    /// and the claim stays pending.
+    #[tokio::test]
+    async fn a_claimed_dispatch_that_outlasts_its_bound_releases_the_claim() {
+        let db = ah_local_db::Database::open_in_memory().await.expect("open the database");
+        let deliveries = Arc::new(ah_bot_manager::ChatWebhookDeliveryStore::new(Arc::new(db)));
+        let resolver = Arc::new(ah_bot_manager::StaticDkimResolver::new());
+        let raw = b"From: alice@example.com\r\nTo: bot@acme.com\r\nSubject: hi\r\n\
+                    Message-ID: <hung@example.com>\r\n\r\nbody\r\n";
+        let email = VerifiedEmail {
+            install: install(),
+            client: Arc::new(ah_bot_manager::RealEmailApiClient::new(resolver)),
+            dispatcher: Arc::new(Hung),
+            deliveries: Arc::clone(&deliveries),
+            raw: &raw[..],
+            uid: 1,
+            dkim: DkimResult::Pass,
+            subject_signed: false,
+            body_structure_signed: false,
+        };
+        let keys = ["hung-delivery".to_string()];
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(30),
+            dispatch_verified_email_within(email, &keys, Duration::from_millis(100)),
+        )
+        .await;
+        let outcome = bounded.expect("the dispatch is bounded");
+        assert!(outcome.is_err(), "a dispatch cut off is a failure");
+        assert!(
+            matches!(
+                deliveries.claim("hung-delivery", "email", Some(7)).await,
+                Ok(DeliveryClaim::Claimed(_))
+            ),
+            "the claim was released"
+        );
+    }
 }

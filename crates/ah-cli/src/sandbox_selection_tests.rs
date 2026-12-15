@@ -396,6 +396,29 @@ fn tmpfs_size_is_admitted_on_both_launch_paths_and_lowered() {
     }
 }
 
+/// `--allow-containers no` is admitted on both launch paths, which both
+/// deny the workload namespace creation under it (SBP-M4), and lowered as
+/// `containers = false`, which each path hands to `create_sandbox`; `yes`
+/// lowers as `true`.
+#[cfg(target_os = "linux")]
+#[test]
+fn containers_is_admitted_on_both_launch_paths_and_lowered() {
+    for path in [AGENT_START, LinuxLocalLaunchPath::Sandbox] {
+        for (value, lowered) in [("no", false), ("yes", true)] {
+            let resolved = resolve(&["--allow-containers", value]).expect("resolves");
+            let admitted = admit_sandbox(&resolved.spec, &sensitive_data_paths(), path)
+                .unwrap_or_else(|refused| {
+                    panic!("{path:?} enforces --allow-containers {value}: {refused}")
+                });
+            assert_eq!(
+                admitted.settings.containers,
+                Some(lowered),
+                "{path:?}: --allow-containers {value}"
+            );
+        }
+    }
+}
+
 /// A devcontainer spec with an egress allowlist is refused naming `network`
 /// (no test has measured that cell), and the same spec without it is
 /// admitted; a pids limit other than the kind's default is refused too.

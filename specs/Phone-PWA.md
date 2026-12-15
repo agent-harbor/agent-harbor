@@ -122,7 +122,11 @@ One worker at `/sw.js` (scope `/`, served `Cache-Control: no-cache`, `Service-Wo
 - **Notes:** uploads queued notes when the network returns ([Voice Notes on the Phone](#voice-notes-on-the-phone)).
   _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._ It registers a
   Background Sync for the queue where the browser has one (Chromium), so the notes go up even
-  with the app closed; Safari has none, and the next launch uploads them.
+  with the app closed; Safari has none, and the next launch uploads them. The worker uploads
+  through the page's own queue module, bundled from the app's sources with the app's Vite
+  configuration (its source aliases and the l10n plugin), so its messages are compiled as
+  the page's are. The worker loads no catalogs: its messages, such as a failed upload's
+  stored reason, are in the source language.
 
 Reference: [W3C, Service Workers](https://www.w3.org/TR/service-workers/).
 

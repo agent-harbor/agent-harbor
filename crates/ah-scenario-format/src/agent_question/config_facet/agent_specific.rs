@@ -169,7 +169,7 @@ impl NativeTarget {
 
 /// Where the SAC-M12 measurements are recorded.
 const SAC_M12_MEASUREMENTS: &str = "milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M12 \
-     Implementation Details: Measurements (xps-nixos, 2026-12-08)";
+     Implementation Details: Measurements (2026-12-08)";
 
 const fn measured(version: &'static str) -> Basis {
     Basis::Measured {

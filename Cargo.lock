@@ -1262,6 +1262,7 @@ dependencies = [
 name = "ah-background"
 version = "0.6.19"
 dependencies = [
+ "ah-automation-sessions",
  "ah-core",
  "ah-domain-types",
  "ah-l10n",
@@ -1304,6 +1305,10 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tray-icon",
+ "unicode-bidi",
+ "unicode-properties",
+ "unicode-width 0.2.0",
+ "uuid",
  "x11rb",
  "zbus 5.16.0",
 ]
@@ -1654,6 +1659,7 @@ dependencies = [
  "ah-vm",
  "ah-vm-recipe",
  "ah-voice",
+ "ah-voice-endpoint",
  "ah-workflows",
  "ah-workspace-delta",
  "ah-workspace-template",
@@ -4610,10 +4616,12 @@ dependencies = [
  "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
+ "ah-vault-crypto",
  "ah-vault-sync-client",
  "ah-vcs-activity",
  "ah-vm",
  "ah-voice",
+ "ah-voice-endpoint",
  "ah-workflows",
  "ah-workspace-delta",
  "ah-workspace-template",
@@ -4693,6 +4701,7 @@ dependencies = [
  "tokio-tungstenite 0.23.1",
  "tokio-util",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "tower",
  "tower-http",
  "tower_governor",
@@ -4813,6 +4822,7 @@ dependencies = [
 name = "ah-sandbox-windows"
 version = "0.6.19"
 dependencies = [
+ "ah-domain-types",
  "ah-proc-contain",
  "ah-sandbox",
  "ah-sandbox-supervisor-proto",
@@ -4822,6 +4832,7 @@ dependencies = [
  "detours-rs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -5010,6 +5021,7 @@ dependencies = [
  "ah-foreign-sqlite",
  "dirs 5.0.1",
  "fastembed",
+ "libc",
  "libloading 0.9.0",
  "ort",
  "rusqlite",
@@ -5778,6 +5790,7 @@ dependencies = [
  "cpal",
  "dirs 5.0.1",
  "futures",
+ "getrandom 0.3.4",
  "hound",
  "libc",
  "ort",
@@ -5797,6 +5810,24 @@ dependencies = [
  "url",
  "which 7.0.3",
  "whisper-rs",
+]
+
+[[package]]
+name = "ah-voice-endpoint"
+version = "0.6.19"
+dependencies = [
+ "ah-vault-crypto",
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]

@@ -1977,6 +1977,10 @@ lets =ah muse= start, logged in, on every fleet host.
   imports that; see Implementation Details. The Meta-account login is synced
   to every device only after the measurement of CRED-AREQ14; until then a
   Meta API key is what starts =ah muse= on every host.)
+  Spec approval: the SAC-M15 spec as landed in a2d06f1cdcb4 (CRED-AREQ14 and
+  the Muse design, including holding an imported Meta-account login on its
+  importing host until the CRED-AREQ14 cross-host measurement) was approved by
+  the operator on 2026-12-13 (relayed by sac-mgr).
 - [ ] The operator's step: when the code has landed, print
   =SAC-M15 BLOCKED: decision needed: operator import= naming the exact command
   to run on m4 (where the operator's Muse login is) and what it reads; the

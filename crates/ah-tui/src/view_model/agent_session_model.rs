@@ -137,12 +137,37 @@ pub struct OutputModal {
     pub body: String,
 }
 
+/// How many cards the last render showed in the timeline. Atomic so the view
+/// model stays `Sync` while the view records it through a shared reference;
+/// a clone copies the value.
+#[derive(Debug, Default)]
+struct ShownCards(std::sync::atomic::AtomicUsize);
+
+impl ShownCards {
+    fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, cards: usize) {
+        self.0.store(cards, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Clone for ShownCards {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(self.get()))
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentSessionViewModel {
     title: String,
     activity: Vec<AgentActivityRow>,
     scroll: usize,
     viewport_rows: usize,
+    /// How many cards the last render showed in the timeline: what a screen
+    /// step (PageUp, PageDown) moves by ([`Self::screen_cards`]).
+    shown_cards: ShownCards,
     auto_follow: bool,
     fork_index: Option<usize>,
     show_fork_tooltip: bool,
@@ -428,6 +453,7 @@ impl AgentSessionViewModel {
             activity,
             scroll: 0,
             viewport_rows,
+            shown_cards: ShownCards::default(),
             auto_follow: true,
             fork_index: None,
             show_fork_tooltip: false,
@@ -959,7 +985,7 @@ impl AgentSessionViewModel {
 
     pub fn scroll_down(&mut self, delta: usize) {
         self.clamp_scroll();
-        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.max_scroll();
         self.scroll = (self.scroll + delta).min(max_scroll);
         if self.scroll == max_scroll {
             self.auto_follow = true;
@@ -1008,7 +1034,7 @@ impl AgentSessionViewModel {
     /// returns an empty range, and the viewport goes blank (the "overscroll"
     /// bug observed in Codex sessions).
     fn clamp_scroll(&mut self) {
-        let max_scroll = self.display_len().saturating_sub(self.viewport_rows);
+        let max_scroll = self.max_scroll();
         if self.scroll > max_scroll {
             self.scroll = max_scroll;
         }
@@ -1052,10 +1078,34 @@ impl AgentSessionViewModel {
         // member's index, which the view draws as the group's card.
         let display = self.display_indices();
         // Defensively clamp scroll to avoid empty ranges when activity shrank.
-        let max_scroll = display.len().saturating_sub(self.viewport_rows);
+        let max_scroll = display.len().saturating_sub(self.screen_cards());
         let scroll = self.scroll.min(max_scroll);
         let end = (scroll + self.viewport_rows).min(display.len());
         display[scroll..end].to_vec()
+    }
+
+    /// How many cards a screen step (PageUp, PageDown) moves by: the cards
+    /// the last render showed, or `viewport_rows` before a render reported
+    /// them. A card takes two terminal rows or more, so a step of
+    /// `viewport_rows` cards would skip the cards between two screens.
+    pub fn screen_cards(&self) -> usize {
+        match self.shown_cards.get() {
+            0 => self.viewport_rows.max(1),
+            shown => shown.min(self.viewport_rows).max(1),
+        }
+    }
+
+    /// Record how many cards the render just showed in the timeline area
+    /// (see [`Self::screen_cards`]). Called by the view with a shared
+    /// reference, as it renders from one.
+    pub fn record_shown_cards(&self, cards: usize) {
+        self.shown_cards.set(cards);
+    }
+
+    /// The largest scroll offset: one screen of cards from the end, so the
+    /// screen steps reach every card.
+    fn max_scroll(&self) -> usize {
+        self.display_len().saturating_sub(self.screen_cards())
     }
 
     /// How many rows the presentation shows: what the scroll counts.
@@ -2320,14 +2370,14 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ScrollDownOneScreen => {
-                self.scroll_down(self.viewport_rows.max(1));
-                self.move_selection_down(self.viewport_rows.max(1));
+                self.scroll_down(self.screen_cards());
+                self.move_selection_down(self.screen_cards());
                 Some(AgentSessionMsg::RedrawRequested)
             }
             KeyboardOperation::ScrollUpOneScreen => {
                 self.auto_follow = false;
-                self.scroll_up(self.viewport_rows.max(1));
-                self.move_selection_up(self.viewport_rows.max(1));
+                self.scroll_up(self.screen_cards());
+                self.move_selection_up(self.screen_cards());
                 Some(AgentSessionMsg::RedrawRequested)
             }
             // The cards have no control box (AAT-AREQ1): `Tab` moves between

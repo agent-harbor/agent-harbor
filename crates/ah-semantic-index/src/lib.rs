@@ -10,6 +10,7 @@ pub mod chunking;
 pub mod docset_ingester;
 pub mod embedding;
 pub mod evaluation;
+pub mod index_db;
 #[cfg(feature = "fastembed")]
 mod onnx_runtime;
 pub mod scanner;

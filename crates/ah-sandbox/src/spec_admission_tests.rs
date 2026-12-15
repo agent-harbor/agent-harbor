@@ -64,7 +64,7 @@ fn with_row(kind: &str, row: MatrixRow) -> SandboxSpec {
         MatrixRow::HostView => doc["filesystem"]["host_view"] = json!("system"),
         MatrixRow::Mode => doc["filesystem"]["access"] = json!("static"),
         MatrixRow::TmpfsSize => doc["filesystem"]["tmpfs_size"] = json!(1073741824u64),
-        MatrixRow::Nesting => doc["nesting"]["containers"] = json!(false),
+        MatrixRow::Nesting => doc["nesting"]["vms"] = json!(false),
         MatrixRow::Process => doc["process"]["debug"] = json!(false),
         MatrixRow::Escape => doc["escape"] = json!("denied"),
         MatrixRow::NetworkAllowlist => {
@@ -116,7 +116,7 @@ fn expected_field(row: MatrixRow) -> &'static str {
         MatrixRow::HostView => "filesystem.host_view",
         MatrixRow::Mode => "filesystem.access",
         MatrixRow::TmpfsSize => "filesystem.tmpfs_size",
-        MatrixRow::Nesting => "nesting.containers",
+        MatrixRow::Nesting => "nesting.vms",
         MatrixRow::Process => "process.debug",
         MatrixRow::Escape => "escape",
         MatrixRow::NetworkAllowlist | MatrixRow::NetworkBrokered => "network",
@@ -130,7 +130,7 @@ fn expected_field(row: MatrixRow) -> &'static str {
 /// Linux `local`'s still unmeasured `escape`) admits the field, a refused
 /// or gated (without a witness) cell refuses it naming the field, and
 /// nothing else is refused. [`with_row`]'s value of an until-enforced row
-/// (`containers = false`, `debug = false`) is one no launch path enforces,
+/// (`vms = false`, `debug = false`) is one no launch path enforces,
 /// so it is refused on Linux `local` whatever the launch path. Negative
 /// control per backend and launch path: its defaults are admitted, so a
 /// refusal is the row's field.
@@ -310,9 +310,10 @@ fn with_value(kind: &str, pointer: &str, value: &Value) -> Value {
 /// it is not enforced yet, and admits the default and each value the path
 /// enforces, carrying it into the lowering (SBP-M4, measured through `ah
 /// sandbox` and `ah agent start`). `vms` and the `mmap_exec` policy are read
-/// by no launcher; `containers = false` and `debug = false` deny nothing;
-/// both paths size their private `/tmp` from `tmpfs_size` (`0`: none),
-/// and `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
+/// by no launcher; `debug = false` denies nothing; on both paths
+/// `containers = false` denies namespace creation and `true` exposes the
+/// host's `/dev/fuse`, both paths size their private `/tmp` from
+/// `tmpfs_size` (`0`: none), and `kvm = true` exposes `/dev/kvm`, as asked. `escape` is still admitted
 /// either way (its refusal waits on the REST substrate's specification).
 #[test]
 fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
@@ -334,8 +335,8 @@ fn linux_local_refuses_each_value_its_launch_path_does_not_enforce() {
         (
             "/nesting/containers",
             json!(false),
-            &[],
-            "nesting.containers",
+            &[Sandbox, AgentStart],
+            "",
         ),
         ("/nesting/vms", json!(false), &[], "nesting.vms"),
         ("/nesting/kvm", json!(true), &[Sandbox, AgentStart], ""),

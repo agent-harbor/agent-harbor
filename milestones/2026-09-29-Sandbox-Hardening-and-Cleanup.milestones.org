@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Implement M1: Hardcoded Sensitive Path Blacklist Floor in macOS SBPL Generation
-  :last_updated: 2026-09-29
+  :last_updated: 2026-12-15
   :current_milestone: M1
   :executive_summary: Enforcement of non-negotiable security blacklist on macOS, dynamic path approval persistence, and clean removal of legacy ah agent sandbox CLI alias.
   :status: active
@@ -83,3 +83,58 @@
     - crates/ah-cli/src/lib.rs
     - crates/ah-cli/src/main.rs
     - crates/ah-cli/tests/agent_command_cli.rs
+
+** MACINT-M1: Verify daemon transport and sandbox isolation on macOS
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+   These checks consolidate original items 1–9 and the later daemon report
+   (1–8) in the [[file:../docs/archive/milestone-status/2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md::### Implementation milestones (each must be verifiable by automated tests)][macOS test record]].
+   Use =ah sandbox= and the test daemon. The original CLI spellings, setup
+   commands and proposed test names are historical. The whole-filesystem
+   chroot check requires MACSB-AREQ4 and the signed FSKit app from
+   [[file:2026-11-02-Background-Process-Packaging.milestones.org][Background Process Packaging BPP-M4]].
+   Keep the other checks runnable separately.
+
+*** Deliverables
+    - [ ] Start with item 8. Document and validate the test daemon rebuild, restart and status workflow. Check syntax and exact command paths for any privileged helpers. Limit them to approved installation, start, stop and status operations. Require no repeated password prompt or general sudo grant.
+    - [ ] Verify request and reply fields, SCM_RIGHTS descriptor counts for three streams and one PTY slave, daemon-created PTY, and a single full-duplex session socket. Check CLI master ownership, nonblocking relay, backlog and live fanout, EOF and child status.
+    - [ ] Verify branch binding, working directory, sandbox-tools PATH, runtime and socket visibility, reconnect hook, inherited daemon socket override, and both sockets' reachability before launch. Apply Seatbelt to the child with scoped writes, executable mapping, private temporary storage and the configured network policy.
+    - [ ] Document and group these regressions with T16.0 in CI. Log resolved sockets, stdio mode, chroot, child PID, Seatbelt summary, spawn/exec/relay timings and status.
+
+*** Verification
+    - test_name: macos_daemon_iteration
+      description: Restart and check the rebuilt test daemon, run its unit suite and at least one T16.x case. Confirm the selected daemon receives the request.
+      status: pending
+    - test_name: macos_session_transport
+      description: Round-trip signal and exit frames and mock FD and PTY exchanges. Check echo, interactive stdin, INT (sleep exits 130), TERM, QUIT, SIGWINCH and terminal dimensions in vim. Attach multiple followers mid-run, replay identical backlog and live output, unblock via injected input and propagate child status through the CLI.
+      status: pending
+    - test_name: macos_interpose_branch_writes
+      description: Resolve bash and cat inside the sandbox, load the shim and exercise AF_UNIX fd_open, fstat, stat, copy-up and create without timeouts or path fallback. Verify branch-only writes, writable exceptions, blacklisted denial and read-only EROFS. Recheck T16.15.99 without Seatbelt, namespace_operations symlinks, Git socket routing and the recorded skips against current policy.
+      status: pending
+    - test_name: macos_overlay_chroot
+      description: After BPP-M4 and MACSB-AREQ4, verify the full FSKit view including Library/Logs, tools, interpose socket and private temp directory. A staging-root smoke run cannot satisfy this check.
+      status: pending
+
+** MACINT-M2: Harden daemon lifecycle and failure handling
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Retain item 11 and the cleanup requirements of items 2 and 9. Bound inactivity (configurable, 300 seconds by default), CPU, memory and open descriptors. Validate all request paths, confine absolute chroot roots, reject traversal and root UID/GID, and combine privilege drop with Seatbelt and chroot for approach 1.
+    - [ ] Track and reap children, stop relays, release FDs and remove temporary chroot artifacts. Drain on SIGTERM and distinguish crashes from clean exits for launchd restart.
+    - [ ] Keep an append-only JSON lines audit of timestamp, session, PID, user, command, chroot, exit code and duration for every launch.
+
+*** Verification
+    - test_name: macos_daemon_failure_recovery
+      description: In isolation exercise resource exhaustion including runaway child creation, malformed requests, child crashes, inactivity and socket loss. Verify responsiveness, no leaked children, descriptors or artifacts, and complete audit records.
+      status: pending
+    - test_name: macos_daemon_shutdown
+      description: Stop admission on SIGTERM, wait up to 30 seconds, kill stragglers and confirm a clean exit. Verify launchd restarts only after a crash.
+      status: pending
