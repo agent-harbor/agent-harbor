@@ -133,9 +133,9 @@ The builders' memory includes other sessions' builds on the host.
 
 ## The landing queue's trust boundary
 
-> **Status:** ☐ Proposed (2026-12-11; audit-mgr #491/#492/#493). This part
+> **Status:** ☐ Proposed (2026-12-11; SEC-491, SEC-492, SEC-493). This part
 > works with today's gate host and unit; the gate's isolation from the
-> queue's credentials (#491) needs operator infrastructure and is not in it.
+> queue's credentials (SEC-491) needs operator infrastructure and is not in it.
 
 Serves: [AGG-AREQ3](#agg-areq3-what-the-local-gate-runs-and-what-it-leaves-to-the-queue)
 (the queue's gate is the batch's gate, and nothing lands that it did not
@@ -305,9 +305,8 @@ branches land, and `registrations` and `land-status` list it as invalid. An
 exception no round expects is alerted once and ends the process, which the
 unit restarts.
 
-The names in these records are not yet authenticated, so the separation of
-reviewer and registrant is advisory until registrations and reviews are
-signed ([Signed records](#signed-records-sec-820), SEC-820).
+The separation of reviewer and registrant requires that registrations and
+reviews be signed ([Signed records](#signed-records-sec-820), SEC-820).
 
 `land_queue.py registrations` lists the active registrations, their last
 known tip (from the queue's state, or `--ls-remote`), their review and the
@@ -317,9 +316,8 @@ expiry, or whose tip moved off it; `--expire <b>...` and `--expire-stale
 
 ### Signed records (SEC-820)
 
-> **Status:** ☐ Proposed (2026-12-15; SEC-820). Nothing below is enforced
-> yet. Until it is, the names in a record are not authenticated: see
-> SEC-820.
+> **Status:** ☐ Proposed (2026-12-15; SEC-820). Everything below is a
+> target requirement (SEC-820).
 
 This section makes the statements that the queue's decisions rest on
 verifiable. A review binds a sha only when its reviewer signed it, a
@@ -683,30 +681,30 @@ data, never followed or obeyed:
   and a bounce's read, and the bounce and registration writes never go
   through a symlink a store commit left. A
   record that does not parse is skipped and the operator told once; it does
-  not stop the round (audit #502).
+  not stop the round (SEC-502).
 - A lease heartbeat that is not a time no later than now plus the staleness
   allowance (`inf`, far-future, not a number) is stale, and an unexpected
-  error in a round is logged, never a crash of the unit (#503).
+  error in a round is logged, never a crash of the unit (SEC-503).
 - A registered branch name is plain (`[A-Za-z0-9._/-]`), and the one line a
-  notice types into a pane has no control, escape or bidi characters (#505).
+  notice types into a pane has no control, escape or bidi characters (SEC-505).
 - `agents`, `dev`, `main`, `master`, `stable`, `live` and `release/*`, in
   any case, are never registered, the queue skips a record naming one, and
-  the push hooks gate them whatever the store says (#506).
+  the push hooks gate them whatever the store says (SEC-506).
 - In a store whose history ever set `mode = "queue"` (or `'queue'`), or a shallow clone
   whose history cannot tell, a missing or unreadable setting is `queue`, not
-  `direct` (#507).
+  `direct` (SEC-507).
 - A submodule a candidate adds is fetched only from the URL the checkout's
   configuration or the target's `.gitmodules` has for it, or one given with
   `--submodule-url`; otherwise, or when no single `.gitmodules` entry names
-  its path, it bounces as `submodule-url` (#508).
+  its path, it bounces as `submodule-url` (SEC-508).
 
 ### What remains
 
-- The gate is still the pre-push hook of the queue's own push, from its merge
-  checkout, with the queue's environment and the App's token (#491), and the
-  unit still starts the queue's code from that checkout. Separating them
-  needs the operator infrastructure the isolation change depends on.
+- ☐ Target: the gate runs isolated from the queue's own push, environment
+  and credentials, and the unit starts the queue's code from outside the
+  merge checkout (SEC-491). This needs the operator infrastructure the
+  isolation change depends on.
 - `repro workspace lock`, the lock records below a batch tip, runs in the
   queue's context over the batch's `repro.nim` and `repro.lock`.
-- Hold refs are unauthenticated (#504); which pane a notice is typed into is
-  still the registrant's word (#505).
+- ☐ Target: hold refs are authenticated (SEC-504), and the pane a notice is
+  typed into is not taken on the registrant's word (SEC-505).
