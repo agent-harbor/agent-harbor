@@ -350,6 +350,26 @@ LOCK_PUBLISH_500 = (
 )
 
 
+
+#: The gate log of 98cd8c77defb on nixos-ci-bare-004, 2026-12-15T13:33Z
+#: (trimmed): every gate hook passed; the repro hook's lock record was
+#: published (the store's ``latest`` had it), but the fetch right after the
+#: push still saw the old tip. reprobuild 0.2.38 also printed its certificates
+#: note, which the queue read as a dispatcher refusal.
+LOCK_PUBLISH_RACE = (
+    "repro hooks: certificates: no stored certificates for the 4 commit(s) this push introduces; nothing to propagate\n"
+    "repro check: committed solved-graph lock present (/q/agent-harbor/repro.lock)\n"
+    "safe remedy available: re-publish the workspace lock to the manifest repo \u2014 run `repro push`\n"
+    "repro check: lock publication failed: push completed but local backend HEAD is not reachable from the "
+    "fetched upstream tip\n"
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: lock-publish-failure \u2014 run 'repro push' to publish the workspace lock to the manifest repo "
+    "and re-push [push completed but local backend HEAD is not reachable from the fetched upstream tip]\n"
+    "repro check: lock coherence is ADVISORY: nothing was blocked or changed\n"
+    "repro hooks: pre-push above was produced by /nix/store/s6hx-reprobuild-0.2.38/bin/reprobuild (resolved from installing-build).\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+)
+
 class Harness:
     """Repositories, sessions and queue instances; shared by both test classes."""
 
@@ -2521,6 +2541,44 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.landed_snapshots(self.base), [one])
         self.assertIsNone(q.state.get("queue_error"))
         self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_lock_publication_race_is_pushed_again_once_and_lands(self) -> None:
+        """2026-12-15T13:33Z, 98cd8c77defb: the repro hook's record was published
+        but the fetch after it saw the old tip; the queue filed a queue error and
+        paused instead of pushing the same tip again."""
+
+        (self.control / "refuse-own").write_text(LOCK_PUBLISH_RACE)
+        (self.control / "refuse-own-times").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the same tip is pushed again and lands")
+        self.assertIsNone(self.bounce("one", one))
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [], "a race the retry cured alerts no one")
+
+    def test_a_second_lock_publication_race_in_one_gate_is_a_queue_error(self) -> None:
+        (self.control / "refuse-own").write_text(LOCK_PUBLISH_RACE)
+        (self.control / "refuse-own-times").write_text("2")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
+        q.step()
+        self.assertIsNone(self.bounce("one", one), "a race is no candidate's red")
+        self.assertEqual(self.agents(), self.base)
+        self.assertEqual(len(self.gate_log()), 2, "pushed again once, not more")
+        self.assertEqual(q.state["queue_error"]["codes"], ["lock-publish-failure"])
+
+    def test_the_dispatchers_certificates_note_is_no_refusal(self) -> None:
+        self.assertEqual(lq.own_refusal(LOCK_PUBLISH_RACE)[0], ["lock-publish-failure"],
+                         "the repro check's refusal, not the dispatcher's")
+        self.assertTrue(lq.publish_race(LOCK_PUBLISH_RACE))
+        self.assertFalse(lq.publish_race(LOCK_PUBLISH_500), "a 500 is no race; it is retried as a server error")
+        self.assertFalse(lq.transient_push_failure(["lock-publish-failure"], LOCK_PUBLISH_RACE),
+                         "a race is not a server error: it is pushed again once, not on the growing schedule")
+        note_only = "repro hooks: certificates: propagated 2 certificate(s)\nerror: failed to push some refs\n"
+        self.assertIsNone(lq.own_refusal(note_only), "a note alone is no refusal of the queue's own")
+        refused = "repro hooks: cannot start the chained hook .git/hooks/pre-push.repro-local\n" + note_only
+        self.assertEqual(lq.own_refusal(refused)[0], ["repro_hooks_refused"], "a real dispatcher refusal still is one")
 
     def test_a_refusal_with_no_server_error_is_not_pushed_again(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
