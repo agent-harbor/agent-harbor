@@ -159,25 +159,59 @@ pub struct KillSwitchArgs {
     pub json: bool,
 }
 
+/// The kill switch's answer from both of its halves: the local stop of the
+/// login-session desktops and the daemon's revocation. Neither outcome is
+/// dropped: a failure of either is an error that also reports the other.
+fn kill_switch_outcome(local: Result<Vec<String>>, daemon: Result<String>) -> Result<String> {
+    let stopped_note = |stopped: &[String]| {
+        if stopped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; stopped desktop session(s) driving your login session: {}",
+                stopped.join(", ")
+            )
+        }
+    };
+    match (local, daemon) {
+        (Ok(stopped), Ok(mut message)) => {
+            message.push_str(&stopped_note(&stopped));
+            Ok(message)
+        }
+        (Ok(stopped), Err(daemon)) => Err(daemon.context(format!(
+            "the daemon did not confirm the revocation{}",
+            stopped_note(&stopped)
+        ))),
+        (Err(local), Ok(message)) => Err(local.context(format!(
+            "the daemon revoked desktop input ({message}), but stopping the desktop \
+             sessions that drive your login session failed"
+        ))),
+        (Err(local), Err(daemon)) => Err(local.context(format!(
+            "the daemon did not confirm the revocation ({daemon:#}), and stopping the \
+             desktop sessions that drive your login session failed"
+        ))),
+    }
+}
+
 impl KillSwitchArgs {
     /// `ah desktop stop-all`: revoke every desktop capability and refuse input
     /// until `ah desktop resume`.
     ///
-    /// It first ends every desktop session that drives the operator's own
+    /// It also ends every desktop session that drives the operator's own
     /// login session (SEC-498): their automation servers would otherwise keep
     /// accepting input that the daemon no longer performs. That half needs no
-    /// daemon, so it happens even when the daemon cannot be reached.
+    /// daemon, so it happens even when the daemon cannot be reached. The two
+    /// run at the same time: stopping a server can wait several seconds
+    /// (SEC-764), and the revocation must not wait for it.
     pub async fn stop(self) -> Result<()> {
-        let local = super::session::stop_real_session_desktops();
+        let local = tokio::task::spawn_blocking(super::session::stop_real_session_desktops);
         let daemon = perform(DesktopOp::StopAll).await;
-        let stopped = local?;
-        let mut message = daemon?;
-        if !stopped.is_empty() {
-            message.push_str(&format!(
-                "; stopped desktop session(s) driving your login session: {}",
-                stopped.join(", ")
-            ));
-        }
+        let local = local.await.unwrap_or_else(|error| {
+            Err(anyhow!(
+                "stopping the login-session desktops failed: {error}"
+            ))
+        });
+        let message = kill_switch_outcome(local, daemon)?;
         super::pointer::report_local_pointer_ok("desktop_stop_all", self.json, &message)
     }
 
@@ -185,5 +219,39 @@ impl KillSwitchArgs {
     pub async fn resume(self) -> Result<()> {
         let message = perform(DesktopOp::Resume).await?;
         super::pointer::report_local_pointer_ok("desktop_resume", self.json, &message)
+    }
+}
+
+#[cfg(test)]
+mod kill_switch_tests {
+    use super::*;
+
+    /// SEC-764: the kill switch reports both halves; a failed local stop
+    /// never hides the daemon's revocation, nor the other way round.
+    #[test]
+    fn the_kill_switch_reports_both_outcomes() {
+        let ok = kill_switch_outcome(Ok(vec!["d-1".into()]), Ok("revoked".into())).unwrap();
+        assert!(ok.contains("revoked") && ok.contains("d-1"), "{ok}");
+
+        let local_failed =
+            kill_switch_outcome(Err(anyhow!("host wedged")), Ok("revoked".into())).unwrap_err();
+        let text = format!("{local_failed:#}");
+        assert!(
+            text.contains("revoked") && text.contains("host wedged"),
+            "{text}"
+        );
+
+        let daemon_failed =
+            kill_switch_outcome(Ok(vec!["d-1".into()]), Err(anyhow!("no daemon"))).unwrap_err();
+        let text = format!("{daemon_failed:#}");
+        assert!(text.contains("no daemon") && text.contains("d-1"), "{text}");
+
+        let both = kill_switch_outcome(Err(anyhow!("host wedged")), Err(anyhow!("no daemon")))
+            .unwrap_err();
+        let text = format!("{both:#}");
+        assert!(
+            text.contains("no daemon") && text.contains("host wedged"),
+            "{text}"
+        );
     }
 }

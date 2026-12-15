@@ -17,8 +17,9 @@
 //!   200 with it; only a static `/welcome` page answers). [`new_base_path`] is
 //!   256 random bits, and the endpoint a session records is the origin *plus*
 //!   that path ([`endpoint_with_base_path`]). The path never travels in argv
-//!   (other users read argv with `ps`): it reaches Appium in a `0600` config
-//!   file ([`write_server_config`]) inside a directory only the operator can
+//!   (other users read argv with `ps`): it reaches Appium through a
+//!   pipe it reads once (`--config /dev/fd/3`, [`server_config`], SEC-764),
+//!   never through a file; its log lives in a directory only the operator can
 //!   enter ([`ensure_private_dir`]).
 //! * **A reserved port range** ([`RESERVED_APPIUM_PORTS`]) instead of an
 //!   arbitrary ephemeral port, so the macOS sandbox can deny the whole range to
@@ -282,26 +283,436 @@ pub struct AppiumServerRecord {
     /// The port of [`RESERVED_WDA_PORTS`] this server's
     /// WebDriverAgentMac listens on (SEC-764). `None` in a record written by an
     /// older build, whose server leaves WebDriverAgent on its default port.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// The record is a file in the metadata directory, so it is data, not a
+    /// capability: a port outside the range reads back as `None`
+    /// ([`reserved_wda_port_or_none`]), so no reader — the WebDriverAgent
+    /// cleanup, the port allocator — ever acts on it; no client sends it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "reserved_wda_port_or_none"
+    )]
     pub wda_port: Option<u16>,
+    /// The server's start time as
+    /// [`ah_domain_types::owned_process::process_start_time`] reported it at
+    /// launch, so a recycled pid is never signalled. `None` in a record
+    /// written by an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start_time: Option<u64>,
+}
+
+/// Why a record's server pid is not signalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRefusal {
+    /// The record carries no start time (written by an older build, or
+    /// forged): the pid cannot be tied to the process that was started.
+    NoStartTime,
+    /// [`ah_domain_types::owned_process::validate_owned_pid`] refused it.
+    Pid(ah_domain_types::owned_process::PidRefusal),
+    /// The process is not this session's Appium server: its command line does
+    /// not run Appium's `server` with the session's own directory as `--tmp`.
+    NotOurServer,
+}
+
+/// The `pid_t` of `record`'s server, admitted for signalling only when the
+/// record carries a start time, `validate` (in production
+/// [`ah_domain_types::owned_process::validate_owned_pid`]) admits the pid with
+/// it, and `command_line` shows the process running Appium's `server` the
+/// way [`spawn_guarded`] starts it, with `session_dir` as `--tmp` (SEC-764).
+/// The record is a file anyone with this uid can write, so all three are
+/// required.
+pub fn our_server_pid(
+    record: &AppiumServerRecord,
+    session_dir: &str,
+    validate: impl Fn(u32, Option<u64>) -> Result<i32, ah_domain_types::owned_process::PidRefusal>,
+    command_line: impl Fn(u32) -> Option<String>,
+) -> Result<i32, ServerRefusal> {
+    let start = record.pid_start_time.ok_or(ServerRefusal::NoStartTime)?;
+    let pid = validate(record.pid, Some(start)).map_err(ServerRefusal::Pid)?;
+    let expected = server_argv_marker(session_dir);
+    if !command_line(record.pid).is_some_and(|args| names_path(&args, &expected)) {
+        return Err(ServerRefusal::NotOurServer);
+    }
+    Ok(pid)
+}
+
+/// [`our_server_pid`] against the running system.
+#[cfg(unix)]
+pub fn our_running_server_pid(
+    record: &AppiumServerRecord,
+    session_dir: &str,
+) -> Result<i32, ServerRefusal> {
+    our_server_pid(
+        record,
+        session_dir,
+        ah_domain_types::owned_process::validate_owned_pid,
+        process_command_line,
+    )
+}
+
+/// The servers to stop for a session, as (pid, start time to admit it with):
+/// every pid of `snapshot` that runs this session's Appium server
+/// ([`server_pids_in_snapshot`], admitted with its own start time from
+/// `start_of`), and `record`'s pid with the record's start time when the
+/// snapshot does not already name it (an incomplete snapshot: `None`).
+///
+/// The snapshot is always consulted, not only when the record is refused: a
+/// forged record can name a decoy that is admitted as well (a process of this
+/// user started with the server's argv), and stopping only that would leave
+/// the real server running (SEC-764).
+pub fn server_candidates(
+    record: Option<&AppiumServerRecord>,
+    snapshot: Option<&[(u32, String)]>,
+    session_dir: &str,
+    start_of: impl Fn(u32) -> Option<u64>,
+) -> Vec<(u32, Option<u64>)> {
+    let mut candidates: Vec<(u32, Option<u64>)> = snapshot
+        .map(|processes| server_pids_in_snapshot(processes, session_dir))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|pid| (pid, start_of(pid)))
+        .collect();
+    if let Some(record) = record {
+        if !candidates.iter().any(|(pid, _)| *pid == record.pid) {
+            candidates.push((record.pid, record.pid_start_time));
+        }
+    }
+    candidates
+}
+
+/// Stop servers: SIGTERM to every candidate `admitted` admits, up to `polls`
+/// pauses (one shared deadline) for them to go, then SIGKILL to each one
+/// still admitted. Every signal goes to the pid `admitted` answers for that
+/// candidate at that moment, and none when it answers `None`
+/// ([`our_running_server_pid`] in production), so a pid that stops being our
+/// server — gone, reused — is never signalled. Answers the candidates that
+/// were sent SIGTERM.
+pub fn stop_admitted_servers<C: Copy>(
+    candidates: &[C],
+    mut admitted: impl FnMut(C) -> Option<i32>,
+    mut send: impl FnMut(i32, i32),
+    mut pause: impl FnMut(),
+    polls: u32,
+) -> Vec<C> {
+    let mut signalled = Vec::new();
+    for &candidate in candidates {
+        if let Some(pid) = admitted(candidate) {
+            send(pid, libc::SIGTERM);
+            signalled.push(candidate);
+        }
+    }
+    for _ in 0..polls {
+        if signalled.iter().all(|&candidate| admitted(candidate).is_none()) {
+            return signalled;
+        }
+        pause();
+    }
+    for &candidate in &signalled {
+        if let Some(survivor) = admitted(candidate) {
+            send(survivor, libc::SIGKILL);
+        }
+    }
+    signalled
+}
+
+/// What the argv of the Appium server [`spawn_guarded`] starts for
+/// `session_dir` contains.
+pub fn server_argv_marker(session_dir: &str) -> String {
+    format!("server --config /dev/fd/3 --tmp {session_dir}")
+}
+
+/// Whether any of `processes` (pid, command line) names `session_dir` as a
+/// whole path argument: the test of a session's server running, whatever pid
+/// its record claims. The launcher shell, the Appium server and its
+/// host-death watcher all carry the directory in their argv from the moment
+/// the server is spawned.
+///
+/// Any process of this user that names the directory counts, so a process
+/// started for the purpose (or one tailing the log) makes the session look
+/// running. That only keeps its port counted as in use — it can delay or
+/// refuse a new session — and never makes anything be stopped.
+pub fn session_server_running(processes: &[(u32, String)], session_dir: &str) -> bool {
+    processes.iter().any(|(_, args)| names_path(args, session_dir))
+}
+
+/// Whether `args` contains `path` as a whole path or as the parent of one
+/// (`…/d-1/appium` and `…/d-1/appium/appium.log`, never `…/d-12/appium`).
+fn names_path(args: &str, path: &str) -> bool {
+    args.match_indices(path).any(|(at, _)| {
+        let before = &args[..at];
+        let after = &args[at + path.len()..];
+        (before.is_empty() || before.ends_with(' '))
+            && (after.is_empty() || after.starts_with(' ') || after.starts_with('/'))
+    })
+}
+
+/// How long one `ps` or `lsof` may take; one that takes longer is treated as
+/// having answered nothing (unknown).
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run `command` with stdin and stderr closed, answering its stdout if it
+/// exits successfully within `timeout`; `None` when it cannot start, fails or
+/// takes longer (then it is killed).
+#[cfg(unix)]
+fn stdout_within(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use wait_timeout::ChildExt;
+
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = ah_process_output::spawn(command).ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read on a thread, so a long listing never fills the pipe and stalls the
+    // child while this one waits.
+    let reader = std::thread::Builder::new().name("ah-tool-stdout".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let Ok(reader) = reader else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    match child.wait_timeout(timeout) {
+        Ok(Some(status)) if status.success() => reader.join().ok(),
+        Ok(Some(_)) => {
+            let _ = reader.join();
+            None
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            None
+        }
+    }
+}
+
+/// The pids among `processes` that run this session's Appium server itself
+/// (their argv carries [`server_argv_marker`]), not its launcher or watcher.
+pub fn server_pids_in_snapshot(processes: &[(u32, String)], session_dir: &str) -> Vec<u32> {
+    let marker = server_argv_marker(session_dir);
+    processes
+        .iter()
+        .filter(|(_, args)| names_path(args, &marker))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// A snapshot of this user's processes that can be trusted to be complete:
+/// one that was read at all and that contains `own_pid` (this process). A
+/// listing that failed (`ps` refused to start, say, with the uid at its
+/// process limit) or came back partial is unknown, and every decision that
+/// reads "not running" from it is skipped.
+pub fn complete_snapshot(
+    processes: Option<Vec<(u32, String)>>,
+    own_pid: u32,
+) -> Option<Vec<(u32, String)>> {
+    processes.filter(|processes| processes.iter().any(|(pid, _)| *pid == own_pid))
+}
+
+/// Every process of this user, as (pid, command line with arguments joined by
+/// spaces): `/proc` on Linux, `ps` elsewhere; `None` when the listing is not
+/// known to be complete ([`complete_snapshot`]).
+#[cfg(unix)]
+pub fn processes_of_this_user() -> Option<Vec<(u32, String)>> {
+    // SAFETY: geteuid cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let processes = all_processes().map(|all| {
+        all.into_iter()
+            .filter(|(_, uid, _)| *uid == me)
+            .map(|(pid, _, args)| (pid, args))
+            .collect()
+    });
+    complete_snapshot(processes, std::process::id())
+}
+
+/// Every process, as (pid, real uid on Linux / effective uid elsewhere,
+/// command line); `None` when the listing failed.
+#[cfg(target_os = "linux")]
+fn all_processes() -> Option<Vec<(u32, u32, String)>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let processes: Vec<(u32, u32, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let status = std::fs::read_to_string(entry.path().join("status")).ok()?;
+            let uid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            Some((pid, uid, process_command_line(pid).unwrap_or_default()))
+        })
+        .collect();
+    Some(processes)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn all_processes() -> Option<Vec<(u32, u32, String)>> {
+    let out = stdout_within(
+        std::process::Command::new("/bin/ps").args(["-axww", "-o", "pid=,uid=,args="]),
+        TOOL_TIMEOUT,
+    )?;
+    let processes: Vec<(u32, u32, String)> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let (pid, rest) = line.split_once(char::is_whitespace)?;
+            let rest = rest.trim_start();
+            let (uid, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            Some((
+                pid.parse().ok()?,
+                uid.parse().ok()?,
+                args.trim().to_string(),
+            ))
+        })
+        .collect();
+    Some(processes)
+}
+
+/// The largest server record [`read_record_file`] reads.
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+/// How many record names (`*.appium.json`) one read of the metadata
+/// directory accepts; more is treated as unknown.
+pub const MAX_RECORD_ENTRIES: usize = 256;
+
+/// The contents of the server record at `path`, only if it is a regular file
+/// (opened without following a link and without blocking, then `fstat`ed), at
+/// most [`MAX_RECORD_BYTES`] of it. A FIFO, a device, a link or anything else
+/// planted under a record's name is refused, so no read can hang (SEC-764).
+#[cfg(unix)]
+pub fn read_record_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "skipping an unreadable Appium record");
+            return None;
+        }
+    };
+    if !file.metadata().is_ok_and(|meta| meta.file_type().is_file()) {
+        tracing::warn!(path = %path.display(), "skipping an Appium record that is not a regular file");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The server records in `dir`, as (file name, contents): regular
+/// `*.appium.json` files only ([`read_record_file`]). `None` — unknown, so no
+/// port may be chosen and nothing swept — when the directory cannot be read,
+/// or holds more than [`MAX_RECORD_ENTRIES`] record names (other files do not
+/// count), since a record left unread would make its port look free. A
+/// missing directory holds no records.
+#[cfg(unix)]
+pub fn read_record_dir(dir: &Path) -> Option<Vec<(String, Vec<u8>)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "cannot read the Appium records");
+            return None;
+        }
+    };
+    let mut records = Vec::new();
+    let mut names = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return None;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".appium.json") {
+            continue;
+        }
+        names += 1;
+        if names > MAX_RECORD_ENTRIES {
+            tracing::warn!(dir = %dir.display(), "too many Appium records to read them all");
+            return None;
+        }
+        if let Some(bytes) = read_record_file(&entry.path()) {
+            records.push((name, bytes));
+        }
+    }
+    Some(records)
+}
+
+/// The command line of `pid`, arguments joined by spaces.
+#[cfg(target_os = "linux")]
+fn process_command_line(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|&byte| byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (!args.is_empty()).then(|| args.join(" "))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_command_line(pid: u32) -> Option<String> {
+    let out = stdout_within(
+        std::process::Command::new("/bin/ps")
+            .args(["-ww", "-o", "args=", "-p"])
+            .arg(pid.to_string()),
+        TOOL_TIMEOUT,
+    )?;
+    let args = String::from_utf8_lossy(&out).trim().to_string();
+    (!args.is_empty()).then_some(args)
+}
+
+/// A record's `wdaPort`, kept only when it is a port of
+/// [`RESERVED_WDA_PORTS`]; anything else (another port, a number beyond
+/// `u16`, a non-number) reads as `None`.
+fn reserved_wda_port_or_none<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| RESERVED_WDA_PORTS.contains(port)))
 }
 
 /// The WebDriverAgent ports held by the servers of sessions other than
 /// `own_session_id`, from the session records `records` (file name, contents)
 /// of the metadata directory: only `<session>.appium.json` files of another
-/// session that parse and whose server pid `alive` accepts.
+/// session that parse and whose server `running` says runs. `running` is
+/// asked by session id ([`session_server_running`] in production), never by
+/// the record's pid, so a forged record cannot hold a port.
 pub fn wda_ports_held_by_others(
     own_session_id: &str,
     records: impl IntoIterator<Item = (String, Vec<u8>)>,
-    alive: impl Fn(u32) -> bool,
+    running: impl Fn(&str) -> bool,
 ) -> Vec<u16> {
-    let own = format!("{own_session_id}.appium.json");
     records
         .into_iter()
-        .filter(|(name, _)| name.ends_with(".appium.json") && *name != own)
-        .filter_map(|(_, bytes)| serde_json::from_slice::<AppiumServerRecord>(&bytes).ok())
-        .filter(|record| alive(record.pid))
-        .filter_map(|record| record.wda_port)
+        .filter_map(|(name, bytes)| {
+            let session_id = name.strip_suffix(".appium.json")?.to_string();
+            let record = serde_json::from_slice::<AppiumServerRecord>(&bytes).ok()?;
+            Some((session_id, record))
+        })
+        .filter(|(session_id, _)| session_id.as_str() != own_session_id)
+        .filter(|(session_id, _)| running(session_id.as_str()))
+        .filter_map(|(_, record)| record.wda_port)
         .collect()
 }
 
@@ -375,21 +786,51 @@ pub fn stop_wda_listeners(port: u16, held_by_others: &[u16]) {
         process_owner_and_command,
         me,
     );
-    for &pid in &pids {
-        // SAFETY: plain signal delivery to a pid checked above.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    // Each pid is signalled only through `validate_owned_pid`, pinned to the
+    // start time it had when selected, so a pid reused in between is never hit.
+    use ah_domain_types::owned_process::{
+        process_start_time, signal_owned_pid, validate_owned_pid,
+    };
+    let pids: Vec<(u32, Option<u64>)> =
+        pids.into_iter().map(|pid| (pid, process_start_time(pid))).collect();
+    for &(pid, start) in &pids {
+        let _ = signal_owned_pid(pid, start, libc::SIGTERM);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    // SAFETY: signal 0 delivers nothing; it only checks existence and
-    // permission.
-    let alive = |pid: u32| unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
-    while pids.iter().any(|&pid| alive(pid)) && std::time::Instant::now() < deadline {
+    let alive = |&(pid, start): &(u32, Option<u64>)| validate_owned_pid(pid, start).is_ok();
+    while pids.iter().any(alive) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    for &pid in pids.iter().filter(|&&pid| alive(pid)) {
-        // SAFETY: as above.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    for &(pid, start) in pids.iter().filter(|entry| alive(entry)) {
+        let _ = signal_owned_pid(pid, start, libc::SIGKILL);
     }
+}
+
+/// How many records of gone servers one sweep handles, so a sweep (which
+/// holds the port lock) stays well inside the lock's 30 s timeout however
+/// many records there are; the rest are left to the next sweep.
+pub const GONE_RECORDS_PER_SWEEP: usize = 32;
+
+/// The (session id, in-range WebDriverAgent port if any) of the session
+/// records in `records` (file name, contents) whose server `running` says is
+/// gone, at most [`GONE_RECORDS_PER_SWEEP`]: what a server stopped only by its
+/// host-death watcher, or one that crashed, leaves behind (SEC-764). The
+/// sweep stops each one's WebDriverAgent and removes the record. `running`
+/// is asked by session id, never by the record's pid: a pid written into a
+/// running session's record does not make it look gone.
+pub fn gone_server_records(
+    records: impl IntoIterator<Item = (String, Vec<u8>)>,
+    running: impl Fn(&str) -> bool,
+) -> Vec<(String, Option<u16>)> {
+    records
+        .into_iter()
+        .filter_map(|(name, bytes)| {
+            let session_id = name.strip_suffix(".appium.json")?.to_string();
+            let record = serde_json::from_slice::<AppiumServerRecord>(&bytes).ok()?;
+            (!running(session_id.as_str())).then_some((session_id, record.wda_port))
+        })
+        .take(GONE_RECORDS_PER_SWEEP)
+        .collect()
 }
 
 /// Which of `candidates` (the pids listening on `port`) to stop: none when
@@ -421,22 +862,23 @@ fn wda_pids_to_stop(
 /// Pids `lsof` reports listening on TCP `port`.
 #[cfg(unix)]
 fn listening_pids(port: u16) -> Vec<u32> {
-    use ah_process_output::ReliableOutput;
     let lsof = if cfg!(target_os = "macos") {
         "/usr/sbin/lsof"
     } else {
         "lsof"
     };
-    let Ok(out) = std::process::Command::new(lsof)
-        .arg("-nP")
-        .arg(format!("-iTCP:{port}"))
-        .args(["-sTCP:LISTEN", "-t"])
-        .stdin(Stdio::null())
-        .reliable_output()
-    else {
+    // lsof exits 1 when nothing listens; either way, no output is no pids, and
+    // a timeout stops nothing.
+    let Some(out) = stdout_within(
+        std::process::Command::new(lsof)
+            .arg("-nP")
+            .arg(format!("-iTCP:{port}"))
+            .args(["-sTCP:LISTEN", "-t"]),
+        TOOL_TIMEOUT,
+    ) else {
         return Vec::new();
     };
-    String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|line| line.trim().parse().ok())
         .collect()
@@ -446,29 +888,30 @@ fn listening_pids(port: u16) -> Vec<u32> {
 /// from `ps`.
 #[cfg(unix)]
 fn process_owner_and_command(pid: u32) -> Option<(u32, String)> {
-    use ah_process_output::ReliableOutput;
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-o", "uid=,comm=", "-p"])
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .reliable_output()
-        .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let out = stdout_within(
+        std::process::Command::new("/bin/ps")
+            .args(["-o", "uid=,comm=", "-p"])
+            .arg(pid.to_string()),
+        TOOL_TIMEOUT,
+    )?;
+    let line = String::from_utf8_lossy(&out).trim().to_string();
     let (uid, command) = line.split_once(char::is_whitespace)?;
     Some((uid.parse().ok()?, command.trim().to_string()))
 }
 
 /// The `alwaysMatch` capabilities of a Mac2 `POST /session`, bound to
-/// `bundle_id` when one is given, and with WebDriverAgentMac on `wda_port`
-/// (`appium:systemPort`, SEC-764) when one is given.
+/// `bundle_id` when one is given.
+///
+/// They never carry `appium:systemPort` (SEC-764): WebDriverAgentMac's port is
+/// the server's default capability, written at its start
+/// ([`server_config`]). The Mac2 driver restarts WebDriverAgent on
+/// whatever port a session asks for, so a client that read the port back from
+/// the session's record (a file) could be steered off the reserved range.
 ///
 /// `noReset`/`skipAppKill` keep the driver from restarting or terminating the
 /// target: a current-user session attaches to the application the operator (or
 /// the test) already launched.
-pub fn mac2_session_capabilities(
-    bundle_id: Option<&str>,
-    wda_port: Option<u16>,
-) -> serde_json::Value {
+pub fn mac2_session_capabilities(bundle_id: Option<&str>) -> serde_json::Value {
     let mut always_match = serde_json::json!({
         "platformName": "mac",
         "appium:automationName": "Mac2",
@@ -477,9 +920,6 @@ pub fn mac2_session_capabilities(
     });
     if let Some(bundle_id) = bundle_id {
         always_match["appium:bundleId"] = serde_json::Value::String(bundle_id.to_string());
-    }
-    if let Some(wda_port) = wda_port {
-        always_match["appium:systemPort"] = serde_json::json!(wda_port);
     }
     always_match
 }
@@ -564,33 +1004,22 @@ pub fn write_new_private_file(path: &Path, contents: &[u8]) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 
-/// Write the Appium config file that carries the server's address and secret
-/// base path, replacing an earlier one of the same session.
+/// The Appium config that carries the server's address and secret base path.
+///
+/// It never touches the disk: [`spawn_guarded`] hands it to Appium through a
+/// pipe that Appium reads once at start (`--config /dev/fd/3`), so there is no
+/// config file anyone could read or swap (SEC-764). Appium's loader (lilconfig)
+/// picks the JSON loader for a path without an extension, as `/dev/fd/3` is.
 ///
 /// `wda_port`, when given, becomes the server's `appium:systemPort` default
 /// capability: every Mac2 session the server creates then starts
 /// WebDriverAgentMac on that port rather than on 10100 (SEC-764), whatever
 /// client asked for the session.
-///
-/// `dir` must be private ([`ensure_private_dir`]); the earlier file is removed
-/// first and the new one created exclusively, so nothing that was in its place
-/// is ever written through.
-#[cfg(unix)]
-pub fn write_server_config(
-    dir: &Path,
+pub fn server_config(
     address: &ServerAddress,
     base_path: &str,
     wda_port: Option<u16>,
-) -> Result<std::path::PathBuf> {
-    ensure_private_dir(dir)?;
-    let path = dir.join("appium-server.json");
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("remove {}", path.display()));
-        }
-    }
+) -> serde_json::Value {
     let mut config = serde_json::json!({
         "server": {
             "address": address.host,
@@ -599,12 +1028,59 @@ pub fn write_server_config(
             "log-level": "info",
         }
     });
-    if let Some(wda_port) = wda_port {
+    // Only a reserved port is ever written (SEC-764).
+    if let Some(wda_port) = wda_port.filter(|port| RESERVED_WDA_PORTS.contains(port)) {
         config["server"]["default-capabilities"] =
             serde_json::json!({ "appium:systemPort": wda_port });
     }
-    write_new_private_file(&path, &serde_json::to_vec_pretty(&config)?)?;
-    Ok(path)
+    config
+}
+
+/// The largest config [`config_pipe`] accepts: well inside the smallest pipe
+/// buffer, so writing it whole never waits for a reader.
+const MAX_CONFIG_BYTES: usize = 4096;
+
+/// A pipe already holding `config` and closed for writing: its read end,
+/// close-on-exec until it becomes the launcher's stdin.
+#[cfg(unix)]
+fn config_pipe(config: &[u8]) -> Result<std::os::fd::OwnedFd> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    if config.len() > MAX_CONFIG_BYTES {
+        bail!(
+            "the Appium config is {} bytes, over {MAX_CONFIG_BYTES}",
+            config.len()
+        );
+    }
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a writable array of two descriptors, as pipe(2) needs.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("create the Appium config pipe");
+    }
+    // SAFETY: pipe(2) just returned these two descriptors; nothing else owns them.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // macOS has no pipe2(2), so close-on-exec is set just after: a child
+    // another thread spawns in that window inherits the descriptors. It gets
+    // at most a copy of the config pipe, which holds the config only until
+    // Appium has read it; the window is a few instructions wide.
+    for fd in [&read, &write] {
+        // SAFETY: a valid descriptor owned above; F_SETFD only sets its flags.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("configure the Appium config pipe");
+        }
+    }
+    // Non-blocking, so a config the pipe cannot hold fails at once instead of
+    // waiting for a reader that does not exist yet.
+    // SAFETY: a valid descriptor owned above; F_SETFL only sets its status flags.
+    if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("configure the Appium config pipe");
+    }
+    let mut writer = std::fs::File::from(write);
+    writer.write_all(config).context("write the Appium config into its pipe")?;
+    drop(writer);
+    Ok(read)
 }
 
 /// Open the server's log for appending, creating it `0600` (Appium writes its
@@ -626,18 +1102,23 @@ pub fn open_private_log(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// The launcher script: run Appium in the background with the config file,
-/// leave a watcher that stops it once the host process is gone, and print
-/// Appium's pid.
+/// The launcher script: run Appium in the background with the config it reads
+/// from its stdin (moved to descriptor 3, `--config /dev/fd/3`), leave a
+/// watcher that stops it once the host process is gone, and print Appium's
+/// pid.
 ///
-/// `$0` the Appium executable, `$1` the config file, `$2` the log, `$3` the pid
-/// of the process whose life bounds the server. The watcher compares the host's
+/// `$0` the Appium executable, `$1` the session's private Appium directory
+/// (Appium's `--tmp`, and the marker by which the session's server is
+/// recognised in a process listing), `$2` the log, `$3` the pid of the
+/// process whose life bounds the server. Only Appium keeps descriptor 3. The watcher compares the host's
 /// start time (`ps -o lstart=`) on every tick, so a pid reused by an unrelated
 /// process does not keep the server alive. If the host is already gone when
 /// the watcher starts, the server is stopped at once. The watcher ends with
 /// the server: it never signals a pid after Appium itself has exited.
-const GUARDED_LAUNCHER: &str = r#""$0" server --config "$1" </dev/null >>"$2" 2>&1 &
+const GUARDED_LAUNCHER: &str = r#"exec 3<&0 </dev/null
+"$0" server --config /dev/fd/3 --tmp "$1" </dev/null >>"$2" 2>&1 &
 apid=$!
+exec 3<&-
 (
   start=$(ps -o lstart= -p "$3" 2>/dev/null)
   while kill -0 "$apid" 2>/dev/null; do
@@ -650,8 +1131,10 @@ apid=$!
 ) </dev/null >/dev/null 2>&1 &
 printf %s "$apid""#;
 
-/// Start `appium` detached, configured by `config`, logging to `log`, and
-/// bounded by the life of process `host_pid`; return Appium's pid.
+/// Start `appium` detached, configured by `config` (handed over through a
+/// pipe, never a file: [`server_config`]), with `dir` (the session's private
+/// Appium directory) as its `--tmp`, logging to `log`, and bounded by the life
+/// of process `host_pid`; return Appium's pid.
 ///
 /// Detached through a launcher shell that exits at once, so the server and its
 /// watcher are reparented away from the caller (the reason is on
@@ -659,25 +1142,33 @@ printf %s "$apid""#;
 /// group, so a Ctrl-C in the shell that created the session does not reach
 /// them.
 #[cfg(unix)]
-pub fn spawn_guarded(appium: &Path, config: &Path, log: &Path, host_pid: u32) -> Result<u32> {
+pub fn spawn_guarded(
+    appium: &Path,
+    config: &serde_json::Value,
+    dir: &Path,
+    log: &Path,
+    host_pid: u32,
+) -> Result<u32> {
     use ah_process_output::ReliableOutput;
     use std::os::unix::process::CommandExt;
 
     if host_pid <= 1 {
         bail!("refusing to bound an Appium server by pid {host_pid}");
     }
+    ensure_private_dir(dir)?;
     // Create (or narrow) the log before the shell appends to it.
     drop(open_private_log(log)?);
+    let config = config_pipe(&serde_json::to_vec(config)?)?;
 
     let mut command = std::process::Command::new("/bin/sh");
     command
         .arg("-c")
         .arg(GUARDED_LAUNCHER)
         .arg(appium)
-        .arg(config)
+        .arg(dir)
         .arg(log)
         .arg(host_pid.to_string())
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(config))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.process_group(0);
@@ -740,13 +1231,15 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().parse().expect("its pid")
     }
 
-    /// A stand-in Appium: records the config path it was given and runs until
-    /// signalled, like the server.
+    /// A stand-in Appium: records its argv and the config it read from its
+    /// `--config` (descriptor 3, as Appium does), then runs until signalled,
+    /// like the server.
     fn fake_appium(dir: &Path) -> std::path::PathBuf {
         let path = dir.join("fake-appium");
         std::fs::write(
             &path,
-            "#!/bin/sh\n# $1=server $2=--config $3=<file>\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/argv\"\nexec sleep 300\n",
+            "#!/bin/sh\nhere=$(dirname \"$0\")\ncat \"$3\" > \"$here/config-read\"\n\
+             printf '%s\\n' \"$@\" > \"$here/argv\"\nexec sleep 300\n",
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -774,9 +1267,16 @@ mod tests {
             port: *RESERVED_APPIUM_PORTS.start(),
             base_path: None,
         };
-        let config = write_server_config(&private, &address, &new_base_path(), None).unwrap();
+        let config = server_config(&address, &new_base_path(), None);
         let host = detached_sleep(300);
-        let server = spawn_guarded(&appium, &config, &private.join("appium.log"), host).unwrap();
+        let server = spawn_guarded(
+            &appium,
+            &config,
+            &private,
+            &private.join("appium.log"),
+            host,
+        )
+        .unwrap();
 
         // Control: while the host lives, the server keeps running.
         std::thread::sleep(Duration::from_millis(2500));
@@ -796,10 +1296,12 @@ mod tests {
         );
     }
 
-    /// The secret base path reaches Appium only through the config file: argv
-    /// (readable by other users with `ps`) names the file, never the path.
+    /// The secret base path reaches Appium only through a pipe (SEC-498,
+    /// SEC-764): argv (readable by other users with `ps`) names
+    /// `--config /dev/fd/3`, never the path, and no config file is written
+    /// anywhere — the session's directory holds only the log.
     #[test]
-    fn the_base_path_travels_in_a_private_file_not_in_argv() {
+    fn the_base_path_travels_in_a_pipe_not_in_argv_nor_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let appium = fake_appium(dir.path());
         let private = dir.path().join("private");
@@ -810,31 +1312,50 @@ mod tests {
             port: 47231,
             base_path: None,
         };
-        let config = write_server_config(&private, &address, &base, Some(47252)).unwrap();
+        let config = server_config(&address, &base, Some(47252));
         let host = detached_sleep(60);
-        let server = spawn_guarded(&appium, &config, &private.join("appium.log"), host).unwrap();
+        let server = spawn_guarded(
+            &appium,
+            &config,
+            &private,
+            &private.join("appium.log"),
+            host,
+        )
+        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !dir.path().join("argv").exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap_or_default();
+        let read = std::fs::read(dir.path().join("config-read")).unwrap_or_default();
         kill_quietly(server);
         kill_quietly(host);
 
-        assert!(argv.contains("--config"), "argv: {argv}");
+        assert!(
+            argv.contains("--config\n/dev/fd/3\n"),
+            "Appium was not given its config through the pipe: {argv}"
+        );
         assert!(
             !argv.contains(&base),
             "the secret base path is in argv: {argv}"
         );
-        let meta = std::fs::symlink_metadata(&config).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&read)
+            .unwrap_or_else(|e| panic!("Appium read no config from the pipe ({e}): {read:?}"));
         assert_eq!(parsed["server"]["base-path"], base.as_str());
         assert_eq!(parsed["server"]["port"], 47231);
         assert_eq!(
             parsed["server"]["default-capabilities"]["appium:systemPort"],
             47252
+        );
+        let left: Vec<_> = std::fs::read_dir(&private)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["appium.log".to_string()],
+            "something besides the log was written beside the server"
         );
         let log = std::fs::symlink_metadata(private.join("appium.log")).unwrap();
         assert_eq!(
@@ -889,9 +1410,16 @@ mod tests {
         let endpoint = allocate_reserved_endpoint().unwrap();
         let address = parse_endpoint(&endpoint).unwrap();
         let base = new_base_path();
-        let config = write_server_config(&private, &address, &base, None).unwrap();
+        let config = server_config(&address, &base, None);
         let host = detached_sleep(300);
-        let server = spawn_guarded(&appium, &config, &private.join("appium.log"), host).unwrap();
+        let server = spawn_guarded(
+            &appium,
+            &config,
+            &private,
+            &private.join("appium.log"),
+            host,
+        )
+        .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut with_secret = 0;
@@ -957,6 +1485,19 @@ mod tests {
         listeners
     }
 
+    /// What `/usr/bin/automationmodetool` reports when macOS Automation Mode
+    /// still needs interactive authentication (`None` when it does not, or the
+    /// tool cannot run). While it does, the WebDriverAgentMac XCTest runner
+    /// cannot enable automation mode: its `xcodebuild` exits with 65 before it
+    /// listens, so no Mac2 session can open on this host. The operator lifts it
+    /// once with `sudo automationmodetool enable-automationmode-without-authentication`.
+    #[cfg(target_os = "macos")]
+    fn automation_mode_needs_authentication() -> Option<String> {
+        let out = std::process::Command::new("/usr/bin/automationmodetool").output().ok()?;
+        let report = String::from_utf8_lossy(&out.stdout).to_string();
+        (!report.contains("DOES NOT REQUIRE user authentication")).then_some(report)
+    }
+
     /// SEC-764 against a real Mac2 session: WebDriverAgentMac, started for a
     /// session of a server launched the way a desktop session launches it,
     /// listens only on the port of [`RESERVED_WDA_PORTS`] the server was given
@@ -966,7 +1507,8 @@ mod tests {
     /// without `appium:systemPort`, so the server's default capability alone
     /// must place it. At the base WebDriverAgent listened on 10100.
     ///
-    /// Needs a macOS GUI login with Accessibility granted, Xcode, and an Appium
+    /// Needs a macOS GUI login with Accessibility granted, Automation Mode
+    /// enabled without authentication, Xcode, and an Appium
     /// with the Mac2 driver: `AH_TEST_APPIUM_BIN=<appium> cargo test ... --
     /// --ignored a_real_mac2_session` (the flake's `appium` launcher works).
     /// The first run builds WebDriverAgent (~90 s).
@@ -988,11 +1530,19 @@ mod tests {
         // IDE that launched the test), which this check also reflects.
         if !super::super::macos_substrate::is_trusted(false) {
             panic!(
-                "NOT RUN: no Mac2 permission (Accessibility not granted to {}); grant it to \
+                "NOT RUN: precondition: Accessibility not granted to {}; grant it to \
                  the app that runs this test in System Settings > Privacy & Security",
                 std::env::current_exe()
                     .map(|exe| exe.display().to_string())
                     .unwrap_or_else(|_| "this test process".into())
+            );
+        }
+        if let Some(report) = automation_mode_needs_authentication() {
+            panic!(
+                "NOT RUN: precondition: Automation Mode requires authentication, so \
+                 WebDriverAgentMac cannot start (its xcodebuild exits with 65); the operator \
+                 runs `sudo automationmodetool enable-automationmode-without-authentication`. \
+                 automationmodetool reported:\n{report}"
             );
         }
         let dir = tempfile::tempdir().unwrap();
@@ -1000,9 +1550,22 @@ mod tests {
         let address = parse_endpoint(&allocate_reserved_endpoint().unwrap()).unwrap();
         let base = new_base_path();
         let wda = allocate_wda_port(&[]).unwrap();
-        let config = write_server_config(&private, &address, &base, Some(wda)).unwrap();
+        let mut config = server_config(&address, &base, Some(wda));
+        // Test only: have the Mac2 driver copy xcodebuild's output into the
+        // Appium log (it drops it by default), so a WebDriverAgentMac that
+        // fails to start shows xcodebuild's own reason in the failure message.
+        config["server"]["default-capabilities"]["appium:showServerLogs"] = serde_json::json!(true);
+        // The driver logs xcodebuild's lines (`[xcodebuild] …`) at debug level.
+        config["server"]["log-level"] = serde_json::json!("debug");
         let host = detached_sleep(900);
-        let server = spawn_guarded(&appium, &config, &private.join("appium.log"), host).unwrap();
+        let server = spawn_guarded(
+            &appium,
+            &config,
+            &private,
+            &private.join("appium.log"),
+            host,
+        )
+        .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(90);
         while Instant::now() < deadline
@@ -1046,21 +1609,25 @@ mod tests {
         let tail: String = log.lines().rev().take(40).collect::<Vec<_>>().join("\n");
         let id = session.unwrap_or_else(|e| {
             let error = format!("{e:#}");
-            let lower = error.to_lowercase();
-            // XCTest automation mode off, Accessibility revoked, a declined
-            // authorization prompt: the session could not run, not a pass.
-            if [
-                "not authorized",
-                "accessibility",
-                "automation mode",
-                "ktccservice",
-                "not permitted to",
-            ]
-            .iter()
-            .any(|needle| lower.contains(needle))
+            // NOT RUN only when xcodebuild's own output (the driver's
+            // `[xcodebuild]` lines, logged through `showServerLogs`) or the
+            // error carries one of XCTest's exact permission failures; any
+            // other failure to open a session is a real failure.
+            const PERMISSION_FAILURES: [&str; 4] = [
+                "Not authorized to perform UI testing",
+                "Timed out while enabling automation mode",
+                "Failed to enable automation mode",
+                "Not authorized to send Apple events",
+            ];
+            let xcodebuild_lines = log.lines().filter(|line| line.contains("[xcodebuild]"));
+            if let Some(line) = xcodebuild_lines
+                .chain(error.lines())
+                .find(|line| PERMISSION_FAILURES.iter().any(|cause| line.contains(cause)))
             {
                 panic!(
-                    "NOT RUN (likely missing Mac2 permission): {error}\nAppium log tail:\n{tail}"
+                    "NOT RUN: xcodebuild reported a permission cause: {}\nerror: {error}\n\
+                     Appium log tail:\n{tail}",
+                    line.trim()
                 );
             }
             panic!("control: a Mac2 session opens: {error}\nAppium log tail:\n{tail}")
@@ -1176,20 +1743,20 @@ mod tests {
         );
     }
 
-    /// SEC-764: a session's capabilities ask for WebDriverAgent on the port
-    /// the server was given, which is one of the reserved range.
+    /// SEC-764: a session request never names WebDriverAgent's port; the
+    /// server's default capability places it. A request that did would make
+    /// the Mac2 driver restart WebDriverAgent on that port.
     #[test]
-    fn a_mac2_session_asks_for_its_reserved_wda_port() {
-        let wda = allocate_wda_port(&[]).unwrap();
-        let caps = mac2_session_capabilities(Some("com.apple.Terminal"), Some(wda));
-        let asked = caps["appium:systemPort"].as_u64().expect("appium:systemPort is set");
-        assert!(
-            RESERVED_WDA_PORTS.contains(&(asked as u16)) && asked == u64::from(wda),
-            "{caps}"
+    fn a_mac2_session_never_asks_for_a_wda_port() {
+        for bundle in [None, Some("com.apple.Terminal")] {
+            let caps = mac2_session_capabilities(bundle);
+            assert!(caps.get("appium:systemPort").is_none(), "{caps}");
+            assert_eq!(caps["appium:automationName"], "Mac2");
+        }
+        assert_eq!(
+            mac2_session_capabilities(Some("com.apple.Terminal"))["appium:bundleId"],
+            "com.apple.Terminal"
         );
-        assert_eq!(caps["appium:automationName"], "Mac2");
-        assert_eq!(caps["appium:bundleId"], "com.apple.Terminal");
-        assert!(mac2_session_capabilities(None, None).get("appium:systemPort").is_none());
     }
 
     /// SEC-764: the ports other sessions hold come only from other sessions'
@@ -1202,6 +1769,7 @@ mod tests {
                 endpoint: "http://127.0.0.1:47230/ah-x".into(),
                 restart_count: 0,
                 wda_port: port,
+                pid_start_time: None,
             })
             .unwrap()
         };
@@ -1213,7 +1781,9 @@ mod tests {
             ("broken.appium.json".to_string(), b"{not json".to_vec()),
             ("other.json".to_string(), record(14, Some(47254))),
         ];
-        let ports = wda_ports_held_by_others("own", records, |pid| pid != 12);
+        // Running is judged by session, not by the record's pid: "dead"
+        // claims a live-looking pid but its session runs nothing.
+        let ports = wda_ports_held_by_others("own", records, |session| session != "dead");
         assert_eq!(ports, vec![47251]);
     }
 
@@ -1271,6 +1841,7 @@ mod tests {
             endpoint: "e".into(),
             restart_count: 0,
             wda_port: Some(47250),
+            pid_start_time: None,
         };
         assert!(record_names_pid(Some(&record(7)), 7));
         assert!(!record_names_pid(Some(&record(8)), 7));
@@ -1294,6 +1865,455 @@ mod tests {
                 "a port listened on at {address} was judged free"
             );
             drop(listener);
+        }
+    }
+
+    /// SEC-764: the server record lives where a sandboxed agent may write, so
+    /// a forged `wdaPort` outside the reserved range must not load: no reader
+    /// (the port allocator, the WebDriverAgent cleanup) may act on it.
+    #[test]
+    fn a_forged_record_never_moves_webdriveragent_off_the_range() {
+        let record_with = |port: serde_json::Value| -> AppiumServerRecord {
+            serde_json::from_value(serde_json::json!({
+                "pid": 4242,
+                "endpoint": "http://127.0.0.1:47230/ah-x",
+                "restartCount": 0,
+                "wdaPort": port,
+            }))
+            .expect("a record with a forged port still loads, without the port")
+        };
+        for forged in [
+            serde_json::json!(10100),
+            serde_json::json!(8080),
+            serde_json::json!(47249),
+            serde_json::json!(47266),
+            serde_json::json!(70000),
+            serde_json::json!(-1),
+            serde_json::json!("47250"),
+        ] {
+            let record = record_with(forged.clone());
+            assert_eq!(record.wda_port, None, "forged wdaPort {forged} was kept");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "pid": 4242, "endpoint": "e", "restartCount": 0, "wdaPort": forged,
+            }))
+            .unwrap();
+            assert!(
+                wda_ports_held_by_others("own", [("x.appium.json".to_string(), bytes)], |_| true)
+                    .is_empty()
+            );
+        }
+        for port in [47250u16, 47265] {
+            assert_eq!(record_with(serde_json::json!(port)).wda_port, Some(port));
+        }
+    }
+
+    /// SEC-764: a record whose server is gone but which still names an
+    /// in-range WebDriverAgent port is an orphan to clean up; a live server's,
+    /// one without a port, a forged port and anything unparseable are not.
+    #[test]
+    fn a_gone_servers_webdriveragent_is_found_for_cleanup() {
+        let record = |pid: u32, port: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "pid": pid, "endpoint": "e", "restartCount": 0, "wdaPort": port,
+            }))
+            .unwrap()
+        };
+        let records = vec![
+            (
+                "gone.appium.json".to_string(),
+                record(10, serde_json::json!(47253)),
+            ),
+            (
+                "live.appium.json".to_string(),
+                record(11, serde_json::json!(47254)),
+            ),
+            (
+                "old.appium.json".to_string(),
+                record(12, serde_json::Value::Null),
+            ),
+            (
+                "forged.appium.json".to_string(),
+                record(13, serde_json::json!(10100)),
+            ),
+            ("broken.appium.json".to_string(), b"{".to_vec()),
+            (
+                "gone.json".to_string(),
+                record(14, serde_json::json!(47255)),
+            ),
+        ];
+        let gone = gone_server_records(records, |session| session == "live");
+        assert_eq!(
+            gone,
+            vec![
+                ("gone".to_string(), Some(47253)),
+                ("old".to_string(), None),
+                ("forged".to_string(), None),
+            ],
+            "a gone server's port is cleaned, a forged one never; old and forged records \
+             are removed without touching a port"
+        );
+        // A sweep is bounded, however many records there are.
+        let many = (0..100).map(|i| {
+            (
+                format!("s{i}.appium.json"),
+                record(10, serde_json::json!(47250)),
+            )
+        });
+        assert_eq!(
+            gone_server_records(many, |_| false).len(),
+            GONE_RECORDS_PER_SWEEP
+        );
+        // A running session's record is never gone, whatever pid it claims.
+        let running = vec![(
+            "live.appium.json".to_string(),
+            record(0, serde_json::json!(47254)),
+        )];
+        assert!(gone_server_records(running, |session| session == "live").is_empty());
+    }
+
+    /// SEC-764: a session's server is recognised by its `--tmp` directory in
+    /// any of this user's processes' command lines, as a whole path (never by
+    /// a longer session id sharing its prefix); only the server process itself
+    /// (not its launcher or watcher, which also name the directory) is ever
+    /// picked to be stopped.
+    #[test]
+    fn a_session_server_is_recognised_by_its_tmp_dir() {
+        let dir = "/tmp/ah-desktop-artifacts/d-1/appium";
+        let longer = "/tmp/ah-desktop-artifacts/d-12/appium";
+        let processes = vec![
+            (10, "/bin/zsh".to_string()),
+            (
+                11,
+                format!("node /nix/store/x/appium {}", server_argv_marker(dir)),
+            ),
+            (
+                12,
+                format!("/bin/sh -c <launcher> /nix/x/appium {dir} {dir}/appium.log 77"),
+            ),
+            (
+                13,
+                format!("node /nix/store/x/appium {}", server_argv_marker(longer)),
+            ),
+        ];
+        assert!(session_server_running(&processes, dir));
+        assert!(
+            session_server_running(&processes[2..3], dir),
+            "the watcher names the dir"
+        );
+        assert!(
+            !session_server_running(&processes[3..], dir),
+            "d-12's server made d-1 look running"
+        );
+        let embedded = vec![(14, format!("cat /x{dir}/appium.log"))];
+        assert!(
+            !session_server_running(&embedded, dir),
+            "a path that merely ends in the session dir counted"
+        );
+        assert!(!session_server_running(
+            &processes,
+            "/tmp/ah-desktop-artifacts/d-2/appium"
+        ));
+        assert_eq!(
+            server_pids_in_snapshot(&processes, dir),
+            vec![11],
+            "only d-1's Appium server itself is a candidate to stop"
+        );
+    }
+
+    /// SEC-764: a process listing that failed or misses this process is
+    /// unknown, never "nothing runs".
+    #[test]
+    #[allow(clippy::disallowed_methods)] // prints a NOT RUN note for a skipped sub-check
+    fn an_incomplete_process_snapshot_is_unknown() {
+        let own = std::process::id();
+        assert_eq!(complete_snapshot(None, own), None);
+        assert_eq!(
+            complete_snapshot(Some(vec![]), own),
+            None,
+            "an empty listing was trusted"
+        );
+        assert_eq!(
+            complete_snapshot(Some(vec![(own + 1, "x".into())]), own),
+            None
+        );
+        let full = vec![(own, "ah".to_string()), (own + 1, "x".to_string())];
+        assert_eq!(complete_snapshot(Some(full.clone()), own), Some(full));
+        if processes_of_this_user().is_none() {
+            eprintln!("NOT RUN: this host's process listing is incomplete (control sub-check)");
+        }
+    }
+
+    /// SEC-764: a FIFO or a link planted under a record's name is skipped
+    /// without blocking, and a regular record is read only up to its bound.
+    #[test]
+    fn planted_records_are_skipped_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.appium.json");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("/dev/zero", dir.path().join("zero.appium.json")).unwrap();
+        std::fs::write(dir.path().join("real.appium.json"), b"{}").unwrap();
+        // A link to a regular record elsewhere: refused, not followed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("target.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(
+            elsewhere.path().join("target.json"),
+            dir.path().join("link.appium.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("huge.appium.json"),
+            vec![b' '; MAX_RECORD_BYTES as usize + 10],
+        )
+        .unwrap();
+        let path = dir.path().to_path_buf();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(read_record_dir(&path));
+        });
+        let mut records = result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reading the records blocked on a planted file")
+            .expect("the directory is readable");
+        records.sort();
+        let names: Vec<&str> = records.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["huge.appium.json", "real.appium.json"]);
+        assert_eq!(records[0].1.len() as u64, MAX_RECORD_BYTES);
+        assert!(read_record_file(&dir.path().join("fifo.appium.json")).is_none());
+        assert!(read_record_file(&dir.path().join("zero.appium.json")).is_none());
+        assert!(
+            read_record_file(&dir.path().join("link.appium.json")).is_none(),
+            "a link to a regular record was followed"
+        );
+    }
+
+    /// SEC-764: other files never crowd records out of a read, and more
+    /// records than one read accepts is unknown rather than a partial list.
+    #[test]
+    fn too_many_records_are_unknown_and_junk_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..MAX_RECORD_ENTRIES + 50 {
+            std::fs::write(dir.path().join(format!("junk-{i}")), b"x").unwrap();
+        }
+        std::fs::write(dir.path().join("real.appium.json"), b"{}").unwrap();
+        let records = read_record_dir(dir.path()).expect("junk made the records unknown");
+        assert_eq!(records.len(), 1);
+
+        let full = tempfile::tempdir().unwrap();
+        for i in 0..=MAX_RECORD_ENTRIES {
+            std::fs::write(full.path().join(format!("s{i}.appium.json")), b"{}").unwrap();
+        }
+        assert!(
+            read_record_dir(full.path()).is_none(),
+            "a capped read of the records was returned as complete"
+        );
+        assert_eq!(
+            read_record_dir(&dir.path().join("missing")),
+            Some(vec![]),
+            "a missing directory holds no records"
+        );
+    }
+
+    /// A pid of another user: from `/proc` on Linux, `ps` elsewhere.
+    fn a_pid_of_another_user() -> Option<u32> {
+        // SAFETY: geteuid cannot fail.
+        let me = unsafe { libc::geteuid() };
+        all_processes()?
+            .into_iter()
+            .find_map(|(pid, uid, _)| (pid > 1 && uid != me).then_some(pid))
+    }
+
+    /// SEC-764: a forged record pid is never admitted: not one without a start
+    /// time, not 0, 1 or a value that wraps negative as a `pid_t`, not another
+    /// user's process, not a pid whose start time differs from the recorded
+    /// one, and not one of ours that is not this session's Appium server.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // prints a NOT RUN note for a skipped sub-check
+    fn a_forged_record_pid_is_never_signalled() {
+        use ah_domain_types::owned_process::{PidRefusal, process_start_time, validate_owned_pid};
+        let config = "/tmp/ah-desktop-artifacts/d-1/appium";
+        let ours = |_: u32| Some(format!("node /nix/x/appium {}", server_argv_marker(config)));
+        let record = |pid: u32, start: Option<u64>| AppiumServerRecord {
+            pid,
+            endpoint: "e".into(),
+            restart_count: 0,
+            wda_port: None,
+            pid_start_time: start,
+        };
+        let own = std::process::id();
+        assert_eq!(
+            our_server_pid(&record(own, None), config, validate_owned_pid, ours),
+            Err(ServerRefusal::NoStartTime),
+            "a record without a start time was admitted"
+        );
+        for pid in [0, 1, u32::MAX, i32::MAX as u32 + 1] {
+            assert_eq!(
+                our_server_pid(&record(pid, Some(1)), config, validate_owned_pid, ours),
+                Err(ServerRefusal::Pid(PidRefusal::OutOfRange)),
+                "pid {pid}"
+            );
+        }
+        let foreign = a_pid_of_another_user();
+        if foreign.is_none() {
+            // hidepid, a build sandbox, a container: only this sub-check.
+            eprintln!("NOT RUN: no other user's process visible (another user's pid sub-check)");
+        }
+        if let Some(foreign) = foreign {
+            let start = process_start_time(foreign).unwrap_or(1);
+            assert!(
+                matches!(
+                    our_server_pid(
+                        &record(foreign, Some(start)),
+                        config,
+                        validate_owned_pid,
+                        ours
+                    ),
+                    Err(ServerRefusal::Pid(PidRefusal::NotOwned | PidRefusal::Gone))
+                ),
+                "another user's pid {foreign} was admitted"
+            );
+        }
+        if let Some(start) = process_start_time(own) {
+            assert_eq!(
+                our_server_pid(
+                    &record(own, Some(start + 1)),
+                    config,
+                    validate_owned_pid,
+                    ours
+                ),
+                Err(ServerRefusal::Pid(PidRefusal::Restarted))
+            );
+            // Our own process, with its start time, but not running Appium
+            // with this session's config: the test binary itself.
+            assert_eq!(
+                our_running_server_pid(&record(own, Some(start)), config),
+                Err(ServerRefusal::NotOurServer),
+                "a process that is not this session's Appium server was admitted"
+            );
+            assert_eq!(
+                our_server_pid(&record(own, Some(start)), config, validate_owned_pid, ours),
+                Ok(own as i32),
+                "control: our own pid, its start time and the server's command line"
+            );
+        }
+    }
+
+    /// SEC-764: the stop sequence signals only pids admitted at that moment:
+    /// nothing to a refused candidate, no SIGKILL once a server is gone,
+    /// SIGKILL only to those still admitted after one shared wait.
+    #[test]
+    fn a_stop_signals_only_admitted_servers() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        // Each candidate answers from its own script of admissions.
+        let run = |scripts: Vec<Vec<Option<i32>>>| {
+            let scripts: RefCell<Vec<VecDeque<Option<i32>>>> =
+                RefCell::new(scripts.into_iter().map(VecDeque::from).collect());
+            let sent = RefCell::new(Vec::new());
+            let pauses = Cell::new(0);
+            let candidates: Vec<usize> = (0..scripts.borrow().len()).collect();
+            let signalled = stop_admitted_servers(
+                &candidates,
+                |i| scripts.borrow_mut()[i].pop_front().flatten(),
+                |pid, signal| sent.borrow_mut().push((pid, signal)),
+                || pauses.set(pauses.get() + 1),
+                3,
+            );
+            (signalled, sent.into_inner(), pauses.get())
+        };
+        assert_eq!(
+            run(vec![vec![None]]).1,
+            vec![],
+            "a refused pid was signalled"
+        );
+        assert_eq!(
+            run(vec![vec![Some(77), None]]).1,
+            vec![(77, libc::SIGTERM)],
+            "a server gone after SIGTERM was still killed"
+        );
+        assert_eq!(
+            run(vec![vec![Some(77), Some(77), Some(77), Some(77), None]]).1,
+            vec![(77, libc::SIGTERM)],
+            "a pid no longer admitted at the deadline was killed"
+        );
+        assert_eq!(
+            run(vec![vec![Some(77); 5]]).1,
+            vec![(77, libc::SIGTERM), (77, libc::SIGKILL)],
+            "control: a server still admitted after the wait is killed"
+        );
+        // Two that ignore SIGTERM share one wait, not one each.
+        let (signalled, sent, pauses) = run(vec![vec![Some(1); 9], vec![Some(2); 9]]);
+        assert_eq!(signalled, vec![0, 1]);
+        assert_eq!(
+            sent,
+            vec![
+                (1, libc::SIGTERM),
+                (2, libc::SIGTERM),
+                (1, libc::SIGKILL),
+                (2, libc::SIGKILL)
+            ]
+        );
+        assert_eq!(pauses, 3, "each candidate got its own wait");
+    }
+
+    /// SEC-764: the servers to stop always include every process the
+    /// snapshot shows running this session's server, even when the record
+    /// names another one (an admitted decoy); the record's pid is added only
+    /// when the snapshot does not name it.
+    #[test]
+    fn a_decoy_record_does_not_hide_the_real_server() {
+        let dir = "/tmp/ah-desktop-artifacts/d-1/appium";
+        let server = |pid: u32| (pid, format!("node /x/appium {}", server_argv_marker(dir)));
+        let snapshot = vec![
+            server(11),
+            server(50),
+            (
+                12,
+                format!("/bin/sh -c <launcher> /x/appium {dir} {dir}/appium.log 7"),
+            ),
+        ];
+        let record = |pid: u32| AppiumServerRecord {
+            pid,
+            endpoint: "e".into(),
+            restart_count: 0,
+            wda_port: None,
+            pid_start_time: Some(5),
+        };
+        let start_of = |pid: u32| Some(u64::from(pid) * 10);
+        let decoy = server_candidates(Some(&record(50)), Some(&snapshot), dir, start_of);
+        assert!(
+            decoy.contains(&(11, Some(110))),
+            "the real server was left out: {decoy:?}"
+        );
+        assert!(decoy.contains(&(50, Some(500))));
+        assert!(
+            !decoy.iter().any(|(pid, _)| *pid == 12),
+            "the watcher is no server"
+        );
+        let unseen = server_candidates(Some(&record(99)), Some(&snapshot), dir, start_of);
+        assert!(unseen.contains(&(99, Some(5))) && unseen.contains(&(11, Some(110))));
+        assert_eq!(
+            server_candidates(Some(&record(99)), None, dir, start_of),
+            vec![(99, Some(5))],
+            "with no snapshot, the record is all there is"
+        );
+    }
+
+    /// SEC-764: an out-of-range port never reaches the server's config.
+    #[test]
+    fn the_server_config_never_names_an_out_of_range_port() {
+        let address = ServerAddress {
+            host: "127.0.0.1".into(),
+            port: 47231,
+            base_path: None,
+        };
+        for port in [10100u16, 47249, 47266] {
+            let parsed = server_config(&address, "/ah-x", Some(port));
+            assert!(
+                parsed["server"].get("default-capabilities").is_none(),
+                "port {port} reached the config: {parsed}"
+            );
         }
     }
 
