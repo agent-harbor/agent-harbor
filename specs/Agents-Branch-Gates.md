@@ -134,8 +134,8 @@ The builders' memory includes other sessions' builds on the host.
 ## The landing queue's trust boundary
 
 > **Status:** ☐ Proposed (2026-12-11; SEC-491, SEC-492, SEC-493). This part
-> works with today's gate host and unit; the gate's isolation from the
-> queue's credentials (SEC-491) needs operator infrastructure and is not in it.
+> works with today's gate host and unit; isolating the gate from the
+> queue's credentials (SEC-491) needs operator infrastructure and is a separate target.
 
 Serves: [AGG-AREQ3](#agg-areq3-what-the-local-gate-runs-and-what-it-leaves-to-the-queue)
 (the queue's gate is the batch's gate, and nothing lands that it did not
