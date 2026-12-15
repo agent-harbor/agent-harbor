@@ -106,9 +106,7 @@ Notable properties:
   (`AuthConfig::log_startup_summary`, `auth.rs:259`–`283`, called from
   `server.rs:1243`). `ah server start` refuses a non-loopback REST bind
   without authentication (`crates/ah-cli/src/daemon/runtime.rs:2166`–`2171`).
-  Requirement: the standalone `ah-rest-server` binary (`--bind`) is held
-  to the same rule and refuses to serve unauthenticated on a non-loopback
-  address (SEC-856).
+  ☐ Requirement: the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule and refuse to serve unauthenticated on a non-loopback address (SEC-856).
 
 The middleware is wired in `crates/ah-rest-server/src/server.rs:423`–
 `440` alongside `tenant_middleware`, `rate_limit_middleware`, and

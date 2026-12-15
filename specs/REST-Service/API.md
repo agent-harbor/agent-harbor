@@ -888,7 +888,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 ### Security and Tenancy
 
 - **AuthN**: API Keys, OIDC (Auth0/Keycloak), or JWT bearer tokens.
-- **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is held to the same rule.
+- **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
 - **Secrets**: Per‑tenant secret stores mounted as env vars/files, never logged.

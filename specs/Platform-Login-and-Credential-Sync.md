@@ -970,7 +970,7 @@ credential in `app-brokered` mode.
 | `GET /api/v1/auth/app-challenge`, `POST /api/v1/auth/app-session` | The app-brokered exchange.                                                                                      | New. Reveal nothing without a valid proof; rate limited; Host and Origin checked like every request.                                                                                                   |
 | `GET /api/v1/auth/ui-login`                                       | The link exchange.                                                                                              | Present only in `link` mode; `404` otherwise.                                                                                                                                                          |
 
-**Gate matrix.** What each surface does for a request without a valid credential.
+**Gate matrix.** What each surface is required to do for a request without a valid credential.
 
 | Surface                                                    | Required without a valid credential                                                                                                                                      |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
