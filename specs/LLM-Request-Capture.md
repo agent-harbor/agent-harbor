@@ -838,10 +838,12 @@ is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
 bounded per session, and refused for third-party grants.
 
 The per-request `plaintext/` files of the transparent capture
-(`--plaintext-artifacts`, [LRC-AREQ8](#lrc-areq8)) never hold a credential,
-over HTTP/1.1, HTTP/2 and a WebSocket upgrade alike. Everything else they
-record is kept byte for byte, because the recorder's fallback rebuilds
-`LlmRequest` events from them:
+(`--plaintext-artifacts`, [LRC-AREQ8](#lrc-areq8)) redact credential
+headers, credential-named query parameters of the request line and the
+bodies of recognised credential exchanges, over HTTP/1.1, HTTP/2 and a
+WebSocket upgrade alike. Everything else they record is kept byte for byte,
+because the recorder's fallback rebuilds `LlmRequest` events from them and a
+session with request fixtures keeps them for the fixtures' readers:
 
 - **Credential headers.** In `<seq>.request.txt` and `<seq>.response.txt`,
   the value of every header whose name carries credential material
@@ -865,7 +867,11 @@ record is kept byte for byte, because the recorder's fallback rebuilds
   detectors are then applied to the rest. A body that is neither JSON nor a
   form, a JSON body that has not fully arrived, or one over 64 KiB is
   written as the single marker `[REDACTED:credential-exchange]`.
-- Ordinary model request and response bodies are not scanned or changed.
+- Every other body, a model request's or response's among them, is not
+  scanned or changed, whatever it carries: a secret in an ordinary body, or
+  in an exchange these rules do not recognise as a credential exchange, is
+  written as it is
+  (`issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org`).
 
 ### Preflight token-budget gate and exactly-once egress accounting
 
@@ -3137,14 +3143,20 @@ not cover it: it governs the hub's database, not this directory.
 
 What reads the bodies:
 
-- `plaintext/` is read only by the recorder's fallback
+- `plaintext/` is read by the recorder's fallback
   (`ah_tui::record`, `llm_request_events_from_capture_artifacts`), which
   rebuilds a session's `LlmRequest` events when none of its live events
-  reached the recording.
-- `requests.jsonl` bodies are read only by
+  reached the recording, and by the SAC-M8 agent matrix for the requests
+  `requests.jsonl` does not record (Amp's thread socket, Cursor CLI's
+  Connect RPC turns).
+- `requests.jsonl` bodies are read by
   `capture-agent-request-fixtures from-log`, which a developer runs by hand
   to refresh the `agent-requests/` corpus
-  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)).
+  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)), and by the
+  SAC-M8 agent matrix (`just test-agent-config-e2e`,
+  [Shared-Agent-Configuration](Shared-Agent-Configuration/README.md)), which
+  launches each agent recorded, with fixtures asked for, and checks the
+  requests it sent.
 - The context breakdown (LRC-AREQ4) keeps the last `main` body in memory and
   reads neither.
 
@@ -3166,7 +3178,9 @@ The requirement:
 - **No request bodies in `requests.jsonl` unless fixtures are asked for.**
   Each line of an ordinary session is the metadata record a granted session
   writes (wire, tool count, the body's length and SHA-256, the time; no
-  body). `llm-proxy.request-fixtures = true`, or `AH_REQUEST_FIXTURES=1` for
+  body). Each inference request gets one line, a turn of a Responses
+  WebSocket (its `response.create`, Codex's `generate: false` warm-up
+  excepted) as well as an HTTP request. `llm-proxy.request-fixtures = true`, or `AH_REQUEST_FIXTURES=1` for
   one launch, makes the lines carry the whole request
   (`raw-tls-mitm-launch --request-fixtures`) and turns the per-request
   `plaintext/` writer on (`--plaintext-artifacts`); under a third-party grant that
@@ -3185,7 +3199,9 @@ The requirement:
   runs, an exchange's `plaintext/` files are removed once its events went to
   a connected recorder: the fallback reads them only for a session none of
   whose live events reached the recording. A session without a connected
-  recorder keeps them, within the cap, for the fallback.
+  recorder keeps them, within the cap, for the fallback. A session with
+  fixtures asked for keeps them too, within the cap, for the fixtures'
+  readers (operator decision of 2026-12-13).
 - **A cap per session.** The `plaintext/` bodies a session keeps, when the
   writer runs, are capped,
   2 GiB by default (`llm-proxy.capture-max-bytes`,
@@ -3216,9 +3232,10 @@ developer tool that runs by hand.
 **Observation.** A launch's capture directory is under the cache directory;
 an ordinary session of 10 requests and one of 60 leave the same number of
 files, none of them in `plaintext/`, and no `body` in `requests.jsonl`; with
-fixtures asked for, a session whose recorder is connected leaves no
-`plaintext/` body; the same session with fixtures asked for keeps
-every request body in `requests.jsonl`, byte for byte; a session past its cap
+the plaintext writer on and no fixtures asked for, a session whose recorder
+is connected leaves no `plaintext/` body; the same session with fixtures
+asked for keeps its `plaintext/` bodies and every request body in
+`requests.jsonl`, byte for byte; a session past its cap
 keeps its newest bodies within the cap and logs the evicted ones; a closed
 session's directory older than the retention period is gone after the next
 launch.

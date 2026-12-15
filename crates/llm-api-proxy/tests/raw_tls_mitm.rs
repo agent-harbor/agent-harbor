@@ -1902,7 +1902,7 @@ async fn raw_tls_mitm_closes_a_connection_that_sends_no_prefix() {
 }
 
 // ---------------------------------------------------------------------------
-// Plaintext artifacts hold no credentials
+// Plaintext artifacts redact the credentials the capture's rules recognise
 // (`specs/LLM-Request-Capture.md` § "Captured Data Model", the paragraph on the
 // per-request `plaintext/` files).
 // ---------------------------------------------------------------------------

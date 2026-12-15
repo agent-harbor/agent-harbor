@@ -1217,6 +1217,23 @@ The server also answers MiniMax's Anthropic-compatible Messages path,
 `POST /anthropic/v1/messages`, as `POST /v1/messages`, so MiniMax Code on a
 Token Plan key reaches it through the capture's redirect of the MiniMax hosts.
 
+#### Antigravity CLI's experiment flags
+
+For `--agent-type agy` the server answers Antigravity CLI's
+`POST /v1internal:listExperiments` with one flag,
+`{"experimentIds": [], "flags": [{"name": "enable-customization-kind-rule",
+"boolValue": true}]}`. Antigravity CLI loads its rules and instruction files
+(`AGENTS.md`, `~/.gemini/config/rules/*.md`, `.agents/rules/*.md`) only when
+the answer turns that flag on: answered `{"experimentIds": []}`, agy 1.5.18
+sent neither, and with the flag alone it sent both in its system instruction's
+`<user_rules>` section, as it does on a Google sign-in (measured 2026-12-12 on
+arch; Google's answer that day held 101 experiment ids and 784 flags, the
+other `enable-customization-kind-*` flags among them). No other flag is sent,
+so the server changes nothing else in what the agent does. Whether Agent
+Harbor sets the flag itself in a real Google session is an open design point
+of [Shared Agent Configuration](Shared-Agent-Configuration/README.md#open-design-points)
+(SAC-AREQ6).
+
 #### Tool Execution Details (`toolExecution`)
 
 A new event type that provides detailed, timed tool execution output for

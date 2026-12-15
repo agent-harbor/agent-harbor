@@ -5533,6 +5533,21 @@ where
                     ws_turn_started_at_ns = now_unix_nanos();
                     ws_turn_frames.clear();
                     latest_request_payload = websocket_payload_bytes(&message);
+                    // Each turn of a Responses WebSocket is an inference
+                    // request, so it gets its line in the request log as an
+                    // HTTP one does: the whole `response.create` when request
+                    // fixtures are asked for, its metadata otherwise
+                    // (`specs/LLM-Request-Capture.md` LRC-AREQ8). Codex's
+                    // warm-up (`generate: false`) is no inference request.
+                    if !websocket_create_is_warmup(&latest_request_payload) {
+                        tee_request_record(
+                            context.request_record_tee.as_ref(),
+                            inference_endpoint,
+                            &origin_host,
+                            &latest_request_payload,
+                            None,
+                        );
+                    }
                     // A turn the socket moved past without completing ends
                     // its span unfinished.
                     if let Some(turn) = ws_otel.take() {
@@ -7900,8 +7915,9 @@ impl PlaintextRecorder {
         let response_body_path = prefix.with_extension("response.body");
 
         // `specs/LLM-Request-Capture.md` § "Captured Data Model": the
-        // plaintext files never hold a credential. A credential header keeps
-        // its name with a marker for a value, a credential-named query
+        // plaintext files redact credential headers, credential-named query
+        // parameters and recognised credential exchanges. A credential header
+        // keeps its name with a marker for a value, a credential-named query
         // parameter likewise; every other header is written as received.
         let headers: Vec<(&str, &str)> = headers.into_iter().collect();
         let mut request_head = String::new();
@@ -14294,6 +14310,101 @@ mod tests {
                 String::from_utf8_lossy(&call.usage_facts.window_headers_json)
             );
         }
+    }
+
+    /// LRC-AREQ8: with request fixtures asked for, the request log keeps each
+    /// turn of a Responses WebSocket whole, as it keeps an HTTP inference
+    /// request: one `request` record per served turn carrying its
+    /// `response.create`, in order, and none for Codex's warm-up
+    /// (`generate: false`). The SAC-M8 matrix reads Codex's requests from
+    /// this log.
+    #[tokio::test]
+    async fn every_websocket_turn_reaches_the_request_log() {
+        let mut log = TestLog::new("every_websocket_turn_reaches_the_request_log");
+        let backend_url = spawn_codex_websocket_upstream().await;
+        let dir = tempfile::tempdir().expect("request log dir");
+        let request_log = dir.path().join("requests.jsonl");
+        let mut context = plain_context();
+        context.routes = Arc::new(HashMap::from([(
+            "api.openai.com".to_string(),
+            MitmRoute {
+                upstream_base_url: backend_url.clone(),
+                custom_backend_base_url: Some(backend_url),
+            },
+        )]));
+        context.request_record_tee = Some(RequestRecordTee {
+            recorder: crate::request_recorder::RequestRecorder::new(Some(
+                request_log.to_string_lossy().to_string(),
+            )),
+            agent: "codex".to_string(),
+            version: "0.167.1".to_string(),
+        });
+
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut server_io = server_io;
+            handle_http11_connection(&mut server_io, context).await
+        });
+        let exchange = async move {
+            let (mut ws, _) =
+                tokio_tungstenite::client_async("ws://api.openai.com/v1/responses", client_io)
+                    .await
+                    .expect("upgrade through the MITM");
+            let creates = [
+                serde_json::json!({"type": "response.create", "model": "gpt-5.5",
+                    "input": [], "generate": false}),
+                serde_json::json!({"type": "response.create", "model": "gpt-5.5",
+                    "input": [{"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "question 1"}]}],
+                    "stream": true}),
+                serde_json::json!({"type": "response.create", "model": "gpt-5.5",
+                    "input": [{"type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text": "question 2"}]}],
+                    "stream": true}),
+            ];
+            for create in creates {
+                ws.send(WsMessage::Text(create.to_string())).await.expect("send turn");
+                loop {
+                    let message = ws.next().await.expect("turn event").expect("read turn event");
+                    if websocket_turn_ended(&message) {
+                        break;
+                    }
+                }
+            }
+            ws.close(None).await.expect("close the socket");
+            while ws.next().await.is_some() {}
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
+            .await
+            .expect("three turns within 15 s");
+        let relay = tokio::time::timeout(std::time::Duration::from_secs(15), server_task)
+            .await
+            .expect("the relay ends with the socket")
+            .expect("relay task");
+        log.record("relay", &relay);
+
+        let text = std::fs::read_to_string(&request_log).expect("the request log");
+        log.record("request log", &text);
+        let records: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&text)
+            .into_iter::<serde_json::Value>()
+            .collect::<std::result::Result<_, _>>()
+            .expect("the request log parses");
+        let questions: Vec<&str> = records
+            .iter()
+            .map(|record| {
+                assert_eq!(record["type"], "request", "{record}");
+                assert_eq!(record["agent"], "codex", "{record}");
+                record["body"]
+                    .pointer("/input/0/content/0/text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_else(|| panic!("a whole response.create: {record}"))
+            })
+            .collect();
+        assert_eq!(
+            questions,
+            ["question 1", "question 2"],
+            "one record per served turn, in order, none for the warm-up"
+        );
     }
 
     /// A client that offers WebSocket subprotocols gets the one the upstream
