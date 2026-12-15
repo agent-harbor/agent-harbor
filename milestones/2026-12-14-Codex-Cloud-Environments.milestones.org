@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Identify the Codex Cloud interface for creating, editing, and publishing a reusable environment. Use a test workspace for verification.
-  :last_updated: 2026-12-14
+  :last_updated: 2026-12-15
   :current_milestone: CODEX-M1
   :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
   :END:
@@ -17,7 +17,7 @@
 ** Executor table
    | Milestone | Executor   | Workspace | Depends on |
    |-----------+------------+-----------+------------|
-   | CODEX-M1  | Unassigned |           |            |
+   | CODEX-M1  | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | CENV-M0 (the Codex probe) |
 
 * Milestones
 

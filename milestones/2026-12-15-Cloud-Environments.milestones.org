@@ -1,0 +1,218 @@
+#+TITLE: Cloud Environments, Tasks and Monitoring Across Services Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-12-15
+  :current_milestone: CENV-M0
+  :manager: @agy-cloud-mgr
+  :next_steps: The operator decides CENV-D1 to CENV-D7 and approves or amends CENV-AREQ1 to CENV-AREQ6. CENV-M0 (live probes) and CENV-M1 (reprobuild U1) can start before that, because CPAF-AREQ1 to CPAF-AREQ3, already approved, need them whatever is decided.
+  :executive_summary: One declaration per cloud environment, rendered into five services' own settings; the software comes from a Reprobuild bundle fetched as CPAF specifies; one registry, state model, attention list and lander for tasks on every service; launches refused where the selection does not fit the service's hardware.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Configure environments, launch and monitor cloud tasks on Claude Code, Codex, Cursor/Grok Build, Copilot and Antigravity through Reprobuild bundles (operator request R74).
+  :related_specs: [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-AREQ1..6, proposed), [[file:../specs/Cloud-Private-Artifact-Fetch.md][Cloud-Private-Artifact-Fetch.md]] (CPAF-AREQ1..3, approved), [[file:../specs/Browser-Automation/Codex.md][Codex.md]] (CODEX-AREQ1..2, approved), [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD)
+  :END:
+
+  Requirements live in the specs; this file only plans and verifies them.
+  Claude Code session work stays in
+  [[file:2026-11-19-Cloud-Sessions.milestones.org][the Cloud Sessions plan]] under
+  @cloud-mgr. Bundle fit measurements are Track B's
+  (nixos-ci-bare-002:cloud-fit-measure@agy-cloud-mgr); Antigravity's remote RPCs
+  through the proxy are Track D's (RLP-AREQ9).
+
+** Executor table
+   | Milestone | Executor (host:window@manager) | Workspace | Depends on |
+   |-----------+--------------------------------+-----------+------------|
+   | CENV-M0 live probes | needs a host holding the five services' logins (m1-mini for Claude Code, through @cloud-mgr) | | none |
+   | CENV-M1 reprobuild authenticated restore (U1) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
+   | CENV-M2 CPAF GitHub-release route | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | M1; CENV-D2 |
+   | CENV-M3 declaration and renderers | unassigned | | CENV approval |
+   | CENV-M4 service-neutral core | with @cloud-mgr | | CENV-D4 |
+   | CENV-M5 Cursor | unassigned | | M3, M4 |
+   | CENV-M6 Copilot | unassigned | | M3, M4 |
+   | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
+   | CENV-M7 Codex | unassigned | | M3, M4, CODEX-M1 |
+   | CENV-M8 Antigravity | unassigned | | M3, M4, RLP-AREQ9 (Track D) |
+   | CENV-M9 fit gating | unassigned | | M3, Track B baseline |
+   | CENV-M10 retire the legacy cloud paths | unassigned | | M4, CENV-D6 |
+
+* Milestones
+
+** CENV-M0: Measure what each service's setup phase can reach
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Every cell marked *probe* in Cloud-Environments.md § Per-service routes, and the
+   open Claude Code item of CPAF § Token delivery per service. Each answer is recorded
+   in the service's 3rd-Party-Agents note with the date and the session id.
+
+*** Deliverables
+    - [ ] Claude Code: from the setup script of a fresh environment, with the artifact repository attached, read a private release asset and a private contents-API file (a) with no token, (b) with a token minted from an App key; and reach a non-GitHub host on the environment's allowlist.
+    - [ ] Codex: a Secret is readable from the setup script and absent in the agent phase.
+    - [ ] Cursor: whether `install` sees dashboard secrets; whether `/v1/environments` writes secrets from a user key.
+    - [ ] Copilot: whether the REST API writes Agents secrets; whether `gh agent-task create` runs in a private repository of the organization.
+    - [ ] Antigravity: whether `env-setup.sh` sees environment variables and network secrets.
+
+*** Verification
+    - test_name: cenv_m0_probe_records_cite_sessions
+      description: each probe answer in the service notes names the date, the service session or task id and the observed status code or output.
+      status: pending
+
+** CENV-M1: Reprobuild restores a bundle from a private source (U1)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Upstream in reprobuild, specified in reprobuild-pm `spec/Workspace-Bundles.md`
+   (amendment to §6.1 and §7, approved there before code). Serves CPAF-AREQ1.
+
+*** Deliverables
+    - [ ] Spec amendment in reprobuild-pm, approved by a named human.
+    - [ ] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect.
+
+*** Verification
+    - test_name: restore_from_a_private_source_with_a_token
+      description: against a local HTTPS server that requires the token and redirects asset reads to a second host, the restore succeeds; the second host's request log shows no Authorization header; without the token the restore fails naming the source.
+      status: pending
+    - test_name: restore_never_writes_the_token
+      description: after a restore, grep of the logs, the restored store, the activation file and the process command lines finds no token.
+      status: pending
+
+** CENV-M2: CPAF's shipped GitHub-release route, end to end
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M1
+   :END:
+
+   CPAF-AREQ1..3 for the services whose credential slot CENV-M0 confirmed.
+
+*** Deliverables
+    - [ ] If CENV-D3 is B: signed `latest.json` and `restore.sh` in reprobuild (Workspace-Bundles §11), verified by the setup fragment before it runs anything.
+    - [ ] The artifact-reader GitHub App and its per-service keys, in the operator's credential store.
+    - [ ] create and upload through `repro bundle create` / `publish` (U2 when CENV-D2 is B); access as the setup fragment of Cloud-Environments.md.
+    - [ ] provision for Claude Code (browser route of CLD-M15), Copilot (commit and secret), Cursor (API or commit).
+
+*** Verification
+    - test_name: cpaf_restore_on_each_service
+      description: CPAF-AREQ1's observation on each provisioned service; a credential search of committed files, setup logs and transcripts finds nothing.
+      status: pending
+    - test_name: cpaf_revoking_one_service_key
+      description: deleting one service's App key makes that service's next restore fail with a named error while another service still restores.
+      status: pending
+
+** CENV-M3: The declaration, renderers and `ah cloud env render`
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] `.agents/cloud-environments.toml` parser with CPAF families (CENV-D5).
+    - [ ] A renderer per service; `ah cloud env render`.
+
+*** Verification
+    - test_name: render_golden_per_service
+      description: one declaration renders to checked-in golden artifacts for each of the five services; a changed declaration value changes only the artifacts that carry it.
+      status: pending
+    - test_name: render_refuses_a_secret_value
+      description: a declaration holding a value under a secret name is refused naming the key.
+      status: pending
+
+** CENV-M4: A service-neutral core (`ah-cloud-sessions`)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Registry, states, watcher, attention, depletion and land move out of
+   `ah-claude-cloud`; Claude Code becomes the first `CloudService`. Coordinated with
+   @cloud-mgr so CLD-M6..M16 keep landing.
+
+*** Deliverables
+    - [ ] `CloudService` trait; registry keyed by service; `--service` on every `ah cloud` command.
+    - [ ] `ah cloud env apply|status`, bindings with rendered digests.
+
+*** Verification
+    - test_name: claude_behaviour_unchanged_after_extraction
+      description: the existing ah-claude-cloud and ah cloud tests pass unchanged against the extracted core.
+      status: pending
+    - test_name: env_apply_is_idempotent
+      description: applying an unchanged declaration twice calls the service's write path once.
+      status: pending
+
+** CENV-M5: Cursor and Grok Build cloud
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M3 CENV-M4
+   :END:
+
+*** Verification
+    - test_name: cursor_launch_follow_land_canary
+      description: a task launched with --service cursor in the canary repository restores the bundle, reaches a terminal state in the registry and its pull request lands through ah cloud land.
+      status: pending
+
+** CENV-M6: GitHub Copilot cloud agent
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M3 CENV-M4
+   :END:
+
+*** Verification
+    - test_name: copilot_launch_follow_land_canary
+      description: as for Cursor, through the committed copilot-setup-steps.yml and gh agent-task.
+      status: pending
+
+** CENV-M7: Codex cloud
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M3 CENV-M4
+   :END:
+
+   Environment writes are CODEX-M1's; this adds launch, follow and land.
+
+*** Verification
+    - test_name: codex_launch_follow_land_canary
+      description: as for Cursor, through codex cloud exec and the patch from codex cloud diff.
+      status: pending
+
+** CENV-M8: Antigravity remote agents
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M3 CENV-M4
+   :END:
+
+*** Verification
+    - test_name: antigravity_launch_follow_land_canary
+      description: as for Cursor, through agy --remote-agent in a pty and the branch the VM pushes.
+      status: pending
+
+** CENV-M9: Fit gating
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M3
+   :END:
+
+*** Verification
+    - test_name: fit_refuses_an_oversized_selection
+      description: with a baseline fixture, applying a selection larger than a service tier's disk is refused naming disk and both figures; a fitting one is applied; an unmeasured one is applied with a warning.
+      status: pending
+
+** CENV-M10: Retire the legacy cloud paths
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CENV-M4
+   :END:
+
+*** Deliverables
+    - [ ] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
+    - [ ] Remove Jules and Devin (CENV-AREQ6).
+
+*** Verification
+    - test_name: no_jules_or_devin_left
+      description: a search of crates, specs and scripts finds no Jules or Devin service, agent type or setup script.
+      status: pending
