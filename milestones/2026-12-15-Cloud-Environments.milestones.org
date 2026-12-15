@@ -53,8 +53,11 @@
 *** Deliverables
     - [ ] Claude Code: from the setup script of a fresh environment, with the artifact repository attached, read a private release asset and a private contents-API file (a) with no token, (b) with a token minted from an App key; and reach a non-GitHub host on the environment's allowlist.
     - [ ] Codex: a Secret is readable from the setup script and absent in the agent phase.
+      Needs a ChatGPT login; none on this host except the account-limits profiles (=lim-codex-*=), which are not used without the manager's assignment.
     - [ ] Cursor: whether `install` sees dashboard secrets; whether `/v1/environments` writes secrets from a user key.
+      From Cursor's public OpenAPI (read 2026-12-15): environment CRUD, builds and build logs, and =PUT /v1/environments/{id}/secrets/{name}= exist; API secret types are =runtime_secret= and =environment_variable=; Build Secrets cannot be set by API. No Cursor API key on this host.
     - [ ] Copilot: whether the REST API writes Agents secrets; whether `gh agent-task create` runs in a private repository of the organization.
+      Answered read-only on 2026-12-15 (gh 2.95.0, account zah): =GET /repos/agent-harbor/ah-cloud-canary/agents/secrets= and =GET /orgs/agent-harbor/agents/secrets= answer 200, the repository's =agents/secrets/public-key= is readable, and =gh secret set --app agents= exists. A write and =gh agent-task create= are still to run.
     - [ ] Antigravity: whether `env-setup.sh` sees environment variables and network secrets.
 
 *** Verification

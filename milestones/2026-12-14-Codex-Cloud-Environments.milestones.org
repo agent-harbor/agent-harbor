@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Identify the Codex Cloud interface for creating, editing, and publishing a reusable environment. Use a test workspace for verification.
+  :next_steps: Capture the web app's environment-config writes in an assigned ChatGPT profile, then create and edit a test environment (see CODEX-M1 discovery notes).
   :last_updated: 2026-12-15
   :current_milestone: CODEX-M1
   :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
@@ -26,6 +26,14 @@
    :status: planned
    :depends_on:
    :END:
+
+*** Discovery notes (2026-12-15, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
+    - Codex's own client (openai/codex =74d685f14c=, =codex-rs/cloud-client=) reads environments from =GET /v2/environment-configs?scope=user|workspace&limit=100&omitDraft=true= with the ChatGPT login's headers and =x-openai-product-sku: codex=. Entries are versioned (=versionRevision=, =latestReadyVersionId=, =status= =ready= / =pending= / =failed=); drafts exist and are omitted. =asenvcfg_base= is the base environment.
+    - The CLI has no environment write. Create, edit and publish are the web app's (=chatgpt.com/codex= settings). The expected shape, a draft version written and then published into a new ready version, is unverified until the web app's requests are captured.
+    - Tasks: =codex cloud= and =codex apply= were removed on 2026-12-02 (=21e643d32e=). A cloud thread is started by =codex exec --cloud --env <ENV_ID>= or by ThreadService =Prewarm= with =environment_config_id= on =https://codex-cloud-backend.chatgpt.com=. A thread without a saved environment uses =asenvcfg_base= with repository overrides, so a launch needs no saved environment unless it needs a setup script or secrets.
+    - Agent Harbor code to reuse: none. =crates/cloud-providers/src/codex.rs= holds only a start URL, and nothing depends on that crate. Electron's =adapters/chatgpt= drives ChatGPT chat, not Codex settings.
+    - Steps 8 and 9 of specs/Browser-Automation/Codex.md (=--codex-workspace=, =ah agent follow-cloud-task=) name a launch path the CLI no longer has. That belongs to CENV's replacement of =ah task='s =cloud-*= types and needs no change to CODEX-AREQ1 or CODEX-AREQ2.
+    - Next: capture, read-only, the requests the environment settings page sends, in a ChatGPT browser profile. Then create and edit one test environment in a test workspace. Prefer replaying those requests with the Codex login, as =ah-claude-cloud= does for Claude Code. Drive the page through the Electron host only where the requests are refused. Both steps need an account and profile the manager assigns.
 
 *** Deliverables
     - [ ] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
