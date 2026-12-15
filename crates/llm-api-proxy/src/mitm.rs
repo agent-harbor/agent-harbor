@@ -5111,7 +5111,11 @@ async fn send_upstream_streaming(
         context.credential_broker.as_ref(),
     )?;
     let (pump, upstream_body) = StreamedRequestBody::start(body);
+    let started_at_ms = chrono::Utc::now().timestamp_millis();
+    let started_at_instant = std::time::Instant::now();
     let response = builder.body(upstream_body).send().await.context(what)?;
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    let observed_at_instant = std::time::Instant::now();
     let status = response.status().as_u16();
     observe_upstream_status(
         context,
@@ -5128,7 +5132,22 @@ async fn send_upstream_streaming(
         let answer_headers: Vec<(String, String)> = header_pairs(response.headers())
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        hooks.observe_upstream_response(origin_host, status, &answer_headers, None);
+        hooks.observe_upstream_response(
+            UpstreamResponseContext {
+                status,
+                is_inference: is_known_llm_inference_endpoint(
+                    origin_host,
+                    method,
+                    upstream_url.path(),
+                ),
+                started_at_ms,
+                started_at_instant,
+                observed_at_ms,
+                observed_at_instant,
+                detour: None,
+            },
+            &answer_headers,
+        );
     }
     Ok((
         UpstreamSend::Response {
