@@ -694,6 +694,12 @@ test-nixos-hub-pg-backup-restore:
 test-hub-database-modules-nix:
     system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
 
+# The always-on listener's read-back (finding 138) on GNOME and Plasma 6
+# (Wayland) in NixOS VMs, against the packaged ah-background and its
+# read-back candidate build. Not built by any workflow.
+test-nixos-voice-read-back-desktop:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-voice-read-back-desktop-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
