@@ -201,6 +201,90 @@ the flag); with a lease that requires reviews, "nothing lands until a
 reviewer binds a sha"; with no readable lease, "no review bound: lands only
 once a reviewer binds a sha while the queue requires reviews (land-status
 shows the mode)".
+
+**Bind before register.** In the transition, registering a branch whose
+pushed tip no review bound made the queue land that tip at its next round,
+unreviewed (the unbound landing of 2026-12-12). So `register` reads the branch's
+tip on the remote (`--checkout <dir>`, default the current directory;
+`--remote <name>`, default `origin`) and refuses, whatever the queue's
+review mode, when that tip is not the sha the branch's record binds (its
+`reviewed_sha`, else its `kept_binding_sha`), when the branch is not on the
+remote (nothing to bind), or when the binding's reviewer would be the new
+registration's session, manager or registrant. The refusal names the tip
+(and the binding, when there is one), prints
+`land_queue.py review --branch <b> --sha <tip> --reviewer <handle>`, and
+recommends pushing work in progress to an unregistered `<b>-wip` first.
+`register --allow-unbound` registers anyway: it warns, and the record keeps
+`registered_unbound_by`, `registered_unbound_at` and `registered_unbound_tip`
+(none when the branch was not on the remote), which `land-status` and
+`registrations` show; a later registration of a bound tip clears them. A
+binding whose reviewer is the new registration's session, manager or
+registrant binds nothing, even with `--allow-unbound`: it never survives as
+a live `reviewed_sha`, but it stays a guard (moved into `kept_binding_*`,
+unless an older kept guard exists, which keeps guarding), so a hand-over to
+the reviewer cannot lift it.
+
+`register` runs on the registrant's host, so an older copy of
+`land_queue.py` still registers an unbound tip without refusing or
+recording it. The queue checks it too, from a cutoff the operator chooses:
+`run --enforce-unbound-since <UTC time>` (or `all`). An active registration
+with no binding (no `reviewed_sha`, no `kept_binding_sha`), or only one whose
+reviewer is missing or is its own session, manager or registrant (such a
+binding still narrows what lands), whose
+`registered_at` is at or after the cutoff lands only if
+`registered_unbound_by` is set, and only at `registered_unbound_tip`
+(nothing when that is none); any other tip waits like an unreviewed one
+(told once with the `review` command, listed as "waiting for a review",
+neither merged nor bounced). Registrations written before the cutoff keep
+the transition behaviour above; without the option the queue enforces
+nothing (the behaviour before it). The queue logs the cutoff at start and
+publishes it in its lease (`unbound_since=`), and `land-status` shows
+"unbound registrations written since <t> land only when registered unbound,
+at the recorded tip". Rollout: deploy on bare-004 together with this
+change's landing. `scripts/land-queue.service` passes
+`--enforce-unbound-since 2026-12-15T05:00:00Z`, at or before this
+change's deploy (the deployer may move it earlier, never later than the
+deploy; an earlier cutoff only enforces more); the template unit takes it
+in `LAND_QUEUE_FLAGS`.
+Unbound registrations written before the cutoff stay grandfathered (see
+SEC-492); any that should stop landing are bound or expired first. When `--no-require-review` is removed from the unit (due 2027-01-08)
+all of this is moot: everything is enforced, and only a reviewed sha lands.
+`run` warns when it is still given on or after that date; nothing compares
+the date otherwise.
+
+Grandfathering keys on `registered_at`, which the registrant's client
+writes. That is acceptable: every `register` (of any copy) rewrites it to
+the registrant's now, re-activations and takeovers included, so a session
+cannot carry an old time through close and re-register, and an old copy's
+re-registration lands after the cutoff without `registered_unbound_by`,
+so it waits; a `registered_at` that does not parse counts as enforced.
+The remaining gaps are recorded as SEC-492 and, for the shared credential,
+SEC-820. `all` avoids the question.
+
+To bind first, `review` of a branch with no active registration (none,
+closed or expired) writes a record in state `pending` that holds only the
+binding. The reviewer may not be the record's own session, manager or
+registrant (for a closed or expired record, its last registration's), and
+separation is checked again when the branch is registered, against that
+registration. A review never erases a binding: one that replaces a binding
+on a non-active record moves the old one into `kept_binding_*`, so a session
+cannot close its registration and lift its guard. A kept guard that failed
+the separation check (its reviewer was a principal of a registration it
+guarded, as `register` found) is marked (`kept_binding_failed_separation_by`)
+and never binds again, whoever registers the branch later: it still narrows
+what lands to its sha, under `--enforce-unbound-since` it lands nothing that
+was not registered unbound, and only a new `review` clears it. The queue never lands a pending
+record: its collection, its re-check before each push and the pre-push
+check act on `active` records only. `land-status` shows it as "pending:
+bound, not registered", `registrations` lists it (stale once its review
+expired), and `close` and `registrations --expire`/`--expire-stale` end it
+like an active one. `register` of a pending record whose sha is the remote
+tip keeps the binding (review, expiry and all: it never outlives its 72 h
+when review is required); for an active record the takeover and the
+manager or registrant change rules above still apply. A record's `state` is
+one of `active`, `pending`, `closed` and `expired`; any other makes the
+record invalid.
+
 Deploying it: every existing registration has no review, so nothing lands
 until a reviewer binds one per branch (`registrations --stale` lists them).
 A registration of another session's active branch, or one that replaces its
@@ -220,8 +304,8 @@ unit restarts.
 
 The record store's credential is shared, so every name in these records is
 what its writer says: the separation of reviewer and registrant is
-advisory until registrations and reviews are signed per session
-(`issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org`).
+advisory until registrations and reviews are signed per session (SEC-820,
+`issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org`).
 
 `land_queue.py registrations` lists the active registrations, their last
 known tip (from the queue's state, or `--ls-remote`), their review and the
