@@ -1855,12 +1855,6 @@ msgstr ""
 msgid "Milestones and issues ready to start, against the sessions running."
 msgstr ""
 
-#: webui/app/src/components/settings/LanguageSetting.tsx:50
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:100
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1072
-msgid "Language"
-msgstr ""
-
 #: webui/app/src/components/org-chart/HeartbeatTimeline.tsx:194
 msgid "Department: {$department}"
 msgstr ""
@@ -3292,6 +3286,12 @@ msgstr ""
 msgid "A required request is denied: this part will be installed grant-blocked and will not load."
 msgstr ""
 
+#: webui/app/src/components/settings/LanguageSetting.tsx:50
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1072
+msgctxt "interface language"
+msgid "Language"
+msgstr ""
+
 #. A Settings tab
 #: webui/app/src/pages/settings/settings-page-vm.ts:17
 msgid "General"
@@ -3657,7 +3657,7 @@ msgstr ""
 msgid "{$name} window used, now {$value}"
 msgstr ""
 
-#. language: a language named in its own language, such as Deutsch; beta: machine-translated
+#. name: a language named in its own language, such as Deutsch; beta means machine-translated
 #: webui/app/src/components/settings/LanguageSetting.tsx:38
 msgid "{$name} (beta)"
 msgstr ""
@@ -5580,6 +5580,12 @@ msgstr ""
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1214
 #: webui/app/src/pages/settings/settings-page-vm.ts:24
 msgid "Active Agents"
+msgstr ""
+
+#. A programming language filter.
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:100
+msgctxt "programming language"
+msgid "Language"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2187

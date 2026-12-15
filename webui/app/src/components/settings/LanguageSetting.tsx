@@ -37,7 +37,7 @@ export function LanguageSetting() {
       ? format(
           t({
             comment:
-              'language: a language named in its own language, such as Deutsch; beta: machine-translated',
+              'name: a language named in its own language, such as Deutsch; beta means machine-translated',
           })`${name} (beta)`,
         )
       : name;
@@ -47,7 +47,7 @@ export function LanguageSetting() {
   return (
     <div class="flex flex-col items-end gap-1">
       <select
-        aria-label={format(t`Language`)}
+        aria-label={format(t({ ctx: 'interface language' })`Language`)}
         data-testid="settings-language"
         onChange={event => setLocaleSetting(event.currentTarget.value)}
       >

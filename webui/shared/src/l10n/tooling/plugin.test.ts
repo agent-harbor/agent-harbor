@@ -130,6 +130,8 @@ describe('l10n Vite plugin', () => {
       const reviews = JSON.parse(line!.slice('export const reviews = '.length, -1)) as object;
       // English is the source: never offered as a translation, never "beta".
       expect(reviews).toEqual({ bg: 'native', de: 'machine', fr: 'machine', ja: 'machine' });
+      // Sorted, whatever order the directory lists them in: a deterministic build.
+      expect(Object.keys(reviews)).toEqual(['bg', 'de', 'fr', 'ja']);
     }
   });
 

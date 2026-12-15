@@ -1069,7 +1069,7 @@ function GeneralSettings() {
           </div>
         </SettingRow>
         <SettingRow
-          label={format(t`Language`)}
+          label={format(t({ ctx: 'interface language' })`Language`)}
           description={format(
             t`The interface language. Text from agents and the server stays as they wrote it.`,
           )}

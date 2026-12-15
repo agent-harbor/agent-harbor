@@ -743,6 +743,8 @@ Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for the picker's label.
   synced as the theme is
   ([THM-8](Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)): the
   account's value wins once read, and a choice made offline reaches it on the next sync.
+  A pseudo-locale stays on the device: it never reaches the account, which a release
+  build would otherwise list.
   `?locale=<tag>`
   pins one page's language without saving or syncing it. The client hydrates in the
   language the server rendered and applies the saved one once hydrated.

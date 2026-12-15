@@ -7,9 +7,12 @@
  * Preferences), synced as the theme and motion are (Themes.md THM-8): the
  * device's copy shows at once, the account's wins once read, and a choice
  * made offline reaches the account on the next sync. A page pinned by
- * `?locale=` does not sync.
+ * `?locale=` does not sync, and a pseudo-locale never reaches the account: it
+ * is offered in development builds only, and a release build would list it
+ * (specs/Localization.md § Pseudo-locales).
  */
 
+import { PSEUDO_LOCALES } from '@agent-harbor/webui-shared/l10n';
 import {
   hasLocaleUrlOverride,
   parseLocaleSetting,
@@ -41,7 +44,21 @@ import {
 export function knownLocaleSetting(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const parsed = parseLocaleSetting(value);
+  if (isPseudoLocale(parsed)) return undefined;
   return parsed === 'auto' && value.trim().toLowerCase() !== 'auto' ? undefined : parsed;
+}
+
+function isPseudoLocale(value: string | null): boolean {
+  return value !== null && (PSEUDO_LOCALES as readonly string[]).includes(value);
+}
+
+/**
+ * The device's copy as the sync sees it: a pseudo-locale counts as no choice,
+ * so it never seeds the account.
+ */
+function savedForAccount(): string | null {
+  const saved = readSavedLocaleSetting();
+  return isPseudoLocale(saved) ? null : saved;
 }
 
 /** The live service of `ui.locale` over the REST client. */
@@ -71,14 +88,16 @@ export function startLocaleAccountSync(
     service,
     parse: knownLocaleSetting,
     device: {
-      saved: readSavedLocaleSetting,
+      saved: savedForAccount,
       save: saveDeviceLocale,
       pending: () => readUiSyncPending('ui.locale'),
       setPending: pending => saveUiSyncPending('ui.locale', pending),
     },
     adopt: value => setLocaleSetting(value, { fromAccount: true }),
   });
-  const unsubscribe = onLocaleChoice(value => void sync.choose(value));
+  const unsubscribe = onLocaleChoice(value => {
+    if (!isPseudoLocale(value)) void sync.choose(value);
+  });
   void sync.sync();
   return { sync, stop: unsubscribe };
 }

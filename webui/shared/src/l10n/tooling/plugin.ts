@@ -97,6 +97,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
       ? readdirSync(tree, { withFileTypes: true })
           .filter(d => d.isDirectory() && d.name !== 'templates')
           .map(d => d.name)
+          .sort()
       : [];
   const poPath = (locale: string, namespace: string) => join(tree, locale, `${namespace}.po`);
   const compiled = (locale: string, namespace: string): Record<string, string> => {

@@ -97,7 +97,12 @@ export function LeaderboardPageView(props: LeaderboardPageViewProps): JSX.Elemen
       <div class="flex items-center gap-4 px-gutter-page pt-3">
         <Show when={props.category === 'coding'}>
           <label class="flex items-center gap-2 text-xs font-medium text-secondary">
-            {format(t({ comment: 'A programming language filter.' })`Language`)}
+            {format(
+              t({
+                ctx: 'programming language',
+                comment: 'A programming language filter.',
+              })`Language`,
+            )}
             <select
               value={props.language}
               onChange={e => props.onLanguageChange(e.currentTarget.value)}

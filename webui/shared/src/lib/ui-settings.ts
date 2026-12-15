@@ -239,7 +239,8 @@ export function parseLocaleSetting(value: string | null | undefined): string {
   const trimmed = value?.trim() ?? '';
   if (trimmed === '' || trimmed.toLowerCase() === 'auto' || trimmed.length > 35) return 'auto';
   try {
-    return Intl.getCanonicalLocales(trimmed)[0] ?? 'auto';
+    const canonical = Intl.getCanonicalLocales(trimmed)[0];
+    return canonical !== undefined && canonical.length <= 35 ? canonical : 'auto';
   } catch {
     return 'auto';
   }

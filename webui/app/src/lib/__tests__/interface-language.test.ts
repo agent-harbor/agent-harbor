@@ -177,6 +177,24 @@ describe('the locale account sync', () => {
     stop();
   });
 
+  it('never sends a pseudo-locale to the account, nor takes one from it', async () => {
+    expect(knownLocaleSetting('en-XA')).toBeUndefined();
+    expect(knownLocaleSetting('ar-XB')).toBeUndefined();
+    // A device whose copy is a pseudo-locale does not seed an empty account.
+    localStorage.setItem('ah.ui.locale', 'en-XA');
+    const account: { value?: string } = {};
+    const { sync, stop } = startLocaleAccountSync(memoryService(account), { timeoutMs: 50 });
+    await sync!.sync();
+    expect(account.value).toBeUndefined();
+    // Choosing one is not sent; choosing a language is (negative control).
+    setLocaleSetting('ar-XB');
+    await sync!.sync();
+    expect(account.value).toBeUndefined();
+    setLocaleSetting('de');
+    await vi.waitFor(() => expect(account.value).toBe('de'));
+    stop();
+  });
+
   it('does not sync a page pinned by ?locale=', () => {
     setUrl('?locale=de');
     expect(startLocaleAccountSync(memoryService({ value: 'bg' })).sync).toBeUndefined();
