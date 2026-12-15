@@ -11,6 +11,8 @@
 //!   (works on every host).
 //! - `--vm <tart-name>` — (macOS only) `tart run <name> --vnc-experimental`,
 //!   scrape the printed `vnc://` endpoint, connect, and stop the VM on exit.
+//! - `--allow-unauthenticated` — accept a server offering only RFB security
+//!   type None (refused by default).
 //!
 //! This binary is deliberately **thin**: each subcommand is a few lines over the
 //! library ([`ah_vm_computer_use::Desktop`] and friends), so the library — not the
@@ -64,6 +66,7 @@ fn run() -> Result<(), String> {
     // Parse the target selector (must precede the subcommand).
     let mut vnc_url: Option<String> = None;
     let mut vm_name: Option<String> = None;
+    let mut allow_unauthenticated = false;
     while !args.is_empty() {
         match args[0].as_str() {
             "--vnc-url" => {
@@ -71,6 +74,10 @@ fn run() -> Result<(), String> {
             }
             "--vm" => {
                 vm_name = Some(take_value(&mut args, "--vm")?);
+            }
+            "--allow-unauthenticated" => {
+                args.remove(0);
+                allow_unauthenticated = true;
             }
             _ => break,
         }
@@ -82,7 +89,11 @@ fn run() -> Result<(), String> {
     let command = args.remove(0);
 
     // Establish the target + a connected client (kept alive by `_target`).
-    let (mut client, _target) = connect(vnc_url.as_deref(), vm_name.as_deref())?;
+    let (mut client, _target) = connect(
+        vnc_url.as_deref(),
+        vm_name.as_deref(),
+        allow_unauthenticated,
+    )?;
 
     match command.as_str() {
         "screenshot" => cmd_screenshot(&mut client, &args),
@@ -102,28 +113,33 @@ fn run() -> Result<(), String> {
 fn connect(
     vnc_url: Option<&str>,
     vm_name: Option<&str>,
+    allow_unauthenticated: bool,
 ) -> Result<(VncClient<std::net::TcpStream>, Target), String> {
     match (vnc_url, vm_name) {
         (Some(_), Some(_)) => Err("pass only one of --vnc-url / --vm".into()),
         (Some(raw), None) => {
             let url = VncUrl::parse(raw).map_err(|e| e.to_string())?;
-            let client = VncClient::connect(&url).map_err(|e| e.to_string())?;
+            let client =
+                VncClient::connect_with(&url, allow_unauthenticated).map_err(|e| e.to_string())?;
             Ok((client, Target::Url))
         }
-        (None, Some(name)) => connect_tart(name),
+        (None, Some(name)) => connect_tart(name, allow_unauthenticated),
         (None, None) => Err("select a target: --vnc-url <url> or --vm <tart-name>".into()),
     }
 }
 
 #[cfg(target_os = "macos")]
-fn connect_tart(name: &str) -> Result<(VncClient<std::net::TcpStream>, Target), String> {
+fn connect_tart(
+    name: &str,
+    allow_unauthenticated: bool,
+) -> Result<(VncClient<std::net::TcpStream>, Target), String> {
     use ah_vm_computer_use::tart;
     let tart_vnc = tart::run_vnc(name).map_err(|e| e.to_string())?;
     // Retry the TCP connect briefly: the endpoint prints before the RFB server is
     // necessarily accepting.
     let mut last_err = String::new();
     for _ in 0..50 {
-        match VncClient::connect(&tart_vnc.url) {
+        match VncClient::connect_with(&tart_vnc.url, allow_unauthenticated) {
             Ok(client) => return Ok((client, Target::Tart(tart_vnc))),
             Err(e) => {
                 last_err = e.to_string();
@@ -135,7 +151,10 @@ fn connect_tart(name: &str) -> Result<(VncClient<std::net::TcpStream>, Target), 
 }
 
 #[cfg(not(target_os = "macos"))]
-fn connect_tart(_name: &str) -> Result<(VncClient<std::net::TcpStream>, Target), String> {
+fn connect_tart(
+    _name: &str,
+    _allow_unauthenticated: bool,
+) -> Result<(VncClient<std::net::TcpStream>, Target), String> {
     Err("--vm is macOS-only (needs Tart); use --vnc-url on this host".into())
 }
 
@@ -321,11 +340,12 @@ fn print_usage() {
         "ah-vm-computer-use — drive a guest VM through its VNC framebuffer (VM4)\n\
 \n\
 USAGE:\n\
-    ah-vm-computer-use <--vnc-url <url> | --vm <tart-name>> <command> [args]\n\
+    ah-vm-computer-use <--vnc-url <url> | --vm <tart-name>> [--allow-unauthenticated] <command> [args]\n\
 \n\
 TARGET:\n\
     --vnc-url vnc://[:pass@]host:port   any RFB server (all hosts)\n\
     --vm <tart-name>                    tart run --vnc-experimental (macOS only)\n\
+    --allow-unauthenticated             accept a server offering only security type None\n\
 \n\
 COMMANDS:\n\
     screenshot [--out <file.ppm>]       capture the framebuffer\n\

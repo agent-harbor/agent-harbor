@@ -11,7 +11,8 @@
 //! It is a no-op that returns success unless the operator points it at a guest,
 //! so it never fails in CI or on machines without a hypervisor:
 //!
-//! - `AH_VM4_LIVE_VNC_URL=vnc://[:password@]host:port` — connect directly.
+//! - `AH_VM4_LIVE_VNC_URL=vnc://[:password@]host:port` (set
+//!   `AH_VM4_LIVE_ALLOW_UNAUTHENTICATED=1` for a server without auth) — connect directly.
 //! - `AH_VM4_LIVE_TART_VM=<name>` (macOS only) — `tart run --vnc-experimental`
 //!   the named VM, scrape its endpoint, connect, and stop it on exit.
 //! - `AH_VM4_LIVE_TEXT=<string>` — the on-screen text to locate and click
@@ -69,7 +70,11 @@ fn drive(client: &mut VncClient<std::net::TcpStream>) -> String {
 fn live_click_text_when_configured() {
     if let Ok(raw) = std::env::var("AH_VM4_LIVE_VNC_URL") {
         let url = VncUrl::parse(&raw).expect("AH_VM4_LIVE_VNC_URL must be a valid vnc:// URL");
-        let mut client = VncClient::connect(&url).expect("connect + handshake to live VNC server");
+        let mut client = VncClient::connect_with(
+            &url,
+            std::env::var_os("AH_VM4_LIVE_ALLOW_UNAUTHENTICATED").is_some(),
+        )
+        .expect("connect + handshake to live VNC server");
         let summary = drive(&mut client);
         eprintln!("VM4 live E2E OK (vnc url): {summary}");
         return;
