@@ -2180,7 +2180,7 @@ lets =ah muse= start, logged in, on every fleet host.
 
 ** SAC-M16: Every launched agent loads AGENTS.md (SAC-AREQ6)
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M8
 :END:
 
