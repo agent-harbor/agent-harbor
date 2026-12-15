@@ -322,102 +322,155 @@ verifiable. A review binds a sha only when its reviewer signed it, a
 registration counts only when its registrant signed it, and what the queue
 itself has decided is held where only the queue writes.
 
+**Precondition: SEC-491.** The ledger below, the `allowed_signers` path and
+the signature stage are trusted only while no code but the queue's own runs
+as the queue's account. Today a candidate's own hooks run there (SEC-491;
+see What remains), and that account owns the unit that sets the queue's
+flags. The precondition holds once SEC-491's isolation lands: the gate runs
+under its own uid, the ledger is writable only by the queue's own account,
+which then runs only the queue, and the `allowed_signers` source only by root. Until then signatures
+are advisory: the queue records, verifies and reports them, and they decide
+nothing. The enforcing stages (Migration) start only after SEC-491's
+isolation.
+
 **The queue's ledger.** The queue keeps the facts it must not take from the
 store in a ledger that only it writes:
 
 - each branch's `last_landed_*`, and each binding and guard it has seen;
-- the queue's own expiries of registrations;
+- the registrations it has ended: each registration digest ended by an
+  accepted close or by the queue's own expiry;
 - for each branch and each kind of statement (registration, review, close),
-  the newest signed time it has accepted (a high-water mark);
-- the list of grandfathered statements, frozen when the first enforcement
-  stage starts (see Migration).
+  the newest signed time it has accepted (a high-water mark), and the time it
+  first saw each statement;
+- the list of grandfathered statements, frozen when the first enforcing stage
+  starts, and the operator's signed approval of it.
 
 The ledger's authoritative copy is the queue's state directory on the gate
-host. The queue publishes it to a ref of the store that only the queue's
-GitHub App may push (`refs/heads/latest-queue`), and rebuilds its state
-directory from that ref when the directory is lost. When the ledger is
-missing or unreadable for a branch, the queue holds that branch (neither
-merged nor bounced) and alerts the operator. It never treats missing ledger
-fields as empty. Registrations and reviews are still read from `latest`, but
-the queue accepts them only within what the ledger allows:
+host. The queue publishes each change to a ref of the store that only the
+queue's GitHub App may push (`refs/heads/latest-queue`) before it acts on
+that change, and keeps the digest of the last copy it published. When its
+state directory is lost, it rebuilds it from that ref and holds every branch
+until the operator confirms the rebuilt ledger. A readable ledger that has no
+entry for a branch treats the branch as new. A ledger that is unreadable, or
+whose copy does not match the digest the queue kept, holds every branch
+(neither merged nor bounced) and alerts the operator. Missing ledger fields
+are never treated as empty. Registrations and reviews are still read from
+`latest`, but the queue accepts them only within what the ledger allows:
 
 - a statement older than the high-water mark of its own kind on its branch
-  is refused, so a record restored from the store's history cannot count
-  again, while a pending review older than the registration that activates
-  it still binds;
+  is refused, and so is a registration whose digest the ledger has ended,
+  so a record restored from the store's history cannot count again, while a
+  pending review older than the registration that activates it still binds;
 - a signed time more than 10 minutes ahead of the queue's clock is refused,
   and a review's `review_expires` is at most 72 hours after its
-  `reviewed_at`, so no statement can hold a mark far in the future;
+  `reviewed_at`. Signed times are the signer's word, so cutoffs (Migration,
+  and `--enforce-unbound-since`) use the time the queue first saw a
+  statement;
 - a guard the ledger holds stays until a review that passes separation
-  replaces it, or until the operator releases it
-  (`land_queue.py guards --release <branch>`, signed by a handle that
-  `allowed_signers` lists as an operator), whatever the store says;
+  replaces it, or until the operator releases it with a signed release,
+  whatever the store says;
 - `last_landed_*` and the queue's own expiries come from the ledger only.
 
 **What is signed.** Each statement is one payload under its own SSH
 signature namespace. The payload format is versioned (`v1`), byte-exact, and
-written by the tool, never by hand: one `key=value` line per field, in a
-fixed order, UTF-8 encoded, full lowercase 40-hex shas, and RFC 3339 UTC
-times ending in `Z`. Each field has a fixed character set (a handle's is the
-rule above); a value with a control character, a newline or `=` is refused,
-so no value can add a field. Every payload starts with `version`, `store`
-(the store's URL in one canonical form: `https://`, lowercase host, no
-trailing `.git` or `/`), `repo` and `target` (`agents`). The repository and
-branch come from the record's path, not from fields inside it.
+written by the tool, never by hand. Its rules:
 
-- A registration (`agent-harbor-landing-registration`): the branch,
-  `session`, `manager`, `registered_as`, `registered_at`, the remote tip it
-  was registered at, its `--allow-unbound` and `--takeover` fields, and the
-  digest of the review it activates, if any. The signer is the registrant.
-- A review (`agent-harbor-landing-review`): the branch, the reviewed sha, the
-  reviewer's handle, `reviewed_at`, `review_expires`, and the digest of the
-  signed registration payload it binds. A review therefore binds exactly one
-  registration statement: any re-registration, even one that changes no
-  field, drops it, which is stricter than the unsigned rule above (that one
-  drops a review only on a takeover, a re-activation, or a change of manager
-  or registrant). A review of a branch with no active registration
-  (`pending`) names no registration digest. It binds only when a
-  registration signed later names that review's digest, and separation is
-  checked then, against the verified signers of both.
-- A close or expiry by a person (`agent-harbor-landing-close`): the branch,
-  the registration digest it ends, and who ends it. It counts only when
-  signed by that registration's registrant or manager, or by a handle that
-  `allowed_signers` lists as an operator. It ends the registration, but it
-  never releases a guard. An unsigned change of `state` is not accepted. The
-  queue's own expiries are ledger entries, not store statements.
+- one `key=value` line per field, in a fixed order, ASCII only, lines ending
+  in LF, including the last;
+- every field present: an absent value is written as an empty value, never
+  omitted;
+- each field has a fixed character set (a handle's is the rule above), and a
+  value with a control character, a newline or `=` is refused, so no value
+  can add a field;
+- shas in full lowercase 40-hex; times in RFC 3339 UTC ending in `Z`;
+- every payload starts with `version`, `store`, `repo`, `target` (`agents`)
+  and the branch. `store` is the store's URL in one canonical form:
+  `https://`, a lowercase host, a lowercase path, and no userinfo, port,
+  query, fragment, trailing `.git` or `/`. The tool refuses a store URL that
+  carries a credential, so none is ever signed;
+- the verifier rebuilds the payload with the repository and branch of the
+  record's path, so a signature moved to another path does not verify;
+- a digest of a statement is the SHA-256 of its payload bytes;
+- the queue accepts only the versions it is configured for; any other
+  version is unsigned. A later version retires `v1` through the same stages.
 
+Handles are normalised to the principal's exact case as `allowed_signers`
+writes it, and compared case-sensitively from then on, as `ssh-keygen`
+matches principals. A handle in a record that matches a principal only when
+case is ignored is rewritten to that principal's spelling before any lookup
+or comparison, and `allowed_signers` may not hold two principals that differ
+only in case. The statements are:
+
+- A registration (`agent-harbor-landing-registration`): `session`, `manager`,
+  `registered_as`, `registered_at`, the remote tip it was registered at, its
+  `--allow-unbound` and `--takeover` fields, and the digest of the review it
+  activates (empty when none). The signer is the registrant. A registration
+  that names a manager may be co-signed by that manager (see Separation).
+- A review (`agent-harbor-landing-review`): the reviewed sha, the reviewer's
+  handle, `reviewed_at`, `review_expires`, and the digest of the signed
+  registration it binds. A review therefore binds exactly one registration
+  statement: any re-registration, even one that changes no field, drops it,
+  which is stricter than the unsigned rule above (that one drops a review
+  only on a takeover, a re-activation, or a change of manager or
+  registrant). A review of a branch with no active registration (`pending`)
+  has an empty registration digest. It binds only when a registration signed
+  later names that review's digest, and separation is checked then. A
+  reviewer withdraws a review with a review statement whose sha is empty; it
+  binds nothing and advances the review mark.
+- A close (`agent-harbor-landing-close`): the registration digest it ends,
+  who ends it, and `closed_at`. It counts only when signed by that
+  registration's registrant or manager, or by an operator key. It ends the
+  registration (the ledger records the digest), but it never releases a
+  guard. An unsigned change of `state` is not accepted.
+- An operator approval (`agent-harbor-landing-operator`): an approval of the
+  frozen grandfather list (its digest) or a guard release (the branch and the
+  guard's sha), with a time and the operator's handle, signed by an operator
+  key. Frozen statements bind nothing until their approval verifies.
+
+The queue's own expiries are ledger entries, not store statements.
 `review`, `register` and `close` obtain signatures through an agent or a
-custodian, never by reading the private key. They store each armored
+custodian, never by reading the private key, and store each armored
 signature beside its fields.
 
 **Who holds a key.** A signature proves only that its key was used, so what
-it says about the signer depends on where the key is held. `allowed_signers`
-records each key's tier:
+it says about the signer depends on where the key is held:
 
 1. _A principal key_ belongs to one handle (a manager, landing-mgr, a review
    session). Only that principal's own OS account can use it, or only with a
    hardware token's touch. A signature with it proves that this principal
-   made the statement. This is the tier that makes the separation of
-   reviewer and registrant enforceable.
-2. _A host key_ belongs to one host and is held by that host's key-custody
-   broker (`specs/Sensitive-Store-Key-Custody.md`). The broker never
-   releases the key and builds each signature itself, only in this section's
-   namespaces and only over a payload it has parsed as one of them. The key
-   is never added to any `authorized_keys`. A host-key signature proves only
-   two things: the statement was made on that host, and not by a holder of
-   the store's push credential acting off the fleet. It does not identify a
-   session on that host.
+   made the statement, as far as the placement below holds. This is the
+   tier that makes the separation of reviewer and registrant enforceable.
+2. _A host key_ belongs to one host and is held by a key-custody broker
+   (`specs/Sensitive-Store-Key-Custody.md`) that never releases it: a broker
+   under its own uid, or a TPM-held key the served uid cannot reach directly.
+   The broker builds each signature itself, only in this section's namespaces
+   and only over a payload it has parsed as one of them, and it serves only a
+   pinned signing client, so it is not a signing service for arbitrary code.
+   The key is never added to any `authorized_keys`. A host-key signature
+   proves only two things: the statement was made on that host, and not by a
+   holder of the store's push credential acting off the fleet. It does not
+   identify a session on that host.
 
-**What the queue verifies.** The gate host holds `allowed_signers`
-(`--allowed-signers <path>`, re-read at every round). Each line names one
-key, the exact handles it may sign for (no patterns), its namespaces
-(required), its tier, whether it is an operator's key, and its validity
-window. The queue refuses any line
-with a wildcard principal or with no namespaces, and checks each handle's
-character set before passing it to `ssh-keygen -Y verify -I <handle> -n
-<namespace>`. A signature is verified at the queue's current time, never at
-a time the record states, so removing a key or closing its window ends every
-signature it made.
+The broker's signing operation does not exist yet: today the key-custody
+crate signs only decisions, each after a person's check. Tier 2 needs it as
+a delivery unit of SEC-820 with its own review, "SEC-820 tier-2 signer": an
+unattended SSH signer under its own uid or with a TPM-held key, on Linux,
+serving only the pinned Python signing client. macOS and Windows are
+deferred (SEC-761): a platform without a qualifying broker gets no tier-2
+line, and no placeholder stands in for it.
+
+**What the queue verifies.** The queue reads its own `allowed_signers`
+source (`--allowed-signers <path>`, re-read at every round). Each line names
+one key, the exact handles it may sign for, its namespaces, its tier,
+whether it is an operator's key, and its validity window. From it the queue
+derives the file it passes to `ssh-keygen -Y verify -I <handle> -n
+<namespace>`, carrying only the options OpenSSH reads; the tier and operator
+markings stay in the queue's source. The queue refuses any source line with
+a principal containing `*`, `?`, `!` or `,`, with no namespaces, or marked
+`cert-authority`, checks each handle's character set before passing it on,
+and decides on `ssh-keygen`'s exit status only. A signature is verified at
+the queue's current time, never at a time the record states, so removing a
+key or closing its window ends every signature it made.
 
 A statement counts as signed when its signature verifies, its key is allowed
 for the handle and the namespace, and the ledger admits it. Otherwise it is
@@ -430,25 +483,34 @@ unsigned. Unsigned statements are treated by stage (see Migration):
 - the queue reports each case once, and `land-status` and `registrations`
   show it as "unsigned" or "signature does not verify".
 
-Separation is decided on verified signers, never on the names a record
-carries. A review binds only when the registration it names is signed, and
-when no key that signed the review is also allowed for that registration's
-session, manager or registrant. A registration whose registrant is not
-verified fails separation.
+**Separation.** The queue refuses a review whose key is also allowed for the
+registration's session, manager or registrant, and a review of a
+registration whose registrant is not verified. The registrant exclusion
+rests on a verified signer. The manager exclusion rests on one only when the
+manager's own key signed the registration, as its registrant or as a
+co-signer. Otherwise the manager is a name the registrant wrote, and
+excluding it stays advisory. A session that holds no key (a cloud session)
+is protected by the registrant check, and by the manager check only when its
+manager signed. The queue sees co-location only where one key is listed for
+both sides; placement it cannot see is the operator's (below).
 
-**Migration.** Each stage starts with `run --require-signed <stage>`. When the
-first enforcing stage starts, the queue freezes into the ledger the unsigned
+**Migration.** Each stage starts with `run --require-signed <stage>`, from the
+unit the queue's account cannot edit (see the precondition). When the first
+enforcing stage starts, the queue freezes into the ledger the unsigned
 statements it then accepts as grandfathered: each one's branch, sha and
 expiry, the expiry capped at 72 hours after that start. It prints the frozen
-list for the operator to approve and never re-reads it from the store.
+list, which binds nothing until the operator's signed approval of it
+verifies, and never re-reads it from the store.
 
 1. _Record_ (`record`): `review`, `register` and `close` sign when they can.
-   The queue verifies and reports, but decides nothing on signatures. It
-   also counts the reviews that would stop binding under stage 2 (for
-   example, a reviewer whose host key is also allowed for the registrant),
-   so that the operator can place reviewers before enforcing.
-2. _Enforce new_ (`new`): any statement the frozen list does not hold must be
-   signed. A frozen statement binds until its frozen expiry.
+   The queue verifies and reports, but decides nothing on signatures. It also
+   counts the reviews the stage-2 rules would refuse from what
+   `allowed_signers` shows (for example, a reviewer whose host key is also
+   allowed for the registrant); co-location the file does not show it cannot
+   count.
+2. _Enforce new_ (`new`, only after SEC-491's isolation): any statement
+   the frozen list does not hold must be signed. A frozen statement binds
+   until its frozen expiry.
 3. _Enforce all_ (`all`): only signed statements bind. An unsigned binding
    still guards.
 4. _Principal keys:_ tier-2 lines leave `allowed_signers` handle by handle as
@@ -456,32 +518,65 @@ list for the operator to approve and never re-reads it from the store.
    Removing a line also ends every live review its key signed, so the
    operator plans re-reviews for those branches first.
 
-Rollback is removing the flag. It relaxes only the signature rules: the
-ledger (its high-water marks, guards, `last_landed_*` and expiries) stays
-enforced, and entering an enforcing stage again keeps the original frozen
-list. Signatures made meanwhile stay valid.
+Rollback goes back one stage at a time (`all` to `new` to `record`). It
+relaxes only the signature rules: the ledger (its marks, the ended
+registrations, guards, `last_landed_*` and expiries) stays enforced, and
+entering an enforcing stage again keeps the original frozen list. The queue
+logs a rollback at start, publishes the stage in its lease, alerts while it
+lasts, and `land-status` shows "SIGNATURES NOT REQUIRED" while it is below
+`new`.
 
 **What the operator provides.** Keys and their distribution are the
 operator's, since credentials are operator-only:
 
-- keys: for tier 2, one signing key per host, created inside that host's
-  key-custody broker, with the broker's signing operation enabled and the
-  host's Yama `ptrace_scope` set as the custody spec requires; for tier 1,
-  one key per reviewing principal, under that principal's own OS account or
-  on a hardware token;
-- `allowed_signers` on the gate host, owned by root and writable by neither
-  the queue's account nor any agent, with a procedure to distribute it, to
-  add, rotate and revoke a key, and a target time for acting on a revocation;
-- placement: reviewers run on hosts (tier 2) or OS accounts (tier 1) other
-  than those of the managers and registrants they review. Otherwise a review
-  binds nothing;
+- isolation (SEC-491), before stage `new`: the gate runs under its own uid,
+  apart from the queue's account and token; the ledger is writable only by
+  the queue's own account and the `allowed_signers` source only by root,
+  never by the gate's or a candidate's account; and the queue's unit and its flags
+  (`--allowed-signers`, `--require-signed`) are not editable by the queue's
+  account (a system unit, or flags read from a root-owned file);
+- keys: for tier 2, one signing key per host, created inside a qualifying
+  key-custody broker (its own uid or a TPM-held key), with the host's Yama
+  `ptrace_scope` set as the custody spec requires; for tier 1, one key per
+  reviewing principal, under that principal's own OS account or on a
+  hardware token; the operator's own keys, marked as operator keys;
+- the `allowed_signers` source on the gate host, owned by root and writable
+  by neither the queue's account nor any agent, with a procedure to
+  distribute it, to add, rotate and revoke a key, and a target time for
+  acting on a revocation;
+- placement, which the queue cannot check: each host-key line lists every
+  handle that can run on that host; registrants, and the sessions they
+  control, cannot run processes on a reviewer's host as the user its broker
+  serves and have no root there; principal-key accounts cannot be reached
+  from registrants' accounts; reviewers run on other hosts (tier 2) or OS
+  accounts (tier 1) than the managers and registrants they review;
 - the store: a ruleset with no bypass that admits only the queue's App to
-  `latest-queue`, and the fleet's shared store credential without admin
-  rights on the store;
-- the queue's account on the gate host, which agents cannot use, holding
-  the ledger;
-- the operator's own keys, marked as operator keys in `allowed_signers`, for
-  approving the frozen list, ending registrations and releasing guards.
+  `latest-queue` and refuses its force-push and deletion, and the fleet's
+  shared store credential without admin rights on the store;
+- the queue's account on the gate host, which agents cannot use, holding the
+  ledger.
+
+**Implementation units.** Each is its own change, against this section:
+
+- the payload codec and the signing client (`review`, `register`, `close`,
+  approvals), pinned so the broker can serve it;
+- verification and separation in the queue, with the derived
+  `allowed_signers` file;
+- the ledger, its publication to `latest-queue`, and its rebuild;
+- the migration stages and their visibility in the lease and `land-status`;
+- "SEC-820 tier-2 signer": the key-custody broker's signing operation,
+  Linux first, with its own review.
+
+Each must show, by tests that fail without it: the codec's golden bytes per
+kind and version and its refusals; that a signature moved to another path,
+registration, store or version fails; that case variants of a handle behave
+alike; that a removed key's past signatures stop counting at the next round;
+that a store restored after a close does not re-activate the registration;
+that a missing, unreadable or lagging ledger holds and a new branch does
+not; that the frozen list binds nothing before its approval; that a
+rollback is visible and keeps the ledger; and, for the broker, that a
+process other than the pinned client, a malformed payload or another
+namespace is refused and the key never leaves it.
 
 **What this does not cover.** It authenticates who made a statement, not
 whether the review was careful. A compromised principal account signs as
