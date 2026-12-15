@@ -1,177 +1,108 @@
-# Cursor Cloud — Integration Notes
+# Cursor Cloud Agents — Integration Notes
 
-> This document describes Cursor's **cloud handoff and agent execution** capabilities. For the local CLI tool, see [Cursor-CLI.md](Cursor-CLI.md).
+> **Last verified**: 2026-12-14
+> **Evidence basis**: Official Cursor documentation (`cursor.com/docs`, Cloud Agents API / Environments API, `.cursor/environment.json`), CLI documentation (`agent` / `cursor-agent`), and observed VM benchmarks (clearly noted where not formally SLA-pinned).
+>
+> This document describes Cursor's **Cloud Agents** (formerly _Background Agents_), running in isolated cloud microVMs accessible via <https://cursor.com/agents>, the Cursor IDE, the Cursor CLI (`-c` / `--cloud` / `&`), and the Cloud Agents & Environments REST APIs. For the local CLI tool, see [Cursor-CLI.md](Cursor-CLI.md).
 
 ## Overview
 
-Cursor Cloud Agents allow you to delegate tasks to run in Cursor's cloud infrastructure, enabling asynchronous background execution while you continue working locally or monitor progress via web/mobile at cursor.com/agents.
-
-- **Website**: <https://cursor.com/agents>
+- **Web UI**: <https://cursor.com/agents> (dashboard: <https://cursor.com/dashboard/cloud-agents>)
 - **Documentation**: <https://cursor.com/docs/agent/overview>
-- **CLI Tool**: `cursor-agent` (same binary, different mode)
-- **Release Date**: January 16, 2026
-- **Short description**: Cloud-based async coding agent with CLI-to-cloud handoff
+- **CLI**: `agent` / `cursor-agent` (`-c` / `--cloud`, `& <prompt>` handoff)
+- **REST APIs**: Cloud Agents API (`https://api.cursor.com/v0/agents`) and **Environments API** (Beta)
+- **Eligible subscriptions**: Paid Cursor plans (**Pro**, **Pro+**, **Ultra**, **Teams**, **Enterprise**); excluded from Free/Hobby plans.
 
-## Key Features
+---
 
-### Cloud Handoff
+## Virtualized Hardware Specs
 
-- Start task in CLI, send to cloud with `&` prefix
-- Tasks continue running in Cursor's cloud infrastructure
-- Monitor and interact via web (cursor.com/agents) or mobile
-- Pick up conversations across devices
+Cursor runs each Cloud Agent inside an isolated **Firecracker-class Linux microVM** (Ubuntu base). Cursor does not guarantee fixed public hardware numbers via an SLA, and standard tiers do not expose arbitrary VM-size pickers, though community VM probes report:
 
-### Cloud Agent Modes
+| Resource               | Typical / Observed Allocation (as of 2026-12-14)                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------ |
+| **Virtualization**     | Isolated cloud microVM (Firecracker-based, Ubuntu Linux)                                         |
+| **CPU**                | **~4 vCPUs** _(observed; not SLA-pinned)_                                                        |
+| **RAM**                | **~16 GB** (~14 GB available to user space) _(observed; not SLA-pinned)_                         |
+| **Disk**               | **Up to ~126 GB ephemeral storage** _(observed; not SLA-pinned)_                                 |
+| **GPU**                | None                                                                                             |
+| **Snapshot retention** | Saved environment snapshots are automatically purged after **30 days** without a start or resume |
 
-- **Plan mode**: Design approach before coding (`/plan` or `--mode=plan`)
-- **Ask mode**: Explore code without making changes (`/ask` or `--mode=ask`)
-- **Code mode**: Full coding agent execution
+---
 
-## Task Start-up Command
+## Limits & Quota Mechanics
 
-**Cloud handoff from CLI:**
+- **Does cloud draw down limits faster?**
+  - **No separate VM, memory, or build compute fee.** Cursor includes the cloud VM runtime and environment pre-warm "Builds" at **no extra infrastructure cost**.
+  - **Model-rate billing:** Cloud Agents consume your **plan's included usage pool first**, then bill on-demand at the **API token rate of the selected model** (governed by a dashboard spend cap that Cursor requires you to configure so unattended runs cannot run away).
+  - **Indirect drawdown factor:** Autonomous multi-turn tool calls, test loops, and parallel Cloud Agents burn tokens faster than single-threaded interactive editing.
+- **Concurrency limits:** Bounded by plan-level concurrent active cloud agent limits (e.g., ~8 concurrent cloud agents on Pro, scaling higher on Teams/Enterprise).
 
-```bash
-# Start conversation and send to cloud
-cursor-agent "& implement user authentication with JWT"
+---
 
-# Or prepend & to any message in interactive session
-cursor-agent
-> & add unit tests for auth module
-```
+## Repository Adaptation & Environment Setup
 
-**Cloud agent via web:**
+Cursor has the **strongest version-controlled environment configuration** among subscription cloud agents via **`.cursor/environment.json`** plus snapshot/Dockerfile builds:
 
-- Navigate to <https://cursor.com/agents>
-- Select repository
-- Describe task
-- Agent runs in cloud VM
+- **Base image strategies (configured in `.cursor/environment.json` or Dashboard/Environments API):**
+  1. **Default Ubuntu image + `install` script** (e.g., `"install": "npm install"`).
+  2. **Custom `Dockerfile` (`build`):** Specifies `build.dockerfile` and `build.context` (paths relative to `.cursor/`; Cursor advises **not** using `COPY . .` because it mounts the live repo checkout separately). Uses Docker layer caching.
+  3. **Prebuilt container image (`image`):** Pulls a maintained external image.
+  4. **Saved disk snapshot (`snapshot`):** Boots from a pre-warmed snapshot (`"agentCanUpdateSnapshot": true` allows the agent to refresh snapshots; snapshots expire after 30 days idle).
+- **Resolution precedence:** Saved personal/team dashboard environments are checked first, falling back to the repository's `.cursor/environment.json` for single-repo runs.
+- **Rules, skills & MCP:** Loads repository `.cursor/rules/` (`.mdc`), `AGENTS.md`, and configured MCP servers (with scoped MCP permissions).
+- **Network & security:** Configurable network egress restrictions, proxied git remote access (GitHub/GitLab app), and automatic secret redaction.
+- **Secrets:** Intentionally omitted from `.cursor/environment.json` for safety; configured via the **Cursor Dashboard Secrets tab** or the **Environments API** (up to 1,000 secrets per environment; reserved keys like `CURSOR_SANDBOX` cannot be overridden) and injected as runtime env vars.
 
-## Cloud Handoff Syntax
+---
 
-**Prepend `&` to send message to cloud:**
+## Multi-Repository Support
 
-```bash
-# In CLI
-cursor-agent "& fix all TypeScript errors"
+- **Yes — first-class large-scale multi-repo environments.**
+  - Cursor's multi-repo environments (building on multi-root workspaces) can bundle **up to 300 repositories** into a single unified Cloud Agent environment.
+  - A single Cloud Agent session can check out, edit, and run tests across multiple dependent repositories simultaneously, with secrets scoped to specific repositories inside the environment.
 
-# Interactive mode
-cursor-agent
-> & refactor database layer
-```
+---
 
-**Response:**
+## Launch & Management Surfaces
 
-- Task is sent to cloud
-- Returns cloud session URL
-- Access at cursor.com/agents to monitor
+| Surface                                                | Capabilities                                                                                                                                                   | Gaps / Limitations                                                                                         |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **Cloud Agents REST API (`api.cursor.com/v0/agents`)** | Programmatically spawn cloud agents with prompts, post follow-ups, check status, fetch logs/PRs (authenticated via Cursor API key from `cursor.com/settings`). | API key must be created in Web Dashboard; some interactive review/snapshot recovery flows remain Web-only. |
+| **Environments API (Beta)**                            | Programmatic `CREATE`, `LIST`, `READ`, `UPDATE`, `DELETE` of cloud environments, trigger builds, and manage scoped secrets.                                    | Beta surface; stale snapshot resets occasionally require Web Dashboard intervention.                       |
+| **Cursor CLI (`agent` / `cursor-agent`)**              | Launch cloud runs (`agent -p --cloud "..."`, `-c`, or `& <prompt>` prefix in interactive sessions).                                                            | Full task/environment management and rich diff inspection still rely on API or Web UI.                     |
+| **Web UI (`cursor.com/agents`) & Cursor IDE / Mobile** | Full visual management: launch/monitor agents, inspect diffs, create PRs, manage dashboard environments, secrets, spend limits, force-rebuild stale snapshots. | Manual unless driven by Agent Harbor browser automation.                                                   |
 
-## Monitoring Cloud Tasks
+---
 
-**Via Web Interface:**
+## Configuration Management & Version Control
 
-- Navigate to <https://cursor.com/agents>
-- View running tasks
-- Monitor progress
-- Review diffs
-- Create pull requests
+| Setting / Artifact                                              | Version-Controlled in Git?   | Where Stored / Managed                                                                               |
+| --------------------------------------------------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Environment definition (`.cursor/environment.json`)             | **Yes**                      | Committed in repository (install command, snapshot ID, custom image/Dockerfile reference, terminals) |
+| Custom `Dockerfile` (`.cursor/Dockerfile` or referenced path)   | **Yes**                      | Committed in repository                                                                              |
+| Rules & agent instructions (`.cursor/rules/*.mdc`, `AGENTS.md`) | **Yes**                      | Committed in repository                                                                              |
+| Multi-repo dashboard environments & pre-warmed snapshots        | **Partial** (API-scriptable) | Managed via Web Dashboard or Environments API (snapshot state is cloud-side, 30-day TTL)             |
+| Secrets & environment variables                                 | **No**                       | Cursor Dashboard Secrets tab or Environments API                                                     |
+| Spend limits, API keys, GitHub/GitLab app linkage               | **No**                       | Cursor Web Dashboard (`cursor.com/settings`, `cursor.com/dashboard/cloud-agents`)                    |
 
-**Via CLI:**
+---
 
-```bash
-# List cloud agents (not yet documented)
-cursor-agent list-cloud
+## Agent Harbor Integration & WebUI Gap-Closing
 
-# Resume cloud session in CLI (not yet documented)
-cursor-agent resume-cloud <session-id>
-```
+- **API + CLI primary path:**
+  - Unlike early 2026 (when Cursor Cloud was browser-only), Agent Harbor can now use the **Cloud Agents API (`api.cursor.com/v0/agents`)**, **Environments API**, and CLI `--cloud` / `&` flags for most launch, follow-up, status polling, and environment CRUD workflows.
+- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/cursor.rs` (`CursorClaudeAdapter`), `specs/Browser-Automation/`, `ah browser` targeting `https://cursor.com/agents` and `https://cursor.com/dashboard/cloud-agents`):
+  - **Initial Cursor API key generation** (`cursor.com/settings`) and **GitHub/GitLab App OAuth authorization**.
+  - **Billing / hard spend-limit configuration** (required before Cloud Agents can run).
+  - **Forcing fresh environment rebuilds / clearing stale snapshots** when `.cursor/environment.json` or Dockerfile changes are shadowed by cached dashboard snapshots.
+  - **Fallback task launch/monitoring** when a user's subscription relies on browser session cookies rather than a minted `CURSOR_API_KEY`.
 
-## Agent Harbor Integration Strategy
-
-For Cursor cloud tasks, Agent Harbor would:
-
-1. **Submit Task**:
-
-   ```bash
-   ah task --agent cursor-cloud \
-     --repo zah/dotfiles-vim \
-     "& add fuzzy finder integration"
-   ```
-
-2. **Implementation**:
-   - Spawns `cursor-agent "& <prompt>"`
-   - Parses cloud session URL from output
-   - Stores session ID/URL for monitoring
-
-3. **Monitor Task**:
-
-   ```bash
-   ah agent follow-cloud-task <SESSION_ID>
-   ```
-
-4. **Implementation**:
-   - Could poll web interface at cursor.com/agents
-   - Or use CLI resume commands if available
-   - Alert when task completes
-
-## Authentication
-
-Uses same authentication as local Cursor CLI:
-
-```bash
-# Login with Cursor account
-cursor-agent login
-
-# Check status
-cursor-agent status
-
-# Or use API key
-export CURSOR_API_KEY=your-key
-cursor-agent "& <task>"
-```
-
-## Pricing
-
-Requires Cursor subscription (same as local CLI):
-
-- Pro plan includes cloud agent access
-- Concurrent task limits based on plan
-
-## Output Format
-
-Cloud handoff response (text parsing required):
-
-```
-Sending task to cloud...
-Cloud session created: https://cursor.com/agents/session/abc123
-Monitor at: cursor.com/agents
-```
-
-## Known Issues
-
-- Cloud handoff commands not fully documented
-- No programmatic API for monitoring cloud tasks
-- Status polling requires web scraping or waiting for API
-
-## Verification Status
-
-✅ **Verified cloud execution**: Announced January 16, 2026, confirmed to run in Cursor's cloud infrastructure
-
-## Recent Updates
-
-**January 16, 2026**:
-
-- Added cloud handoff with `&` prefix
-- Introduced Plan mode and Ask mode
-- Enabled web/mobile monitoring at cursor.com/agents
+---
 
 ## References
 
-- [Cursor CLI Changelog - Jan 16, 2026](https://cursor.com/changelog/cli-jan-16-2026)
-- [Cursor Community Forum Announcement](https://forum.cursor.com/t/cursor-cli-jan-16-2026-cli-agent-modes-and-cloud-handoff/149171)
 - [Cursor Agent Overview](https://cursor.com/docs/agent/overview)
-
-## Related Documentation
-
-- **Local CLI**: See [Cursor-CLI.md](Cursor-CLI.md) for local execution features
-- **Web Interface**: <https://cursor.com/agents> for browser-based task management
+- [Cursor Cloud Agents Web UI](https://cursor.com/agents)
+- [Cursor-CLI.md](Cursor-CLI.md) — local CLI integration notes
+- [crates/cloud-providers/src/cursor.rs](../../crates/cloud-providers/src/cursor.rs) — `CursorClaudeAdapter`

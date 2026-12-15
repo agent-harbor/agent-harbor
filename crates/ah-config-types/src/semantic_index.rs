@@ -27,18 +27,102 @@
 //! its documents and the user's token to a server of its choosing.
 //! [`resolve_semantic_index`] applies the floor; every other key follows
 //! ordinary precedence.
+//!
+//! `db-path` follows ordinary precedence too, but a repository may point it
+//! only inside its own state directory ([`STATE_DIR`]): it names a file that
+//! `ah search` creates and writes and that `ah search reindex --rebuild`
+//! deletes, so a cloned repository naming `/home/me/.bashrc`, or a `..` path
+//! out of the checkout, could otherwise overwrite or delete any file the user
+//! can write. [`state_dir_db_path`] decides by the text; the index's opener
+//! (`ah_semantic_index::index_db`) then refuses a link on the way to the file.
+//! A trusted scope's value is the user's own choice and is used as written.
 
 use std::collections::BTreeSet;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
 use crate::policy_floor::{
-    Constraint, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey, SecurityValue,
-    SessionPolicy, apply_policy_floor,
+    ConfigScopeTier, Constraint, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey,
+    SecurityValue, SessionPolicy, apply_policy_floor,
 };
 
 /// The section's top-level key.
 pub const SECTION: &str = "semantic-index";
+
+/// The repository's own state directory, relative to its root. The default
+/// index is in it, and it is the only place the repository's own layers may
+/// put the index ([`state_dir_db_path`]).
+pub const STATE_DIR: &str = ".ah";
+
+/// The components of the file a repository's `db-path` names inside its
+/// state directory, [`STATE_DIR`] first and the file name last: `value`
+/// relative to the repository root, with each `.` dropped and each `..`
+/// taking off the component before it.
+///
+/// The components are walked one by one from the repository root, never
+/// through the `..` of the text, so a `..` that stays inside the state
+/// directory (`.ah/old/../index.db`) cannot reach out through a link.
+///
+/// # Errors
+///
+/// Why `value` names no file inside the state directory: it is absolute (a
+/// root, a drive or a share), a `..` climbs above the repository root, a name
+/// in it is not one plain file name ([`is_plain_name`]), or the normalized
+/// path is not below [`STATE_DIR`]. The value itself is not repeated: it is
+/// the repository's text.
+pub fn state_dir_db_path(value: &str) -> Result<Vec<String>, String> {
+    let mut components: Vec<String> = Vec::new();
+    for component in Path::new(value).components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("it is an absolute path".into());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if components.pop().is_none() {
+                    return Err("its `..` leaves the repository".into());
+                }
+            }
+            // `value` is a `&str`, so every component is UTF-8.
+            Component::Normal(name) => {
+                let name = name.to_string_lossy().into_owned();
+                if !is_plain_name(&name) {
+                    return Err(
+                        "a name in it is not a plain file name: a `:` is a drive or a stream \
+                         on Windows"
+                            .into(),
+                    );
+                }
+                components.push(name);
+            }
+        }
+    }
+    match components.split_first() {
+        Some((first, rest)) if first == STATE_DIR && !rest.is_empty() => Ok(components),
+        _ => Err(format!(
+            "it names no file inside the repository's state directory `{STATE_DIR}/`"
+        )),
+    }
+}
+
+/// Whether `name`, one component of a path, joins as that one file name on
+/// this platform and on every other: it holds no `:` and reads back as itself.
+///
+/// Windows reads a drive (`C:`) only at the start of a path, so
+/// `.ah/C:../.gitconfig` splits into the three names `.ah`, `C:..` and
+/// `.gitconfig`; but joining the name `C:..` to a path replaces the path,
+/// leaving `C:..\.gitconfig`, which is beside the current directory
+/// (<https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats>,
+/// [`std::path::PathBuf::push`]). A `:` later in a name names an NTFS stream.
+/// `:` is refused on every platform, so a value means the same everywhere.
+fn is_plain_name(name: &str) -> bool {
+    !name.contains(':')
+        && matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(only)] if only.to_str() == Some(name)
+        )
+}
 
 /// Where embeddings come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -62,7 +146,9 @@ pub struct SemanticIndexConfig {
     /// The index backend; only `"sqlite"` is implemented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
-    /// The index database, relative to the repository root.
+    /// The index database, relative to the repository root. A repository's
+    /// own layers may name only a file inside its state directory
+    /// ([`state_dir_db_path`]); a trusted scope may name any path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_path: Option<String>,
     /// Where embeddings come from (default `local`).
@@ -148,6 +234,12 @@ pub struct ResolvedSemanticIndex {
     pub ignored: Vec<String>,
     /// The floor's rows for the trusted-only keys.
     pub floor: PolicyFloorReport,
+    /// The scope whose `db-path` stands in [`ResolvedSemanticIndex::section`];
+    /// `None` when no layer's does and the default applies. A value from an
+    /// untrusted scope names a file inside the repository's state directory,
+    /// normalized ([`state_dir_db_path`]); one from a trusted scope is used as
+    /// written.
+    pub db_path_scope: Option<ScopeRef>,
 }
 
 /// The keys the floor decides.
@@ -182,7 +274,6 @@ pub fn resolve_semantic_index(
     }
     ordinary!(
         backend => "backend",
-        db_path => "db-path",
         embedding_provider => "embedding-provider",
         embedding_model => "embedding-model",
         embedding_dim => "embedding-dim",
@@ -192,6 +283,16 @@ pub fn resolve_semantic_index(
         chunk_size => "chunk-size",
         chunk_overlap => "chunk-overlap",
     );
+    // `db-path`: ordinary precedence too, but a repository's own value must
+    // name a file inside its state directory; one that does not is ignored
+    // and reported below, like an untrusted value of a trusted-only key, and
+    // a lower layer's value, or the default, stands.
+    let DbPathResolution {
+        stands: db_path,
+        refusals: db_path_refusals,
+    } = resolve_db_path(layers, pinned("semantic-index.db-path"));
+    let db_path_scope = db_path.as_ref().map(|(scope, _)| scope.clone());
+    section.db_path = db_path.map(|(_, value)| value);
 
     let requests: Vec<KeyRequest> = TRUSTED_KEYS
         .iter()
@@ -247,11 +348,59 @@ pub fn resolve_semantic_index(
             ));
         }
     }
+    let instead = match &db_path_scope {
+        Some(scope) => format!("the {scope} scope's value stands"),
+        None => "the default stands".to_string(),
+    };
+    for (by_scope, why) in db_path_refusals {
+        ignored.push(format!(
+            "semantic-index.db-path set by the {by_scope} scope is ignored: {why}; a \
+             repository may name only a file inside its state directory `{STATE_DIR}/`, \
+             by a relative path; {instead}"
+        ));
+    }
     ResolvedSemanticIndex {
         section,
         ignored,
         floor,
+        db_path_scope,
     }
+}
+
+/// What [`resolve_db_path`] decided.
+struct DbPathResolution {
+    /// The value that stands, with its scope.
+    stands: Option<(ScopeRef, String)>,
+    /// Each refused untrusted value's scope, with the reason.
+    refusals: Vec<(ScopeRef, String)>,
+}
+
+/// `db-path` by ordinary precedence (the lowest layer naming it when
+/// `pinned`), among the values that may stand: every trusted scope's as
+/// written, and an untrusted scope's only when it names a file inside the
+/// state directory ([`state_dir_db_path`], normalized).
+fn resolve_db_path(layers: &[SemanticIndexLayer], pinned: bool) -> DbPathResolution {
+    let naming = layers
+        .iter()
+        .filter_map(|layer| layer.section.db_path.as_deref().map(|value| (&layer.scope, value)));
+    let considered: Vec<(&ScopeRef, &str)> = if pinned {
+        naming.take(1).collect()
+    } else {
+        naming.collect()
+    };
+    let mut stands = None;
+    let mut refusals = Vec::new();
+    for (scope, value) in considered {
+        if scope.tier != ConfigScopeTier::Untrusted {
+            stands = Some((scope.clone(), value.to_string()));
+            continue;
+        }
+        match state_dir_db_path(value) {
+            Ok(components) => stands = Some((scope.clone(), components.join("/"))),
+            Err(why) => refusals.push((scope.clone(), why)),
+        }
+    }
+    DbPathResolution { stands, refusals }
 }
 
 /// One layer's value of a trusted-only key.
@@ -336,6 +485,109 @@ mod tests {
             resolved.section.embedding_provider,
             Some(EmbeddingProviderKind::None)
         );
+    }
+
+    /// `db-path` (SEC-564): the text rules; the precedence rules are in
+    /// `tests/semantic_index_db_path.rs`, through the real loader.
+    mod search_db_path {
+        use super::*;
+
+        #[test]
+        fn a_file_inside_the_state_directory_is_normalized() {
+            for (value, expected) in [
+                (".ah/semantic-index.db", vec![".ah", "semantic-index.db"]),
+                ("./.ah/indexes/docs.db", vec![".ah", "indexes", "docs.db"]),
+                (".ah/old/../docs.db", vec![".ah", "docs.db"]),
+                (".ah//./docs.db/", vec![".ah", "docs.db"]),
+            ] {
+                assert_eq!(state_dir_db_path(value).unwrap(), expected, "{value:?}");
+            }
+        }
+
+        #[test]
+        fn anything_else_is_refused_with_its_reason() {
+            for (value, reason) in [
+                ("/home/victim/.bashrc", "absolute"),
+                ("/.ah/x.db", "absolute"),
+                ("../x.db", "leaves the repository"),
+                (".ah/../../x.db", "leaves the repository"),
+                (".ah/../x.db", "state directory"),
+                ("docs/index.db", "state directory"),
+                (".ah", "state directory"),
+                (".ah/sub/..", "state directory"),
+                ("", "state directory"),
+                (".AH/x.db", "state directory"),
+                // On Windows: `C:..\.gitconfig` and `D:Users\victim\x.db`
+                // once joined, and a stream of `index.db`.
+                (".ah/C:../.gitconfig", "not a plain file name"),
+                (".ah/D:/Users/victim/x.db", "not a plain file name"),
+                (".ah/index.db:stream", "not a plain file name"),
+            ] {
+                let why = state_dir_db_path(value).unwrap_err();
+                assert!(why.contains(reason), "{value:?}: {why}");
+            }
+        }
+
+        #[test]
+        fn a_pinned_db_path_reads_the_lowest_layer_and_a_refused_one_leaves_the_default() {
+            let system = layer(
+                "system",
+                ConfigScopeTier::Configured,
+                "[semantic-index]\ndb-path = \"/srv/indexes/search.db\"\n",
+            );
+            let repo = layer(
+                "repo",
+                ConfigScopeTier::Untrusted,
+                "[semantic-index]\ndb-path = \"/home/victim/.bashrc\"\n",
+            );
+            let enforced: BTreeSet<String> = ["semantic-index.db-path".to_string()].into();
+            let resolved = resolve_semantic_index(&[system, repo.clone()], &enforced);
+            assert_eq!(
+                resolved.section.db_path.as_deref(),
+                Some("/srv/indexes/search.db")
+            );
+            assert_eq!(
+                resolved.db_path_scope.map(|scope| scope.tag),
+                Some("system".to_string())
+            );
+            assert!(resolved.ignored.is_empty(), "{:?}", resolved.ignored);
+
+            // Pinned, and only the repository names it: nothing stands.
+            let resolved = resolve_semantic_index(&[repo], &enforced);
+            assert_eq!(resolved.section.db_path, None);
+            assert_eq!(resolved.db_path_scope, None);
+            assert_eq!(resolved.ignored.len(), 1, "{:?}", resolved.ignored);
+        }
+
+        #[test]
+        fn the_scope_of_the_value_that_stands_is_reported() {
+            let user = layer(
+                "user",
+                ConfigScopeTier::Configured,
+                "[semantic-index]\ndb-path = \"/var/tmp/search.db\"\n",
+            );
+            let repo = layer(
+                "repo",
+                ConfigScopeTier::Untrusted,
+                "[semantic-index]\ndb-path = \"./.ah/x/../search.db\"\n",
+            );
+            let resolved = resolve_semantic_index(&[user.clone(), repo], &BTreeSet::new());
+            assert_eq!(resolved.section.db_path.as_deref(), Some(".ah/search.db"));
+            assert_eq!(
+                resolved.db_path_scope,
+                Some(ScopeRef::new("repo", ConfigScopeTier::Untrusted))
+            );
+            let resolved = resolve_semantic_index(&[user], &BTreeSet::new());
+            assert_eq!(
+                resolved.db_path_scope,
+                Some(ScopeRef::new("user", ConfigScopeTier::Configured))
+            );
+            let resolved = resolve_semantic_index(&[], &BTreeSet::new());
+            assert_eq!(
+                (resolved.section.db_path, resolved.db_path_scope),
+                (None, None)
+            );
+        }
     }
 
     #[test]

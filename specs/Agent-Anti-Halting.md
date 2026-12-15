@@ -4263,13 +4263,13 @@ silently accepted:
   of the workspace (§ "Agent Thinking Stall Detector" → "Configuration");
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
   `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
-  redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only
+  redirection and retention, `docs/archive/milestone-status/Agent-Anti-Halting.md` M23 — the live monitor only
   observes output, and its redirect logs follow the fixed rules of § "Output Guard" → "Redirect
   log retention";
 - `[anti_halting.diagnostics] freeze_before_capture`: a Linux cgroup v2 operation, Agent
   Notification Channel M13; it does not apply on macOS (logged at debug level there);
 - `[anti_halting.diagnostic_agent]`: no milestone implements the diagnostic agent yet
-  (`milestones/Agent-Anti-Halting.status.md` names none).
+  (`docs/archive/milestone-status/Agent-Anti-Halting.md` names none).
 
 A key the spec does not define, and a value out of range (a threshold outside 0–1, a pattern that
 is not a regular expression), is reported the same way and left at its default.

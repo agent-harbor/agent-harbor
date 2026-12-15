@@ -1013,4 +1013,38 @@ mod host_layer_tests {
         ));
         assert!(!host_layers_withheld_with(&real, env(&[])));
     }
+
+    /// An empty account name, or one that could leave the managed directory
+    /// (`.`, `..`, or one holding a path separator or a drive colon), names no
+    /// managed file; an ordinary login name does.
+    ///
+    /// Through the public API the name is always the invoking account's login
+    /// name (`whoami`), which no test can choose, so the refusals are reachable
+    /// only here. `tests/managed_and_host_layer_paths.rs` covers the ordinary
+    /// name end to end.
+    ///
+    /// @tag config-core
+    /// @tag unit
+    /// @spec specs/Configuration.md#the-managed-layer
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_account_name_that_could_leave_the_managed_directory_names_no_file() {
+        // As `managed_config_path` documents: a path separator or `.`/`..`
+        // could escape the directory (and `c:` names a Windows drive); an
+        // empty name is no account at all.
+        for escaping in [
+            "", ".", "..", "a/b", "../etc", "a\\b", "..\\etc", "a\0b", "c:evil",
+        ] {
+            assert!(
+                !is_safe_account_file_stem(escaping),
+                "{escaping:?} must name no managed file"
+            );
+        }
+        for ordinary in ["root", "alice", "first.last", "svc-agent_2"] {
+            assert!(
+                is_safe_account_file_stem(ordinary),
+                "{ordinary:?} must name a managed file"
+            );
+        }
+    }
 }

@@ -75,7 +75,7 @@ the substitution. Deep research is reached through "Upload & tools"
 waits for "Start research", which the adapter presses. Which modes an account
 offers is recorded per profile (`specs/Agent-Browsers/Agent-Browser-Profiles.md`,
 "Account capabilities"). The observed controls are in
-`electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md`,
+`electron-app/src/main/browser-automation/adapters/docs/Gemini.design.md`,
 "Live UI state".
 
 ## Selectors
@@ -428,5 +428,5 @@ M-Gemini-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [Gemini.status.md](../../../specs/Cloud-Providers/Gemini.status.md) - Status tracking
+- [Gemini milestones](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
 - [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs

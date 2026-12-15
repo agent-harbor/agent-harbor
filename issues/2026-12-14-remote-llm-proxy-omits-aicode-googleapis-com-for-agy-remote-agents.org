@@ -1,0 +1,154 @@
+#+TITLE: Remote LLM proxy omits aicode.googleapis.com and denies Remote Control RPCs for agy in held-login mode
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-14
+  :observed_in: agent-harbor @ 5762138229 (m4 running ah 0.6.28 in remote-by-default llm-proxy mode against macbook-2012, agy 1.5.30)
+  :area: crates/ah-domain-types/src/agent.rs (ANTIGRAVITY), crates/llm-api-proxy/src/remote/ca.rs, crates/llm-api-proxy/src/remote/server.rs, crates/llm-api-proxy/src/remote/path_policy.rs, crates/llm-api-proxy/src/remote/injection.rs, crates/llm-api-proxy/src/remote/relay.rs, crates/ah-credentials/src/google_login.rs, specs/Remote-LLM-Proxy.md (RLP-AREQ9), specs/Remote-LLM-Proxy-Google-Logins.md
+  :END:
+
+* Observed
+
+  Launching =agy --remote-agent --model gemini-4-hydrogen-low= from inside an
+  Agent Harbor session configured for remote-proxy / held-login mode
+  (=HTTPS_PROXY=http://127.0.0.1:<port>=, =HOME=.../held-login-<id>=)
+  connects to the standard Cloud Code / userinfo endpoints (displaying
+  =zahary@gmail.com (Google AI Ultra)= and working for =agy usage= and
+  =agy models=), then immediately fails to create or open a cloud project:
+
+  #+begin_example
+  ⚠ /new
+    ⎿  Error: creating cloud project "CLI Project (m4)": UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.
+  #+end_example
+
+  Running the exact same =agy --remote-agent --model gemini-4-hydrogen-low=
+  command in a tmux helper split outside Agent Harbor (using the host's own
+  =~/.gemini= login with no remote proxy) authenticated and launched a cloud
+  Remote Agent session immediately without re-login.
+
+  Two related omissions block Antigravity cloud & remote sessions under the
+  remote LLM proxy:
+
+  1. =aicode.googleapis.com= missing from =ANTIGRAVITY=:
+     - In held-login mode, =ah= writes a dummy placeholder Google OAuth token
+       into =held-login-<id>/.gemini/antigravity-cli/antigravity-oauth-token=
+       (=crates/ah-credentials/src/held_placeholder.rs=).
+     - The loopback device relay (=crates/llm-api-proxy/src/remote/relay.rs=)
+       forwards =CONNECT= tunnels to the remote proxy (for real token
+       injection) only for hosts in the compile-time set
+       =ah_domain_types::remote_proxy_intercept_hosts()=; every other =CONNECT=
+       target is tunnelled locally straight to the internet, untouched.
+     - =ANTIGRAVITY= in =crates/ah-domain-types/src/agent.rs= lists only
+       =cloudcode-pa.googleapis.com=, =daily-cloudcode-pa.googleapis.com=,
+       =businessaicode.googleapis.com=, and forward-only
+       =antigravity-unleash.goog=, =oauth2.googleapis.com=, and
+       =www.googleapis.com=.
+     - =agy --remote-agent= calls =aicode.googleapis.com:443=
+       (=/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*=). Because
+       =aicode.googleapis.com= is absent from =ANTIGRAVITY=, the relay tunnels
+       it straight to Google with the fake placeholder Bearer token, and
+       Google returns =401 UNAUTHENTICATED=. (The sandbox egress allowlist
+       derived from =ANTIGRAVITY= also rejects =aicode.googleapis.com= with
+       =NXDOMAIN=, noted in
+       =issues/2026-12-08-a-one-shot-launch-on-a-pipe-adds-crlf-a-cursor-escape-and-the-relay-summary-to-the-answer.org=.)
+  2. Remote Control RPCs denied in =CLOUD_CODE_DENIED=:
+     - =crates/llm-api-proxy/src/remote/path_policy.rs= explicitly denies
+       =/v1internal:listInstances=, =/v1internal:connectInstance=, and
+       =/v1internal:proxyCommand= on =agy='s Cloud Code hosts, blocking
+       Antigravity Remote Control under the remote proxy.
+
+  No runtime knob can admit =aicode.googleapis.com= or those RPCs under the
+  remote proxy: the host set is compiled in and baked into the proxy CA's
+  X.509 Name Constraints (=crates/llm-api-proxy/src/remote/ca.rs=). The only
+  current workaround is opting =agy= out via =[llm-proxy] direct-agents = ["agy"]=
+  or bypassing =ah= (=ai --no-ah=).
+
+* Expected
+
+  - =specs/Remote-LLM-Proxy.md= § =RLP-AREQ1= ("Every agent ah launches is
+    covered"): an agent that works only through =llm-proxy.direct-agents=
+    counts as not covered.
+  - =specs/Remote-LLM-Proxy.md= § =RLP-AREQ9= (operator decision, 2026-12-14)
+    and =specs/Remote-LLM-Proxy-Google-Logins.md= § Hosts:
+    1. =aicode.googleapis.com= must be included in =agy='s intercepted
+       provider hosts and receive proxy-side Google OAuth credential
+       injection so =agy --remote-agent= launches and manages cloud sessions
+       under the remote LLM proxy.
+    2. Remote Control RPCs (=/v1internal:listInstances=,
+       =/v1internal:connectInstance=, =/v1internal:proxyCommand=) must be
+       admitted on =agy='s Cloud Code hosts (while keeping minting,
+       device-revocation, web-push, and global settings-write methods
+       denied).
+
+* Evidence
+
+  - Live reproduction on =m4= (2026-12-14):
+    - Inside remote-proxy session (=HOME=.../held-login-...=,
+      =HTTPS_PROXY=http://127.0.0.1:57007=): =agy usage= and =agy models=
+      succeeded; =agy --remote-agent --model gemini-4-hydrogen-low= showed
+      =zahary@gmail.com (Google AI Ultra)= and failed on =/new= with
+      =UNAUTHENTICATED (code 401)=.
+    - Outside remote-proxy session (tmux helper pane =%300= via
+      =fleet-pane open=, host =~/.gemini=): the same =agy --remote-agent=
+      command succeeded immediately and ran a probe inside the cloud VM.
+  - Static binary verification: =strings /opt/homebrew/bin/agy= (version
+    1.5.30) references =https://aicode.googleapis.com=,
+    =aicode.googleapis.com:443=,
+    =/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*=, and
+    =sign-out-missing-aicode-scope=.
+  - Source audit on =agent-harbor @ 5762138229=:
+    - =crates/ah-domain-types/src/agent.rs= (=ANTIGRAVITY= omits
+      =aicode.googleapis.com=).
+    - =crates/llm-api-proxy/src/remote/relay.rs= (tunnels non-intercepted
+      =CONNECT= hosts locally without credential injection).
+    - =crates/llm-api-proxy/src/remote/ca.rs= (CA Name Constraints derived
+      from =remote_proxy_intercept_hosts()=).
+    - =crates/llm-api-proxy/src/remote/server.rs= (route table derived from
+      =remote_proxy_intercept_hosts()=; MITM already has =enable_http2: true=).
+    - =crates/llm-api-proxy/src/remote/path_policy.rs= (omits
+      =aicode.googleapis.com=; =CLOUD_CODE_DENIED= blocks =listInstances=,
+      =connectInstance=, =proxyCommand=).
+    - =crates/llm-api-proxy/src/remote/injection.rs= (=agy_google_hosts()=
+      covers only =cloudcode-pa=, =daily-cloudcode-pa=, =businessaicode=,
+      and =www.googleapis.com=).
+  - Archive search (2026-12-14): =git grep= on =origin/agents= confirmed no
+    existing issue or milestone tracks adding =aicode.googleapis.com= to the
+    remote proxy (only a passing mention of sandbox egress refusal in
+    =issues/2026-12-08-a-one-shot-launch-on-a-pipe-adds-crlf-a-cursor-escape-and-the-relay-summary-to-the-answer.org=).
+
+* Suggested direction
+
+  Tracked in =milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org=:
+
+  1. Add =ProviderHost::new("aicode.googleapis.com", Prod)= to =ANTIGRAVITY=
+     in =crates/ah-domain-types/src/agent.rs= (and put it in
+     =remote_proxy_optional_ca_hosts()= so pre-rotation CAs keep serving
+     ordinary =agy= launches until rotated).
+  2. Add =aicode.googleapis.com= to =agy='s Google OAuth injection audience
+     in =crates/llm-api-proxy/src/remote/injection.rs= and add a
+     =HostPolicy= in =crates/llm-api-proxy/src/remote/path_policy.rs=
+     admitting =POST /google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*=
+     (plus any other =aicode.googleapis.com= service paths observed on real
+     =agy --remote-agent= traffic).
+  3. Remove =/v1internal:listInstances=, =/v1internal:connectInstance=, and
+     =/v1internal:proxyCommand= from =CLOUD_CODE_DENIED= in
+     =crates/llm-api-proxy/src/remote/path_policy.rs= while preserving the
+     denials for minting, device-revocation, web-push, and global
+     user-settings writes.
+  4. Verify HTTP/2 gRPC proxying (unary + streaming + trailers + Bearer
+     substitution) through both =DeviceRelay= and =serve-remote= with a
+     hermetic test, and check =aicode= OAuth scope handling on held refresh
+     tokens.
+  5. Note the operational rollout step on =macbook-2012=: rotating the proxy
+     CA so its Name Constraints include =aicode.googleapis.com= and updating
+     =caSha256= in dotfiles =config/llm-proxy.json=.
+
+* Related
+
+  - =specs/Remote-LLM-Proxy.md= (=RLP-AREQ1=, =RLP-AREQ9=)
+  - =specs/Remote-LLM-Proxy-Google-Logins.md= (§ Hosts)
+  - =specs/Remote-LLM-Proxy-Coverage.md= (row =agy=)
+  - =specs/3rd-Party-Agents/AntiGravity-Cloud.md=
+  - =milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org=
+  - =issues/2026-12-08-a-one-shot-launch-on-a-pipe-adds-crlf-a-cursor-escape-and-the-relay-summary-to-the-answer.org=

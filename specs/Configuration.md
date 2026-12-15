@@ -4521,6 +4521,14 @@ daemon from the host's own layers. The generic loader does not apply the
 floor; `ah_config_types::semantic_index::resolve_semantic_index` does, and is
 the section's only reader.
 
+`db-path` from a repository's own layers (the untrusted tier) must name a file
+inside the repository's state directory `.ah/`, by a relative path that stays
+there once `.` and `..` are resolved and whose names hold no `:` (a drive or a
+stream on Windows); any other value is ignored and reported,
+and a lower layer's value or the default stands. A trusted scope's value is
+used as written. See
+[Semantic-Index.md § Configuration](Semantic-Index.md#configuration).
+
 ### `[telemetry]` Section
 
 OpenTelemetry export (`[telemetry.otel]`, `OtelConfig`,
