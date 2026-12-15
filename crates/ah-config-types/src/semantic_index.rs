@@ -487,7 +487,7 @@ mod tests {
         );
     }
 
-    /// `db-path` (#564): the text rules; the precedence rules are in
+    /// `db-path` (SEC-564): the text rules; the precedence rules are in
     /// `tests/semantic_index_db_path.rs`, through the real loader.
     mod search_db_path {
         use super::*;

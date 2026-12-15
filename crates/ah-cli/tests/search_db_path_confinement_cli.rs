@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ah search` keeps a cloned repository's index inside the repository's
-//! state directory (`specs/Semantic-Index.md` § Configuration; issue #564).
+//! state directory (`specs/Semantic-Index.md` § Configuration; issue SEC-564).
 //!
 //! The repository's own `.agents/config.toml` may name a `db-path` only
 //! inside `.ah/` (the tests that set one name the checkout with `--repo`, the
