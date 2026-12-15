@@ -1,0 +1,48 @@
+#+TITLE: The MITM's HTTP/2 path forwards a request only after its body ends, so a bidirectional gRPC call cannot be served
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor agy-remote-proxy-aicode (RLP-AREQ9 M2), agy 1.5.18
+  :area: crates/llm-api-proxy/src/mitm.rs (handle_h2_request), crates/llm-api-proxy/src/remote/path_policy.rs (AICODE_DENIED)
+  :END:
+
+* Observed
+
+  =handle_h2_request= in =crates/llm-api-proxy/src/mitm.rs= reads the whole
+  request body (=while let Some(chunk) = body_stream.data().await=) before
+  it sends anything upstream. A unary or server-streaming gRPC call ends its
+  request stream after its one message, so it is forwarded. A
+  client-streaming or bidirectional call keeps its request stream open
+  until it has read responses, so the MITM never forwards it and the call
+  hangs.
+
+  agy 1.5.18's descriptors (the =ServiceDescriptorProto= of each service
+  embedded in the binary) name three such methods on
+  =aicode.googleapis.com=: =JetskiRemoteAgentProxyService/StreamVoice=,
+  =JetskiRemoteAgentProxyService/StreamAudioTranscription= and
+  =PredictionService/BidiGenerateContent= (voice and live input). Under
+  RLP-AREQ9 they are refused =403 remote_proxy_path_refused= instead of
+  hanging (=AICODE_DENIED= and the =AICODE= allowlist in =path_policy.rs=),
+  so agy's voice features do not work through the remote proxy.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy.md= =RLP-AREQ9= (operator, 2026-12-15: "I don't
+  see a good reason to break agy's voice features") makes bidirectional gRPC
+  part of the requirement, and =specs/LLM-Request-Capture.md= step 4 and its
+  =aicode.googleapis.com= allowlist say the MITM streams a gRPC request's
+  DATA frames upstream as they arrive and admits the three voice methods.
+  The work is planned as M3 of
+  =milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org=: stream the
+  request body in =handle_h2_request= (applying the stages that read the
+  whole body, such as secret shielding, the Manager feed and prefix
+  normalization, only where they apply), remove the =TODO(M3)= refusals,
+  and prove a full-duplex call end to end.
+
+* Related
+
+  - =specs/Remote-LLM-Proxy.md= (=RLP-AREQ9=)
+  - =specs/LLM-Request-Capture.md= § Remote proxy service, "Path allowlist" (=aicode.googleapis.com=)
+  - =milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org=

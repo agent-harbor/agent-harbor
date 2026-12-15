@@ -367,6 +367,9 @@ pub struct UpstreamCredential {
     /// gateway serves the OpenAI-compatible, Anthropic and Gemini protocols
     /// on one host, each with its own header.
     mirror_request_header: bool,
+    /// For a Google login, the scopes Google granted it as its last refresh
+    /// answer named them ([`ah_credentials::google_login::GoogleAccess::granted_scopes`]).
+    google_scopes: Option<String>,
 }
 
 /// The credential headers OpenCode's gateway takes, in the protocols that
@@ -449,6 +452,7 @@ impl GoogleBinding {
         })?;
         let agent = self.login.agent();
         let mut credential = google_credential(&self.account, agent, &access.access_token)?;
+        credential.google_scopes = access.granted_scopes.clone();
         credential.refreshed = Some(Refreshed::Google(self.clone()));
         credential.placeholder = PlaceholderDescriptor::google_login(agent);
         Ok((credential, access.generation))
@@ -509,7 +513,8 @@ fn is_cursor_exchange(origin_host: &str, method: &str, path: &str) -> bool {
 pub const DEVICE_API_KEY_REFUSED: &str = "remote_proxy_device_api_key_refused";
 
 /// The hosts an agy Google access token is presented to: agy's own Cloud
-/// Code frontends (its backend-serviced production hosts), and agy's
+/// Code frontends and its cloud Remote Agents host `aicode.googleapis.com`
+/// (its backend-serviced production hosts; RLP-AREQ9), and agy's
 /// identity host ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the
 /// identity requests [`is_identity_request`] admits, never another Google
 /// API.
@@ -621,6 +626,7 @@ fn google_credential(
         refreshed: None,
         placeholder: None,
         mirror_request_header: false,
+        google_scopes: None,
     })
 }
 
@@ -674,6 +680,7 @@ impl UpstreamCredential {
             refreshed: None,
             placeholder: None,
             mirror_request_header: audience == CredentialAudience::OpenCodeGateway,
+            google_scopes: None,
         })
     }
 
@@ -756,6 +763,30 @@ impl UpstreamCredential {
             }
             None => {}
         }
+    }
+
+    /// The refusal of a request to `host` that this Google login's granted
+    /// scopes cannot serve: agy's Remote Agents host needs
+    /// [`ah_credentials::google_login::AGY_AICODE_SCOPE`] (RLP-AREQ9). `None`
+    /// when the scopes are unknown (no refresh has named them yet) or
+    /// suffice; Google then decides.
+    pub fn missing_google_scope(&self, host: &str) -> Option<InjectionError> {
+        use ah_credentials::google_login::AGY_AICODE_SCOPE;
+        let granted = self.google_scopes.as_deref()?;
+        let host = crate::mitm::normalize_host(host);
+        if host != ah_domain_types::REMOTE_PROXY_AGY_AICODE_HOST
+            || granted.split_whitespace().any(|scope| scope == AGY_AICODE_SCOPE)
+        {
+            return None;
+        }
+        Some(InjectionError::GoogleScopeMissing {
+            account: self.account_name.clone(),
+            message: ah_credentials::google_login::scope_missing_message(
+                self.agent,
+                &self.account_name,
+                AGY_AICODE_SCOPE,
+            ),
+        })
     }
 
     /// The registry account the credential belongs to.
@@ -1020,6 +1051,16 @@ pub enum InjectionError {
         /// Names the account, the reason and the fix.
         message: String,
     },
+    /// A Google login's granted scopes lack one the requested host needs
+    /// (agy's Remote Agents need `auth/aicode`; RLP-AREQ9). The login keeps
+    /// serving its other hosts.
+    #[error("{message}")]
+    GoogleScopeMissing {
+        /// The account name.
+        account: String,
+        /// Names the account, the scope and the fix.
+        message: String,
+    },
     /// A Google login cannot be refreshed now; retry later.
     #[error("{message}")]
     GoogleRefreshUnavailable {
@@ -1220,6 +1261,10 @@ impl InjectionError {
             | Self::CursorKeyRejected { .. }
             | Self::CursorLoginExpired { .. }
             | Self::CredentialStoreUnavailable => 502,
+            // The provider granted the login less than the host needs: the
+            // fix is a new login, as for a rejected refresh, but the request
+            // itself is refused (`403`), not failed upstream.
+            Self::GoogleScopeMissing { .. } => 403,
             // Every final kind is matched above; the arm keeps the mapping
             // exhaustive if a variant is added without a classification.
             _ => 502,
@@ -1322,6 +1367,7 @@ impl InjectionError {
             Self::HeldTrustedDeviceRequired { .. } => ah_credentials::held::TRUSTED_DEVICE_REQUIRED,
             Self::HeldRefreshUnavailable { .. } => ah_credentials::held::REFRESH_UNAVAILABLE,
             Self::GoogleNeedsLogin { .. } => ah_credentials::google_login::NEEDS_LOGIN,
+            Self::GoogleScopeMissing { .. } => ah_credentials::google_login::SCOPE_MISSING,
             Self::GoogleRefreshUnavailable { .. } => {
                 ah_credentials::google_login::REFRESH_UNAVAILABLE
             }
@@ -2659,6 +2705,7 @@ fn endpoint_key_credential(
         refreshed: None,
         placeholder: Some(placeholder),
         mirror_request_header: false,
+        google_scopes: None,
     }))
 }
 
@@ -4033,6 +4080,12 @@ impl ConnectionInjection {
                 account: credential.account_name().to_string(),
                 host: origin_host.to_string(),
             }));
+        }
+        // RLP-AREQ9: a Google login known to lack the host's scope is refused
+        // here with the fix, rather than forwarded to a refusal agy answers
+        // by signing its placeholder login out.
+        if let Some(error) = credential.missing_google_scope(origin_host) {
+            return Err(self.refusal(&error));
         }
         // ACS-M2, read at every request so that an edit of the proxy host's
         // configuration applies to open tunnels too. Under `substitution =
@@ -5720,15 +5773,22 @@ mod tests {
                 "cloudcode-pa.googleapis.com",
                 "daily-cloudcode-pa.googleapis.com",
                 "businessaicode.googleapis.com",
+                "aicode.googleapis.com",
                 "www.googleapis.com",
             ],
-            "an agy Google access token goes to agy's Cloud Code hosts and its identity host"
+            "an agy Google access token goes to agy's Cloud Code hosts, its Remote Agents \
+             host (RLP-AREQ9) and its identity host"
         );
         // Decision Q48: Gemini CLI's Google login goes to its Code Assist host
         // and the identity host, never to the Gemini API its keys use.
         assert_eq!(
             google_login_hosts(AgentSoftware::Gemini),
             vec!["cloudcode-pa.googleapis.com", "www.googleapis.com"]
+        );
+        assert!(has_injection_rule("aicode.googleapis.com"));
+        assert!(
+            !google_login_hosts(AgentSoftware::Gemini).contains(&"aicode.googleapis.com"),
+            "agy's Remote Agents host is agy's own"
         );
         assert!(google_login_hosts(AgentSoftware::Codex).is_empty());
         assert_eq!(

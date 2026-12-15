@@ -1091,3 +1091,803 @@ async fn gemini_google_login_and_api_key_are_served_on_their_own_hosts() {
         "the proxy log names no refresh token or key",
     );
 }
+
+// ---------------------------------------------------------------------------
+// agy's cloud Remote Agents on `aicode.googleapis.com` (RLP-AREQ9)
+// ---------------------------------------------------------------------------
+
+const AICODE_HOST: &str = "aicode.googleapis.com";
+const JETSKI: &str = "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService";
+
+/// One gRPC call the simulated `aicode.googleapis.com` received.
+#[derive(Debug, Clone)]
+struct GrpcCall {
+    path: String,
+    authorization: String,
+    te: String,
+    content_type: String,
+    /// The request messages, unframed.
+    messages: Vec<Vec<u8>>,
+}
+
+/// A gRPC length-prefixed message: uncompressed flag, big-endian length,
+/// payload (<https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md>,
+/// "Length-Prefixed-Message").
+fn grpc_frame(payload: &[u8]) -> bytes::Bytes {
+    let mut framed = Vec::with_capacity(5 + payload.len());
+    framed.push(0);
+    framed.extend_from_slice(&u32::try_from(payload.len()).expect("small").to_be_bytes());
+    framed.extend_from_slice(payload);
+    framed.into()
+}
+
+/// The messages of a gRPC body.
+fn grpc_messages(mut body: &[u8]) -> Vec<Vec<u8>> {
+    let mut messages = Vec::new();
+    while body.len() >= 5 {
+        let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        if body.len() < 5 + len {
+            break;
+        }
+        messages.push(body[5..5 + len].to_vec());
+        body = &body[5 + len..];
+    }
+    messages
+}
+
+/// The simulated `aicode.googleapis.com`: a loopback gRPC server over TLS
+/// with ALPN `h2` only, as Google's frontends serve gRPC, which records every
+/// call and answers by method:
+///
+/// - `CreateProject` (unary): one message, then trailers `grpc-status: 0`
+///   and a custom `x-sim-trailer`;
+/// - `StreamAgentStateUpdates` (server streaming): three messages sent as
+///   separate DATA frames with a pause between them, then `grpc-status: 0`;
+/// - `GetConversation`: no message, trailers `grpc-status: 5`
+///   (`NOT_FOUND`) with a `grpc-message`;
+/// - any call carrying the placeholder bearer: `grpc-status: 16`
+///   (`UNAUTHENTICATED`), as Google answers the placeholder.
+struct AicodeSim {
+    addr: SocketAddr,
+    ca_pem: String,
+    calls: Arc<std::sync::Mutex<Vec<GrpcCall>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AicodeSim {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl AicodeSim {
+    async fn start() -> Self {
+        let ca = generate_ca("agent-harbor-test-aicode-ca").expect("aicode CA");
+        let leaf = issue_server_certificate(&ca.cert_pem, &ca.key_pem, &["localhost".to_string()])
+            .expect("aicode leaf");
+        let mut tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("aicode TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![
+                    CertificateDer::from(leaf.cert_der),
+                    CertificateDer::from(ca.cert_der),
+                ],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+            )
+            .expect("aicode TLS config");
+        // gRPC is HTTP/2 only: a client that cannot negotiate h2 fails the
+        // handshake rather than falling back to HTTP/1.1.
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind aicode sim");
+        let addr = listener.local_addr().expect("aicode sim addr");
+        let calls: Arc<std::sync::Mutex<Vec<GrpcCall>>> = Arc::default();
+        let recorded = calls.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut connection) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok((request, respond))) = connection.accept().await {
+                        let recorded = recorded.clone();
+                        tokio::spawn(async move {
+                            let _ = Self::answer(request, respond, recorded).await;
+                        });
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            ca_pem: ca.cert_pem,
+            calls,
+            task,
+        }
+    }
+
+    async fn answer(
+        request: http::Request<h2::RecvStream>,
+        mut respond: h2::server::SendResponse<bytes::Bytes>,
+        recorded: Arc<std::sync::Mutex<Vec<GrpcCall>>>,
+    ) -> Result<(), h2::Error> {
+        let (parts, mut body) = request.into_parts();
+        let header = |name: &str| {
+            parts
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk?;
+            body.flow_control().release_capacity(chunk.len())?;
+            bytes.extend_from_slice(&chunk);
+        }
+        let call = GrpcCall {
+            path: parts.uri.path().to_string(),
+            authorization: header("authorization"),
+            te: header("te"),
+            content_type: header("content-type"),
+            messages: grpc_messages(&bytes),
+        };
+        recorded.lock().expect("calls").push(call.clone());
+        let head = http::Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .body(())
+            .expect("head");
+        let mut stream = respond.send_response(head, false)?;
+        let trailers = |status: &str, message: Option<&str>| {
+            let mut map = http::HeaderMap::new();
+            map.insert("grpc-status", status.parse().expect("status"));
+            if let Some(message) = message {
+                map.insert("grpc-message", message.parse().expect("message"));
+            }
+            map
+        };
+        if call.authorization.contains(PLACEHOLDER) {
+            return stream.send_trailers(trailers("16", Some("placeholder credential")));
+        }
+        let method = call.path.rsplit('/').next().unwrap_or_default();
+        match method {
+            "CreateProject" => {
+                stream.send_data(grpc_frame(b"project:cli-project-m4"), false)?;
+                let mut map = trailers("0", None);
+                map.insert("x-sim-trailer", "unary-ok".parse().expect("trailer"));
+                stream.send_trailers(map)
+            }
+            "StreamAgentStateUpdates" => {
+                for update in ["state:1", "state:2", "state:3"] {
+                    stream.send_data(grpc_frame(update.as_bytes()), false)?;
+                    sleep(Duration::from_millis(50)).await;
+                }
+                stream.send_trailers(trailers("0", None))
+            }
+            "GetConversation" => {
+                stream.send_trailers(trailers("5", Some("conversation not found")))
+            }
+            _ => stream.send_trailers(trailers("12", Some("unimplemented in the simulator"))),
+        }
+    }
+
+    fn route_arg(&self) -> String {
+        format!("{AICODE_HOST}=https://localhost:{}", self.addr.port())
+    }
+
+    fn calls(&self) -> Vec<GrpcCall> {
+        self.calls.lock().expect("calls").clone()
+    }
+}
+
+/// What a gRPC call through the relay returned.
+#[derive(Debug, Default)]
+struct GrpcAnswer {
+    status: u16,
+    content_type: String,
+    messages: Vec<Vec<u8>>,
+    /// When each DATA frame arrived, relative to the response head.
+    frame_times: Vec<Duration>,
+    trailers: http::HeaderMap,
+    body: Vec<u8>,
+}
+
+impl GrpcAnswer {
+    fn trailer(&self, name: &str) -> &str {
+        self.trailers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    }
+}
+
+/// An HTTP/2 connection to `aicode.googleapis.com` as agy opens it: a
+/// `CONNECT` to the device relay at `relay` (the agent's `HTTPS_PROXY`), TLS
+/// inside the tunnel trusting only the proxy CA and offering `h2` alone, and
+/// an HTTP/2 client on it.
+async fn aicode_h2_through_relay(
+    relay: SocketAddr,
+    ca_pem: &str,
+) -> h2::client::SendRequest<bytes::Bytes> {
+    let mut tcp = TcpStream::connect(relay).await.expect("connect to the relay");
+    tcp.write_all(
+        format!("CONNECT {AICODE_HOST}:443 HTTP/1.1\r\nHost: {AICODE_HOST}:443\r\n\r\n").as_bytes(),
+    )
+    .await
+    .expect("write CONNECT");
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match timeout(STEP_TIMEOUT, tcp.read(&mut byte)).await.expect("CONNECT answer") {
+            Ok(1) => head.push(byte[0]),
+            _ => break,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    assert!(
+        head.starts_with("HTTP/1.1 200"),
+        "the relay opened the aicode tunnel: {head:?}"
+    );
+    let tls = TlsConnector::from(client_config_with_alpn(ca_pem, b"h2"))
+        .connect(
+            ServerName::try_from(AICODE_HOST.to_string()).expect("server name"),
+            tcp,
+        )
+        .await
+        .expect("TLS inside the aicode tunnel");
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(&b"h2"[..]),
+        "the proxy negotiates h2 for aicode"
+    );
+    let (send, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    send
+}
+
+/// One gRPC call as agy's Go client sends it: `POST`, `application/grpc`,
+/// `te: trailers`, the placeholder bearer, one length-prefixed message.
+async fn grpc_call(
+    send: &mut h2::client::SendRequest<bytes::Bytes>,
+    path: &str,
+    message: &[u8],
+) -> GrpcAnswer {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("https://{AICODE_HOST}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("authorization", format!("Bearer {PLACEHOLDER}"))
+        .header("grpc-accept-encoding", "identity")
+        .body(())
+        .expect("request");
+    let ready = timeout(STEP_TIMEOUT, send.clone().ready())
+        .await
+        .expect("h2 ready timed out")
+        .expect("h2 ready");
+    *send = ready;
+    let (response, mut body) = send.send_request(request, false).expect("send request head");
+    body.send_data(grpc_frame(message), true).expect("send request message");
+    let response = timeout(STEP_TIMEOUT, response)
+        .await
+        .expect("response head timed out")
+        .expect("response head");
+    let started = tokio::time::Instant::now();
+    let mut answer = GrpcAnswer {
+        status: response.status().as_u16(),
+        content_type: response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string(),
+        ..GrpcAnswer::default()
+    };
+    // A trailers-only answer carries the status in its head.
+    answer.trailers = response.headers().clone();
+    let mut stream = response.into_body();
+    while let Some(chunk) = timeout(STEP_TIMEOUT, stream.data()).await.expect("data timed out") {
+        let chunk = chunk.expect("response data");
+        let _ = stream.flow_control().release_capacity(chunk.len());
+        answer.frame_times.push(started.elapsed());
+        answer.body.extend_from_slice(&chunk);
+    }
+    if let Some(trailers) = timeout(STEP_TIMEOUT, stream.trailers())
+        .await
+        .expect("trailers timed out")
+        .expect("response trailers")
+    {
+        answer.trailers = trailers;
+    }
+    answer.messages = grpc_messages(&answer.body);
+    answer
+}
+
+/// `CONNECT target` on the listener with `auth`; the full answer of a refusal.
+async fn connect_answer(addr: SocketAddr, ca_pem: &str, target: &str, auth: &str) -> HttpResponse {
+    let mut tls = listener_tls(addr, ca_pem).await.expect("TLS to listener");
+    tls.write_all(
+        format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {auth}\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .expect("write CONNECT");
+    tls.flush().await.expect("flush CONNECT");
+    let mut raw = Vec::new();
+    let _ = timeout(STEP_TIMEOUT, tls.read_to_end(&mut raw)).await;
+    parse_response(&raw)
+}
+
+/// A proxy setup for the aicode tests: [`google_setup`] plus the simulated
+/// `aicode.googleapis.com`, whose CA joins the upstream bundle.
+async fn aicode_setup(
+    work: &Path,
+    sim: &RotatingProviderSim,
+    aicode: &AicodeSim,
+    login: serde_json::Value,
+) -> ProxySetup {
+    let mut setup = google_setup(work, sim, login).await;
+    setup.routes.push(aicode.route_arg());
+    let bundle = work.join("upstream-ca-bundle.pem");
+    let mut pem = std::fs::read_to_string(&sim.ca_path).expect("sim CA");
+    pem.push_str(&aicode.ca_pem);
+    std::fs::write(&bundle, pem).expect("write upstream CA bundle");
+    setup.upstream_ca = Some(bundle);
+    setup
+}
+
+/// RLP-AREQ9 end to end: agy's Remote Agents gRPC traffic, sent with the
+/// held-login placeholder over HTTP/2 through the real device relay
+/// (`DeviceRelay`, in-process as `ah` binds it) and the real `serve-remote`,
+/// reaches `aicode.googleapis.com` with the login's real access token; the
+/// device receives each answer intact: unary and server-streaming messages
+/// (streamed, not held until the end), the gRPC status and custom trailers,
+/// and a non-zero status with its message. A path outside the allowlist is
+/// refused `403 remote_proxy_path_refused` before anything is forwarded, and
+/// a session on another agent's account is refused the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_aicode_grpc_http2_injection() {
+    use llm_api_proxy::remote::relay::{DeviceRelay, RelayCredential, RelayTarget};
+    let mut log = TestLog::new("e2e_remote_proxy_aicode_grpc_http2_injection");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let aicode = AicodeSim::start().await;
+    let login = sim.new_login(Style::Google);
+    let setup = aicode_setup(
+        work.path(),
+        &sim,
+        &aicode,
+        with_fake_client(login.agy_stored_token()),
+    )
+    .await;
+    let proxy = setup.start(&mut log, "aicode").await;
+    let ca_pem = setup.ca_pem();
+    let mut device = Device::new();
+    let opened = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;
+    log.check(
+        opened.status == 201,
+        format!(
+            "capture session for the agy account: {}",
+            opened.body_text()
+        ),
+    );
+    let url = ah_config_types::llm_proxy::LlmProxyUrl::parse(&format!(
+        "https://{PUBLIC_NAME}:{}",
+        proxy.addr().port()
+    ))
+    .expect("proxy URL");
+    // The agy session's relay, as `ah` binds it for an `agy-google`
+    // placeholder: the Google token and identity hosts are its session hosts.
+    let relay = DeviceRelay::bind(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        RelayTarget {
+            url,
+            ca_pem: ca_pem.clone(),
+            credential: RelayCredential::new(capture_session_id(&opened), VALID_TOKEN.to_string())
+                .expect("credential"),
+            dial: None,
+        },
+        &[TOKEN_HOST, IDENTITY_HOST],
+    )
+    .await
+    .expect("bind the device relay");
+    let relay_addr = relay.local_addr().expect("relay address");
+    let _relay = relay.spawn().expect("serve the device relay");
+
+    let mut send = aicode_h2_through_relay(relay_addr, &ca_pem).await;
+
+    // Unary.
+    let created = grpc_call(
+        &mut send,
+        &format!("{JETSKI}/CreateProject"),
+        b"CLI Project (m4)",
+    )
+    .await;
+    log.line(format!("CreateProject: {created:?}"));
+    log.check(
+        created.status == 200
+            && created.content_type == "application/grpc"
+            && created.messages == vec![b"project:cli-project-m4".to_vec()],
+        "the unary answer's message reaches the device intact",
+    );
+    log.check(
+        created.trailer("grpc-status") == "0" && created.trailer("x-sim-trailer") == "unary-ok",
+        format!(
+            "the unary call's trailers reach the device: {:?}",
+            created.trailers
+        ),
+    );
+
+    // Server streaming, on the same HTTP/2 connection.
+    let streamed = grpc_call(
+        &mut send,
+        &format!("{JETSKI}/StreamAgentStateUpdates"),
+        b"agent-1",
+    )
+    .await;
+    log.line(format!("StreamAgentStateUpdates: {streamed:?}"));
+    log.check(
+        streamed.messages
+            == vec![
+                b"state:1".to_vec(),
+                b"state:2".to_vec(),
+                b"state:3".to_vec(),
+            ]
+            && streamed.trailer("grpc-status") == "0",
+        "every streamed message and the final status reach the device",
+    );
+    log.check(
+        streamed.frame_times.len() >= 2
+            && streamed
+                .frame_times
+                .last()
+                .zip(streamed.frame_times.first())
+                .is_some_and(|(last, first)| *last - *first >= Duration::from_millis(60)),
+        format!(
+            "the stream is forwarded as it arrives, not held to its end: {:?}",
+            streamed.frame_times
+        ),
+    );
+
+    // A non-zero gRPC status travels in the trailers.
+    let missing = grpc_call(&mut send, &format!("{JETSKI}/GetConversation"), b"c-404").await;
+    log.check(
+        missing.status == 200
+            && missing.trailer("grpc-status") == "5"
+            && missing.trailer("grpc-message") == "conversation not found",
+        format!(
+            "a gRPC error status reaches the device: {:?}",
+            missing.trailers
+        ),
+    );
+
+    // Every call upstream carried the login's access token, never the
+    // placeholder, and kept its gRPC framing headers.
+    let calls = aicode.calls();
+    let issued = sim.issued_tokens();
+    log.check(
+        calls.len() == 3,
+        format!("three calls reached aicode: {calls:?}"),
+    );
+    log.check(
+        calls.iter().all(|call| {
+            call.authorization.strip_prefix("Bearer ").is_some_and(|token| {
+                token == login.access_token || issued.iter().any(|t| t == token)
+            })
+        }),
+        "every aicode call carried the agy login's real access token",
+    );
+    log.check(
+        calls.iter().all(|call| !call.authorization.contains(PLACEHOLDER)),
+        "no aicode call carried the placeholder",
+    );
+    log.check(
+        calls
+            .iter()
+            .all(|call| call.te == "trailers" && call.content_type == "application/grpc"),
+        "te: trailers and the gRPC content type reach the upstream",
+    );
+    log.check(
+        calls
+            .first()
+            .is_some_and(|call| call.messages == vec![b"CLI Project (m4)".to_vec()]),
+        "the request message reaches the upstream intact",
+    );
+
+    // A path the allowlist does not name is refused, and not forwarded.
+    let refused = grpc_call(
+        &mut send,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/GeneratePluginAccessToken",
+        b"plugin",
+    )
+    .await;
+    log.check(
+        refused.status == 403
+            && String::from_utf8_lossy(&refused.body).contains("remote_proxy_path_refused"),
+        format!(
+            "a minting method is refused: {} {}",
+            refused.status,
+            String::from_utf8_lossy(&refused.body)
+        ),
+    );
+    log.check(
+        aicode.calls().len() == 3,
+        "the refused call reached no upstream",
+    );
+
+    // A session on another agent's account is not served the host.
+    let claude = proxy.session_auth_for(&ca_pem, "claude").await;
+    let other = connect_answer(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{AICODE_HOST}:443"),
+        &claude,
+    )
+    .await;
+    log.check(
+        other.status == 403 && error_code(&other) == "remote_proxy_host_not_served_by_account",
+        format!(
+            "a Claude session is refused aicode: {} {}",
+            other.status,
+            other.body_text()
+        ),
+    );
+    assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+}
+
+/// RLP-AREQ9 and the per-host CA rule (Q26): a CA from before
+/// `aicode.googleapis.com` joined the intercepted set keeps serving agy's
+/// Cloud Code requests, refuses a `CONNECT` to aicode with
+/// `remote_proxy_ca_rotation_required` (so the device's agy sees why), and
+/// serves aicode after `rotate-ca`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ca_from_before_aicode_keeps_serving_cloud_code_and_names_the_rotation() {
+    use llm_api_proxy::remote::ca;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut log =
+        TestLog::new("a_ca_from_before_aicode_keeps_serving_cloud_code_and_names_the_rotation");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let aicode = AicodeSim::start().await;
+    let login = sim.new_login(Style::Google);
+    let setup = aicode_setup(
+        work.path(),
+        &sim,
+        &aicode,
+        with_fake_client(login.agy_stored_token()),
+    )
+    .await;
+    // The CA as a proxy generated it before RLP-AREQ9: every current host
+    // but aicode.
+    let public: ca::PublicName = PUBLIC_NAME.parse().expect("public name");
+    let mut constraints = ca::name_constraints_for(std::slice::from_ref(&public));
+    constraints.permitted_dns.retain(|host| host != AICODE_HOST);
+    let generated = ca::generate_with_constraints("pre-areq9-remote-proxy-ca", &constraints, 3650)
+        .expect("generate CA");
+    let inspected = ca::inspect(&generated.cert_pem).expect("inspect CA");
+    let metadata = llm_api_proxy::remote::CaMetadata {
+        sha256: inspected.sha256.clone(),
+        not_after: inspected.not_after,
+        rotated_at: chrono::Utc::now() - chrono::Duration::days(1),
+        name_constraints: inspected.name_constraints.expect("constraints").constraints,
+    };
+    std::fs::create_dir_all(&setup.state_dir).expect("state dir");
+    #[cfg(unix)]
+    std::fs::set_permissions(&setup.state_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod");
+    let key = setup.state_dir.join("ca-key.pem");
+    std::fs::write(&key, &generated.key_pem).expect("key");
+    #[cfg(unix)]
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+    std::fs::write(setup.state_dir.join("ca.pem"), &generated.cert_pem).expect("cert");
+    std::fs::write(
+        setup.state_dir.join("ca.json"),
+        serde_json::to_vec_pretty(&metadata).expect("metadata"),
+    )
+    .expect("metadata");
+
+    let proxy = setup.start(&mut log, "pre-areq9").await;
+    log.check(
+        proxy.ca_sha256 == inspected.sha256,
+        "the proxy starts on the pre-RLP-AREQ9 CA",
+    );
+    let ca_pem = setup.ca_pem();
+    let mut device = Device::new();
+    let opened = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;
+    log.check(
+        opened.status == 201,
+        format!(
+            "an ordinary agy launch is served under the old CA: {}",
+            opened.body_text()
+        ),
+    );
+    let auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let cloud_code = device.cloud_code(&proxy, &ca_pem, &auth).await;
+    log.check(
+        cloud_code.status == 200,
+        format!(
+            "Cloud Code is served under the old CA: {}",
+            cloud_code.status
+        ),
+    );
+    let refused = connect_answer(proxy.addr(), &ca_pem, &format!("{AICODE_HOST}:443"), &auth).await;
+    log.check(
+        refused.status == 502
+            && error_code(&refused) == "remote_proxy_ca_rotation_required"
+            && refused.body_text().contains(AICODE_HOST)
+            && refused.body_text().contains("rotate-ca"),
+        format!(
+            "aicode under the old CA names the rotation: {} {}",
+            refused.status,
+            refused.body_text()
+        ),
+    );
+    log.check(aicode.calls().is_empty(), "nothing reached aicode");
+
+    setup.rotate_ca(&mut log);
+    let ca_pem = setup.ca_pem();
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    let served = loop {
+        let opened = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;
+        let auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+        let (status, _, _) = connect_tunnel(
+            proxy.addr(),
+            &ca_pem,
+            &format!("{AICODE_HOST}:443"),
+            Some(&auth),
+        )
+        .await;
+        if status == 200 || tokio::time::Instant::now() >= deadline {
+            break status;
+        }
+        sleep(Duration::from_millis(200)).await;
+    };
+    log.check(
+        served == 200,
+        format!("after rotate-ca aicode is routed: {served}"),
+    );
+}
+
+/// An HTTP/2 connection to `aicode.googleapis.com` through a `CONNECT` on
+/// the listener itself (no relay), under the capture session `auth`.
+async fn aicode_h2_direct(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+) -> h2::client::SendRequest<bytes::Bytes> {
+    let (status, head, tunnel) = connect_tunnel(
+        proxy.addr(),
+        ca_pem,
+        &format!("{AICODE_HOST}:443"),
+        Some(auth),
+    )
+    .await;
+    let tunnel = tunnel.unwrap_or_else(|| panic!("aicode CONNECT refused: {status} {head:?}"));
+    let tls = TlsConnector::from(client_config_with_alpn(ca_pem, b"h2"))
+        .connect(
+            ServerName::try_from(AICODE_HOST.to_string()).expect("server name"),
+            tunnel,
+        )
+        .await
+        .expect("TLS inside the aicode tunnel");
+    let (send, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    send
+}
+
+/// RLP-AREQ9, M2: an agy login Google granted no `auth/aicode` scope (one
+/// signed in before agy asked for it) keeps serving Cloud Code, and its
+/// Remote Agents calls are refused `403 remote_proxy_google_login_scope_missing`
+/// with the fix, before anything is forwarded, instead of reaching Google's
+/// refusal (which agy answers by signing its placeholder login out). The
+/// proxy log names the account and the missing scope at the refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agy_login_without_the_aicode_scope_is_refused_aicode_with_the_fix() {
+    let mut log =
+        TestLog::new("an_agy_login_without_the_aicode_scope_is_refused_aicode_with_the_fix");
+    let work = tempfile::tempdir().expect("tempdir");
+    // Lifetime zero: the capture session refreshes, so Google's answer names
+    // the granted scopes.
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(0)).await;
+    sim.set_google_scopes("https://www.googleapis.com/auth/cloud-platform openid");
+    let aicode = AicodeSim::start().await;
+    let login = sim.new_login(Style::Google);
+    let setup = aicode_setup(
+        work.path(),
+        &sim,
+        &aicode,
+        with_fake_client(login.agy_stored_token()),
+    )
+    .await;
+    let proxy = setup.start(&mut log, "aicode-scope").await;
+    let ca_pem = setup.ca_pem();
+    let mut device = Device::new();
+    let opened = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;
+    log.check(
+        opened.status == 201,
+        format!("the agy login is served: {}", opened.body_text()),
+    );
+    let auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let cloud_code = device.cloud_code(&proxy, &ca_pem, &auth).await;
+    log.check(
+        cloud_code.status == 200,
+        format!("Cloud Code is still served: {}", cloud_code.status),
+    );
+    let mut send = aicode_h2_direct(&proxy, &ca_pem, &auth).await;
+    let refused = grpc_call(
+        &mut send,
+        &format!("{JETSKI}/CreateProject"),
+        b"CLI Project",
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_slice(&refused.body).unwrap_or_default();
+    log.line(format!(
+        "aicode without the scope: {} {body}",
+        refused.status
+    ));
+    log.check(
+        refused.status == 403 && body["error"] == "remote_proxy_google_login_scope_missing",
+        "the Remote Agents call is refused with the scope code",
+    );
+    let message = body["message"].as_str().unwrap_or_default();
+    log.check(
+        message.contains("https://www.googleapis.com/auth/aicode")
+            && message.contains(AGY_ACCOUNT)
+            && message.contains("ah credentials import agy"),
+        format!("the refusal names the scope, the account and the fix: {message}"),
+    );
+    log.check(aicode.calls().is_empty(), "nothing reached aicode");
+    log.check(
+        proxy.output().contains("remote_proxy_google_login_scope_missing"),
+        "the proxy log names the missing scope at the refresh",
+    );
+
+    // Negative control: once Google grants the scope (a new login), the
+    // same call is served.
+    sim.set_google_scopes(GOOGLE_SCOPES);
+    let fresh = sim.new_login(Style::Google);
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::AntiGravity,
+            "agy-rescoped",
+            with_fake_client(fresh.agy_stored_token()),
+        )
+        .await;
+    let opened = device.open_session(&proxy, &ca_pem, "agy", "agy-rescoped").await;
+    log.check(
+        opened.status == 201,
+        format!("the re-imported login is served: {}", opened.body_text()),
+    );
+    let auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let mut send = aicode_h2_direct(&proxy, &ca_pem, &auth).await;
+    let served = grpc_call(
+        &mut send,
+        &format!("{JETSKI}/CreateProject"),
+        b"CLI Project",
+    )
+    .await;
+    log.check(
+        served.status == 200 && served.trailer("grpc-status") == "0",
+        format!(
+            "a login with the scope is served aicode: {} {:?}",
+            served.status, served.trailers
+        ),
+    );
+    assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+}

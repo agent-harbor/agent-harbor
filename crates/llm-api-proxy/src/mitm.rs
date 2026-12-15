@@ -6671,7 +6671,7 @@ fn upstream_request_builder<'a>(
         target_url,
     );
     for (name, value) in headers {
-        if should_forward_request_header(name) {
+        if should_forward_request_header(name) || is_te_trailers(name, value) {
             builder = builder.header(name, value);
         }
     }
@@ -6704,6 +6704,16 @@ pub(crate) fn normalize_host(host: &str) -> String {
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {
     buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+/// `TE: trailers`, the one `TE` value HTTP/2 allows (RFC 9113 §8.2.2,
+/// <https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2>). A gRPC client
+/// sends it to say it accepts trailers, and gRPC servers may refuse a call
+/// without it (<https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md>),
+/// so it is forwarded although `TE` is otherwise hop-by-hop
+/// ([`should_forward_request_header`]).
+pub(crate) fn is_te_trailers(name: &str, value: &str) -> bool {
+    name.eq_ignore_ascii_case("te") && value.trim().eq_ignore_ascii_case("trailers")
 }
 
 pub(crate) fn should_forward_request_header(name: &str) -> bool {
@@ -6959,7 +6969,11 @@ async fn send_h2_upstream_response_stream(
 ) -> Result<StreamedResponse> {
     let mut response_body_bytes = 0_usize;
     let mut response_summary = ResponseSummary::default();
-    let mut upstream_stream = response.bytes_stream();
+    // Frames, not `bytes_stream()`: that drops the body's trailers, and a
+    // gRPC response carries its status (`grpc-status`, `grpc-message`) in
+    // them (RLP-AREQ9; <https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md>).
+    let mut upstream_stream = upstream_body_frames(response);
+    let mut upstream_trailers: Option<http::HeaderMap> = None;
     let mut transform =
         AgentFacingTransform::new(note_stage, rehydrator).with_content_tap(content_tap);
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
@@ -6970,7 +6984,11 @@ async fn send_h2_upstream_response_stream(
     let mut cut = None;
     while let Some(chunk_result) = upstream_stream.next().await {
         let chunk = match chunk_result {
-            Ok(chunk) => chunk,
+            Ok(UpstreamFrame::Data(chunk)) => chunk,
+            Ok(UpstreamFrame::Trailers(trailers)) => {
+                upstream_trailers = Some(trailers);
+                continue;
+            }
             Err(error) if saw_complete_responses_tool_call => {
                 tracing::debug!(
                     %error,
@@ -7074,7 +7092,16 @@ async fn send_h2_upstream_response_stream(
         if let Some(outcome) = outcome {
             emit_rehydration_events(context, session_id, &outcome);
         }
-        if let Err(error) = send_h2_data(send_stream, Bytes::new(), true).await {
+        // The upstream's trailers end the stream when it sent any (a gRPC
+        // response's status); otherwise an empty DATA frame does.
+        let trailers = upstream_trailers.map(forwarded_response_trailers).filter(|t| !t.is_empty());
+        let ended = match trailers {
+            Some(trailers) => {
+                send_stream.send_trailers(trailers).context("send h2 response trailers")
+            }
+            None => send_h2_data(send_stream, Bytes::new(), true).await,
+        };
+        if let Err(error) = ended {
             agent_reset(
                 error,
                 "downstream reset HTTP/2 stream before redundant terminal END_STREAM",
@@ -7088,6 +7115,54 @@ async fn send_h2_upstream_response_stream(
         first_usage_at_ns,
         cut,
     })
+}
+
+/// One frame of an upstream response body: a chunk of its data, or its
+/// trailers (RFC 9110 §6.5, <https://www.rfc-editor.org/rfc/rfc9110#section-6.5>).
+enum UpstreamFrame {
+    Data(Bytes),
+    Trailers(http::HeaderMap),
+}
+
+/// The frames of `response`'s body, decoded as `bytes_stream()` decodes them,
+/// with the trailers kept: reqwest's body yields them as its last frame,
+/// which `bytes_stream()` discards.
+fn upstream_body_frames(
+    response: reqwest::Response,
+) -> impl futures::Stream<Item = reqwest::Result<UpstreamFrame>> + Unpin {
+    use hyper::body::Body as _;
+    let mut body = Box::pin(http::Response::<reqwest::Body>::from(response).into_body());
+    futures::stream::poll_fn(move |cx| {
+        loop {
+            let frame = match std::task::ready!(body.as_mut().poll_frame(cx)) {
+                None => return std::task::Poll::Ready(None),
+                Some(Err(error)) => return std::task::Poll::Ready(Some(Err(error))),
+                Some(Ok(frame)) => frame,
+            };
+            match frame.into_data() {
+                Ok(data) => return std::task::Poll::Ready(Some(Ok(UpstreamFrame::Data(data)))),
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        return std::task::Poll::Ready(Some(Ok(UpstreamFrame::Trailers(trailers))));
+                    }
+                    // Another frame kind carries nothing to forward.
+                }
+            }
+        }
+    })
+}
+
+/// The upstream trailers the agent receives: every field a response header
+/// of the same name would be forwarded under, so connection-specific fields
+/// never reach an HTTP/2 stream (RFC 9113 §8.2.2).
+fn forwarded_response_trailers(trailers: http::HeaderMap) -> http::HeaderMap {
+    let mut forwarded = http::HeaderMap::new();
+    for (name, value) in &trailers {
+        if should_forward_response_header(name.as_str()) {
+            forwarded.append(name.clone(), value.clone());
+        }
+    }
+    forwarded
 }
 
 /// OpenTelemetry (M1): start the LLM span of one inference exchange, and the
@@ -14795,6 +14870,18 @@ data: [DONE]
         assert_eq!(request.target, "/v1/messages");
         assert_eq!(request.host, "api.test.local");
         assert_eq!(request.body, b"Wikipedia");
+    }
+
+    /// RLP-AREQ9: a gRPC client's `te: trailers` reaches the upstream; any
+    /// other `TE` stays hop-by-hop.
+    #[test]
+    fn te_trailers_is_the_one_te_forwarded() {
+        assert!(is_te_trailers("te", "trailers"));
+        assert!(is_te_trailers("TE", " Trailers "));
+        assert!(!is_te_trailers("te", "gzip"));
+        assert!(!is_te_trailers("te", "trailers, deflate"));
+        assert!(!is_te_trailers("trailer", "trailers"));
+        assert!(!should_forward_request_header("te"));
     }
 
     #[test]
