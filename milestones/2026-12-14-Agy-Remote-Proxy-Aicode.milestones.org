@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :last_updated: 2026-12-15
-  :current_milestone: M2 (HTTP/2 gRPC end-to-end verification, OAuth scope diagnostics, and rollout notes)
+  :current_milestone: M3 (bidirectional HTTP/2 gRPC request streaming and agy voice RPCs)
   :manager: @agy-cloud-mgr
   :landing_branch: agents
   :next_steps: M1 and M2 are implemented and verified on arch and land on agents; M3 (bidirectional gRPC for agy's voice RPCs) gets a fresh driver; the remaining operator step is the proxy CA rotation on macbook-2012 and the caSha256 update in dotfiles config/llm-proxy.json (see "Rollout" under M2), then a live agy --remote-agent check.
@@ -31,7 +31,7 @@
 
 ** M1: Host allowlist, CA name constraints, credential injection, and path policy
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -72,7 +72,7 @@
       status: passing
 ** M2: HTTP/2 gRPC end-to-end verification, OAuth scope diagnostics, and rollout notes
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
@@ -108,27 +108,27 @@
     - spec: specs/Remote-LLM-Proxy.md
       sections: RLP-AREQ9
       summary: aicode.googleapis.com is an optional CA host (a pre-RLP-AREQ9 CA refuses it with remote_proxy_ca_rotation_required and keeps serving the rest); gRPC trailers and te trailers are forwarded; bidirectional gRPC (agy's voice RPCs) is part of the requirement, planned in M3.
-      commits: SHA_PLACEHOLDER
+      commits: e8915fab38
       approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
     - spec: specs/LLM-Request-Capture.md
       sections: Remote proxy service (Path allowlist); MITM step 4
       summary: Remote Control's remote-instance methods are allowed on the Cloud Code hosts; aicode.googleapis.com admits JetskiRemoteAgentProxyService/* and the ManagementService and PredictionService reads and inference, refusing credential minting and storing, account-settings writes, DeleteAllUserData and ClaimBankedQuotaReset; HTTP/2 trailers and te trailers are forwarded; gRPC request bodies stream upstream so the voice RPCs are admitted (M3; refused until then).
-      commits: SHA_PLACEHOLDER
+      commits: e8915fab38
       approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
     - spec: specs/Remote-LLM-Proxy-Google-Logins.md
       sections: Scopes; Hosts
       summary: An agy login whose refresh answer lacks auth/aicode is refused on aicode.googleapis.com with 403 remote_proxy_google_login_scope_missing and the fix, keeping its other hosts; aicode.googleapis.com receives the Google token, is relayed for every session and is an optional CA host.
-      commits: SHA_PLACEHOLDER
+      commits: e8915fab38
       approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
     - spec: specs/Remote-LLM-Proxy-Coverage.md
       sections: Agents (agy row)
       summary: The agy row lists aicode.googleapis.com and the Remote Control RPCs as served.
-      commits: SHA_PLACEHOLDER
+      commits: e8915fab38
       approval: editorial
     - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
       sections: Through the Remote LLM Proxy (RLP-AREQ9)
       summary: Describes how agy --remote-agent and Remote Control are served, the CA rotation and scope steps, and voice as planned in M3, replacing the bug report.
-      commits: SHA_PLACEHOLDER
+      commits: e8915fab38
       approval: editorial
 
 *** Implementation Details
