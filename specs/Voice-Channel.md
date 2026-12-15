@@ -1213,7 +1213,7 @@ The hub keeps each surface's latest declaration, and uses it to choose the verdi
 the targets of **Show on…** (WCALL-AREQ9) and to find the surface that carries a companion
 display's audio.
 
-☐ A surface is **online** while at least one page is subscribed to the user's ring stream as it
+✓ A surface is **online** while at least one page is subscribed to the user's ring stream as it
 (`?surface=<id>`). The hub counts those subscriptions as they open and close, so a closed tab is
 offline at once, and a hub restart starts every surface offline until its pages reconnect. The last
 seen time says when a surface last subscribed; it cannot say whether it still is, so it is not used

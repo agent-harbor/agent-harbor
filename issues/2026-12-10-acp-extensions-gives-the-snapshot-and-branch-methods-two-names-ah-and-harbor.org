@@ -67,7 +67,7 @@
 
 * Related
   - [[file:../specs/ACP.extensions.md][ACP.extensions.md]].
-  - [[file:../milestones/ACP.server.status.md][ACP.server.status.md]] (plans the =_ah/workspace/*= and =_ah/tool_pipeline_*= methods).
+  - [[file:../docs/archive/milestone-status/ACP.server.md][ACP.server.status.md]] (plans the =_ah/workspace/*= and =_ah/tool_pipeline_*= methods).
   - =2026-12-10-acp-harness-notifications-are-never-sent-and-the-bridge-could-not-read-them-as-specified.org= (this audit).
 
 * Confirmation

@@ -857,7 +857,7 @@ actual work the agent does in response to LLM instructions.
 - Tool-specific events (mapped to `agentToolUse` internally):
   - `runCmd`: Execute terminal/shell commands. Handled by the **Mock ACP Server** as ACP client terminal methods (`terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`). Fields: `cmd` (command string; `command` is accepted as an alias, and a `runCmd` with neither is refused rather than run as an empty shell),
     `cwd` (optional working directory), `timeout` (optional milliseconds),
-    `description` (optional description), `run_in_background` (optional boolean). In passthrough mode (see `milestones/ACP.server.status.md`), the Mock ACP Server instructs the client to run a `show-sandbox-execution` command instead of executing directly, so the client’s sandbox/recorder performs the command while streaming output back via ACP terminal notifications.
+    `description` (optional description), `run_in_background` (optional boolean). In passthrough mode (see `docs/archive/milestone-status/ACP.server.md`), the Mock ACP Server instructs the client to run a `show-sandbox-execution` command instead of executing directly, so the client’s sandbox/recorder performs the command while streaming output back via ACP terminal notifications.
   - `grep`: Search for patterns in files. Fields: `pattern`, `path`, `glob`
     (optional glob pattern), `output_mode` (optional:
     content/files_with_matches/count), `-B` (optional before context), `-A`
@@ -1996,7 +1996,7 @@ fleet:
   **Mock ACP Server (ACP client test mode):**
 
 - Translates scenario events into ACP messages sent to the client under test.
-- For `runCmd` tool events, issues ACP terminal method calls so the client executes the command in its sandbox. In passthrough mode (see `milestones/ACP.server.status.md`), it asks the client to invoke a `show-sandbox-execution` command so the client’s sandbox/recorder performs the command and streams output back via ACP terminal notifications.
+- For `runCmd` tool events, issues ACP terminal method calls so the client executes the command in its sandbox. In passthrough mode (see `docs/archive/milestone-status/ACP.server.md`), it asks the client to invoke a `show-sandbox-execution` command so the client’s sandbox/recorder performs the command and streams output back via ACP terminal notifications.
 - Handles `agentPermissionRequest` by sending `session/request_permission` and returning the scripted user decision.
 - Handles `agentFileReads` by issuing ACP filesystem client calls (potentially multiple calls depending on tool profile).
 - Uses `sessionStart.sessionId` and `expectedPromptResponse` to craft the `session/new` (or `session/load`) response and validate the first prompt turn after the boundary.

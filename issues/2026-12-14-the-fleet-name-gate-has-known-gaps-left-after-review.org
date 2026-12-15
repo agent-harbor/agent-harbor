@@ -1,0 +1,47 @@
+#+TITLE: The fleet-name gate has known gaps left after its review
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-14
+  :found_by: fleet-review-2, reviewing release-fleet-hostname-gate (0caf750a58ab9, landed in agents at df025a55e6d7); private record landing/reviews/review-release-fleet-hostname-gate.md on m1-mini
+  :area: scripts/check-release-fleet-names.py; scripts/release-fleet-names-unreadable-allowed.txt; .github/workflows/release.yml, publish-release.yml, ci.yml
+  :severity: low: each is a way a fleet host name could still be published, or the gate could be slowed, outside what the review blocked on
+  :END:
+
+* Observed
+
+  The gate of
+  issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org
+  was approved with these gaps, each optional for that landing:
+
+  1. The allowlist of unreadable files
+     (=scripts/release-fleet-names-unreadable-allowed.txt=) matches a
+     file's base name anywhere: a file named =resources.pak= placed
+     anywhere in any artifact passes unread, not only Chromium's own
+     bundle beside the Electron binary.
+  2. Names are matched as single-byte text only. A name stored as UTF-16
+     (Windows resources, some Electron and .NET strings) is not found.
+  3. =republish_tag= republishes a tag's files without the gate (the gate
+     job is skipped). A tag published before the gate existed (0.6.17 and
+     earlier) would be pushed to the public channels again unscanned.
+  4. CI's =build-linux-packages= job now also scans the .deb and .rpm
+     packages it builds, and may run close to its 150-minute limit on a
+     loaded runner.
+  5. =issues/2026-12-13-public-channels-outside-the-release-publish-without-a-fleet-name-scan.org=
+     does not list the install-script previews, nor four more publishing
+     workflows the review found.
+
+* Expected
+
+  1. Each allowlist entry names the location its file may have (the
+     Electron resource directory, the MSI's cabinet), and a file of that
+     name elsewhere fails.
+  2. The checker also matches UTF-16LE and UTF-16BE spellings of each
+     name, with a test planting one in a real Windows resource.
+  3. A republish scans the files it republishes, as =publish-release.yml=
+     does, or is refused for a tag that predates the gate.
+  4. The package job's duration is measured with the scan and its limit
+     set from that measurement, or the scan moves to its own job.
+  5. The public-channels issue lists every workflow that publishes
+     outside the organisation, the install-script previews included.

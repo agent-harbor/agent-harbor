@@ -176,11 +176,13 @@ read-write):
 | Host path                            | Guest mount name | Mode | Why                                                                                                                               |
 | ------------------------------------ | ---------------- | ---- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `~/.config/agent-harbor`             | `ah-config`      | rw   | AH credentials store + accounts.toml (per Credentials-Management). RW so `last_used`/`status` updates from VM activity flow back. |
-| `~/.config/agent-harbor/agent-homes` | `agent-homes`    | rw   | Pre-existing AH-managed per-agent homes ([Credentials-Management M5](../milestones/Credentials-Management.status.md)).            |
+| `~/.config/agent-harbor/agent-homes` | `agent-homes`    | rw   | Pre-existing AH-managed per-agent homes ([Credentials-Management M5][credentials-m5]).                                            |
 | `~/.codex`                           | `codex-home`     | rw   | Codex CLI per-user state; tokens refresh requires write.                                                                          |
 | `~/.claude`                          | `claude-home`    | rw   | Claude Code per-user state; OAuth tokens refresh.                                                                                 |
 | `~/.config/gemini-cli`               | `gemini-config`  | rw   | Google OAuth tokens refresh.                                                                                                      |
 | `~/.config/github-copilot`           | `copilot-config` | ro   | hosts.json — read-only; refresh handled via separate device-code flow.                                                            |
+
+[credentials-m5]: ../docs/archive/milestone-status/Credentials-Management.md
 
 The mount paths inside the VM are orchestrator-specific (Tart:
 `/Volumes/My Shared Files/<name>`; libvirt: `/mnt/<name>`;
@@ -336,7 +338,7 @@ host-daemon model. The user-facing flags don't change.
 
 - [Auto-Daemonization.md](Auto-Daemonization.md) — the per-user daemon
   lifecycle and AHR streaming protocol this spec builds on.
-- [Credentials-Management.status.md](../milestones/Credentials-Management.status.md)
+- [Credentials-Management.status.md](../docs/archive/milestone-status/Credentials-Management.md)
   — host-side credential store + per-agent native homes that the
   mount manifest exposes to the VM.
 - [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — the recording-event

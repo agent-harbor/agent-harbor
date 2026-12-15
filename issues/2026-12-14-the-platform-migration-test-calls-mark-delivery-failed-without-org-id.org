@@ -1,0 +1,48 @@
+#+TITLE: The platform migration test calls mark_delivery_failed without org_id, so migration_pg no longer compiles
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-14
+  :observed_in: agent-harbor @ origin/agents 7acb241fdb with platform at its pin 863cec96bb (unchanged on platform origin/agents 1a0598b)
+  :area: =platform/crates/ah-migrate-hosted/tests/migration_pg.rs= (about line 580), =crates/ah-bot-manager/src/bindings.rs= (=ChatBindingStore::mark_delivery_failed=)
+  :spec: =specs/State-Persistence.md= ("Hosted forced-RLS / security-scoped-tables coverage"; =migration_pg= is the platform suite that checks it on every tenant table)
+  :END:
+
+* Observed
+
+  =068801b40e= ("fix(ah-rest-server): authenticate inbound email before it
+  acts") gave =ChatBindingStore::mark_delivery_failed= a third parameter,
+  =org_id=, so that the update runs in a tenant transaction. The platform
+  test that exercises the current =ChatBindingStore= still calls it with
+  two arguments:
+
+  #+begin_src rust
+  store
+      .mark_delivery_failed("email", &platform_user)
+  #+end_src
+
+  so =cargo nextest run --manifest-path platform/Cargo.toml -p
+  ah-migrate-hosted --test migration_pg= stops at compile time:
+
+  #+begin_example
+  error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+     --> crates/ah-migrate-hosted/tests/migration_pg.rs:580:10
+  #+end_example
+
+  Every test in =migration_pg= is lost with it, including each table's
+  forced-tenant-isolation check. Found by the FBAL-M4 batch 3 post-merge
+  run (=fbal-feed= evidence =m4c-postmerge.log=, 2026-12-14).
+
+* Expected
+
+  =migration_pg= builds and runs against the agent-harbor tree that pins
+  it: the platform test passes the binding's =org_id= (the =org_id= it
+  created the binding under) to =mark_delivery_failed=.
+
+* Fix
+
+  Platform-side, one line: pass =&org_id= (the test's
+  =current-binding-org-…= org) as the third argument at
+  =migration_pg.rs:580=, then land on platform =agents= and move the
+  pin.

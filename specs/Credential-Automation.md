@@ -16,7 +16,7 @@ sessions by syncing **soft credentials**, and — to the degree the developer au
 credential renewal using optional **hard credentials** or interactive escalation.
 
 This document is the root specification for the credential-automation suite and holds its
-authoritative requirements (`CRED-AREQ1`–`CRED-AREQ13`), routing to the detail specifications:
+authoritative requirements (`CRED-AREQ1`–`CRED-AREQ14`), routing to the detail specifications:
 
 - [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md): minting and capturing soft
   credentials, the registry ⇄ vault bridge, blind-relay synchronization, and the least-privilege
@@ -47,11 +47,13 @@ authoritative requirements (`CRED-AREQ1`–`CRED-AREQ13`), routing to the detail
 | Per-executor refresh urgency, local REST API, WebUI and TUI screens      | ⚠     | [`refresh.rs`](../crates/ah-credentials/src/refresh.rs), [`handlers/credentials.rs`](../crates/ah-rest-server/src/handlers/credentials.rs), `CredentialsManager.tsx`, `ah-tui`. The daemon lists the real registry read-only ([`registry_credentials_provider.rs`](../crates/ah-rest-server/src/registry_credentials_provider.rs), Account-Limits-Dashboard AL7); Refresh-now, Verify, 2FA, browser-session and reset over the real vault are M12's deferred file-vault-backed provider. Since AL7 the reads (`GET`, `HEAD`) of `/api/v1/credentials` are SDS5 data endpoints of the `account-limits` source ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)); its other methods keep the M12 owner model                |
 | Interactive login escalation (`LocalDesktop`, wayvnc → noVNC)            | ⚠     | Substrate and per-request compositor in [`handlers/login.rs`](../crates/ah-rest-server/src/handlers/login.rs) (M18, M19); full non-hermetic e2e pending (M6)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Vault passphrase: no-echo prompts, `passphrase change`, service stores   | ⚠     | CRED-AREQ11 implemented: every secret prompt goes through [`ah-secret-prompt`](../crates/ah-secret-prompt/src/lib.rs) (VP1). CRED-AREQ12 implemented: `ah credentials passphrase change` ([`passphrase_change.rs`](../crates/ah-cli/src/credentials/passphrase_change.rs)), the staged change, journal and recovery in [`ah-vault`](../crates/ah-vault/src/passphrase_change.rs), the `.enc` re-encryption in [`ah-credentials`](../crates/ah-credentials/src/passphrase_change.rs) (VP2). CRED-AREQ13, [§ The Vault Passphrase on a Device](#the-vault-passphrase-on-a-device): planned in [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org) (the proxy's passphrase is infra's, VP4) |
+| Muse Code credentials: `add` / `import muse`, sealing, launch projection | ⚠     | CRED-AREQ14: [`muse_login.rs`](../crates/ah-credentials/src/muse_login.rs), [`credentials/muse.rs`](../crates/ah-cli/src/credentials/muse.rs), projection in [`agent/start.rs`](../crates/ah-cli/src/agent/start.rs) (SAC-M15 of [`milestones/2026-12-04-Shared-Agent-Configuration.milestones.org`](../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org)). The Meta-account login keeps one holder until the mint-revocation measurement of [§ Muse Code](#muse-code-an-api-key-and-a-meta-account-login); the operator's own import is outstanding                                                                                                                                                                                                        |
 
 ## Authoritative Requirements
 
 Stated and confirmed by the developer on 2026-10-15, except where a requirement gives its own
-date: CRED-AREQ11–CRED-AREQ13 record the operator's decisions of 2026-11-25, quoted in each.
+date: CRED-AREQ11–CRED-AREQ13 record the operator's decisions of 2026-11-25, and CRED-AREQ14 the
+operator's decision of 2026-12-11, quoted in each.
 
 ### CRED-AREQ1: Fleet-wide visibility of credentials, sessions, and factors
 
@@ -332,6 +334,41 @@ passphrase, the vault stays locked and `mint --from-stdin` reports that nothing 
 [§ Stores run by a service account](#stores-run-by-a-service-account),
 [Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device).
 
+### CRED-AREQ14: A Muse login imported once starts Muse on every host
+
+Stated by the operator on 2026-12-11, when asked whether a Muse Code run could use their Muse
+login: "Aren't my muse credentials already imported in the agent harbor vault? Someone should
+work towards importing them properly, so I can start muse on every host". They were not: `ah
+credentials` had no Muse provider
+(`issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org`).
+
+A Muse Code credential that the operator imports or adds once, on one host, lets `ah muse` start
+logged in on every fleet host. The credential is never printed, and it is stored nowhere but the
+account registry, the vault and the launch home of the session. The operator's own Muse login is
+an import source only: the import reads its file and changes nothing in it, and no launch reads,
+copies or refreshes it. Muse holds one of two credentials
+([§ Muse Code: an API key and a Meta-account login](#muse-code-an-api-key-and-a-meta-account-login)):
+
+- a **Meta API key** is a static key: it is sealed for every device of the vault, so `ah muse`
+  starts with it on every host that pulled the vault;
+- a **Meta-account login** has a **single holder** until it is measured that a key mint on one
+  host does not revoke the key another host minted. Until then it stays on the device that
+  imported it. No handover moves it to another host that launches Muse: the existing handover
+  moves a login only to the remote LLM proxy host, which does not serve Muse. When the
+  measurement shows no revocation, the login becomes reusable: one row of the provider table
+  (`RefreshTokenSemantics::of`) and the section below change, and the login is synced to every
+  device like the key.
+
+Rationale: the operator should not have to sign in to Muse on every host, and a login that two
+hosts share must not log either of them out. Observed: a synthetic Muse `auth.json` in a
+temporary `HOME` is imported, sealed and listed under Muse Accounts, and its file is unchanged; a
+Meta API key read from stdin is sealed and pushed; a second device that pulled it projects it
+into `ah muse`'s launch home, where the installed `muse` reports it logged in
+(`muse usage --json`, offline); an imported Meta-account login is projected on its device and
+reported logged in against a local stand-in for Meta's key mint, while a second device's pull does
+not receive it. The login half of "every host" waits on the measurement above; until then it is
+met with an API key.
+
 ## The Soft and Hard Credential Model
 
 Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ4, CRED-AREQ6, CRED-AREQ9.
@@ -368,13 +405,13 @@ Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6.
 Whether a credential is synced across executors by default, synced on explicit handoff, or refused
 depends on its `CredentialKind` and portability:
 
-| Credential / Factor Kind                             | Tier | Examples                                                                                                  | Multi-executor & sync strategy                                                                                                                                                                                                                          |
-| ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI) | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                                           |
-| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                 | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)).             |
-| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                       | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                                           |
-| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`                               | **Per-executor lineage; handover to the LLM proxy host only (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection) and never sealed for every device, whether minted, added or imported (Remote-LLM-Proxy Q59). |
-| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                                        |
+| Credential / Factor Kind                             | Tier | Examples                                                                                                                                           | Multi-executor & sync strategy                                                                                                                                                                                                                          |
+| ---------------------------------------------------- | ---- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI), Muse's Meta API key                     | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                                           |
+| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                                                          | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)).             |
+| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                                                                | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                                           |
+| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`, Muse's Meta-account login (single holder until measured, CRED-AREQ14) | **Per-executor lineage; handover to the LLM proxy host only (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection) and never sealed for every device, whether minted, added or imported (Remote-LLM-Proxy Q59). |
+| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                                                         | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                                        |
 
 **Subscription-backed long-lived issued tokens (`LongLivedIssuedToken`) are the preferred soft
 credential wherever a provider offers one.** For a Claude subscription account
@@ -413,6 +450,11 @@ rotates the refresh token is a documented property of the provider, recorded in 
   (`grok login`), goose, Cline and every other provider — rotating** (documented, or not ruled
   out) ([Credential-Automation-Discovery.md](Credential-Automation-Discovery.md) D1). A provider
   absent from the table is treated as rotating.
+- **Meta (Muse Code's Meta-account login) — single holder until measured** (CRED-AREQ14).
+  Muse never presents the refresh token, so no refresh lineage diverges, but each holder mints a
+  key of its own from the shared access token, and whether a mint revokes the other holders' keys
+  is not measured. A Meta API key has no refresh token and is a static key. See
+  [§ Muse Code: an API key and a Meta-account login](#muse-code-an-api-key-and-a-meta-account-login).
 
 **For providers with rotating OAuth tokens (`RotatingToken`, e.g., consumer Codex, Claude Code's
 interactive login or `grok login`):**
@@ -435,6 +477,69 @@ interactive login or `grok login`):**
   registration. For a held login the proxy host is the one executor of the lineage, so this
   satisfies CRED-AREQ6 across the fleet rather than per executor
   ([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)).
+
+### Muse Code: an API key and a Meta-account login
+
+Serves: CRED-AREQ14, CRED-AREQ6.
+
+Measured against Muse Code 1.4.15 on 2026-12-11, in session-private homes with dummy values and
+no network (`unshare -rn`), with local stand-ins for Meta's endpoints
+([3rd-Party-Agents/Muse.md § Credentials](3rd-Party-Agents/Muse.md#credentials) has the
+evidence). Muse's file credential backend (`TBH_CREDENTIAL_BACKEND=file`) keeps one document,
+`${XDG_CONFIG_HOME:-$HOME/.config}/muse/auth.json`, mode `0600`:
+`{"schema_version": 1, "providers": {"meta": <entry>}}`. The entry is one of two credentials:
+
+| Credential         | Entry                                                                                                                                                   | Kind                                    | Sync                                                                                   |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | -------------------------------------------------------------------------------------- |
+| Meta API key       | `{"api_key": …}` (`muse auth set --api-key-stdin`)                                                                                                      | `StaticKey`                             | Sealed for every device; reusable                                                      |
+| Meta-account login | `{"mechanism": "oauth", "obtained_via": …, "access_token", "refresh_token", "expires_at", "api_key" (minted), "api_base_url", "user_*", "subs_active"}` | `RotatingToken` (single holder) for now | Stays on the device that imported it; never sealed for every device, never handed over |
+
+How the login works, and why it has one holder for now:
+
+- `muse login` is an OIDC device grant (`/oidc/device/authorization`, `/oidc/device/token`, base
+  `TBH_AUTH_BASE_URL`), followed by a **key mint**: `POST <mint>/muse-code/key` with
+  `Authorization: Bearer <access_token>` (base `TBH_MINT_BASE_URL`, default
+  `https://api.meta.ai`). Muse stores the minted `api_key` and `api_base_url` in the entry and
+  calls the models with that key.
+- Muse 1.4.15 **never presents the refresh token**: with the access token's `expires_at` long
+  past it goes straight to the mint with the old access token, and when the mint answers 401 it
+  asks for a new login. Copying the login therefore creates no diverging refresh lineage on
+  Muse's side.
+- Each holder mints **its own key** from the shared access token. Whether a mint on host B
+  revokes the key host A minted (one key per account), and how long the access token and a
+  minted key live, are **not measured**: that needs a real login.
+- Muse recognises a login only with both `mechanism: "oauth"` and `obtained_via`; a refresh
+  token is optional. Agent Harbor classifies the entry by that shape, not by the refresh token:
+  a login without one is still a login.
+
+**The measurement that flips the login to reusable.** With the operator's login imported on host
+A (`ah credentials import muse`), and `ah muse` started there once (it mints A's key), sign in
+on host B with a second login of the same Meta account (`muse login` in a session-private home
+with `TBH_CREDENTIAL_BACKEND=file`), which mints B's key; then on A run `muse usage --json` in
+the launch home (or start `ah muse` and send one turn). If A still answers logged in (`reason`
+not `credential_rejected`, no "your saved login is no longer valid"), a mint does not revoke
+other holders' keys: Meta moves to the reusable arm of `RefreshTokenSemantics::of`, this
+section's table row changes to "Sealed for every device; reusable", and the login is synced to
+every device. If A is logged out, the login keeps one holder, and "every host" is reached with a
+Meta API key, or with a login on each host.
+
+**Projection.** `ah muse` and `ah agent start --agent muse` write the stored entry into the launch
+home as Muse's own document, `<launch home>/.config/muse/auth.json`, mode `0600`, and launch Muse
+with `TBH_CREDENTIAL_BACKEND=file` and `XDG_CONFIG_HOME=<launch home>/.config`; an inherited
+`META_API_KEY`, which Muse prefers to any stored credential, is blanked (Muse treats an empty one
+as unset) unless the launch itself configures a key. Both credentials use the file, so the key
+never enters the environment Muse's tools inherit (Muse.md Q12). After a mint Muse rewrites the
+file; the next projection re-imports the rewritten login into the account by the managed-home
+freshness rules ([Credentials-Management.md](Credentials-Management.md) § AH-Managed Agent
+Homes), so the minted key is kept. A launch never reads the operator's own Muse login.
+
+**Import.** `ah credentials import muse` reads the file backend's `auth.json`, or the file
+`--secret-file` names, refuses any `schema_version` but 1 and any entry of another shape, and
+never writes the source. Muse's Keychain item (macOS default) and Secret Service item (Linux
+without the file backend) are not read: their names are unknown (Muse.md Q5). The refusal names
+the command that signs in once more into a file of its own and imports it
+([Credentials-Management.md](Credentials-Management.md) § `ah credentials import`).
+`ah credentials mint --provider muse` is refused with the same pointers.
 
 ## Per-Executor Lineage and the Profile Model
 

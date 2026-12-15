@@ -207,6 +207,48 @@ pub async fn enforce_manager_consent(
     ))
 }
 
+/// Enforce the consent a Manager caller needs to answer, or claim, a feedback
+/// request of task `task_id` that names no session (an `async_feedback` item
+/// `feedback:<requestId>`; q7, approved 2026-12-10, `specs/REST-Service/API.md`
+/// § A Manager session's own claim). No session consents for it: the default
+/// auto-answer set of the user who created the task does
+/// ([`task_creator_allows_feedback`]). The token must still name a Manager
+/// session of `tenant`, as for any Manager act ([`enforce_manager_consent`]).
+/// `Ok` for a caller that is not a Manager.
+pub async fn enforce_default_set_consent(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: Option<&ManagerCaller>,
+    task_id: &str,
+) -> ServerResult<()> {
+    let Some(claimed) = caller.and_then(|caller| caller.0.as_deref()) else {
+        return Ok(());
+    };
+    let refuse = |why: String| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "manager_consent_refused",
+            manager_session = %claimed,
+            target_task = %task_id,
+            reason = %why,
+            "refused a Manager's act on a request that names no session"
+        );
+        Err(ServerError::Forbidden(why))
+    };
+    if let Err(why) = verify_manager_session(state, tenant, claimed).await? {
+        return refuse(why);
+    }
+    if task_creator_allows_feedback(state, tenant, task_id).await? {
+        return Ok(());
+    }
+    refuse(format!(
+        "this feedback request of task {task_id} names no session, and the default auto-answer \
+         set of the task's creator (manager_default_auto_answer) does not give the Manager its \
+         consent: it holds neither {} nor `all`",
+        ActKind::AnswerFeedback.category(),
+    ))
+}
+
 /// Whether `claimed`, the Manager session a validated credential names, is a
 /// Manager session of this server (its execution contract's caller kind is
 /// `manager`) in `tenant`: `Ok(Err(why))` when it is not, which every Manager
@@ -1049,6 +1091,34 @@ pub async fn redact_manager_response(
 /// ordinary handler behind [`enforce_manager_consent`]. They wrap the ordinary
 /// handlers instead of changing them, so those keep their signatures for their
 /// direct callers; the router mounts these.
+/// Whether the user who created `task_id` lets a Manager answer that task's
+/// feedback requests that name no session: their default auto-answer set
+/// (`manager_default_auto_answer`, or its default when unset) names
+/// `feedback` or `all` (q7, approved 2026-12-10; `specs/REST-Service/API.md`
+/// § A Manager session's own claim and § User Preferences). A task with no
+/// recorded creator reads the deployment owner's document.
+pub async fn task_creator_allows_feedback(
+    state: &AppState,
+    tenant: &TenantContext,
+    task_id: &str,
+) -> ServerResult<bool> {
+    let task = ah_local_db::TaskStore::for_database(state.db.as_ref(), tenant)
+        .get(&ah_local_db::TaskId(task_id.to_string()))
+        .await
+        .map_err(|error| ServerError::Internal(format!("read task {task_id}: {error}")))?;
+    let Some(task) = task else {
+        return Ok(false);
+    };
+    let preferences = crate::handlers::user::read_preferences_of(
+        &state.config,
+        tenant,
+        task.created_by_user_id.as_deref(),
+    )?;
+    Ok(crate::handlers::user::default_set_allows_feedback(
+        &preferences,
+    ))
+}
+
 pub mod guarded {
     use axum::{
         Extension, Json,
@@ -1062,7 +1132,6 @@ pub mod guarded {
 
     use super::{ActKind, ManagerCaller, enforce_manager_consent, manager_feedback_session};
     use crate::ServerResult;
-    use crate::error::ServerError;
     use crate::handlers::{feedback, running_agent, session_question_answer, sessions};
     use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
     use crate::state::AppState;
@@ -1345,10 +1414,10 @@ pub mod guarded {
         sent(&state, &headers, caller, &session_id, send).await
     }
 
-    /// `POST /api/v1/tasks/{id}/feedback/{fid}/respond`:
-    /// [`ActKind::AnswerQuestion`] on the session the request names; a request
-    /// that names none has no session to consent, so a Manager caller is
-    /// refused.
+    /// `POST /api/v1/tasks/{id}/feedback/{fid}/respond`: the act
+    /// [`answer_act`] names, on the session the request names; a request that
+    /// names none is opted in by its task creator's default auto-answer set
+    /// instead ([`enforce_default_set_consent`], q7).
     #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn respond_to_feedback(
         Extension(tenant_ctx): Extension<TenantContext>,
@@ -1381,13 +1450,11 @@ pub mod guarded {
                         enforce_manager_consent(&state, &tenant_ctx, caller, session_id, act)
                             .await?;
                     }
+                    // A request with no session is opted in by the default
+                    // auto-answer set of the user who created its task (q7).
                     None => {
-                        return Err(ServerError::Forbidden(
-                            "this feedback request names no session, so no session has given \
-                             the Manager its consent to answer it (a session without an \
-                             auto-answer block takes no Manager act)"
-                                .to_string(),
-                        ));
+                        super::enforce_default_set_consent(&state, &tenant_ctx, caller, &task_id)
+                            .await?;
                     }
                 }
             }
