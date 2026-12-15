@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+<!-- cspell:words webdriveragentmac XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
 
 ## Computer Use Automation
 
@@ -817,6 +817,36 @@ Appium is session-scoped, supervised by a host-level session manager:
 - On macOS and Windows, the session manager ensures Appium targets the correct user session.
 - The session manager handles crash recovery: if Appium dies, it is restarted and re-bound to the same session without changing `sessionId`.
 - This architecture is established as shared infrastructure before platform feature work, not discovered mid-track.
+
+##### macOS: WebDriverAgentMac endpoint (SEC-828)
+
+On macOS the pinned Appium Mac2 driver builds and starts WebDriverAgentMac, an
+HTTP server on a loopback port (`appium:systemPort`, default 10100), from the
+sources vendored in the Nix `appium` package. Agent Harbor patches those sources
+(`nix/patches/webdriveragentmac-sec828-origin-host.patch`, tied to the pinned
+driver version; the Nix build fails if it does not apply):
+
+- The shipped WebDriverAgentMac sends no CORS (`Access-Control-*`) response
+  headers. (SEC-828)
+- It answers `403 Forbidden` and closes the connection, before reading any
+  request body or running any route, for every request that carries an
+  `Origin` header, carries `Sec-Fetch-Site: cross-site` or `same-site`, has no
+  `Host` header, or has a `Host` other than `127.0.0.1:<port>` or
+  `localhost:<port>` (host part case-insensitive, `<port>` the port it is bound
+  to). A request with more than one `Host` header is answered `400 Bad
+Request`. The Mac2 driver's own requests (`Host: 127.0.0.1:<port>`, no
+  `Origin`, no `Sec-Fetch-Site`) are unaffected. (SEC-828)
+- This applies only to the WebDriverAgentMac that Agent Harbor builds from its
+  packaged Mac2 driver. Another Appium or driver found on `PATH`, or a
+  WebDriverAgentMac still running from before an upgrade, is not covered until
+  it is restarted from the packaged driver. (SEC-828)
+- ☐ Target: an Agent Harbor-owned loopback proxy that requires a per-session
+  secret is placed in front of both the Appium server and WebDriverAgentMac,
+  and only that proxy reaches either of them. (SEC-828)
+
+Verified by `tests/computer-use/smoke_mac2_wda_sec828_patch_applies_to_pinned_sources.sh`
+(`just computer-use-mac2-wda-sec828-patch`, runs on Linux) and, on macOS, by
+`crates/ah-cli/tests/desktop_macos_wda_sec828_origin_host.rs` (ignored by default).
 
 ### Isolated Agent Desktop Sessions
 

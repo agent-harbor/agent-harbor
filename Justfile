@@ -10182,6 +10182,10 @@ computer-use-wpf-fixture-build:
 computer-use-macos-appium-mac2:
     tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh
 
+# Smoke test (SEC-828, runs on Linux): the WebDriverAgentMac Origin/Host patch applies to the pinned Mac2 driver sources
+computer-use-mac2-wda-sec828-patch:
+    tests/computer-use/smoke_mac2_wda_sec828_patch_applies_to_pinned_sources.sh
+
 # Smoke test: verify Xcode tooling works in the dev shell while cargo keeps the Nix-pinned SDK
 computer-use-macos-xcode-toolchain:
     tests/computer-use/smoke_macos_xcode_toolchain_and_nix_sdk_coexist.sh
