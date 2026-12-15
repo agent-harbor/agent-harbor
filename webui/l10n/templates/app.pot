@@ -120,7 +120,7 @@ msgstr ""
 msgid "Dashboard"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:154
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:159
 msgid "Trend"
 msgstr ""
 
@@ -251,7 +251,7 @@ msgid "Model A"
 msgstr ""
 
 #. The Elo rating of a model, a chess-style skill score.
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:149
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:154
 msgid "ELO"
 msgstr ""
 
@@ -807,7 +807,7 @@ msgid "no bottleneck: balanced"
 msgstr ""
 
 #. The time range the rankings cover.
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:112
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:117
 msgid "Period"
 msgstr ""
 
@@ -1187,7 +1187,7 @@ msgstr ""
 msgid "ui: {$p}"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:118
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:123
 msgid "Last 30 days"
 msgstr ""
 
@@ -1554,7 +1554,7 @@ msgstr ""
 msgid "Fleet CPU view"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:130
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:135
 msgid "No battles yet"
 msgstr ""
 
@@ -2625,7 +2625,7 @@ msgstr ""
 msgid "Reload catalog"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:117
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:122
 msgid "All time"
 msgstr ""
 
@@ -2813,7 +2813,7 @@ msgstr ""
 msgid "{$rate} tok/s · {$detail}"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:135
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:140
 msgid "Start a battle"
 msgstr ""
 
@@ -3137,7 +3137,7 @@ msgstr ""
 msgid "Select a request category to highlight who is asked, in order."
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:152
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:157
 msgid "Battles"
 msgstr ""
 
@@ -3325,7 +3325,7 @@ msgstr ""
 msgid "Bottleneck: {$bottleneck} since {$when}"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:132
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:137
 msgid "Rankings appear once arena battles have been voted on."
 msgstr ""
 
@@ -3693,7 +3693,7 @@ msgstr ""
 msgid "Tokens per second"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:119
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:124
 msgid "Last 7 days"
 msgstr ""
 
@@ -3769,7 +3769,7 @@ msgstr ""
 msgid "Dismiss"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:199
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:204
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4188,7 +4188,7 @@ msgstr ""
 msgid "Nobody holds this role"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:144
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:149
 msgid "Rank"
 msgstr ""
 
@@ -4323,7 +4323,7 @@ msgstr ""
 msgid "Each machine now"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:146
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:151
 msgid "Provider"
 msgstr ""
 
@@ -4737,7 +4737,7 @@ msgid "Try again"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3699
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:145
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:150
 msgid "Model"
 msgstr ""
 
@@ -4933,7 +4933,7 @@ msgctxt "verb"
 msgid "Enable"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:153
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:158
 msgid "Win rate"
 msgstr ""
 
@@ -5583,7 +5583,7 @@ msgid "Active Agents"
 msgstr ""
 
 #. A programming language filter.
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:100
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:101
 msgctxt "programming language"
 msgid "Language"
 msgstr ""
@@ -5780,7 +5780,7 @@ msgstr ""
 msgid "Copy-on-Write"
 msgstr ""
 
-#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:205
+#: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:210
 msgid "Last updated: {$updated}"
 msgstr ""
 

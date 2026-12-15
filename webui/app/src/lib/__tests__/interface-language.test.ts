@@ -195,6 +195,19 @@ describe('the locale account sync', () => {
     stop();
   });
 
+  it("keeps a device's pseudo-locale over the account's language, and leaves the account alone", async () => {
+    localStorage.setItem('ah.ui.locale', 'en-XA');
+    startInterfaceLanguage();
+    const account = { value: 'de' };
+    const { sync, stop } = startLocaleAccountSync(memoryService(account), { timeoutMs: 50 });
+    await sync!.sync();
+    await sync!.sync();
+    stop();
+    expect(currentLocalizer().locale).toBe('en-XA');
+    expect(localStorage.getItem('ah.ui.locale')).toBe('en-XA');
+    expect(account.value).toBe('de');
+  });
+
   it('does not sync a page pinned by ?locale=', () => {
     setUrl('?locale=de');
     expect(startLocaleAccountSync(memoryService({ value: 'bg' })).sync).toBeUndefined();

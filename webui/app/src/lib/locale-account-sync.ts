@@ -86,7 +86,10 @@ export function startLocaleAccountSync(
   const sync = createAccountPreferenceSync<string>({
     ...tuning,
     service,
-    parse: knownLocaleSetting,
+    // While this device shows a pseudo-locale, the account's language is not
+    // adopted (the sync treats it as unreadable and leaves it alone), so a
+    // load or refocus does not undo the pseudo-locale.
+    parse: raw => (isPseudoLocale(readSavedLocaleSetting()) ? undefined : knownLocaleSetting(raw)),
     device: {
       saved: savedForAccount,
       save: saveDeviceLocale,
