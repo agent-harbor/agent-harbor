@@ -1,0 +1,34 @@
+#+TITLE: The release fleet-name gate reports a usage error when no build ran
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :found_by: ah-redundancy-audit, release dry run 49597614614 (pin/0.6.29, a59037e8c0)
+  :area: .github/workflows/release.yml (release-fleet-names-gate); scripts/check-release-fleet-names.py
+  :severity: low: a second red job beside the real cause; it fails closed, as it should
+  :END:
+
+* Observed
+
+  In release dry run 49597614614 the release-ref ancestry check failed, so
+  every build job was skipped. =release-fleet-names-gate= still ran (its
+  =if:= is =always() && !cancelled()=), listed each artifact as "not built,
+  so not published", and called =just check-release-fleet-names= with no
+  paths. The checker's argument parser then failed with a usage error, so
+  the job failed too. The run showed two failed jobs for one cause, and
+  the gate's failure said nothing about why.
+
+* Expected
+
+  The gate still fails closed when nothing was scanned: no publishing job
+  may run on an empty scan. But when no build job succeeded, it says so
+  plainly (for example "no artifact was built, so there is nothing to scan;
+  the release cannot publish"), so the run's summary points at the real
+  failure. That may mean the gate exits non-zero with that message instead of
+  a usage error, or that its =if:= also requires at least one build job's
+  success, while the publishing jobs keep requiring the gate's success.
+  =tests/release_fleet_names_test.py= pins the chosen behaviour.
+
+  Decided with agent-upgrades on 2026-12-15: failing closed on zero
+  artifacts is correct and stays; only the message changes.
