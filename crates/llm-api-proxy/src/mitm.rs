@@ -2204,14 +2204,12 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
 
     /// Observe the status and headers of every upstream answer, a replayed
     /// one's included (the remote proxy's limit book reads the limit
-    /// headers here). `detour` is the account a detoured attempt was sent
-    /// on. Must not block.
+    /// headers here and reconciles per-window and windowless holds).
+    /// Must not block.
     fn observe_upstream_response(
         &self,
-        _origin_host: &str,
-        _status: u16,
+        _ctx: UpstreamResponseContext<'_>,
         _headers: &[(String, String)],
-        _detour: Option<&str>,
     ) {
     }
 
@@ -2235,7 +2233,7 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     fn replay_decision<'a>(
         &'a self,
         _origin_host: &'a str,
-        _status: u16,
+        _ctx: UpstreamResponseContext<'a>,
         _headers: &'a [(String, String)],
         _body: &'a [u8],
         _history: &'a mut ReplayHistory,
@@ -2336,6 +2334,28 @@ pub(crate) struct ReplayHistory {
     /// first replay decision: the remote proxy recognises by it the agent's
     /// retry of a request that M1′'s credential error answered.
     pub(crate) request_fingerprint: Option<String>,
+}
+
+/// Context of one upstream HTTP response delivered to
+/// [`UpstreamRequestHooks::observe_upstream_response`] and
+/// [`UpstreamRequestHooks::replay_decision`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct UpstreamResponseContext<'a> {
+    /// Upstream HTTP status code.
+    pub(crate) status: u16,
+    /// Whether this request targeted a known LLM inference endpoint.
+    pub(crate) is_inference: bool,
+    /// Unix milliseconds when this upstream attempt started.
+    pub(crate) started_at_ms: i64,
+    /// Monotonic instant when this upstream attempt started.
+    pub(crate) started_at_instant: std::time::Instant,
+    /// Unix milliseconds when the upstream response headers arrived (captured
+    /// before buffering any fault body).
+    pub(crate) observed_at_ms: i64,
+    /// Monotonic instant when the upstream response headers arrived.
+    pub(crate) observed_at_instant: std::time::Instant,
+    /// The account a detoured attempt was sent on ([`ReplayHistory::detour`]).
+    pub(crate) detour: Option<&'a str>,
 }
 
 /// What an upstream attempt carried, for
@@ -2596,7 +2616,11 @@ async fn send_upstream_with_replays(
         if !request_body.is_empty() {
             builder = builder.body(request_body.to_vec());
         }
+        let started_at_ms = chrono::Utc::now().timestamp_millis();
+        let started_at_instant = std::time::Instant::now();
         let response = builder.send().await.context(what)?;
+        let observed_at_ms = chrono::Utc::now().timestamp_millis();
+        let observed_at_instant = std::time::Instant::now();
         let status = response.status().as_u16();
         observe_upstream_status(
             context,
@@ -2620,12 +2644,18 @@ async fn send_upstream_with_replays(
         let answer_headers: Vec<(String, String)> = header_pairs(response.headers())
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        hooks.observe_upstream_response(
-            origin_host,
+        let is_inference =
+            is_known_llm_inference_endpoint(origin_host, method, upstream_url.path());
+        let response_ctx = UpstreamResponseContext {
             status,
-            &answer_headers,
-            history.detour.as_deref(),
-        );
+            is_inference,
+            started_at_ms,
+            started_at_instant,
+            observed_at_ms,
+            observed_at_instant,
+            detour: history.detour.as_deref(),
+        };
+        hooks.observe_upstream_response(response_ctx, &answer_headers);
         if !hooks.replays_on(status) {
             return Ok(UpstreamSend::Response {
                 response,
@@ -2646,7 +2676,21 @@ async fn send_upstream_with_replays(
                         Some(ah_credentials::switch_shim::retry_fingerprint(request_body));
                 }
                 hooks
-                    .replay_decision(origin_host, status, &answer_headers, body, &mut history)
+                    .replay_decision(
+                        origin_host,
+                        UpstreamResponseContext {
+                            status,
+                            is_inference,
+                            started_at_ms,
+                            started_at_instant,
+                            observed_at_ms,
+                            observed_at_instant,
+                            detour: None,
+                        },
+                        &answer_headers,
+                        body,
+                        &mut history,
+                    )
                     .await
             }
             None => ReplayDecision::PassOn,
