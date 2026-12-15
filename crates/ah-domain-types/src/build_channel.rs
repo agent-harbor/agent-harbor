@@ -46,6 +46,38 @@ pub const CHECKOUT_ID: Option<&str> = {
     if id.is_empty() { None } else { Some(id) }
 };
 
+/// The version a build reports, in `--version` and the REST version
+/// endpoint ([Versioning-Strategy.md § Build Identification](../../../specs/Versioning-Strategy.md#build-identification)).
+/// The build type is the channel, never git metadata: a `release`-channel
+/// build reports the plain workspace version (`0.6.29`), tagged or not; a
+/// `dev` build `0.6.29-dev`, followed by `+SHA.branch` (or `+SHA.dirty`) when
+/// it was given git metadata. The callers pass their own compile-time
+/// metadata and [`BUILD_CHANNEL`].
+pub fn display_version(
+    channel: BuildChannel,
+    pkg_version: &str,
+    git_sha: &str,
+    git_branch: &str,
+    git_dirty: bool,
+) -> String {
+    if channel == BuildChannel::Release {
+        return pkg_version.to_string();
+    }
+    let mut version = format!("{pkg_version}-dev");
+    if !git_sha.is_empty() {
+        version.push('+');
+        version.push_str(git_sha);
+        if git_dirty {
+            version.push_str(".dirty");
+        } else if !git_branch.is_empty() {
+            version.push('.');
+            // Sanitize the branch name (replace / with -).
+            version.push_str(&git_branch.replace('/', "-"));
+        }
+    }
+    version
+}
+
 impl Serialize for BuildChannel {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.as_str())
@@ -99,6 +131,39 @@ impl fmt::Display for BuildIdentity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_release_build_reports_the_plain_version() {
+        // Even with git metadata: the channel decides, not the metadata.
+        assert_eq!(
+            display_version(BuildChannel::Release, "0.6.29", "a1b2c3d", "agents", false),
+            "0.6.29"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Release, "0.6.29", "", "", false),
+            "0.6.29"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Release, "0.6.29", "a1b2c3d", "", true),
+            "0.6.29"
+        );
+    }
+
+    #[test]
+    fn a_dev_build_reports_dev_and_its_metadata() {
+        assert_eq!(
+            display_version(BuildChannel::Dev, "0.6.29", "", "", false),
+            "0.6.29-dev"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Dev, "0.6.29", "a1b2c3d", "light/gate", false),
+            "0.6.29-dev+a1b2c3d.light-gate"
+        );
+        assert_eq!(
+            display_version(BuildChannel::Dev, "0.6.29", "a1b2c3d", "agents", true),
+            "0.6.29-dev+a1b2c3d.dirty"
+        );
+    }
+
     use std::ffi::OsStr;
     use std::fs;
 
