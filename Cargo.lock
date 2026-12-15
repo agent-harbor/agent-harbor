@@ -1262,6 +1262,7 @@ dependencies = [
 name = "ah-background"
 version = "0.6.19"
 dependencies = [
+ "ah-automation-sessions",
  "ah-core",
  "ah-domain-types",
  "ah-l10n",
@@ -1304,6 +1305,10 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tray-icon",
+ "unicode-bidi",
+ "unicode-properties",
+ "unicode-width 0.2.0",
+ "uuid",
  "x11rb",
  "zbus 5.16.0",
 ]
@@ -5780,6 +5785,7 @@ dependencies = [
  "cpal",
  "dirs 5.0.1",
  "futures",
+ "getrandom 0.3.4",
  "hound",
  "libc",
  "ort",
