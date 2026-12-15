@@ -48,6 +48,7 @@ const KEYS = {
   'ui.sidebar.left': 'ah.ui.sidebar.left',
   'ui.sidebar.right': 'ah.ui.sidebar.right',
   'ui.fleet.cpuView': 'ah.ui.fleet.cpuView',
+  'ui.locale': 'ah.ui.locale',
 } as const;
 
 /**
@@ -71,6 +72,7 @@ const URL_PARAMS = {
   'ui.sidebar.left': 'leftSidebar',
   'ui.sidebar.right': 'rightSidebar',
   'ui.fleet.cpuView': 'cpuView',
+  'ui.locale': 'locale',
 } as const;
 
 type SettingName = keyof typeof KEYS;
@@ -225,6 +227,43 @@ export function readSavedThemeSetting(): ThemeSetting | null {
 /** Whether `?theme=` pins this page's theme (THM-8b, 1: the page does not sync). */
 export function hasThemeUrlOverride(): boolean {
   return fromUrl('ui.theme') !== null;
+}
+
+/**
+ * `ui.locale`, the interface language (specs/Localization.md § WebUI):
+ * `auto` (follow the browser's languages) or a BCP 47 tag in canonical form
+ * (`pt-br` reads as `pt-BR`). Anything else reads as `auto`, as does a tag
+ * longer than the 35 characters the account preference holds.
+ */
+export function parseLocaleSetting(value: string | null | undefined): string {
+  const trimmed = value?.trim() ?? '';
+  if (trimmed === '' || trimmed.toLowerCase() === 'auto' || trimmed.length > 35) return 'auto';
+  try {
+    return Intl.getCanonicalLocales(trimmed)[0] ?? 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+/** `ui.locale`: the URL's `?locale=`, else the device's, else `auto`. */
+export function readLocaleSetting(): string {
+  return parseLocaleSetting(fromUrl('ui.locale') ?? stored('ui.locale'));
+}
+
+/** The device's own saved `ui.locale`, without the URL's override: `null` if never saved. */
+export function readSavedLocaleSetting(): string | null {
+  const value = stored('ui.locale');
+  return value === null ? null : parseLocaleSetting(value);
+}
+
+/** Saves the user's `ui.locale` on this device. */
+export function saveLocaleSetting(setting: string): void {
+  save('ui.locale', parseLocaleSetting(setting));
+}
+
+/** Whether `?locale=` pins this page's language (it does not sync, as THM-8b 1 for the theme). */
+export function hasLocaleUrlOverride(): boolean {
+  return fromUrl('ui.locale') !== null;
 }
 
 /** Whether the device's value of the `ui.*` preference `name` still has to reach the account (THM-8d). */

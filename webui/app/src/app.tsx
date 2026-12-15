@@ -7,7 +7,7 @@ import { Router } from '@solidjs/router';
 import { FileRoutes } from '@solidjs/start/router';
 import { MetaProvider, Title, Meta } from '@solidjs/meta';
 import { isServer, getRequestEvent } from 'solid-js/web';
-import { Suspense, onMount } from 'solid-js';
+import { Suspense, onCleanup, onMount } from 'solid-js';
 import type { Accessor } from 'solid-js';
 
 import {
@@ -28,6 +28,10 @@ import { appCatalogs } from './lib/l10n-catalogs';
 import { startAppAttentionReporter } from './lib/attention-startup';
 import { createLiveThemePreferenceService } from './lib/theme-account-sync';
 import { createLiveMotionPreferenceServices } from './lib/motion-account-sync';
+import {
+  createLiveLocalePreferenceService,
+  startLocaleWithAccount,
+} from './lib/locale-account-sync';
 import { SessionProvider } from './contexts/SessionContext';
 import { DraftProvider } from './contexts/DraftContext';
 import { FocusProvider } from './contexts/FocusContext';
@@ -41,9 +45,8 @@ export default function App() {
   // The interface language (specs/Localization.md § WebUI): on the server each
   // request renders with its own localizer, from the locale cookie or
   // Accept-Language, never the process-wide default; in the browser the
-  // reactive default, which setLocale changes without a reload. No catalogs
-  // are loaded yet, so every locale renders English until the language picker
-  // and catalog loading land (L10N.T6).
+  // reactive default, which setLocale changes without a reload (the saved
+  // choice is applied once hydrated: lib/interface-language).
   let l10n: Accessor<Localizer> = defaultLocalizer;
   if (isServer) {
     const event = getRequestEvent();
@@ -69,6 +72,9 @@ export default function App() {
     }
     // Client attention reports (UI-Introspection-and-Steering-Broker.md § Client Attention Reports).
     void startAppAttentionReporter();
+    // The saved interface language, once hydrated in the server's, and its
+    // account sync (specs/Localization.md § WebUI).
+    onCleanup(startLocaleWithAccount(createLiveLocalePreferenceService(apiClient)));
   });
 
   return (

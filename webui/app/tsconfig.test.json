@@ -42,7 +42,10 @@
     "src/**/*.spec.tsx",
     "src/test/**/*",
     "src/**/__tests__/**/*",
-    "src/**/*.d.ts"
+    "src/**/*.d.ts",
+    // The tests compile lib/l10n-catalogs, which imports the l10n plugin's
+    // virtual:ah-l10n/catalogs (webui/shared).
+    "../shared/src/l10n/catalogs-module.d.ts"
   ],
   "exclude": [
     "dist/**",

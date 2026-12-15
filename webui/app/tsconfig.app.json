@@ -47,7 +47,11 @@
     "storybook-static/**",
     "node_modules/**"
   ],
-  // The default "**/*", plus the generated types of virtual:ah-l10n/msg
-  // (webui/shared, written by `just l10n-extract`).
-  "include": ["**/*", "../shared/src/l10n/msg.generated.d.ts"]
+  // The default "**/*", plus the types of the l10n plugin's virtual modules
+  // (webui/shared): virtual:ah-l10n/msg's are written by `just l10n-extract`.
+  "include": [
+    "**/*",
+    "../shared/src/l10n/msg.generated.d.ts",
+    "../shared/src/l10n/catalogs-module.d.ts"
+  ]
 }

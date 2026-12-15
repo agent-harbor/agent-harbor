@@ -84,6 +84,7 @@ import { ThisDeviceNotifications } from '../../components/settings/ThisDeviceNot
 import { createThisDeviceVM } from '../../lib/push/push-devices';
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
 import { CallsSettings } from '../../components/settings/CallsSettings';
+import { LanguageSetting } from '../../components/settings/LanguageSetting';
 import type { SettingsServices } from './services';
 
 /**
@@ -1066,6 +1067,14 @@ function GeneralSettings() {
               )}
             </For>
           </div>
+        </SettingRow>
+        <SettingRow
+          label={format(t`Language`)}
+          description={format(
+            t`The interface language. Text from agents and the server stays as they wrote it.`,
+          )}
+        >
+          <LanguageSetting />
         </SettingRow>
         <SettingRow
           label={format(t`Default IDE`)}

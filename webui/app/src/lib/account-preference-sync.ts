@@ -263,6 +263,7 @@ export const ACCOUNT_UI_PREFERENCE_FIELDS = {
   'ui.theme': 'theme',
   'ui.motion': 'motion',
   'ui.motionSpeed': 'motion_speed',
+  'ui.locale': 'locale',
 } as const;
 
 export type AccountUiPreference = keyof typeof ACCOUNT_UI_PREFERENCE_FIELDS;

@@ -9,8 +9,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { applyTheme, resolveTheme, THEMES } from './themes.js';
 import {
+  hasLocaleUrlOverride,
+  parseLocaleSetting,
+  readLocaleSetting,
+  readSavedLocaleSetting,
   readSidebarSetting,
   readThemeSetting,
+  saveLocaleSetting,
   saveSidebarSetting,
   saveThemeSetting,
   themeBootScript,
@@ -114,6 +119,47 @@ describe('ui.theme', () => {
       expect(root.classList.contains('light'), want).toBe(base === 'light');
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('ui.locale (specs/Localization.md § WebUI)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('reads auto or a canonical BCP 47 tag, and anything else as auto', () => {
+    expect(parseLocaleSetting(undefined)).toBe('auto');
+    expect(parseLocaleSetting('AUTO')).toBe('auto');
+    expect(parseLocaleSetting('pt-br')).toBe('pt-BR');
+    expect(parseLocaleSetting(' zh-hans ')).toBe('zh-Hans');
+    expect(parseLocaleSetting('en-XA')).toBe('en-XA');
+    for (const bad of ['', 'en_US', 'de;', 'über', '<script>', 'x', 'en--US']) {
+      expect(parseLocaleSetting(bad), bad).toBe('auto');
+    }
+    // The longest tag the account preference holds, and one past it (private
+    // use: a variant may not repeat, and Intl refuses a tag that repeats one).
+    const longest = `en-x${'-abcdefgh'.repeat(3)}-abc`;
+    expect(longest).toHaveLength(35);
+    expect(parseLocaleSetting(longest)).toBe(longest);
+    expect(parseLocaleSetting(`${longest}d`)).toBe('auto');
+  });
+
+  it('keeps the device copy apart from the URL override, which pins the page', () => {
+    const { storage } = stubPage({});
+    expect(readLocaleSetting()).toBe('auto');
+    expect(readSavedLocaleSetting()).toBeNull();
+    expect(hasLocaleUrlOverride()).toBe(false);
+    saveLocaleSetting('de');
+    expect(storage.items.get('ah.ui.locale')).toBe('de');
+    expect(readSavedLocaleSetting()).toBe('de');
+    vi.stubGlobal('location', { search: '?locale=fr' });
+    expect(readLocaleSetting()).toBe('fr');
+    expect(readSavedLocaleSetting()).toBe('de');
+    expect(hasLocaleUrlOverride()).toBe(true);
+  });
+
+  it('saves only a well-formed value', () => {
+    const { storage } = stubPage({});
+    saveLocaleSetting('de;');
+    expect(storage.items.get('ah.ui.locale')).toBe('auto');
   });
 });
 

@@ -32,6 +32,13 @@ describe('l10n plugin in webui/app', () => {
     const shell = source('entry-server.tsx');
     expect(shell).toContain('<html {...documentLocale()}>');
     expect(shell).not.toMatch(/<html lang="en"/);
-    expect(source('entry-client.tsx')).toContain('setLocale([document.documentElement.lang');
+    // Hydration uses the server's language and the same catalogs; the saved
+    // choice and its account sync start once hydrated.
+    expect(source('entry-client.tsx')).toContain(
+      "setLocale([document.documentElement.lang || 'en'], appCatalogs)",
+    );
+    expect(app).toContain(
+      'onCleanup(startLocaleWithAccount(createLiveLocalePreferenceService(apiClient)))',
+    );
   });
 });

@@ -731,9 +731,21 @@ Serves: L10N-AREQ1, L10N-AREQ4. Assumes: D-L10N-3 A for the picker's label.
 - **Server rendering.** SolidStart renders with the locale from the locale cookie, else
   from `Accept-Language`, sets `<html lang dir>`, and passes the locale to the client so
   hydration matches.
-- **Language picker.** In the settings page: the discovered locales, each named in its
-  own language (`Intl.DisplayNames`), a locale under machine review labelled "beta" with
-  a link to the product's feedback entry point.
+- **Language picker.** In the settings page: "Browser language" (`auto`) and the
+  discovered locales, each named in its own language (`Intl.DisplayNames`), with the
+  pseudo-locales in development builds only. A locale under machine review is labelled
+  "beta", and while one is shown a note links to the product's feedback entry point, the
+  issue tracker the desktop app's "Report issue" opens.
+- **The language setting.** The choice is the `ui.locale` setting: `auto` or a BCP 47 tag,
+  anything else read as `auto`. It applies without a reload and is kept on the device
+  with the locale cookie (`ah-locale`, a year), which the next server render reads, and in
+  the account preference `locale` ([REST API](REST-Service/API.md#user-preferences)),
+  synced as the theme is
+  ([THM-8](Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)): the
+  account's value wins once read, and a choice made offline reaches it on the next sync.
+  `?locale=<tag>`
+  pins one page's language without saving or syncing it. The client hydrates in the
+  language the server rendered and applies the saved one once hydrated.
 - **Server text.** The WebUI does not translate text the server or an agent produced.
   For REST errors it renders its own message for the error code and keeps the server's
   English `detail` as secondary text.

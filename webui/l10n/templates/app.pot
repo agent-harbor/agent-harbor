@@ -8,7 +8,7 @@ msgstr ""
 msgid "Operator view of every scheduled task in your tenant. Pause, resume, trigger, or delete each row inline; click a name to see the full configuration + run history."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1091
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1100
 msgid "New Draft Task"
 msgstr ""
 
@@ -49,6 +49,10 @@ msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4021
 msgid "Busy share"
+msgstr ""
+
+#: webui/app/src/components/settings/LanguageSetting.tsx:57
+msgid "Browser language"
 msgstr ""
 
 #: webui/app/src/components/data-access/StepUpPrompt.tsx:101
@@ -167,7 +171,7 @@ msgstr ""
 msgid "reading…"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1185
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1194
 msgid "Isolated Copy"
 msgstr ""
 
@@ -190,11 +194,11 @@ msgid "The note was not saved on this phone ({$detail}). It is kept while this p
 msgstr ""
 
 #. reason is the server's or the browser's error text
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1354
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1363
 msgid "The Extensions could not be read: {$reason}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1106
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1115
 msgid "Close/Cancel"
 msgstr ""
 
@@ -288,7 +292,7 @@ msgstr ""
 
 #. No Extension is enabled by default.
 #: webui/app/src/components/marketplace/MarketplaceFramework.tsx:497
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1177
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1186
 msgid "None"
 msgstr ""
 
@@ -505,7 +509,7 @@ msgstr ""
 msgid "{$capacity}: capacity and throughput in sessions"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:101
+#: webui/app/src/pages/settings/SettingsPageView.tsx:102
 msgctxt "motion speed"
 msgid "Normal"
 msgstr ""
@@ -593,7 +597,7 @@ msgid "Open details"
 msgstr ""
 
 #. name is an Extension name
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1400
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1409
 msgid "Remove {$name}"
 msgstr ""
 
@@ -604,6 +608,10 @@ msgstr ""
 #. heading is the heading of the spec section
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:260
 msgid "Spec section: {$heading}"
+msgstr ""
+
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1074
+msgid "The interface language. Text from agents and the server stays as they wrote it."
 msgstr ""
 
 #. j and k are keyboard keys and stay as they are
@@ -638,7 +646,7 @@ msgid "order changed"
 msgstr ""
 
 #. Followed by the configuration key [extensions] default, shown as code
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1295
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1304
 msgid "Manage the default Extensions applied to new tasks. Adds and removes edit this user-scoped set:"
 msgstr ""
 
@@ -724,7 +732,7 @@ msgstr ""
 msgid "Noted"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:885
+#: webui/app/src/pages/settings/SettingsPageView.tsx:886
 msgid "Configure manager voice call defaults."
 msgstr ""
 
@@ -753,7 +761,7 @@ msgctxt "verb"
 msgid "Peek"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1581
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1590
 msgid "No defaults at this scope."
 msgstr ""
 
@@ -995,7 +1003,7 @@ msgstr ""
 msgid "Credential status unavailable: {$reason}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1503
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1512
 msgid "Default editors"
 msgstr ""
 
@@ -1093,7 +1101,7 @@ msgctxt "relative age"
 msgid "now"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:681
+#: webui/app/src/pages/settings/SettingsPageView.tsx:682
 msgid "start failed"
 msgstr ""
 
@@ -1115,6 +1123,10 @@ msgstr ""
 
 #: webui/app/src/components/marketplace/DepartmentConnectors.tsx:332
 msgid "Allowed egress hosts"
+msgstr ""
+
+#: webui/app/src/components/settings/LanguageSetting.tsx:77
+msgid "Report a translation problem"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4235
@@ -1253,7 +1265,7 @@ msgid "{$capacity}: capacity and throughput"
 msgstr ""
 
 #. extensions is a configuration fragment name; followed by the key extensions.<name>.enabled, shown as code
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1506
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1515
 msgid "Toggle Extensions into a scope's enabled set with per-scope option overrides. Edits write these keys of the extensions fragment at the chosen scope:"
 msgstr ""
 
@@ -1302,7 +1314,7 @@ msgstr ""
 msgid "Billing"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1097
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1106
 msgid "Previous Field"
 msgstr ""
 
@@ -1315,7 +1327,7 @@ msgstr ""
 msgid "This question’s session is no longer available for answers."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:669
+#: webui/app/src/pages/settings/SettingsPageView.tsx:670
 msgid "microphone capture failed"
 msgstr ""
 
@@ -1336,7 +1348,7 @@ msgstr ""
 msgid "That device no longer accepts notifications; it was removed."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1096
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1105
 msgid "Next Field"
 msgstr ""
 
@@ -1356,7 +1368,7 @@ msgstr ""
 #. Where a connector comes from.
 #: webui/app/src/components/marketplace/DepartmentConnectors.tsx:287
 #: webui/app/src/components/marketplace/MarketplaceFramework.tsx:437
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1382
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1391
 msgid "installed"
 msgstr ""
 
@@ -1404,7 +1416,7 @@ msgstr ""
 msgid "Recorded since {$time}, when this page opened. {$reason}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:281
+#: webui/app/src/pages/settings/SettingsPageView.tsx:282
 msgid "Settings tabs"
 msgstr ""
 
@@ -1463,7 +1475,7 @@ msgstr ""
 msgid "Room on your machines for more sessions (CPU, memory, slots)."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1112
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1121
 #: webui/app/src/pages/settings/settings-page-vm.ts:22
 msgid "Keyboard Shortcuts"
 msgstr ""
@@ -1555,7 +1567,7 @@ msgstr ""
 msgid "{$months}mo"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1156
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1165
 #: webui/app/src/pages/settings/settings-page-vm.ts:23
 msgid "Agent Settings"
 msgstr ""
@@ -1588,7 +1600,7 @@ msgstr ""
 msgid "average"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1049
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1050
 msgid "How long every animation takes. No effect while motion is off."
 msgstr ""
 
@@ -1678,7 +1690,7 @@ msgid ""
 "* {{issues}}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1576
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1585
 msgid "Loading scope defaults…"
 msgstr ""
 
@@ -1690,7 +1702,7 @@ msgstr ""
 msgid "This workspace declares no schedules or triggers."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1480
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1489
 msgid "Failed to enable Extension"
 msgstr ""
 
@@ -1716,7 +1728,7 @@ msgstr ""
 msgid "+{$added} / −{$removed} lines"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1182
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1191
 msgid "How agent workspaces are managed"
 msgstr ""
 
@@ -1826,7 +1838,7 @@ msgid ""
 "* {{{$offline} offline (dotted, at the right)}}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1207
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1216
 msgid "Manage which agents are available for task creation."
 msgstr ""
 
@@ -1835,7 +1847,7 @@ msgid "Failed to load the connector catalog"
 msgstr ""
 
 #. An Extension badge
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1637
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1646
 msgid "disabled"
 msgstr ""
 
@@ -1843,8 +1855,9 @@ msgstr ""
 msgid "Milestones and issues ready to start, against the sessions running."
 msgstr ""
 
-#. A programming language filter.
+#: webui/app/src/components/settings/LanguageSetting.tsx:50
 #: webui/app/src/pages/leaderboard/LeaderboardPageView.tsx:100
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1072
 msgid "Language"
 msgstr ""
 
@@ -1911,7 +1924,7 @@ msgstr ""
 msgid "Remove entry"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:102
+#: webui/app/src/pages/settings/SettingsPageView.tsx:103
 msgctxt "motion speed"
 msgid "Fast"
 msgstr ""
@@ -1978,7 +1991,7 @@ msgstr ""
 msgid "Write-gated tools ({$count})"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1172
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1181
 msgid "Default sandbox configuration for new tasks"
 msgstr ""
 
@@ -2018,7 +2031,7 @@ msgctxt "session role"
 msgid "Synthesizer"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1114
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1123
 msgid "View and customize keyboard shortcuts."
 msgstr ""
 
@@ -2062,7 +2075,7 @@ msgstr ""
 msgid "Capability policy"
 msgstr ""
 
-#: webui/app/src/app.tsx:82
+#: webui/app/src/app.tsx:88
 msgid "Create and manage AI agent coding sessions"
 msgstr ""
 
@@ -2149,7 +2162,7 @@ msgid "Decision"
 msgstr ""
 
 #. System is the name of the motion choice that follows the operating system
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1025
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1026
 msgid "Animations and smooth scrolling. System follows the OS's reduced-motion setting."
 msgstr ""
 
@@ -2187,7 +2200,7 @@ msgstr ""
 msgid "No files changed yet"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1011
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1012
 msgid "Choose your color theme. It applies at once; the top bar's menu shows the same choice."
 msgstr ""
 
@@ -2320,7 +2333,7 @@ msgstr ""
 msgid "the bottleneck became {$bottleneck}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1007
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1008
 msgid "Theme"
 msgstr ""
 
@@ -2374,15 +2387,15 @@ msgstr ""
 msgid "Team switcher"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1080
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1089
 msgid "Number of activity lines shown on task cards"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1370
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1379
 msgid "No default Extensions configured."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1171
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1180
 msgid "Sandbox Mode"
 msgstr ""
 
@@ -2482,7 +2495,7 @@ msgstr ""
 msgid "grant-blocked"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1158
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1167
 msgid "Configure default agent behavior and preferences."
 msgstr ""
 
@@ -2565,12 +2578,12 @@ msgstr ""
 msgid "New items show here; the list is read again every minute."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1122
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1131
 msgid "Action"
 msgstr ""
 
 #. The union of the enabled Extensions of every scope
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1662
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1671
 msgid "Effective (union)"
 msgstr ""
 
@@ -2733,7 +2746,7 @@ msgctxt "run status"
 msgid "succeeded"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1175
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1184
 msgid "Docker (Recommended)"
 msgstr ""
 
@@ -2989,7 +3002,7 @@ msgid ""
 "* {{{$waiting} waiting on you}}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1093
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1102
 msgid "Navigate Down"
 msgstr ""
 
@@ -3001,8 +3014,8 @@ msgstr ""
 msgid "We'll use it everywhere you sign in to Agent Harbor."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1023
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1030
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1024
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1031
 msgid "Motion"
 msgstr ""
 
@@ -3077,7 +3090,7 @@ msgstr ""
 msgid "Listing the handoffs failed ({$status}) {$detail}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:406
+#: webui/app/src/pages/settings/SettingsPageView.tsx:407
 msgid "Configured voice engines could not be loaded"
 msgstr ""
 
@@ -3085,12 +3098,12 @@ msgstr ""
 msgid "Page not found"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:883
+#: webui/app/src/pages/settings/SettingsPageView.tsx:884
 msgid "Voice Settings"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1048
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1051
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1049
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1052
 msgid "Motion speed"
 msgstr ""
 
@@ -3147,7 +3160,7 @@ msgstr ""
 msgid "This server does not report the executor credentials ({$names}): see Configure Credentials"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1164
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1173
 msgid "Agent used for new tasks when none selected"
 msgstr ""
 
@@ -3178,7 +3191,7 @@ msgstr ""
 msgid "Keep this account signed in automatically"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1283
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1292
 msgid "Failed to remove Extension"
 msgstr ""
 
@@ -3191,7 +3204,7 @@ msgid "Audit trail"
 msgstr ""
 
 #. An Extension badge
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1598
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1607
 msgid "enabled"
 msgstr ""
 
@@ -3271,7 +3284,7 @@ msgstr ""
 msgid "In progress on {$device}. This device has no audio for it."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1092
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1101
 msgid "Navigate Up"
 msgstr ""
 
@@ -3303,7 +3316,7 @@ msgstr ""
 msgid "(line {$line})"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1079
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1088
 msgid "Activity Lines"
 msgstr ""
 
@@ -3320,7 +3333,7 @@ msgstr ""
 msgid "No conversations yet. Start one with New above."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1163
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1172
 msgid "Default Agent"
 msgstr ""
 
@@ -3395,7 +3408,7 @@ msgstr ""
 msgid "Load on each machine's cores (busy share plus pressure), the most loaded first; the thin line is the ideal ({$ideal})."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:564
+#: webui/app/src/pages/settings/SettingsPageView.tsx:565
 msgid "chunk upload failed"
 msgstr ""
 
@@ -3467,7 +3480,7 @@ msgstr ""
 msgid "per step (minor)"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1562
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1571
 msgid "Option overrides"
 msgstr ""
 
@@ -3493,7 +3506,7 @@ msgstr ""
 msgid "machines not reported"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:736
+#: webui/app/src/pages/settings/SettingsPageView.tsx:737
 msgid "finalize failed"
 msgstr ""
 
@@ -3503,7 +3516,7 @@ msgid "Stop failed: {$reason}"
 msgstr ""
 
 #. Syntax hint: keep the = and the commas; the words may be translated
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1558
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1567
 msgid "key=value, key2=value2"
 msgstr ""
 
@@ -3520,7 +3533,7 @@ msgid "Could not refresh. Showing the last list."
 msgstr ""
 
 #. name is an Extension name
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1618
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1627
 msgid "Disable {$name}"
 msgstr ""
 
@@ -3538,7 +3551,7 @@ msgstr ""
 msgid "Review changes"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1098
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1107
 msgid "Open Settings"
 msgstr ""
 
@@ -3558,7 +3571,7 @@ msgstr ""
 msgid "Offline. Showing the last list."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1094
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1103
 msgid "Launch Task"
 msgstr ""
 
@@ -3567,7 +3580,7 @@ msgstr ""
 msgid "critical"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:100
+#: webui/app/src/pages/settings/SettingsPageView.tsx:101
 msgctxt "motion speed"
 msgid "Slow"
 msgstr ""
@@ -3627,7 +3640,7 @@ msgid "{$capacity} in detail"
 msgstr ""
 
 #. An Extension badge: the policy floor clamped this default
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1388
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1397
 msgid "clamped"
 msgstr ""
 
@@ -3642,6 +3655,11 @@ msgstr ""
 #. {$name} is a machine or account name, {$value} its latest value
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:996
 msgid "{$name} window used, now {$value}"
+msgstr ""
+
+#. language: a language named in its own language, such as Deutsch; beta: machine-translated
+#: webui/app/src/components/settings/LanguageSetting.tsx:38
+msgid "{$name} (beta)"
 msgstr ""
 
 #: webui/app/src/components/settings/ThisDeviceNotifications.tsx:21
@@ -3828,7 +3846,7 @@ msgstr ""
 #: webui/app/src/pages/inbox/InboxPageView.tsx:335
 #: webui/app/src/pages/inbox/InboxPageView.tsx:398
 #: webui/app/src/pages/notes/NotesPageView.tsx:330
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1361
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1370
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:540
 msgid "Retry"
 msgstr ""
@@ -3929,7 +3947,7 @@ msgstr ""
 msgid "Signed out. Showing the last list."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1337
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1346
 msgid "Loading Extensions…"
 msgstr ""
 
@@ -3955,8 +3973,8 @@ msgid "most loaded"
 msgstr ""
 
 #: webui/app/src/components/settings/ThisDeviceNotifications.tsx:121
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1404
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1623
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1413
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1632
 msgid "Remove"
 msgstr ""
 
@@ -3964,7 +3982,7 @@ msgstr ""
 msgid "Granted request categories"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1269
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1278
 msgid "Failed to add Extension"
 msgstr ""
 
@@ -4066,8 +4084,8 @@ msgid ""
 msgstr ""
 
 #. Syntax hint: keep the brackets and the @; the words may be translated
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1319
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1545
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1328
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1554
 msgid "extra-name[@version]"
 msgstr ""
 
@@ -4107,7 +4125,7 @@ msgstr ""
 msgid "Who answered"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:765
+#: webui/app/src/pages/settings/SettingsPageView.tsx:766
 msgid "Preview playback is unavailable"
 msgstr ""
 
@@ -4389,7 +4407,7 @@ msgstr ""
 msgid "It cannot run: no integration action is registered for the tool"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1071
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1080
 msgid "Default IDE"
 msgstr ""
 
@@ -4676,7 +4694,7 @@ msgstr ""
 msgid "sustainable sessions · trend over {$range}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1099
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1108
 msgctxt "verb"
 msgid "Search"
 msgstr ""
@@ -4705,7 +4723,7 @@ msgstr ""
 msgid "rate and target not reported"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1186
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1195
 msgid "In-Place"
 msgstr ""
 
@@ -4905,12 +4923,12 @@ msgstr ""
 
 #. A Marketplace tab.
 #: webui/app/src/pages/marketplace/marketplace-page-vm.ts:18
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1292
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1301
 #: webui/app/src/pages/settings/settings-page-vm.ts:25
 msgid "Extensions"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1570
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1579
 msgctxt "verb"
 msgid "Enable"
 msgstr ""
@@ -4941,7 +4959,7 @@ msgstr ""
 msgid "the last 7 days"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1331
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1340
 msgctxt "verb"
 msgid "Add"
 msgstr ""
@@ -4979,7 +4997,7 @@ msgstr ""
 msgid "Milestone {$number}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1095
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1104
 msgid "New Line"
 msgstr ""
 
@@ -5005,7 +5023,7 @@ msgstr ""
 msgid "Fullscreen the remote browser and capture keyboard shortcuts (Ctrl+W, Ctrl+T…) so they go to the remote session instead of this tab."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:407
+#: webui/app/src/pages/settings/SettingsPageView.tsx:408
 msgid "Loading configured voice engines"
 msgstr ""
 
@@ -5018,7 +5036,7 @@ msgctxt "session status"
 msgid "Provisioning"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1181
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1190
 msgid "Working Copy Mode"
 msgstr ""
 
@@ -5030,11 +5048,11 @@ msgstr ""
 msgid "No files match the current filters"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1001
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1002
 msgid "Configure your Agent Harbor preferences."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1521
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1530
 msgid "Default editor scope"
 msgstr ""
 
@@ -5051,7 +5069,7 @@ msgstr ""
 msgid "Request {$id} — status:"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1323
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1332
 msgid "Extension name to add"
 msgstr ""
 
@@ -5187,7 +5205,7 @@ msgstr ""
 msgid "The issue list could not be loaded"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:97
+#: webui/app/src/pages/settings/SettingsPageView.tsx:98
 msgctxt "motion setting"
 msgid "Off"
 msgstr ""
@@ -5286,7 +5304,7 @@ msgstr ""
 msgid "/s"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1125
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1134
 msgid "Shortcut"
 msgstr ""
 
@@ -5340,7 +5358,7 @@ msgstr ""
 msgid "In sessions. Shaded: the hours the bottleneck was your answers."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:999
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1000
 msgid "General Settings"
 msgstr ""
 
@@ -5379,6 +5397,10 @@ msgstr ""
 msgid "No credentials needed"
 msgstr ""
 
+#: webui/app/src/components/settings/LanguageSetting.tsx:69
+msgid "Machine-translated."
+msgstr ""
+
 #: webui/app/src/pages/credentials/credentials-page-vm.ts:96
 msgid "Register an Agent Harbor passkey"
 msgstr ""
@@ -5397,7 +5419,7 @@ msgstr ""
 msgid "sessions"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1517
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1526
 msgid "Scope"
 msgstr ""
 
@@ -5542,7 +5564,7 @@ msgstr ""
 msgid "Nothing to do: this is a healthy load."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1072
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1081
 msgid "IDE to open when launching workspaces"
 msgstr ""
 
@@ -5555,7 +5577,7 @@ msgstr ""
 msgid "Throughput"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1205
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1214
 #: webui/app/src/pages/settings/settings-page-vm.ts:24
 msgid "Active Agents"
 msgstr ""
@@ -5604,14 +5626,14 @@ msgctxt "kill a command"
 msgid "Kill"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:374
-#: webui/app/src/pages/settings/SettingsPageView.tsx:634
-#: webui/app/src/pages/settings/SettingsPageView.tsx:677
-#: webui/app/src/pages/settings/SettingsPageView.tsx:697
+#: webui/app/src/pages/settings/SettingsPageView.tsx:375
+#: webui/app/src/pages/settings/SettingsPageView.tsx:635
+#: webui/app/src/pages/settings/SettingsPageView.tsx:678
+#: webui/app/src/pages/settings/SettingsPageView.tsx:698
 msgid "WebUI settings"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:768
+#: webui/app/src/pages/settings/SettingsPageView.tsx:769
 msgid "Preview failed"
 msgstr ""
 
@@ -5730,11 +5752,11 @@ msgid "The current bottleneck is not measured: the server does not measure the f
 msgstr ""
 
 #. label: a motion speed such as Slow; factor: a duration multiplier such as 1.5
-#: webui/app/src/pages/settings/SettingsPageView.tsx:110
+#: webui/app/src/pages/settings/SettingsPageView.tsx:111
 msgid "{$label}: ×{$factor}"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1494
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1503
 msgid "Failed to disable Extension"
 msgstr ""
 
@@ -5743,12 +5765,12 @@ msgid "Create and manage AI agent coding sessions with real-time monitoring"
 msgstr ""
 
 #. Motion follows the operating system
-#: webui/app/src/pages/settings/SettingsPageView.tsx:95
+#: webui/app/src/pages/settings/SettingsPageView.tsx:96
 msgctxt "motion setting"
 msgid "System"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1176
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1185
 msgid "Copy-on-Write"
 msgstr ""
 
@@ -5775,11 +5797,11 @@ msgstr ""
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2878
 #: webui/app/src/lib/nav-registry.ts:162
 #: webui/app/src/lib/nav-registry.ts:351
-#: webui/app/src/pages/settings/SettingsPageView.tsx:279
+#: webui/app/src/pages/settings/SettingsPageView.tsx:280
 msgid "Settings"
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:1549
+#: webui/app/src/pages/settings/SettingsPageView.tsx:1558
 msgid "Extension name to enable"
 msgstr ""
 
@@ -5890,7 +5912,7 @@ msgstr ""
 msgid "Notifications are on for this device."
 msgstr ""
 
-#: webui/app/src/pages/settings/SettingsPageView.tsx:96
+#: webui/app/src/pages/settings/SettingsPageView.tsx:97
 msgctxt "motion setting"
 msgid "On"
 msgstr ""

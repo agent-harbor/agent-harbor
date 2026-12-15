@@ -11,6 +11,8 @@
  * - serves `virtual:ah-l10n/catalogs`, the compiled PO catalogs of the selected
  *   providers: `static` compiles every locale in, `assets` exports one lazy
  *   loader per locale and namespace, `source` compiles nothing (English);
+ *   with them `reviews`, each offered locale's review status from its
+ *   `_locale.toml` (the language picker labels `machine` "beta");
  * - serves `virtual:ah-l10n/msg`, the typed IDs generated from the English
  *   catalogs' `id:` entries, one function per message.
  *
@@ -102,6 +104,21 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
     return existsSync(path) ? compilePo(parsePo(readFileSync(path, 'utf8'), path)) : {};
   };
   const translatedLocales = () => locales().filter(l => l !== 'en');
+  /**
+   * `<locale>/_locale.toml`'s `review` (specs/Localization.md § Translation
+   * status and review). Anything but `native` reads as `machine`, so a
+   * missing or malformed file errs towards the "beta" label.
+   */
+  const review = (locale: string): 'machine' | 'native' => {
+    const path = join(tree, locale, '_locale.toml');
+    if (!existsSync(path)) return 'machine';
+    const match = /^\s*review\s*=\s*"(machine|native)"\s*(?:#.*)?$/m.exec(
+      readFileSync(path, 'utf8'),
+    );
+    return match?.[1] === 'native' ? 'native' : 'machine';
+  };
+  const reviewsExport = (offered: string[]) =>
+    `export const reviews = ${JSON.stringify(Object.fromEntries(offered.map(l => [l, review(l)])))};\n`;
 
   return {
     name: 'ah-l10n',
@@ -120,7 +137,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
       if (virtualId === CATALOGS_ID) {
         const namespaces = Object.keys(map.namespaces).concat(map.default.namespace);
         if (!providers.includes('static') && !providers.includes('assets')) {
-          return 'export const catalogs = {};\nexport const loaders = {};\n';
+          return `export const catalogs = {};\nexport const loaders = {};\n${reviewsExport([])}`;
         }
         if (providers.includes('static')) {
           const catalogs: Record<string, Record<string, Record<string, string>>> = {};
@@ -129,7 +146,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
             for (const namespace of namespaces)
               catalogs[locale][namespace] = compiled(locale, namespace);
           }
-          return `export const catalogs = ${JSON.stringify(catalogs)};\nexport const loaders = {};\n`;
+          return `export const catalogs = ${JSON.stringify(catalogs)};\nexport const loaders = {};\n${reviewsExport(translatedLocales())}`;
         }
         const loaders = translatedLocales()
           .map(
@@ -142,7 +159,7 @@ export function ahL10nPlugin(options: AhL10nOptions): Plugin {
                 .join(', ')}}`,
           )
           .join(',\n  ');
-        return `export const catalogs = {};\nexport const loaders = {\n  ${loaders}\n};\n`;
+        return `export const catalogs = {};\nexport const loaders = {\n  ${loaders}\n};\n${reviewsExport(translatedLocales())}`;
       }
       if (virtualId.startsWith(CATALOG_PREFIX)) {
         const [locale = '', namespace = ''] = virtualId.slice(CATALOG_PREFIX.length).split('/');

@@ -54,6 +54,7 @@ describe('ui.motion syncs as ui.theme does (THM-8l)', () => {
       'ui.theme': 'theme',
       'ui.motion': 'motion',
       'ui.motionSpeed': 'motion_speed',
+      'ui.locale': 'locale',
     });
   });
 

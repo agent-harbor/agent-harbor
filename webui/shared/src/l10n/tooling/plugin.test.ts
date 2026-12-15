@@ -100,13 +100,37 @@ describe('l10n Vite plugin', () => {
     expect(assetsModule).not.toContain('Entwurf speichern');
 
     const sourceModule = await catalogsModule(['source']);
-    expect(sourceModule).toBe('export const catalogs = {};\nexport const loaders = {};\n');
+    expect(sourceModule).toBe(
+      'export const catalogs = {};\nexport const loaders = {};\nexport const reviews = {};\n',
+    );
 
     // An asset module holds one locale's namespace only.
     const plugin = ahL10nPlugin({ root: fixtureRoot(), providers: ['assets'] });
     expect(call(plugin.load, '\0virtual:ah-l10n/catalog/de/fixture')).toContain(
       'Entwurf speichern',
     );
+  });
+
+  it("exports each offered locale's review status from its _locale.toml", async () => {
+    const root = fixtureRoot();
+    const tree = join(root, 'webui', 'l10n');
+    for (const locale of ['bg', 'fr', 'ja']) mkdirSync(join(tree, locale));
+    writeFileSync(
+      join(tree, 'bg', '_locale.toml'),
+      'review = "native"  # reviewed\nreviewers = ["x"]\n',
+    );
+    writeFileSync(join(tree, 'fr', '_locale.toml'), 'review = "machine"\n');
+    // Not a recognized status: read as machine, so the picker says "beta".
+    writeFileSync(join(tree, 'ja', '_locale.toml'), 'review = "nativ"\n');
+    // de has no _locale.toml at all.
+    for (const providers of [['static'], ['assets']] as Provider[][]) {
+      const plugin = ahL10nPlugin({ root, providers });
+      const module = call(plugin.load, '\0virtual:ah-l10n/catalogs') as string;
+      const line = module.split('\n').find(l => l.startsWith('export const reviews = '));
+      const reviews = JSON.parse(line!.slice('export const reviews = '.length, -1)) as object;
+      // English is the source: never offered as a translation, never "beta".
+      expect(reviews).toEqual({ bg: 'native', de: 'machine', fr: 'machine', ja: 'machine' });
+    }
   });
 
   it('generates the typed IDs from the English catalog', () => {
