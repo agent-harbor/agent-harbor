@@ -465,10 +465,6 @@ fn parse_path_segment(segment: &str) -> Option<(String, usize)> {
 pub struct Mac2Client {
     base_url: String,
     http: reqwest::Client,
-    /// The WebDriverAgentMac port the server was given (SEC-764), sent as
-    /// `appium:systemPort` with every session; `None` leaves it to the server's
-    /// default capability.
-    wda_port: Option<u16>,
 }
 
 impl Mac2Client {
@@ -479,17 +475,7 @@ impl Mac2Client {
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .expect("failed to build HTTP client"),
-            wda_port: None,
         }
-    }
-
-    /// Ask every session for WebDriverAgentMac on `wda_port`: the port the
-    /// session's server was given ([`AppiumServerRecord::wda_port`]). The
-    /// server's config carries the same port as a default capability; sending
-    /// it too keeps the session on it even if that default were lost.
-    pub fn with_wda_port(mut self, wda_port: Option<u16>) -> Self {
-        self.wda_port = wda_port;
-        self
     }
 
     /// `GET /status` — is an Appium server answering at all?
@@ -526,10 +512,7 @@ impl Mac2Client {
     pub async fn create_session(&self, bundle_id: Option<&str>) -> Result<String> {
         let body = serde_json::json!({
             "capabilities": {
-                "alwaysMatch": super::appium_server::mac2_session_capabilities(
-                    bundle_id,
-                    self.wda_port,
-                )
+                "alwaysMatch": super::appium_server::mac2_session_capabilities(bundle_id)
             }
         });
 
@@ -888,8 +871,11 @@ pub fn record_path(session_id: &str) -> std::path::PathBuf {
     super::session::metadata_dir().join(format!("{session_id}.appium.json"))
 }
 
+/// The session's record, read only as a regular file of bounded size
+/// ([`super::appium_server::read_record_file`]): a FIFO or a link planted under
+/// its name is refused rather than read.
 pub fn load_record(session_id: &str) -> Option<AppiumServerRecord> {
-    let bytes = std::fs::read(record_path(session_id)).ok()?;
+    let bytes = super::appium_server::read_record_file(&record_path(session_id))?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -921,17 +907,108 @@ pub fn forget_record(session_id: &str) {
 /// were given. WebDriverAgent binds its port only at a server's first
 /// WebDriver session, so a port probe alone would hand two servers the same
 /// one.
-fn wda_ports_of_other_sessions(session_id: &str) -> Vec<u16> {
-    let Ok(entries) = std::fs::read_dir(super::session::metadata_dir()) else {
-        return Vec::new();
-    };
-    let records = entries.flatten().filter_map(|entry| {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let bytes = std::fs::read(entry.path()).ok()?;
-        Some((name, bytes))
-    });
-    super::appium_server::wda_ports_held_by_others(session_id, records, process_is_alive)
+///
+/// An error when this user's processes or the records cannot be read
+/// completely: a session would then look stopped, or its record unread, and
+/// its port free.
+fn wda_ports_of_other_sessions(session_id: &str) -> Result<Vec<u16>> {
+    let running = session_server_running_now().ok_or_else(|| {
+        anyhow!(
+            "cannot list this user's processes completely, so the WebDriverAgent ports other \
+             desktop sessions hold are unknown; try again"
+        )
+    })?;
+    let records = read_records().ok_or_else(|| {
+        anyhow!(
+            "cannot read every desktop session's Appium record, so the WebDriverAgent ports \
+             other sessions hold are unknown"
+        )
+    })?;
+    Ok(super::appium_server::wda_ports_held_by_others(
+        session_id, records, running,
+    ))
 }
+
+/// The session's private Appium directory: Appium's `--tmp`, and so in the
+/// argv of its server, launcher and watcher. Its path in a process's argv is
+/// how a running server of that session is recognised.
+///
+/// It lies under `std::env::temp_dir()` (the session's artifacts dir), so
+/// every `ah` process that starts, stops or sweeps sessions must share the
+/// `TMPDIR` of the one that started them. The records do too: the metadata
+/// dir is under the same `TMPDIR` unless `AH_DESKTOP_SESSION_METADATA_DIR`
+/// moves it, so a process with another `TMPDIR` normally sees none of these
+/// records at all. Setting that variable without the same `TMPDIR` is not
+/// supported: such a process would judge every session's server stopped.
+fn session_appium_dir(session_id: &str) -> String {
+    super::session::desktop_session_artifacts_dir(session_id)
+        .join("appium")
+        .display()
+        .to_string()
+}
+
+/// Whether a session's server runs, judged from one snapshot of this user's
+/// processes by the session's Appium directory, never by a record's pid
+/// (SEC-764). `None` when the snapshot is not known to be complete: then
+/// nothing may be judged stopped.
+fn session_server_running_now() -> Option<impl Fn(&str) -> bool> {
+    let processes = super::appium_server::processes_of_this_user()?;
+    Some(move |session_id: &str| {
+        super::appium_server::session_server_running(&processes, &session_appium_dir(session_id))
+    })
+}
+
+/// Every server record of the metadata directory, as (file name, contents):
+/// regular files only; `None` when they cannot all be read
+/// ([`super::appium_server::read_record_dir`]).
+fn read_records() -> Option<Vec<(String, Vec<u8>)>> {
+    super::appium_server::read_record_dir(&super::session::metadata_dir())
+}
+
+/// Stop the WebDriverAgent left by every server that is gone without its
+/// cleanup — one its host-death watcher stopped, or one that crashed — unless
+/// another running session's server holds that port now, and remove its
+/// record (SEC-764). Run by every start and stop of a session's server, under
+/// the port lock; bounded per sweep
+/// ([`super::appium_server::GONE_RECORDS_PER_SWEEP`]).
+///
+/// Skipped when this user's processes cannot be listed completely, and
+/// stopped after [`SWEEP_BUDGET`], so a sweep stays inside the port lock's
+/// timeout.
+fn stop_orphaned_wda() {
+    // Best effort: without the lock the checks are still made, unserialised.
+    let _lock = lock_wda_ports();
+    let Some(running) = session_server_running_now() else {
+        tracing::warn!(
+            "cannot list this user's processes completely; leaving gone desktop sessions' \
+             WebDriverAgents for a later sweep"
+        );
+        return;
+    };
+    let Some(records) = read_records() else {
+        tracing::warn!("cannot read every Appium record; leaving the sweep for later");
+        return;
+    };
+    let deadline = std::time::Instant::now() + SWEEP_BUDGET;
+    for (session_id, port) in super::appium_server::gone_server_records(records.clone(), &running) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if let Some(port) = port {
+            let held_by_others = super::appium_server::wda_ports_held_by_others(
+                &session_id,
+                records.clone(),
+                &running,
+            );
+            super::appium_server::stop_wda_listeners(port, &held_by_others);
+        }
+        forget_record(&session_id);
+    }
+}
+
+/// How long one sweep of gone servers may take, well inside the port lock's
+/// 30 s timeout.
+const SWEEP_BUDGET: Duration = Duration::from_secs(20);
 
 /// Is a process still alive?
 ///
@@ -940,9 +1017,69 @@ fn wda_ports_of_other_sessions(session_id: &str) -> Vec<u16> {
 /// signal 0, so this check would be useless for a child nobody waits on. See
 /// the note on [`start_server`].
 fn process_is_alive(pid: u32) -> bool {
+    // A pid read from a record may be anything: never let it become 0 or a
+    // negative (group) pid.
+    let Some(pid) = ah_domain_types::owned_process::plain_pid(pid) else {
+        return false;
+    };
     // SAFETY: signal 0 performs the permission and existence check without
-    // delivering anything.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    // delivering anything; `pid` is a positive pid other than init's.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Stop session `session_id`'s Appium server; answers a pid it sent SIGTERM
+/// to. Blocks for up to 10 s in all, however many candidates there are.
+///
+/// The candidates are every process of this user whose command line is this
+/// session's Appium server, from a snapshot of this user's processes, and
+/// `record`'s pid when the snapshot does not name it
+/// ([`super::appium_server::server_candidates`]): the snapshot is always
+/// searched, because a forged record may name an admitted decoy. Every signal
+/// goes only to a pid [`super::appium_server::our_running_server_pid`] admits
+/// at that moment: a start time present and matching, the process this
+/// user's and running Appium `server` with the session's own directory as
+/// `--tmp` (SEC-764). A record without a start time (an older build's) is
+/// never admitted for its pid.
+fn stop_server_process(session_id: &str, record: Option<&AppiumServerRecord>) -> Option<u32> {
+    use super::appium_server::{our_running_server_pid, server_candidates, stop_admitted_servers};
+    let dir = session_appium_dir(session_id);
+    let snapshot = super::appium_server::processes_of_this_user();
+    if snapshot.is_none() {
+        tracing::warn!(
+            session_id,
+            "cannot list this user's processes completely; only the recorded Appium pid is \
+             considered"
+        );
+    }
+    let candidates = server_candidates(
+        record,
+        snapshot.as_deref(),
+        &dir,
+        ah_domain_types::owned_process::process_start_time,
+    );
+    let admitted = |(pid, start): (u32, Option<u64>)| {
+        let candidate = AppiumServerRecord {
+            pid,
+            endpoint: String::new(),
+            restart_count: 0,
+            wda_port: None,
+            pid_start_time: start,
+        };
+        our_running_server_pid(&candidate, &dir).ok()
+    };
+    stop_admitted_servers(
+        &candidates,
+        admitted,
+        // SAFETY: `pid` was just admitted: a positive pid other than init's,
+        // of this user's Appium server for this session.
+        |pid, signal| unsafe {
+            libc::kill(pid, signal);
+        },
+        || std::thread::sleep(Duration::from_millis(100)),
+        100,
+    )
+    .first()
+    .map(|(pid, _)| *pid)
 }
 
 /// Start an Appium server for `session_id` on `endpoint`, bounded by the life
@@ -1025,8 +1162,8 @@ pub async fn start_server(
          run inside the dev shell or install the packaged runtime.",
     )?;
 
-    // The log and the config both carry the base path: they live in the
-    // session's artifacts dir, which must be the operator's alone.
+    // The log carries the base path: it lives in the session's artifacts dir,
+    // which must be the operator's alone.
     let private_dir = log_path
         .parent()
         .ok_or_else(|| anyhow!("Appium log path {} has no parent", log_path.display()))?;
@@ -1037,32 +1174,43 @@ pub async fn start_server(
     // and the record — saved now, before the up-to-90 s wait for `/status`, and
     // removed if the server never becomes ready — is what the next chooser
     // reads (SEC-764).
+    stop_orphaned_wda();
     let port_lock = lock_wda_ports()?;
-    let wda_port = appium_server::allocate_wda_port(&wda_ports_of_other_sessions(session_id))?;
-    let config =
-        appium_server::write_server_config(private_dir, &address, &base_path, Some(wda_port))?;
+    let wda_port = appium_server::allocate_wda_port(&wda_ports_of_other_sessions(session_id)?)?;
+    // The config, base path included, goes to Appium through a pipe, never a
+    // file (SEC-764); one an older build left behind is removed.
+    let _ = std::fs::remove_file(private_dir.join("appium-server.json"));
+    let config = appium_server::server_config(&address, &base_path, Some(wda_port));
+    let pid = appium_server::spawn_guarded(&appium, &config, private_dir, log_path, host_pid)?;
 
-    let pid = appium_server::spawn_guarded(&appium, &config, log_path, host_pid)?;
-
+    if private_dir.display().to_string() != session_appium_dir(session_id) {
+        tracing::warn!(
+            session_id,
+            dir = %private_dir.display(),
+            "the Appium directory is not at the session's usual path; its server will not be \
+             recognised as running"
+        );
+    }
     let record = AppiumServerRecord {
         pid,
         endpoint: endpoint.clone(),
         restart_count,
         wda_port: Some(wda_port),
+        pid_start_time: ah_domain_types::owned_process::process_start_time(pid),
     };
     // No WebDriver session has run yet, so no WebDriverAgent exists: the
     // failure paths below stop Appium only.
     if let Err(error) = save_record(session_id, &record) {
         // Never hold the lock across an await.
         drop(port_lock);
-        stop_pid(pid, None).await;
+        stop_pid(session_id, &record, false).await;
         return Err(error);
     }
     drop(port_lock);
 
     let client = Mac2Client::new(&endpoint);
     if let Err(error) = wait_for_server(&client, pid, Duration::from_secs(90)).await {
-        stop_pid(pid, None).await;
+        stop_pid(session_id, &record, false).await;
         // Only our own record: a replacement may have saved its own since.
         let lock = lock_wda_ports();
         if lock.is_ok() && appium_server::record_names_pid(load_record(session_id).as_ref(), pid) {
@@ -1098,35 +1246,18 @@ async fn wait_for_server(client: &Mac2Client, pid: u32, timeout: Duration) -> Re
     }
 }
 
-fn signal(pid: u32, signal: libc::c_int) -> bool {
-    // Only the server's own pid is signalled, never a negative (process-group)
-    // pid: the server is not a group leader — the launcher shell was — so a
-    // group signal would land on whatever group happens to carry that id.
-    //
-    // SAFETY: ordinary signal delivery; failure is reported through the return
-    // value and never assumed away.
-    unsafe { libc::kill(pid as libc::pid_t, signal) == 0 }
-}
-
 /// Stop a server process, escalating to SIGKILL if it does not go quietly.
 ///
 /// SIGTERM first because Appium uses it to shut the WebDriverAgentMac XCTest
 /// runner down. Killing Appium outright (or Appium crashing) strands that
-/// runner on its port, still listening without authentication, so afterwards
-/// the WebDriverAgent of session `wda.0` still listening on port `wda.1` is
-/// stopped too ([`stop_wda_of`]). `None` when no WebDriverAgent can exist yet.
-async fn stop_pid(pid: u32, wda: Option<(&str, u16)>) {
-    if process_is_alive(pid) {
-        signal(pid, libc::SIGTERM);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while process_is_alive(pid) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if process_is_alive(pid) {
-            signal(pid, libc::SIGKILL);
-        }
-    }
-    if let Some((session_id, port)) = wda {
+/// runner on its port, still listening without authentication, so afterwards,
+/// when `with_wda`, the WebDriverAgent still listening on the record's port is
+/// stopped too ([`stop_wda_of`]); not when no WebDriverAgent can exist yet.
+/// Signals only as [`stop_server_process`] admits.
+async fn stop_pid(session_id: &str, record: &AppiumServerRecord, with_wda: bool) {
+    let (session, owned) = (session_id.to_string(), record.clone());
+    let _ = tokio::task::spawn_blocking(move || stop_server_process(&session, Some(&owned))).await;
+    if let (true, Some(port)) = (with_wda, record.wda_port) {
         stop_wda_of(session_id, port);
     }
 }
@@ -1151,11 +1282,16 @@ fn lock_wda_ports() -> Result<std::fs::File> {
 /// Stop the WebDriverAgent session `session_id`'s server left on `port`,
 /// unless another live session's server was given that port in the meantime
 /// (re-checked under the port lock), whose WebDriverAgent it then is.
+///
+/// Skipped when this user's processes cannot be listed completely: which
+/// sessions still hold the port is then unknown.
 fn stop_wda_of(session_id: &str, port: u16) {
     // Best effort: without the lock the check is still made, unserialised.
     let _lock = lock_wda_ports();
-    let held_by_others = wda_ports_of_other_sessions(session_id);
-    super::appium_server::stop_wda_listeners(port, &held_by_others);
+    match wda_ports_of_other_sessions(session_id) {
+        Ok(held_by_others) => super::appium_server::stop_wda_listeners(port, &held_by_others),
+        Err(error) => tracing::warn!(session_id, port, "{error:#}; WebDriverAgent left running"),
+    }
 }
 
 /// Stop the recorded Appium server, returning the pid it signalled.
@@ -1165,23 +1301,33 @@ fn stop_wda_of(session_id: &str, port: u16) {
 /// if it does not, and then stops whatever of this user's still listens on
 /// the server's WebDriverAgent port, as [`stop_pid`] does (SEC-764). It does
 /// not wait for Appium's own port to close; [`restart_server`] does.
+///
+/// Every stop also stops the WebDriverAgent other gone servers left behind
+/// ([`stop_orphaned_wda`]), whether or not this session had a record.
+///
+/// How long it can block, which bounds a teardown and each session of
+/// `ah desktop stop-all` (the daemon's revocation does not wait for it): up
+/// to 10 s for the server, then for its WebDriverAgent up to 30 s waiting for
+/// the port lock plus 3 s, then for the sweep up to 30 s for the lock plus
+/// [`SWEEP_BUDGET`] (each gone server's cleanup can overrun it by one
+/// WebDriverAgent stop). Every `ps` and `lsof` gives up after 5 s. Roughly
+/// 1.5 minutes in the worst case, typically well under a second.
 pub fn stop_server(session_id: &str) -> Option<u32> {
-    let record = load_record(session_id)?;
-    let signalled = process_is_alive(record.pid) && signal(record.pid, libc::SIGTERM);
-    if signalled {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while process_is_alive(record.pid) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if process_is_alive(record.pid) {
-            signal(record.pid, libc::SIGKILL);
-        }
-    }
-    if let Some(port) = record.wda_port {
+    let stopped = stop_recorded_server(session_id);
+    stop_orphaned_wda();
+    stopped
+}
+
+fn stop_recorded_server(session_id: &str) -> Option<u32> {
+    // The record is a file, not proof of which process is ours (SEC-764); a
+    // refused or unreadable one still has the session's server looked for.
+    let record = load_record(session_id);
+    let signalled = stop_server_process(session_id, record.as_ref());
+    if let Some(port) = record.as_ref().and_then(|record| record.wda_port) {
         stop_wda_of(session_id, port);
     }
     forget_record(session_id);
-    signalled.then_some(record.pid)
+    signalled
 }
 
 /// [`stop_server`] from async code: it blocks for up to ~15 s, so it runs on
@@ -1211,11 +1357,7 @@ pub async fn restart_server(
     let restart_count = previous.as_ref().map(|r| r.restart_count + 1).unwrap_or(1);
 
     if let Some(previous) = &previous {
-        stop_pid(
-            previous.pid,
-            previous.wda_port.map(|port| (session_id, port)),
-        )
-        .await;
+        stop_pid(session_id, previous, true).await;
     }
     forget_record(session_id);
 
