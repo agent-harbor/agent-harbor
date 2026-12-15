@@ -1,0 +1,102 @@
+#+TITLE: clippy-driver also records CLIPPY_ARGS under names other than "linux" (64, 32, 16, gnu, neovim), so the hook's dep-info workaround misses those crates and every clippy run re-checks them and everything above them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor =agents= at c33e57bc0f and its parents (the pre-commit =clippy= hook's own command); toolchain rustc and clippy 1.94.1 (e408947bf 2026-03-25), /nix/store/3zgasv06biscyblgcxsgclgb3ckmj09l-rust-minimal-1.94.1; high-mem-server
+  :area: the pre-commit =clippy= hook and the pre-push =clippy-workspace= gate (=scripts/hooks/clippy-lint-args.sh=, =scripts/hooks/check-clippy-depinfo-workaround.sh=)
+  :related: [[file:2026-12-04-under-no-deps-clippy-records-clippy-args-as-linux-so-every-run-re-checks-path-dependencies.org][2026-12-04 issue: CLIPPY_ARGS recorded as "linux"]]
+  :END:
+
+* Observed
+
+  - A commit touching one file each in =ah-config-types= and =ah-cli= runs the
+    pre-commit =clippy= hook over those packages and their dependents (the
+    =clippy-scope.py= selection). On high-mem-server that hook's clippy did not
+    finish in any of five consecutive runs on the same target directory, although
+    no source changed between them: four hooked commits cut at their caps (two
+    58-minute runs, two 60-minute runs), then one 90-minute run of the same
+    hook command through =prek run --stage pre-commit clippy= with the same
+    staged files.
+  - It did not converge because each run re-checked crates the previous run
+    had just finished. In one 90-minute run 1,807 =.rmeta= files were written
+    and the target directory grew by 501 (2,985 to 3,486). The next run, with
+    identical arguments and environment, rewrote 753 =.rmeta= files in its
+    first 33 minutes while the total stayed at 3,486. Its first rewrites were
+    leaf workspace crates:
+    =ah-proc-contain=, =ah-db-migrations=, =ah-foreign-sqlite=,
+    =agentharborfs-core=, =ah-identity-provider=, =ah-vault=,
+    =ah-domain-types=.
+  - The dep-info (=.d=) files in that target directory record the hook's
+    clippy arguments
+    (=--no-deps__CLIPPY_HACKERY__-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__=)
+    under these variable names:
+    | name          | =.d= files |
+    |---------------+------------|
+    | =CLIPPY_ARGS= |       1762 |
+    | =linux=       |        107 |
+    | =64=          |         11 |
+    | =32=          |          3 |
+    | =16=          |          1 |
+    | =gnu=         |          1 |
+    | =neovim=      |          1 |
+    The workaround sets =linux= to the recorded value for the hook's own cargo,
+    so the =CLIPPY_ARGS= and =linux= crates stay fresh. The 17 crates recorded
+    under the other names find their variable unset on every run, are marked
+    dirty, and take every crate above them with them:
+    | crate (=.d= file)                         | name     |
+    |-------------------------------------------+----------|
+    | =ah_domain_types-e06a67cc8da528ba=        | =16=     |
+    | =ah_identity_provider-753f77041266f811=   | =32=     |
+    | =ah_key_custody-17cb6d89f114ead5=         | =32=     |
+    | =stackable_hooks-c5bfc7b2838a15f8=        | =32=     |
+    | =agentharborfs_core-0f4b0f32ab644180=     | =64=     |
+    | =ah_approval_surface-e6b4574c9d5d9437=    | =64=     |
+    | =ah_db_migrations-7d1185fd48248e9a=       | =64=     |
+    | =ah_foreign_sqlite-2ceafc1d210f6b46=      | =64=     |
+    | =ah_fs_snapshots_traits-e48acaf43e931c48= | =64=     |
+    | =ah_identifiers-a306aecbc5c7c1d4=         | =64=     |
+    | =ah_l10n-09f3cf608b869a00=                | =64=     |
+    | =ah_l10n-cf3bcc32d4abdc1b=                | =64=     |
+    | =ah_proc_contain-4a4d2ea2a8dbd56d=        | =64=     |
+    | =ah_remote_exec-e1213af61396dda3=         | =64=     |
+    | =ah_ssh_bridge-58d0837923e48883=          | =64=     |
+    | =ah_vault-faf26d656623907e=               | =gnu=    |
+    | =ah_mux-416d3b3b6cbc9390=                 | =neovim= |
+    Like the crates in the 2026-12-04 issue, their dep-info has no
+    =CLIPPY_CONF_DIR= line. =ah-domain-types= sits low in the dependency graph,
+    so most of the hook's scope is above at least one of them.
+  - The detector did not report it. The =clippy-depinfo-workaround-check= hook
+    printed =(no files to check)Skipped=: it runs only when the toolchain pin,
+    =.pre-commit-config.yaml= or its own scripts change. Its two-crate probe
+    workspace checks only that the non-primary crate records the workaround's
+    name (=linux=), so it cannot see the other names the real workspace gets.
+
+* Expected
+
+  A clippy run with unchanged sources and arguments re-checks nothing, so a
+  hook run that was cut off finishes on the next run, as it does for the crates
+  recorded under =CLIPPY_ARGS= or =linux=.
+
+* Cause (probable)
+
+  The same defect as the 2026-12-04 issue: under =--no-deps= a non-primary
+  crate's dep-info records =CLIPPY_ARGS= by the pre-interned symbol index, and
+  the plain-rustc path resolves that index in rustc's own symbol table. The
+  results here (=linux=, =64=, =32=, =16=, =gnu=, =neovim=) suggest the index
+  does not land on one fixed symbol, so no single extra variable is a complete
+  workaround. Not confirmed against the clippy source.
+
+* Suggested direction
+
+  - Do not lint non-primary path dependencies under =--no-deps= with plain
+    rustc callbacks: select the whole affected set as primary packages, or drop
+    =--no-deps= for workspace path dependencies, so =CLIPPY_ARGS= is recorded
+    by name.
+  - Or move the pin to a toolchain that records =CLIPPY_ARGS= for non-primary
+    crates (the 2026-12-04 issue's removal condition).
+  - Extend the detector to read the dep-info of the real target directory
+    (every =# env-dep:= line carrying the clippy argument value) instead of
+    only a two-crate probe, and to run when a hook run is slow rather than
+    only when the toolchain pin changes.
