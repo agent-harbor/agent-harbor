@@ -314,6 +314,39 @@ only once every OpenAI account is really exhausted.
   account is exhausted, and with the setting off it never carries it; Codex's own state shows the feature enabled in
   the first two cases; the decision to pass or strip is an audit event and a metric.
 
+### RLP-AREQ9: `agy`'s cloud Remote Agents (`aicode.googleapis.com`) and Remote Control RPCs are served by the remote proxy
+
+☐ Approved 2026-12-14 (operator decision), not yet implemented. Issue:
+[2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org](../issues/2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org).
+Plan: [2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org](../milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org).
+Design: [Remote-LLM-Proxy-Google-Logins.md § Serving without custody](Remote-LLM-Proxy-Google-Logins.md#serving-without-custody).
+
+`aicode.googleapis.com` (used by `agy --remote-agent`,
+`/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*`) is included in
+`agy`'s intercepted provider hosts and receives the same proxy-side Google
+OAuth credential injection as `agy`'s Cloud Code hosts, and Antigravity's
+Remote Control RPCs (`/v1internal:listInstances`,
+`/v1internal:connectInstance`, `/v1internal:proxyCommand`) are admitted on
+`agy`'s Cloud Code hosts rather than denied in `CLOUD_CODE_DENIED`, so
+launching and managing Antigravity cloud and Remote Control sessions works
+under remote-proxy / held-login mode without opting `agy` out via
+`llm-proxy.direct-agents` or bypassing `ah`. Credential-minting,
+device-revocation, web-push, and global user-settings-write methods remain
+denied.
+
+- _Rationale:_ `agy --remote-agent` and `agy --remote-control` are built-in
+  Antigravity CLI workflows; leaving `aicode.googleapis.com` outside the
+  proxy's intercepted set tunnels the held-login placeholder Bearer token
+  straight to Google (`401 UNAUTHENTICATED`), and denying Remote Control
+  RPCs forces the operator off the proxy to manage remote sessions.
+- _Observed:_ an `agy --remote-agent` launch through the remote proxy
+  (without `llm-proxy.direct-agents`) connects to `aicode.googleapis.com`
+  through the relay, receives the proxy-injected Google OAuth access token
+  over HTTP/2 gRPC, and creates and runs a cloud conversation without
+  `401 UNAUTHENTICATED`; Remote Control RPCs (`listInstances`,
+  `connectInstance`, `proxyCommand`) pass the Cloud Code path policy while
+  minting/revocation/settings-write methods stay refused `403`.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |

@@ -25,7 +25,8 @@
  * - URL structure: /app for main, /app/{id} for conversations
  * - Quality modes (Fast/Quality/Creative) instead of model selection
  *
- * @see milestones/Cloud-Automation.status.md - Milestone M-Live-Gemini
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) - Milestone M-Live-Gemini
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

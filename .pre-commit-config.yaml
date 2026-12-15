@@ -271,6 +271,19 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/hooks/check-webui-deps-pin\.py|scripts/test_check_webui_deps_pin\.py)$
         pass_filenames: false
 
+      - id: webui-sw-notes-bundle
+        name: the service worker's notes bundle compiles its t tags
+        # Builds the worker's AHNotes bundle with webui/app/sw-notes.config.ts
+        # through Vite (seconds) and requires its `t` tags compiled, with the
+        # l10n plugin removed as the negative control (specs/Localization.md
+        # § Message API). A plain esbuild bundle broke every hermetic WebUI
+        # build (issues/2026-12-14-the-service-workers-notes-bundle-*). Needs
+        # the workspace's node_modules, like eslint.
+        entry: node tests/webui-sw-notes-bundle.test.mjs
+        language: system
+        files: ^(?:tests/webui-sw-notes-bundle\.test\.mjs|webui/app/(?:sw-notes\.config\.ts|source-aliases\.ts|scripts/build-csr\.sh|src/lib/notes/note-queue\.ts)|webui/shared/src/l10n/.*)$
+        pass_filenames: false
+
       - id: webui-csr-deps-contract
         name: the WebUI dependency oracle agrees with nix/webui-csr.nix
         # The oracle hard-codes both pins; a repin that moves only the Nix
@@ -280,6 +293,21 @@ repos:
         files: ^(?:nix/webui-csr\.nix|tests/webui_csr_deps_contract\.py)$
         pass_filenames: false
         stages: [pre-commit, pre-push, manual]
+
+      - id: milestone-tracker-format
+        name: Milestone trackers use Org
+        entry: python3 scripts/hooks/check_milestone_tracker_format.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit, pre-push, manual]
+
+      - id: verify-milestone-tracker-format
+        name: Verify the milestone tracker format guard
+        entry: python3 -m unittest scripts.test_check_milestone_tracker_format
+        language: system
+        files: ^(\.pre-commit-config\.yaml|scripts/hooks/check_milestone_tracker_format\.py|scripts/test_check_milestone_tracker_format\.py)$
+        pass_filenames: false
 
       - id: windows-path-length
         name: tracked paths fit the Windows runners' MAX_PATH
@@ -325,6 +353,19 @@ repos:
         language: system
         files: \.(rs|ts|tsx|toml|org|md)$
         types: [file]
+
+      - id: hard-credential-spec
+        name: hard-credential spec statuses follow the shipped CLI
+        # scripts/check-hard-credential-spec.py keeps the M20/M23 status rows,
+        # the sealed browser-profile object name and the batch-mint wording of
+        # specs/Hard-Credential-Enrollment-and-Transfer.md in step with the
+        # clap sources it reads. It runs when the spec, one of those sources or
+        # the check itself changes; `--self-test` first proves each scanner
+        # flags its sample, so "read nothing" never passes as "found nothing".
+        entry: python3 scripts/check-hard-credential-spec.py --self-test
+        language: system
+        files: ^(specs/Hard-Credential-Enrollment-and-Transfer\.md|crates/ah-cli/src/credentials/(commands|email_forwarding)\.rs|scripts/check-hard-credential-spec\.py)$
+        pass_filenames: false
 
       - id: migrations-append-only
         name: migrations in the freeze set are frozen (comment edits excepted)
@@ -1020,7 +1061,8 @@ repos:
         files: \.(md)$
         # The pinned branching-policy snapshot is upstream text checked by
         # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
-        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records preserve historical wording.
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1066,7 +1108,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       - id: markdownlint-fix
@@ -1082,7 +1125,8 @@ repos:
         files: \.md$
         # The pinned branching-policy snapshot must stay byte-identical to
         # upstream: SOURCE.toml records a SHA-256 per file.
-        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
+        # Archived milestone records retain headings and line references.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/|docs/archive/milestone-status/(?!README\.md$))
         types: [file]
 
       # ========================================================================
@@ -1113,7 +1157,8 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py prettier --check --ignore-unknown --log-level warn --write --
         language: system
         types: [text]
-        exclude: (\.yarn|^third_party/)
+        # Keep line references in archived milestone records.
+        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$))
 
       # ========================================================================
       # Rust formatting
@@ -1391,6 +1436,19 @@ repos:
         language: system
         pass_filenames: false
         files: ^(webui/l10n/.*\.(po|pot|json)|l10n/(locales|glossary)\.toml|webui/shared/src/l10n/tooling/(check|po|keys)\.ts|scripts/l10n-check\.ts)$
+      - id: l10n-extract-check
+        name: The WebUI's localization templates are current
+        # Re-extracts the t`…`/tn literals and typed IDs and fails when a
+        # webui/l10n/templates/*.pot, a merged locale catalog or the generated
+        # msg typings differ from what `just l10n-extract` writes
+        # (specs/Localization.md § Message API, "Extraction"). Runs on any
+        # WebUI source, catalog or tooling change; CI runs it through
+        # `prek run --all-files` (ci.yml). Fix: run `just l10n-extract` and
+        # commit the result.
+        entry: yarn tsx scripts/l10n-extract-webui.ts --check
+        language: system
+        pass_filenames: false
+        files: ^(webui/(app|shared|admin)/src/.*\.(ts|tsx)|webui/l10n/.*\.(po|pot|json)|scripts/l10n-extract-webui\.ts)$
       - id: milestone-status-gate
         name: Milestone status gate (evidence-derived)
         # Durable-Execution-State-and-HA M8 CI status gate: a milestone may only

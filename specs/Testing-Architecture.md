@@ -131,7 +131,7 @@ Milestone TA‑3 — Remote Mode Surface with Mock API
 ### References
 
 - CLI flow and behaviors: [CLI.md](CLI.md)
-- TUI testing foundations and status: [TUI.status.md](../milestones/TUI.status.md)
+- TUI testing foundations and status: [TUI.status.md](../docs/archive/milestone-status/TUI.md)
 - Mock agent test guide: [AGENTS.md](../tests/tools/mock-agent/AGENTS.md)
 - Snapshot providers overview: [FS-Snapshots-Overview](FS-Snapshots/FS-Snapshots-Overview.md)
 - REST service contract (for TA‑3 scope): [REST-Service/API.md](REST-Service/API.md)

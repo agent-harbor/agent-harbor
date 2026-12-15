@@ -75,7 +75,7 @@
 
 * Related
   - [[file:../specs/ACP.extensions.md][ACP.extensions.md]] § "Capability Advertisement", § "Custom Methods", § "Notifications".
-  - [[file:../milestones/ACP.server.status.md][ACP.server.status.md]] (workspace and pipeline extensions planned).
+  - [[file:../docs/archive/milestone-status/ACP.server.md][ACP.server.status.md]] (workspace and pipeline extensions planned).
   - =2026-12-10-acp-extensions-gives-the-snapshot-and-branch-methods-two-names-ah-and-harbor.org= (this audit).
 
 * Confirmation

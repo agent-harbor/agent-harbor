@@ -13,7 +13,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Extend the matrix test infrastructure to support multiple test delivery mechanisms (ACP client, LocalTaskManager, RestTaskManager) with a unified harness abstraction
-  :related_specs: [[file:ACP-Test-Matrix-Refactor.plan.org][ACP-Test-Matrix-Refactor.plan.org]], [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]], [[file:REST-Service/REST-Service.status.md][REST-Service.status.md]]
+  :related_specs: [[file:ACP-Test-Matrix-Refactor.plan.org][ACP-Test-Matrix-Refactor.plan.org]], [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]], [[file:../docs/archive/milestone-status/REST-Service/REST-Service.md][REST-Service.status.md]]
   :END:
 
   The current matrix test infrastructure (from ACP-Test-Matrix-Refactor) runs scenarios
@@ -1162,7 +1162,7 @@
 
   - [[file:ACP-Test-Matrix-Refactor.plan.org][ACP-Test-Matrix-Refactor.plan.org]] - Matrix test infrastructure
   - [[file:LLM-API-Proxy-Integration-Tests.plan.org][LLM-API-Proxy-Integration-Tests.plan.org]] - LLM API Proxy test setup
-  - [[file:REST-Service/REST-Service.status.md][REST-Service.status.md]] - REST API implementation
+  - [[file:../docs/archive/milestone-status/REST-Service/REST-Service.md][REST-Service.status.md]] - REST API implementation
   - crates/ah-core/src/task_manager.rs - TaskManager trait definition
   - crates/ah-core/src/local_task_manager.rs - LocalTaskManager implementation
   - crates/ah-core/src/rest_task_manager.rs - RestTaskManager implementation

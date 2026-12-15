@@ -3783,7 +3783,25 @@
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;
         appimage-runtime-aarch64 = appimageRuntime.runtimes.aarch64;
         appimage-toolset = appimageRuntime.toolset;
-        ah-background = linuxBackground.native;
+        # `.readBackCandidate` (never shipped, not built by any workflow) is
+        # ah-background with GNOME Shell put on the notification read-back
+        # allowlist, which ships empty (finding 138): the opt-in nixosTest
+        # ah-voice-read-back-desktop-test checks that candidate's action path
+        # with it, and only that run may justify a non-empty allowlist.
+        ah-background = linuxBackground.native // {
+          readBackCandidate = linuxBackground.mkNative (
+            linuxBackground.binary.overrideAttrs (old: {
+              pname = "agent-harbor-background-read-back-candidate";
+              doCheck = false;
+              postPatch = (old.postPatch or "") + ''
+                substituteInPlace crates/ah-background/src/notifications.rs \
+                  --replace-fail \
+                    'const ALLOWLISTED_SERVERS: &[(&str, &str)] = &[];' \
+                    'const ALLOWLISTED_SERVERS: &[(&str, &str)] = &[("gnome-shell", "GNOME")];'
+              '';
+            })
+          );
+        };
         ah-background-portable = linuxBackground.portable;
         ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;
         ah-background-portable-release = linuxBackground.mkPortable linuxBackgroundRelease;

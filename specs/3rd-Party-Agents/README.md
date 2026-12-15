@@ -1,6 +1,6 @@
 # Third-Party Agents — Media & Context Handling (Draft)
 
-> This document describes the tasks and open questions around delivering non-text inputs (images, audio, etc.) from ACP clients to the third-party agents we host inside Agent Harbor. It complements the per-agent guides inside this folder and the recorder/command-tracing specs referenced throughout `milestones/ACP.server.status.md`.
+> This document describes the tasks and open questions around delivering non-text inputs (images, audio, etc.) from ACP clients to the third-party agents we host inside Agent Harbor. It complements the per-agent guides inside this folder and the recorder/command-tracing specs referenced throughout the [archived ACP server record](../../docs/archive/milestone-status/ACP.server.md).
 
 ## 1. Goals
 
@@ -56,7 +56,7 @@ Therefore, Agent Harbor needs a consistent way to:
 
 - Updated per-agent specs in `specs/3rd-Party-Agents/` detailing how each agent handles media inputs (or why it doesn’t).
 - New sections in `specs/REST-Service/API.md` / `specs/ACP.extensions.md` describing the REST/ACP endpoints used to receive and manage attachments.
-- Implementation plan (Milestones in `milestones/ACP.server.status.md`) capturing:
+- Implementation plan (Milestones in `docs/archive/milestone-status/ACP.server.md`) capturing:
   - Media staging subsystem
   - Agent-specific translation layers
   - Recorder + snapshot integration (ensuring media files map to snapshots/time-travel)
@@ -76,4 +76,4 @@ Therefore, Agent Harbor needs a consistent way to:
 
 1. Assign owners for each research task above (ACP protocol review, per-agent audits, staging design, etc.).
 2. Track findings in this document (sections per agent/content type).
-3. Once the research solidifies, translate outcomes into actionable tickets/milestones in `milestones/ACP.server.status.md` and associated implementation specs.
+3. Once the research solidifies, translate outcomes into actionable tickets/milestones in `docs/archive/milestone-status/ACP.server.md` and associated implementation specs.

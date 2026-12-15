@@ -155,7 +155,17 @@ credentials reauth`). The rejection is remembered for that refresh token,
 - **Hosts.** The access token is presented, as `Authorization: Bearer` in
   place of the placeholder, to agy's Cloud Code hosts
   (`cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`,
-  `businessaicode.googleapis.com`) and to agy's **identity host**
+  `businessaicode.googleapis.com`), to agy's cloud Remote Agents host
+  `aicode.googleapis.com` (`☐` approved 2026-12-14,
+  [RLP-AREQ9](Remote-LLM-Proxy.md#rlp-areq9-agys-cloud-remote-agents-aicodegoogleapiscom-and-remote-control-rpcs-are-served-by-the-remote-proxy),
+  not yet implemented — serves `agy --remote-agent` HTTP/2 gRPC calls under
+  `/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*`; adding it
+  extends the proxy CA's name constraints / requires rotating the proxy CA
+  and requires a held refresh token carrying agy's `aicode` OAuth scope;
+  `RLP-AREQ9` also admits Remote Control RPCs `/v1internal:listInstances`,
+  `/v1internal:connectInstance`, and `/v1internal:proxyCommand` on the Cloud
+  Code hosts while keeping minting/revocation/settings-write methods
+  denied), and to agy's **identity host**
   `www.googleapis.com` for its user-info lookup only: `GET
 /oauth2/v2/userinfo` (or `/oauth2/v3/userinfo`). agy 1.4.5 refuses to
   start without it ("Eligibility check failed: failed to fetch user info:

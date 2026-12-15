@@ -59,6 +59,7 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
@@ -452,6 +453,10 @@ pub use pending_drafts::{
 
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
+/// The fleet balance history: samples and waste events (FBAL-M4).
+pub use fleet_balance_history::{
+    BalanceRollupRow, BalanceSampleRow, FleetBalanceHistory, WasteRow,
 };
 /// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
 pub use fleet_remedies::{

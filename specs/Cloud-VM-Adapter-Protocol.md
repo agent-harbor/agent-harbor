@@ -1399,7 +1399,7 @@ first-class home in protocol_version 1.
 ## B. See also
 
 - [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md) — campaign brief.
-- [Cloud-VM-Adapters.status.md](../milestones/Cloud-VM-Adapters.status.md) —
+- [Cloud-VM-Adapters.status.md](../docs/archive/milestone-status/Cloud-VM-Adapters.md) —
   milestone tracker.
 - `docs/research/Cloud-VM-*.md` — the 12 Phase-1 research docs
   whose 55 numbered items this protocol synthesises.

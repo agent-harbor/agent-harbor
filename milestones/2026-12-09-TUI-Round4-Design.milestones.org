@@ -582,3 +582,59 @@ conservative answer):
 - =webui/app/src/stories/tui/DesignDirections4.stories.tsx=, =CastPlayer.tsx=, =cast-contrast.ts=
 - =webui/app/src/stories/tui/__tests__/design-directions-4.test.ts= (the mockups' checks to run on the real casts)
 - =specs/WebUI-Testing-Architecture.md= WTA-AREQ15 (captures, casts, the player, =cast-frames.mjs=)
+
+** LEGACY-M30: Draft multi-agent selection legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/R2.md][Draft multi-agent selection historical record]].
+
+*** Deliverables
+    - [ ] Preserve R2 M2–M5 asynchronous model selection, recovery and release-scenario gaps. Keep covered multi-agent UI behaviors in the existing TUI model/menu and scenario milestones.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M31: TUI input legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/R3.md][TUI input historical record]].
+
+*** Deliverables
+    - [ ] TUIR-M5 owns the current composer. Carry forward R3 navigation/scrolling, autocomplete, autosave, footer and mouse acceptance that remains unresolved under the current TUI.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M38: TUI Dashboard MVP legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/TUI-Dashboard-MVP.md][TUI Dashboard MVP historical record]].
+
+*** Deliverables
+    - [ ] The round-4 plan governs current dashboard interaction; preserve unverified partially implemented/untested QA cases, especially live scenario fixtures, in the TUI dashboard work alongside the existing live scenario loop plan.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M39: TUI legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/TUI.md][TUI historical record]].
+
+*** Deliverables
+    - [ ] Retain settings, task-dashboard and hard-gated packaging/documentation acceptance not accounted for by TUIR or STL. Existing TUIR interaction milestones own their updated designs; the January test report stays historical.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
