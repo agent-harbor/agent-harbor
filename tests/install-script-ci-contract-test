@@ -172,7 +172,10 @@ expect_contains "release deploy" "$release_yml" "pages deploy dist --project-nam
 # yarn.lock: the v0.6.18 release run 47553558733 failed its deploy with
 # "Unable to locate executable file: yarn". The job runs Wrangler from the
 # flake's pinned nixpkgs instead, as its bundle step runs PowerShell.
-install_job="$(awk '/^  generate-install-script:/{p=1;print;next} p&&/^  [a-z][a-z0-9-]*:$/{exit} p' "${root}/.github/workflows/release.yml")"
+# The deploy is its own job, after the repositories serve the script's keys
+# (specs/Packaging.md, Publishing the install script;
+# tests/install_script_publish_order_contract.py checks its dependencies).
+install_job="$(awk '/^  deploy-install-script:/{p=1;print;next} p&&/^  [a-z][a-z0-9-]*:$/{exit} p' "${root}/.github/workflows/release.yml")"
 expect_lacks "release deploy job" "$install_job" "cloudflare/wrangler-action"
 expect_contains "release deploy job" "$install_job" \
   "nix shell --inputs-from . nixpkgs#wrangler -c wrangler pages deploy dist --project-name=agent-harbor-install --branch=main"
