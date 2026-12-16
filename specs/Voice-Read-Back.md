@@ -67,6 +67,11 @@ with "Confirm, change, or discard?". The answer is parsed as any read-back answe
 Doubt never confirms and never discards. A confirm or a discard is followed by "Done. Say undo to
 take it back", and "undo" within 10 s reverses it.
 
+A verdict whose decision the user delegated
+([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call)) is read back once,
+as "Recorded: …", with no "Confirm, change, or discard?"; "undo" within 10 s reverses it.
+_Approved 2026-12-16 by ZK (call-demo q21)._
+
 _The call's verdict: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 ## When the Read-Back Comes

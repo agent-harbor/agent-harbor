@@ -433,7 +433,9 @@ async def test_frames_out_of_order_are_refused():
         await warmed(hub)
         await hub.send_json(prepare_frame(talker="minicpm"))
         assert "already prepared" in (await next_json(hub, "error"))["message"]
-        await hub.send_json({"type": "next"})  # the inbox commands await their approval: ignored
+        # The inbox commands (approved 2026-11-30 by ZK, call-surfaces q4) need an answered inbox call.
+        await hub.send_json({"type": "next"})
+        assert (await next_json(hub, "error"))["message"] == "next outside an inbox call"
         await hub.send_json({"type": "stage", "kind": "urgent"})
         assert "unknown message type" in (await next_json(hub, "error"))["message"]
         await hub.close()
