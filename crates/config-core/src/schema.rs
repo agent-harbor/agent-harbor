@@ -77,6 +77,12 @@ pub struct SchemaRoot {
     #[serde(default, rename = "secret-shielding")]
     pub secret_shielding: Option<ah_config_types::secret_shielding::SecretShieldingConfig>,
 
+    /// Active Proxy options (`[active-proxy]`): today the asynchronous
+    /// question rewrite (`[active-proxy.rewrite-sync-questions]`). See
+    /// `specs/Active-Proxy.md` § "Asynchronous question rewrite".
+    #[serde(default, rename = "active-proxy")]
+    pub active_proxy: Option<ah_config_types::active_proxy::ActiveProxyConfig>,
+
     /// OpenTelemetry export (`[telemetry.otel]`): the OTLP exporter, its
     /// turnkey vendor preset and content controls. See
     /// `specs/OpenTelemetry-Observability-Export.md` § "Turnkey Vendor Presets

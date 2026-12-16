@@ -1,0 +1,116 @@
+#+TITLE: Active Proxy Asynchronous Question Rewrite Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @agy-cloud-mgr
+  :landing_branch: agents
+  :current_milestone: AQR1
+  :last_updated: 2026-12-16
+  :next_steps: AQR1 and AQR2 are being built together by Track F6 (proxy-async-questions@agy-cloud-mgr). Follow-ups: the rewrite on the Responses WebSocket transport, `ah feedback create --from-tool`, and a real-agent run against `fleet-ask submit-from-tool` once R81 lands it.
+  :executive_summary: AP-AREQ1, an opt-in LLM-proxy option. It rewrites a blocking question tool call (AskUserQuestion, ask_question, request_user_input) into a shell call of the asynchronous question command, whose receipt (the question id and status pointers) becomes the tool result. On the agent's host the history keeps only a payload-file path (~20 tokens); elsewhere the JSON travels once in a single-quoted here-document. Neither lets model text reach the shell.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: The codec engine for the Anthropic, OpenAI Chat, OpenAI Responses and Gemini wires; its configuration (file, environment, proxy flags); and wiring into the transparent-capture MITM over HTTP/1.1 and HTTP/2, proven end to end with a mock target command.
+  :related_specs: [[file:../specs/Active-Proxy.md][Active Proxy]] (AP-AREQ1, § "Asynchronous question rewrite"), [[file:../specs/Agent-Feedback.md][Agent Feedback § Asynchronous questions from the LLM proxy]], [[file:../specs/Proxy-Driven-Command-Routing.md][Proxy-Driven Command Routing]]
+  :END:
+
+  Operator directive, 2026-12-16 15:52 EET, relayed by agy-cloud-mgr. The fleet
+  adapter =fleet-ask submit-from-tool= is Track F5's (ledger R81). This plan builds
+  only the proxy side and the argument/output contract the adapter implements.
+  The general Active Proxy pipeline (=milestones/Active-Proxy.milestones.org=
+  M5/M6) is not a prerequisite. This rewrite records its decisions in its own
+  =agent-harbor.question-rewrite.v1= ledger, which the M6 convergence checker reads.
+
+* Campaign Executor Table
+
+| Milestone | Host                 | Window                                 | Workspace                                                 | Status  |
+|-----------+----------------------+----------------------------------------+-----------------------------------------------------------+---------|
+| AQR1      | =nixos-ci-bare-002= | =proxy-async-questions@agy-cloud-mgr= | =~/campaigns/proxy-async-questions/agent-harbor= | planned |
+| AQR2      | =nixos-ci-bare-002= | =proxy-async-questions@agy-cloud-mgr= | =~/campaigns/proxy-async-questions/agent-harbor= | planned |
+
+* Milestones
+
+** AQR1: Spec and the provider-codec rewrite engine
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] D1 AP-AREQ1 and § "Asynchronous question rewrite" in =specs/Active-Proxy.md=; the =ah feedback create --from-tool= contract in =specs/Agent-Feedback.md=.
+    - [x] D2 =crates/llm-api-proxy/src/question_rewrite/mod.rs=: live tool catalog (Anthropic, Chat, Responses incl. namespaces, Gemini incl. the Code Assist envelope), shell-tool selection, schema-driven shell arguments (required fields filled only from the fixed table, =SafeToAutoRun= always =false=), the payload as a 0600 file (=--payload-file <path> --unlink=, the agent-host default) or a single-quoted here-document on stdin, and the ledger written before delivery.
+    - [x] D3 =crates/llm-api-proxy/src/question_rewrite/stream.rs=: the complete-tool-call gate and re-encoder for Anthropic SSE, Chat SSE, Responses SSE (every repeated representation, sequence numbers kept), Gemini SSE, and every wire's JSON body. A call that does not complete, or a response over the hold limit, is released unchanged.
+
+*** Verification
+    - test_name: question_rewrite::tests::anthropic_ask_user_question_becomes_bash_with_exact_payload
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: Claude Code's AskUserQuestion SSE call (input split across fragments, fed whole and byte by byte) is delivered as Bash with the same tool_use id. The here-document body is the provider's partial_json concatenation byte for byte, and the bytes before the call are identical. The ledger records it without question text.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+      vacuity_guard: The test first asserts the delivered call's name is Bash and its command has the exact target prefix, so an untouched stream cannot pass.
+    - test_name: question_rewrite::tests::openai_chat_request_user_input_becomes_exec_command
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: A Chat Completions stream's request_user_input becomes exec_command with `cmd` and `justification` only. No chunk is added or removed, and quoted extra arguments survive.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+    - test_name: question_rewrite::tests::openai_responses_request_user_input_rewrites_every_representation
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: added, deltas, arguments.done, output_item.done and response.completed all carry exec_command and the same arguments; sequence numbers and event lines are kept.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+    - test_name: question_rewrite::tests::gemini_ask_question_becomes_run_command_with_required_fields
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: AntiGravity's ask_question in the Code Assist envelope becomes run_command with CommandLine, WaitMsBeforeAsync, SafeToAutoRun=false and toolSummary. Cwd is not invented.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+    - test_name: question_rewrite::tests::no_shell_tool_passes_the_question_through_unchanged
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: Without a declared shell tool the response is byte-identical and the ledger says passthrough/no_shell_tool. Sibling tests cover an unfillable schema, incomplete arguments, a cut stream, an unwritable ledger, and other tools left alone.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+      negative_control: other_tool_calls_are_not_touched shows a model-emitted Bash call is not recorded or changed.
+    - test_name: question_rewrite::tests::agent_host_proxy_writes_a_private_payload_file_and_a_short_command
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: With the proxy on the agent's host, the delivered command is `fleet-ask submit-from-tool --tool AskUserQuestion --payload-file <dir>/ah-syncq-<hex>.json --unlink`. It holds no question text, and the file is 0600 with the exact payload. An unwritable payload-dir falls back to a here-document.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+    - test_name: question_rewrite::tests::rewritten_commands_execute_safely_in_a_real_shell
+      file: crates/llm-api-proxy/src/question_rewrite/tests.rs
+      description: Here-document commands for questions holding quotes, backticks, $(…), delimiter look-alikes, newlines and Unicode (compact and pretty-printed JSON) run under /bin/sh with a stub that records its argv and stdin. The stub receives the exact words and payload, and a canary file that each injection attempt would create never exists.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+      falsifying_mutation: Dropping the quotes around the here-document delimiter (<<AHQ_… instead of <<'AHQ_…') makes the shell expand ${HOME} and run the backticks inside the question, so the stub's stdin differs from the payload and this test fails, with nine other codec tests (verified 2026-12-16).
+
+** AQR2: Configuration, MITM wiring and end-to-end proof
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [x] D1 =ah_config_types::active_proxy= (=[active-proxy.rewrite-sync-questions]=: =enabled=, =tools=, =target-cmd=, =extra-args=), in the config-core schema and =specs/config.schema.expected.json=. The =AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*= environment overrides it key by key.
+    - [x] D2 =ah= exports the effective table to the launch environment, and the capture wrapper turns it into =--rewrite-sync-questions*= proxy flags. =raw-tls-mitm= and =raw-tls-mitm-launch= accept the flags (the ledger defaults to =<out-dir>/question-rewrite-ledger.jsonl=).
+    - [x] D3 The MITM's HTTP/1.1 and HTTP/2 response paths run the rewrite before notes and rehydration, and populate the command-routing allowlist from the delivered bytes.
+
+*** Verification
+    - test_name: question_rewrite_mitm::claude_ask_user_question_round_trips_through_the_mitm_over_http11_and_h2
+      file: crates/llm-api-proxy/tests/question_rewrite_mitm.rs
+      description: Through a real TLS MITM (HTTP/1.1 and HTTP/2), a mock provider's AskUserQuestion is delivered as Bash. Running it with /bin/sh starts the mock target command, which records the payload byte-identical to the model's arguments and prints the asynchronous receipt with the question id and status pointers. It runs with the payload as a file (unlinked afterwards) and as a here-document.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+      vacuity_guard: The round-trip checker refuses a non-Bash call, a failed command, a missing or different payload, and a receipt without the id.
+    - test_name: question_rewrite_mitm::rewrite_off_or_no_shell_tool_delivers_the_question_untouched
+      file: crates/llm-api-proxy/tests/question_rewrite_mitm.rs
+      description: With the rewrite off (the default), and with it on but no shell tool declared, the agent receives the provider's bytes unchanged, and the same checker fails.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+      negative_control: Flipping the rewrite off makes round_trip return "not Bash".
+    - test_name: question_rewrite_mitm::a_changed_target_command_fails_the_round_trip
+      file: crates/llm-api-proxy/tests/question_rewrite_mitm.rs
+      description: Pointing target-cmd elsewhere, or tampering with the delivered command, makes the same round-trip checker fail.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+      falsifying_mutation: target-cmd = "true" and a tampered command both fail round_trip.
+    - test_name: question_rewrite_mitm::codex_responses_request_user_input_becomes_exec_command_over_h2
+      file: crates/llm-api-proxy/tests/question_rewrite_mitm.rs
+      description: A Responses stream's request_user_input reaches the agent as exec_command (response.completed included). Running its cmd submits the exact payload.
+      status: passing (llm-api-proxy + ah-config-types filter, 27/27, 2026-12-16)
+    - test_name: active_proxy::tests (config) and question_rewrite_launch_tests
+      file: crates/ah-config-types/src/active_proxy.rs, crates/ah-cli/src/agent_launchers.rs
+      description: Off by default; the TOML table parses and rejects unknown keys; the environment overrides the file key by key and round-trips; shell metacharacters in target-cmd or tool names are refused; the config file reaches the proxy flags.
+      status: passing (ah-config-types active_proxy 7/7; ah-cli question_rewrite_launch_tests 3/3 with config-core 107/107, 2026-12-16)
+
+* References
+  - specs/Active-Proxy.md § "Asynchronous question rewrite"
+  - specs/Agent-Feedback.md § "Asynchronous questions from the LLM proxy"
+  - POSIX Shell Command Language §2.2.2 (single quotes), §2.7.4 (here-documents)
