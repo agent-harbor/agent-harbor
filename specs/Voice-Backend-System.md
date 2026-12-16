@@ -92,6 +92,20 @@ Initial candidates:
 - `system-tts`: OS speech synthesis where available.
 - `fixture-tts`: deterministic test backend that emits stable WAV fixtures.
 
+Kokoro voices belong to a model release. A Kokoro model selects its voice by
+speaker ID, and the sherpa-onnx Kokoro releases number their speakers
+differently: v1.0 has 54 speakers, with `af_heart` as speaker 3; v1.1 has 103,
+has no `af_heart`, and its speaker 3 is the Chinese voice `zf_001`. The
+`kokoro` backend resolves a voice name through the speaker table of the
+release that its `model` directory names
+(`crates/ah-voice/src/kokoro_speakers.rs`, copied from each model's
+`speaker_names` metadata). A directory that names no known release resolves
+against the v1.0 table. An explicit `speaker_id` overrides the name. The
+shipped profile (`configs/voice/local-models.toml`) uses the v1.1 int8 model
+with `af_maple`, speaker 0. Its `voice` and `speaker_id` name the same speaker
+of that release, and `crates/ah-voice/tests/kokoro_speaker_map.rs` holds them
+to its table (`docs/Voice-Local-Models.md` § Kokoro Voices).
+
 ### Browser Text Chat Backends
 
 This is the lowest-risk way to use web subscriptions:

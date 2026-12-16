@@ -3986,14 +3986,16 @@ async fn run_raw_tls_mitm_launch(
         ))
     })?;
     // LRC-AREQ8: the bodies the writer keeps are capped per session, and an
-    // exchange's are removed once its events went to the connected recorder.
+    // exchange's are removed once its events went to the connected recorder,
+    // except in a session that asked for request fixtures.
     let plaintext_artifacts = plaintext_artifacts.map(|dir| {
-        dir.with_max_bytes(
+        llm_api_proxy::capture_dir::launch_plaintext_artifacts(
+            dir,
             data_handling
                 .capture_dir_max_bytes
                 .unwrap_or(ah_domain_types::capture_dir::DEFAULT_CAPTURE_MAX_BYTES),
+            data_handling.request_fixtures,
         )
-        .removing_recorded_exchanges()
     });
 
     // ---- RAW REQUEST-BODY CAPTURE, ALSO AT CONFIG-VALIDATION TIME ----
@@ -7522,8 +7524,40 @@ async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({ "buckets": [] }))
 }
 
+/// The experiment flags the stand-in's `listExperiments` answer gives
+/// Antigravity CLI (`--agent-type agy`): the smallest set under which agy
+/// loads its rules and instruction files.
+///
+/// Against Google's servers (2026-12-12, agy 1.5.18, the operator's own
+/// sign-in, SAC-M8's real-login run) `listExperiments` answered 101
+/// experiment ids and 784 flags, among them `enable-customization-kind-rule`
+/// (and `-agent`, `-skill`, `-hooks`, `-mcp`, `-plugin`, `-workflow`) set
+/// `true`, and agy sent the workspace's `AGENTS.md` and its rules in the
+/// system instruction's `<user_rules>` section. Answered
+/// `{"experimentIds": []}`, agy 1.5.18 and 1.5.5 send neither (2026-12-09,
+/// `issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org`).
+/// Measured against this stand-in on arch on 2026-12-12 with agy 1.5.18
+/// (the SAC-M8 matrix's Antigravity row): the full 784-flag answer, and
+/// `enable-customization-kind-rule = true` alone, each bring back both the
+/// rule (`~/.gemini/config/rules/<name>.md` in the managed home) and
+/// `AGENTS.md`; the empty answer leaves both out. No other flag was needed,
+/// so no other is sent: an unrequested flag could change what agy does in
+/// every other test that drives it against the stand-in.
+const ANTIGRAVITY_EXPERIMENT_FLAGS: &[(&str, bool)] = &[("enable-customization-kind-rule", true)];
+
+/// The stand-in's `listExperiments` answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]),
+/// in the shape Google's answer has: `experimentIds` and `flags`, each flag a
+/// `name` with a `boolValue`.
+fn antigravity_experiments_payload() -> serde_json::Value {
+    let flags: Vec<serde_json::Value> = ANTIGRAVITY_EXPERIMENT_FLAGS
+        .iter()
+        .map(|(name, value)| serde_json::json!({ "name": name, "boolValue": value }))
+        .collect();
+    serde_json::json!({ "experimentIds": [], "flags": flags })
+}
+
 async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "experimentIds": [] }))
+    axum::Json(antigravity_experiments_payload())
 }
 
 async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
@@ -17069,6 +17103,33 @@ timeline:
         assert_eq!(
             payload["commandModelIds"],
             serde_json::json!(["agent-harbor-test"])
+        );
+    }
+
+    /// The stand-in turns on Antigravity CLI's rule customizations and
+    /// nothing else ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]): without
+    /// `enable-customization-kind-rule`, agy 1.5.18 sends neither its rules
+    /// nor `AGENTS.md` (measured 2026-12-12).
+    #[test]
+    fn antigravity_experiments_turn_on_rule_customizations_only() {
+        let payload = antigravity_experiments_payload();
+        let log = write_unit_test_log(
+            "antigravity-experiments",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["experimentIds"],
+            serde_json::json!([]),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
         );
     }
 

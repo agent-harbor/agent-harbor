@@ -131,7 +131,18 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "c79e83a56661115361b123da0ba5ffb46697bad48864ead971bf404b3671d140";
+  # Moved for the 0.6.29 version bump (the 0.6.29 clean public build,
+  # 2026-12-14), as for 0.6.28: the bump rewrites the `version` field of every
+  # workspace member's package.json, no dependency changed and yarn.lock is
+  # untouched, so the fixed-output hash below did not move. The platform input
+  # moved with it, to 9c906036, which changes only its Cargo.lock.
+  #
+  # Moved for the Infinite-Canvas Session Replay M0-M3 integration
+  # (2026-12-16): added workspace member `webui/canvas-replay` whose
+  # dependencies are already satisfied by the existing Yarn cache, so the
+  # fixed-output cache hash below did not move.
+  #
+  expectedDependencyManifestFingerprint = "a76bfe35eece30c31871d01d61f9f70113a4b749ecfba805363caaff37fb36ef";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

@@ -223,7 +223,9 @@ pub enum MailAuthVerdict {
         reason: UnauthenticatedReason,
         /// What the From domain's DMARC policy asks a receiver to do with
         /// it. [`DmarcVerdict::Pass`] when no policy applies (no From domain,
-        /// no published record, or `p=none`).
+        /// no published record, or `p=none`, which is also what `pct=`
+        /// sampling leaves of `p=quarantine`). It never makes the message
+        /// authenticated.
         disposition: DmarcVerdict,
     },
 }
@@ -1083,5 +1085,70 @@ mod tests_unit {
         let domains = signing_domains(&parsed);
         assert_eq!(domains.len(), MAX_DKIM_SIGNATURES);
         assert_eq!(domains[0], "d0.example");
+    }
+
+    /// Answers TXT queries from a fixed table; any other name has no record
+    /// (`NoKeyForSignature`, what the production resolver reports for
+    /// NXDOMAIN), so no DKIM key and no parent policy exist.
+    struct FixtureDns(Vec<(&'static str, String)>);
+
+    impl Lookup for FixtureDns {
+        fn lookup_txt<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<String>, cfdkim::DKIMError>> {
+            let records: Vec<String> = self
+                .0
+                .iter()
+                .filter(|(n, _)| *n == name)
+                .map(|(_, record)| record.clone())
+                .collect();
+            Box::pin(async move {
+                if records.is_empty() {
+                    Err(cfdkim::DKIMError::NoKeyForSignature)
+                } else {
+                    Ok(records)
+                }
+            })
+        }
+    }
+
+    /// Authenticate an unsigned message from `example.com`, whose DMARC
+    /// record is `record`. DKIM cannot pass, so DMARC fails.
+    async fn authenticate_unsigned_under(record: &str) -> MailAuthentication {
+        let dns = FixtureDns(vec![("_dmarc.example.com", record.to_string())]);
+        InboundMailAuthenticator::new(Arc::new(dns))
+            .authenticate(
+                b"From: Alice <alice@example.com>\r\nTo: bot@agents.example.net\r\n\
+                  Subject: hi\r\nMessage-ID: <642@example.com>\r\n\r\nhello\r\n",
+            )
+            .await
+            .expect("an unsigned message is judged, not an error")
+    }
+
+    /// RFC 7489 §6.6.4 at the gate (audit-mgr #642): a `pct=0` sample lowers
+    /// the disposition one step, `reject` to `quarantine` and `quarantine` to
+    /// what `p=none` gets, and the message stays unauthenticated either way.
+    /// The disposition only says how the message is delivered; no `pct`
+    /// value turns a DMARC failure into an authenticated sender.
+    #[tokio::test]
+    async fn pct_zero_lowers_the_disposition_one_step_and_never_authenticates() {
+        let reject = authenticate_unsigned_under("v=DMARC1; p=reject; pct=0").await;
+        let quarantine = authenticate_unsigned_under("v=DMARC1; p=quarantine; pct=0").await;
+        let none = authenticate_unsigned_under("v=DMARC1; p=none").await;
+
+        assert_eq!(
+            reject.verdict,
+            MailAuthVerdict::Unauthenticated {
+                reason: UnauthenticatedReason::NoDkimSignature,
+                disposition: DmarcVerdict::Quarantine,
+            }
+        );
+        assert!(!reject.dmarc_rejects());
+        assert_eq!(quarantine.verdict, none.verdict);
+        for auth in [&reject, &quarantine, &none] {
+            assert_eq!(auth.authenticated_domain(), None);
+            assert_eq!(auth.verdict_label(), "unauthenticated");
+        }
     }
 }

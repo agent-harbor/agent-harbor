@@ -2833,7 +2833,10 @@ class Queue:
         # is pushed again after a growing pause (``push_retry_delays``, §3.5).
         # The same tip is pushed, so nothing is merged again; its hooks run
         # again, and the clippy gate reuses its pass for the same tree.
+        # A race of the repro hook's lock record with the record store
+        # (``publish_race``) is pushed again once: its record is published.
         delays = list(self.c.push_retry_delays)
+        races = 0
         for attempt in range(1 + len(delays)):
             if attempt:
                 self._pause(delays[attempt - 1], started)
@@ -2879,7 +2882,9 @@ class Queue:
             refusal = own_refusal(output)
             if refusal is None:
                 return GateResult("red", output, log)
-            if not transient_push_failure(refusal[0], output):
+            race = publish_race(output)
+            races += race
+            if not (transient_push_failure(refusal[0], output) or (race and races == 1)):
                 return GateResult("error", output, log)
             self.metrics["landing_push_rejections_total"] += 1
             first = (refusal[1].splitlines() or [", ".join(refusal[0])])[0]
@@ -4125,9 +4130,19 @@ _REPRO_FAILURE = re.compile(r"^repro check: (?:[^\s:]+: )?([A-Za-z][\w-]*)(?: \u
 #: A line of reprobuild's managed hook dispatcher (``repro hooks: \u2026``). It
 #: prints when it refuses or warns about the hook machinery itself...
 _HOOKS_LINE = re.compile(r"^repro hooks: .*$", re.MULTILINE)
-#: ...and, after a hook ran, a note of which ``repro`` produced its output,
-#: which is no refusal.
-_HOOKS_PROVENANCE = re.compile(r"^repro hooks: \S+ above was produced by ")
+#: ...and its notes, which are no refusal: after a hook ran, which ``repro``
+#: produced its output; and what it did with the pushed commits' certificates
+#: (reprobuild 0.2.38 prints it on every push, also "nothing to propagate").
+#: Reading a note as a refusal filed the race below as ``repro_hooks_refused``
+#: and paused the queue (nixos-ci-bare-004, 2026-12-15T13:33Z, 98cd8c77defb).
+_HOOKS_NOTE = re.compile(r"^repro hooks: (?:\S+ above was produced by |certificates: )")
+#: The repro hook's publication of its lock record raced the record store: the
+#: push of the record went through, but the fetch right after it still saw the
+#: old tip, so ``repro check`` reported ``lock-publish-failure`` for a record
+#: that is published. The same push passes again (2026-11-29, 12-14, 12-15).
+_PUBLISH_RACE = re.compile(
+    r"^repro check: lock publication failed: push completed but local backend HEAD is not reachable "
+    r"from the fetched upstream tip", re.MULTILINE)
 #: ...naming the contract the installed hook demands, when the ``repro`` it
 #: resolved does not generate that hook ("this is a tooling mismatch").
 _HOOK_CONTRACT = re.compile(r"^repro hooks:\s+hook contract:", re.MULTILINE)
@@ -4167,6 +4182,16 @@ def transient_push_failure(codes: Sequence[str], output: str) -> bool:
     return list(codes) == [REMOTE_REJECTED] or bool(_SERVER_ERROR.search(output))
 
 
+def publish_race(output: str) -> bool:
+    """Whether the repro hook refused only because its lock record's publication raced the store (``_PUBLISH_RACE``).
+
+    The record was published, so the same push passes again. The queue pushes
+    it again once per gate; a second race in the same gate is a queue error.
+    """
+
+    return bool(_PUBLISH_RACE.search(output))
+
+
 def own_refusal(output: str) -> tuple[list[str], str] | None:
     """The queue's own refusal in a gate log: ``(codes, lines)``, or None (§3.5).
 
@@ -4186,7 +4211,7 @@ def own_refusal(output: str) -> tuple[list[str], str] | None:
         # passed, so the gate passed; the remote refused the queue's update.
         said = [f"remote: {line}" for line in _REMOTE_SAID.findall(output)][-10:]
         return [REMOTE_REJECTED], "\n".join([line.strip() for line in rejected] + said)
-    dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_PROVENANCE.match(line)]
+    dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_NOTE.match(line)]
     if dispatcher and not _REPRO_OK.search(output):
         # The managed dispatcher refused before or around the check: it could
         # not start or service the hook on this host (a contract mismatch
