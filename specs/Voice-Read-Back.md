@@ -24,7 +24,8 @@ _Approved 2026-11-21 by ZK._
 
 - Nothing from voice input is committed without the user's OK on its read-back, unless
   `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
-  phrase ([Closing phrases](#closing-phrases)).
+  phrase ([Closing phrases](#closing-phrases)). Neither exception applies to ambient input
+  ([Ambient input](#ambient-input)).
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
 - Read-back latency measured, from the true end of speech to the read-back shown and to its first audible sample.
 
@@ -163,6 +164,85 @@ dictation (§ Closing phrases). Whether they may is set by `override_phrases` (d
 `auto_submit` decides what follows.
 
 _Approved 2026-11-24 by ZK._
+
+### Ambient input
+
+Input heard by an always-on microphone is ambient
+([Voice Apps → Ambient and explicit input](Voice-Apps.md#ambient-and-explicit-input)): anyone in
+the room, a recording or a television can produce it, closing phrases included. Its read-back
+always waits for OK. `auto_submit` and the go-ahead-now closing phrases do not apply to it, and
+"go ahead right away" in an ambient utterance is dictated text.
+
+The ambient commit gate of `ah-voice` (`ah_voice::ambient_commit`) accepts an OK only on the device
+that heard the request, bound to the read-back, once and in time, and only when the gate's own
+confirm surface attests the confirming input as a person's (`InputOrigin::Person`). Its threat model
+is the one this section follows:
+
+- **Untrusted:** every audio source; sandboxed processes, among them the agents the listener
+  starts; remote input; and Agent Harbor's own desktop automation (`ah desktop` in `current_user`
+  mode, [Computer Use → Execution Modes](Computer-Use/Computer-Use.md#execution-modes)), which acts
+  for a sandboxed agent on the person's own desktop. An agent on the same desktop is an adversary:
+  its click must never count as the person's.
+- **Trusted:** unsandboxed processes of the user that act for the user.
+
+On the desktop (`crates/ah-background`, `voice_confirm`):
+
+- **One module reaches the gate.** The listener never holds the gate, its confirm control, its
+  confirm surface or a proof; a source-level test pins every name and call of them to that module.
+- **What each surface reports.** The surface reports what the platform tells it, never more:
+
+  | Surface                                      | Reported as                           | Confirms            |
+  | -------------------------------------------- | ------------------------------------- | ------------------- |
+  | Launcher confirm view, native Wayland client | `WaylandUnreported`                   | yes                 |
+  | Launcher confirm view under X11 or Xwayland  | `Unreported` (source not read)        | no                  |
+  | Launcher confirm view on macOS or Windows    | `Unreported` (source not read)        | no                  |
+  | Notification of an allowlisted server¹       | relayed activation, sender in `/proc` | yes, if unsandboxed |
+  | Any notification on an X11 session           | relayed activation on X11             | no                  |
+
+  ¹ The notification allowlist ships **empty**, so today no notification server gets the read-back
+  and every on-device confirm is the launcher's confirm view as a native Wayland client, or is
+  refused.
+
+  The view's toolkit reports neither an X11 event's source device nor its `send_event` flag, nor a
+  macOS event's posting process, nor Windows' injected flags, so XTEST, `XSendEvent`, a posted
+  `CGEvent` and `SendInput` cannot be told from a person there. Until a reader of those fields
+  exists, the view is not offered on those desktops and an always-on request is refused with "use
+  hold-to-talk or the launcher". An accessibility action is no input event: the view's buttons have
+  no default accessibility action.
+
+- **Automation suspends every attestation.** While any `ah desktop` session is registered (a live
+  entry in the automation session registry), or while that cannot be determined, no input and no
+  relayed activation is attested at all. A session's metadata never exempts it, not even when it
+  says the session drives an isolated session of its own: that metadata lives in a shared temporary
+  directory that a sandboxed agent may be able to write. Any future trust in an automation session
+  must come from the daemon's own record of that session, never from a file in a shared or
+  agent-writable location. The confirm view checks at both ends of a click: a press that began
+  while automation ran does not confirm, even when released after it ended.
+- **A click that does not confirm spends nothing.** Injected, unreported or unverified input, and
+  any input while automation runs, leave the read-back pending and on screen, with a note saying why
+  (for automation: that it is running and that the request is still waiting). Only a person's
+  attested click, Cancel, a dismissal, the deadline or a stop ends it.
+- **Arming.** The confirm view's "Run task" takes only a pointer press that begins at least 1 s
+  after the view appeared and after its last change (a new read-back, a note, a layout change, the
+  button or window moving, the window resizing or gaining or losing focus, the launcher being shown
+  again after it was hidden, or starting to hide); any such change re-arms it. Its buttons take no
+  keyboard focus, and while it shows the composer neither changes nor sends.
+- **The notification.** Only a server on the allowlist, by `GetServerInformation` and by its
+  process's executable, gets the notification read-back. The allowlist ships empty: its one
+  candidate, GNOME Shell, stays off it until the nixosTest `ah-voice-read-back-desktop-test` has
+  run under the VM isolation unit and shown GNOME Shell's action path to be sound; that run gates
+  any non-empty allowlist. For an allowlisted server, the actions carry a per-read-back nonce, are
+  taken only from the server's unique bus name for the notification's own id, and have no `default`
+  action; a "Run task" sooner than 1 s after the notification was shown is ignored; a "Run task" is
+  attested from the sender's process as `/proc` shows it. The notification is resident, so a "Run
+  task" that does not confirm leaves it on screen.
+- The text read back is exactly what is committed: a command with a character a read-back cannot
+  show faithfully, or wider than 100 display columns, is refused, not cleaned or cut.
+
+No spoken answer confirms ambient input here: the listener proposes every read-back with no operator
+input, and the gate's default policy refuses a spoken OK.
+
+_Proposed, 2026-12-10, revised 2026-12-12 (security fix); awaiting operator approval._
 
 ## Answering a Read-Back
 

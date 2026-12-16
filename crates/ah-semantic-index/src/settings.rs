@@ -11,13 +11,20 @@
 //! defaults of `ah search`. A provider that cannot be configured does not
 //! fail the search: [`SearchSettings::embedding_unavailable`] says why, and
 //! the search runs by keywords and prints it (SI-AREQ1).
+//!
+//! The index database is opened through [`SearchSettings::index_db`]: where
+//! the repository decides its place (the default, or its own `db-path`) it is
+//! reached inside the repository's state directory without following a link
+//! ([`crate::index_db`]).
 
 use crate::chunking::ChunkConfig;
 use crate::embedding::{DEFAULT_LOCAL_MODEL, EmbeddingSettings, default_model_cache_dir};
+use crate::index_db::{IndexDb, IndexLocation, StateDirPath};
 use crate::sqlite_backend::FusionWeights;
 use crate::{Result, SemanticIndexError};
+use ah_config_types::policy_floor::ConfigScopeTier;
 use ah_config_types::semantic_index::{EmbeddingProviderKind, ResolvedSemanticIndex};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The index database when `db-path` is not set, relative to the repository.
 pub const DEFAULT_DB_PATH: &str = ".ah/semantic-index.db";
@@ -62,8 +69,12 @@ pub struct SearchSettings {
     pub chunking: ChunkConfig,
     /// The default result count.
     pub max_results: usize,
-    /// The index database, relative to the repository root.
+    /// The index database as configured, relative to the repository root
+    /// unless a trusted scope named an absolute path: for messages. The
+    /// database is opened through [`SearchSettings::index_db`].
     pub db_path: PathBuf,
+    /// Where the index database is, and whether the repository decided it.
+    pub db_location: IndexLocation,
 }
 
 impl SearchSettings {
@@ -78,16 +89,27 @@ impl SearchSettings {
             chunking: ChunkConfig::default(),
             max_results: DEFAULT_MAX_RESULTS,
             db_path: PathBuf::from(DEFAULT_DB_PATH),
+            db_location: IndexLocation::default(),
         }
+    }
+
+    /// The index database of the repository at `root`: inside its state
+    /// directory and reached without following a link when the repository
+    /// decided its place, as written when a trusted scope did.
+    pub fn index_db(&self, root: &Path) -> IndexDb {
+        IndexDb::locate(root, &self.db_location)
     }
 
     /// The settings of `resolved`, reading the endpoint's key from `secrets`.
     ///
     /// # Errors
     ///
-    /// A key outside the provider is invalid: `backend` is not `sqlite`, or
-    /// the chunking or fusion weights are out of range. Provider problems are
-    /// not errors; see [`SearchSettings::embedding_unavailable`].
+    /// A key outside the provider is invalid: `backend` is not `sqlite`, the
+    /// chunking or fusion weights are out of range, or a `db-path` that no
+    /// trusted scope set names no file inside the state directory (the
+    /// resolver ignores such a repository value, so this is a section that
+    /// did not come from it). Provider problems are not errors; see
+    /// [`SearchSettings::embedding_unavailable`].
     pub fn from_config(
         resolved: &ResolvedSemanticIndex,
         secrets: &dyn SecretSource,
@@ -115,6 +137,9 @@ impl SearchSettings {
             vector: section.vector_weight.unwrap_or(default_weights.vector),
         };
         fusion.validate()?;
+        let db_location = db_location(resolved).map_err(|why| {
+            SemanticIndexError::Other(format!("[semantic-index] db-path is refused: {why}"))
+        })?;
 
         let (embedding, embedding_unavailable) = match provider_settings(resolved, secrets) {
             Ok(embedding) => (embedding, None),
@@ -127,8 +152,24 @@ impl SearchSettings {
             fusion,
             chunking,
             max_results: section.max_results.map_or(DEFAULT_MAX_RESULTS, |n| n as usize).max(1),
-            db_path: PathBuf::from(section.db_path.as_deref().unwrap_or(DEFAULT_DB_PATH)),
+            db_path: db_location.configured_path(),
+            db_location,
         })
+    }
+}
+
+/// Where `resolved` puts the index: a trusted scope's `db-path` as written;
+/// any other value, a repository's or one whose scope is not known, only
+/// inside the state directory; the default when none is set.
+fn db_location(resolved: &ResolvedSemanticIndex) -> std::result::Result<IndexLocation, String> {
+    let Some(value) = resolved.section.db_path.as_deref() else {
+        return Ok(IndexLocation::default());
+    };
+    match &resolved.db_path_scope {
+        Some(scope) if scope.tier != ConfigScopeTier::Untrusted => {
+            Ok(IndexLocation::AsConfigured(PathBuf::from(value)))
+        }
+        _ => StateDirPath::new(value).map(IndexLocation::StateDir),
     }
 }
 

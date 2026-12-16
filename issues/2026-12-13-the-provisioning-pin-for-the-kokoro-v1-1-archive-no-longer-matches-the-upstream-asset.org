@@ -1,0 +1,61 @@
+#+TITLE: The provisioning pin for the Kokoro v1.1 archive no longer matches the upstream asset
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 63d971ac23
+  :area: scripts/provision-voice-local-models.py
+  :END:
+
+* Observed
+
+  =scripts/provision-voice-local-models.py= pins asset
+  =sherpa-kokoro-int8-multi-lang-v1.1=, the archive
+  =https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2=,
+  to SHA-256
+  =a1e94694776049035c4f2c6529f003aaece993c76aae9a78995831c3c4dcafc6=. On
+  2026-12-13 that URL serves a different archive:
+
+  : 259c9c8bc906d6078e4e0570421885dabb68b539c2f970fcbb890a58eeaf3e9c  kokoro-int8-multi-lang-v1_1.tar.bz2
+
+  The download is complete: it is 147052523 bytes, the response's
+  Content-Length, and =bzip2 -t= passes. Every member is dated
+  =2026-10-26 09:09=. The v1.0 archive of the same release is dated
+  2026-10-26 09:08, and its README says its table was regenerated to add
+  =em_santa= as speaker 53. The v1.1 archive looks rebuilt in the same
+  batch. Its model metadata still declares the 103 speakers that
+  =crates/ah-voice/src/kokoro_speakers.rs= holds.
+
+  =provision_asset= compares the download with the pin and raises
+  =sherpa-kokoro-int8-multi-lang-v1.1 checksum mismatch: expected a1e9..., got 259c...=.
+  =--profile competing-tts= therefore cannot provision the shipped Kokoro
+  model. That is inferred from the code; the script was not run against
+  the URL. The Kitten archive of the same profile still matches its pin.
+
+* Expected
+
+  =docs/Voice-Local-Models.md= § Provisioning: the script downloads and
+  validates the profile's models. Validation should keep refusing an
+  unpinned archive. The pin has to follow a reviewed upstream change for
+  the profile to provision again.
+
+* Evidence
+
+  : curl -sSIL -o /dev/null -w '%{http_code} size=%header{content-length}\n' https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2
+  : curl -sSL -o k.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2
+  : sha256sum k.tar.bz2; bzip2 -t k.tar.bz2; tar -tvjf k.tar.bz2 | head
+
+* Suggested direction
+
+  Review the rebuilt archive, then re-pin it. Its speaker metadata matches
+  the table this repository now carries. Alternatively, pin an immutable
+  source. The release assets are mutable: the same 2026-10-26 batch also
+  replaced the v1.0 archive under its old name and added a speaker. Either
+  way, record the provenance next to the hash.
+
+* Related
+
+  - =issues/2026-12-13-a-sherpa-onnx-tts-model-directory-resolves-to-model-onnx-which-the-shipped-int8-archives-do-not-contain.org=.
+  - 63d971ac23 =fix(ah-voice): key the Kokoro speaker map by model release=,
+    whose speaker tables come from the rebuilt archives' metadata.

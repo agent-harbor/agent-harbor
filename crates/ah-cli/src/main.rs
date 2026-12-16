@@ -231,6 +231,12 @@ fn main() -> Result<()> {
     ah_notification_routing::store::install_sqlite_connect_hook(
         ah_local_db::daemon_db_key::key_sqlite_connect_options_or_log,
     );
+    // Its pools follow `AH_DB_ACQUIRE_TIMEOUT_SECS` like `ah_local_db`'s, so a
+    // daemon slowed by a recorder does not fail its startup on the store's
+    // 10 s wait for a connection (specs/Auto-Daemonization.md).
+    ah_notification_routing::store::install_sqlite_acquire_timeout_hook(
+        ah_local_db::connection::db_acquire_timeout_or,
+    );
     // This process ends when a daemon it runs returns: its shutdown watchdog
     // covers the runtime teardown too.
     ah_cli::daemon::this_process_exits_after_the_daemon();
@@ -448,6 +454,18 @@ fn main() -> Result<()> {
             }
             let _ = std::io::stdout().flush();
             std::process::exit(exit.status);
+        }
+        // A desktop session that does not exist ends the command with
+        // `EX_UNAVAILABLE`, its message alone on stderr, as it did when the
+        // resolution exited the process itself (SEC-520).
+        if let Some(missing) =
+            error.downcast_ref::<ah_cli::use_cmd::desktop::session::DesktopSessionUnavailable>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{missing}");
+            std::process::exit(
+                ah_cli::use_cmd::desktop::session::DesktopSessionUnavailable::EXIT_STATUS,
+            );
         }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
@@ -1447,6 +1465,20 @@ async fn run() -> Result<()> {
         Some(Commands::AccountLimits(args)) => match args.run(&config_result).await {
             Err(error) => match error.downcast_ref::<ah_cli::credentials::status::LimitsExit>() {
                 Some(exit) => std::process::exit(exit.code),
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
+        },
+        // Exit statuses 2 to 5 (`specs/CLI/fleet.md`, choices of 2026-12-13),
+        // said on stderr.
+        Some(Commands::Fleet(args)) => match args.run(&config_result).await {
+            Err(error) => match error.downcast_ref::<ah_cli::fleet_balance_cli::FleetBalanceExit>()
+            {
+                Some(exit) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "Error: {}", exit.message);
+                    std::process::exit(exit.code);
+                }
                 None => Err(error),
             },
             Ok(()) => Ok(()),

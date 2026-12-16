@@ -15,6 +15,7 @@ pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
+pub mod captcha_ledger;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
@@ -58,6 +59,7 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
@@ -132,6 +134,8 @@ pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod voice_call_records;
+/// The voice endpoint registry (Voice-Apps.md § Pairing and signed requests).
+pub mod voice_endpoints;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -369,6 +373,11 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The captcha spend ledger on the server (AQ12).
+pub use captcha_ledger::{
+    CaptchaCapKind, CaptchaLedgerStore, CaptchaReservationRequest, CaptchaReserveOutcome,
+    CaptchaSettleOutcome, CaptchaSpend, CaptchaSuspension,
+};
 /// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
 pub use claude_reset_claims::{
     NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
@@ -444,6 +453,10 @@ pub use pending_drafts::{
 
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
+/// The fleet balance history: samples and waste events (FBAL-M4).
+pub use fleet_balance_history::{
+    BalanceRollupRow, BalanceSampleRow, FleetBalanceHistory, WasteRow,
 };
 /// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
 pub use fleet_remedies::{
@@ -694,6 +707,7 @@ pub use telemetry_badges::{
     PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
     badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
+pub use voice_endpoints::{PinOutcome, VoiceEndpointRow, VoiceEndpointStore};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue

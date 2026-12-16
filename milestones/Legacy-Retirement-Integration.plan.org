@@ -672,7 +672,7 @@
     - crates/ah-harness-vm/tests/live_e2e_session_via_lr3_image.rs
       (NEW — LR4 verification test #1 + companion unit test)
     - specs/Dev-VM-Sessions.md (status banner)
-    - milestones/Dev-VM-Sessions.status.md (status banner)
+    - docs/archive/milestone-status/Dev-VM-Sessions.md (status banner)
     - specs/REST-Service/API.md (Implementation campaign
       LR row marked Completed)
 
@@ -688,6 +688,20 @@
     - **CLI.md not edited.** The `--legacy-vm-transport` flag was
       hidden (`#[arg(hide = true)]`) and never appeared in
       CLI.md, so no CLI.md edit was needed.
+
+** LEGACY-M19: Dev VM Sessions legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Dev-VM-Sessions.md][Dev VM Sessions historical record]].
+
+*** Deliverables
+    - [ ] M1–M7 are recorded complete. Preserve the M6 live smoke checks still unchecked in the source; LR1–LR4 govern the related first-class activation, VM provisioning and tunnel retirement work.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
 
 * References
 

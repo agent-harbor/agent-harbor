@@ -1,0 +1,32 @@
+#+TITLE: hub-hot-paths.yml runs on pushes to agents, which the agents-branch CI contract refuses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :found_by: ah-redundancy-audit, running the workflow contract tests for release-fleet-hostname-gate
+  :observed_in: agents at ced29e9a1d18 (last change to the workflow: 05b083cc458c2)
+  :area: .github/workflows/hub-hot-paths.yml; tests/agents_branch_ci_contract.py
+  :severity: a contract test is red on agents; CI runs where the branching policy says none does
+  :END:
+
+* Observed
+
+  =.github/workflows/hub-hot-paths.yml= triggers on =push: branches: [agents]=.
+  =python3 tests/agents_branch_ci_contract.py "$(command -v just)"= (in the
+  dev shell) fails:
+
+  #+begin_example
+  ContractError: hub-hot-paths.yml: runs on pushes to 'agents'; no CI runs on `agents` or `agents-to-dev-*` (branching-policy.md, "`agents` Has No CI: Local Gates Only")
+  #+end_example
+
+  =tests/agents_branch_ci_contract_mutations.py= fails on the same check
+  before it reaches its mutations.
+
+* Expected
+
+  No workflow runs on pushes to =agents= or =agents-to-dev-*=
+  (metacraft-dev-guidelines, policies/branching-policy.md, "`agents` Has No
+  CI: Local Gates Only"); the contract test passes. If the hot-path gate
+  must run before promotion, it belongs on the promotion pull request or as
+  a local gate (a =just= recipe), as the contract's other workflows do.

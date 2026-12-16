@@ -14,6 +14,7 @@ import type { ApiClient } from '@agent-harbor/rest-client';
 import { startBrowserVoiceCapture } from '../audio-capture';
 import { CALL_OUT_RATE, StreamingPcmPlayer } from '../pcm-stream';
 import { CALL_EVENT_NAMES, parseCallEvent, type CallServices } from './call';
+import { createApiShowOnServices, type ShowOnServices } from './show-on';
 import {
   CALL_AUDIO,
   mediaSocketUrl,
@@ -35,13 +36,17 @@ export interface AnsweredCallServices {
     onClosed: (why: 'closed' | 'microphone_failed') => void,
     microphone?: MediaStream,
   ) => CallMedia;
+  /** Show on… (WCALL-AREQ9) from this surface; absent: none (stories without it). */
+  showOn?: ShowOnServices;
 }
 
 /** The REST client's methods an answered call uses. */
 export type AnsweredCallApi = Pick<
   ApiClient,
   'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall' | 'answerVoiceCallVerdict'
->;
+> &
+  // Show on…'s two methods; without them a call offers no Show on….
+  Partial<Pick<ApiClient, 'listVoiceSurfaces' | 'showVoiceCallOn'>>;
 
 /** The browser's socket, microphone and audio output for a call's media. */
 export function browserCallMediaDeps(): CallMediaDeps {
@@ -114,8 +119,14 @@ export function createApiAnsweredCallServices(
   };
   const media = options.media;
   const location = options.location;
+  // A client with Show on…'s two methods offers it (`in`: they are the class's methods).
+  const showOnApi =
+    'listVoiceSurfaces' in api && 'showVoiceCallOn' in api
+      ? (api as Pick<ApiClient, 'listVoiceSurfaces' | 'showVoiceCallOn'>)
+      : undefined;
   return {
     call,
+    ...(showOnApi ? { showOn: createApiShowOnServices(showOnApi, surface.id) } : {}),
     ...(media && location
       ? {
           startMedia: (callId, onClosed, microphone) =>

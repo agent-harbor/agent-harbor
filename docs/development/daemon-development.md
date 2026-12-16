@@ -192,6 +192,6 @@ tail -f ~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon.log
 
 ### Related Documentation
 
-- [Milestone 8: Daemon Development Workflow](../../Mac-AgentHarborFS-Sandbox-Tests.status.md#implementation-milestones) - Implementation status
+- [Milestone 8: Daemon Development Workflow](../archive/milestone-status/2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md#implementation-milestones-each-must-be-verifiable-by-automated-tests) - Historical workflow
 - [FS Snapshots Daemon Server Code](../../crates/ah-fs-snapshots-daemon/src/server.rs) - Daemon implementation
 - [Sandbox Launch Request Handling](../../crates/ah-fs-snapshots-daemon/src/server.rs#L460-L1163) - Chroot + Seatbelt + PTY relay logic

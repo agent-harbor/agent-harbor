@@ -65,6 +65,7 @@ pub mod loss_backtest;
 // an offline analysis, same gate as the replay reader it reads.
 #[cfg(any(test, feature = "test-support"))]
 pub mod meter_fit;
+pub mod muse_login;
 pub mod onboarding;
 pub mod opencode_login;
 pub mod outbound_guard;

@@ -8500,6 +8500,10 @@ export interface UserPreferences {
   agent_selection?: unknown;
   /** Theme preference (e.g. "light", "dark", "system") */
   theme?: string;
+  /** The WebUI's motion setting (`ui.motion`): "system", "on" or "off" */
+  motion?: string;
+  /** The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or "fast" */
+  motion_speed?: string;
   /** Preferred IDE for local `agent-harbor://task/...` Open IDE actions */
   open_ide_preference?: OpenIdePreference;
   /** Persisted WebUI voice settings */

@@ -2583,7 +2583,7 @@ The `ah sandbox` command provides a seamless workflow for launching a process (e
 **Integration Points:**
 
 - **FS Snapshots**: Leverages the `ah-fs-snapshots-daemon` for sudo-less privileged operations
-- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md)
+- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md)
 - **TUI Dashboard**: Provides the interactive interface described in [TUI-PRD.md](../TUI-PRD.md)
 - **Security Model**: Maximum isolation by default with explicit opt-in for additional capabilities
 

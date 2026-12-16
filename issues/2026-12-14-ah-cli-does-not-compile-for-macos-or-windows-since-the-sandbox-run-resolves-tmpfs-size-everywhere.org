@@ -1,0 +1,50 @@
+#+TITLE: ah-cli does not compile for macOS (or Windows) since the sandbox's run resolves tmpfs-size on every platform
+# cspell:words tmpfs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-14
+  :observed_in: agent-harbor pin/0.6.29 a016abf45a (from agents 548ba669e4); the code is unchanged on agents cf6c2a20418; =.#packages.aarch64-darwin.ah-release= on m3, 2026-12-14
+  :area: crates/ah-cli/src/sandbox.rs (=Sandbox::run=, =resolved_tmpfs_size=)
+  :spec: specs/Configuration.md § Host-relative resource defaults (=tmpfs-size=, Linux)
+  :kind: defect
+  :severity: high (no macOS release build; the 0.6.29 release is blocked on it)
+  :source: light-gate (agent-upgrades), the 0.6.29 release build
+  :introduced_by: a8769b78019 (feat(sandbox): ah agent start applies tmpfs-size, 2026-12-10)
+  :END:
+
+* Observed
+
+  The aarch64-darwin =ah-release= build fails compiling =ah-cli=:
+
+  #+begin_example
+  error[E0425]: cannot find type `SandboxConfig` in this scope
+      --> crates/ah-cli/src/sandbox.rs:5767:47
+       |
+  5767 | pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
+       = note: struct `crate::agent::start::idle_backstop::SandboxConfig` exists but is inaccessible
+  #+end_example
+
+  a8769b78019 added =resolved_tmpfs_size= with no =cfg= and calls it from
+  =Sandbox::run= on every platform, while the =SandboxConfig= import it
+  needs is =#[cfg(any(target_os = "linux", test))]= ("only the Linux
+  sandbox takes resolved =[sandbox]= settings"). Linux builds and every
+  test build compile; no macOS or Windows build does.
+
+  On non-Linux =run= only logs the size and drops it (the setting is filled
+  on every platform, crates/ah-cli/src/sandbox_selection.rs), so the fix
+  keeps the resolution where the size is used, on Linux, rather than
+  widening the Linux- and test-only import.
+
+  Windows takes the same =not(target_os = "linux")= path, so it fails the
+  same way. That was not checked by a build: the Linux dev shell's
+  toolchain carries no Windows standard library (only the two Linux
+  targets) and no MinGW compiler, and win-ci-bare-001 has =repro= but no
+  Rust toolchain or checkout to run =cargo check= in.
+
+* Expected
+
+  =ah-cli= compiles for every release target. Only the Linux sandbox
+  resolves and applies =tmpfs-size=; elsewhere =run= logs the setting as
+  it is, and the Linux code path is unchanged.

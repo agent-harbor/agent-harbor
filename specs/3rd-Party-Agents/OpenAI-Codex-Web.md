@@ -1,250 +1,111 @@
-# OpenAI Codex Web — Integration Notes
+# OpenAI Codex Cloud (`chatgpt.com/codex`) — Integration Notes
 
-> This document describes OpenAI's **cloud-based asynchronous coding agent** accessible at chatgpt.com/codex. For the local CLI tool, see [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md).
+> **Last verified**: 2026-12-14
+> **Evidence basis**: Official OpenAI Codex documentation (`developers.openai.com/codex`, `chatgpt.com/codex`), `@openai/codex` CLI command surface, and 2026 published environment specs.
+>
+> This document describes OpenAI's **cloud-hosted asynchronous coding agent** (**Codex Cloud**), accessible at <https://chatgpt.com/codex>, the Codex desktop app, GitHub PR comments (`@codex`), and the `codex cloud` CLI subcommands. For the local CLI tool, see [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) and [Codex.md](Codex.md).
 
 ## Overview
 
-OpenAI Codex web is a cloud-based software engineering agent that runs coding tasks asynchronously in remote sandboxes. It integrates with GitHub to handle multi-file changes, run tests, and create pull requests.
+- **Web UI**: <https://chatgpt.com/codex>
+- **Documentation**: <https://developers.openai.com/codex/>
+- **CLI**: `codex cloud` (`@openai/codex`: `exec`, `list`, `status`, `diff`, `apply`)
+- **Eligible subscriptions**: **ChatGPT Plus** ($20/mo), **Pro** ($200/mo), **Business / Team**, **Enterprise**, **Edu**, and **Healthcare** (subject to workspace admin enablement). **Not included** on Free or Go plans.
 
-- **Website**: <https://chatgpt.com/codex>
-- **Documentation**: <https://developers.openai.com/codex/quickstart/>
-- **Environment**: OpenAI cloud sandboxes
-- **Availability**: ChatGPT Plus, Pro, Business, Enterprise, Edu
-- **Short description**: Cloud-based async coding agent with GitHub integration and PR tagging
+---
 
-## Key Features
+## Virtualized Hardware Specs
 
-### Cloud Execution
+Codex Cloud runs each task in an isolated, OpenAI-managed Linux sandbox VM (historically built on OpenAI's `universal` reference container image with common language toolchains preinstalled). Resources scale by ChatGPT plan tier:
 
-- Tasks run in OpenAI's remote cloud sandboxes
-- Asynchronous background operation
-- GitHub integration (clone, test, PR creation)
-- Real-time log monitoring or background execution
-- Multi-file changes with repository-wide context
+| Plan Tier                                         | vCPUs       | RAM        | Disk       | Notes                               |
+| ------------------------------------------------- | ----------- | ---------- | ---------- | ----------------------------------- |
+| **ChatGPT Plus / Edu Plus**                       | **2 vCPUs** | **8 GiB**  | **8 GiB**  | Standard per-task cloud VM          |
+| **ChatGPT Pro / Business / Enterprise / Edu Pro** | **4 vCPUs** | **16 GiB** | **32 GiB** | Higher compute/storage headroom     |
+| **ChatGPT Enterprise (custom)**                   | Custom      | Custom     | Custom     | Custom high-spec profiles available |
 
-### Background Task Support
+- **GPU:** None.
+- **Lifecycle & state recovery:** Each new task boots an ephemeral workspace cloned from the **published environment snapshot**. Saved VM states remain recoverable for up to **7 days** after the last turn or task resume (legacy container caches used a 12-hour TTL).
+- **Typical task duration:** 1–30 minutes (subject to plan execution timeouts).
 
-- Delegate long-running tasks to cloud sandboxes
-- Let tasks run in background while you continue other work
-- Monitor progress via real-time logs (optional)
-- Receive notifications when tasks complete
-- Review changes in diff view
+---
 
-## GitHub Integration
+## Limits & Quota Mechanics
 
-**Setup:**
+- **Does cloud draw down limits faster?**
+  - **No separate VM compute surcharge.** Codex Cloud is bundled into eligible ChatGPT subscriptions and draws from your **shared Codex / ChatGPT plan usage allowance** (rolling 5-hour & weekly rate limits, plus optional purchased credits on eligible plans).
+  - **Indirect drawdown factor:** Autonomous multi-step cloud loops (especially parallel tasks or best-of-N attempts) consume significantly more tokens/work units than single-turn chat, drawing down your shared Codex budget faster if run heavily.
+  - **Auxiliary automations:** Automated PR auto-review safety checks do not deduct from standard active coding limits; active coding tasks (`Code` / `Ask` / `codex cloud exec`) do.
 
-1. Navigate to <https://chatgpt.com/codex>
-2. Click "Get Started" (requires ChatGPT Plus/Pro)
-3. Connect GitHub repository:
-   - OAuth authorization
-   - Repository selection
-   - Environment configuration
-4. Ready to submit tasks
+---
 
-**PR Comment Tagging:**
+## Repository Adaptation & Environment Setup
 
-- Tag `@codex` in GitHub PR comments
-- Codex analyzes PR and performs requested tasks
-- Posts results as PR comment
-- Can create follow-up commits
+Codex Cloud organizes setup around **published Cloud Environments** rather than cold-installing from scratch on every task:
 
-## Task Start-up Methods
+- **Assisted Environment Creation & Snapshotting:**
+  - When creating an environment in the Web UI (or desktop app), Codex inspects your selected repositories, identifies toolchains/lockfiles, proposes install/setup commands (e.g., `npm ci`, `pip install`, `cargo fetch`), verifies the build, and lets you **publish** the environment.
+  - Publishing saves a prepared filesystem snapshot; subsequent tasks clone from that baseline for fast startup.
+  - _(Legacy environments separated a `setup` script run on cold build from a `maintenance` script run on cached containers up to 12 h; modern environments use Codex-assisted setup + published snapshots.)_
+- **Network access & private connectivity:**
+  - Configurable outbound proxy with toggleable internet access during agent execution (defaulting to restricted execution after setup to reduce prompt-injection / exfiltration risk).
+  - Built-in package-registry presets (PyPI, npm, crates.io, Go proxies) plus custom domain allowlists.
+  - Supports connecting to private internal resources via **Tailscale VPN**.
+- **Secrets & vaults:**
+  - **Network secrets:** Placeholder values are exposed in the VM; OpenAI's outbound proxy substitutes the real secret only on HTTPS requests to allowlisted endpoints.
+  - **Personal Vaults:** Team environments can pull per-user credentials from each member's Personal Vault without embedding secrets in shared templates.
+- **Custom instructions (`AGENTS.md`):**
+  - Hierarchical Markdown instructions loaded automatically: global (`~/.codex/AGENTS.md`), repo root (`AGENTS.md`), and nested subdirectories (`AGENTS.md` / `AGENTS.override.md`), concatenated up to `32 KiB` (`project_doc_max_bytes`) with closer files overriding higher ones.
 
-**Via Web Interface:**
+---
 
-```
-1. Navigate to https://chatgpt.com/codex
-2. Select environment/workspace from dropdown
-3. Type task description in input
-4. Click "Code" button (or "Ask" for questions)
-5. Task runs in cloud sandbox
-6. Review results in diff view
-7. Create pull request or apply locally
-```
+## Multi-Repository Support
 
-**Via GitHub PR Comment:**
+- **Yes — supported at the Cloud Environment level.**
+  - A Codex Cloud environment can link and check out **multiple repositories** (via connected GitHub or GitLab accounts), placing primary and secondary repositories together inside the same isolated task workspace so the agent can coordinate cross-repo changes.
 
-```
-1. Open pull request on GitHub
-2. Comment: @codex add unit tests for new auth methods
-3. Codex responds and executes task
-4. Reviews results in PR thread
-```
+---
 
-**Task Types:**
+## Launch & Management Surfaces
 
-- **Code**: Autonomous coding task (creates changes)
-- **Ask**: Question about codebase (no changes)
+| Surface                           | Capabilities                                                                                                                                                                                                                                      | Gaps / Limitations                                                                                                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Codex CLI (`codex cloud`)**     | Dispatch tasks (`codex cloud exec --env <ENV_ID> "<prompt>"`), list tasks (`codex cloud list`), poll status (`codex cloud status <TASK_ID>`), inspect diff (`codex cloud diff <TASK_ID>`), apply changes locally (`codex cloud apply <TASK_ID>`). | **Cannot create, edit, or publish Cloud Environments** (repo links, setup scripts, network allowlists, Tailscale, secrets/vaults) from CLI; requires pre-existing `<ENV_ID>` created in Web/App. |
+| **Web UI (`chatgpt.com/codex`)**  | Full management: create/publish/edit Cloud Environments, link GitHub/GitLab repos, configure network proxy/allowlists/Tailscale/secrets, submit `Code` or `Ask` tasks, stream live logs, review diffs, click **Create Pull Request**.             | No public REST API for environment CRUD or task submission.                                                                                                                                      |
+| **GitHub PR comments (`@codex`)** | Mention `@codex <instruction>` in a GitHub PR thread to trigger follow-up analysis or commits.                                                                                                                                                    | GitHub PR context only; not suitable for greenfield tasks or environment management.                                                                                                             |
+| **Codex Desktop App**             | Create/manage cloud environments and dispatch/monitor cloud tasks alongside local threads.                                                                                                                                                        | GUI only.                                                                                                                                                                                        |
 
-## Environment Management
+---
 
-**Workspace Selection:**
+## Configuration Management & Version Control
 
-- Dropdown selector shows connected repos
-- Organization > Repository hierarchy
-- Branch selection (optional)
-- Internet access toggle
-- Setup scripts (optional)
+| Setting / Artifact                                                                                                 | Version-Controlled in Git? | Where Stored / Managed                                            |
+| ------------------------------------------------------------------------------------------------------------------ | -------------------------- | ----------------------------------------------------------------- |
+| Agent instructions (`AGENTS.md`, `AGENTS.override.md`)                                                             | **Yes**                    | Committed in repository (root and nested directories)             |
+| Repo skills / build scripts referenced by setup                                                                    | **Yes**                    | Committed in repository (if setup script calls an in-repo script) |
+| Cloud Environment definitions (`ENV_ID`, linked repos, base image, setup/maintenance scripts, published snapshots) | **No**                     | Account/workspace-scoped in `chatgpt.com/codex` Web UI / App      |
+| Outbound network policy, domain allowlists, Tailscale config                                                       | **No**                     | Account/workspace-scoped in Web UI                                |
+| Network secrets & Personal Vault entries                                                                           | **No**                     | Account/workspace-scoped encrypted store in Web UI                |
 
-**Configuration Options:**
+> **Best practice for version control:** Check a reproducible bootstrap script (e.g., `scripts/codex-setup.sh`) into git and configure the Web UI environment setup to invoke it, keeping only environment IDs, repo bindings, network rules, and secrets in the Web UI.
 
-- Repository selection
-- Branch selection
-- Internet access toggle for dependencies
-- Data controls and privacy settings
+---
 
-## Monitoring Progress
+## Agent Harbor Integration & WebUI Gap-Closing
 
-**Real-time Logs:**
+- **CLI-first for task execution (`codex cloud`):**
+  - Compared to early 2026 (when Codex Web was browser-only), Agent Harbor can now use `codex cloud exec --env <ENV_ID>`, `list`, `status`, `diff`, and `apply` directly for task submission, status polling, and patch retrieval once an `<ENV_ID>` exists.
+- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/codex.rs` (`CodexAdapter`), `specs/Browser-Automation/Codex.md`, `ah browser` targeting `https://chatgpt.com/codex`):
+  - **Creating, updating, and publishing Cloud Environments** (discovering `<ENV_ID>`, binding single or multiple repositories, updating setup scripts, triggering fresh snapshot builds).
+  - **Configuring network allowlists, Tailscale, and Network Secrets / Personal Vault entries.**
+  - **Clicking "Create Pull Request"** directly from the cloud diff view (when not pulling via `codex cloud apply` + `gh pr create`), and inspecting full real-time container setup logs when a snapshot build fails.
 
-- View logs as task executes
-- See file modifications in progress
-- Monitor test execution
-- Track errors and blockers
-
-**Background Mode:**
-
-- Let task run without monitoring
-- Typical duration: 1-30 minutes
-- Notification when complete
-- Diff view ready for review
-
-**Task States:**
-
-| State     | Indicator               | Notes                      |
-| --------- | ----------------------- | -------------------------- |
-| Queued    | "Starting..." + spinner | Task accepted, pending     |
-| Running   | Log output streaming    | Task actively executing    |
-| Completed | Diff view shown         | Task finished successfully |
-| Failed    | Error message displayed | Task encountered error     |
-
-## Output & Results
-
-**Diff View:**
-
-- File-by-file changes
-- Syntax highlighting
-- Inline comments explaining changes
-- Test results summary
-
-**Pull Request Creation:**
-
-- Click "Create Pull Request" button
-- Auto-generated PR description from task
-- Branch name auto-generated
-- Commit message from task description
-- Links to Codex session
-
-**Alternative Actions:**
-
-- Apply changes locally (download)
-- Discard changes
-- Refine and re-run
-
-## Authentication
-
-**Requirements:**
-
-- ChatGPT Plus ($20/mo), Pro ($200/mo), Team, or Enterprise
-- GitHub account for repository integration
-- GitHub OAuth authorization
-
-**Free Plan Limitation:**
-Shows "Upgrade to try it" message - Codex requires paid plan.
-
-## Agent Harbor Integration Strategy
-
-For OpenAI Codex web, Agent Harbor would need **browser automation**:
-
-1. **Submit Task via Browser**:
-
-   ```bash
-   ah task --agent codex-web \
-     --workspace my-repo \
-     --branch feature/auth \
-     "Implement JWT authentication middleware"
-   ```
-
-2. **Implementation**:
-   - Uses Playwright to navigate to chatgpt.com/codex
-   - Selects workspace from dropdown
-   - Types task description
-   - Clicks "Code" button
-   - Captures task ID/session
-
-3. **Monitor Task**:
-
-   ```bash
-   ah agent follow-cloud-task <TASK_ID>
-   ```
-
-4. **Implementation**:
-   - Polls web interface via Playwright
-   - Extracts log output or waits for completion
-   - Detects diff view appearance
-   - Captures PR URL when created
-
-## Pricing & Limits
-
-**Subscription Requirements:**
-
-- ChatGPT Plus: $20/month
-- ChatGPT Pro: $200/month (higher limits)
-- ChatGPT Business/Enterprise: Team pricing
-- ChatGPT Edu: Educational pricing
-
-**Resource Limits:**
-
-- Task duration: typically 1-30 minutes
-- Concurrent tasks: based on plan
-- API usage tied to ChatGPT subscription
-
-## Output Format
-
-**Web Interface:**
-
-- Real-time log streaming (text)
-- Diff view (HTML/visual)
-- PR creation confirmation
-- No structured JSON output
-
-**GitHub PR:**
-
-- PR description in markdown
-- Code changes as GitHub diff
-- Comments explaining rationale
-- Test results summary
-
-## Known Issues
-
-- **Subscription required**: Free ChatGPT users cannot access Codex
-- **Browser automation required**: No programmatic API for task submission
-- **UI changes**: Web interface may change, breaking selectors
-- **Timeout handling**: Very long tasks may timeout
-- **No JSON mode**: Structured output requires screen scraping
-
-## Verification Status
-
-✅ **Verified cloud execution**: Confirmed to run in OpenAI cloud sandboxes, supports background task execution
-
-## Recent Updates
-
-**January 2026 - GPT-5.2-Codex:**
-
-- Most advanced agentic coding model
-- Available in all Codex surfaces
-- Improved multi-file reasoning
-- Better test generation
+---
 
 ## References
 
-- [Codex Quickstart](https://developers.openai.com/codex/quickstart/)
-- [Using Codex with ChatGPT plan](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)
-- [OpenAI Codex overview](https://openai.com/codex/)
-- [GPT-5 Codex guide](https://medium.com/@evolutionaihub/gpt-5-codex-how-to-use-codex-in-ide-cli-or-cloud-the-complete-guide-dcad151523aa)
-
-## Related Documentation
-
-- **Local CLI**: See [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) for local execution features
-- **Parent spec**: See [milestones/Cloud-Providers/Codex.status.md](../../milestones/Cloud-Providers/Codex.status.md) for milestone tracking
+- [OpenAI Codex documentation](https://developers.openai.com/codex/)
+- [Codex Cloud Web UI](https://chatgpt.com/codex)
+- [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) — local CLI integration notes
+- [specs/Browser-Automation/Codex.md](../Browser-Automation/Codex.md) — Agent Harbor browser automation spec
+- [crates/cloud-providers/src/codex.rs](../../crates/cloud-providers/src/codex.rs) — `CodexAdapter`

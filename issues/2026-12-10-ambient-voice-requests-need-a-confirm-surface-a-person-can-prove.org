@@ -1,0 +1,229 @@
+#+TITLE: Ambient voice requests need a confirm surface whose input a person can be shown to have made
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :security: true
+  :recorded: 2026-12-10
+  :updated: 2026-12-13
+  :observed_in: agent-harbor the ambient-voice read-back change (on 9156081abc)
+  :area: crates/ah-background (always-on listener, voice_confirm, desktop_automation, notifications, launcher), crates/ah-voice/src/ambient_commit.rs (=OnDeviceConfirmSurface=, =InputOrigin=)
+  :spec: specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword"; specs/Voice-Read-Back.md § "Ambient input"; specs/Voice-Apps.md § "Ambient and explicit input"
+  :kind: gap
+  :severity: medium
+  :source: follow-up of the change that stopped the always-on listener creating a task from an ambient utterance
+  :END:
+
+* Observed
+
+  The desktop's always-on listener now reads an ambient request back on the
+  device and creates a task only from the =ConfirmedAmbientCommit= of the
+  ambient commit gate, which needs a person's input attested by the gate's
+  own confirm surface (=InputOrigin::Person=). Of the desktop's confirm
+  surfaces, only one reports such input in what ships:
+
+  - the launcher's confirm view as a native Wayland client
+    (=PlatformInputReport::WaylandUnreported=).
+
+  A notification on a Wayland session, relayed by an unsandboxed sender
+  (=attest_peer_activation= with =DisplayServer::Wayland=), could too, but
+  the notification allowlist ships empty (see "Real-session checks"), so no
+  server gets a read-back.
+
+  On X11 (Xwayland included), macOS and Windows no surface can, so an
+  always-on request there is refused with "use hold-to-talk or the
+  launcher". The gap this issue tracks is per-platform input-origin readers
+  for those desktops, and the real-session checks below for the confirm
+  view and for the notification candidate.
+
+* Threat model
+
+  The gate's (=ah_voice::ambient_commit=, "Threat model"), unchanged:
+
+  - Untrusted: every audio source; sandboxed processes, among them the
+    agents the listener starts; remote input; and Agent Harbor's own desktop
+    automation (=ah desktop= in =current_user= mode,
+    specs/Computer-Use/Computer-Use.md § "Execution Modes"), which acts for a
+    sandboxed agent on the person's own desktop. An agent on the same
+    desktop is an adversary: its click must never count as the person's.
+  - Trusted: unsandboxed processes of the user that act for the user. They
+    can already run =ah task create --prompt=.
+
+  The round-5 text of this issue that treated every same-user process as
+  holding the user's authority, and called mako, dunst and Plasma control
+  interfaces "same-uid, not an escalation", is withdrawn: Flatpak clients
+  with the Notifications talk-name reach those interfaces too, and under the
+  model above an unsandboxed agent process is not the user. Those servers
+  are not on the allowlist.
+
+* What is in place (round 7)
+
+  - =voice_confirm::AmbientRequests= owns the gate and takes its confirm
+    surface once; the listener never names the gate, its control, its
+    surface or a proof. =the_gate_is_reached_only_through_this_module= pins
+    every gate identifier (whole word, any syntax: method call, =Type::method=
+    path, function reference, import, glob) to that file, production
+    =ReadBackPresenter= impls to it and the launcher, and the two
+    attestation entry points (=run_from_view= with =ConfirmViewWindow::of=,
+    =run_from_relay= with =PeerProcess::inspect=) to the launcher's click
+    handler and the notification's action handler.
+  - Reports, never chosen by a presenter: native Wayland view →
+    =WaylandUnreported=; any other view window → =Unreported=; relayed
+    activation → =attest_peer_activation= with the session's display server
+    from =XDG_SESSION_TYPE=.
+  - Desktop automation (=desktop_automation.rs=): any live entry in the =ah
+    desktop= session registry, a registration being written or unreadable, a
+    process that cannot be inspected, or a registry that cannot be read, all
+    suspend every attestation. A session's metadata never exempts it, even
+    when it claims an isolated session: the metadata lives in a shared
+    temporary directory a sandboxed agent may be able to write (a sandbox
+    profile with no private temporary directory), so an agent could
+    otherwise lift the hold and click Run task itself (round-7b review,
+    Medium; the exemption is gone in round 7c, and
+    =a_planted_isolated_metadata_file_does_not_lift_the_automation_hold=
+    pins that). Any future trust in an automation session must come from the
+    daemon's own record of that session, never from a file in a shared or
+    agent-writable location. The read-back stays pending with a note naming
+    the session. The confirm view checks automation when a press on Run task
+    begins and again when it is released.
+  - A non-confirming answer (=InjectedInput=, =InputOriginUndetermined=,
+    =UnverifiedPeer=, or not attested) leaves the read-back pending and on
+    screen with a note; only a person's attested click, Cancel, a dismissal,
+    the deadline or a stop ends it.
+  - The confirm view's "Run task" takes only a press that began at least
+    1 s after the view appeared and after its last change; changes of text,
+    note or layout, the button or window moving, resizing, focus changes, and
+    the launcher showing again or starting to hide re-arm it. The buttons take no keyboard focus and have no default
+    accessibility action.
+  - The notification read-back mechanism: offered only on a Wayland session,
+    only by an allowlisted server whose name owner's =/proc/<pid>/exe= is
+    =gnome-shell= (or the Nix wrapper's =.gnome-shell-wrapped=); it is
+    resident; its actions are keyed by a per-read-back nonce, taken only from
+    the owner's unique name for its own id, with no =default= action; a "Run
+    task" sooner than 1 s after the notification was shown is ignored; each
+    "Run task" is attested from the sender's process id as the bus daemon
+    reports it, read again after =PeerProcess::inspect= to catch a reused id.
+    *The shipped allowlist is empty*, so this mechanism is latent: its one
+    candidate, =("gnome-shell", "GNOME")=, is on it only in the never-shipped
+    candidate build (=ah-background.readBackCandidate=) the VM test uses.
+
+* Still open (not built)
+
+  1. X11: read XInput 2 events for the view's own window and attest
+     =Hardware= only for a source device other than the XTEST device with
+     =send_event= unset; until then the view is not offered on X11.
+  2. macOS: read the event's source process
+     (=CGEventGetIntegerValueField(kCGEventSourceUnixProcessID)=) for the
+     click and attest =Hardware= only for an event no process posted.
+  3. Windows: a low-level mouse hook's =LLMHF_INJECTED= and
+     =GetCurrentInputMessageSource=; and a clock that counts sleep for the
+     read-back's deadline (Windows refuses before any surface shows today).
+  4. The automation registry is written by the automation process itself: a
+     process that removes its own registration (or never registers) is not
+     seen. A daemon-side record of active sessions, or a suspend hook on the
+     gate itself, would close this. Any trust ever given to an automation
+     session (an exemption for one that drives an isolated session, for
+     instance) must come from the daemon's own record of that session, never
+     from a file in a shared or agent-writable location such as the session
+     metadata directory.
+  5. The registry's metadata directory is duplicated from
+     =crates/ah-cli/src/use_cmd/desktop/session.rs= (=metadata_dir=); move it
+     to a shared crate.
+  6. The notification's PID check uses =GetConnectionUnixProcessID= twice
+     around the inspection, not a pidfd (=ProcessFD= of
+     =GetConnectionCredentials=).
+  7. A notification body is escaped for markup even on servers without
+     =body-markup= (cosmetic; only an allowlisted server shows read-backs,
+     and none is allowlisted).
+
+* Real-session checks still needed (NOT RUN)
+
+  The notification allowlist stays empty until the VM test below
+  (=ah-voice-read-back-desktop-test=) has run under the VM isolation unit;
+  that run then gates any non-empty allowlist. Checks 1 to 6 concern the
+  notification candidate and gate that entry, not this change's landing;
+  the others are still to be done for the confirm view and the refusals.
+
+  Each on real hardware, by hand; record the result, the desktop and its
+  version beside the check.
+
+  1. GNOME Shell, Wayland: =GetServerInformation= answers
+     =("gnome-shell", "GNOME", …)= and =/proc/<owner>/exe= is accepted by
+     =process_runs= (record the path).
+  2. GNOME Shell, Wayland, visibility: a command of exactly 100 columns is
+     shown in full (banner and message list) with Cancel, Edit and Run task;
+     the notification stays after a "Run task" that did not confirm
+     (=resident=).
+  3. GNOME Shell, forgery: while a read-back is shown, another process emits
+     =ActionInvoked(<id>, "agent-harbor-run-task:<nonce>")= on the session
+     bus: no task starts. The server's own Run task: one task starts and
+     "Starting this task" repeats its text.
+  4. GNOME Shell, replacement: another client calls =Notify= with our id as
+     =replaces_id= and its own Run task button: the shown notification has
+     only the replacing text and buttons, and its button starts nothing.
+     Confirm that no D-Bus call lists or invokes another client's
+     notifications, and that GSConnect (if installed) does not relay our
+     action keys to a phone.
+  5. GNOME Shell, ownership: with gnome-shell running, another process
+     requesting =org.freedesktop.Notifications= with
+     =DBUS_NAME_FLAG_REPLACE_EXISTING= does not take it.
+  6. Body click and dismissal: a click on the body starts nothing and the
+     read-back stays pending; a dismissal ends it at once (tray back to
+     "listening enabled").
+  7. Confirm view, native Wayland (sway, and GNOME with the notification
+     server stopped): the view appears; typing and Enter change and send
+     nothing; Tab does not reach the buttons; a click on Run task within
+     1 s of the view appearing does nothing, one after it starts the task;
+     moving or refocusing the window re-arms it. Light and dark look.
+  8. Confirm view on X11, macOS and Windows: the request is refused with the
+     hold-to-talk note and no view appears.
+  9. Automation: start =AH_DESKTOP_SESSION_BACKEND=local ah desktop session
+     new= on the same desktop; with a read-back shown, click Run task (by
+     hand, and through the session's own pointer input): no task starts, the
+     note names the session, and after the session ends a click by hand
+     starts the task. Repeat with an isolated (=real=) session running: the
+     click is held as well (no exemption); and with a press begun while a
+     session runs and released after it ended: no task starts.
+  10. Injected input where a surface is offered: on sway, a client with the
+      wlroots virtual-pointer protocol clicks Run task with no automation
+      session registered. This is the residual the gate's threat model
+      names (unmarked wlroots and =uinput= input); record whether the
+      compositor withholds the protocol from Flatpak clients
+      (security-context) on the versions in use.
+  11. Accessibility: with Slint's =accessibility= feature as built, an
+      AT-SPI =DoAction= on Run task starts nothing.
+
+** The VM test of these checks
+
+   =nix/nixos-modules/tests/ah-voice-read-back-desktop-test.nix=
+   (=checks.<system>.ah-voice-read-back-desktop-test=, opt-in: no workflow
+   builds it): GNOME on Wayland (GDM autologin) and Plasma 6 on Wayland
+   (SDDM autologin), each running the packaged =ah-background
+   --always-on-audio= as the user; on GNOME, after the shipped build, the
+   read-back candidate build (=ah-background.readBackCandidate=: GNOME on
+   the allowlist; never shipped). It validates the mechanism a non-empty
+   allowlist would rely on: its run under the VM isolation unit is what
+   must pass before any entry lands. The utterance is a tone played into a
+   PipeWire virtual source and transcribed by a stub =ah= (which also
+   records =task create --prompt== calls); clicks come from an absolute
+   =uinput= pointer placed by OCR, on the button only (an OCR match counts
+   only when no other word stands beside it on its line, so the words "Run
+   task" inside a note or a title are never clicked).
+
+   - CAN prove: GNOME server identity (check 1); the shipped build sending
+     GNOME no notification and showing the confirm view, as on Plasma; with
+     the candidate, allowlist routing and =ActionInvoked= handling including
+     forged-signal and replacement refusal (3, 4); the automation-session
+     refusal and recovery (9, =current_user= registration only), arming (7,
+     re-arm by a note), and a stub claiming =("gnome-shell", "GNOME")= on
+     Plasma getting no read-back (the shipped allowlist is empty; the
+     owner's =/proc/<pid>/exe= check, unit-tested, would refuse it too).
+   - CANNOT prove: injected input vs a real person's input. =uinput=/ydotool
+     and a physical device look the same to the guest; XTEST, CGEvent and
+     SendInput distinctions are out of scope, and those platforms refuse
+     on-device confirm in round 7 anyway (check 8 stays by hand). Checks 2,
+     5, 6, 10 and 11 and the visual parts of 7 also stay by hand.
+   - Status: WRITTEN, NOT RUN (a rule forbids launching VMs until the VM
+     isolation unit lands). Run it with
+     =nix build -L .#checks.x86_64-linux.ah-voice-read-back-desktop-test=
+     (or =just test-nixos-voice-read-back-desktop=).

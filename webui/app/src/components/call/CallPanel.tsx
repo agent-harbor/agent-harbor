@@ -56,12 +56,16 @@ export interface CallPanelProps {
   timings: CallPanelTiming[];
   decisions: { turn: number; text: string }[];
   brief: string;
+  /** Show the prototype-talker disclaimer banner (default: true). */
+  prototype?: boolean;
   onHangup: () => void;
 }
 
 const TALKERS: Record<string, Msg> = {
-  // Model and host names: the technical description stays as the server spells it.
-  minicpm: verbatim('MiniCPM-o speech-to-speech (gpu-server-002)'),
+  // Model names: the technical description stays as the server spells it.
+  // No host name: this bundle ships inside `ah`, and the release refuses
+  // internal fleet names in it (scripts/release-fleet-names.txt).
+  minicpm: verbatim('MiniCPM-o speech-to-speech'),
   cascade: t`Cascaded: Whisper → Qwen → Kokoro`,
 };
 
@@ -182,11 +186,13 @@ export function CallPanel(props: CallPanelProps) {
           </button>
         </Show>
       </header>
-      <p class="text-xs text-muted">
-        {format(
-          t`Prototype talker: it may state details the brief does not back. Check its answers against the brief.`,
-        )}
-      </p>
+      <Show when={props.prototype ?? true}>
+        <p class="text-xs text-muted" data-testid="call-prototype-disclaimer">
+          {format(
+            t`Prototype talker: it may state details the brief does not back. Check its answers against the brief.`,
+          )}
+        </p>
+      </Show>
       <Show when={ended()}>
         <p class="text-sm font-medium text-primary" data-testid="call-ended">
           {endedText(props.endedReason)}

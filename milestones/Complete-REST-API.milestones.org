@@ -873,3 +873,17 @@ The separately configured platform workspace passed 505/505 runnable tests
 with zero skips, failures, or timeouts; its JUnit is
 =platform/target/nextest/platform/junit.xml= (SHA-256
 =591b4332a51edde636a67b1b620ac58fa90f3a9929675d63803286224f141fa5=).
+
+** LEGACY-M34: REST API integration legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/REST-Service/REST-Service.md][REST API integration historical record]].
+
+*** Deliverables
+    - [ ] Use existing milestones for task lifecycle, snapshots, branches, time travel, feedback and REST scenario work. Retain legacy REST integration and coverage gaps outside those milestones; current API contracts govern any obsolete endpoint prose.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

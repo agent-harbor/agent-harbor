@@ -15,9 +15,13 @@
  * bottom band, when the user moves to another page: the call's title, its
  * state, the microphone state, the time since the answer, Hang up, and a
  * control that reopens the panel.
+ *
+ * While the call lasts, **Show on…** (WCALL-AREQ9) lists the user's other open
+ * screens, read when it opens, and sends the call to the one chosen; Back
+ * closes the list without collapsing the panel.
  */
 
-import { For, Show, type JSX } from 'solid-js';
+import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { formatDecimal } from '~/lib/voice/number-format';
@@ -36,6 +40,7 @@ import {
   type CallActivationMode,
 } from '../../lib/voice/calls/activation';
 import { isBackKey, moveFocusByArrow } from '~/lib/voice/calls/keys';
+import type { ShowOnTarget } from '~/lib/voice/calls/show-on';
 
 import { VerdictCard, orderVerdicts } from './VerdictCard';
 
@@ -116,6 +121,26 @@ function couldNotHangUp(message: string): Msg {
   return t({ comment: 'message is the server error' })`Could not hang up: ${message}`;
 }
 
+function showingOn(label: string): Msg {
+  return t({ comment: 'label is the name of the screen the call is sent to' })`Showing on ${label}`;
+}
+
+function sendingTo(label: string): Msg {
+  return t({
+    comment: 'label is the name of the screen the call is being sent to',
+  })`Showing on ${label}…`;
+}
+
+function couldNotShowOn(label: string, message: string): Msg {
+  return t({
+    comment: 'label is the screen the call was sent to; message is the server error',
+  })`Could not show it on ${label}: ${message}`;
+}
+
+function couldNotListScreens(message: string): Msg {
+  return t({ comment: 'message is the server error' })`Could not list your screens: ${message}`;
+}
+
 function readBackLine(text: string): Msg {
   return t({ comment: 'text is what the talker read back to the user' })`Read back: ${text}`;
 }
@@ -160,6 +185,16 @@ export interface CallPanelProps {
   onCollapse?: (() => void) | undefined;
   /** The activation mode and its Talk control; absent: no choice (no media here). */
   activation?: CallActivation | undefined;
+  /** Show on… for this call (WCALL-AREQ9); absent: none (the call is over, or no hub). */
+  showOn?: CallShowOn | undefined;
+}
+
+/** Show on… for one call: the surfaces to offer, and sending the call to one. */
+export interface CallShowOn {
+  /** The user's other open screens, read each time Show on… opens. */
+  targets: () => Promise<ShowOnTarget[]>;
+  /** Shows the call on surface `surfaceId`; rejects when the hub refuses. */
+  show: (surfaceId: string) => Promise<void>;
 }
 
 /** The activation mode's choice, and in click- or hold-to-talk the Talk control (WCALL-AREQ4). */
@@ -203,6 +238,138 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
               ? format(t`Stop talking`)
               : format(t({ ctx: 'verb' })`Talk`)}
         </button>
+      </Show>
+    </div>
+  );
+}
+
+/** An error's message, as the server or the browser gave it. */
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Show on… (WCALL-AREQ9): a button that opens the list of the user's other
+ * open screens, read from the hub as it opens, and the call sent to the one
+ * chosen. "No other screen is open" when there is none. Back closes the list
+ * and returns the focus to the button; it does not collapse the panel.
+ */
+function ShowOnControl(props: { showOn: CallShowOn }): JSX.Element {
+  type Listing =
+    | { state: 'reading' }
+    | { state: 'read'; targets: ShowOnTarget[] }
+    | { state: 'failed'; error: string };
+  const [listing, setListing] = createSignal<Listing | undefined>(undefined);
+  const [status, setStatus] = createSignal<{ text: Msg; failed: boolean } | undefined>();
+  let opener: HTMLButtonElement | undefined;
+  // Each opening reads the list again; a reply to an earlier one is ignored.
+  let reading = 0;
+  const open = () => {
+    const mine = ++reading;
+    setListing({ state: 'reading' });
+    props.showOn.targets().then(
+      targets => mine === reading && setListing({ state: 'read', targets }),
+      (error: unknown) =>
+        mine === reading && setListing({ state: 'failed', error: errorText(error) }),
+    );
+  };
+  const targets = () => {
+    const current = listing();
+    return current?.state === 'read' ? current.targets : undefined;
+  };
+  const failure = () => {
+    const current = listing();
+    return current?.state === 'failed' ? current.error : undefined;
+  };
+  const close = () => {
+    reading++;
+    setListing(undefined);
+  };
+  const choose = (target: ShowOnTarget) => {
+    close();
+    opener?.focus();
+    setStatus({ text: sendingTo(target.label), failed: false });
+    props.showOn.show(target.id).then(
+      () => setStatus({ text: showingOn(target.label), failed: false }),
+      (error: unknown) =>
+        setStatus({ text: couldNotShowOn(target.label, errorText(error)), failed: true }),
+    );
+  };
+  return (
+    <div class="space-y-1" data-testid="call-show-on-control">
+      <button
+        type="button"
+        ref={el => (opener = el)}
+        class={`${button} border border-default text-primary`}
+        aria-expanded={listing() !== undefined}
+        onClick={() => (listing() ? close() : open())}
+        data-testid="call-show-on"
+      >
+        {format(t`Show on…`)}
+      </button>
+      <Show when={listing()}>
+        <div
+          role="group"
+          aria-label={format(t({ ctx: 'group of screens to show the call on' })`Show on`)}
+          class="flex flex-wrap gap-2"
+          data-testid="call-show-on-list"
+          onKeyDown={event => {
+            if (!isBackKey(event)) return;
+            event.preventDefault();
+            close();
+            opener?.focus();
+          }}
+        >
+          <Show when={listing()?.state === 'reading'}>
+            <p class="text-xs text-secondary" aria-live="polite">
+              {format(t`Looking for your screens…`)}
+            </p>
+          </Show>
+          <Show when={failure()}>
+            {error => (
+              <p class="text-xs text-status-error" role="alert" data-testid="call-show-on-error">
+                {format(couldNotListScreens(error()))}
+              </p>
+            )}
+          </Show>
+          <Show when={targets()}>
+            {read => (
+              <Show
+                when={read().length > 0}
+                fallback={
+                  <p class="text-xs text-secondary" data-testid="call-show-on-empty">
+                    {format(t`No other screen is open`)}
+                  </p>
+                }
+              >
+                <For each={read()}>
+                  {target => (
+                    <button
+                      type="button"
+                      class={`${button} border border-default text-primary`}
+                      onClick={() => choose(target)}
+                      data-testid="call-show-on-target"
+                      dir="auto"
+                    >
+                      {target.label}
+                    </button>
+                  )}
+                </For>
+              </Show>
+            )}
+          </Show>
+        </div>
+      </Show>
+      <Show when={status()}>
+        {current => (
+          <p
+            class={`text-xs ${current().failed ? 'text-status-error' : 'text-secondary'}`}
+            role={current().failed ? 'alert' : 'status'}
+            data-testid="call-show-on-status"
+          >
+            {format(current().text)}
+          </p>
+        )}
       </Show>
     </div>
   );
@@ -299,6 +466,7 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
       <Show when={props.activation}>
         {activation => <ActivationControls activation={activation()} />}
       </Show>
+      <Show when={props.showOn}>{showOn => <ShowOnControl showOn={showOn()} />}</Show>
 
       <Show when={props.vm.hangUpError()}>
         {message => (
