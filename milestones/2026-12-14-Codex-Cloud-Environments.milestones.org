@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Capture the web app's environment-config writes in an assigned ChatGPT profile, then create and edit a test environment (see CODEX-M1 discovery notes).
-  :last_updated: 2026-12-15
+  :next_steps: Find when a published install_script runs (attach a repository through the account's GitHub link and launch again), then implement the operations of the 2026-12-16 notes in Agent Harbor (CODEX-M1 deliverable 2).
+  :last_updated: 2026-12-16
   :current_milestone: CODEX-M1
   :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
   :END:
@@ -35,8 +35,21 @@
     - Steps 8 and 9 of specs/Browser-Automation/Codex.md (=--codex-workspace=, =ah agent follow-cloud-task=) name a launch path the CLI no longer has. That belongs to CENV's replacement of =ah task='s =cloud-*= types and needs no change to CODEX-AREQ1 or CODEX-AREQ2.
     - Next: capture, read-only, the requests the environment settings page sends, in a ChatGPT browser profile. Then create and edit one test environment in a test workspace. Prefer replaying those requests with the Codex login, as =ah-claude-cloud= does for Claude Code. Drive the page through the Electron host only where the requests are refused. Both steps need an account and profile the manager assigns.
 
+*** Operations, verified live (2026-12-16, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
+    Read from the =chatgpt.com/codex= web bundles (=/v1/environment-configs= client and its zod schemas), then run against =https://codex-cloud-backend.chatgpt.com= with the Codex CLI login on m1-mini (personal Pro account; headers =Authorization: Bearer=, =chatgpt-account-id=, =x-openai-product-sku: codex=). No browser is needed.
+    - Create: =POST /v1/environment-configs= with ={name, description?, repositories: [{repository_id, ref, github_link_id?, mount_path?, depth?}], repository_access?: default|selected_only|checkout_only, install_script?, cwd?, start_skill?, network_policy: {type: disabled|unrestricted} or {type: restricted, presets?: [package_managers], egress_rules: [{host}]}, share_settings: private|workspace}=. Answers the config at =version_revision= 1, =status= =ready=. Ids are =<uuid>~asenvcfg_<hex>=, versions =<uuid>~cecfgver_<hex>=.
+    - Edit: =PATCH /v1/environment-configs/{id}/draft= with =base_version_id= (the current =version_id=) and the changed fields only (also =runtime_requirements=, =secrets: [{name, source: environment|user_provided, target: {environment_variable} or {http_header}}]=, =tcp_network_access=). Answers the config with its =draft= (=id=, =revision=, =base_version_id=). Unchanged fields carry over: a draft changing =install_script= kept =cwd=. =PATCH /{id}= without =base_version_id= edits name, description and sharing.
+    - Publish: =POST /v1/environment-configs/{id}/draft/approve= with ={expected_revision: <draft revision>}= (required). Answers the config at the next =version_revision=, =status= =ready= at once. The web app also has =approve/begin=, =approve/complete= (=operation_id=) and =GET /v1/environment-operations/{op}= for approvals tied to an onboarding thread.
+    - Also present, not exercised: =DELETE /{id}=, =/{id}/drafts= (named drafts), =/{id}/vpn=, =/{id}/outbound-identity-connections=, =/v1/environment-values=, =/v1/personal-secrets=, and the gRPC =applyConfigSettings= / =discardConfigDraft= the in-thread onboarding uses. =update_container: true= on a plain draft is refused ("applying saved settings requires an editable draft").
+    - Selection: the CLI's picker (=GET /v2/environment-configs=, =omitDraft=true=) lists a config only from =versionRevision= 2, so a created config is selectable after its first approve. =codex exec --cloud --env <id>= (codex-cli 0.177.4) started threads on it.
+    - Observed in those threads: the published =network_policy= =disabled= arrives as =/etc/codex/network-policy.json= ={type: restricted, egress_rules: []}= and egress gets 403 from the proxy; =cwd= =/workspace= holds. The published =install_script= left no trace in three threads (revisions 2 and 3, writing to =/tmp=, =$HOME= and =/workspace=). Whether it runs only with a repository attached, or only through the onboarding thread, is open.
+    - The legacy store, =chatgpt.com/backend-api/wham/environments= (=POST= create, =PATCH /{id}=, =GET /{id}/with-creator-and-machine=; =setup=, =env_vars=, =secrets=, =etag=), still answers and holds the account's 11 older environments. They do not appear in =/v1= or =/v2/environment-configs=, so =--env= cannot select them.
+    - Access: the web profiles on this host and m1-mini were signed out (the =lim-codex-*= session JWTs get "Could not parse your authentication token"); copying cookies into a new profile over ssh hit issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org. The Codex CLI login needed one =codex exec= turn to refresh its access token.
+    - Test environment kept for the next probe: =ah-codex-m1-probe= (=2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_6f4cd7f3c4ac8191a694acbf49f60def=, private, revision 3).
+
 *** Deliverables
     - [ ] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
+      Operations identified and run on 2026-12-16 (notes above); open: when a published install_script runs.
     - [ ] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
     - [ ] Run both verification scenarios against Codex Cloud using a test environment.
 

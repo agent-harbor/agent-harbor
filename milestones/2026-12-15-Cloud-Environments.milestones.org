@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-15
+  :last_updated: 2026-12-16
   :current_milestone: CENV-M0
   :manager: @agy-cloud-mgr
   :next_steps: The operator decides CENV-D1 to CENV-D7 and approves or amends CENV-AREQ1 to CENV-AREQ6. CENV-M0 (live probes) and CENV-M1 (reprobuild U1) can start before that, because CPAF-AREQ1 to CPAF-AREQ3, already approved, need them whatever is decided.
@@ -53,7 +53,7 @@
 *** Deliverables
     - [ ] Claude Code: from the setup script of a fresh environment, with the artifact repository attached, read a private release asset and a private contents-API file (a) with no token, (b) with a token minted from an App key; and reach a non-GitHub host on the environment's allowlist.
     - [ ] Codex: a Secret is readable from the setup script and absent in the agent phase.
-      Needs a ChatGPT login; none on this host except the account-limits profiles (=lim-codex-*=), which are not used without the manager's assignment.
+      2026-12-16: the Codex CLI login on m1-mini works for environment writes and launches (CODEX-M1 notes); the browser profiles are signed out. Secrets not yet probed: a published install_script left no trace in three threads, so the setup phase itself is the open question.
     - [ ] Cursor: whether `install` sees dashboard secrets; whether `/v1/environments` writes secrets from a user key.
       From Cursor's public OpenAPI (read 2026-12-15): environment CRUD, builds and build logs, and =PUT /v1/environments/{id}/secrets/{name}= exist; API secret types are =runtime_secret= and =environment_variable=; Build Secrets cannot be set by API. No Cursor API key on this host.
     - [ ] Copilot: whether the REST API writes Agents secrets; whether `gh agent-task create` runs in a private repository of the organization.
@@ -154,6 +154,9 @@
    :depends_on: CENV-M3 CENV-M4
    :END:
 
+*** Deliverables
+    - [ ] Cursor renderer output applied through =/v1/environments=; launch, follow and land through =/v1/agents=.
+
 *** Verification
     - test_name: cursor_launch_follow_land_canary
       description: a task launched with --service cursor in the canary repository restores the bundle, reaches a terminal state in the registry and its pull request lands through ah cloud land.
@@ -164,6 +167,9 @@
    :status: planned
    :depends_on: CENV-M3 CENV-M4
    :END:
+
+*** Deliverables
+    - [ ] =copilot-setup-steps.yml= rendered and committed; the Agents secret written; launch through =gh agent-task=, follow and land.
 
 *** Verification
     - test_name: copilot_launch_follow_land_canary
@@ -178,9 +184,12 @@
 
    Environment writes are CODEX-M1's; this adds launch, follow and land.
 
+*** Deliverables
+    - [ ] Launch through =codex exec --cloud --env=, follow through the ThreadService, land the thread's changes.
+
 *** Verification
     - test_name: codex_launch_follow_land_canary
-      description: as for Cursor, through codex cloud exec and the patch from codex cloud diff.
+      description: as for Cursor, through codex exec --cloud --env and the branch or patch the thread produces (how a cloud thread's changes reach GitHub is a CENV-M0 probe).
       status: pending
 
 ** CENV-M8: Antigravity remote agents
@@ -188,6 +197,9 @@
    :status: planned
    :depends_on: CENV-M3 CENV-M4
    :END:
+
+*** Deliverables
+    - [ ] =env-setup.sh= rendered; launch through =agy --remote-agent=, follow and land the pushed branch.
 
 *** Verification
     - test_name: antigravity_launch_follow_land_canary
@@ -199,6 +211,9 @@
    :status: planned
    :depends_on: CENV-M3
    :END:
+
+*** Deliverables
+    - [ ] =ah cloud fit= and the refusal in =ah cloud env apply= (CENV-AREQ5), reading Track B's baseline.
 
 *** Verification
     - test_name: fit_refuses_an_oversized_selection
