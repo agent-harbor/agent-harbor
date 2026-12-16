@@ -888,6 +888,7 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 ### Security and Tenancy
 
 - **AuthN**: API Keys, OIDC (Auth0/Keycloak), or JWT bearer tokens.
+- **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
 - **Secrets**: Per‑tenant secret stores mounted as env vars/files, never logged.
@@ -11668,6 +11669,42 @@ runs_inline, href}`, with no options and so never a price
   - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
     tray traffic; one record (with prices) and the dismissal are not.
 
+- **Fleet balance history** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Balance-Model.md → Balance history](../Fleet-Balance/Balance-Model.md#balance-history);
+  [schema](../Schemas/fleet-balance-history.v1.schema.json)).
+  `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=` returns
+  `{"from", "to", "step_seconds", "pool", "samples": [...], "waste": [...]}`
+  for the caller's organization:
+  - `samples`: the pool's `compute`, `inference`, `backlog`, `operator`,
+    `throughput`, `state`, `running`, `ready` and `waiting_on_operator`, one
+    per step, oldest first. The server samples once per
+    `fleet.balance.sample-interval`; `step` is a whole number and `s`, `m`,
+    `h` or `d` (the WebUI asks for `60s`, `5m`, `1h` and `6h`). Samples are
+    kept raw for 7 days, then as hourly rollups for `fleet.balance.retention`
+    (400 days).
+  - `waste`: `quota_expired` (the session-hours of quota a window's reset
+    left unused, from the last reading before the reset: the unspent share
+    over the window's burn prior, for the windows Loss-Metrics.md's
+    rollover detector judges a loss; an upper bound on that loss, since
+    windows that end while the account is suspended are not excluded yet),
+    `backlog_starved` and `operator_bound` (hours), each with its
+    `at` and `subject`, one hour-kind event per pool and UTC hour, and
+    `operator_bound` with its `tag` (`present` or `away`). `executor_idle`
+    and `away_unused` are not recorded yet (FBAL-M9, FBAL-M7).
+  - A step longer than the sample interval aggregates its samples (each
+    number the mean of the known values, `state` the most frequent); a
+    shorter one returns the raw samples. `pool` defaults to `any`, one pool
+    per response; `from` and `to` default to the last 24 hours. The choices
+    are recorded in Balance-Model.md's Balance history (2026-12-11).
+  - Visibility and authentication are the fleet balance's: the route is a
+    read **data endpoint** of the `account-limits` source, and a caller who
+    may not see the organization's fleet gets the balance's `403`. A
+    malformed `from`, `to`, `step` or `pool`, `from` not before `to`, or
+    more than 10 000 steps is `400`
+    (`.../errors/fleet-balance/invalid-history-query`). A server that does not
+    compute the balance answers `501`, as for the snapshot.
+
 - Tracing: provision → run → delivery spans with session id.
 
 ### Versioning and Compatibility
@@ -12403,7 +12440,7 @@ SSE event taxonomy for sessions:
 
 ### Implementation and Testing Plan
 
-Planning and status tracking for this spec live in [REST-Service.status.md](../../milestones/REST-Service/REST-Service.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+Planning and status tracking for this spec live in [Complete REST API plan](../../milestones/Complete-REST-API.milestones.org). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
 
 #### Session Info (summary)
 

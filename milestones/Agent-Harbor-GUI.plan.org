@@ -476,6 +476,34 @@
       status: passing
     - NEEDS-LIVE: real raises on macOS (Terminal, iTerm2, Ghostty, inside tmux; with and without the Agent Harbor Accessibility grant), Windows Terminal and conhost, X11, sway, Hyprland, GNOME Wayland (expected unsupported), SSH-only host.
 
+** LEGACY-M5: Agent Harbor GUI legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Agent-Harbor-GUI.md][Agent Harbor GUI historical record]].
+
+*** Deliverables
+    - [ ] The existing GUI plan M1–M11 owns the overlapping process, tray, IPC, shortcut, URI and focus capabilities. Retain open GUI release and cross-platform acceptance from the legacy phases, including installation, accessibility and diagnostics where still consistent with the desktop plans.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M22: Handling AH URL Scheme legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Handling-AH-URL-Scheme.md][Handling AH URL Scheme historical record]].
+
+*** Deliverables
+    - [ ] GUI M4/M10/M11 and Complete REST API M13 own overlapping registration, portal/deep-link focus and Open IDE work; retain open launch/reuse, create confirmation and cross-platform protocol acceptance where not covered there.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
   - [[file:../specs/Agent-Harbor-GUI.md][Agent-Harbor-GUI.md]] - Full specification
   - [[file:../specs/Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]] - URL scheme specification

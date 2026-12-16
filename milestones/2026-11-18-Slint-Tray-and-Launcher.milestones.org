@@ -118,7 +118,7 @@
     - [x] Q5: one "Start at startup" toggle covers the daemon and Tier 1 (Agent-Harbor-GUI.md B7 and "Turning it off"; the Auto-Daemonization mode matrix).
     - [x] Q19: Regime A recorded as decided, Open question 4 resolved.
     - [ ] Correct the remaining stale spec text: fleet tooltip and =degraded= wording (Agent-Harbor-GUI.md L476-479) to match =tray_activity.rs=; the "Health page is unimplemented" claim (L1041 area) now that the Health window exists.
-    - [ ] Refresh =milestones/Auto-Daemonization.status.md= M12 with the real names (=ah-background=, =com.agent-harbor.background=), rewrite the L9c wording to say hold-to-talk is dictation (Q8), and reopen the items the audit found unsupported: L1d, L6b, L9b to L9f, L7b, L7d.
+    - [ ] Record updates to the archived M12 rows in the Auto-Daemonization follow-ups below, including the real names (=ah-background=, =com.agent-harbor.background=), rewrite the L9c wording to say hold-to-talk is dictation (Q8), and reopen the items the audit found unsupported: L1d, L6b, L9b to L9f, L7b, L7d.
     - [ ] Correct =milestones/2026-10-01-design-first-product-development.milestones.org= lines 45 and 71-72: the launcher PRD does have an implementing crate and the tray is Rust.
     - [ ] The operator approves Balance-Model.md and Remedies.md (FBAL-M0 in the Fleet Balance feed plan).
 
@@ -135,7 +135,7 @@
 *** Modules to Study & Entry Points
     - =specs/Agent-Harbor-GUI.md= sections "Animated Tray Icon" and "Tooltip + context menu".
     - =crates/ah-background/src/tray_activity.rs= =fleet_suffix= (the wording the spec must match).
-    - =milestones/Auto-Daemonization.status.md= M12 rows L1 to L9.
+    - =docs/archive/milestone-status/Auto-Daemonization.md= M12 rows L1 to L9.
 
 ** STL-M1: Hold the tray and launcher behaviour that has no test
    :PROPERTIES:
@@ -991,6 +991,20 @@
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Remedies.md= (Ranking, Prices) and =specs/Fleet-Balance/Fleet-Popup.md= Remedies.
+
+** LEGACY-M9: Auto Daemonization legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Auto-Daemonization.md][Auto Daemonization historical record]].
+
+*** Deliverables
+    - [ ] Retain M12b/c/g/h GUI and latency checks and the open M13/M14 producer and integration checks. STL-M18 owns the M12j sole tray and shortcut owner; STL-M16/M17 and M20/M21 govern residency/live and Windows acceptance. Preserve the open audit corrections to M12 rather than updating historical results.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
 
 * References
   - =~/ah/tray-audit.md=: the audit tables this plan is derived from.

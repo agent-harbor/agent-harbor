@@ -3479,3 +3479,528 @@ async fn test_last_inference_at_survives_a_restart() {
         "only the session whose inference survived the restart is live load",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Early limit recovery and out-of-order response concurrency
+// ---------------------------------------------------------------------------
+
+/// Find `limited_until_ms` for `(agent, account)` in the `/status` document.
+fn status_limited_until_ms(status: &serde_json::Value, agent: &str, account: &str) -> Option<i64> {
+    status["accounts"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["agent"] == agent && entry["account"] == account)
+        .and_then(|entry| entry["limited_until_ms"].as_i64())
+}
+
+/// Send an arbitrary method/path/body through `auth`'s capture session to the
+/// simulated Anthropic provider.
+async fn call_path(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> HttpResponse {
+    let content_headers = if body.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "content-type: application/json\r\ncontent-length: {}\r\n",
+            body.len()
+        )
+    };
+    let request = format!(
+        "{method} /p/{PROVIDER_HOST}{path} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\n{content_headers}\r\n{body}"
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// Build an Anthropic-shaped `429` or `200` response carrying unified limit
+/// headers for `5h`, `7d`, and optional `overage`.
+fn anthropic_unified_response(
+    status: u16,
+    five_hour: Option<(&str, f64, u64)>,
+    seven_day: Option<(&str, f64, u64)>,
+    overage_status: Option<&str>,
+) -> SimResponse {
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    if let Some((st, util, reset_secs)) = five_hour {
+        headers.push(("anthropic-ratelimit-unified-5h-status".into(), st.into()));
+        headers.push((
+            "anthropic-ratelimit-unified-5h-utilization".into(),
+            format!("{util:.2}"),
+        ));
+        headers.push((
+            "anthropic-ratelimit-unified-5h-reset".into(),
+            reset_secs.to_string(),
+        ));
+    }
+    if let Some((st, util, reset_secs)) = seven_day {
+        headers.push(("anthropic-ratelimit-unified-7d-status".into(), st.into()));
+        headers.push((
+            "anthropic-ratelimit-unified-7d-utilization".into(),
+            format!("{util:.2}"),
+        ));
+        headers.push((
+            "anthropic-ratelimit-unified-7d-reset".into(),
+            reset_secs.to_string(),
+        ));
+    }
+    if let Some(st) = overage_status {
+        headers.push((
+            "anthropic-ratelimit-unified-overage-status".into(),
+            st.into(),
+        ));
+    }
+    let body = if status == 429 {
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+            .as_bytes()
+            .to_vec()
+    } else {
+        PROVIDER_BODY.as_bytes().to_vec()
+    };
+    SimResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Regression test for stale `LimitBook` holds blocking rollover after early
+/// recovery (`issues/2026-12-15-limit-book-stale-limited-until-blocks-rollover-after-early-recovery.org`):
+///
+/// 1. `alpha` hits a `429` with a 5-hour and 3-day weekly reset; `/status`
+///    reports `alpha` held until the 3-day reset.
+/// 2. Headerless `200 OK` answers on non-inference endpoints
+///    (`/api/event_logging/v2/batch`, `/api/oauth/profile`) do NOT clear the
+///    hold.
+/// 3. Partial recovery (`5h` allowed, `7d` still rejected) does NOT over-clear
+///    the 3-day hold.
+/// 4. Inference `200 OK` with `5h` and `7d` allowed and `overage=rejected`
+///    clears `alpha`'s `limited_until_ms` in `/status`.
+/// 5. Active session on `beta` hits `429` -> rolls over onto recovered `alpha`
+///    with `200 OK` and zero `no_permitted_alternate` passed-on `429`s.
+/// 6. Subsequent session still bound to `beta` is pre-switched by
+///    `skip_known_limited` onto `alpha` with zero upstream attempts on `beta`.
+#[tokio::test]
+async fn early_limit_recovery_clears_stale_hold_and_restores_rollover() {
+    let mut log = TestLog::new("early_limit_recovery_clears_stale_hold_and_restores_rollover");
+    let work = tempfile::tempdir().expect("tempdir");
+
+    #[derive(Clone, Copy)]
+    enum AlphaMode {
+        LimitedBoth,
+        PartialRecovery,
+        FullRecovery,
+    }
+
+    struct RecoveryScript {
+        alpha_mode: AlphaMode,
+        beta_limited: bool,
+        five_hour_reset: u64,
+        three_day_reset: u64,
+    }
+
+    let now_secs = unix_now_secs();
+    let script = Arc::new(Mutex::new(RecoveryScript {
+        alpha_mode: AlphaMode::LimitedBoth,
+        beta_limited: false,
+        five_hour_reset: now_secs + 5 * 3600,
+        three_day_reset: now_secs + 3 * 86_400,
+    }));
+
+    let responder_script = script.clone();
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        let account = account_of(&request.header_values("x-api-key").concat());
+        let state = responder_script.lock().expect("script");
+        let target = request.target();
+        if target != "/v1/messages" {
+            // Non-inference endpoint: headerless 200 OK.
+            return SimResponse::ok();
+        }
+        match account.as_str() {
+            "alpha" => match state.alpha_mode {
+                AlphaMode::LimitedBoth => anthropic_unified_response(
+                    429,
+                    Some(("rejected", 1.0, state.five_hour_reset)),
+                    Some(("rejected", 1.0, state.three_day_reset)),
+                    Some("rejected"),
+                ),
+                AlphaMode::PartialRecovery => anthropic_unified_response(
+                    200,
+                    Some(("allowed", 0.10, state.five_hour_reset)),
+                    Some(("rejected", 1.0, state.three_day_reset)),
+                    Some("rejected"),
+                ),
+                AlphaMode::FullRecovery => anthropic_unified_response(
+                    200,
+                    Some(("allowed", 0.10, state.five_hour_reset)),
+                    Some(("allowed", 0.54, state.three_day_reset)),
+                    Some("rejected"),
+                ),
+            },
+            "beta" if state.beta_limited => anthropic_unified_response(
+                429,
+                Some(("rejected", 1.0, state.five_hour_reset)),
+                Some(("allowed", 0.20, state.three_day_reset)),
+                Some("rejected"),
+            ),
+            _ => SimResponse::ok(),
+        }
+    });
+
+    let mut provider = ProviderSim::start_with(work.path(), responder).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha", "beta"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "early-recovery").await;
+    let ca_pem = setup.ca_pem();
+
+    // Named session on `alpha` to drive `alpha` directly; two unnamed sessions
+    // bound to `beta` (policy permits both `alpha` and `beta`).
+    let alpha_named = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "recovery-alpha-named",
+            "agent": "claude",
+            "account": "alpha",
+        }),
+    )
+    .await;
+    let beta_active = open(
+        &proxy,
+        &ca_pem,
+        ranked_session(
+            "recovery-beta-1",
+            "claude",
+            &["alpha", "beta"],
+            &["beta"],
+            None,
+        ),
+    )
+    .await;
+    let beta_subsequent = open(
+        &proxy,
+        &ca_pem,
+        ranked_session(
+            "recovery-beta-2",
+            "claude",
+            &["alpha", "beta"],
+            &["beta"],
+            None,
+        ),
+    )
+    .await;
+    log.check(
+        alpha_named.account() == "alpha"
+            && beta_active.account() == "beta"
+            && beta_subsequent.account() == "beta",
+        format!(
+            "initial bindings: alpha={}, beta1={}, beta2={}",
+            alpha_named.account(),
+            beta_active.account(),
+            beta_subsequent.account()
+        ),
+    );
+
+    // ---- 1. alpha gets 429 with 5h + 3d weekly reset ----
+    let resp = call(&proxy, &ca_pem, &alpha_named.auth()).await;
+    log.check(resp.status == 429, "named alpha session sees 429");
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    let alpha_until = status_limited_until_ms(&status, "claude", "alpha");
+    let expected_3d_ms = (script.lock().expect("script").three_day_reset * 1000) as i64;
+    log.check(
+        alpha_until == Some(expected_3d_ms),
+        format!("alpha held until 3-day weekly reset ({expected_3d_ms}), got {alpha_until:?}"),
+    );
+
+    // ---- 2. headerless non-inference 200 OKs MUST NOT clear alpha's hold ----
+    for (method, path, body) in [
+        ("POST", "/api/event_logging/v2/batch", "{}"),
+        ("GET", "/api/oauth/profile", ""),
+        ("GET", "/v1/models", ""),
+    ] {
+        let non_inf = call_path(&proxy, &ca_pem, &alpha_named.auth(), method, path, body).await;
+        log.check(
+            non_inf.status == 200,
+            format!(
+                "non-inference {method} {path} returned 200, got {}",
+                non_inf.status
+            ),
+        );
+    }
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "non-inference 200 OKs did not clear alpha's hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 3. partial recovery (5h allowed, 7d still rejected) does NOT clear ----
+    script.lock().expect("script").alpha_mode = AlphaMode::PartialRecovery;
+    let partial = call(&proxy, &ca_pem, &alpha_named.auth()).await;
+    log.check(
+        partial.status == 200,
+        "partial recovery request returned 200",
+    );
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "partial recovery kept alpha held until 7d reset: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 4. full recovery (5h + 7d allowed, overage=rejected) clears hold ----
+    script.lock().expect("script").alpha_mode = AlphaMode::FullRecovery;
+    let recovered = call(&proxy, &ca_pem, &alpha_named.auth()).await;
+    log.check(
+        recovered.status == 200,
+        "full recovery request returned 200",
+    );
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha").is_none(),
+        format!(
+            "full recovery cleared alpha's limited_until_ms (ignoring overage=rejected): {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 5. beta hits 429 -> active session rolls over onto recovered alpha ----
+    script.lock().expect("script").beta_limited = true;
+    let rolled = call(&proxy, &ca_pem, &beta_active.auth()).await;
+    log.check(
+        rolled.status == 200,
+        format!(
+            "beta session rolled over onto recovered alpha with 200 OK, got {}",
+            rolled.status
+        ),
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["beta".to_string(), "alpha".to_string()],
+        format!("provider saw beta 429 then rollover onto alpha: {served:?}"),
+    );
+    let (status, metrics) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    let passed_on = status["switching"]["passed_on"].as_array().cloned().unwrap_or_default();
+    log.check(
+        !passed_on.iter().any(|entry| entry["cause"] == "no_permitted_alternate"),
+        format!(
+            "zero no_permitted_alternate 429s passed on (only step 1's named 429): {}",
+            status["switching"]
+        ),
+    );
+    log.check(
+        !metrics.contains("no_permitted_alternate"),
+        "zero no_permitted_alternate samples in /metrics",
+    );
+
+    // ---- 6. skip_known_limited pre-switches subsequent session onto alpha ----
+    let preswitched = call(&proxy, &ca_pem, &beta_subsequent.auth()).await;
+    log.check(
+        preswitched.status == 200,
+        format!(
+            "subsequent beta session pre-switched to alpha with 200 OK, got {}",
+            preswitched.status
+        ),
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["alpha".to_string()],
+        format!("skip_known_limited sent zero requests to beta: {served:?}"),
+    );
+    log.check(
+        events_of(&setup, &beta_subsequent.id()).contains("\"known_limited\""),
+        "subsequent session recorded known_limited switch",
+    );
+}
+
+/// Concurrency barrier regression test: a slow in-flight `200 OK` whose
+/// upstream request started BEFORE a fast `429` was recorded finishes
+/// afterward with `allowed` headers and MUST NOT clear the newer `429` hold.
+/// A subsequent fresh `200 OK` started after the `429` DOES clear the hold
+/// (vacuity guard).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn out_of_order_slow_200_does_not_clear_newer_429_hold() {
+    let mut log = TestLog::new("out_of_order_slow_200_does_not_clear_newer_429_hold");
+    let work = tempfile::tempdir().expect("tempdir");
+
+    #[derive(Default)]
+    struct BarrierState {
+        slow_arrived: bool,
+        release_slow: bool,
+    }
+
+    let barrier = Arc::new((
+        Mutex::new(BarrierState::default()),
+        std::sync::Condvar::new(),
+    ));
+    let now_secs = unix_now_secs();
+    let five_hour_reset = now_secs + 5 * 3600;
+    let three_day_reset = now_secs + 3 * 86_400;
+
+    let responder_barrier = barrier.clone();
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        let body = String::from_utf8_lossy(&request.body);
+        if body.contains("slow-200") {
+            tokio::task::block_in_place(|| {
+                let (lock, cvar) = &*responder_barrier;
+                let mut state = lock.lock().expect("barrier lock");
+                state.slow_arrived = true;
+                cvar.notify_all();
+                let (guard, timeout) = cvar
+                    .wait_timeout_while(state, Duration::from_secs(15), |s| !s.release_slow)
+                    .expect("barrier wait");
+                assert!(
+                    !timeout.timed_out(),
+                    "timed out waiting to release slow-200"
+                );
+                drop(guard);
+            });
+            return anthropic_unified_response(
+                200,
+                Some(("allowed", 0.10, five_hour_reset)),
+                Some(("allowed", 0.20, three_day_reset)),
+                Some("rejected"),
+            );
+        }
+        if body.contains("fast-429") {
+            return anthropic_unified_response(
+                429,
+                Some(("rejected", 1.0, five_hour_reset)),
+                Some(("rejected", 1.0, three_day_reset)),
+                Some("rejected"),
+            );
+        }
+        anthropic_unified_response(
+            200,
+            Some(("allowed", 0.10, five_hour_reset)),
+            Some(("allowed", 0.20, three_day_reset)),
+            Some("rejected"),
+        )
+    });
+
+    let provider = ProviderSim::start_with(work.path(), responder).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha", "beta"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "concurrency-barrier").await;
+    let ca_pem = setup.ca_pem();
+
+    let slow_session = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "barrier-slow",
+            "agent": "claude",
+            "account": "alpha",
+        }),
+    )
+    .await;
+    let fast_session = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "barrier-fast",
+            "agent": "claude",
+            "account": "alpha",
+        }),
+    )
+    .await;
+
+    // ---- 1. Start slow-200 and wait until the provider has received it ----
+    let slow_addr = proxy.addr();
+    let slow_ca = ca_pem.clone();
+    let slow_auth = slow_session.auth();
+    let slow_task = tokio::spawn(async move {
+        let body = r#"{"model":"test-model","messages":[{"role":"user","content":"slow-200"}]}"#;
+        let request = format!(
+            "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {slow_auth}\r\nx-api-key: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        fetch(slow_addr, &slow_ca, &request).await
+    });
+
+    tokio::task::block_in_place(|| {
+        let (lock, cvar) = &*barrier;
+        let state = lock.lock().expect("barrier lock");
+        let (_guard, timeout) = cvar
+            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.slow_arrived)
+            .expect("wait slow_arrived");
+        assert!(
+            !timeout.timed_out(),
+            "timed out waiting for slow-200 to arrive"
+        );
+    });
+
+    // ---- 2. Send fast-429 while slow-200 is still in flight ----
+    let fast_body = r#"{"model":"test-model","messages":[{"role":"user","content":"fast-429"}]}"#;
+    let fast_resp = call_path(
+        &proxy,
+        &ca_pem,
+        &fast_session.auth(),
+        "POST",
+        "/v1/messages",
+        fast_body,
+    )
+    .await;
+    log.check(fast_resp.status == 429, "fast-429 received 429");
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    let expected_3d_ms = (three_day_reset * 1000) as i64;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "fast-429 established 3-day hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 3. Release slow-200 and verify it does NOT clear the newer 429 hold ----
+    {
+        let (lock, cvar) = &*barrier;
+        let mut state = lock.lock().expect("barrier lock");
+        state.release_slow = true;
+        cvar.notify_all();
+    }
+    let slow_resp = slow_task.await.expect("slow task joined");
+    log.check(slow_resp.status == 200, "slow-200 completed with 200 OK");
+
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "out-of-order slow-200 MUST NOT clear the newer 429 hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 4. Vacuity guard: a fresh 200 OK started after the 429 DOES clear it ----
+    let fresh_body = r#"{"model":"test-model","messages":[{"role":"user","content":"fresh-200"}]}"#;
+    let fresh_resp = call_path(
+        &proxy,
+        &ca_pem,
+        &fast_session.auth(),
+        "POST",
+        "/v1/messages",
+        fresh_body,
+    )
+    .await;
+    log.check(fresh_resp.status == 200, "fresh-200 completed with 200 OK");
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha").is_none(),
+        format!(
+            "fresh 200 OK started after the 429 cleared the hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+}

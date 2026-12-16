@@ -1,8 +1,35 @@
+<!-- cspell:words CODEX -->
+
 ## Codex Browser Automation (Playwright)
 
 ### Purpose
 
-Automate the Codex WebUI to initiate coding sessions for both local and cloud agent workflows using shared agent browser profiles. This automation supports the `cloud-codex` agent type and serves as the foundation for cloud agent browser automation integration.
+Automate the Codex WebUI to initiate coding sessions for both local and cloud agent workflows using shared agent browser profiles. The automation supports the `cloud-codex` agent type and manages the reusable environments where cloud sessions run.
+
+### Authoritative requirements
+
+#### CODEX-AREQ1 Create reusable Codex Cloud environments
+
+Agent Harbor's cloud automation must create and publish a reusable environment
+in the selected Codex Cloud workspace using the requested settings. This lets
+operators prepare new environments through Agent Harbor. The requirement is
+satisfied when a new Codex Cloud session can select the created environment
+and observe its published configuration.
+
+#### CODEX-AREQ2 Modify reusable Codex Cloud environments
+
+Agent Harbor's cloud automation must update and republish an existing
+environment that the selected account can edit. This lets operators adjust a
+reusable setup through Agent Harbor. The requirement is satisfied when a new
+session using the same environment observes the requested change and settings
+outside the edit retain their values.
+
+### Environment management
+
+The provider's environment settings include repository selection, installation
+and startup setup, environment variables, and network access. Codex Cloud
+applies published settings when a new task starts.
+[Codex Cloud environment guide](https://learn.chatgpt.com/docs/environments/cloud-environments#reuse-and-update-saved-state)
 
 ### Behavior (happy path)
 

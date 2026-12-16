@@ -181,7 +181,7 @@ Maildir statistics for claude:
 
 ### Main Status File
 
-**Updated**: `milestones/Cloud-Automation.status.md`
+**Updated**: `docs/archive/milestone-status/Cloud-Automation.md`
 
 **Changes**:
 
@@ -204,13 +204,13 @@ Maildir statistics for claude:
 | M-Export-Mail-5 | 🚧 Pending  | Parallel worker pool                         |
 | M-Export-Mail-6 | 🚧 Pending  | Migration tool from legacy format            |
 
-### Service-Specific Status Files
+### Historical service designs
 
 **Updated**:
 
-- `DeepSeek.status.md`
-- `Kimi.status.md`
-- `ChatZAI.status.md`
+- `DeepSeek.design.md`
+- `Kimi.design.md`
+- `ChatZAI.design.md`
 
 **Changes** (all three files):
 
@@ -393,13 +393,13 @@ No data loss, no corruption.
 - **Interfaces**: `scripts/chat-export-interfaces.ts`
 - **Implementation**: `scripts/chat-sync.ts`
 - **Investigation**: `docs/Chat-Export-Investigation-Guide.md`
-- **Status**: `milestones/Cloud-Automation.status.md`
+- **Current milestones**: [Cloud Sessions](../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
 
-### Service Status Files
+### Historical adapter references
 
-- `electron-app/src/main/browser-automation/adapters/docs/DeepSeek.status.md`
-- `electron-app/src/main/browser-automation/adapters/docs/Kimi.status.md`
-- `electron-app/src/main/browser-automation/adapters/docs/ChatZAI.status.md`
+- `electron-app/src/main/browser-automation/adapters/docs/DeepSeek.design.md`
+- `electron-app/src/main/browser-automation/adapters/docs/Kimi.design.md`
+- `electron-app/src/main/browser-automation/adapters/docs/ChatZAI.design.md`
 
 ## Next Steps
 

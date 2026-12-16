@@ -1040,6 +1040,33 @@ Of several claimable grants the one that expires first is claimed. The gate deci
 
 **Exit codes added.** 15 `reset_not_claimed` (the gate or the log refused the claim, or the provider answered something other than `reset` or `already_used`); 16 `reset_claim_unknown` (the claim's outcome is unknown and the account is now frozen).
 
+## Cloud VM Specs, Quotas, Repo Adaptation, Multi-Repo & Config VCS (Verified 2026-12-14)
+
+> **Last verified**: 2026-12-14. Supplements the `ah cloud` programmatic surface and `CLD-AREQ` specification above with a standardized subscription-comparison snapshot (matching [Cloud-Coding-Agents-Summary.md](Cloud-Coding-Agents-Summary.md)).
+
+### Virtualized hardware specs
+
+Anthropic provisions isolated, ephemeral Linux VMs per cloud session and does not offer user-selectable VM tiers. Observed/documented specs (not SLA-pinned):
+
+| Resource                 | Typical / Observed Allocation (2026-12-14)                                                                                                                |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **OS & runtimes**        | **Ubuntu 24.04 LTS** (preinstalled Node.js 22, Python, Go, Rust, Java, Docker, PostgreSQL 16, Redis 7)                                                    |
+| **CPU / RAM / Disk**     | **~4 vCPUs**, **~16 GB RAM**, **~30 GB disk**, no GPU                                                                                                     |
+| **Setup script timeout** | **~5 minutes** (use parallel `&` + `wait` or offload to `SessionStart` hooks to stay within cap)                                                          |
+| **Lifecycle & cache**    | Fresh clone per session; pauses after minutes idle; dependency/setup caches expire after **~7 days**; uncommitted non-git state is lost on VM reclamation |
+
+### Limits & quota drawdown
+
+- **No separate VM compute surcharge:** Cloud sessions draw from the **same unified Claude Pro / Max / Ultra / Team / Enterprise usage limits** (5-hour rolling and weekly windows; see banked resets under `CLD-M10`/`CLD-M11` above).
+- **Indirect drawdown:** Running parallel cloud sessions or multi-repo autonomous loops burns the shared plan window proportionally faster than a single interactive local session.
+
+### Repository adaptation, multi-repo & configuration version control
+
+- **Multi-repository support:** Supported in cloud sessions (`claude.ai/code` and Claude desktop app expose a `+` multi-repo picker next to the repository selector under the prompt box; GitHub is native, and non-GitHub repos can be sent from CLI as local bundles via `CCR_FORCE_BUNDLE=1` without automated PR push).
+- **Version-controlled in Git:** `CLAUDE.md`, `.claude/settings.json` (including `SessionStart` hooks), `.claude/skills/`, and in-repo scripts invoked by setup.
+- **Web-UI / account-only (not in Git):** Named Cloud Environments, setup scripts, cloud env vars/secrets, outbound network access tiers (`None`, `Trusted` default, `Full`, `Custom` domain allowlists), scheduled cloud routines, and GitHub App repository bindings.
+- **Agent Harbor WebUI gap-closing:** While `ah cloud` drives session listing, status, events, sending, approving, landing, and launching via `claude --cloud` + `/v1/code/sessions`, Agent Harbor's browser-automation modules (`crates/cloud-automation-core`, `crates/cloud-providers/docs/Claude-Adapter.md`, `specs/Browser-Automation/`, `ah browser`, and `CLD-M15` above) close the remaining WebUI-only gaps (Cloud Environment setup scripts, network allowlists, secrets, GitHub connection repair `CLD-AREQ16`, and browser-only auth/approval flows).
+
 ## Related documents
 
 - Milestones: [2026-11-19-Cloud-Sessions.milestones.org](../../milestones/2026-11-19-Cloud-Sessions.milestones.org)
