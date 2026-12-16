@@ -1214,7 +1214,7 @@ pub async fn refuses_an_oversized_body(backend: Backend) {
     .await;
     let head = |framing: &str| {
         format!(
-            "POST {CHAT_HISTORY_IMPORT_PATH} HTTP/1.1\r\nHost: hub\r\n\
+            "POST {CHAT_HISTORY_IMPORT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
              Authorization: ApiKey {OWNER_KEY}\r\nContent-Type: {AHH_MEDIA_TYPE}\r\n\
              {framing}\r\nConnection: close"
         )
@@ -1282,7 +1282,7 @@ pub async fn multi_tenant_answers_501_before_reading_the_body() {
     .await;
     for auth in ["", "Authorization: ApiKey not-a-key\r\n"] {
         let head = format!(
-            "POST {CHAT_HISTORY_IMPORT_PATH} HTTP/1.1\r\nHost: hub\r\n{auth}\
+            "POST {CHAT_HISTORY_IMPORT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\
              Content-Type: {AHH_MEDIA_TYPE}\r\nContent-Length: 4096\r\nConnection: close"
         );
         let (status, body) = hub.raw(&head, std::iter::once(b"AHH1".to_vec())).await;
@@ -1377,7 +1377,7 @@ pub async fn refuses_another_media_type(backend: Backend) {
     let (status, body) = hub
         .raw(
             &format!(
-                "POST {CHAT_HISTORY_IMPORT_PATH} HTTP/1.1\r\nHost: hub\r\n\
+                "POST {CHAT_HISTORY_IMPORT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
                  Authorization: ApiKey {OWNER_KEY}\r\nContent-Type: application/json\r\n\
                  Content-Length: 4096\r\nConnection: close"
             ),

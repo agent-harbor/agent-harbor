@@ -206,6 +206,8 @@ ah-vcs-activity = { workspace = true }
 # Voice endpoint pairing (Voice-Apps.md § Pairing and signed requests): the
 # pairing code, signed requests and their bodies, shared with the endpoint.
 ah-voice-endpoint = { workspace = true }
+# This machine's own host name, one the Host check answers (`host_guard`).
+gethostname = { workspace = true }
 # The stored session reports' outcomes are held in memory and kept current
 # by a watcher on their directory (`report_outcomes`, Hub Hot-Path
 # Performance L5): inotify on Linux, FSEvents on macOS (not kqueue: see

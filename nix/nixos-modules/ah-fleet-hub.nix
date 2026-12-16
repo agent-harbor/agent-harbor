@@ -2022,6 +2022,13 @@ in
       // lib.optionalAttrs cluster { AH_HUB_POSTGRES_URL = clusterPostgresUrl; }
       // lib.optionalAttrs cfg.bootstrap.enable bootstrapEnvironment
       // lib.optionalAttrs (cfg.gatewayUrl != null) { AH_EXECUTOR_GATEWAY_URL = cfg.gatewayUrl; }
+      # The hub answers the public domain it is reached under: its listeners
+      # refuse any other name (SEC-858; specs/REST-Service/API.md § Security
+      # and Tenancy, Host). Under runtime selection the selector writes it to
+      # hub.env instead.
+      // lib.optionalAttrs (!rt && tlsCfg.publicDomain != null) {
+        AH_DAEMON_ALLOWED_HOSTS = tlsCfg.publicDomain;
+      }
       // cfg.environment;
 
       serviceConfig = {
@@ -2035,7 +2042,11 @@ in
         # `-`: absent outside runtime selection. Read at start, after the
         # selection unit finished (`hub.env` carries AH_HUB_POSTGRES_URL for
         # the PostgreSQL choice and is empty otherwise).
-        EnvironmentFile = lib.optional rt "-${selectionDir}/hub.env";
+        # hub.env (runtime selection), and the internal CA's file: the hub
+        # answers the names in its AH_TLS_SANS (SEC-858 host check).
+        EnvironmentFile =
+          lib.optional rt "-${selectionDir}/hub.env"
+          ++ lib.optional (tlsCfg.internalCa.environmentFile != null) "-${tlsCfg.internalCa.environmentFile}";
 
         LoadCredential =
           lib.optional (cfg.apiKeyFile != null) "api-key:${toString cfg.apiKeyFile}"

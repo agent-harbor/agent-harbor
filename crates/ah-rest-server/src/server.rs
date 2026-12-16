@@ -1487,6 +1487,13 @@ impl Server {
             // separate secret needs provisioning.
             let front_door = hosted_front_door_config(config);
             app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        } else {
+            // Every listener serving this application (REST, TLS, the
+            // token-only session listener) of a single-user server refuses a
+            // host it does not answer to, before any route or other
+            // middleware (crate::host_guard; a multi-tenant deployment's
+            // front door owns its host policy).
+            app = crate::host_guard::guard(app, config);
         }
 
         app

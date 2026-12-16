@@ -4649,6 +4649,7 @@ dependencies = [
  "fs2",
  "fuser",
  "futures",
+ "gethostname 0.5.0",
  "hex",
  "hmac",
  "http-body 1.0.1",
