@@ -29,14 +29,14 @@ tracing = { workspace = true }
 ureq = { workspace = true }
 url = { workspace = true }
 
+[features]
+default = ["fastembed"]
+fastembed = ["dep:fastembed", "dep:libloading", "dep:ort"]
+
 # The index inside a repository's state directory is reached through
 # descriptor-relative calls that never follow a link (`src/index_db.rs`).
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-
-[features]
-default = ["fastembed"]
-fastembed = ["dep:fastembed", "dep:libloading", "dep:ort"]
 
 # Windows loads ONNX Runtime at run time instead of linking it into ah.exe.
 # The prebuilt static ONNX Runtime that `ort` downloads by default was compiled

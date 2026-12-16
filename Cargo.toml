@@ -98,6 +98,8 @@ members = [
   "crates/ah-cloud-vm",
   # Shared per-command allowlist (proxy-driven command routing, M20)
   "crates/ah-cmdtrace-allowlist",
+  # Codex Cloud environment-configuration client (CODEX-M1)
+  "crates/ah-codex-cloud",
   "crates/ah-command-relay",
   "crates/ah-command-trace-client",
   "crates/ah-command-trace-e2e-tests",
@@ -629,6 +631,7 @@ ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
 ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
 ah-cmdtrace-allowlist = { path = "./crates/ah-cmdtrace-allowlist" }
+ah-codex-cloud = { path = "./crates/ah-codex-cloud" }
 ah-command-relay = { path = "./crates/ah-command-relay" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
 ah-command-trace-e2e-tests = { path = "./crates/ah-command-trace-e2e-tests" }

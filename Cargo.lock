@@ -1542,6 +1542,7 @@ dependencies = [
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
+ "ah-codex-cloud",
  "ah-command-relay",
  "ah-command-trace-proto",
  "ah-command-trace-server",
@@ -1892,6 +1893,22 @@ dependencies = [
 [[package]]
 name = "ah-cmdtrace-allowlist"
 version = "0.6.19"
+
+[[package]]
+name = "ah-codex-cloud"
+version = "0.6.19"
+dependencies = [
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "dirs 5.0.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+]
 
 [[package]]
 name = "ah-command-relay"
