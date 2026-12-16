@@ -2,8 +2,9 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Interactive M1 Canvas2D preview app using the deterministic synthetic fixture
- * generator. Also honors `?exportMode=1` to disable rAF auto-stepping and expose
+ * Interactive M2 WebGL2 (with automatic Canvas2D fallback) preview app using
+ * the deterministic synthetic fixture generator and all 4 spatial layouts.
+ * Honors `?exportMode=1` to disable rAF auto-stepping and expose
  * `window.__AH_REPLAY_READY__` / `window.__AH_REPLAY_STEP__`.
  */
 
@@ -13,17 +14,28 @@ import type { EndedMode } from './engine/lifecycle';
 import { CanvasReplayScene } from './engine/scene';
 import { installExportStepBridge } from './export/step-driver';
 import { createSyntheticReplayFixture } from './fixtures/synthetic';
-import { Canvas2DRenderer } from './render/canvas2d-renderer';
+import { ALL_LAYOUT_MODES, type LayoutMode } from './layout/index';
+import { createSceneRenderer } from './render/webgl2-renderer';
+
+function parseLayoutParam(value: string | null): LayoutMode {
+  if (value && (ALL_LAYOUT_MODES as readonly string[]).includes(value)) {
+    return value as LayoutMode;
+  }
+  return 'milestone_cluster';
+}
 
 async function main(): Promise<void> {
   const params = new URLSearchParams(window.location.search);
   const exportMode = params.get('exportMode') === '1';
   const sessionCount = Number(params.get('sessions') ?? '24') || 24;
+  const preferCanvas2D = params.get('renderer') === 'canvas2d';
+  let layoutMode: LayoutMode = parseLayoutParam(params.get('layout'));
 
   const canvas = document.getElementById('canvas') as HTMLCanvasElement | null;
   const hud = document.getElementById('hud') as HTMLDivElement | null;
   const playBtn = document.getElementById('play-btn') as HTMLButtonElement | null;
   const fitBtn = document.getElementById('fit-btn') as HTMLButtonElement | null;
+  const layoutBtn = document.getElementById('layout-btn') as HTMLButtonElement | null;
   const modeBtn = document.getElementById('mode-btn') as HTMLButtonElement | null;
   const scrubber = document.getElementById('scrubber') as HTMLInputElement | null;
   const statsEl = document.getElementById('stats') as HTMLSpanElement | null;
@@ -46,21 +58,27 @@ async function main(): Promise<void> {
 
   const dpr = window.devicePixelRatio || 1;
   const camera = new Camera2D({}, { width: window.innerWidth, height: window.innerHeight, dpr });
-  const renderer = new Canvas2DRenderer(canvas);
+  const renderer = createSceneRenderer(canvas, { preferCanvas2D });
   renderer.resize(window.innerWidth, window.innerHeight, dpr);
 
   let endedMode: EndedMode = 'fade';
   const scene = new CanvasReplayScene(loader, {
     camera,
     renderer,
+    layoutMode,
     lifecycleOptions: { endedMode },
     autoFitCamera: true,
   });
+
+  if (layoutBtn) {
+    layoutBtn.textContent = `Layout: ${layoutMode}`;
+  }
 
   installExportStepBridge(scene, { timeMode: 'globalTimeMs' });
 
   if (exportMode) {
     await scene.stepFrame(0, scene.manifest.time_range.start_ms, { statelessLod: true });
+    renderer.flush?.();
     return;
   }
 
@@ -79,10 +97,26 @@ async function main(): Promise<void> {
   let lastPtrX = 0;
   let lastPtrY = 0;
 
+  const switchLayout = (next: LayoutMode) => {
+    layoutMode = next;
+    scene.setLayoutMode(layoutMode);
+    if (layoutBtn) {
+      layoutBtn.textContent = `Layout: ${layoutMode}`;
+    }
+    camera.flyTo(camera.computeFitPose(scene.getLayoutBounds(), 80), performance.now());
+  };
+
   window.addEventListener('resize', () => {
     const curDpr = window.devicePixelRatio || 1;
     camera.setViewport(window.innerWidth, window.innerHeight, curDpr);
     renderer.resize(window.innerWidth, window.innerHeight, curDpr);
+  });
+
+  window.addEventListener('keydown', ev => {
+    if (ev.key === '1') switchLayout('milestone_cluster');
+    else if (ev.key === '2') switchLayout('host_grid');
+    else if (ev.key === '3') switchLayout('hierarchy_tree');
+    else if (ev.key === '4') switchLayout('timeline_spiral');
   });
 
   canvas.addEventListener('pointerdown', ev => {
@@ -126,6 +160,12 @@ async function main(): Promise<void> {
     camera.flyTo(camera.computeFitPose(scene.getLayoutBounds(), 80), performance.now());
   });
 
+  layoutBtn?.addEventListener('click', () => {
+    const idx = ALL_LAYOUT_MODES.indexOf(layoutMode);
+    const next = ALL_LAYOUT_MODES[(idx + 1) % ALL_LAYOUT_MODES.length]!;
+    switchLayout(next);
+  });
+
   modeBtn?.addEventListener('click', () => {
     endedMode = endedMode === 'fade' ? 'tombstone' : 'fade';
     scene.setLifecycleOptions({ endedMode });
@@ -155,7 +195,8 @@ async function main(): Promise<void> {
         .stepFrame(frameIdx++, startMs + elapsedMs)
         .then(res => {
           if (statsEl) {
-            statsEl.textContent = `t=${(elapsedMs / 1000).toFixed(1)}s | zoom=${camera.zoom.toFixed(2)}x | active=${res.activePanes} | visible=${res.visiblePanes}`;
+            const backend = renderer.backend ?? 'canvas2d';
+            statsEl.textContent = `${backend} | ${layoutMode} | t=${(elapsedMs / 1000).toFixed(1)}s | zoom=${camera.zoom.toFixed(2)}x | active=${res.activePanes} | visible=${res.visiblePanes}`;
           }
         })
         .finally(() => {

@@ -11,6 +11,14 @@
 import type { MedLodRaster, TerminalCellGrid } from '../codec/ahcf';
 import type { ReplayManifest, SessionEntry } from '../codec/manifest';
 import type { ChunkLoader } from '../data/chunk-loader';
+import {
+  createLayoutProvider,
+  type ClusterHalo,
+  type LayoutMode,
+  type LayoutOptions,
+  type SpawnEdge,
+  type TimeRingContour,
+} from '../layout/index';
 import type { RenderPaneItem, SceneRenderFrame, SceneRenderer } from '../render/canvas2d-renderer';
 import { selectLodTier, type LodTier } from '../render/lod';
 import {
@@ -26,6 +34,10 @@ import { evaluateSessionLifecycle, type LifecycleOptions } from './lifecycle';
 export interface LayoutResult {
   panes: Map<string, PositionedPane>;
   bounds: WorldRect;
+  mode?: LayoutMode;
+  clusters?: readonly ClusterHalo[];
+  edges?: readonly SpawnEdge[];
+  timeRings?: readonly TimeRingContour[];
 }
 
 export type LayoutProvider = (manifest: ReplayManifest) => LayoutResult;
@@ -126,6 +138,10 @@ export interface CanvasReplaySceneOptions {
   camera?: Camera2D;
   renderer?: SceneRenderer;
   layoutProvider?: LayoutProvider;
+  /** Built-in M2 spatial layout mode (ignored if `layoutProvider` is supplied). */
+  layoutMode?: LayoutMode;
+  /** Optional options for `layoutMode`. */
+  layoutOptions?: LayoutOptions;
   lifecycleOptions?: LifecycleOptions;
   /** Automatically fit camera to full scene bounds on construction (default: true when camera omitted). */
   autoFitCamera?: boolean;
@@ -139,7 +155,11 @@ export class CanvasReplayScene {
   private renderer: SceneRenderer | null;
   private lifecycleOptions: LifecycleOptions;
   private layoutProvider: LayoutProvider;
+  private layoutMode: LayoutMode | undefined;
   private layoutBounds: WorldRect = { x: 0, y: 0, width: 0, height: 0 };
+  private layoutClusters: readonly ClusterHalo[] = [];
+  private layoutEdges: readonly SpawnEdge[] = [];
+  private layoutTimeRings: readonly TimeRingContour[] = [];
   private paneMap = new Map<string, PositionedPane>();
   private readonly spatialIndex = new SpatialGridIndex<PositionedPane>(1024);
   private readonly sessionById = new Map<string, SessionEntry>();
@@ -153,7 +173,11 @@ export class CanvasReplayScene {
     this.camera = options.camera ?? new Camera2D();
     this.renderer = options.renderer ?? null;
     this.lifecycleOptions = { ...options.lifecycleOptions };
-    this.layoutProvider = options.layoutProvider ?? computeDefaultGridLayout;
+    this.layoutProvider =
+      options.layoutProvider ??
+      (options.layoutMode
+        ? createLayoutProvider(options.layoutMode, options.layoutOptions)
+        : computeDefaultGridLayout);
 
     for (const s of this.manifest.sessions) {
       this.sessionById.set(s.session_id, s);
@@ -180,10 +204,38 @@ export class CanvasReplayScene {
     this.recomputeLayout();
   }
 
+  /**
+   * Switch to one of the four deterministic M2 spatial layout modes at runtime.
+   */
+  setLayoutMode(mode: LayoutMode, options: LayoutOptions = {}): void {
+    this.layoutProvider = createLayoutProvider(mode, options);
+    this.recomputeLayout();
+  }
+
+  getLayoutMode(): LayoutMode | undefined {
+    return this.layoutMode;
+  }
+
+  getClusters(): readonly ClusterHalo[] {
+    return this.layoutClusters;
+  }
+
+  getSpawnEdges(): readonly SpawnEdge[] {
+    return this.layoutEdges;
+  }
+
+  getTimeRings(): readonly TimeRingContour[] {
+    return this.layoutTimeRings;
+  }
+
   recomputeLayout(): void {
     const res = this.layoutProvider(this.manifest);
     this.paneMap = res.panes;
     this.layoutBounds = res.bounds;
+    this.layoutMode = res.mode;
+    this.layoutClusters = res.clusters ?? [];
+    this.layoutEdges = res.edges ?? [];
+    this.layoutTimeRings = res.timeRings ?? [];
     this.spatialIndex.rebuild(Array.from(this.paneMap.values()));
   }
 
@@ -340,6 +392,10 @@ export class CanvasReplayScene {
       visiblePanes,
       activePaneCount,
       totalPaneCount: this.manifest.sessions.length,
+      ...(this.layoutMode !== undefined ? { layoutMode: this.layoutMode } : {}),
+      ...(this.layoutClusters.length > 0 ? { clusters: this.layoutClusters } : {}),
+      ...(this.layoutEdges.length > 0 ? { edges: this.layoutEdges } : {}),
+      ...(this.layoutTimeRings.length > 0 ? { timeRings: this.layoutTimeRings } : {}),
     };
 
     this.lastFrame = frame;

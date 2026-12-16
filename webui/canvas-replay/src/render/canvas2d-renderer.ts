@@ -26,6 +26,14 @@ import type { SessionEntry } from '../codec/manifest';
 import type { ThroughputSample } from '../codec/throughput';
 import { PANE_HEADER_HEIGHT, type CameraPose, type WorldRect } from '../engine/camera';
 import type { SessionLifecycleState } from '../engine/lifecycle';
+import {
+  evaluateCubicBezier,
+  sampleCubicBezier,
+  type ClusterHalo,
+  type LayoutMode,
+  type SpawnEdge,
+  type TimeRingContour,
+} from '../layout/types';
 import { resolveStatusRimColor, type LodTier } from './lod';
 
 export interface RenderPaneItem {
@@ -50,11 +58,19 @@ export interface SceneRenderFrame {
   readonly visiblePanes: readonly RenderPaneItem[];
   readonly activePaneCount: number;
   readonly totalPaneCount: number;
+  readonly layoutMode?: LayoutMode;
+  readonly clusters?: readonly ClusterHalo[];
+  readonly edges?: readonly SpawnEdge[];
+  readonly timeRings?: readonly TimeRingContour[];
 }
 
+export type RendererBackend = 'webgl2' | 'canvas2d';
+
 export interface SceneRenderer {
+  readonly backend?: RendererBackend;
   resize(width: number, height: number, dpr: number): void;
   render(frame: SceneRenderFrame): void;
+  flush?(): void;
   dispose(): void;
 }
 
@@ -106,6 +122,7 @@ function drawRoundedRectPath(
 }
 
 export class Canvas2DRenderer implements SceneRenderer {
+  readonly backend: RendererBackend = 'canvas2d';
   private readonly ctx: CanvasRenderingContext2D;
   private readonly canvas: HTMLCanvasElement | null;
   private readonly theme: Canvas2DRendererTheme;
@@ -162,6 +179,17 @@ export class Canvas2DRenderer implements SceneRenderer {
     ctx.scale(camera.zoom, camera.zoom);
     ctx.translate(-camera.cx, -camera.cy);
 
+    // 3a. Pass 1 overlays: radial time rings, milestone/host cluster halos, and hierarchy spawn edges
+    if (frame.timeRings && frame.timeRings.length > 0) {
+      this.drawTimeRings(ctx, frame.timeRings, camera.zoom);
+    }
+    if (frame.clusters && frame.clusters.length > 0) {
+      this.drawClusterHalos(ctx, frame.clusters, frame.globalTimeMs, camera.zoom);
+    }
+    if (frame.edges && frame.edges.length > 0) {
+      this.drawSpawnEdges(ctx, frame.edges, frame.globalTimeMs, camera.zoom);
+    }
+
     // 4. Draw visible panes according to LOD tier & deterministic lifecycle transform
     for (const item of frame.visiblePanes) {
       if (!item.lifecycle.visible || item.lifecycle.opacity <= 0.001) continue;
@@ -171,8 +199,134 @@ export class Canvas2DRenderer implements SceneRenderer {
     ctx.restore();
   }
 
+  flush(): void {
+    // Canvas2D draws synchronously; nothing to flush.
+  }
+
   dispose(): void {
     // No external GPU resources to free in Canvas2D mode.
+  }
+
+  private drawTimeRings(
+    ctx: CanvasRenderingContext2D,
+    rings: readonly TimeRingContour[],
+    zoom: number,
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = Math.max(1.5, 1.5 / zoom);
+    ctx.fillStyle = 'rgba(148, 163, 184, 0.5)';
+    const labelFontPx = Math.min(48, Math.max(14, Math.round(12 / zoom)));
+    ctx.font = `600 ${labelFontPx}px ${this.theme.fontFamily}`;
+    ctx.textBaseline = 'bottom';
+
+    for (const ring of rings) {
+      ctx.beginPath();
+      ctx.arc(ring.cx, ring.cy, ring.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillText(ring.label, ring.cx + 12, ring.cy - ring.radius - 6);
+    }
+    ctx.restore();
+  }
+
+  private drawClusterHalos(
+    ctx: CanvasRenderingContext2D,
+    clusters: readonly ClusterHalo[],
+    globalTimeMs: number,
+    zoom: number,
+  ): void {
+    for (const cluster of clusters) {
+      const { rect } = cluster;
+      ctx.save();
+
+      // Translucent halo backdrop
+      drawRoundedRectPath(ctx, rect.x, rect.y, rect.width, rect.height, 24);
+      ctx.globalAlpha = 0.09;
+      ctx.fillStyle = cluster.color;
+      ctx.fill();
+
+      // Crisp tinted halo border
+      ctx.globalAlpha = 0.42;
+      ctx.strokeStyle = cluster.color;
+      ctx.lineWidth = Math.max(2, 2.5 / zoom);
+      ctx.stroke();
+
+      // Header rail accent bar & title
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = '#F8FAFC';
+      const titleSize = Math.min(36, Math.max(16, Math.round(14 / Math.max(0.15, zoom))));
+      ctx.font = `700 ${titleSize}px ${this.theme.fontFamily}`;
+      ctx.textBaseline = 'middle';
+      const headerMidY = rect.y + Math.min(cluster.headerHeight, 44) * 0.65;
+      ctx.fillText(cluster.label, rect.x + 28, headerMidY, Math.max(60, rect.width - 56));
+
+      // Completion progress bar for milestone clusters
+      if (
+        cluster.kind === 'milestone' &&
+        cluster.startMs !== undefined &&
+        cluster.endMs !== undefined &&
+        cluster.endMs > cluster.startMs
+      ) {
+        const progress = Math.min(
+          1,
+          Math.max(0, (globalTimeMs - cluster.startMs) / (cluster.endMs - cluster.startMs)),
+        );
+        const barX = rect.x + 28;
+        const barY = rect.y + cluster.headerHeight - 10;
+        const barW = Math.max(80, Math.min(360, rect.width - 56));
+        const barH = 6;
+        ctx.globalAlpha = 0.25;
+        ctx.fillStyle = '#94A3B8';
+        ctx.fillRect(barX, barY, barW, barH);
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = cluster.color;
+        ctx.fillRect(barX, barY, barW * progress, barH);
+      }
+
+      ctx.restore();
+    }
+  }
+
+  private drawSpawnEdges(
+    ctx: CanvasRenderingContext2D,
+    edges: readonly SpawnEdge[],
+    globalTimeMs: number,
+    zoom: number,
+  ): void {
+    ctx.save();
+    ctx.lineWidth = Math.max(1.5, 2.2 / zoom);
+
+    for (const edge of edges) {
+      // Only show spawn edges once the child has started.
+      if (globalTimeMs < edge.spawnTsMs) continue;
+
+      const sinceSpawnMs = globalTimeMs - edge.spawnTsMs;
+      const pulseWindowMs = 1200;
+      const pulsing = sinceSpawnMs >= 0 && sinceSpawnMs <= pulseWindowMs;
+
+      const pts = sampleCubicBezier(edge, 18);
+      ctx.beginPath();
+      const first = pts[0]!;
+      ctx.moveTo(first.x, first.y);
+      for (let i = 1; i < pts.length; i++) {
+        const pt = pts[i]!;
+        ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.strokeStyle = pulsing ? 'rgba(56, 189, 248, 0.85)' : 'rgba(148, 163, 184, 0.38)';
+      ctx.stroke();
+
+      // Animated traveling spawn pulse bead along the cubic Bézier curve.
+      if (pulsing) {
+        const t = sinceSpawnMs / pulseWindowMs;
+        const pos = evaluateCubicBezier(edge, t);
+        ctx.fillStyle = '#38BDF8';
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, Math.max(4, 5 / zoom), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
   }
 
   private drawBackdropGrid(

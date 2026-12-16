@@ -22,6 +22,7 @@ export default defineConfig({
         'codec/index': resolve(sourceRoot, 'codec/index.ts'),
         'data/index': resolve(sourceRoot, 'data/index.ts'),
         'engine/index': resolve(sourceRoot, 'engine/index.ts'),
+        'layout/index': resolve(sourceRoot, 'layout/index.ts'),
         'render/index': resolve(sourceRoot, 'render/index.ts'),
         'export/index': resolve(sourceRoot, 'export/index.ts'),
         'fixtures/index': resolve(sourceRoot, 'fixtures/index.ts'),

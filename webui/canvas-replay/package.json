@@ -27,6 +27,11 @@
       "import": "./dist/engine/index.js",
       "default": "./dist/engine/index.js"
     },
+    "./layout": {
+      "types": "./dist/types/layout/index.d.ts",
+      "import": "./dist/layout/index.js",
+      "default": "./dist/layout/index.js"
+    },
     "./render": {
       "types": "./dist/types/render/index.d.ts",
       "import": "./dist/render/index.js",

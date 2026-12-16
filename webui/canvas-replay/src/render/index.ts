@@ -4,4 +4,6 @@
  */
 
 export * from './lod';
+export * from './glyph-atlas';
 export * from './canvas2d-renderer';
+export * from './webgl2-renderer';

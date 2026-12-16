@@ -57,6 +57,53 @@ export function selectLodTier(projectedWidthPx: number, previousTier?: LodTier):
 }
 
 /**
+ * Parse a `#RRGGBB` or `#RGB` hex color string into normalized `[r, g, b, a]`
+ * floats in `[0, 1]`. Falls back to cobalt (`#3B82F6`) on malformed input.
+ */
+export function parseHexColorRgba(
+  hex: string,
+  alpha = 1,
+): readonly [number, number, number, number] {
+  const clean = hex.trim().replace(/^#/, '');
+  if (clean.length === 3) {
+    const r = Number.parseInt(clean[0]! + clean[0]!, 16);
+    const g = Number.parseInt(clean[1]! + clean[1]!, 16);
+    const b = Number.parseInt(clean[2]! + clean[2]!, 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return [r / 255, g / 255, b / 255, alpha];
+    }
+  } else if (clean.length === 6) {
+    const r = Number.parseInt(clean.slice(0, 2), 16);
+    const g = Number.parseInt(clean.slice(2, 4), 16);
+    const b = Number.parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return [r / 255, g / 255, b / 255, alpha];
+    }
+  }
+  return [0x3b / 255, 0x82 / 255, 0xf6 / 255, alpha];
+}
+
+/**
+ * Resolve semantic status rim color as normalized `[r, g, b, a]` floats in
+ * `[0, 1]` for GPU shaders, smoothly interpolating crimson (`#EF4444`) to
+ * emerald (`#10B981`) during anti-halting recovery.
+ */
+export function resolveStatusRimRgba(
+  status: SemanticPaneStatus,
+  antiHaltingRecoveryProgress = 0,
+  alpha = 1,
+): readonly [number, number, number, number] {
+  if (status === 'anti_halting' || status === 'anti_halting_recovered') {
+    const t = Math.min(1, Math.max(0, antiHaltingRecoveryProgress));
+    const r = (0xef + (0x10 - 0xef) * t) / 255;
+    const g = (0x44 + (0xb9 - 0x44) * t) / 255;
+    const b = (0x44 + (0x81 - 0x44) * t) / 255;
+    return [r, g, b, alpha];
+  }
+  return parseHexColorRgba(STATUS_RIM_COLORS[status], alpha);
+}
+
+/**
  * Interpolate a hex color string smoothly between crimson (`#EF4444`) and
  * emerald (`#10B981`) for anti-halting recovery transitions.
  */
