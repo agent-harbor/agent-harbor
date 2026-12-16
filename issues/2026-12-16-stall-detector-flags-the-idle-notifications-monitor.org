@@ -53,14 +53,19 @@
     64ea64f8f8 is not. A channel started through a wrapper whose child is
     not reported (the Monitor tool's form) is therefore still monitored on
     0.6.26 and concluded stalled at 5 minutes. That matches evidence bundle
-    6141108e, which 64ea64f8f8 cites. The fix reaches hosts with the next
-    release that contains 64ea64f8f8.
+    6141108e, which 64ea64f8f8 cites.
+  - 0.6.26 also lacks f169186657 (2026-12-10, merge of
+    stall-busyloop-needs-cpu): a busy-loop verdict now needs CPU. Without
+    it, an idle process can also be concluded as a busy loop. The 0.6.26
+    false positives therefore need both commits; they reach hosts with the
+    next release that contains them.
   - Inferred: the reported session used that wrapped form. The report does
     not give the command string.
 
 * Suggested direction
 
-  - Ship 64ea64f8f8 (the next release). That closes this report.
+  - Ship 64ea64f8f8 and f169186657 (the next release). Together they
+    close this report.
   - Follow-up proposal: a declared-wait state should replace the name match,
     not sit beside it.
     - The name match covers one command and the shell shapes it parses
@@ -96,11 +101,21 @@
        match does not parse (e.g. =ah agent notifications | jq .=) and
        declares an event wait.
      - The second is an ordinary command.
-  2. Script both with the engine's =DeadlockOrContention= verdict.
+  2. Script both commands' engines with an idle event wait: a
+     =WaitingForEvent= verdict (threads blocked in epoll).
+     - The first command declared that wait, so it must never be
+       concluded.
+     - The second did not, so it is concluded at the deadline.
+     A declared command whose only verdict is =DeadlockOrContention= (a
+     futex and no epoll) still concludes, as Suggested direction says. A
+     third, declared command scripted that way covers it: it is concluded
+     too.
   3. Advance 30 simulated minutes.
-  4. Assert no conclusion and no reminder for the first, and one conclusion
-     at the deadline plus reminders at 1, 2, 4 and 8 minutes after it for
-     the second (the negative control).
+  4. Assert:
+     - no conclusion and no reminder for the first;
+     - for the second and the third (the negative controls), one
+       conclusion at the deadline plus reminders at 1, 2, 4 and 8 minutes
+       after it.
 
   The test is red on 43050df963, which has no declared wait, so the piped
   form is concluded at the deadline. Its first-conclusion half alone is
