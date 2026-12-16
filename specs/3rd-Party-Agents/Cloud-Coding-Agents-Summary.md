@@ -5,15 +5,14 @@
 
 ## Subscriptions Covered (as of 2026-12-14; Cursor / Grok Build remeasured 2026-12-15)
 
-| Subscription / Provider                                       | Cloud Coding Product                    | Status                                                                                        | Detailed Spec                                                    |
-| ------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| **Google AI Pro / Ultra** (personal Google Account)           | **Antigravity Remote Agents**           | Active (live-probed 2026-12-14)                                                               | [AntiGravity-Cloud.md](AntiGravity-Cloud.md)                     |
-| **Anthropic Claude Pro / Max / Ultra / Team / Enterprise**    | **Claude Code on the Web / Cloud**      | Active (`ah cloud` + `/v1/code/sessions`)                                                     | [Claude-Code-Web.md](Claude-Code-Web.md)                         |
-| **OpenAI ChatGPT Plus / Pro / Business / Enterprise / Edu**   | **OpenAI Codex Cloud**                  | Active                                                                                        | [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md)                       |
-| **Cursor Pro / Pro+ / Ultra / Teams / Enterprise**            | **Cursor Cloud Agents**                 | Active (same VM live-probed 2026-12-15)                                                       | [Cursor-Cloud.md](Cursor-Cloud.md)                               |
-| **X Subscription unified** (account display: SuperGrok Heavy) | **Grok Build cloud agents**             | Active (live-probed 2026-12-15; same VM as Cursor Cloud Agents)                               | [Cursor-Cloud.md](Cursor-Cloud.md)                               |
-| **GitHub Copilot Pro / Pro+ / Business / Enterprise**         | **GitHub Copilot Coding / Cloud Agent** | Active                                                                                        | [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md) |
-| **Google AI Free / Pro / Ultra** (legacy)                     | **Google Jules**                        | **Read-only since 2026-11-11; shuts down 2026-12-31** (replaced by Antigravity Remote Agents) | [Jules-Cloud.md](Jules-Cloud.md)                                 |
+| Subscription / Provider                                       | Cloud Coding Product                    | Status                                                          | Detailed Spec                                                    |
+| ------------------------------------------------------------- | --------------------------------------- | --------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **Google AI Pro / Ultra** (personal Google Account)           | **Antigravity Remote Agents**           | Active (live-probed 2026-12-14)                                 | [AntiGravity-Cloud.md](AntiGravity-Cloud.md)                     |
+| **Anthropic Claude Pro / Max / Ultra / Team / Enterprise**    | **Claude Code on the Web / Cloud**      | Active (`ah cloud` + `/v1/code/sessions`)                       | [Claude-Code-Web.md](Claude-Code-Web.md)                         |
+| **OpenAI ChatGPT Plus / Pro / Business / Enterprise / Edu**   | **OpenAI Codex Cloud**                  | Active                                                          | [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md)                       |
+| **Cursor Pro / Pro+ / Ultra / Teams / Enterprise**            | **Cursor Cloud Agents**                 | Active (same VM live-probed 2026-12-15)                         | [Cursor-Cloud.md](Cursor-Cloud.md)                               |
+| **X Subscription unified** (account display: SuperGrok Heavy) | **Grok Build cloud agents**             | Active (live-probed 2026-12-15; same VM as Cursor Cloud Agents) | [Cursor-Cloud.md](Cursor-Cloud.md)                               |
+| **GitHub Copilot Pro / Pro+ / Business / Enterprise**         | **GitHub Copilot Coding / Cloud Agent** | Active                                                          | [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md) |
 
 > **Subscriptions without bundled first-party cloud coding VMs (verified 2026-12-14):**
 >
@@ -34,7 +33,6 @@
 | **OpenAI Codex Cloud** _(published by tier)_                                         | Ephemeral Linux sandbox VM (`universal` image)                        | **2 vCPUs** (Plus) / **4 vCPUs** (Pro/Biz/Ent)                            | **8 GiB** (Plus) / **16 GiB** (Pro+)                               | **8 GiB** (Plus) / **32 GiB** (Pro+)                            | None                              | Tier-bound (Enterprise custom)                 | Cloned from published snapshot; VM state recoverable up to 7 days       |
 | **Cursor / Grok Build cloud** _(live-measured, unified SuperGrok Heavy, 2026-12-15)_ | KVM full virt · hostname `cursor` · Linux 6.12.115+ · x86_64          | **4 vCPUs** (Xeon family 6 model 143 stepping 8; no MHz line)             | **15.6 GiB** (MemTotal 16,387,312 kB; swap 0)                      | **254G** ext4 `/dev/vdc` (247G free at probe) + 1.0G `/dev/shm` | Not probed                        | Not remeasured (2026-12-14: No)                | Snapshot TTL not remeasured (2026-12-14: purged after 30 days idle)     |
 | **GitHub Copilot Coding Agent** _(documented)_                                       | GitHub Actions runner (`ubuntu-latest` / Windows / ARC)               | **2 vCPUs** (private) / **4 vCPUs** (public) / **up to 64+** (larger/ARC) | **8 GB** (private) / **16 GB** (public) / **256+ GB** (larger/ARC) | **14 GB** (default) / expanded SSD (larger/ARC)                 | Only on self-hosted / GPU runners | **Yes** (`runs-on:` in workflow or org policy) | Ephemeral per run                                                       |
-| **Google Jules** _(sunset 2026-12-31)_                                               | Ephemeral Ubuntu Linux VM                                             | Undocumented                                                              | Undocumented                                                       | **20 GB**                                                       | None                              | No                                             | Ephemeral per task; validated setup script snapshots                    |
 
 ### 2. Limits & Quota Mechanics ("Does Cloud Draw Down Faster?")
 
@@ -45,7 +43,6 @@
 | **OpenAI Codex Cloud**          | **No** — same shared ChatGPT/Codex plan quota (autonomous loops consume more than single-turn chat; PR auto-review checks are free)                                       | **No** separate VM fee (bounded by task duration ~1–30 min & plan concurrency)                                                                        | Credits supported on eligible plans                                                  |
 | **Cursor / Grok Build cloud**   | **No VM/build fee** — billed at the model token rate from the included pool, then on-demand. The 2026-12-15 probe was one `grok-4.7` turn and recorded no VM-hour charge. | **Concurrency cap** (2026-12-14: ~8 concurrent on Pro) + required dashboard spend cap                                                                 | Pre-warm Builds are free (2026-12-14); unattended loops burn the token pool faster   |
 | **GitHub Copilot Coding Agent** | **No cloud multiplier** — billed in **GitHub AI Credits** / premium requests per session                                                                                  | **Yes** — consumes **GitHub Actions minutes** (free on public repos; metered on private repos, with larger-runner multipliers unless self-hosted/ARC) | Self-hosted/ARC avoids hosted Actions minutes                                        |
-| **Google Jules** _(sunset)_     | **No** — separate rolling 24h task bucket (15 / 100 / 300 tasks/day; 3 / 15 / 60 concurrent)                                                                              | Task-count & concurrency caps                                                                                                                         | Read-only since 2026-11-11                                                           |
 
 ### 3. Repo Adaptation, Multi-Repo & Configuration Version Control
 
@@ -74,7 +71,7 @@
 Every subscription above still keeps **some critical cloud configuration or lifecycle controls Web-UI-only** (especially environment creation, OAuth repo linking, network allowlists, secrets/vaults, spend caps, and multi-repo pickers). Agent Harbor closes those gaps using its dedicated browser-automation stack:
 
 - **`crates/cloud-automation-core`** ([src/lib.rs](../../crates/cloud-automation-core/src/lib.rs)): Profile-bound Playwright/Electron automation engine (`agent-browser-profiles`), persistent auth state (`auth_state.json`), hidden background `BrowserWindow` with CDP screencast handoff for interactive login or UI-drift intervention.
-- **`crates/cloud-providers`** ([src/lib.rs](../../crates/cloud-providers/src/lib.rs)): Provider adapters (`CodexAdapter`, `CopilotAdapter`, `CursorClaudeAdapter`, legacy `GoogleJulesAdapter`) and site adapter design notes (`ChatGPT-Adapter.md`, `Claude-Adapter.md`, `Gemini-Adapter.md`, `Grok-Adapter.md`).
+- **`crates/cloud-providers`** ([src/lib.rs](../../crates/cloud-providers/src/lib.rs)): Provider adapters (`CodexAdapter`, `CopilotAdapter`, `CursorClaudeAdapter`) and site adapter design notes (`ChatGPT-Adapter.md`, `Claude-Adapter.md`, `Gemini-Adapter.md`, `Grok-Adapter.md`).
 - **`ah browser` & Browser Automation Specs** ([specs/Browser-Automation/README.md](../Browser-Automation/README.md), [Browser-Command.md](../Browser-Automation/Browser-Command.md)): General-purpose, profile-bound browser scripting CLI using Electron-hosted Chromium (with real-Chrome fallback for interactive OAuth acquisition where Google/Cloudflare block embedded frames).
 - **Recommended division of labor in Agent Harbor:**
   1. **Use native APIs / CLIs wherever they exist** (`ah cloud` for Claude Code on the Web, `gh` / GitHub API for Copilot, `api.cursor.com` + Environments API or `grok cloud send` / `agent --cloud` for the Cursor / Grok Build VM, `codex exec --cloud` (or its ThreadService) for Codex task execution, `agy --remote-agent` for Antigravity).
@@ -92,7 +89,6 @@ Every subscription above still keeps **some critical cloud configuration or life
 - [OpenAI-Codex-Web.md](OpenAI-Codex-Web.md) — OpenAI Codex Cloud
 - [Cursor-Cloud.md](Cursor-Cloud.md) — Cursor Cloud Agents and Grok Build cloud agents (same managed VM; hardware live-measured 2026-12-15)
 - [GitHub-Copilot-Coding-Agent.md](GitHub-Copilot-Coding-Agent.md) — GitHub Copilot Coding / Cloud Agent
-- [Jules-Cloud.md](Jules-Cloud.md) — Google Jules (read-only / shutting down 2026-12-31)
 
 ### Local CLI & Browser Automation Docs
 

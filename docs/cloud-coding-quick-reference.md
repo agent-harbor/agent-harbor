@@ -176,5 +176,4 @@ browser_profile = "~/.local/share/agent-browser-profiles/cursor/"
 ## See Also
 
 - [Full Documentation](./Cloud-Coding-CLI.md)
-- [Jules Cloud Spec](../specs/3rd-Party-Agents/Jules-Cloud.md)
 - [Cursor Cloud Spec](../specs/3rd-Party-Agents/Cursor-Cloud.md)

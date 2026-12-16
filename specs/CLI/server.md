@@ -2628,7 +2628,7 @@ See also: Local-Sandboxing-on-Linux.md for detailed semantics.
 > **Status: provisional / unverified.** This command exists in the
 > spec only. The injection mechanisms it relies on (`ptrace`
 > syscall interpose, `LD_PRELOAD` re-exec, PATH-wrap shim) and the
-> per-provider permission posture (Codex Cloud / Jules / GitHub
+> per-provider permission posture (Codex Cloud / Antigravity / GitHub
 > Coding Agent / Claude.ai Code / Cursor) have not been validated
 > end-to-end against any real provider sandbox. Operators MUST
 > NOT depend on it for production observability of managed-agent
@@ -2656,7 +2656,7 @@ DESCRIPTION
   lives in the attached parent, not in this CLI.
 
   Intended ONLY for invocation by agent processes running inside
-  a managed-agent sandbox (Class 3 executor; Codex Cloud / Jules
+  a managed-agent sandbox (Class 3 executor; Codex Cloud / Antigravity
   / GitHub Coding Agent / Claude.ai Code / Cursor hosted agents).
   Humans operating the CLI directly should not invoke this — for
   observing agent runs the user controls themselves, use

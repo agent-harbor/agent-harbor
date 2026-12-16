@@ -2,8 +2,6 @@
 
 > **Last verified**: 2026-12-14
 > **Evidence basis**: Live hardware probe on `agy 1.5.30` (Google AI Ultra, `m4`, 2026-12-14), official Antigravity docs (`antigravity.google/docs/remote-agents.md`, `plans.md`, `models.md`), and Agent Harbor source audit (`crates/ah-domain-types`, `crates/llm-api-proxy`).
->
-> This document describes Google Antigravity's **cloud-hosted Remote Agents** (`antigravity.google.com` / `agy --remote-agent`), included with personal **Google AI Pro** and **Google AI Ultra** subscriptions. For the local Antigravity GUI/CLI integration, see [AntiGravity.md](AntiGravity.md). For Google's legacy cloud agent superseded by Antigravity Remote Agents, see [Jules-Cloud.md](Jules-Cloud.md).
 
 ## Overview
 
@@ -138,4 +136,3 @@ Under Agent Harbor's remote LLM proxy / held-login mode (`[llm-proxy] url = ...`
 - [Antigravity Plans & Quotas](https://antigravity.google/docs/plans)
 - [Antigravity Models & BYOK](https://antigravity.google/docs/models)
 - [AntiGravity.md](AntiGravity.md) — local GUI/CLI integration notes
-- [Jules-Cloud.md](Jules-Cloud.md) — retired Google Jules predecessor

@@ -502,6 +502,5 @@ The cloud coding CLI implementation consists of three layers:
 
 ## See Also
 
-- [Jules Cloud Spec](../specs/3rd-Party-Agents/Jules-Cloud.md)
 - [Cursor Cloud Spec](../specs/3rd-Party-Agents/Cursor-Cloud.md)
 - [Cloud Coding Interfaces](../scripts/cloud-coding-interfaces.ts)
