@@ -17,14 +17,16 @@
 //!   `quota_expired` waste of the balance history, by the account's agent
 //!   and plan tier (`unknown` without one).
 //!
-//! The gauges are reset before each snapshot is written, so a pool that
-//! disappears reads 0 (the choice of 2026-12-13); a supply that becomes
-//! unknown loses its series instead. Only a single-user server exports them: the series
+//! Each snapshot overwrites the series of its pools, and the series of a
+//! pool that an earlier snapshot reported and this one does not are removed
+//! (the choice of 2026-12-16, reversing 2026-12-13's 0), as are those of a
+//! supply that becomes unknown. Only a single-user server exports them: the series
 //! carry no organization, so on a multi-tenant hub two organizations' pools
 //! would share them. A per-user daemon has no metrics listener, so what it
 //! sets is never served.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use ah_fleet_balance::state::{Resource, binding_resources};
 use ah_hub_metrics::hub;
@@ -44,22 +46,50 @@ fn resource_label(resource: Resource) -> &'static str {
     }
 }
 
+/// The four resources, in the order the gauges are written.
+const RESOURCES: [Resource; 4] = [
+    Resource::Backlog,
+    Resource::Compute,
+    Resource::Inference,
+    Resource::Operator,
+];
+
+/// The pools of the last exported snapshot: the next export removes the
+/// series of those its snapshot no longer has. The registry keeps no list
+/// of a family's label values, so the module keeps it, beside the
+/// process-global registry it mirrors. [`export_snapshot`] holds it for the
+/// whole export, so two exports do not interleave their writes.
+static EXPORTED_POOLS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Removes every balance series of `pool`, which the current snapshot no
+/// longer reports: no series says there is no such pool, where 0 would say
+/// it has no capacity (the choice of 2026-12-16).
+fn remove_pool(pool: &str) {
+    let metrics = hub();
+    for resource in RESOURCES {
+        let labels = [pool, resource_label(resource)];
+        metrics.fleet_balance_sessions.remove(&labels);
+        metrics.fleet_balance_binding.remove(&labels);
+    }
+    metrics.fleet_balance_waiting_on_operator.remove(&[pool]);
+}
+
 /// Whether a server in `mode` exports the fleet balance metrics.
 pub fn exports(mode: DeploymentMode) -> bool {
     mode == DeploymentMode::SingleUser
 }
 
-/// Writes `snapshot` into the balance gauges, after resetting them, and
-/// removes the series of each supply it does not know; `false` (and nothing
-/// written) on a server that does not export them.
+/// Writes `snapshot` into the balance gauges, removes the series of each
+/// supply it does not know, then those of each pool the previous export
+/// reported and it does not; `false` (and nothing written) on a server that
+/// does not export them. Every series of a pool the snapshot has is
+/// overwritten or removed, so nothing it leaves out keeps a stale value.
 pub fn export_snapshot(mode: DeploymentMode, snapshot: &FleetBalanceSnapshot) -> bool {
     if !exports(mode) {
         return false;
     }
+    let mut exported = EXPORTED_POOLS.lock().unwrap_or_else(|e| e.into_inner());
     let metrics = hub();
-    metrics.fleet_balance_sessions.reset();
-    metrics.fleet_balance_binding.reset();
-    metrics.fleet_balance_waiting_on_operator.reset();
     for pool in &snapshot.pools {
         let name = pool.pool.as_str();
         for (resource, supply) in [
@@ -71,20 +101,15 @@ pub fn export_snapshot(mode: DeploymentMode, snapshot: &FleetBalanceSnapshot) ->
             let labels = [name, resource_label(resource)];
             match supply {
                 Some(supply) => metrics.fleet_balance_sessions.with(&labels).set(supply),
-                // Absent = unknown (2026-12-15): the reset left a supply
-                // known before at 0, which reads as no capacity.
+                // Absent = unknown (2026-12-15): a supply known before
+                // would keep its last value, and 0 reads as no capacity.
                 None => {
                     metrics.fleet_balance_sessions.remove(&labels);
                 }
             }
         }
         let binding = binding_resources(pool.state);
-        for resource in [
-            Resource::Backlog,
-            Resource::Compute,
-            Resource::Inference,
-            Resource::Operator,
-        ] {
+        for resource in RESOURCES {
             let value = if binding.contains(&resource) {
                 1.0
             } else {
@@ -97,6 +122,11 @@ pub fn export_snapshot(mode: DeploymentMode, snapshot: &FleetBalanceSnapshot) ->
             waiting.specs + waiting.plans + waiting.initiatives + waiting.inbox + waiting.issues;
         metrics.fleet_balance_waiting_on_operator.with(&[name]).set(f64::from(total));
     }
+    let current: BTreeSet<String> = snapshot.pools.iter().map(|pool| pool.pool.clone()).collect();
+    for pool in exported.difference(&current) {
+        remove_pool(pool);
+    }
+    *exported = current;
     true
 }
 
