@@ -98,6 +98,7 @@
    :END:
 
 *** Deliverables
+    - [ ] The app moves from Electron 41 to 44 (electron-app/package.json and its lockfile at the version electron/build.toml names), as PKG-AREQ7 item 4 asks (specs/Packaging.md); a prerequisite, since electronDist must match the app's electron version
     - [ ] release.yml and the fleet signing job fetch the recorded archive, check its hash and pass it to electron-builder as electronDist
     - [ ] nix/macos-app.nix fetches the same archive by hash
     - [ ] The release checks read the framework's AgentHarborElectronBuild marker and fail without it
