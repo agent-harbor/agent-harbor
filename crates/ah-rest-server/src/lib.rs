@@ -310,6 +310,7 @@ pub mod vm_session_launcher;
 /// Voice endpoint pairing and the endpoint registry (VA-I1).
 pub mod voice_endpoints;
 pub mod voice_engine;
+pub mod voice_inbox_mode;
 pub mod voice_notes;
 pub mod voice_rings;
 pub mod voice_surfaces;
