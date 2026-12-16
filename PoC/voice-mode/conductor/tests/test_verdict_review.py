@@ -76,6 +76,14 @@ def test_a_delegated_verdict_is_read_back_as_recorded_with_no_question():
     assert "Confirm" not in text and text.endswith("Say undo to take it back.")
 
 
+def test_a_reopened_items_new_verdict_is_read_back_as_a_change_to_the_confirmed_one():
+    """Voice-Channel.md § Moving between items (approved 2026-12-12 by ZK): after "back", the
+    new verdict is reviewed as a change to the confirmed one."""
+    text = read_back_text(VERDICT.replace("Wait for compiler ticks, option B.", "Ship now, option A."),
+                          confidence={"level": "low", "turns": []}, delegated=False, revision=True)
+    assert text == "Change the decision to ship now, option A?"
+
+
 def test_none_and_nothing_are_not_read_back():
     plain = VERDICT.replace("- Tell the release owner today.\n- Re-check the branch count.", "None.") \
                    .replace("- Who builds the ticks.", "Nothing.")

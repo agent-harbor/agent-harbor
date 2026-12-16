@@ -97,17 +97,21 @@ def _lower_first(s: str) -> str:
     return s[:1].lower() + s[1:] if s[:2] != s[:2].upper() else s
 
 
-def read_back_text(verdict: str, *, confidence: dict | None, delegated: bool) -> str:
+def read_back_text(verdict: str, *, confidence: dict | None, delegated: bool, revision: bool = False) -> str:
     """The short form of Voice-Read-Back.md § What Is Read Back: the question in a few
     words, the decision, then each condition and open item in one sentence each; a
     low confidence first; ending "Confirm, change, or discard?". A delegated verdict
-    is read once as "Recorded: …", with no question (the operator, 2026-12-12)."""
+    is read once as "Recorded: …", with no question (the operator, 2026-12-12). A reopened item's
+    new verdict (`revision`) is reviewed as a change to the confirmed one: "Change the decision to
+    …?" (Voice-Channel.md § Moving between items, approved 2026-12-12 by ZK)."""
     question = _first_sentence(section(verdict, "question") or "").rstrip("?.! ")
     decision = _first_sentence(section(verdict, "decision") or "")
     if decision and decision[-1] not in ".!?":
         decision += "."
     if delegated:
         return f"Recorded: {decision} Say undo to take it back."
+    if revision:
+        return f"Change the decision to {_lower_first(decision.rstrip('.!? '))}?"
     parts = []
     if confidence and confidence.get("level") == "low":
         parts.append("I'm not sure I understood this one.")
@@ -302,6 +306,12 @@ class VerdictLedger:
 
     def standing(self, n) -> str | None:
         return self.entries[n].standing
+
+    def revising(self, n) -> bool:
+        """Whether verdict `n` is a reopened item's new one, reviewed as a change to the one
+        that stands."""
+        entry = self.entries[n]
+        return entry.state == "to_confirm" and entry.standing is not None
 
     def pending(self):
         """The first verdict still to confirm (its read-back waits for an answer), or None."""

@@ -240,6 +240,9 @@ async def test_back_to_a_confirmed_item_reopens_it_and_its_new_verdict_is_amende
         await c.say()  # "next": item 1 ends again; item 2 had no verdict yet (back left it)
         amended = await next_json(c.hub, "verdict_state")
         assert (amended["n"], amended["state"], amended["text"]) == (1, "amended", AMENDED)
+        # Reviewed as a change to the confirmed verdict (Voice-Channel.md, approved 2026-12-12 by ZK).
+        rb = await next_json(c.hub, "readback")
+        assert (rb["n"], rb["text"]) == (1, "Change the decision to ship now, option A?")
 
 
 async def test_auto_advance_announces_the_next_item_and_wait_holds_it():

@@ -1216,7 +1216,8 @@ class CallServer:
                 if read:
                     fields = ring.written.get(n) or {}
                     await self._say(ring, n, read_back_text(ring.ledger.text(n), confidence=fields.get("confidence"),
-                                                            delegated=state == "delegated"))
+                                                            delegated=state == "delegated",
+                                                            revision=ring.ledger.revising(n)))
                     read = False
                 got = await self._heard(ring, timeout=self.review_undo_secs if state == "delegated" else None)
                 if got is None:
