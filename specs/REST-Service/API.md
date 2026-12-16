@@ -11675,14 +11675,40 @@ runs_inline, href}`, with no options and so never a price
   24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
   records the standing rule; it returns the record. An unknown id is `404`
   (`.../not-found`) and a step the lifecycle refuses is `409`
-  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
-  not served yet. Each stored change is a `remedy` event on the fleet event
+  (`.../conflict`). Each stored change is a `remedy` event on the fleet event
   stream, its data the record after the change.
+  - _Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet
+    approved by the operator):_ `POST /api/v1/fleet/remedies/{id}/accept`
+    with `{"option": N}` is served for an offered remedy that `runs_inline`
+    (no money and no decision), at the remedy's resolved `autonomy`. The
+    record goes `offered → accepted → in_progress` and the action runner is
+    called ([Remedies.md → Lifecycle](../Fleet-Balance/Remedies.md#lifecycle),
+    running an accepted action): at `execute` it carries the action out; at
+    `prepare` it prepares the action and the record goes to
+    `waiting_on_person`. The call returns the record. An inline remedy at
+    `recommend` has nothing to run, and an option that does not run inline,
+    such as a priced one (`spend.approve`), needs confirmation on the
+    remedy's page: both are `409`
+    (`.../errors/fleet-remedies/needs-confirmation`) with the remedy's `href`
+    in the body, which is `null` until the remedy page is specified; serving
+    the accepts that are not inline is a later milestone's. An
+    `option` that is not one of the remedy's is `400`
+    (`.../errors/fleet-remedies/invalid-request`), and a remedy that is not
+    `offered` is `409` (`.../conflict`).
   - Visibility and authentication are the fleet balance's: a caller who may
     not see the organization's fleet gets the balance's `403`
     (`.../errors/fleet-balance/forbidden`), another organization's remedy
     reads as `404`, and the tree is a **data endpoint** of the
     `account-limits` source for every method.
+  - _Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet
+    approved by the operator):_ accepting also needs the grants the action
+    runs with, such as `task.create`
+    ([Remedies.md → Autonomy](../Fleet-Balance/Remedies.md#autonomy)). A
+    caller who sees the fleet but lacks one gets `403`
+    (`.../errors/fleet-remedies/forbidden`) naming the grant. The fleet
+    manager's principal accepts `execute`-level inline remedies within its
+    own grants
+    ([Remedies.md → Delivery](../Fleet-Balance/Remedies.md#delivery)).
   - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
     tray traffic; one record (with prices) and the dismissal are not.
 
