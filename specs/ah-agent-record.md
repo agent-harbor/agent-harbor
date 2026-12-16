@@ -367,7 +367,7 @@ struct AhrTailHint {      // 56 bytes, little-endian
 
 #### 5.1.4 Reading from the end
 
-_Approval: pending._ A reader that wants only the newest records walks the
+A reader that wants only the newest records walks the
 blocks back from the end of the file without reading what precedes them:
 
 - It reads a window at the end of the file, of a size it chooses, and finds the
@@ -394,6 +394,8 @@ The header fields checked make a false block boundary inside a compressed
 payload as unlikely as a random match of well over 100 bits, and decoding rules out one
 that passes them. The daemon's start reads each `events.ahr` this way
 (`specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption", step 1).
+
+_Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
 
 #### 5.1.2 Records Segment (uncompressed, then Brotli-compressed)
 

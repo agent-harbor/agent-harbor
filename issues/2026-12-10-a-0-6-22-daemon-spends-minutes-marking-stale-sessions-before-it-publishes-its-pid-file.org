@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress (agent-harbor branch =daemon-startup=; recurred on m4 2026-12-11, see * Recurrence on m4)
+  :status: fixed (agent-harbor branch =daemon-startup=; the row-write fix landed in 112cf18c5d, the start-up fix lands with this file)
   :recorded: 2026-12-10
   :observed_in: agent-harbor-cli 0.6.22 (pin/0.6.22 ee80ab75f9) on arch and high-mem-server, 2026-12-10; daemon.log and agent-harbor.log of each host
   :area: =crates/ah-cli/src/daemon/runtime.rs= (=reconcile_persisted_sessions_at_startup=, startup step "marking stale persisted sessions interrupted")
@@ -91,15 +91,35 @@
 
 * Fix (branch =daemon-startup=)
 
-  Step 1 reads each recording from its end and stops at the first status
-  or agent exit, within 4 MiB read and 16 MiB decoded. A recording whose
-  deciding record lies further back is left undecided: its row stays
-  =running= and step 2 decides it from the whole recording after its
-  grace, doing what step 1 would have done when the session does not
-  await its recorder. Spec amendments (pending approval):
-  =specs/Auto-Daemonization.md= § Adoption step 1 and
-  =specs/ah-agent-record.md= § 5.1.4. Test:
+  Step 1 reads each recording from its end, within 4 MiB read and 16 MiB
+  decoded. It stops at the first status it finds, noting any agent exit
+  after it. A recording whose deciding record lies further back is left
+  undecided: its row stays =running=, and step 2 decides it from the
+  whole recording after its grace, doing what step 1 would have done
+  when the session does not await its recorder. Test:
   =crates/ah-server/tests/startup_reconciliation_large_recordings.rs=.
+
+  Why the start hands such a recording over instead of reading it: a
+  long session's recording holds one =running= status near its start and
+  then output, so no read from the end bounds the cost of finding that
+  status. Before the fix step 1 decoded the whole =events.ahr= of every
+  =running= row: on m4 that was 8 recordings of 25.5 GB in all, the
+  largest 17.8 GB, and the start published its PID file after 16.6
+  minutes. The pass that already reads every recording after the
+  endpoint is published reads these too.
+
+  A recording that already ends in =interrupted= is not marked or
+  interrupted again. Before the fix every start appended a new mark and
+  =interrupted= to the recording of every session already interrupted,
+  since =interrupted= is not terminal, and read each such recording
+  whole twice to do it. On m4 a 17.88 GB recording changed at every
+  daemon start. A second mark after an unmarked interruption of an
+  exited agent also made that session adoptable.
+
+  Spec: =specs/Auto-Daemonization.md= § Foreground reconnection,
+  "Adoption", steps 1 and 2, and =specs/ah-agent-record.md= § 5.1.4
+  "Reading from the end". _Approved 2026-12-16 by ZK (daemon start reads
+  recordings from the end)._
 
 * A row that stays =running= on every start (m4, 2026-12-12)
 

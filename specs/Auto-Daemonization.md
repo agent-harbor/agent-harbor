@@ -1748,9 +1748,10 @@ reconnect, so it decides in this order:
    server runs.
 
    Step 1 reads each recording from its end, newest block first
-   (`specs/ah-agent-record.md` § 5.1.4), and stops at the first status or
-   agent exit it finds: that record alone settles whether the recording
-   awaits its recorder. The start reads at most 4 MiB of each recording
+   (`specs/ah-agent-record.md` § 5.1.4). It stops at the first status it
+   finds, noting any agent exit recorded after it: an exit alone settles
+   that the recording does not await its recorder, and the status before
+   it says whether step 2 interrupts the session. The start reads at most 4 MiB of each recording
    and decodes at most 16 MiB of it, so the time to its REST endpoint does
    not grow with the size of the recordings it judges. A recording whose
    latest status or exit lies further back than that, or whose blocks it
@@ -1763,15 +1764,7 @@ reconnect, so it decides in this order:
    start's own. Otherwise step 2 treats the session as it treats every
    session that awaits its recorder.
 
-   _Approval: pending._ _Amended 2026-12-11 (issue
-   `2026-12-10-a-0-6-22-daemon-spends-minutes-marking-stale-sessions-before-it-publishes-its-pid-file`):
-   step 1 decoded the whole `events.ahr` of every `running` row. On m4 a
-   start read 8 recordings of 25.5 GB in all, the largest 17.8 GB, and
-   published its PID file after 16.6 minutes. Such a recording holds one
-   `running` status near its start and then output, so no read from the
-   end bounds the cost of finding that status; the start leaves it to the
-   pass that already reads every recording after the endpoint is
-   published._
+   _Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
 
    Step 1 judges only what a previous run left (G7, 2026-12-04):
    - A row that started after this start's reconciliation began is left
@@ -1792,8 +1785,7 @@ reconnect, so it decides in this order:
      session with no recording yet gets one holding these two events.
      A session whose recording records its agent's exit or a terminal
      status is left unmarked, and so is one whose recording already ends
-     in `interrupted`: it keeps the mark it has, or its lack of one.
-     _Approval: pending (2026-12-11, same issue as the amendment above)._ So a recorder that registers later for any
+     in `interrupted`: it keeps the mark it has, or its lack of one. So a recorder that registers later for any
      session step 1 interrupted adopts it by step 3.
 
    _Amended 2026-12-04 (G7, issue
@@ -1835,14 +1827,7 @@ reconnect, so it decides in this order:
    its recording, and only a row of it that still reads `running` is
    interrupted.
 
-   _Approval: pending._ _Amended 2026-12-11 (issue
-   `2026-12-10-a-0-6-22-daemon-spends-minutes-marking-stale-sessions-before-it-publishes-its-pid-file`):
-   every start appended a new mark and `interrupted` to the recording of
-   every session already interrupted, since `interrupted` is not terminal,
-   and read each such recording whole twice to do it. On m4 a 17.88 GB
-   recording changed at every daemon start. A second mark after an
-   unmarked interruption of an exited agent also made that session
-   adoptable._
+   _Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
 
    _Proposed amendment 2026-11-30 (issue
    `2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed`):
