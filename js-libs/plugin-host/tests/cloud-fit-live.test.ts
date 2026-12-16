@@ -323,7 +323,9 @@ describe('cloud-fit monitor in the live host', () => {
     // The TUI frame, laid out for 118 x 6, names it too.
     const tuiFrame = host.tui.at(-1)!;
     expect(tuiFrame).toContain('delta-docs');
-    expect(tuiFrame.split('\r\n')).toHaveLength(4);
+    // Title, counts, the selected tier's hardware, and the two repositories.
+    expect(tuiFrame.split('\r\n')).toHaveLength(5);
+    expect(tuiFrame.split('\r\n')[2]).toContain(' vCPU · ');
     // The inbox: a needs-measurement summary and the regression (900 -> 1100 MiB).
     // The newest upsert of an id is what the inbox holds (activation raised it
     // first with both repositories unmeasured).

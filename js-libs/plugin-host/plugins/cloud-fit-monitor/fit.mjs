@@ -241,3 +241,30 @@ export function formatBytes(n) {
   if (u === 0) return `${Math.round(v)} B`;
   return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[u]}`;
 }
+
+/**
+ * The parts of a tier's hardware envelope, in display order: vCPU, RAM with
+ * its swap (`+ N GiB swap`, `no swap` when the tier states 0, nothing when it
+ * states none), usable disk, then the tier's note when present.
+ * specs/Workspace-Cloud-Fit-Monitor.md § Panel, "Tier hardware".
+ *
+ * @param {Tier} tier
+ * @returns {string[]}
+ */
+export function tierSpecParts(tier) {
+  const swap =
+    typeof tier.swapGiB !== 'number' ? '' : tier.swapGiB > 0 ? ` + ${tier.swapGiB} GiB swap` : ', no swap';
+  const parts = [`${tier.vcpu} vCPU`, `${tier.ramGiB} GiB RAM${swap}`, `${tier.diskGiB} GiB disk`];
+  if (tier.note) parts.push(tier.note);
+  return parts;
+}
+
+/**
+ * A tier's hardware envelope as one line, e.g.
+ * `2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay`.
+ *
+ * @param {Tier} tier
+ */
+export function tierSpecs(tier) {
+  return tierSpecParts(tier).join(' · ');
+}

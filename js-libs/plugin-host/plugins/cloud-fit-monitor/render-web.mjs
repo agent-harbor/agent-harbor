@@ -23,7 +23,7 @@
  * Pure: `renderWeb(state)` returns a string and reads nothing else.
  */
 
-import { GIB, VERDICTS, formatBytes } from './fit.mjs';
+import { GIB, VERDICTS, formatBytes, tierSpecs } from './fit.mjs';
 import { FRESHNESS } from './freshness.mjs';
 import {
   ACTIONS,
@@ -90,6 +90,8 @@ const STYLE = [
   `.ahcf-controls{display:flex;flex-direction:column;gap:${sp(2)}}`,
   `.ahcf-filter{display:flex;flex-wrap:wrap;align-items:center;gap:${sp(1)}}`,
   `.ahcf-filter>span{margin-right:${sp(1)};color:var(--text-muted)}`,
+  `.ahcf-tierspec{margin:calc(-1 * ${sp(1)}) 0 0;font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--text-secondary)}`,
+  `.ahcf-tierspec b{margin-right:${sp(1)};font-weight:var(--font-weight-medium);color:var(--text-heading)}`,
   `.ahcf-chip{display:inline-flex;align-items:center;gap:${sp(1.5)};padding:${sp(1)} ${sp(2)};border:thin solid transparent;border-radius:var(--radius-lg);background:transparent;color:var(--text-secondary);font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);cursor:pointer}`,
   `.ahcf-chip:hover{background:${tint('var(--text-primary)', 5)}}`,
   `.ahcf-chip:focus-visible,.ahcf a:focus-visible,.ahcf-link:focus-visible,.ahcf-search:focus-visible{outline:${sp(0.5)} solid var(--border-active);outline-offset:0}`,
@@ -235,6 +237,21 @@ function chip(action, label, on, title = '', n) {
   );
 }
 
+/**
+ * The selected tier's hardware envelope, printed directly below the tier
+ * selector so the capacity the verdicts are judged against is in view.
+ *
+ * @param {PanelState} state
+ */
+function tierSpecHtml(state) {
+  const tier = selectedTier(state);
+  if (!tier) return '';
+  return (
+    `<p class="ahcf-tierspec" data-tier="${escapeHtml(tier.id)}" aria-live="polite">` +
+    `<b>${escapeHtml(tier.name)}</b> ${escapeHtml(tierSpecs(tier))}</p>`
+  );
+}
+
 /** @param {PanelState} state */
 function controlsHtml(state) {
   if (state.rows.length === 0) return '';
@@ -244,7 +261,7 @@ function controlsHtml(state) {
         `${ACTIONS.tier}:${t.id}`,
         escapeHtml(t.name),
         state.tier === t.id,
-        `${t.vcpu} vCPU, ${t.ramGiB} GiB RAM, ${t.diskGiB} GiB disk${t.note ? ` (${t.note})` : ''}`,
+        tierSpecs(t),
       ),
     )
     .join('');
@@ -274,6 +291,7 @@ function controlsHtml(state) {
   return (
     `<div class="ahcf-controls">` +
     `<nav class="ahcf-filter" aria-label="Cloud tier"><span>tier</span>${tiers}</nav>` +
+    tierSpecHtml(state) +
     `<nav class="ahcf-filter" aria-label="Filter by verdict"><span>verdict</span>${verdicts}</nav>` +
     `<nav class="ahcf-filter" aria-label="Filter by freshness"><span>data</span>${fresh}` +
     `<input type="search" class="ahcf-search" data-ah-model="${SEARCH_MODEL}" value="${escapeHtml(state.search)}" placeholder="search repositories" aria-label="Search repositories"></nav>` +

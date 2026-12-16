@@ -26,7 +26,7 @@ import {
   visibleRows,
   type PanelState,
 } from '../plugins/cloud-fit-monitor/panel-state.mjs';
-import { DEFAULT_TIERS } from '../plugins/cloud-fit-monitor/fit.mjs';
+import { DEFAULT_TIERS, tierSpecs } from '../plugins/cloud-fit-monitor/fit.mjs';
 import { DEFAULT_BUDGET } from '../src/live-host.js';
 import {
   emptyState,
@@ -179,6 +179,50 @@ describe('web rendering', () => {
   });
 });
 
+describe('tier hardware', () => {
+  const specOf = (doc: Document) => doc.querySelector('.ahcf-tierspec');
+
+  it("prints the selected tier's hardware directly below the tier selector", () => {
+    const doc = dom(renderWeb(workspaceState()));
+    const nav = doc.querySelector('nav[aria-label="Cloud tier"]')!;
+    // The very next element after the selector, not merely somewhere in the frame.
+    expect(nav.nextElementSibling).toBe(specOf(doc));
+    expect(specOf(doc)!.getAttribute('data-tier')).toBe('claude-code-web');
+    expect(specOf(doc)!.textContent).toBe(
+      'Claude Code Web 4 vCPU · 16 GiB RAM, no swap · 30 GiB disk',
+    );
+  });
+
+  it('shows swap and the note when the tier has them, and changes when another tier is selected', () => {
+    let state = act(workspaceState(), 'tier:antigravity-ultra');
+    let spec = specOf(dom(renderWeb(state)))!;
+    expect(spec.getAttribute('data-tier')).toBe('antigravity-ultra');
+    expect(spec.textContent).toBe(
+      'Antigravity Ultra 2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay',
+    );
+    state = act(state, 'tier:codex-plus');
+    spec = specOf(dom(renderWeb(state)))!;
+    expect(spec.textContent).toBe('Codex Plus 2 vCPU · 8 GiB RAM, no swap · 8 GiB disk');
+    expect(spec.textContent).not.toContain('swap +');
+    // Every tier's line is the one its tab's tooltip carries.
+    const doc = dom(renderWeb(state));
+    for (const t of DEFAULT_TIERS)
+      expect(doc.querySelector(`[data-ah-action="tier:${t.id}"]`)!.getAttribute('title')).toBe(
+        tierSpecs(t),
+      );
+  });
+
+  it('formats a custom tier without stated swap and without a note', () => {
+    expect(tierSpecs({ id: 'x', name: 'X', vcpu: 8, ramGiB: 15.6, diskGiB: 247 })).toBe(
+      '8 vCPU · 15.6 GiB RAM · 247 GiB disk',
+    );
+  });
+
+  it('is not drawn before any repository is listed', () => {
+    expect(specOf(dom(renderWeb(emptyState())))).toBeNull();
+  });
+});
+
 describe('frame size', () => {
   it('a 400-repository workspace stays within the per-frame budget, drawing PAGE_ROWS rows at a time', () => {
     const base = fixtureRecords();
@@ -227,12 +271,32 @@ describe('TUI rendering', () => {
     );
     expect(wide[1]).toContain('NO-FIT 1');
     expect(wide[1]).toContain('measure 2');
-    expect(wide[2]).toMatch(/^NO-FIT +gamma-app/);
-    expect(wide[5]).toMatch(/^\+4 more/);
+    expect(wide[2]).toBe('4 vCPU · 16 GiB RAM, no swap · 30 GiB disk');
+    expect(wide[3]).toMatch(/^NO-FIT +gamma-app/);
+    expect(wide[5]).toMatch(/^\+5 more/);
     // Narrow: counts only, no repository line.
     const narrow = renderTui(state, { cols: WIDE_MIN_COLS - 1, rows: 6 });
     expect(narrow).not.toContain('gamma-app');
     expect(narrow).toContain('NO-FIT');
+  });
+
+  it("prints the selected tier's hardware when space permits, and follows the tier", () => {
+    const ultra = act(workspaceState(), 'tier:antigravity-ultra');
+    const line = '2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay';
+    const at = (state: PanelState, box: { cols: number; rows: number }) =>
+      renderTui(state, box).replace(SGR, '').split('\r\n');
+    expect(at(ultra, { cols: 118, rows: 6 })[2]).toBe(line);
+    // Narrow: the note goes first, then the line is cut to the box.
+    expect(at(ultra, { cols: 40, rows: 3 })[2]).toBe('2 vCPU · 8 GiB RAM + 8 GiB swap · 85 Gi…');
+    expect(at(ultra, { cols: 58, rows: 3 })[2]).toBe(
+      '2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk',
+    );
+    // No room: a wide box keeps its repository lines, a two-line box its counts.
+    expect(at(ultra, { cols: 118, rows: 4 }).join('\n')).not.toContain('vCPU');
+    expect(at(ultra, { cols: 40, rows: 2 }).join('\n')).not.toContain('vCPU');
+    expect(at(act(ultra, 'tier:cursor-cloud'), { cols: 118, rows: 6 })[2]).toBe(
+      '4 vCPU · 15.6 GiB RAM, no swap · 247 GiB disk · free at the 2026-12-15 probe',
+    );
   });
 
   it('strips control characters from names, so no escape sequence is injected', () => {

@@ -329,8 +329,9 @@ renderers, state reducer and styles follow the promotion monitor's
   repositories need a measurement. Below it come filter tabs (tier, verdict,
   freshness), a search box (`data-ah-model="search"`), and a table with
   sticky headers, a pinned repository column and sideways scrolling, as in
-  the promotion monitor. The columns are: Repository, Freshness, Bundle
-  (unpacked / compressed), Disk need, Peak RAM (build / test), a verdict per
+  the promotion monitor. Directly below the tier tabs the panel prints the
+  selected tier's hardware (see **Tier hardware**). The columns are:
+  Repository, Freshness, Bundle (unpacked / compressed), Disk need, Peak RAM (build / test), a verdict per
   tier (one dot per tier, or one need-of-capacity cell for the selected
   tier), and Bottleneck. The repository, data, bundle, disk, RAM and
   selected-tier headers sort,
@@ -341,9 +342,25 @@ renderers, state reducer and styles follow the promotion monitor's
 - **TUI** (`render-tui.mjs`, 16-colour SGR, control characters stripped,
   lines no wider than the box). The first line holds the title, the count,
   the tier and the refresh. The second holds the verdict counts for the
-  selected tier. Then come the most constrained repositories, one per line
-  (verdict, name, freshness, bundle, disk, RAM), and a last line naming how
-  many did not fit. Below 60 columns the frame shows the counts only.
+  selected tier. The third holds the selected tier's hardware when space
+  permits: in a box of 60 columns or more only while two lines stay for the
+  repositories, in a narrower one when a line is left after the counts; the
+  note is dropped first, then the line is cut. Then come the most
+  constrained repositories, one per line (verdict, name, freshness, bundle,
+  disk, RAM), and a last line naming how many did not fit. Below 60 columns
+  the frame shows the counts and the hardware only.
+- **Tier hardware.** The operator asked on 2026-12-16: "I'd like the UI to
+  print the hardware specs of each platform when I select the tier (e.g. it
+  can print it below the tier selection UI". The selected tier's envelope is
+  one line: the vCPU count, the RAM in GiB followed by `+ N GiB swap` when
+  the tier states swap above 0 or `, no swap` when it states 0 (nothing when
+  a custom tier states none), the usable disk in GiB, and the tier's note
+  when it has one, joined with middle dots. For example, Antigravity Ultra reads
+  `2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay`. The
+  web panel prints it, after the tier's name, directly below the tier
+  selector and re-renders it with every `tier:<id>` action; each tier tab's
+  tooltip carries the same line. It is drawn only with the filters, that is
+  once some repository is listed.
 - **Interactions.** `data-ah-action` values are `tier:<id>|all`,
   `verdict:<v>|all`, `fresh:<f>|all`, `sort:<key>` and `expand:<key>`. The
   input `search` filters rows by a substring of the name. All of them run in
