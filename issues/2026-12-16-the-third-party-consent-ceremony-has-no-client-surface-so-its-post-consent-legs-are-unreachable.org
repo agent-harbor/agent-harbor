@@ -1,0 +1,85 @@
+#+TITLE: The third-party consent ceremony has no client surface, so TPWI's post-consent legs are unreachable by any caller
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ 9a96576dd3fc
+  :area: `platform/crates/ah-platform-dev-serve` consent surfaces; `webui/app/src` routes; `platform/crates/ah-platform-api/src/third_party`
+  :END:
+
+* Observed
+
+  `POST /tp/{client_id}/consent/{tx}/assert` is implemented and tested against a
+  real signed WebAuthn assertion, but *nothing in the product performs the
+  ceremony that produces one*. Searched across the dev lane, the production
+  crate and the web UI:
+
+  - `ah-platform-dev-serve` serves the consent screen as a static
+    `HtmlDocument` with *no* `<script>` anywhere in its surfaces, so the page
+    never calls `navigator.credentials.get()`;
+  - `ah-platform-api` renders no consent HTML at all — it carries
+    `third_party/consent_copy.rs` (the text) and no page;
+  - the web UI's only `navigator.credentials.get` is
+    `app/src/lib/passkey-sign-in.ts`, which is SIGN-IN.
+    `components/platform/GrantManager.tsx` lists and revokes grants — its own
+    doc says it "lets the user stop consenting" — and there is no
+    consent/authorize route under `app/src/routes/`.
+
+  So an external client can reach a *rendered* consent screen and can go no
+  further: `consent/assert` answers 403 for want of an assertion no surface
+  produces.
+
+* Expected
+
+  Some surface should perform the ceremony, or the gap should be recorded as
+  deliberate with the surface that will own it named. The server side being
+  complete and tested while no client drives it is the state most likely to be
+  read as "the flow works", because every row of the contract is served and the
+  only failure is a 403 that looks like a missing user gesture.
+
+* Evidence
+
+  The dev lane states the constraint itself, at its `ConsentAssertState`
+  construction in `bin/tpwi-local-lane.rs`:
+
+  #+begin_quote
+  The passkey directories stay empty: a Transport-B assertion is a WebAuthn
+  ceremony, and a credential this process minted would be a credential no
+  authenticator holds. =TestAuthenticator= is behind =transport_b/test-support=,
+  and the lane is not a test.
+  #+end_quote
+
+  So `UserHandleDirectory::new()` and `CredentialDirectory::new()` are both
+  empty by intent, and an assertion cannot verify against an empty directory
+  whatever signs it. That is correct for the lane and leaves the ceremony with
+  no home.
+
+  The apparatus for the browser half already exists and is NOT the gap:
+  `webui/e2e-tests/cred-harness/e2e_ah_managed_login_passkey_unattended_login.spec.ts`
+  drives `WebAuthn.addVirtualAuthenticator` (`ctap2` / `internal` /
+  `hasUserVerification` / `isUserVerified` / `automaticPresenceSimulation`)
+  unattended, and it works — for login. What is missing is a consent page for
+  it to act on, and an enrolment route on the authorization server so the
+  credential it creates is in the directory.
+
+  Measured from an external client (isonim-platform's agent boundary): embed-key
+  registration, transaction mint and the rendered consent screen all succeed
+  against the lane over TLS, 6/6, and the walk stops at `consent/assert`.
+
+* Related
+
+  - `platform/crates/ah-platform-dev-serve/tests/consent_assert_surface.rs`
+    measures the surface with a genuine signature and passes, which is why the
+    server side is not in question here.
+
+* Not established
+
+  Which surface *should* own the ceremony. A consent screen inside the web UI
+  and a screen served by the authorization server itself are both plausible and
+  have different origin and session consequences, and nothing measured here
+  settles it. Naming the owner is a product decision, not an implementation
+  detail.
+
+  Also not established: whether an enrolment route exists anywhere for the
+  third-party credential directory, as opposed to the login credential store.
