@@ -25,23 +25,21 @@
 //!
 //! # `agents-md`
 //!
-//! Read from the facet's `instructions.agents-md` record: no form means the
-//! agent reads `AGENTS.md` itself; a [`Via::File`] form is Claude Code's
-//! `@`-import in the delivered `CLAUDE.md`, made only when the workspace has
-//! both files; a [`Via::Setting`] form is the agent's context file-name
-//! setting, written where the session may own a settings document
-//! ([`agents_md_setting_site`]: Gemini CLI's workspace
-//! `.gemini/settings.json`, delivery rule 3).
+//! [`super::agents_md`] plans it for every launch: native loading, the
+//! configuring step (Gemini CLI's context file-name setting, whose location
+//! is [`agents_md_setting_site`]), the proxy step and the last resort. Its
+//! import and copy go only to a location private to the session, never the
+//! user-level instruction file placed here, which is in the agent's shared
+//! home.
 
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::AgentSoftware;
 use ah_scenario_format::agent_question::config_facet::{ConfigSupport, NativeForm, Via};
-use ah_scenario_format::agent_question::config_facet_records::{
-    INSTRUCTIONS, INSTRUCTIONS_AGENTS_MD,
-};
+use ah_scenario_format::agent_question::config_facet_records::INSTRUCTIONS;
 
-use super::delivery::{AgentHome, DeliveryPlanner, NativeSites, Placement};
+use super::agents_md;
+use super::delivery::{AgentHome, DeliveryContext, DeliveryPlanner, NativeSites, Placement};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::rules::{self, RulesOutcome};
 use super::{
@@ -66,15 +64,8 @@ impl ConceptEmitter for InstructionsAndRules {
         let rules = shadow(rules::collect(inputs), "rule", "rules", report);
         let folded_and_mentioned = rules::plan(rules, target, delivery, report);
         let sections = collect_sections(inputs);
-        let agents_md = plan_agents_md(inputs, target, delivery, report);
-        place_instructions(
-            sections,
-            folded_and_mentioned,
-            agents_md,
-            target,
-            delivery,
-            report,
-        );
+        agents_md::plan(inputs, target, delivery, report);
+        place_instructions(sections, folded_and_mentioned, target, delivery, report);
     }
 }
 
@@ -107,6 +98,9 @@ pub fn instruction_site(agent: AgentSoftware) -> Option<(NativeSites, &'static s
         AgentSoftware::Amp => (home(".config/amp"), "AGENTS.md"),
         AgentSoftware::Zcode => (home(".zcode"), "AGENTS.md"),
         AgentSoftware::AntiGravity => (home(".gemini"), "AGENTS.md"),
+        // Measured on 0.7.6 (SAC-M16): `~/.minimax/AGENTS.md` is read at
+        // startup.
+        AgentSoftware::MinimaxCode => (home(".minimax"), "AGENTS.md"),
         _ => return None,
     })
 }
@@ -126,8 +120,8 @@ const GEMINI_SETTINGS_ENV: &str = "GEMINI_CLI_SYSTEM_SETTINGS_PATH";
 /// 2026-12-06: a session-owned `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` file is
 /// skipped with "is not owned by root"), and its user settings in the
 /// managed home are the launcher's, rewritten by every launch of the agent.
-/// Qwen Code has none (its launcher owns the home's `settings.json`), and its
-/// facet record says so, so this is never asked for it.
+/// Qwen Code has none verified (its launcher owns the home's `settings.json`):
+/// its chain goes on to the proxy and the last resort.
 pub fn agents_md_setting_site(agent: AgentSoftware) -> Option<(NativeSites, &'static str)> {
     match agent {
         AgentSoftware::Gemini => Some((
@@ -205,184 +199,34 @@ fn collect_sections(inputs: &AgentConfigInputs<'_>) -> Vec<Result<Section, Repor
 // agents-md
 // ---------------------------------------------------------------------------
 
-/// What `agents-md` needs from the instructions file.
-struct AgentsMdImport {
-    line: ReportLine,
-    /// The workspace's `AGENTS.md`, imported by absolute path: an `@`-import
-    /// resolves relative to the file that holds it, which is the user-level
-    /// `CLAUDE.md`, not the workspace
-    /// (<https://docs.claude.com/en/docs/claude-code/memory#claude-md-imports>).
-    agents_md: PathBuf,
+/// Gemini CLI's settings layer whose `context.fileName` already lists
+/// `AGENTS.md`, if any: the system settings, else the workspace's, else the
+/// user's in the agent's home (gemini-cli `packages/cli/src/config/settings.ts`,
+/// `mergeSettings`: a higher layer's `context.fileName` replaces a lower
+/// one's, so the highest layer that sets it decides). `None` when the
+/// highest one that sets it does not list it, or none sets it.
+pub(super) fn gemini_settings_listing(
+    context: &DeliveryContext,
+) -> Result<Option<PathBuf>, String> {
+    let home = match &context.home {
+        AgentHome::Managed(home) | AgentHome::Host(home) => home.clone(),
+    };
+    let system = std::env::var_os(GEMINI_SETTINGS_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(gemini_platform_system_settings);
+    for path in [
+        system,
+        context.workspace.join(GEMINI_SETTINGS),
+        home.join(GEMINI_SETTINGS),
+    ] {
+        if let Some(names) = read_settings(&path)?.as_ref().and_then(context_file_names) {
+            return Ok(names.iter().any(|name| name == "AGENTS.md").then_some(path));
+        }
+    }
+    Ok(None)
 }
 
-/// Decide `agents-md` for `target`: report what needs no instructions file,
-/// plan a setting, and return the import the instructions file must carry.
-fn plan_agents_md(
-    inputs: &AgentConfigInputs<'_>,
-    target: &TargetAgent,
-    delivery: &mut DeliveryPlanner<'_>,
-    report: &mut LaunchReport,
-) -> Option<AgentsMdImport> {
-    let instructions = &inputs.resolution.instructions;
-    let wanted = instructions.agents_md();
-    // A line is reported when a layer set the value, or when the default
-    // makes Agent Harbor deliver something.
-    let explicit = instructions.agents_md.as_ref();
-    let mut line = ReportLine {
-        key: format!("agent-config.{INSTRUCTIONS_AGENTS_MD}"),
-        kind: "setting".to_string(),
-        name: INSTRUCTIONS_AGENTS_MD.to_string(),
-        result: ReportResult::Unsupported,
-        detail: String::new(),
-        native_name: None,
-        layer: explicit.map_or_else(|| "default".to_string(), |value| value.layer.to_string()),
-        required: false,
-    };
-    let mut finish = |mut line: ReportLine, result, detail: String, always: bool| {
-        if explicit.is_some() || always {
-            line.result = result;
-            line.detail = detail;
-            report.push(line);
-        }
-    };
-    let facet = target.facet(INSTRUCTIONS_AGENTS_MD);
-    match facet.support {
-        ConfigSupport::Supported | ConfigSupport::Partial(_) => {}
-        // An agent the capability model records as unable to read AGENTS.md
-        // gets a line for the default `true` too: the spec reports the
-        // default when it cannot be delivered (Instructions-and-Rules.md §
-        // Delivery). An unverified one stays silent unless a layer set it.
-        ConfigSupport::Unsupported(reason) => {
-            finish(line, ReportResult::Unsupported, reason.to_string(), wanted);
-            return None;
-        }
-        ConfigSupport::Unverified(reason) => {
-            finish(
-                line,
-                ReportResult::Unsupported,
-                format!("unverified: {reason}"),
-                false,
-            );
-            return None;
-        }
-    }
-    let Some(form) = facet.native_form else {
-        // The agent reads AGENTS.md itself.
-        if wanted {
-            finish(
-                line,
-                ReportResult::Delivered,
-                "the agent reads the workspace's AGENTS.md itself".to_string(),
-                false,
-            );
-        } else {
-            finish(
-                line,
-                ReportResult::Unsupported,
-                "the agent reads the workspace's AGENTS.md itself, and Agent Harbor cannot stop \
-                 it"
-                .to_string(),
-                false,
-            );
-        }
-        return None;
-    };
-    if !wanted {
-        finish(
-            line,
-            ReportResult::Delivered,
-            "nothing added: the agent does not read AGENTS.md unless told to".to_string(),
-            false,
-        );
-        return None;
-    }
-    let workspace = delivery.context().workspace.clone();
-    match form {
-        NativeForm::Native { via: Via::File, .. } => {
-            let agents_md = workspace.join("AGENTS.md");
-            let has_claude_md = ["CLAUDE.md", ".claude/CLAUDE.md"]
-                .iter()
-                .any(|name| workspace.join(name).is_file());
-            if !agents_md.is_file() {
-                finish(
-                    line,
-                    ReportResult::Ignored,
-                    format!("the workspace {} has no AGENTS.md", workspace.display()),
-                    false,
-                );
-                None
-            } else if !has_claude_md {
-                finish(
-                    line,
-                    ReportResult::Delivered,
-                    "the workspace has no CLAUDE.md, so the agent reads its AGENTS.md itself"
-                        .to_string(),
-                    false,
-                );
-                None
-            } else {
-                Some(AgentsMdImport { line, agents_md })
-            }
-        }
-        NativeForm::Native {
-            via: Via::Setting,
-            at,
-            ..
-        } => {
-            // The facet supports a setting the launcher has no location for:
-            // a record ahead of the launcher. Reported, never guessed.
-            let Some((sites, own_name)) = agents_md_setting_site(target.agent) else {
-                finish(
-                    line,
-                    ReportResult::Unsupported,
-                    format!(
-                        "the agent reads AGENTS.md when its {at} setting lists it, and Agent \
-                         Harbor has no settings document of the session's own for this agent"
-                    ),
-                    true,
-                );
-                return None;
-            };
-            match plan_gemini_context_file_name(delivery, &sites, own_name) {
-                Ok(GeminiSetting::AlreadyListed(path)) => finish(
-                    line,
-                    ReportResult::Delivered,
-                    format!("{} already lists AGENTS.md in {at}", path.display()),
-                    false,
-                ),
-                Ok(GeminiSetting::Placed(placement)) => {
-                    line.native_name = Some(placement.path.display().to_string());
-                    finish(
-                        line,
-                        ReportResult::Partial,
-                        format!(
-                            "{at} lists AGENTS.md in {} ({}); Gemini CLI reads workspace \
-                             settings only in a folder it trusts (a non-interactive launch \
-                             trusts it, an interactive one asks)",
-                            placement.path.display(),
-                            placement.rule.describe()
-                        ),
-                        true,
-                    );
-                }
-                Err(reason) => finish(line, ReportResult::Unsupported, reason, true),
-            }
-            None
-        }
-        _ => {
-            finish(
-                line,
-                ReportResult::Unsupported,
-                "the capability model's form for agents-md has no spelling in this launcher"
-                    .to_string(),
-                true,
-            );
-            None
-        }
-    }
-}
-
-enum GeminiSetting {
+pub(super) enum GeminiSetting {
     /// A settings layer already lists it.
     AlreadyListed(PathBuf),
     /// The session's workspace settings list it.
@@ -401,7 +245,7 @@ enum GeminiSetting {
 /// effect and is reported instead of written. A workspace settings file that
 /// already exists is not Agent Harbor's to replace: it is reported, unless it
 /// already lists `AGENTS.md`.
-fn plan_gemini_context_file_name(
+pub(super) fn plan_gemini_context_file_name(
     delivery: &mut DeliveryPlanner<'_>,
     sites: &NativeSites,
     own_name: &str,
@@ -561,7 +405,6 @@ enum Carried {
 fn place_instructions(
     sections: Vec<Result<Section, ReportLine>>,
     rules: RulesOutcome,
-    import: Option<AgentsMdImport>,
     target: &TargetAgent,
     delivery: &mut DeliveryPlanner<'_>,
     report: &mut LaunchReport,
@@ -577,7 +420,7 @@ fn place_instructions(
     texts.extend(rules.folded.iter().map(|rule| rule.text.as_str()));
     // The text every channel can carry, and what only the file can.
     let text = texts.join("\n\n");
-    let mut file_only: Vec<String> = rules
+    let file_only: Vec<String> = rules
         .mentions
         .iter()
         .map(|mention| {
@@ -587,12 +430,6 @@ fn place_instructions(
             )
         })
         .collect();
-    if let Some(import) = &import {
-        file_only.push(format!(
-            "<!-- agent-config: the workspace's AGENTS.md (agents-md) -->\n@{}",
-            import.agents_md.display()
-        ));
-    }
     if text.is_empty() && file_only.is_empty() {
         return;
     }
@@ -760,27 +597,6 @@ fn place_instructions(
             }
         }
         report.push(mention.line);
-    }
-    if let Some(mut import) = import {
-        match &file_path {
-            Some(path) => {
-                import.line.result = ReportResult::Delivered;
-                import.line.native_name = Some(path.display().to_string());
-                import.line.detail = format!(
-                    "@{} imported from {}",
-                    import.agents_md.display(),
-                    path.display()
-                );
-            }
-            None => {
-                import.line.result = ReportResult::Unsupported;
-                import.line.detail = not_in_file(
-                    "the workspace has CLAUDE.md, so Claude Code reads its AGENTS.md only \
-                     through an @-import in a CLAUDE.md file",
-                );
-            }
-        }
-        report.push(import.line);
     }
 }
 

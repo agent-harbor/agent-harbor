@@ -251,6 +251,45 @@ pub enum NativeForm {
     /// Where an agent's native pass-through goes (SAC-M12;
     /// [`agent_specific::NativeTarget`]).
     NativePassThrough(agent_specific::NativeTarget),
+    /// The configuring step that makes the agent read the workspace's
+    /// `AGENTS.md` when it does not read it natively (`agents-md`;
+    /// `specs/Shared-Agent-Configuration/Instructions-and-Rules.md`
+    /// § `agents-md`, steps 1 to 3).
+    AgentsMd {
+        /// The step.
+        step: AgentsMdStep,
+        /// Where, as the agent spells it.
+        at: &'static str,
+    },
+}
+
+/// The configuring steps of `agents-md`
+/// (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md`
+/// § `agents-md`): an agent's facet record names at most one of them, the one
+/// its own instruction mechanism offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentsMdStep {
+    /// Step 1: the agent's context file-name setting lists `AGENTS.md`, in a
+    /// settings document the session owns.
+    Setting,
+    /// Step 2: an `@`-import of each `AGENTS.md`, by absolute path, in an
+    /// instruction file private to the session (never the agent's
+    /// user-level file in its shared home).
+    Import,
+    /// Step 3: the text of each `AGENTS.md` the agent does not read, copied
+    /// at launch into an instruction file private to the session.
+    Copy,
+}
+
+impl AgentsMdStep {
+    /// The step's name in the launch report.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Setting => "setting",
+            Self::Import => "import",
+            Self::Copy => "copy",
+        }
+    }
 }
 
 /// Where an agent reads the hook shim's registration
@@ -392,6 +431,7 @@ impl NativeForm {
             NativeForm::Promoted(form) => Some(form.at()),
             NativeForm::AgentSpecific(form) => Some(form.at()),
             NativeForm::NativePassThrough(target) => Some(target.at()),
+            NativeForm::AgentsMd { at, .. } => Some(at),
             NativeForm::Command { .. }
             | NativeForm::Subagent { .. }
             | NativeForm::Rule { .. }

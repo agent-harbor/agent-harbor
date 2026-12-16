@@ -341,6 +341,9 @@ pub struct LaunchFacts<'a> {
     /// (`specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
     /// reasoning effort).
     pub world_data: ah_lib_loader::AhLib,
+    /// Whether an LLM API proxy relays the agent's model traffic
+    /// (`ah_agents::agent_config::LaunchFacts::proxy_in_path`).
+    pub proxy_in_path: bool,
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
@@ -387,6 +390,7 @@ pub async fn apply_to_launch(
         // reported unsupported in the other; the value never changes.
         non_interactive: Some(config.output_config.non_interactive || !config.interactive),
         world_data: Some(facts.world_data.clone()),
+        proxy_in_path: Some(facts.proxy_in_path),
     };
     let mut planned = plan_launch(
         facts.layers,
@@ -594,9 +598,14 @@ impl start::AgentStartArgs {
     /// item cannot be delivered, and deliver the rest
     /// (`apply_to_launch`).
     ///
-    /// The agent's version is probed only when there is something to report:
-    /// a launch without `[agent-config]` or Extension pieces costs one
-    /// configuration read and nothing else.
+    /// Every local launch is planned, whether or not any layer has an
+    /// `[agent-config]` section or an Extension contributes a piece: the
+    /// default `agents-md = true` applies to it, and its report has the
+    /// `agents-md` line (`specs/Shared-Agent-Configuration/README.md`
+    /// § "Capability facets and the launch report"; SAC-AREQ6). Every other
+    /// concept plans nothing without a section or a piece. A remote launch
+    /// with neither is not planned: delivery inside a remote executor is not
+    /// implemented, so it would only report that.
     pub(crate) async fn apply_agent_config(
         &self,
         agent_software: AgentSoftware,
@@ -629,15 +638,34 @@ impl start::AgentStartArgs {
                 .get(ah_config_types::agent_config::AGENT_CONFIG_SECTION)
                 .is_some()
         });
-        if !has_pieces && !has_section {
+        if !has_pieces && !has_section && self.is_remote_executor_launch() {
             return Ok(None);
         }
+        // Whether a proxy relays the agent's model traffic, as the launch
+        // decides it for the proxy's own work: the `agents-md` chain takes
+        // its last resort without one (Proxy-Delivery.md § Where proxy
+        // delivery ranks).
+        let proxy_in_path = self.launch_is_proxied(agent_software);
         // A ZCode probe may open its GUI; its facet does not depend on the
-        // version.
+        // version. The version the launch already probed (its notification
+        // hook, its monitor bootstrap) is reused; one probed here is kept for
+        // request capture, which would otherwise probe again.
+        let known = config
+            .notification_hook
+            .as_ref()
+            .map(|hook| hook.agent_version.clone())
+            .or_else(|| {
+                self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+            });
         let version = if agent_software == AgentSoftware::Zcode {
             None
+        } else if let Some(known) = known {
+            known
         } else {
-            start::probe_agent_version(executor, start::AGENT_VERSION_PROBE_TIMEOUT).await
+            let probed =
+                start::probe_agent_version(executor, start::AGENT_VERSION_PROBE_TIMEOUT).await;
+            let _ = self.agent_config_probed_version.set(probed.clone());
+            probed
         };
         apply_to_launch(
             LaunchFacts {
@@ -660,6 +688,7 @@ impl start::AgentStartArgs {
                     &config_result.resolved_json,
                     &config_result.provenance,
                 ),
+                proxy_in_path,
             },
             config,
         )
