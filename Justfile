@@ -5837,6 +5837,12 @@ check-public-channels *args:
 test-windows-ggml-portable:
     @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"
 
+# AHE-M1: validate that the Electron build workflow builds exactly the tag
+# electron/build.toml names, applies every patch or fails, never runs inside
+# release.yml, and records each archive's hash (electron_build_contract).
+test-electron-build-contract:
+    @bash "{{root-dir}}/tests/electron-build-contract-test"
+
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
