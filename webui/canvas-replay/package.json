@@ -32,10 +32,20 @@
       "import": "./dist/layout/index.js",
       "default": "./dist/layout/index.js"
     },
+    "./playback": {
+      "types": "./dist/types/playback/index.d.ts",
+      "import": "./dist/playback/index.js",
+      "default": "./dist/playback/index.js"
+    },
     "./render": {
       "types": "./dist/types/render/index.d.ts",
       "import": "./dist/render/index.js",
       "default": "./dist/render/index.js"
+    },
+    "./ui": {
+      "types": "./dist/types/ui/index.d.ts",
+      "import": "./dist/ui/index.js",
+      "default": "./dist/ui/index.js"
     },
     "./export": {
       "types": "./dist/types/export/index.d.ts",

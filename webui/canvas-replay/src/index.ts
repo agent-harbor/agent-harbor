@@ -9,6 +9,8 @@ export * from './codec/index';
 export * from './data/index';
 export * from './engine/index';
 export * from './layout/index';
+export * from './playback/index';
 export * from './render/index';
+export * from './ui/index';
 export * from './export/index';
 export * from './fixtures/index';
