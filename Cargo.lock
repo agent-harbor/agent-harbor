@@ -1484,6 +1484,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-canvas-replay"
+version = "0.6.19"
+dependencies = [
+ "ah-credentials",
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "ah-vault-crypto",
+ "anyhow",
+ "byteorder",
+ "chrono",
+ "clap",
+ "flate2",
+ "hex",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "tracing",
+ "vt100",
+ "zstd",
+]
+
+[[package]]
 name = "ah-claude-cloud"
 version = "0.6.19"
 dependencies = [

@@ -1,0 +1,90 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Helper binary for generating deterministic synthetic multi-session fleet
+//! `.ahrc` or static directory replay bundles (default: 250 sessions) for
+//! downstream M1–M5 development and benchmarks.
+
+use std::path::PathBuf;
+
+use ah_canvas_replay::{
+    ContainerMode, CurationConfig, SyntheticFleetConfig, VtIndexConfig, generate_synthetic_bundle,
+    validate_bundle,
+};
+use clap::{Parser, ValueEnum};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Ahrc,
+    Dir,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "ah-canvas-synth",
+    about = "Generate a deterministic synthetic multi-session replay bundle (.ahrc or static directory)"
+)]
+struct Args {
+    /// Output path (directory for --mode dir, file path for --mode ahrc).
+    #[arg(long, short)]
+    out: PathBuf,
+
+    /// Container format (`ahrc` single-file or `dir` unpacked static directory).
+    #[arg(long, value_enum, default_value_t = ModeArg::Ahrc)]
+    mode: ModeArg,
+
+    /// Number of synthetic fleet sessions to generate.
+    #[arg(long, default_value_t = 250)]
+    sessions: usize,
+
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 0xA4_1C52_2026)]
+    seed: u64,
+
+    /// Validate the generated bundle after writing.
+    #[arg(long, default_value_t = true)]
+    validate: bool,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let cfg = SyntheticFleetConfig {
+        seed: args.seed,
+        session_count: args.sessions,
+        ..SyntheticFleetConfig::default()
+    };
+    let mode = match args.mode {
+        ModeArg::Ahrc => ContainerMode::SingleFile,
+        ModeArg::Dir => ContainerMode::Directory,
+    };
+
+    let manifest = generate_synthetic_bundle(
+        &cfg,
+        &args.out,
+        mode,
+        VtIndexConfig::default(),
+        CurationConfig::default(),
+    )?;
+
+    eprintln!(
+        "Generated {} ({} sessions, {} hosts, {} milestones, {} bookmarks)",
+        args.out.display(),
+        manifest.sessions.len(),
+        manifest.hosts.len(),
+        manifest.milestones.len(),
+        manifest.bookmarks.len()
+    );
+
+    if args.validate {
+        let report = validate_bundle(&args.out)?;
+        eprintln!(
+            "Validated OK: {} chunks, {} keyframes, {} deltas (manifest sha256={})",
+            report.frame_chunk_count,
+            report.total_keyframes,
+            report.total_deltas,
+            &report.manifest_sha256[..16]
+        );
+    }
+
+    Ok(())
+}
