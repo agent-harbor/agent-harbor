@@ -16,7 +16,7 @@
 //!   send, with the typed [`error::CloudError`];
 //! * [`state`]: [`state::derive_state`], the one function that maps a session
 //!   to a CLD-AREQ2 state, and the event helpers `status` needs;
-//! * [`watch`]: the pure half of the CLD-M4 watcher (state-change, silent and
+//! * [`watch`] (re-exported from `ah-cloud-sessions`): the pure half of the CLD-M4 watcher (state-change, silent and
 //!   batch events, the limit follow-up's reset time);
 //! * [`archive`]: archiving after landing, behind a trait and a gate while
 //!   the endpoint is not verified live;
@@ -30,6 +30,9 @@
 //!   depletion policy (CLD-M3)"): the per-account login trait, usage
 //!   readings and the session-share calibration, the depletion policy, the
 //!   preflight's checks, and the pty launcher with its host gate.
+//!
+//! * [`service`]: [`ClaudeService`], Claude Code as the first
+//!   `ah_cloud_sessions::CloudService` (CENV-M4).
 //!
 //! The client never refreshes a login: refreshing rotates the refresh token,
 //! which belongs to its holder (CLD-AREQ6, CLD-AREQ13).
@@ -47,12 +50,15 @@ pub mod preflight;
 pub mod provision;
 pub mod repo_url;
 pub mod resets;
+pub mod service;
 pub mod state;
 pub mod token;
 pub mod usage;
-pub mod watch;
+/// The watcher's pure half, service-neutral since CENV-M4.
+pub use ah_cloud_sessions::watch;
 
 pub use client::CloudClient;
 pub use error::CloudError;
+pub use service::ClaudeService;
 pub use state::{CloudState, DerivedState, derive_state};
 pub use token::{AccessToken, CloudEnv, TokenSource};

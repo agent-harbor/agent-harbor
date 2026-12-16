@@ -241,3 +241,151 @@ fn cloud_env_render_refuses_an_undeclared_service() {
     let value: Value = serde_json::from_str(&run.stdout).unwrap();
     assert!(value["error"]["message"].as_str().unwrap().contains("services.cursor"));
 }
+
+/// Every file named `name` under `dir`.
+fn find_named(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(find_named(&path, name));
+            } else if path.file_name().is_some_and(|n| n == name) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn fixture_workspace() -> tempfile::TempDir {
+    workspace(
+        &std::fs::read_to_string(sessions_crate().join("tests/fixtures/cloud-environments.toml"))
+            .unwrap(),
+    )
+}
+
+#[test]
+fn cloud_env_apply_dry_run_writes_nothing() {
+    let mut log = TestLog::new("apply-dry-run");
+    let ws = fixture_workspace();
+    let run = ah(
+        &mut log,
+        ws.path(),
+        &[
+            "cloud",
+            "env",
+            "apply",
+            "reprobuild",
+            "--service",
+            "cursor",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(run.status, 0, "{}", run.stdout);
+    let value: Value = serde_json::from_str(&run.stdout).unwrap();
+    let rows = value["applied"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{value}");
+    assert_eq!(rows[0]["service"], "cursor");
+    assert_eq!(rows[0]["result"]["outcome"], "would-apply");
+    assert!(find_named(ws.path(), "cloud-env-bindings.json").is_empty());
+}
+
+#[test]
+fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
+    let mut log = TestLog::new("apply-planned");
+    let ws = fixture_workspace();
+    let run = ah(
+        &mut log,
+        ws.path(),
+        &[
+            "cloud",
+            "env",
+            "apply",
+            "reprobuild",
+            "--service",
+            "copilot",
+            "--json",
+        ],
+    );
+    assert_eq!(run.status, 18, "{}", run.stdout);
+    let value: Value = serde_json::from_str(&run.stdout).unwrap();
+    let result = &value["applied"][0]["result"];
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["code"], "unsupported");
+    assert!(
+        result["message"].as_str().unwrap().contains("CENV-M6"),
+        "{value}"
+    );
+    assert!(find_named(ws.path(), "cloud-env-bindings.json").is_empty());
+}
+
+#[test]
+fn cloud_env_status_reports_every_declared_service_not_applied() {
+    let mut log = TestLog::new("status");
+    let ws = fixture_workspace();
+    let run = ah(&mut log, ws.path(), &["cloud", "env", "status", "--json"]);
+    assert_eq!(run.status, 0, "{}", run.stdout);
+    let value: Value = serde_json::from_str(&run.stdout).unwrap();
+    let rows = value["environments"].as_array().unwrap();
+    let services: Vec<&str> = rows.iter().map(|r| r["service"].as_str().unwrap()).collect();
+    assert_eq!(
+        services,
+        ["claude", "codex", "cursor", "copilot", "antigravity"]
+    );
+    assert!(rows.iter().all(|r| r["drift"] == "not-applied"), "{value}");
+    assert!(
+        rows.iter()
+            .all(|r| r["rendered_digest"].as_str().unwrap().starts_with("sha256:"))
+    );
+}
+
+#[test]
+fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
+    let mut log = TestLog::new("service-flag");
+    let ws = fixture_workspace();
+    // Refused before any login is read: no Claude config exists here.
+    let run = ah(
+        &mut log,
+        ws.path(),
+        &[
+            "cloud",
+            "status",
+            "session_0123456789abcdef",
+            "--service",
+            "cursor",
+            "--json",
+        ],
+    );
+    assert_eq!(run.status, 18, "{}", run.stdout);
+    let value: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "unsupported");
+    assert!(
+        value["error"]["message"].as_str().unwrap().contains("CENV-M5"),
+        "{value}"
+    );
+
+    // The registry is service-neutral: listing it by service works.
+    let run = ah(
+        &mut log,
+        ws.path(),
+        &[
+            "cloud",
+            "list",
+            "--registry",
+            "--service",
+            "codex",
+            "--json",
+        ],
+    );
+    assert_eq!(run.status, 0, "{}", run.stdout);
+
+    // `aws` is not a cloud coding service.
+    let run = ah(
+        &mut log,
+        ws.path(),
+        &["cloud", "aws", "audit", "--service", "claude", "--json"],
+    );
+    assert_eq!(run.status, 2, "{}", run.stdout);
+}

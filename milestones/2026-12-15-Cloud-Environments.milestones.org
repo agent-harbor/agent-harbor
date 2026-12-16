@@ -28,8 +28,8 @@
    | CENV-M0 live probes | needs a host holding the five services' logins (m1-mini for Claude Code, through @cloud-mgr) | | none |
    | CENV-M1 reprobuild restore prerequisites (U1, U4, U5, U6) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
    | CENV-M2 CPAF GitHub-release route | unassigned | | M1, CENV-M0 (Claude Code proxy probe) |
-   | CENV-M3 declaration and renderers | unassigned | | none |
-   | CENV-M4 service-neutral core | with @cloud-mgr | | none |
+   | CENV-M3 declaration and renderers | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr | ~/campaigns/cenv-m3-m4-core | none |
+   | CENV-M4 service-neutral core | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr (with @cloud-mgr) | ~/campaigns/cenv-m3-m4-core | none |
    | CENV-M5 Cursor | unassigned | | M3, M4 |
    | CENV-M6 Copilot | unassigned | | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
@@ -129,7 +129,7 @@
 
 ** CENV-M3: The declaration, renderers and `ah cloud env render`
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -157,7 +157,7 @@
 
 ** CENV-M4: A service-neutral core (`ah-cloud-sessions`)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -166,16 +166,26 @@
    @cloud-mgr so CLD-M6..M16 keep landing.
 
 *** Deliverables
-    - [ ] `CloudService` trait; registry keyed by service; `--service` on every `ah cloud` command.
-    - [ ] `ah cloud env apply|status`, bindings with rendered digests.
+    - [X] `CloudService` trait; registry keyed by service; `--service` on every `ah cloud` command.
+      2026-12-16: =ah_cloud_sessions::cloud_service= (the trait, its types, =PlannedService= for Cursor/Copilot/Codex/Antigravity naming CENV-M5..M8); =ah_claude_cloud::ClaudeService= over the CLD client (follow, send, answer, result; =unsupported= for apply and launch, with the reason). The task states and the watcher's pure half (=state=, =watch=) moved to =ah-cloud-sessions=; =ah-claude-cloud= re-exports them, so no CLD import path changed. Usage windows and depletion stay with Claude. Registry records carry =service= (a launch fact; empty is Claude Code), migration =20261216200000_cloud_session_service= (SQLite and Postgres), the hub filter takes =service=. =--service= is global on =ah cloud=; a command a service cannot run yet exits 18 (=unsupported=) naming the milestone.
+    - [X] `ah cloud env apply|status`, bindings with rendered digests.
+      2026-12-16: =ah_cloud_sessions::binding= (device =cloud-env-bindings.json=, atomic writes; =apply= calls the write path only when the digest changed; =drift=), =ah cloud env apply <env> [--service] [--account] [--dry-run] [--allow-unfit]= and =ah cloud env status [<env>]= (Cloud-Environments.md § Commands). Sharing bindings through the hub follows.
 
 *** Verification
     - test_name: claude_behaviour_unchanged_after_extraction
+      file: crates/ah-claude-cloud/tests/*; crates/ah-cli/tests/cloud_{cli,launch,land,watch,registry,acp,env}.rs; ah-cli --lib cloud::
       description: the existing ah-claude-cloud and ah cloud tests pass unchanged against the extracted core.
-      status: pending
+      status: passing
+      vacuity_guard: no file under crates/ah-claude-cloud/tests or the CLD ah-cli test binaries was edited (git diff of the milestone's commit touches none); 2026-12-16 counts: ah-claude-cloud 96, ah-cli cloud:: lib 27, ah-cli cloud_* binaries 34 (cloud_env's 8 included), ah-cloud-sessions 30 (the moved watcher tests included), ah-rest-server cloud_sessions_api 2, ah-local-db Postgres cloud 2.
+      negative_control: the in-source launch-fact test of ah-domain-types walks LAUNCH_FACTS and failed until `service` had its arm, so a new launch fact cannot slip past the merge rule unchecked.
+      falsifying_mutation: see env_apply_is_idempotent; the extraction itself is proven by the unchanged CLD binaries compiling against the re-exports.
     - test_name: env_apply_is_idempotent
+      file: crates/ah-cloud-sessions/tests/env_apply.rs
       description: applying an unchanged declaration twice calls the service's write path once.
-      status: pending
+      status: passing
+      vacuity_guard: the counting service's write count is asserted at every step (0 after a dry run, 1 after the first apply, still 1 after the unchanged second apply, 2 after a changed value, 3 for another account), and the binding store on disk is read back.
+      negative_control: a changed on-start value is drift and writes again, keeping the environment id; a failing service records no binding.
+      falsifying_mutation: disabling the unchanged-digest early return in binding::apply (if false && …) failed env_apply_is_idempotent (run 2026-12-16).
 
 ** CENV-M5: Cursor and Grok Build cloud
    :PROPERTIES:
