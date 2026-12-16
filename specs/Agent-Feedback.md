@@ -38,6 +38,11 @@ covers four orthogonal concerns:
 > bindings within those SDKs — they are part of the SDK delivery, not a
 > thing called "the SDK" on their own.
 
+How an agent writes a question that saves the operator's time (the story,
+the evidence, rich media, the lightest form, asking asynchronously) is the
+guide [ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md);
+this spec defines what it relies on.
+
 The REST endpoints that back this design live in
 [REST-Service/API.md §Feedback](REST-Service/API.md#feedback). The execution
 narrative — where in the long-horizon loop feedback fits — lives in
@@ -1131,8 +1136,9 @@ request), it does not author the content itself:
 
 1. It **forks** itself into a sub-agent. The fork inherits the session's
    context, so it knows what is being asked and why.
-2. The fork receives the kit's reference (`feedback-kit.md`) and the
-   templates.
+2. The fork receives the kit's reference (`feedback-kit.md`), the
+   templates and the authoring guide
+   ([ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
 3. The fork writes the content directory, checks it, and creates the request.
    It targets the portable subset
    ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
