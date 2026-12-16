@@ -536,3 +536,31 @@ describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () 
     expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
   });
 });
+
+describe('an inbox voice mode call names its item (VCP-M1f; WCALL-AREQ6)', () => {
+  it('vcp_1f_the_panel_and_the_bar_show_item_k_of_n', async () => {
+    const call = createStandInCall({});
+    const vm = createCallVM(call.services, {
+      callId: 'call-1',
+      title: 'Inbox by voice',
+      answeredAt: STORY_ANSWERED_AT,
+    });
+    render(() => (
+      <>
+        <CallPanel vm={vm} brief="" facts={[]} />
+        <CallBar vm={vm} onOpen={() => undefined} />
+      </>
+    ));
+    expect(screen.queryByTestId('call-item')).toBeNull();
+    expect(screen.queryByTestId('call-bar-item')).toBeNull();
+    call.emit({ event: 'item', n: 2, of: 3, title: 'Rename the config key' });
+    await waitFor(() =>
+      expect(screen.getByTestId('call-item').textContent).toBe(
+        'Item 2 of 3: Rename the config key',
+      ),
+    );
+    expect(screen.getByTestId('call-bar-item').textContent).toBe(
+      'Item 2 of 3: Rename the config key',
+    );
+  });
+});
