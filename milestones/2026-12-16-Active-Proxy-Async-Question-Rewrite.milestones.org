@@ -6,7 +6,7 @@
   :landing_branch: agents
   :current_milestone: AQR1
   :last_updated: 2026-12-16
-  :next_steps: AQR1 and AQR2 are being built together by Track F6 (proxy-async-questions@agy-cloud-mgr). Follow-ups: the rewrite on the Responses WebSocket transport, `ah feedback create --from-tool`, and a real-agent run against `fleet-ask submit-from-tool` once R81 lands it.
+  :next_steps: AQR1 and AQR2 completed 2026-12-16 (landed at a68fa0c1f7). Follow-ups, not built: `ah feedback create --from-tool` (the native target), the rewrite on the Responses WebSocket transport, and a real-agent run against `fleet-ask submit-from-tool` once R81 lands it.
   :executive_summary: AP-AREQ1, an opt-in LLM-proxy option. It rewrites a blocking question tool call (AskUserQuestion, ask_question, request_user_input) into a shell call of the asynchronous question command, whose receipt (the question id and status pointers) becomes the tool result. On the agent's host the history keeps only a payload-file path (~20 tokens); elsewhere the JSON travels once in a single-quoted here-document. Neither lets model text reach the shell.
   :END:
 
@@ -34,7 +34,7 @@
 
 ** AQR1: Spec and the provider-codec rewrite engine
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables
@@ -77,7 +77,7 @@
 
 ** AQR2: Configuration, MITM wiring and end-to-end proof
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
 *** Deliverables

@@ -35,7 +35,15 @@
   it. It does not take it from the existing registration, and it does not
   derive it from the program it registers.
 
-* Analysis (read on origin/agents eed64aabfb)
+* Expected
+
+  A bundle LaunchAgent's =AH_BIN= names the binary its =ProgramArguments=
+  starts, whatever =AH_BIN= the process running =enable= exports. This holds
+  on agents. On deployed hosts it needs a build that contains 7526086c00.
+
+* Evidence
+
+  Read on origin/agents eed64aabfb.
 
   - *Where the environment comes from.* =daemon_autostart_spec()=
     (=modes.rs=) captures =daemon_identity_environment()=. That is the
@@ -79,11 +87,11 @@
     caller still registers that build. That is the caller's choice, and the
     next daemon start's self-heal replaces it once a newer =AH_BIN= runs.
 
-* Expected
+* Related
 
-  A bundle LaunchAgent's =AH_BIN= names the binary its =ProgramArguments=
-  starts, whatever =AH_BIN= the process running =enable= exports. This holds
-  on agents. On deployed hosts it needs a build that contains 7526086c00.
+  - [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] § Daemon identity (LU-M1).
+  - [[file:../specs/Computer-Use/Computer-Use.md][Computer-Use.md]] decision D6 ("never displace the bundle").
+  - Commit 7526086c00 (=with_ah_bin_naming=), in the 0.6.29 bump a59037e8c0.
 
 * Workaround (until the host runs a build with 7526086c00)
 

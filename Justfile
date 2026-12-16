@@ -9666,9 +9666,10 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# claude-code-acp is a launcher that runs the adapter's JS with the app's
-# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
-# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+# claude-code-acp is a launcher that runs the adapter's JS on the node on PATH
+# (until ah-node, AHE-M3); the JS and the pinned Claude Code it runs are staged
+# in claude-code-acp-runtime/ beside it (specs/Packaging.md PKG-AREQ11 and
+# "Bundled AI agents").
 #
 # Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:

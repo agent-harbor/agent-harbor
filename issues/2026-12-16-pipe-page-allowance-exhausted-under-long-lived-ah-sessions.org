@@ -1,0 +1,104 @@
+#+TITLE: A host's per-user pipe page allowance runs out under long-lived Agent Harbor sessions, so new pipes get 8 KiB
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ 2e41325a01
+  :area: crates/ah-agents/src/command_trace_bridge, crates/ah-cli
+  :host: nixos-ci-bare-001, user zahary; =ah= sessions up to 174 h old, the fleet server's =ah=
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-001, =fs.pipe-user-pages-soft = 16384= (64 MiB of pipe
+  buffers per user), =fs.pipe-user-pages-hard = 0=. Once a user is over the
+  soft allowance, the kernel gives each new pipe 2 pages (8 KiB) instead of
+  16 (64 KiB). A test that pipes more than 8 KiB out of =node= and exits at
+  once then loses output and goes falsely red (reported by agent-upgrades).
+
+  Measured 2026-12-16 16:47 local with read-only commands: =/proc/*/fd=, and
+  =F_GETPIPE_SZ= on each pipe opened through =/proc/<pid>/fd=, each pipe
+  counted once by inode.
+
+  | what                                                | value          |
+  |-----------------------------------------------------+----------------|
+  | the user's pipes reachable from a process fd        | 131            |
+  | their buffers                                       | 8,328 KiB = 2,082 pages |
+  | pipes larger than 64 KiB                            | 0              |
+  | pipes at 8 KiB (created while over the allowance)   | 5              |
+  | pipe fds: =.ah-wrapped= (44 processes)              | 152            |
+  | pipe fds: =bash= 77, =tee= 38, =ah-command-relay= 32 |                |
+  | unread bytes in the user's unix sockets             | 2,832 (21 sockets, 12 of them =.ah-wrapped='s) |
+
+  The 8 KiB pipes:
+  - two of =.ah-wrapped= pid 2846254 (an =ah claude= launch, 0.9 h old);
+  - two of the fleet server's =ah= pid 3195289 (0.4 h old);
+  - the probe's own.
+
+  So the allowance is exhausted now, while the pipes any process holds
+  account for only about 2,100 of its 16,384 pages.
+
+* Expected
+
+  Not specified. Proposed: an Agent Harbor session releases every pipe it
+  creates when the command or relay that used it ends. A host running
+  dozens of week-old sessions stays far under the per-user pipe allowance:
+  about 16 pages per open pipe, for the pipes its live processes hold.
+
+* Evidence
+
+  - Commands (bare-001, as the user): =sysctl fs.pipe-user-pages-soft=; a
+    Python walk of =/proc/*/fd= that calls =fcntl(F_GETPIPE_SZ)= on each
+    pipe; =ss -xpn= for unix-socket receive queues. The raw output is kept
+    with the reporter.
+  - Code: =git grep F_SETPIPE_SZ= on origin/agents 2e41325a01 finds nothing,
+    so Agent Harbor does not enlarge pipes. That agrees with no pipe being
+    larger than 64 KiB.
+  - Inferred, not measured: about 14,300 pages are charged to the user for
+    pipes no process fd reaches. The kernel frees a pipe's charge only when
+    its last reference goes. A reference that =/proc/*/fd= does not show is
+    most likely one of these:
+    - a pipe end passed over a unix socket (SCM_RIGHTS) and never received.
+      The per-session =.ah-wrapped= sockets each hold an unread 222-280-byte
+      message, a size that fits a message carrying fds.
+    - some other kernel-held reference.
+    Telling these apart needs root.
+
+* Suggested direction
+
+  - Stop-gap, either:
+    - relaunch the oldest =ah= sessions on the host (30+ of them are 174 h
+      old), which drops whatever they pin; or
+    - the operator raises =fs.pipe-user-pages-soft= (e.g. to 65536). That
+      hides the leak for longer but does not fix it.
+  - Fix: find the reference (see Confirmation). If it is fds sent over the
+    command-trace or relay sockets and never received, the sender should
+    not send them to a peer that will not read them, and the receiver
+    should drain and close what it gets.
+
+* Related
+
+  - The bare-001 load and OOM episode of 2026-12-16 (CI runners' =nix-eval-jobs=), unrelated in cause but on the same host.
+
+* Confirmation
+
+  Needs root on the host, once, before the stop-gap:
+  - =grep pipe_inode_info /proc/slabinfo= (active objects), compared with
+    the 131 reachable pipes; or
+  - a short =bpftrace= on =alloc_pipe_info= and =free_pipe_info= by =comm=
+    over an hour of normal load.
+
+  Either one shows whether pipes are created faster than freed, and by
+  which process.
+
+  Proposed red test (once the holder is known), in the command-trace bridge
+  tests: run 500 short commands through one recorded session's command
+  relay, as the live path does. Then assert:
+  - the number of pipe inodes the session's process tree holds is back
+    within 5 of its baseline;
+  - a pipe created afterwards in the test process reports =F_GETPIPE_SZ=
+    65536.
+  The test runs under a lowered allowance (a user namespace, or a test-only
+  =pipe-user-pages-soft=) so that a leak of a few hundred pipes trips it.
+  Red if each command leaves a pipe pinned.

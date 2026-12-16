@@ -47,15 +47,17 @@
 # Nix output `bin/claude-code-acp` is two nested shell wrappers: the outer one
 # sets CLAUDE_CODE_EXECUTABLE to the pinned Claude Code
 # (`claude-code-default`, nix/package-sets/tools.nix), the inner one runs the
-# store's Node.js on the store's JS tree. The bundle has no Node.js of its own
-# but Electron's, so (operator decision K1 (a), Zahary Karadjov, 2026-11-23;
-# specs/Packaging.md "Bundled AI agents") it ships:
+# store's Node.js on the store's JS tree. The bundle has no Node.js of its own:
+# the app's Electron cannot run as Node.js (its RunAsNode fuse is off), the
+# target runtime is ah-node (AHE-M3), and until then the adapter runs on the
+# `node` on PATH, as on Linux and Windows (operator decisions K1 (a) of
+# 2026-11-23 and of 2026-12-16; specs/Packaging.md PKG-AREQ11 and "Bundled AI
+# agents"). It ships:
 #   cli/claude-code-acp                     a /bin/sh launcher that runs the
-#                                           app's executable as Node.js
-#                                           (ELECTRON_RUN_AS_NODE=1), with
+#                                           adapter on `node` from PATH, with
 #                                           every path relative to itself;
-#   cli/claude-code-acp-runtime/launch.mjs  a bootstrap that removes
-#                                           ELECTRON_RUN_AS_NODE again and
+#   cli/claude-code-acp-runtime/launch.mjs  a bootstrap that removes any
+#                                           inherited ELECTRON_RUN_AS_NODE and
 #                                           imports the adapter;
 #   cli/claude-code-acp-runtime/package/    the adapter's npm tree, without
 #                                           node_modules/.bin and without the
@@ -218,12 +220,15 @@ write_acp_launcher() {
 # scripts/stage-macos-ai-agents.sh; specs/Packaging.md, "Bundled AI agents".
 #
 # Runs the bundled claude-agent-acp adapter (claude-code-acp-runtime/package)
-# with this app's own Electron executable as Node.js, through
-# ELECTRON_RUN_AS_NODE=1
-# (https://www.electronjs.org/docs/latest/api/environment-variables#electron_run_as_node),
-# and points it at the bundled, pinned Claude Code
+# on the `node` on PATH, and points it at the bundled, pinned Claude Code
 # (claude-code-acp-runtime/claude), as the Nix package's wrapper does with
 # `--set CLAUDE_CODE_EXECUTABLE`. Every path is relative to this file.
+#
+# It never runs the app's Electron as Node.js: the app's RunAsNode fuse is off
+# (specs/Sensitive-Store-Key-Custody.md, Client hardening), so Electron would
+# start the GUI. The adapter's runtime is Agent Harbor's ah-node from AHE-M3;
+# until then it is the `node` on PATH, as on Linux and Windows
+# (specs/Packaging.md PKG-AREQ11, amended 2026-12-16).
 set -eu
 
 # The directory part of a path, without dirname(1).
@@ -249,17 +254,8 @@ cli_dir=$(cd -P "$(dir_of "$self")" && pwd)
 contents=$(cd -P "$cli_dir/../.." && pwd)
 runtime=$cli_dir/claude-code-acp-runtime
 
-# The app's executable is Contents/MacOS/<CFBundleExecutable>.
-executable=
-if [ -x /usr/libexec/PlistBuddy ]; then
-  executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist" 2>/dev/null || true)
-elif [ -f "$contents/Info.plist" ]; then
-  # Without PlistBuddy (not macOS): the XML form electron-builder writes.
-  executable=$(sed -n '/<key>CFBundleExecutable<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}' "$contents/Info.plist")
-fi
-electron=$contents/MacOS/$executable
-if [ -z "$executable" ] || [ ! -x "$electron" ]; then
-  echo "claude-code-acp: no app executable under $contents/MacOS; this launcher runs only from inside Agent Harbor.app" >&2
+if [ ! -f "$contents/Info.plist" ]; then
+  echo "claude-code-acp: no Info.plist in $contents; this launcher runs only from inside Agent Harbor.app" >&2
   exit 127
 fi
 for required in "$runtime/launch.mjs" "$runtime/claude" "$runtime/package/dist/index.js"; do
@@ -274,9 +270,14 @@ CLAUDE_CODE_EXECUTABLE=$runtime/claude
 # is the pinned one, so it must not update or reinstall itself.
 DISABLE_AUTOUPDATER=1
 DISABLE_INSTALLATION_CHECKS=1
-ELECTRON_RUN_AS_NODE=1
-export CLAUDE_CODE_EXECUTABLE DISABLE_AUTOUPDATER DISABLE_INSTALLATION_CHECKS ELECTRON_RUN_AS_NODE
-exec "$electron" "$runtime/launch.mjs" "$@"
+
+# The runtime: `node` on PATH until ah-node ships (AHE-M3).
+if ! node=$(command -v node); then
+  echo "claude-code-acp: Node.js was not found on PATH. Until Agent Harbor ships its own runtime (ah-node), the bundled claude-code-acp runs on the node on PATH: install Node.js 22.12 or newer (for example, brew install node, or from https://nodejs.org) and make sure node is on PATH." >&2
+  exit 127
+fi
+export CLAUDE_CODE_EXECUTABLE DISABLE_AUTOUPDATER DISABLE_INSTALLATION_CHECKS
+exec "$node" "$runtime/launch.mjs" "$@"
 LAUNCHER
   chmod 0755 "$1"
 }
@@ -286,11 +287,11 @@ write_acp_bootstrap() {
 // Bootstrap of the bundled claude-agent-acp adapter. Written by
 // scripts/stage-macos-ai-agents.sh; specs/Packaging.md, "Bundled AI agents".
 //
-// Electron read ELECTRON_RUN_AS_NODE when it started, so it is no longer
-// needed. Remove it before the adapter runs: everything the adapter starts
-// (Claude Code, and the commands Claude Code runs) would inherit it, and an
-// Electron application started from such a command would run as Node.js
-// instead of opening.
+// The adapter runs on `node` from PATH (until ah-node, AHE-M3), never on the
+// app's Electron. Remove an ELECTRON_RUN_AS_NODE the caller may have exported
+// before the adapter runs: everything the adapter starts (Claude Code, and the
+// commands Claude Code runs) would inherit it, and an Electron application
+// started from such a command would try to run as Node.js instead of opening.
 delete process.env.ELECTRON_RUN_AS_NODE;
 await import("./package/dist/index.js");
 BOOTSTRAP
