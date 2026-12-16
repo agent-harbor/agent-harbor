@@ -298,6 +298,7 @@
     - [X] A stories test that renders each story and compares its DOM with the plugin's own renderers' output.
     - [X] Operator feedback 2026-12-16 12:57: the selected tier's hardware (vCPU, RAM with swap, usable disk, note) printed directly below the tier selector, and in the TUI band when space permits.
     - [X] Operator feedback 2026-12-16: the default order lists fits before incomplete (does-not-fit, fits-with-tuning, fits, incomplete, unmeasured), so the first page shows every fitting repository.
+    - [X] Operator feedback 2026-12-16 13:14: the tier box carries each provider's LLM billing and limits, and a live rental calculator (hours a day, concurrent VMs) pricing a similar server at Hetzner Cloud and AWS EC2, dated 2026-12-16; the TUI band sums it up when space permits.
 
 *** Verification
     - test_name: cloud-fit stories render the plugin's own output
@@ -325,6 +326,14 @@
       falsifying_mutation: Restoring the old order (incomplete before fits) turned 3 cases red; reverted.
       status: passing 2026-12-16; cloud-fit-render 17 of 17, the plugin-host suite 291 of 291, the stories 19 of 19
 
+    - test_name: rental calculator and LLM billing
+      file: js-libs/plugin-host/tests/cloud-fit-render.test.ts
+      description: The cheapest large-enough server and its storage per tier (CX43 with no volume and t3.xlarge with 33 GB gp3 for Claude Code Web; CX33 with a 12 GB volume and t3.large with 92 GB for Antigravity Ultra; a 10 GB minimum volume; none for an oversized tier); hand-computed estimates at 8 h/day x 1 VM (EUR 6.42 / USD 43.28) and 24 h/day x 3 VMs (Hetzner held to its EUR 16.49 cap: EUR 49.47 / USD 373.65); the inputs in the tier box change the rendered estimates live; inputs held to their bounds, an emptied field ignored; each default tier's billing and limits printed, none for a custom tier; the TUI summary line at 118 x 8 and 58 x 4, absent at 118 x 6. The stories test types into the hours input of the production panel and compares the box with renderWeb.
+      vacuity_guard: Asserts exact rendered prices for two tiers and two input settings, and the inputs' rendered values.
+      negative_control: A custom tier without billing prints no billing paragraph; an oversized tier gets no server; an unchanged input value pushes no frame.
+      falsifying_mutation: Removing Hetzner's monthly cap, dropping the VM multiplier, and ignoring the inputs each turned 3 cases red; dropping the billing paragraph turned 1 red; reverted after each.
+      status: passing 2026-12-16; cloud-fit-render 23 of 23, the plugin-host suite 297 of 297, the stories 19 of 19
+
 *** Manual steps required
     - The operator looks at the stories in both themes and gives feedback.
 
@@ -345,6 +354,11 @@
       sections: Panel (Order)
       summary: The default verdict order is does-not-fit, fits-with-tuning, fits, incomplete, unmeasured, so fitting repositories are not pushed past the first page by incomplete ones; the tabs, counts and summary bar follow it.
       commits: 9ef0df25fc
+      approval: pending
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Panel (TUI; Tier hardware; LLM billing; Rental cost; Interactions); Options; Implementation
+      summary: The tier box prints the provider's billing and limits (a new optional tier field, defaults from Cloud-Coding-Agents-Summary.md) and a live rental calculator over a price catalogue dated 2026-12-16 (Hetzner Cloud EUR, AWS EC2 USD); the TUI band sums the estimate up when space permits.
+      commits: e2fdc091a4
       approval: pending
 
 *** Key Source Files
