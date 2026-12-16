@@ -285,8 +285,9 @@ async fn sample_one(
     }
 }
 
-/// The balance history of one published snapshot (Balance-Model.md, Balance
-/// history): its samples, and once an hour the maintenance
+/// The balance gauges and history of one published snapshot (Balance-Model.md,
+/// Interfaces, Metrics; Balance history): the gauges, its samples, and once an
+/// hour the maintenance and the quota-expiry counter
 /// ([`super::history::maintain`]: `quota_expired`, hour events, rollups,
 /// retention).
 /// A failure is logged: the history never stops the balance.
@@ -297,7 +298,11 @@ async fn record_history(
     snapshot: &ah_rest_api_contract::fleet_balance::FleetBalanceSnapshot,
     maintained: &mut BTreeMap<String, chrono::DateTime<Utc>>,
 ) {
-    use super::history;
+    use super::{history, metrics};
+    let mode = state.config.deployment_mode;
+    // The balance gauges (Balance-Model.md, Interfaces, Metrics), on a
+    // single-user server only.
+    metrics::export_snapshot(mode, snapshot);
     let interval = settings.config.sample_interval;
     if let Err(error) = history::record_snapshot(&state.db, org, snapshot, interval).await {
         tracing::warn!(org_id = %org, %error, "fleet balance history: the sample was not stored");
@@ -318,6 +323,9 @@ async fn record_history(
         {
             Ok(_) => {
                 maintained.insert(org.to_string(), snapshot.at);
+                if let Err(error) = metrics::export_quota_expired(mode, &state.db, org).await {
+                    tracing::warn!(org_id = %org, %error, "fleet balance metrics: quota expiry not exported");
+                }
             }
             Err(error) => {
                 tracing::warn!(org_id = %org, %error, "fleet balance history: maintenance failed");

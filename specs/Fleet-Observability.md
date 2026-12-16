@@ -690,6 +690,14 @@ unchanged.
 
 **Balance** (hub; daemon without a server):
 
+> **Note (2026-12-15):** FBAL-M4 implements part of this table as chosen in
+> [Balance-Model.md → Interfaces, Metrics](Fleet-Balance/Balance-Model.md#interfaces),
+> choices of 2026-12-13 and 2026-12-15, which differ from this section until it
+> is reconciled: `ah_fleet_balance_waiting_on_operator` is labelled `{pool}`
+> only (the sum of the kinds), not `pool`, `kind`; only a single-user hub
+> renders the balance metrics, not a daemon without a server; and an unknown
+> supply has no series.
+
 | Metric                                       | Type      | Unit          | Labels                                                                      | HELP                                                                                                        |
 | -------------------------------------------- | --------- | ------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `ah_fleet_balance_sessions`                  | gauge     | sessions      | `pool`, `resource` (`inference`, `compute`, `backlog`, `operator`)          | Sustainable sessions the resource supplies over the balance horizon.                                        |
