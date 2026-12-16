@@ -1086,6 +1086,19 @@ prepared while the current one is discussed, so moving on does not wait for it. 
 when its snapshot of the item was taken; an item whose question or state changed since then is
 re-briefed before it is discussed.
 
+☐ _Proposed (2026-12-14; fm-mgr's answer, relayed by voice-mgr):_ **The hub asks for each brief by
+a Manager event**, `inbox_item_brief_needed`
+([Manager-Agent.md → FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)):
+for the first item when the mode starts, and for the next item each time an item becomes current.
+The voice side reads the brief as it reads a call request's
+(`GET /api/v1/manager/inbox-items/{itemId}/brief`). **When no brief is in time** (no Manager is
+configured, or the item becomes current before its brief is written), the call opens the item
+from the item's own summary and says so first: "The Manager hasn't briefed this one yet; here is
+what the item says." Nothing passes the item's summary off as the Manager's brief, on the page or
+aloud. The hub passes each brief to the call engine as it is written, so an item opens with its
+brief whenever the brief is written before the item becomes current; an item already opened from its
+summary stays on it.
+
 **The thinking assistant** for an item reads the item's session workspace from a read-only
 snapshot taken for the call, never the live workspace: no write access, no git operation or build,
 and none of the session's processes.

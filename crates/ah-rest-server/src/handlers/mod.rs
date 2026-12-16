@@ -151,6 +151,7 @@ pub mod vm_sessions;
 pub mod voice;
 pub mod voice_endpoints;
 pub mod voice_engine_calls;
+pub mod voice_inbox_mode;
 pub mod voice_notes;
 pub mod voice_rings;
 pub mod watch;

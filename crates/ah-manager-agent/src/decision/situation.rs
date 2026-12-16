@@ -36,6 +36,12 @@ pub enum ManagerSituation {
     /// proposal on the item and delivers nothing; with it the fork reframes the
     /// question or passes it on (`specs/Manager-Agent.md` FM-AREQ55).
     DraftAnswer,
+    /// The inbox voice mode needs an inbox item's call brief
+    /// (`inbox_item_brief_needed`, raised by the hub) → `Inbox-Item-Brief.md`.
+    /// Runs in the Manager's event fork, writes the brief, which the hub
+    /// stores on the item, and delivers nothing (`specs/Manager-Agent.md`
+    /// FM-AREQ25; `specs/Voice-Channel.md` § The Inbox Voice Mode).
+    InboxItemBrief,
 }
 
 impl ManagerSituation {
@@ -51,11 +57,12 @@ impl ManagerSituation {
             ManagerSituation::PersonalAssistantMessage => "Personal-Assistant-Message",
             ManagerSituation::FeedbackRecommendation => "Feedback-Recommendation",
             ManagerSituation::DraftAnswer => "Draft-Answer",
+            ManagerSituation::InboxItemBrief => "Inbox-Item-Brief",
         }
     }
 
     /// Every situation, in a stable order (used by tests that iterate the set).
-    pub const ALL: [ManagerSituation; 7] = [
+    pub const ALL: [ManagerSituation; 8] = [
         ManagerSituation::NewTaskTriage,
         ManagerSituation::HeartbeatDecision,
         ManagerSituation::AnswerImplementerQuestion,
@@ -63,6 +70,7 @@ impl ManagerSituation {
         ManagerSituation::PersonalAssistantMessage,
         ManagerSituation::FeedbackRecommendation,
         ManagerSituation::DraftAnswer,
+        ManagerSituation::InboxItemBrief,
     ];
 }
 

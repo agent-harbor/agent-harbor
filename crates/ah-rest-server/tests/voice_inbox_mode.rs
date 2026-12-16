@@ -1,0 +1,606 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Test code may print the path of its log on failure (Logging Guidelines).
+#![allow(clippy::disallowed_methods)]
+
+//! The inbox voice mode's call on the hub (VCP-M1f,
+//! `milestones/2026-11-27-Voice-Calls-In-Product.milestones.org`;
+//! `specs/Voice-Channel.md` § The Inbox Voice Mode; `specs/REST-Service/API.md`
+//! § Voice Input, TTS, and Calls; `specs/Manager-Agent.md` FM-AREQ25's
+//! `inbox_item_brief_needed`).
+//!
+//! - **`POST /voice/inbox-mode` opens one call over the waiting items.** The
+//!   engine is prepared with `kind: inbox`, the items in inbox priority
+//!   order (an explicit `order`, so the engine does not shuffle them), and
+//!   the call is bound to the surface that turned the mode on: its media
+//!   socket carries the audio, and the engine is told `answer` only then.
+//! - **The Manager is asked for briefs by an event, not a REST call.** The
+//!   start raises `inbox_item_brief_needed` for item 1 and item 2 (the next
+//!   one is briefed while the current one is discussed); item 2 becoming
+//!   current raises it for item 3. Each brief the Manager writes is read at
+//!   `GET /manager/inbox-items/{itemId}/brief`.
+//! - **No brief in time:** an item the Manager has not briefed opens from its
+//!   own summary and says so; it is never passed off as the Manager's brief.
+//!   With no Manager at all the mode still runs, every item on its summary.
+//! - **`DELETE /voice/inbox-mode` ends it at once**, as `user_requested`.
+//! - **Nothing waits:** turning the mode on is refused (409).
+//!
+//! # Mocks
+//!
+//! - **The call engine is scripted:** a WebSocket server in this test that
+//!   answers an inbox call as `PoC/voice-mode/conductor/call_server.py` does
+//!   (`warming` after `prepare`; `item` 1 after `answer`; `ended`, `done`
+//!   after `hangup`) and records every frame the hub sends. The real engine
+//!   needs a GPU talker, the STT and the thinking assistant. One liberty: the
+//!   engine moves to item 2 when the surface sends it audio, standing in for
+//!   the user saying "next", which the real engine decides from speech.
+//! - **The Manager LLM is `ScriptedManagerLlm`,** the decision framework's
+//!   replayable double, as in `evaluation_scheduler_rest.rs`: a live provider
+//!   is not deterministic. It records each prompt, so the test reads which
+//!   item each brief was asked for.
+//!
+//! Everything else is real: the server over real HTTP and WebSockets, the
+//! session store on SQLite, the inbox's own ranking.
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
+use ah_rest_api_contract::SessionEvent;
+use ah_rest_server::ServerConfig;
+use ah_rest_server::config::{AcpConfig, DeploymentMode, VoiceCallServerConfig};
+use ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup;
+use ah_rest_server::models::SessionStore as _;
+use ah_rest_server::test_harness::rest_harness::RestHarness;
+use ah_rest_server::test_harness::test_controller::TestTaskController;
+use futures::{SinkExt as _, StreamExt as _};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
+
+/// What the scripted Manager writes for every brief it is asked for.
+const MANAGER_BRIEF: &str =
+    "# Call brief\n\n## In plain words\n\nThe Manager's own brief of this item.\n";
+/// The opening an item without the Manager's brief starts with
+/// (`specs/Voice-Channel.md` § The Inbox Voice Mode, Briefs).
+const NOT_BRIEFED: &str = "The Manager hasn't briefed this one yet; here is what the item says.";
+
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-rest-server-voice-inbox-mode");
+        std::fs::create_dir_all(&dir).expect("log dir");
+        let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+        let file = std::fs::File::create(&path).expect("log file");
+        Self { path, file }
+    }
+
+    fn line(&mut self, message: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", message.as_ref());
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            eprintln!("test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+/// What the scripted engine received, in order, over every connection.
+#[derive(Debug, Clone, PartialEq)]
+enum Received {
+    /// The upgrade's path.
+    Connected(String),
+    Text(Value),
+    Binary(usize),
+}
+
+#[derive(Clone, Default)]
+struct EngineLog(Arc<Mutex<Vec<Received>>>);
+
+impl EngineLog {
+    fn push(&self, item: Received) {
+        self.0.lock().expect("log").push(item);
+    }
+
+    fn all(&self) -> Vec<Received> {
+        self.0.lock().expect("log").clone()
+    }
+
+    fn of_type(&self, kind: &str) -> Vec<Value> {
+        self.all()
+            .into_iter()
+            .filter_map(|item| match item {
+                Received::Text(value) if value["type"] == kind => Some(value),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn wait_for_type(&self, kind: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(value) = self.of_type(kind).into_iter().next() {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the engine got `{kind}` in time; it got {:?}", self.all()))
+    }
+}
+
+/// The scripted engine (module docs).
+async fn scripted_engine() -> (SocketAddr, EngineLog) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind engine");
+    let addr = listener.local_addr().expect("engine addr");
+    let log = EngineLog::default();
+    let accept_log = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let log = accept_log.clone();
+            tokio::spawn(async move {
+                let path = Arc::new(Mutex::new(String::new()));
+                let seen = Arc::clone(&path);
+                use tokio_tungstenite::tungstenite::handshake::server::{
+                    ErrorResponse, Request, Response,
+                };
+                // tungstenite's `Callback` signature, whose error is the HTTP
+                // response it would send; it cannot be boxed here.
+                #[allow(clippy::result_large_err)]
+                let callback = move |request: &Request,
+                                     response: Response|
+                      -> Result<Response, ErrorResponse> {
+                    *seen.lock().expect("path") = request.uri().path().to_string();
+                    Ok(response)
+                };
+                let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(stream, callback).await
+                else {
+                    return;
+                };
+                log.push(Received::Connected(path.lock().expect("path").clone()));
+                let mut items = 0usize;
+                let mut current = 0usize;
+                while let Some(Ok(message)) = socket.next().await {
+                    let reply: Vec<Value> = match message {
+                        Message::Text(text) => {
+                            let value: Value =
+                                serde_json::from_str(&text).expect("JSON from the hub");
+                            log.push(Received::Text(value.clone()));
+                            match value["type"].as_str() {
+                                Some("prepare") => {
+                                    items = value["items"].as_array().map_or(0, Vec::len);
+                                    vec![
+                                        json!({ "type": "warming", "state": "ready", "opening": "ready", "talker": "cascade" }),
+                                    ]
+                                }
+                                Some("answer") => {
+                                    current = 1;
+                                    vec![
+                                        json!({ "type": "state", "state": "connected" }),
+                                        json!({ "type": "item", "n": 1, "of": items, "title": "first" }),
+                                    ]
+                                }
+                                Some("hangup") => vec![
+                                    json!({ "type": "ended", "reason": value["reason"] }),
+                                    json!({ "type": "done" }),
+                                ],
+                                _ => vec![],
+                            }
+                        }
+                        Message::Binary(pcm) => {
+                            log.push(Received::Binary(pcm.len()));
+                            // The user said "next" (module docs, the one liberty).
+                            if current >= 1 && current < items {
+                                current += 1;
+                                vec![
+                                    json!({ "type": "item_done", "reason": "user_next", "decisions": [] }),
+                                    json!({ "type": "item", "n": current, "of": items, "title": "next" }),
+                                ]
+                            } else {
+                                vec![]
+                            }
+                        }
+                        Message::Close(_) => break,
+                        _ => vec![],
+                    };
+                    let done = reply.iter().any(|v| v["type"] == "done");
+                    for value in reply {
+                        if socket.send(Message::Text(value.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    if done {
+                        let _ = socket.close(None).await;
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (addr, log)
+}
+
+struct Hub {
+    harness: RestHarness,
+    client: reqwest::Client,
+}
+
+impl Hub {
+    /// A hub on the scripted engine at `engine`, whose Manager is `manager`
+    /// (none: no Manager is configured).
+    async fn start(engine: SocketAddr, manager: Option<Arc<ScriptedManagerLlm>>) -> Self {
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+            deployment_mode: DeploymentMode::SingleUser,
+            acp: AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+                ..AcpConfig::default()
+            },
+            voice_call: VoiceCallServerConfig::with_ring_timeout(Duration::from_secs(45))
+                .with_engine_url(format!("ws://{engine}/engine")),
+            ..ServerConfig::default()
+        };
+        if let Some(manager) = manager {
+            config.manager_evaluation.install(ManagerEvaluationSetup::new(manager));
+        }
+        let harness =
+            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        Self {
+            harness,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/api/v1{path}", self.harness.rest_url)
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> (StatusCode, Value) {
+        let response = request.send().await.expect("request");
+        let status = response.status();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    /// A session whose agent ended its turn and parked for the user: one
+    /// waiting inbox item.
+    async fn waiting_item(&self, prompt: &str) {
+        let mut request = RestHarness::sample_task_request();
+        request.prompt = prompt.to_string();
+        let session_id = self
+            .harness
+            .session_store
+            .create_session(&request)
+            .await
+            .expect("create session")
+            .into_iter()
+            .next()
+            .expect("one session");
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).expect("positive time");
+        self.harness
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::session_awaiting_input("claude-stop-hook", now),
+            )
+            .await
+            .expect("park the session");
+    }
+
+    /// The waiting items' ids, in the inbox's order.
+    async fn inbox_ids(&self) -> Vec<String> {
+        self.harness.cache_warmth.settled().await;
+        let (status, inbox) = self.send(self.client.get(self.url("/inbox"))).await;
+        assert_eq!(status, StatusCode::OK, "{inbox}");
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+
+    async fn start_mode(&self, surface: &str) -> (StatusCode, Value) {
+        self.send(
+            self.client.post(self.url("/voice/inbox-mode")).json(&json!({
+                "surface": { "id": surface, "label": "Firefox on Linux" }
+            })),
+        )
+        .await
+    }
+
+    async fn brief(&self, item: &str) -> (StatusCode, Value) {
+        self.send(self.client.get(self.url(&format!("/manager/inbox-items/{item}/brief"))))
+            .await
+    }
+
+    /// The brief of `item`, once the Manager has written it.
+    async fn written_brief(&self, item: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, body) = self.brief(item).await;
+                if status == StatusCode::OK {
+                    return body;
+                }
+                assert_eq!(status, StatusCode::NOT_FOUND, "no brief yet: {body}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the Manager briefed `{item}` in time"))
+    }
+
+    /// The media socket of `call` on `surface`.
+    async fn media(
+        &self,
+        call: &str,
+        surface: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        let url = self
+            .url(&format!("/voice/calls/{call}/media?surface={surface}"))
+            .replacen("http://", "ws://", 1);
+        tokio_tungstenite::connect_async(url).await.expect("the surface connects").0
+    }
+}
+
+/// The items `manager` was asked to brief, by the item ids its prompts name,
+/// sorted: the events for items 1 and 2 are raised together and handled
+/// concurrently, so the order they reach the Manager is not specified.
+fn briefed(manager: &ScriptedManagerLlm, ids: &[String]) -> Vec<String> {
+    let mut asked: Vec<String> = manager
+        .recorded_prompts()
+        .into_iter()
+        .filter(|(situation, _)| *situation == ManagerSituation::InboxItemBrief)
+        .filter_map(|(_, prompt)| ids.iter().find(|id| prompt.contains(id.as_str())).cloned())
+        .collect();
+    asked.sort();
+    asked
+}
+
+fn sorted(ids: &[String]) -> Vec<String> {
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids
+}
+
+async fn eventually(what: &str, test: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !test() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} in time"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_inbox_mode_opens_one_call_and_asks_the_manager_for_briefs_by_event() {
+    let mut log = TestLog::new("opens-one-call");
+    let (engine_addr, engine) = scripted_engine().await;
+    let manager =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::InboxItemBrief, MANAGER_BRIEF));
+    let hub = Hub::start(engine_addr, Some(manager.clone())).await;
+    for prompt in [
+        "Fix the flaky upload test",
+        "Rename the config key",
+        "Bump the toolchain",
+    ] {
+        hub.waiting_item(prompt).await;
+    }
+    let ids = hub.inbox_ids().await;
+    log.line(format!("inbox: {ids:?}"));
+    assert_eq!(ids.len(), 3, "three items wait");
+
+    let (status, body) = hub.start_mode("laptop").await;
+    log.line(format!("start: {status} {body}"));
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let call = body["callId"].as_str().expect("callId").to_string();
+
+    // One call, prepared as an inbox call over the items in the inbox's order.
+    let prepare = engine.wait_for_type("prepare").await;
+    log.line(format!("prepare: {prepare}"));
+    assert_eq!(
+        engine.all()[0],
+        Received::Connected(format!("/engine/calls/{call}"))
+    );
+    assert_eq!(prepare["kind"], "inbox");
+    let items = prepare["items"].as_array().expect("items");
+    let prepared: Vec<&str> = items.iter().map(|item| item["id"].as_str().expect("id")).collect();
+    assert_eq!(prepared, ids.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(
+        prepare["order"],
+        json!([0, 1, 2]),
+        "the engine keeps the inbox's order"
+    );
+    // No brief was written before the start: every item opens from its own
+    // summary, and says so.
+    for item in items {
+        assert_eq!(item["brief_source"], "item_summary", "{item}");
+        let summary = item["summary"].as_str().expect("summary");
+        assert!(summary.starts_with(NOT_BRIEFED), "{summary}");
+        assert!(
+            !item["brief"].as_str().expect("brief").contains(MANAGER_BRIEF),
+            "{item}"
+        );
+    }
+
+    // The Manager was asked by event for item 1 and item 2, not item 3.
+    for id in &ids[..2] {
+        let brief = hub.written_brief(id).await;
+        log.line(format!("brief of {id}: {brief}"));
+        assert_eq!(brief["itemId"], id.as_str());
+        assert_eq!(brief["brief"], MANAGER_BRIEF);
+        assert!(brief["itemRevision"].is_string(), "{brief}");
+        assert!(brief["writtenAt"].is_string(), "{brief}");
+    }
+    assert_eq!(briefed(&manager, &ids), sorted(&ids[..2]));
+    let (status, _) = hub.brief(&ids[2]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "item 3 is not briefed yet");
+    let prompts = manager.recorded_prompts();
+    let prompt = &prompts
+        .iter()
+        .find(|(situation, prompt)| {
+            *situation == ManagerSituation::InboxItemBrief && prompt.contains(ids[0].as_str())
+        })
+        .expect("item 1's brief was asked for")
+        .1;
+    assert!(
+        prompt.contains("Item 1 of 3"),
+        "the event names the item's place: {prompt}"
+    );
+    assert!(
+        prompt.contains("In plain words"),
+        "the brief's template: {prompt}"
+    );
+
+    // The engine is told `answer` only when the surface's audio attaches.
+    assert!(
+        engine.of_type("answer").is_empty(),
+        "nothing is captured before the media"
+    );
+    let mut media = hub.media(&call, "laptop").await;
+    engine.wait_for_type("answer").await;
+
+    // Item 2 becomes current: the Manager is asked for item 3.
+    media.send(Message::Binary(vec![0; 640])).await.expect("audio");
+    eventually("item 3 is briefed", || briefed(&manager, &ids).len() == 3).await;
+    assert_eq!(briefed(&manager, &ids), sorted(&ids));
+    hub.written_brief(&ids[2]).await;
+    log.line(format!("engine: {:?}", engine.all()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_an_item_briefed_before_the_start_opens_with_the_managers_brief() {
+    let mut log = TestLog::new("briefed-before");
+    let (engine_addr, engine) = scripted_engine().await;
+    let manager =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::InboxItemBrief, MANAGER_BRIEF));
+    let hub = Hub::start(engine_addr, Some(manager.clone())).await;
+    hub.waiting_item("Fix the flaky upload test").await;
+    hub.waiting_item("Rename the config key").await;
+    let ids = hub.inbox_ids().await;
+
+    // A first run of the mode briefs items 1 and 2; it is ended at once.
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    hub.written_brief(&ids[0]).await;
+    hub.written_brief(&ids[1]).await;
+    let (status, body) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    eventually("the first call is hung up", || {
+        !engine.of_type("hangup").is_empty()
+    })
+    .await;
+
+    // The second run opens each item with the Manager's brief.
+    let (status, body) = hub.start_mode("laptop").await;
+    log.line(format!("second start: {status} {body}"));
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    eventually("the second call is prepared", || {
+        engine.of_type("prepare").len() == 2
+    })
+    .await;
+    let prepare = engine.of_type("prepare").remove(1);
+    log.line(format!("prepare: {prepare}"));
+    for item in prepare["items"].as_array().expect("items") {
+        assert_eq!(item["brief_source"], "manager", "{item}");
+        assert_eq!(item["brief"], MANAGER_BRIEF);
+        assert!(
+            !item["summary"].as_str().unwrap_or("").starts_with(NOT_BRIEFED),
+            "{item}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_delete_ends_the_inbox_mode_at_once() {
+    let mut log = TestLog::new("delete-ends");
+    let (engine_addr, engine) = scripted_engine().await;
+    let hub = Hub::start(engine_addr, None).await;
+    hub.waiting_item("Fix the flaky upload test").await;
+    hub.waiting_item("Rename the config key").await;
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let call = body["callId"].as_str().expect("callId").to_string();
+    let _media = hub.media(&call, "laptop").await;
+    engine.wait_for_type("answer").await;
+
+    // A second start while the mode is on is refused: one inbox call at a time.
+    let (status, body) = hub.start_mode("phone").await;
+    log.line(format!("second start: {status} {body}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["callId"], call.as_str());
+
+    let (status, body) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+    log.line(format!("delete: {status} {body}"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["callId"], call.as_str());
+    let hangup = engine.wait_for_type("hangup").await;
+    assert_eq!(hangup["reason"], "user_requested");
+
+    // The mode is off once the call has ended: deleting again finds nothing
+    // to end.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, _) = hub.send(hub.client.delete(hub.url("/voice/inbox-mode"))).await;
+            if status == StatusCode::NOT_FOUND {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the mode is off after its call ended");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_with_no_manager_every_item_opens_from_its_summary() {
+    let (engine_addr, engine) = scripted_engine().await;
+    let hub = Hub::start(engine_addr, None).await;
+    hub.waiting_item("Fix the flaky upload test").await;
+    let ids = hub.inbox_ids().await;
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let prepare = engine.wait_for_type("prepare").await;
+    let item = &prepare["items"][0];
+    assert_eq!(item["brief_source"], "item_summary", "{item}");
+    assert!(item["summary"].as_str().expect("summary").starts_with(NOT_BRIEFED));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (status, _) = hub.brief(&ids[0]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no Manager wrote a brief");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vcp_1f_turning_the_mode_on_when_nothing_waits_is_refused() {
+    let (engine_addr, engine) = scripted_engine().await;
+    let hub = Hub::start(engine_addr, None).await;
+    let (status, body) = hub.start_mode("laptop").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "nothing waits in the inbox");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(engine.all().is_empty(), "no call was opened on the engine");
+    let (status, body) = hub.start_mode("").await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a surface is named: {body}"
+    );
+}
