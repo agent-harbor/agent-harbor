@@ -38,6 +38,11 @@ covers four orthogonal concerns:
 > bindings within those SDKs — they are part of the SDK delivery, not a
 > thing called "the SDK" on their own.
 
+How an agent writes a question that saves the operator's time (the story,
+the evidence, rich media, the lightest form, asking asynchronously) is the
+guide [ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md);
+this spec defines what it relies on.
+
 The REST endpoints that back this design live in
 [REST-Service/API.md §Feedback](REST-Service/API.md#feedback). The execution
 narrative — where in the long-horizon loop feedback fits — lives in
@@ -765,17 +770,17 @@ contract), and the content directory's manifest `request.json` carries the same 
 as `referenced_files`, so a client that reads the directory alone (a terminal client,
 the fleet's file-based question tooling) needs no server call. Each entry:
 
-| Field       | Meaning                                                                                   |
-| ----------- | ----------------------------------------------------------------------------------------- |
-| `id`        | the entry's id within the request (`f1`, `f2`, …)                                         |
-| `label`     | the name to show: the workspace-relative path, or the path as cited                       |
+| Field       | Meaning                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `id`        | the entry's id within the request (`f1`, `f2`, …)                                                                |
+| `label`     | the name to show: the workspace-relative path, or the path as cited                                              |
 | `origin`    | where the snapshot was taken: `<host>:<path>`, `<host>:<repo>@<rev>:<path>`, or `<host>:<repo>@<rev>` for a diff |
-| `rev`       | the revision, for a file read at a commit or a diff (optional)                           |
-| `lines`     | `[start, end]`, the cited lines (optional; one line is `[n, n]`)                         |
-| `kind`      | `file` or `diff`                                                                          |
-| `src`       | the snapshot, `files/<slug>`, relative to the content directory                           |
-| `size`      | the size of the original in bytes                                                         |
-| `truncated` | `true` when the snapshot holds only the first part of a larger file (optional)            |
+| `rev`       | the revision, for a file read at a commit or a diff (optional)                                                   |
+| `lines`     | `[start, end]`, the cited lines (optional; one line is `[n, n]`)                                                 |
+| `kind`      | `file` or `diff`                                                                                                 |
+| `src`       | the snapshot, `files/<slug>`, relative to the content directory                                                  |
+| `size`      | the size of the original in bytes                                                                                |
+| `truncated` | `true` when the snapshot holds only the first part of a larger file (optional)                                   |
 
 A file cited several times is snapshotted once; each distinct line range is its own
 entry pointing at the same `src`. A snapshot is the file as it was when the request
@@ -1131,8 +1136,9 @@ request), it does not author the content itself:
 
 1. It **forks** itself into a sub-agent. The fork inherits the session's
    context, so it knows what is being asked and why.
-2. The fork receives the kit's reference (`feedback-kit.md`) and the
-   templates.
+2. The fork receives the kit's reference (`feedback-kit.md`), the
+   templates and the authoring guide
+   ([ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
 3. The fork writes the content directory, checks it, and creates the request.
    It targets the portable subset
    ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
@@ -1718,6 +1724,22 @@ it as a timeline.
 A request's speculative exploration (see "Speculative exploration") is part of
 the database row and is returned with the request, so it outlives the sessions
 it names.
+
+## Asynchronous questions from the LLM proxy
+
+With [`active-proxy.rewrite-sync-questions`](Active-Proxy.md#asynchronous-question-rewrite)
+on (AP-AREQ1), the LLM proxy rewrites an agent's blocking question tool call
+into a shell call of `<target-cmd> --tool <name>`, with the raw JSON arguments
+in `--payload-file <path> --unlink` (a `0600` file the target reads and
+removes) or on stdin (a here-document). ☐ Proposed, not built: `ah feedback
+create --from-tool` is the native target. It reads the payload, maps the tool's question shape
+(`AskUserQuestion` `questions[]` with `options[]`, `request_user_input`,
+`ask_question`) onto a `question` or `options` request of the session it runs
+in (`AH_SESSION_ID`), packages referenced files as any request does
+(AFB-AREQ1, AFB-AREQ2), and prints the request id, its status and the
+`ah feedback show --task <tid> <fid> --with-request` command to stdout. It
+exits 0 once the request is created. The fleet adapter
+`fleet-ask submit-from-tool` has the same argument and output contract.
 
 ## Cross-references
 

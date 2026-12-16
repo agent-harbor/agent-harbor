@@ -6,14 +6,16 @@ last_updated: 2026-12-16
 
 # Workspace Cloud-Fit Monitor
 
-<!-- cspell:words zstd jsonl ahcf CENV -->
+<!-- cspell:words zstd jsonl ahcf CENV webkitgtk devset -->
 
 > **Status:** ◐ In progress: the plugin, its CLI and the two host
 > capabilities are implemented (CFM-M1 to CFM-M4, 2026-12-16); passive
 > producers (CFM-M5), the TUI PTY and WebUI end-to-end tests (CFM-M6) and the
-> `ah cloud fit` gate's use of the same records (CFM-M7) are planned.
+> `ah cloud fit` gate's use of the same records (CFM-M7) are planned. The
+> develop-set overlap view (CFM-AREQ4, CFM-M8) is implemented.
 > CFM-AREQ1 to CFM-AREQ3 restate the operator's
-> decisions of 2026-12-15 (relayed by agy-cloud-mgr). The two Plugin
+> decisions of 2026-12-15 (relayed by agy-cloud-mgr); CFM-AREQ4 restates the
+> operator's decision of 2026-12-16 (relayed by agy-cloud-mgr). The two Plugin
 > Framework capabilities this plugin needs are approved by the operator on
 > 2026-12-16 ([Plugin-Framework.md](Plugin-Framework.md) PF-AREQ6 and
 > PF-AREQ7). **Milestones:**
@@ -104,6 +106,34 @@ the panel does not ask for it. A repository whose measured commit is more
 commits behind its branch tip than the configured limit turns `stale`, and the
 panel then shows the CLI command that measures it again.
 
+<a id="cfm-areq4"></a>
+
+### CFM-AREQ4: What adding siblings to the develop set costs, from the expanded row
+
+Operator decision of 2026-12-16, relayed by agy-cloud-mgr (question
+q-20261216T115144-b8fba2, ledger row R80). The operator, verbatim: "I think
+the sources without the dev shells are not useful. I wonder if we can come
+up with some clever way to visualize the overlap between dependencies, so
+when I expand the details of a particular repo, I can get a reasonable
+understanding how much the bundle size will increase if I add some
+dependencies to the develop set (sources and dev shells available)".
+
+- A repository's expanded row lists its sibling dependencies. Checking one
+  adds it to the repository's develop set: its sources and its dev shell
+  together, never its sources alone.
+- Each sibling shows how much of its dev shell the develop set already
+  holds, and how much it would add given the siblings checked now. Every
+  store path is counted once, however many siblings hold it.
+- The develop set's total, and the selected tier's verdict with it, follow
+  each check.
+
+_Why:_ the cost of working on a repository together with the siblings it
+develops against is the union of their dev shells, which no per-repository
+figure shows. _Observed:_ a repository whose two sibling dependencies share
+a 1.5 GiB toolchain grows by the toolchain once when both are checked, and
+the verdict on an 8 GiB tier turns from `fits` to `does-not-fit` as the
+second one is checked.
+
 ## Concepts
 
 - **Measurement record**: one observation of one repository at one commit. It
@@ -122,6 +152,12 @@ panel then shows the CLI command that measures it again.
   for example "Claude Code Web: 4 vCPU, 16 GiB, 30 GiB".
 - **Verdict**: how a repository's needs compare with a tier's envelope.
 - **Freshness**: whether a repository's figures still describe its branch tip.
+- **Develop set**: a repository together with the sibling repositories
+  developed against it, each present as sources and as its dev shell. In
+  Reprobuild terms, the siblings `repro develop` routes into the
+  repository's build.
+- **Dev shell closure**: every Nix store path the repository's development
+  shell needs, each with its NAR size.
 
 ## Design
 
@@ -153,10 +189,11 @@ spool persist on disk.
 
 ### Record format
 
-Serves: CFM-AREQ1, CFM-AREQ3.
+Serves: CFM-AREQ1, CFM-AREQ3, CFM-AREQ4.
 
-A spool file holds JSON Lines, one object per line, in one of three formats.
-The format is recognised per line, or per file for the baseline format:
+A spool file holds JSON Lines, one object per line, in one of four formats.
+The format is recognised per line, or per file for the baseline and closures
+documents:
 
 1. **Measurement record** `ah.cloud-fit.measurement.v1`, the native format:
 
@@ -220,6 +257,44 @@ The format is recognised per line, or per file for the baseline format:
    `scope`. The three largest `breakdown.by_category_bytes` become the
    bottlenecks. A repository whose tests did not run to a verdict gets
    `testsRan: false`.
+
+4. **Closures document** `ah.cloud-fit.closures.v1`, a whole JSON
+   document holding the dev shell closures of one or more repositories
+   ([Develop set and dependency overlap](#develop-set-and-dependency-overlap)).
+   The store paths are listed once and each repository refers to them by
+   index, so a workspace export does not repeat a shared toolchain per
+   repository:
+
+   ```jsonc
+   {
+     "schema": "ah.cloud-fit.closures.v1",
+     "measuredAt": "2026-12-16T12:00:00Z", // required, RFC 3339; one time per document
+     "tool": "…", // optional, free text, ignored
+     "storePaths": [
+       // `path`: /nix/store/<32-character hash>-<name>, or the base name alone;
+       // `bytes`: its NAR size (`narSize` of nix path-info --json, not the closure size)
+       { "path": "/nix/store/<hash>-glibc-2.40", "bytes": 104857600 },
+     ],
+     "repos": [
+       {
+         "repo": "example-service", // required, as in a measurement record
+         "scope": "main-workspace", // optional
+         "commit": "<7 to 64 hex digits>", // optional, informational
+         "sourceBytes": 209715200, // required: the size of the tracked sources
+         "directDeps": ["example-lib"], // optional, at most 64 repository names
+         "pathIds": [0], // required: indexes into storePaths, the dev shell's closure
+       },
+     ],
+   }
+   ```
+
+   A malformed `storePaths` entry, a repeated path, a missing or future
+   `measuredAt`, more than 500 000 paths or more than 5 000 repositories
+   reject the document. A malformed repository entry rejects that entry
+   alone. Closures do not go into the time series; the worker keeps the
+   newest closure per repository in `closures.jsonl` in its storage
+   directory, merged across documents, with the path table reduced to the
+   paths some repository refers to.
 
 ### Store
 
@@ -337,8 +412,9 @@ renderers, state reducer and styles follow the promotion monitor's
   selected-tier headers sort,
   and a second click reverses the order. A row's name expands it into a
   breakdown: each figure with its provenance, commit and time; the
-  bottlenecks; the regressions; and for a stale or unmeasured repository,
-  the CLI command that measures it.
+  bottlenecks; the regressions; for a stale or unmeasured repository, the
+  CLI command that measures it; and its develop set
+  ([Develop set and dependency overlap](#develop-set-and-dependency-overlap)).
 - **TUI** (`render-tui.mjs`, 16-colour SGR, control characters stripped,
   lines no wider than the box). The first line holds the title, the count,
   the tier and the refresh. The second holds the verdict counts for the
@@ -407,7 +483,8 @@ renderers, state reducer and styles follow the promotion monitor's
   out of range is held to the bounds and rounded; an emptied or
   non-numeric field is ignored while the viewer types.
 - **Interactions.** `data-ah-action` values are `tier:<id>|all`,
-  `verdict:<v>|all`, `fresh:<f>|all`, `sort:<key>` and `expand:<key>`. The
+  `verdict:<v>|all`, `fresh:<f>|all`, `sort:<key>`, `expand:<key>` and
+  `devset:<row key>|<sibling key>` (a sibling's checkbox). The
   input `search` filters rows by a substring of the name; the inputs
   `rent-hours` and `rent-vms` drive the rental calculator. All of them run in
   the worker, which pushes a new frame (the mini-LiveView loop).
@@ -423,6 +500,69 @@ renderers, state reducer and styles follow the promotion monitor's
   row. This keeps a frame within the host's per-frame budget (256 KiB in
   the live session host) whatever the workspace's size: a 400-repository
   workspace with a row expanded stays under it.
+
+### Develop set and dependency overlap
+
+Serves: CFM-AREQ4.
+
+The expanded row of a repository with a recorded closure holds a
+**Develop set & dependency overlap** section. Without a closure, the section
+says how to record one (`ah-cloud-fit closure`, [CLI](#cli)).
+
+- **Candidates.** The repository's `directDeps`. A name resolves to the
+  repository of that name in the same scope, else to the unscoped one. A
+  candidate with no closure is listed, disabled, as
+  `no dev shell closure recorded`.
+- **Selection.** Each candidate is a checkbox
+  (`data-ah-action="devset:<row key>|<sibling key>"`). Checking it adds the
+  sibling's sources and dev shell; there is no sources-only choice. The
+  selection is the viewer's, per repository, kept in the worker like the
+  other choices.
+- **Arithmetic.** Store paths are compared by their full base name
+  (`<hash>-<name>`). The develop set's dev shell bytes are the sum over the
+  union of the closures of the repository and its checked siblings, so a path
+  held by several siblings counts once. The sources are added per checked
+  sibling. For each candidate, against the develop set _without_ it:
+  - **shared** (green): its paths already in the set. They add 0 B.
+  - **pin drift** (amber): its paths not in the set whose package the set
+    holds at another hash. The package is the name with every
+    `-`-separated token that starts with a digit removed (`webkitgtk-2.44.1`
+    is `webkitgtk`, `openssl-3.0.13-dev` is `openssl-dev`). A name with no
+    such token (`source`, a hook) has no package, so it never counts as
+    pin drift.
+  - **new** (coral): its other paths.
+
+  The sibling's figure is pin drift + new + its sources: what checking it
+  adds, or, when it is checked, what unchecking it removes. Each figures
+  against the set as checked now, so two unchecked siblings that share a
+  toolchain each show it, and checking one makes it shared for the other.
+
+- **Display.** Each candidate's row shows its checkbox, a bar of its dev
+  shell split into the three parts, its figure as `+<size>`, the parts in
+  words, and the three heaviest paths it adds (pin-drift ones marked). Above
+  the list: the repository alone (sources + dev shell), the develop set's
+  total with what the siblings add (sources and dev shells), and how much of
+  the union is second pins of the same packages (for each package held at
+  more than one hash, every copy but the largest). Below the total: the
+  selected tier's verdict for the repository with this develop set, its disk
+  need of the tier's capacity and the space left or missing.
+- **Verdict.** The [fit rule](#fit-verdicts) applied to the repository's
+  figures with the develop set added: the added dev shell bytes to the Nix
+  half (`bundle.nixUnpacked`), the added sources to the sources half, and
+  everything added to `disk.steady` and `bundle.restorePeak` when those are
+  given. A repository with no bundle figure takes its own dev shell and
+  sources for the halves. The compressed halves stay as they are, because
+  the added paths' compressed size is not known, so a restore peak derived
+  from the parts is understated by it. The row's own verdict does not change:
+  the develop set is a what-if.
+- **TUI.** Once a sibling is checked for the expanded row (in the web
+  panel), the band adds one line under the rental summary, on its terms:
+  `dev set <repo> + <siblings>: <total> (+<added>) → <verdict>`, with the
+  count instead of the names when narrow.
+- **Size.** The frame carries only the computed figures, never the path
+  table: at most 64 candidates of a few hundred bytes each. A 400-repository
+  workspace with a row expanded and 64 siblings checked stays under the
+  frame budget.
 
 ### Inbox items
 
@@ -475,6 +615,8 @@ ah-cloud-fit measure  --checkout <dir> --build <cmd> [--test <cmd>]
 ah-cloud-fit import-baseline <baseline.json> [--resolve-urls]
 ah-cloud-fit ingest-metrics <file.jsonl | dir> [--provenance ci]
 ah-cloud-fit harvest-runquota --checkout <dir> --key <stats key> [--phase build|test] [--from <ndjson>|-]
+ah-cloud-fit closure  --checkout <dir> [--dep <sibling>]… [--installable <ref>] [--scope <s>]
+                      [--from <path-info.json>|-]
 ```
 
 - `--checkout` reads `repo` (the name of the checkout's top directory),
@@ -501,6 +643,19 @@ ah-cloud-fit harvest-runquota --checkout <dir> --key <stats key> [--phase build|
   the phase's memory peak, with provenance `passive-runquota`. A RunQuota
   exit status of 3 writes nothing. Exit 4 (instrument off or unreachable)
   fails, naming the status.
+- `closure` writes a closures document for one checkout. It builds the dev
+  shell into a temporary profile with
+  `nix develop <installable> --profile <tmp> --command true` (the
+  installable defaults to the checkout), whose closure is the shell's
+  inputs, then reads
+  `nix path-info --recursive --json` of the profile and takes each path's
+  `narSize`. `--from` reads that output from a file or standard input
+  instead. All three shapes Nix has printed are read: an array of objects
+  (before 2.19), an object keyed by path, and `--json-format 2`. The sources
+  size is the apparent size of the files Git tracks (`git ls-files`).
+  `--dep` names the direct sibling dependencies. A workspace-wide export can
+  instead write one document for every repository and drop it into the
+  spool.
 - The spool directory is `<state root>/tenants/<tenant>/plugins/cloud-fit-monitor/storage/incoming`
   ([Plugin storage](Plugin-Framework.md#plugin-storage)). The CLI resolves
   the state root exactly as the plugin host does, and takes `--tenant`
@@ -549,7 +704,8 @@ can read the same records and reuse that rule. The gate's tier table and its
 - Plugin: [`js-libs/plugin-host/plugins/cloud-fit-monitor/`](../js-libs/plugin-host/plugins/cloud-fit-monitor/):
   `records.mjs` (the formats), `store.mjs` (series and views),
   `freshness.mjs`, `fit.mjs` (the verdict rule), `pricing.mjs` (the rental
-  catalogue and estimate), `panel-state.mjs`,
+  catalogue and estimate), `overlap.mjs` (the closures document and the
+  develop-set arithmetic), `panel-state.mjs`,
   `render-web.mjs`, `render-tui.mjs`, `inbox-items.mjs`, `settings.mjs`,
   `spool.mjs` (the spool, shared with the CLI), `index.mjs` (the worker)
   and `cli.mjs` (`ah-cloud-fit`).
@@ -562,6 +718,9 @@ can read the same records and reuse that rule. The gate's tier table and its
   freshness, the verdicts at their boundaries, regressions.
 - `js-libs/plugin-host/tests/cloud-fit-render.test.ts`: the state, the
   web and TUI frames, the frame-size bound, the inbox items.
+- `js-libs/plugin-host/tests/cloud-fit-overlap.test.ts`: the closures
+  document, the set-union arithmetic, pin drift, the develop-set verdict,
+  the web section and TUI line, the frame size, the closures file.
 - `js-libs/plugin-host/tests/cloud-fit-live.test.ts`: the real `serve.ts`,
   from the spool to frames and inbox lines, and across a restart.
 - `js-libs/plugin-host/tests/cloud-fit-cli.test.ts`: the CLI against real
@@ -580,3 +739,7 @@ can read the same records and reuse that rule. The gate's tier table and its
 2. Should `fits-with-tuning` also apply when a known bundle lever (for
    example dropping a duplicated dev shell) would bring a `does-not-fit`
    repository within capacity? That needs the levers as data, from the bundle optimisation work.
+3. The develop set takes a repository's direct dependencies only. A
+   sibling's own dependencies are not offered when it is checked; listing
+   them needs the dependency graph in the closures document, or a second
+   level of candidates.

@@ -722,8 +722,9 @@ def verify(app: Path, ah_dir: Path, names: Names, team: str) -> None:
     # payload's hardened runtime, the profiles and one signing identity.
     if run(["bash", str(SCRIPTS / "verify-macos-signing.sh"), str(app)], check=False).returncode != 0:
         failures.append("scripts/verify-macos-signing.sh rejects the app")
-    # The bundled claude-code-acp runs from the signed app: Electron as Node.js
-    # loads the adapter, which runs the bundled Claude Code (K1 (a)).
+    # The bundled claude-code-acp runs from the signed app: the RunAsNode fuse
+    # is off, and the adapter runs on the node on PATH (until ah-node, AHE-M3)
+    # and runs the bundled Claude Code (specs/Packaging.md PKG-AREQ11).
     if run(["bash", str(SCRIPTS / "check-macos-claude-code-acp.sh"), str(app)], check=False).returncode != 0:
         failures.append("scripts/check-macos-claude-code-acp.sh rejects the app's claude-code-acp")
     with (app / "Contents/Info.plist").open("rb") as handle:

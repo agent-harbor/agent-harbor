@@ -735,7 +735,7 @@ executor's provisioning step — either via a long-lived SPIRE
 enrollment (Class 1, local workstation; Class 2 at the
 host-machine level) or via a per-VM first-boot bootstrap (Class 2,
 cloud VMs). A third class of executor — **managed agent sandboxes**
-such as Codex Cloud / ChatGPT Codex, Google Jules, GitHub Coding
+such as Codex Cloud / ChatGPT Codex, Antigravity Remote Agents, GitHub Coding
 Agent, Claude.ai Code's hosted sandbox, Cursor's hosted agents —
 does not give AH that control:
 
@@ -839,7 +839,7 @@ executor_unreachable` error contract.
 
 - **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
   substate)_. The third-executor-class track for Codex Cloud /
-  Jules / GitHub Coding Agent / Claude.ai Code / Cursor hosted
+  Antigravity / GitHub Coding Agent / Claude.ai Code / Cursor hosted
   sandboxes. Per-user attach-token mint and revocation REST
   endpoints; the `crates/ah-managed-sandbox/` runtime that ships
   the `ah agent inject-into-parent` command (with the `ptrace` →
@@ -1217,7 +1217,7 @@ Notes:
   - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
 
 - `agents` (required): Array of agent configurations for task execution. REST clients should use the client JSON shape:
-  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`)
   - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
   - `settings.model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
   - `count`: Number of instances to spawn (default: 1)
@@ -10512,6 +10512,19 @@ partId, approved }] }`: each listed part's approval becomes exactly its
   `approved` set (an empty set denies it); parts not listed keep theirs. The
   parts' recorded states are re-resolved in the same write, so the next use
   sees the change. Response: the grants, as `GET` returns them.
+
+- ☐ Setup ([Extensions.md → The setup plan and its operations](../Extensions.md#the-setup-plan-and-its-operations)). _Approved 2026-12-16 by ZK (VA-I4 setup plan and operations, with the failure rule)._
+  - `POST /api/v1/extensions/{name}/setup/plans` → the setup session submits its plan,
+    `{ "operations": [...] }`; `201 { planId, planHash, approvalRequestId }`, or `422` naming
+    the first operation a setup may not make.
+  - `POST /api/v1/extensions/{name}/setup/plans/{planId}/apply` → apply the next operation,
+    `{ "operation": {...} }`; `200` with its record. `409` until the plan is approved, and for
+    any operation other than the plan's next unapplied one. An operation that fails answers
+    `422` with the revert's result: the plan stops and the applied operations are reverted.
+  - `GET /api/v1/extensions/{name}/setup` → the current plan, its decision and each
+    operation's record.
+  - Removing or disabling the Extension reverts the records; its response lists the operations
+    left because their target changed since.
 
 - `POST /api/v1/extensions/{name}/grants/revoke` → revoke one grant.
   Organization owner or operator only. Body `{ partType, partId, access }`:

@@ -202,7 +202,7 @@ impl Host {
         )
         .await
         .unwrap();
-        let interrupted = ah_server::session_adoption::interrupt_persisted_running_sessions(
+        let pass = ah_server::session_adoption::interrupt_persisted_running_sessions_at_start(
             self.db.pool(),
             &tenant,
             Some(&self.recordings),
@@ -222,7 +222,8 @@ impl Host {
         // The start marks its row pass's interruptions in the recordings
         // before it accepts a recorder, as the daemon does at its commit
         // point (`crates/ah-cli/src/daemon/runtime.rs`).
-        aggregator.mark_sessions_interrupted_by_startup(&interrupted).await;
+        aggregator.mark_sessions_interrupted_by_startup(&pass.interrupted).await;
+        aggregator.defer_startup_judgement(&pass.deferred);
         aggregator.spawn_startup_stale_recording_reconciliation();
         self.serve(aggregator)
     }
