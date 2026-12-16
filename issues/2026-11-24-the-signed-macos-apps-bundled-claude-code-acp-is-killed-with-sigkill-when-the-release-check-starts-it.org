@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open; cause found (the RunAsNode Electron fuse is disabled); awaiting an operator decision
+  :status: decided (operator, 2026-12-16): the fuse stays off; until ah-node (AHE-M3) the launcher runs the adapter on the node on PATH and the check requires RunAsNode off (branch macos-node-on-path); closes when a release dry run passes the step
   :recorded: 2026-11-24
   :observed_in: release dry run 45320467851, job "Build macOS app" on m3-agent-harbor-001, agents @ b83510f108c; first CI run to execute the check (it landed in 9a513d39e26 on 2026-11-23 21:44, after the previous run's commit)
   :area: scripts/check-macos-claude-code-acp.sh, .github/workflows/release.yml (build-macos, "Check bundled claude-code-acp (app)"), the app's signing and entitlements
@@ -135,3 +135,14 @@
   starts, an app whose fuse is enabled must pass, a killed command must report
   =SIGKILL= and its child processes, and the 300 s bound must stay at least
   twice the slowest measured first launch (46 s).
+
+* Decision (2026-12-16)
+
+  The "Decision needed" above is settled. The RunAsNode fuse stays off
+  (Sensitive-Data-Sources owner, 2026-11-25), Agent Harbor's own =ah-node= is
+  the target (operator, 2026-12-06, AHE-M3), and until it ships the launcher
+  runs the adapter on the =node= on =PATH= (operator, 2026-12-16;
+  specs/Packaging.md PKG-AREQ11 as amended). =scripts/check-macos-claude-code-acp.sh=
+  now fails when the fuse is not disabled in every slice, instead of when it
+  is disabled. Release dry run 49732715414 failed this step for the cause
+  above; branch =macos-node-on-path= is the fix.
