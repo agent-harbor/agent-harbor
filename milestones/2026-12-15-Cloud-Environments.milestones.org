@@ -134,16 +134,26 @@
    :END:
 
 *** Deliverables
-    - [ ] `.agents/cloud-environments.toml` parser with CPAF families (CENV-D5).
-    - [ ] A renderer per service; `ah cloud env render`.
+    - [X] `.agents/cloud-environments.toml` parser with CPAF families (CENV-D5).
+      2026-12-16: =crates/ah-cloud-sessions= =declaration= (keys, defaults and refusals in Cloud-Environments.md § The declaration) and =access= (the CPAF access fragment: shipped =github-release= with the long-lived App-key mint or a token, or the workspace's own =command=).
+    - [X] A renderer per service; `ah cloud env render`.
+      2026-12-16: =ah_cloud_sessions::render= (Claude Code, Codex, Cursor, Copilot, Antigravity; § Rendered artifacts per service), the rendered digest in =render.json=, and =ah cloud env render <env> --service <s> [--out DIR] [--file PATH]= (=crates/ah-cli/src/cloud/env.rs=; =invalid_declaration= exits 2).
 
 *** Verification
     - test_name: render_golden_per_service
+      file: crates/ah-cloud-sessions/tests/render_golden.rs (render_golden_per_service, render_changed_value_changes_only_its_artifacts); crates/ah-cli/tests/cloud_env.rs (cloud_env_render_writes_the_golden_tree_for_every_service)
       description: one declaration renders to checked-in golden artifacts for each of the five services; a changed declaration value changes only the artifacts that carry it.
-      status: pending
+      status: passing
+      vacuity_guard: every service's golden tree must hold render.json and at least one artifact; each change case names the exact set of artifacts that must change, so a renderer that ignores the value fails as surely as one that leaks it.
+      negative_control: renaming the Claude environment leaves the other four services' artifacts and digests unchanged.
+      falsifying_mutation: rendering Cursor's on-start commands into .cursor/ah-setup.sh as well (setup_script(…, true)) failed render_changed_value_changes_only_its_artifacts and render_golden_per_service (run 2026-12-16); adding Codex's package_managers preset without regenerating the golden failed render_golden_per_service.
     - test_name: render_refuses_a_secret_value
+      file: crates/ah-cloud-sessions/tests/render_golden.rs (render_refuses_a_secret_value); crates/ah-cli/tests/cloud_env.rs (cloud_env_render_refuses_a_secret_value_naming_the_key)
       description: a declaration holding a value under a secret name is refused naming the key.
-      status: pending
+      status: passing
+      vacuity_guard: five refusal shapes (declared name, secrets table, credential-named key, GitHub token, PEM block) each assert the exact dotted key, and that the message never repeats the value.
+      negative_control: the unmodified fixture, which names ARTIFACT_READER, is accepted.
+      falsifying_mutation: disabling the declared-name check failed render_refuses_a_secret_value: the first case was refused only as an unknown field of environment.reprobuild, not as a secret value naming its key (run 2026-12-16).
 
 ** CENV-M4: A service-neutral core (`ah-cloud-sessions`)
    :PROPERTIES:

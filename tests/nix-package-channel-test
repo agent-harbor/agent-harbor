@@ -227,6 +227,9 @@ expect_dev() {
   log "${attr}: ah --version: ${version}"
   [[ "$version" == *"channel dev, checkout ${expected_checkout}"* ]] ||
     fail "${attr} must report 'channel dev, checkout ${expected_checkout}', got: ${version}"
+  # A dev build's version is X.Y.Z-dev (specs/Versioning-Strategy.md § Build Identification).
+  [[ "${version%% (*}" == *"-dev"* ]] ||
+    fail "${attr}: a dev-channel build reports X.Y.Z-dev, got: ${version}"
 }
 
 expect_release() {
@@ -238,6 +241,10 @@ expect_release() {
     fail "${attr} must report 'channel release', got: ${version}"
   [[ "$version" != *"checkout"* ]] ||
     fail "${attr}: a release-channel build carries no checkout id, got: ${version}"
+  # A release-channel build reports the plain version (specs/Versioning-Strategy.md
+  # § Build Identification): no -dev, whatever git metadata it was given.
+  [[ "${version%% (*}" != *"-dev"* ]] ||
+    fail "${attr}: a release-channel build reports the plain version, got: ${version}"
   printf '%s\n' "$out"
 }
 

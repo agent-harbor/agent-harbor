@@ -221,6 +221,10 @@ msgstr ""
 msgid "one long call"
 msgstr ""
 
+#: webui/app/src/lib/voice/calls/inbox-mode.ts:99
+msgid "Inbox by voice"
+msgstr ""
+
 #: webui/app/src/components/llm-traffic/ChatBlocks.tsx:466
 msgid "The bodies were not recorded (metadata-only capture)."
 msgstr ""

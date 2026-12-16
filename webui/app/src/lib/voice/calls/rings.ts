@@ -19,6 +19,7 @@
 import { batch, createSignal, type Accessor } from 'solid-js';
 
 import type {
+  VoiceInboxModeStart,
   VoiceRing,
   VoiceRingEvent,
   VoiceRingKind,
@@ -62,6 +63,11 @@ export interface CallsServices {
   respond(ring: Ring, response: RingResponse, laterUntil?: string): Promise<RespondResult>;
   /** Asks for the microphone, from the user's action. */
   requestMicrophone(): Promise<MicrophoneResult>;
+  /** Turns the inbox voice mode on for `surface` (WCALL-AREQ6); absent, the
+   * toggle is not offered. */
+  startInboxMode?(surface: Surface): Promise<VoiceInboxModeStart>;
+  /** Turns it off: the ended call's id, or `undefined` when it was off. */
+  stopInboxMode?(): Promise<string | undefined>;
   /** Waits `ms`; stand-ins and tests make it instant. */
   wait(ms: number): Promise<void>;
 }
@@ -89,6 +95,8 @@ export interface AnsweredCall {
   releaseMicrophone: () => void;
   /** Its stream, which the call captures from, so it is opened once. */
   microphone?: MediaStream;
+  /** The inbox voice mode's call ("Inbox by voice", WCALL-AREQ6), which never rang. */
+  inbox?: true;
 }
 
 /** Whether a shown ring still rings: no notice, or one that leaves it ringing

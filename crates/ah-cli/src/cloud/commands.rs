@@ -151,6 +151,14 @@ pub enum CloudCommands {
         #[command(subcommand)]
         command: super::codex::CodexCommands,
     },
+    /// Cloud environments declared in `.agents/cloud-environments.toml`:
+    /// `render` (one service's artifacts, nothing written remote)
+    ///
+    /// `specs/Cloud-Environments.md` § Commands is the reference.
+    Env {
+        #[command(subcommand)]
+        command: super::env::EnvCommands,
+    },
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -326,7 +334,7 @@ impl CloudCommandFailed {
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
-            "usage" | "invalid_session_id" | "invalid_base_url" => 2,
+            "usage" | "invalid_session_id" | "invalid_base_url" | "invalid_declaration" => 2,
             "login_missing" | "login_expired" => 3,
             "not_found" => 4,
             "device_bound_session" => 6,
@@ -473,6 +481,7 @@ pub async fn handle_cloud_command(
         CloudCommands::Resets { command } => super::resets::run(&ctx, &command).await,
         CloudCommands::Aws { command } => super::aws::run(command, json).await,
         CloudCommands::Codex { command } => super::codex::run(command, json).await,
+        CloudCommands::Env { command } => super::env::run(command, json).await,
     }
 }
 

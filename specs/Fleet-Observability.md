@@ -629,6 +629,8 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_hub_direct_sessions`                       | gauge       | `status`                                                                                  | hub       |
 | `ah_hub_direct_registrations_total`            | counter     | `outcome`, `reason`                                                                       | hub       |
 | `ah_hub_recording_appends_total`               | counter     | `outcome`, `reason`                                                                       | hub       |
+| `ah_hub_recording_appended_events_total`       | counter     | `kind` (session event kind, `undecoded`, or record type: `pty_data`, …)                   | hub       |
+| `ah_hub_recording_appended_event_bytes_total`  | counter     | `kind` (as above; agent event payload bytes)                                              | hub       |
 | `ah_hub_daemon_channels`                       | gauge       | —                                                                                         | hub       |
 | `ah_hub_daemon_channel_late_replies_total`     | counter     | `kind` (the request kind: `prompt`, `files`, `logs`, …)                                   | hub       |
 | `ah_hub_executors`                             | gauge       | `presence`                                                                                | hub       |

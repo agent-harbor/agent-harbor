@@ -67,6 +67,7 @@ pub mod pattern_backstop;
 pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
+pub mod question_rewrite;
 pub mod rate_limit_wait;
 pub mod remote;
 pub mod request_log;

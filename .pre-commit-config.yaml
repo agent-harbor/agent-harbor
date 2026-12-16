@@ -1167,7 +1167,7 @@ repos:
         language: system
         types: [text]
         # Keep line references in archived milestone records.
-        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$))
+        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$)|^crates/ah-cloud-sessions/tests/golden/)
 
       # ========================================================================
       # Rust formatting
@@ -1193,7 +1193,8 @@ repos:
         entry: shfmt -w
         language: system
         files: \.(sh|bash)$
-        exclude: ^third_party/
+        # Rendered golden output is compared byte for byte (CENV-M3).
+        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/)
         types: [shell]
 
       # ========================================================================
@@ -1249,7 +1250,7 @@ repos:
         # l10n/*-vectors.toml are generated test data shared byte for byte with
         # IsoNim (l10n/tools/l10n_vectors.py writes them; its --check compares),
         # so they carry no header of their own.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$)
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$|^crates/ah-cloud-sessions/tests/golden/)
         types: [file]
 
       - id: spdx-addlicense-apache
