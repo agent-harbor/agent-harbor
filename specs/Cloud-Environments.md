@@ -4,7 +4,8 @@
 
 **Status:** ✓ Approved 2026-12-16 by Zahary Karadjov (operator), with decisions CENV-D1 to
 CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `@agy-cloud-mgr`.
-Nothing is implemented yet except the Codex environment writes of CODEX-M1. Drafted by
+Implemented: the Codex environment writes of CODEX-M1; the declaration, the renderers and
+`ah cloud env render` (CENV-M3). Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -180,6 +181,56 @@ antigravity = { project = "reprobuild" }
 CPAF's artifact families (create, upload, access) are declared in the same file, under
 `[family.<name>]` tables CPAF's § Declaring the operations in a workspace defines (CENV-D5). The file never
 holds a credential.
+
+Keys and defaults (crate `ah-cloud-sessions`, module `declaration`):
+
+- `bundle.family` names a declared `[family.<name>]`; environment and family names are 1 to 64
+  letters, digits, `-`, `_` and `.`.
+- `repos` are `owner/name`. `network.level` is `none`, `limited` (default) or `full`; `hosts` are
+  bare host names (a leading `*.` allows subdomains) and only `limited` takes them.
+- `secrets` are environment-variable names. `on-start` entries are single lines.
+- `services.claude|codex|cursor` take `accounts` (`"all"`, the default, or a list of labels) and
+  `name` (default `ah-<environment>`); `services.copilot` takes `repo` (default the first of
+  `repos`; one is required) and `runs-on` (default `ubuntu-latest`); `services.antigravity` takes
+  `project` (default the environment's name). An unknown key is refused.
+- The shipped `github-release` access reads `repository` from `access` or `upload`, and takes
+  `secret` (the variable holding the artifact-reader credential; default the environment's one
+  declared secret, none for a public artifact repository) and, together, `app-id` and
+  `installation-id`: with them, a long-lived tier mints an installation token from the App key
+  the secret holds; without them the secret is used as a token (the refreshed tier, or the
+  fine-grained fallback).
+- **Refused, naming the key, before anything else is read:** a value under any key equal to a
+  declared secret name, a `secrets` entry that is not a name (a `{ NAME = "value" }` table), a key
+  named after a credential (`token`, `password`, `secret`, `private-key`, `api-key`) holding
+  anything but a number or a boolean, and a string shaped like a credential (the shared detector
+  set of `ah_domain_types::secret_patterns`, plus GitHub's `ghp_`/`ghs_`/`github_pat_` forms).
+
+### Rendered artifacts per service
+
+Serves: CENV-AREQ1.
+
+`ah cloud env render <env> --service <s> --out DIR` writes the artifacts below and `render.json`,
+the manifest: each artifact's destination and SHA-256, the secret names, the network, the
+repositories, the credential tier, and the **rendered digest** over all of them, which a binding
+records. Every rendered JSON text, and the manifest the digest is computed over, has its object
+keys sorted, so a rendering and its digest are the same whichever binary made them. A _commit_
+artifact sits at its repository path; a _setting_ is written by provision into
+the service and sits under `settings/`. No artifact holds a credential: the setup reads it by name
+from the service's secret store, and on Claude Code provision writes its assignment above the
+setup's first command.
+
+| Service     | Setup (credential, restore)                           | on-start                                | Environment settings                                                                 |
+| ----------- | ----------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------ |
+| Claude Code | `settings/setup.sh`                                   | `settings/session-start.sh` (hook body) | `settings/environment.json` (create body without `init_script`)                      |
+| Codex       | `settings/install-script.sh`                          | appended to the install script          | `settings/environment-config.json` (repositories as slugs; apply resolves their ids) |
+| Cursor      | `.cursor/ah-setup.sh`                                 | `start` of `.cursor/environment.json`   | `.cursor/environment.json` (`install` runs the setup)                                |
+| Copilot     | a step of `.github/workflows/copilot-setup-steps.yml` | a later step, in a login shell          | `settings/COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` (the hosts)                   |
+| Antigravity | `settings/env-setup.sh`                               | appended to `env-setup.sh`              | `settings/project.json` (repositories, variable names, network)                      |
+
+A declared value changes only the artifacts that carry it: hosts only the environment settings,
+the selection only the setup, on-start only its column. The restore step reads the release
+`latest-<family>` of the family's repository through the GitHub API, runs its `restore.sh` with
+`REPRO_BUNDLE_STRICT=1` and `--activate`, and fails the setup when it exits non-zero.
 
 ### One setup fragment for every service
 
