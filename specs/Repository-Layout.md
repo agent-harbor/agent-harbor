@@ -166,7 +166,7 @@ agent-harbor/
 ├─ vendor/agent-client-protocol-schema/ # Vendored ACP schema crate (path dependency in Cargo.toml)
 ├─ spack/                        # Spack package definitions (experimental reprobuild integration)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
-├─ codex-setup, copilot-setup, jules-setup, goose-setup, open-hands-setup, claude-code-setup # Cloud-agent provider helper scripts
+├─ codex-setup, copilot-setup, goose-setup, open-hands-setup, claude-code-setup # Cloud-agent provider helper scripts
 ├─ common-pre-setup, common-setup-env, common-agent-instructions, common-materialize-extensions, common-post-setup # Shared helpers they source
 └─ README.md, AGENTS.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
@@ -429,7 +429,7 @@ Privilege and egress brokers (cross-platform):
 - `agent-browser-profiles-utils` — Health diagnostics, cookie verification, migration orchestration helpers.
 - `browser-credentials-migration` — Cross-browser cookie + credential extraction, conversion, and migration.
 - `cloud-automation-core` — Browser-automation primitives backed by an external Playwright driver subprocess; manages profile-bound sessions, auth state, progress reporting.
-- `cloud-providers` — Provider-specific adapter registry (codex, copilot, cursor, jules, …).
+- `cloud-providers` — Provider-specific adapter registry (codex, copilot, cursor, …).
 - `ah-browser-detect` — Cross-platform browser installation and cookie-store discovery (executables, default browser, profiles, OSCrypt classification) for session acquisition.
 - `ah-automation-sessions` — Session lifecycle primitives shared by `ah browser` and `ah desktop`: process-tree ancestor walk, on-disk entity registry, attach handoff, idle reaping — see `specs/Automation-Session-Lifecycle.md`.
 - `bins/cloud-worker` — **Bin** browser-automation worker binary that consumes `cloud-automation-core` + `cloud-providers`.
@@ -623,7 +623,6 @@ The following helper scripts remain at the repository root for backwards compati
 
 - `codex-setup`
 - `copilot-setup`
-- `jules-setup`
 - `goose-setup`
 - `open-hands-setup`
 - `claude-code-setup` (+ `claude-code-session-start`, its SessionStart hook; see [docs/Claude-Code-Cloud-Setup.md](../docs/Claude-Code-Cloud-Setup.md))

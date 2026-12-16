@@ -735,7 +735,7 @@ executor's provisioning step — either via a long-lived SPIRE
 enrollment (Class 1, local workstation; Class 2 at the
 host-machine level) or via a per-VM first-boot bootstrap (Class 2,
 cloud VMs). A third class of executor — **managed agent sandboxes**
-such as Codex Cloud / ChatGPT Codex, Google Jules, GitHub Coding
+such as Codex Cloud / ChatGPT Codex, Antigravity Remote Agents, GitHub Coding
 Agent, Claude.ai Code's hosted sandbox, Cursor's hosted agents —
 does not give AH that control:
 
@@ -839,7 +839,7 @@ executor_unreachable` error contract.
 
 - **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
   substate)_. The third-executor-class track for Codex Cloud /
-  Jules / GitHub Coding Agent / Claude.ai Code / Cursor hosted
+  Antigravity / GitHub Coding Agent / Claude.ai Code / Cursor hosted
   sandboxes. Per-user attach-token mint and revocation REST
   endpoints; the `crates/ah-managed-sandbox/` runtime that ships
   the `ah agent inject-into-parent` command (with the `ptrace` →
@@ -1217,7 +1217,7 @@ Notes:
   - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
 
 - `agents` (required): Array of agent configurations for task execution. REST clients should use the client JSON shape:
-  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`)
   - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
   - `settings.model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
   - `count`: Number of instances to spawn (default: 1)

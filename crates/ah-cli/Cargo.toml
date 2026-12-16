@@ -482,6 +482,9 @@ ah-cloud-vm = { workspace = true }
 # SBI-M4b: shared cmd-string renderer + allowlist matcher for the ptrace
 # execve-supervisor's routing policy (mirrors the command-trace shim).
 ah-cmdtrace-allowlist = { workspace = true }
+# `ah cloud codex env`: Codex Cloud environment configurations
+# (specs/Browser-Automation/Codex.md § Environment operations).
+ah-codex-cloud = { workspace = true }
 # SC21 A2: in-VM CommandTraceServer + shim event conversion.
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
