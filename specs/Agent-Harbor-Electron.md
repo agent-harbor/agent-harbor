@@ -183,9 +183,15 @@ and which test covers it.
   times are measured in AHE-M1 and recorded in the plan.
 - **Outputs.** Each job produces the dist archive in upstream's layout
   (`electron-v<version>-<platform>-<arch>.zip`), its SHA-256 and the symbol files. They
-  are stored in the organisation's S3 artifact store under
-  `electron/<upstream version>-ah.<n>/`, and `electron/build.toml` records the hash of
-  each archive.
+  are stored in the organisation's S3 artifact store (the Garage bucket
+  `agent-harbor-fleet`) under `electron/<upstream version>-ah.<n>/`, and
+  `electron/build.toml` records the hash of each archive. Only the build job writes
+  there, with a write key it receives as a secret; nothing is uploaded before that key
+  exists.
+- **Nix distribution.** Each archive is also added to the Nix store as a fixed-output
+  path (its recorded SHA-256) and pushed to the organisation's Attic cache. Nix gets the
+  archive by substituting that path from Attic, so no Nix build and no Nix user needs
+  an S3 read key. (Operator decision, 2026-12-16.)
 
 ### Release integration
 
@@ -193,8 +199,8 @@ and which test covers it.
   and pass the unpacked directory to electron-builder as `electronDist`; `electronVersion`
   stays the upstream version. The fuses are flipped and the app is signed and
   notarized as today.
-- `nix/macos-app.nix` fetches the same archive by its recorded hash instead of
-  upstream's.
+- `nix/macos-app.nix` takes the same archive as a fixed-output path with its recorded
+  hash instead of upstream's, substituted from the Attic cache (no S3 read key).
 - Development keeps upstream's `electron` npm package for speed. CI's Electron tests run
   against our build once it exists, so a difference shows up before a release.
 - A platform whose build is not yet available keeps upstream's prebuilt Electron, and

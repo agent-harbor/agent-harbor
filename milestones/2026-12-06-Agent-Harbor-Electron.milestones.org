@@ -72,7 +72,7 @@
 
 *** Deliverables
     - [ ] =electron/build.toml= (the upstream tag of the pinned Electron 44 release, the build arguments) and an empty =electron/patches/= series
-    - [ ] =.github/workflows/electron-build.yml=, dispatched with a version and a patch-set revision, on the persistent darwin-arm64 build executor; the archive, its SHA-256 and the symbols stored in the organisation's S3 store under =electron/<version>-ah.<n>/=
+    - [ ] =.github/workflows/electron-build.yml=, dispatched with a version and a patch-set revision, on the persistent darwin-arm64 build executor; the archive, its SHA-256 and the symbols stored in the organisation's S3 store (Garage bucket =agent-harbor-fleet=) under =electron/<version>-ah.<n>/=, once agent-upgrades obtains the write key (nothing is uploaded before), and the archive pushed to the Attic cache as a fixed-output path
     - [ ] The full and the incremental build time, peak disk and peak memory, measured and recorded in this plan
     - [ ] The executor's checkout and build cache persist between builds; its free-disk floor is checked before a build starts
 
@@ -100,7 +100,7 @@
 *** Deliverables
     - [ ] The app moves from Electron 41 to 44 (electron-app/package.json and its lockfile at the version electron/build.toml names), as PKG-AREQ7 item 4 asks (specs/Packaging.md); a prerequisite, since electronDist must match the app's electron version
     - [ ] release.yml and the fleet signing job fetch the recorded archive, check its hash and pass it to electron-builder as electronDist
-    - [ ] nix/macos-app.nix fetches the same archive by hash
+    - [ ] nix/macos-app.nix takes the same archive as a fixed-output path by its recorded hash, substituted from the Attic cache, with no S3 read key for Nix (specs/Agent-Harbor-Electron.md § Build and Release)
     - [ ] The release checks read the framework's AgentHarborElectronBuild marker and fail without it
     - [ ] A release dry run builds, signs and notarizes the DMG from our build
 
