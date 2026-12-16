@@ -133,6 +133,13 @@ describe("cloud-fit stories render the plugin's own output", () => {
     const { args, container } = mountStory(panelStories.default, panelStories.Workspace);
     const box = boxOf(container);
     expect(box.querySelectorAll('tbody tr[data-repo]').length).toBeGreaterThan(0);
+    // Default order: the fitting repositories come before the incomplete ones.
+    const keys = [...box.querySelectorAll('tbody tr[data-repo]')].map(tr =>
+      tr.getAttribute('data-repo'),
+    );
+    expect(keys).toEqual(visibleRows(args.state).map(r => r.key));
+    expect(keys.indexOf('main:alpha-service')).toBeGreaterThanOrEqual(0);
+    expect(keys.indexOf('main:alpha-service')).toBeLessThan(keys.indexOf('main:beta-lib'));
     box.querySelector<HTMLElement>('[data-ah-action="tier:cursor-cloud"]')!.click();
     const cursor = reduceEvent(args.state, { type: 'action', name: 'tier:cursor-cloud' })!;
     expect(box.innerHTML).toBe(normalise(renderWeb(cursor)));

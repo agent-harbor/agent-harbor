@@ -60,8 +60,12 @@ export const DEFAULT_TIERS = Object.freeze([
   { id: 'cursor-cloud', name: 'Cursor Cloud', vcpu: 4, ramGiB: 15.6, swapGiB: 0, diskGiB: 247, note: 'free at the 2026-12-15 probe' },
 ].map(t => Object.freeze(t)));
 
-/** The verdicts, most urgent first (the table's default order). */
-export const VERDICTS = Object.freeze(['does-not-fit', 'fits-with-tuning', 'incomplete', 'fits', 'unmeasured']);
+/**
+ * The verdicts in the table's default order: the fully measured verdicts
+ * first (most urgent first), then `incomplete` and `unmeasured`, so a page of
+ * 100 rows shows every measured repository ahead of the partly measured ones.
+ */
+export const VERDICTS = Object.freeze(['does-not-fit', 'fits-with-tuning', 'fits', 'incomplete', 'unmeasured']);
 
 /** Default headroom, percent. */
 export const DEFAULT_HEADROOM = 10;

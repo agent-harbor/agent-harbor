@@ -366,8 +366,12 @@ renderers, state reducer and styles follow the promotion monitor's
   input `search` filters rows by a substring of the name. All of them run in
   the worker, which pushes a new frame (the mini-LiveView loop).
 - **Order.** The default order is by the selected tier's verdict, in the
-  order `does-not-fit`, `fits-with-tuning`, `incomplete`, `fits`,
-  `unmeasured`, then by disk need (or its lower bound), largest first.
+  order `does-not-fit`, `fits-with-tuning`, `fits`, `incomplete`,
+  `unmeasured`, then by disk need (or its lower bound), largest first. The
+  fully measured verdicts come first so that the first page of rows shows
+  them: with `incomplete` ahead of `fits`, a tier where 90 repositories were
+  incomplete pushed every fitting one past row 100. The verdict tabs, the
+  counts and the summary bar follow the same order.
 - **Size.** The table draws 100 rows. A "show more" action
   (`more:all`) draws 100 more, and the filters and the search reach every
   row. This keeps a frame within the host's per-frame budget (256 KiB in

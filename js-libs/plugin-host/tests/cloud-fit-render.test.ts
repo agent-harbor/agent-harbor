@@ -46,16 +46,45 @@ describe('panel state', () => {
   it('lists every repository once, the most constrained first for the selected tier', () => {
     const state = workspaceState();
     expect(state.tier).toBe('claude-code-web');
-    // By verdict (VERDICTS order: does-not-fit, fits-with-tuning, incomplete,
-    // fits, unmeasured), then by disk need or its lower bound, largest first.
+    // By verdict (VERDICTS order: does-not-fit, fits-with-tuning, fits,
+    // incomplete, unmeasured), then by disk need or its lower bound, largest first.
     expect(visibleRows(state).map(r => [r.key, verdictOf(r, state)])).toEqual([
       ['main:gamma-app', 'does-not-fit'],
+      ['main:alpha-service', 'fits'],
+      ['delta-docs', 'fits'],
       ['other:alpha-service', 'incomplete'],
       ['main:beta-lib', 'incomplete'],
       ['zeta-tool', 'incomplete'],
-      ['main:alpha-service', 'fits'],
-      ['delta-docs', 'fits'],
       ['omega-new', 'unmeasured'],
+    ]);
+  });
+
+  it('the first page shows every fitting repository even when more than a page is incomplete', () => {
+    // The operator's case: on one tier about 90 repositories were incomplete
+    // and every fitting one fell past row 100.
+    const base = workspaceState();
+    const partial = base.rows.find(r => verdictOf(r, base) === 'incomplete')!;
+    const clones = Array.from({ length: PAGE_ROWS + 50 }, (_, i) => ({
+      ...partial,
+      key: `bulk:partial-${i}`,
+      repo: `partial-${i}`,
+    }));
+    const state = { ...base, rows: [...clones, ...base.rows] };
+    const fitting = state.rows.filter(r => verdictOf(r, state) === 'fits').map(r => r.key);
+    expect(fitting.sort()).toEqual(['delta-docs', 'main:alpha-service']);
+    const page = rowKeys(dom(renderWeb(state)));
+    expect(page).toHaveLength(PAGE_ROWS);
+    for (const key of fitting) expect(page).toContain(key);
+    // The verdict tabs follow the same order.
+    const tabs = [...dom(renderWeb(state)).querySelectorAll('[data-ah-action^="verdict:"]')].map(
+      b => b.getAttribute('data-ah-action'),
+    );
+    expect(tabs).toEqual([
+      'verdict:all',
+      'verdict:does-not-fit',
+      'verdict:fits',
+      'verdict:incomplete',
+      'verdict:unmeasured',
     ]);
   });
 
@@ -72,7 +101,7 @@ describe('panel state', () => {
     expect(visibleRows(s).map(r => r.key)).toEqual(['delta-docs']);
     s = act(s, 'fresh:all');
     s = reduceEvent(s, { type: 'input', name: 'search', value: 'ALPHA' })!;
-    expect(visibleRows(s).map(r => r.key)).toEqual(['other:alpha-service', 'main:alpha-service']);
+    expect(visibleRows(s).map(r => r.key)).toEqual(['main:alpha-service', 'other:alpha-service']);
     s = reduceEvent(s, { type: 'input', name: 'search', value: '' })!;
     s = act(s, 'sort:bundle');
     expect(s.sort).toEqual({ key: 'bundle', dir: 'desc' });
