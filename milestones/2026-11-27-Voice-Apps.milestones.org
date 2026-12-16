@@ -85,7 +85,7 @@
 
 ** VA-S4: Amend Inbound-Agent-Policies.md (voice dimensions, voice-ambient and voice-explicit)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VA-S1
    :complexity: low
    :END:
@@ -93,12 +93,13 @@
    Spec not yet approved: the Inbound-Agent-Policies.md amendment needs its owner's agreement and the operator's approval of the text.
 
 *** Deliverables
-    - [ ] Question 1 § 9.5, with the Inbound-Agent-Policies owner's agreement
+    - [x] Question 1 § 9.5, with the Inbound-Agent-Policies owner's agreement
+      Inbound-Agent-Policies.md § The policy object, § Built-in policies 4 and 5, § Data Model; approved 2026-12-16 by ZK (the plan names no owner; relayed by voice-mgr)
 
 *** Verification
     - test_name: just lint-specs
       description: The dimensions and built-in policies read as approved
-      status: pending
+      status: passing
 
 ** VA-S5: Amend Extensions.md ([[voice_apps]], [setup], the voice-app category)
    :PROPERTIES:
@@ -117,7 +118,7 @@
 
 ** VA-S6: Amend Trigger-Bindings.md (the voice source)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: VA-S1
    :complexity: low
    :END:
@@ -125,12 +126,13 @@
    Spec not yet approved: the Trigger-Bindings.md amendment needs its owner's agreement and the operator's approval of the text.
 
 *** Deliverables
-    - [ ] Question 1 § 9.7
+    - [x] Question 1 § 9.7
+      Trigger-Bindings.md § Source adapters, the Voice row; approved 2026-12-16 by ZK
 
 *** Verification
     - test_name: just lint-specs
       description: The source row reads as approved
-      status: pending
+      status: passing
 
 ** VA-S7: Spec fixes found by the prototypes
    :PROPERTIES:
