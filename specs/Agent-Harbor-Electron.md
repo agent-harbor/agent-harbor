@@ -178,6 +178,10 @@ and which test covers it.
   local build cache, and 64 GB of RAM or more. The darwin-arm64 build needs a Mac with
   the Xcode version the Electron branch requires. Which hosts these are is recorded in
   the operator's dotfiles, not here.
+- **Only landed code builds.** A run builds a revision only when it is already on
+  `agents` or `dev`; any other revision is refused before the build starts. A tag or a
+  dispatch can name any commit, and the executor is persistent and holds the store's
+  write keys, so only reviewed code may run there.
 - **Caching.** The source checkout and the build cache persist on the executor between
   builds, so a patch-only change rebuilds incrementally. Full and incremental build
   times are measured in AHE-M1 and recorded in the plan.
@@ -188,10 +192,25 @@ and which test covers it.
   `electron/build.toml` records the hash of each archive. Only the build job writes
   there, with a write key it receives as a secret; nothing is uploaded before that key
   exists.
-- **Nix distribution.** Each archive is also added to the Nix store as a fixed-output
-  path (its recorded SHA-256) and pushed to the organisation's Attic cache. Nix gets the
-  archive by substituting that path from Attic, so no Nix build and no Nix user needs
-  an S3 read key. (Operator decision, 2026-12-16.)
+- **Publishing.** Every archive is uploaded before the platform's `SHA256SUMS`, so the
+  presence of `SHA256SUMS` means everything it lists is there. A build id already
+  published with the same `SHA256SUMS` is left alone, and one published with other
+  hashes is refused, because a published build id is immutable. Only the store's
+  "not found" answer means a build id is unpublished. Any other failure to read it
+  (network, authorisation) stops the job, and nothing is uploaded.
+- **Nix distribution.** After publishing, the build job adds the dist archive to the
+  Nix store as a fixed-output path and pushes that path to the organisation's Attic
+  cache. The path is the one a flat-mode fixed-output derivation with the archive's
+  name and recorded SHA-256 has, and the job checks this. Nix gets the archive by
+  substituting that path from Attic, so no Nix build and no Nix user needs an S3 read
+  key (operator decision, 2026-12-16). A substituted path has no fetch URL a Nix user
+  could rebuild it from, so the path must stay available:
+  - the archives live in an Attic cache with no retention period, so Attic's garbage
+    collection never removes them;
+  - the S3 store remains the source of truth. Running the same step again on the
+    executor (`electron/build.py cache`) fetches the archive from S3, checks it
+    against the recorded SHA-256 and pushes it to Attic again, which restores a path
+    the cache has lost.
 
 ### Release integration
 

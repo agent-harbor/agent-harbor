@@ -20,6 +20,8 @@
 #               electron/patches/ or fail, gn gen + ninja, package the dist
 #               archive, symbols and SHA256SUMS in upstream's names;
 #   publish     upload them to the S3 store under electron/<build id>/;
+#   cache       add the dist archive to the Nix store as a fixed-output path
+#               and push it to the Attic cache, which is how Nix gets it;
 #   record      write the [[archive]] record whose hashes build.toml keeps;
 #               the run uploads it as an artifact, to be committed.
 #
@@ -27,7 +29,8 @@
 #   git push origin <revision>:refs/tags/electron-build/<version>-ah.<n>
 #   gh workflow run electron-build.yml --ref <ref> -f version=<version> -f revision=<40-hex sha>
 # workflow_dispatch needs this file on the default branch; the tag form runs
-# from the tagged commit.
+# from the tagged commit. Either way the revision must already be on agents
+# or dev, so the executor and the store keys only ever run reviewed code.
 
 name: Electron build
 
@@ -94,7 +97,24 @@ jobs:
         uses: actions/checkout@v5
         with:
           ref: ${{ steps.resolve.outputs.revision }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Refuse a revision that is not on agents or dev
+        env:
+          REVISION: ${{ steps.resolve.outputs.revision }}
+        run: |
+          set -euo pipefail
+          # A tag or a dispatch can name any commit; only landed (reviewed)
+          # code may run on the persistent executor with the store's keys.
+          for branch in agents dev; do
+            if git merge-base --is-ancestor "$REVISION" "origin/$branch"; then
+              echo "revision $REVISION is on $branch"
+              exit 0
+            fi
+          done
+          echo "::error::revision $REVISION is on neither agents nor dev; land it first" >&2
+          exit 1
 
       - name: Check free disk
         run: |
@@ -120,6 +140,16 @@ jobs:
         run: |
           set -euo pipefail
           nix shell --inputs-from . nixpkgs#python3 nixpkgs#rclone -c python3 electron/build.py publish \
+            --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM"
+
+      - name: Push the archive to the Nix cache
+        env:
+          ATTIC_TOKEN: ${{ secrets.ELECTRON_ATTIC_TOKEN }}
+          ATTIC_CACHE: ${{ vars.ELECTRON_ATTIC_CACHE }}
+          ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#attic-client -c python3 electron/build.py cache \
             --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM"
 
       - name: Write the archive record

@@ -20,9 +20,19 @@ Then every check is proved by mutation: each mutation below is applied to a
 scratch copy of the files and the contract must fail on it, while the
 unmutated copy passes first (the negative control).
 
-The only stand-in is the symbol zipper: Electron's own
-`script/zip-symbols.py` needs a finished multi-hour build, so the package
-check puts a small script at that path that writes the same four files.
+Stand-ins, each for something real execution cannot reach here:
+
+* the symbol zipper: Electron's own `script/zip-symbols.py` needs a finished
+  multi-hour build, so the package check puts a small script at that path that
+  writes the same four files;
+* rclone: the S3 store needs the write key, so a fake rclone keeps the bucket
+  in a scratch directory, logs every upload in order, and can fail `cat` with
+  a chosen exit code (rclone's documented not-found codes 3 and 4, or another);
+* attic: the cache needs a server and a push token, so a fake attic logs its
+  arguments and the token its config file carries.
+
+Nix itself is real: the cache check adds the archive to the host's Nix store
+and compares the path with `nix-store --print-fixed-path`.
 """
 
 from __future__ import annotations
@@ -129,9 +139,13 @@ def check_workflow(root: Path) -> None:
         for step in job.get("steps", []):
             require("continue-on-error" not in step, f"{WORKFLOW}: step {step.get('name')} must not continue on error")
         joined = "\n".join(runs)
-        order = [joined.find(f"electron/build.py {phase}") for phase in ("check-disk", "all", "publish", "record")]
+        phases = ("check-disk", "all", "publish", "cache", "record")
+        order = [joined.find(f"electron/build.py {phase}") for phase in phases]
         require(all(i >= 0 for i in order) and order == sorted(order),
-                f"{WORKFLOW}: job {name} must run electron/build.py check-disk, all, publish, record in that order")
+                f"{WORKFLOW}: job {name} must run electron/build.py {', '.join(phases)} in that order")
+        guard = re.search(r'git merge-base --is-ancestor "\$REVISION" "origin/\$branch"', joined)
+        require(guard is not None and "for branch in agents dev" in joined and guard.start() < order[0],
+                f"{WORKFLOW}: job {name} must refuse a revision that is on neither agents nor dev before it builds")
         require("--expect-version" in joined, f"{WORKFLOW}: job {name} must pass --expect-version to the driver")
         require("heavy-slot" in joined, f"{WORKFLOW}: job {name} must build through heavy-slot")
 
@@ -273,6 +287,65 @@ def check_every_patch_or_fail(root: Path) -> None:
         stray = run_driver(root, "patch", "--config", str(config), "--root", str(exec_root), "--patches", str(patches))
         require(stray.returncode != 0 and "0003-misnamed.diff" in stray.stderr,
                 "a file in the series that is not a NNNN-*.patch was ignored instead of refused")
+        (patches / "0003-misnamed.diff").unlink()
+
+        # One series file that carries two commits: git am applies both, so the
+        # tree is not one commit per patch.
+        git(repo, "checkout", "-q", "--force", "--detach", base)
+        for value in ("4", "5"):
+            (repo / "shell.cc").write_text(f"int main() {{ return {value}; }}\n")
+            git(repo, "commit", "-q", "-am", f"ahe: part {value}")
+        doubled = git(repo, "format-patch", "-2", "--stdout", "HEAD")
+        git(repo, "checkout", "-q", "--detach", base)
+        require(doubled.count("\nSubject: ") == 2, "the two-commit patch fixture holds one commit (vacuous)")
+        for stale in patches.glob("*.patch"):
+            stale.unlink()
+        (patches / "0001-two-in-one.patch").write_text(doubled + "\n")
+        miscounted = run_driver(root, "patch", "--config", str(config), "--root", str(exec_root), "--patches", str(patches))
+        require(miscounted.returncode != 0 and "commits applied" in miscounted.stderr,
+                "a series file carrying two commits was taken as one patch")
+
+
+def check_applied_series(root: Path) -> None:
+    """package records the series `patch` applied; verify-source wants exactly its HEAD."""
+    cfg = tomllib.loads((root / BUILD_TOML).read_text())
+    version = cfg["electron"]["version"]
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        exec_root, base = make_electron_repo(tmp, version)
+        repo = exec_root / "src" / "src" / "electron"
+        config = scratch_config(root, tmp, base)
+        patches = tmp / "patches"
+        patches.mkdir()
+        (patches / "0001-one.patch").write_text(make_patch(repo, "int main() { return 5; }\n", "ahe: one"))
+        applied_hash = hashlib.sha256()
+        for path in sorted(patches.glob("*.patch")):
+            applied_hash.update(path.name.encode() + b"\0" + path.read_bytes() + b"\0")
+        make_out_dir(exec_root, version)
+        never = run_driver(root, "package", "--config", str(config), "--root", str(exec_root), "--platform", "darwin-arm64")
+        require(never.returncode != 0 and "patch" in never.stderr,
+                "package ran on a checkout no `patch` run produced")
+        shutil.rmtree(exec_root / "src" / "src" / "out")
+        applied = run_driver(root, "patch", "--config", str(config), "--root", str(exec_root), "--patches", str(patches))
+        require(applied.returncode == 0, f"patch failed: {applied.stderr}")
+        make_out_dir(exec_root, version)
+        # The series changes after `patch`: what was built is still the one patch.
+        (patches / "0001-one.patch").unlink()
+        packaged = run_driver(root, "package", "--config", str(config), "--root", str(exec_root), "--platform", "darwin-arm64")
+        require(packaged.returncode == 0, f"package failed: {packaged.stderr}")
+        record = (exec_root / "dist" / f"{version}-ah.{cfg['electron']['ah_build']}" / "darwin-arm64" / "record.toml")
+        recorded = tomllib.loads(record.read_text())["archive"][0]["patch_set"]
+        require(recorded == applied_hash.hexdigest(),
+                "package recorded electron/patches/ as it is now, not the series `patch` applied")
+
+        ok = run_driver(root, "verify-source", "--config", str(config), "--root", str(exec_root))
+        require(ok.returncode == 0, f"verify-source refused the series `patch` applied: {ok.stderr}")
+        # Same number of commits above the base, other content.
+        (repo / "shell.cc").write_text("int main() { return 6; }\n")
+        git(repo, "commit", "-q", "--amend", "-am", "ahe: one, amended")
+        require(git(repo, "rev-list", "--count", f"{base}..HEAD") == "1", "the amend fixture changed the count (vacuous)")
+        swapped = run_driver(root, "verify-source", "--config", str(config), "--root", str(exec_root))
+        require(swapped.returncode != 0, "verify-source took an amended commit for the applied series")
 
 
 def check_patch_set_bumps_build_number(root: Path) -> None:
@@ -317,6 +390,8 @@ def check_records_hashes(root: Path) -> None:
         tmp = Path(tmp_name)
         exec_root, commit = make_electron_repo(tmp, version)
         config = scratch_config(root, tmp, commit)
+        patched = run_driver(root, "patch", "--config", str(config), "--root", str(exec_root))
+        require(patched.returncode == 0, f"patch (the empty series) failed: {patched.stderr}")
         make_out_dir(exec_root, version)
         packaged = run_driver(root, "package", "--config", str(config), "--root", str(exec_root),
                               "--platform", "darwin-arm64")
@@ -383,6 +458,178 @@ def check_records_hashes(root: Path) -> None:
                 "package accepted a dist.zip whose version is not build.toml's")
 
 
+FAKE_RCLONE = r"""#!/usr/bin/env bash
+# A fake rclone over a scratch bucket directory ($FAKE_BUCKET): `cat` and
+# `copyto` on `ahe:<bucket>/<key>`, each upload logged to $FAKE_RCLONE_LOG.
+set -euo pipefail
+[[ -n "${RCLONE_CONFIG_AHE_ACCESS_KEY_ID:-}" && -n "${RCLONE_CONFIG_AHE_SECRET_ACCESS_KEY:-}" ]] ||
+  { echo "fake rclone: no store keys in the environment" >&2; exit 98; }
+for arg in "$@"; do
+  [[ "$arg" != *"$RCLONE_CONFIG_AHE_SECRET_ACCESS_KEY"* ]] || { echo "fake rclone: secret on argv" >&2; exit 99; }
+done
+path_of() { echo "$FAKE_BUCKET/${1#ahe:}"; }
+case "$1" in
+  cat)
+    if [[ -n "${FAKE_RCLONE_CAT_RC:-}" ]]; then echo "fake rclone: 403 Forbidden" >&2; exit "$FAKE_RCLONE_CAT_RC"; fi
+    f="$(path_of "$2")"
+    [[ -f "$f" ]] || { echo "fake rclone: object not found" >&2; exit 3; }
+    cat "$f" ;;
+  copyto)
+    shift; [[ "$1" == "--s3-no-check-bucket" ]] && shift
+    if [[ "$1" == ahe:* ]]; then cp "$(path_of "$1")" "$2"; echo "get ${1#ahe:}" >> "$FAKE_RCLONE_LOG"
+    else mkdir -p "$(dirname "$(path_of "$2")")"; cp "$1" "$(path_of "$2")"; echo "put ${2#ahe:}" >> "$FAKE_RCLONE_LOG"; fi ;;
+  *) echo "fake rclone: unexpected command: $*" >&2; exit 97 ;;
+esac
+"""
+
+FAKE_ATTIC = r"""#!/usr/bin/env bash
+# A fake attic: logs its arguments and the token its config file carries.
+set -euo pipefail
+config="$XDG_CONFIG_HOME/attic/config.toml"
+echo "argv $*" >> "$FAKE_ATTIC_LOG"
+echo "config-token $(sed -n 's/^token = "\(.*\)"$/\1/p' "$config")" >> "$FAKE_ATTIC_LOG"
+echo "config-mode $(stat -c %a "$config" 2>/dev/null || stat -f %Lp "$config")" >> "$FAKE_ATTIC_LOG"
+"""
+
+SECRET = "s3cr3t-value-never-on-argv"
+
+
+def fake_tools(tmp: Path) -> dict:
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir()
+    for name, body in (("rclone", FAKE_RCLONE), ("attic", FAKE_ATTIC)):
+        (bin_dir / name).write_text(body)
+        (bin_dir / name).chmod(0o755)
+    (tmp / "bucket").mkdir()
+    return {
+        "RCLONE": str(bin_dir / "rclone"), "ATTIC": str(bin_dir / "attic"),
+        "FAKE_BUCKET": str(tmp / "bucket"), "FAKE_RCLONE_LOG": str(tmp / "rclone.log"),
+        "FAKE_ATTIC_LOG": str(tmp / "attic.log"),
+        "ELECTRON_S3_ACCESS_KEY_ID": "key-id", "ELECTRON_S3_SECRET_ACCESS_KEY": SECRET,
+    }
+
+
+def packaged_tree(root: Path, tmp: Path) -> tuple[dict, Path, Path, Path]:
+    """A patched, built and packaged scratch executor: (cfg, config, exec root, dist dir)."""
+    cfg = tomllib.loads((root / BUILD_TOML).read_text())
+    version = cfg["electron"]["version"]
+    exec_root, commit = make_electron_repo(tmp, version)
+    config = scratch_config(root, tmp, commit)
+    for step in (("patch",), ("package", "--platform", "darwin-arm64")):
+        if step[0] == "package":
+            make_out_dir(exec_root, version)
+        done = run_driver(root, *step, "--config", str(config), "--root", str(exec_root))
+        require(done.returncode == 0, f"{step[0]} failed: {done.stderr}")
+    dist = exec_root / "dist" / f"{version}-ah.{cfg['electron']['ah_build']}" / "darwin-arm64"
+    return cfg, config, exec_root, dist
+
+
+def read_lines(path: Path) -> list[str]:
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def check_publish(root: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        cfg, config, exec_root, dist = packaged_tree(root, tmp)
+        env = fake_tools(tmp)
+        log = tmp / "rclone.log"
+        build = f"{cfg['store']['bucket']}/{cfg['store']['prefix']}/{cfg['electron']['version']}-ah.{cfg['electron']['ah_build']}"
+        args = ("publish", "--config", str(config), "--root", str(exec_root), "--platform", "darwin-arm64")
+
+        keyless = run_driver(root, *args, env={**env, "ELECTRON_S3_SECRET_ACCESS_KEY": ""})
+        require(keyless.returncode != 0 and not read_lines(log), "publish uploaded without the store keys")
+
+        # A failure that is not "not found" (network, auth) says nothing about
+        # whether the id is published: nothing may be uploaded.
+        for code in ("1", "5", "7"):
+            failed = run_driver(root, *args, env={**env, "FAKE_RCLONE_CAT_RC": code})
+            require(failed.returncode != 0, f"publish went on after rclone cat failed with exit {code}")
+            require(not read_lines(log), f"publish uploaded after rclone cat failed with exit {code}")
+        for code in ("4",):
+            absent = run_driver(root, *args, env={**env, "FAKE_RCLONE_CAT_RC": code})
+            require(absent.returncode == 0, f"rclone's not-found exit {code} was not taken as unpublished: {absent.stderr}")
+            log.unlink()
+            shutil.rmtree(tmp / "bucket")
+            (tmp / "bucket").mkdir()
+
+        first = run_driver(root, *args, env=env)
+        require(first.returncode == 0, f"publish failed: {first.stderr}")
+        require(SECRET not in first.stdout + first.stderr, "publish printed the secret key")
+        uploads = read_lines(log)
+        names = [line.split("  ", 1)[1] for line in (dist / "SHA256SUMS").read_text().splitlines()]
+        expected = [f"put {build}/{name}" for name in names] + [f"put {build}/SHA256SUMS.darwin-arm64"]
+        require(len(names) == 4, f"the packaged SHA256SUMS lists {len(names)} files (vacuous)")
+        require(uploads == expected, f"publish uploaded {uploads}; expected every archive, then SHA256SUMS last")
+        for name in names:
+            require((tmp / "bucket" / build / name).read_bytes() == (dist / name).read_bytes(),
+                    f"the store's {name} is not the packaged one")
+
+        again = run_driver(root, *args, env=env)
+        require(again.returncode == 0 and read_lines(log) == uploads,
+                "publishing an id already published with the same hashes uploaded again")
+
+        remote_sums = tmp / "bucket" / build / "SHA256SUMS.darwin-arm64"
+        remote_sums.write_text(remote_sums.read_text().replace(remote_sums.read_text()[:8], "00000000", 1))
+        other = run_driver(root, *args, env=env)
+        require(other.returncode != 0 and "immutable" in other.stderr,
+                "publish did not refuse an id already published with other hashes")
+        require(read_lines(log) == uploads, "publish uploaded over an id published with other hashes")
+
+
+def check_cache(root: Path) -> None:
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        cfg, config, exec_root, dist = packaged_tree(root, tmp)
+        env = fake_tools(tmp)
+        version = cfg["electron"]["version"]
+        name = f"electron-v{version}-darwin-arm64.zip"
+        attic_env = {**env, "ATTIC_ENDPOINT": "https://cache.example.invalid/", "ATTIC_CACHE": "electron",
+                     "ATTIC_TOKEN": "attic-token-value"}
+        args = ("cache", "--config", str(config), "--root", str(exec_root), "--platform", "darwin-arm64")
+        attic_log = tmp / "attic.log"
+
+        no_token = run_driver(root, *args, env={**attic_env, "ATTIC_TOKEN": ""})
+        require(no_token.returncode != 0 and not read_lines(attic_log), "cache pushed without an Attic token")
+
+        digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+        fixed = subprocess.run(["nix-store", "--print-fixed-path", "sha256", digest, name],
+                               capture_output=True, text=True, check=True).stdout.strip()
+        pushed = run_driver(root, *args, env=attic_env)
+        require(pushed.returncode == 0, f"cache failed: {pushed.stderr}")
+        require(Path(fixed).is_file() and Path(fixed).read_bytes() == (dist / name).read_bytes(),
+                f"the Nix store has no fixed-output path {fixed} holding the archive")
+        lines = read_lines(attic_log)
+        require(f"argv push --jobs 1 electron {fixed}" in lines,
+                f"cache did not push the fixed-output path to the Attic cache: {lines}")
+        require("config-token attic-token-value" in lines and not any("attic-token-value" in l for l in lines if l.startswith("argv")),
+                "the Attic token is not in attic's config file, or it is on attic's command line")
+        require("config-mode 600" in lines, "attic's config file holding the token is readable by others")
+
+        # Restored from the S3 store when the executor no longer has the archive.
+        published = run_driver(root, "publish", "--config", str(config), "--root", str(exec_root),
+                               "--platform", "darwin-arm64", env=env)
+        require(published.returncode == 0, f"publish failed: {published.stderr}")
+        recorded = run_driver(root, "record", "--config", str(config), "--root", str(exec_root),
+                              "--platform", "darwin-arm64")
+        require(recorded.returncode == 0, f"record failed: {recorded.stderr}")
+        shutil.rmtree(dist)
+        restored = run_driver(root, *args, env=attic_env)
+        require(restored.returncode == 0 and (dist / name).is_file(),
+                f"cache did not restore the archive from the S3 store: {restored.stderr}")
+        require(read_lines(attic_log).count(f"argv push --jobs 1 electron {fixed}") == 2,
+                "the restored archive was not pushed to the cache again")
+        # The store's copy has other bytes: refused before Nix or Attic see it.
+        build = f"{cfg['store']['bucket']}/{cfg['store']['prefix']}/{version}-ah.{cfg['electron']['ah_build']}"
+        (tmp / "bucket" / build / name).write_bytes(b"tampered")
+        shutil.rmtree(dist)
+        tampered = run_driver(root, *args, env=attic_env)
+        require(tampered.returncode != 0 and digest in tampered.stderr,
+                "cache pushed an archive whose SHA-256 is not the recorded one")
+        require(read_lines(attic_log).count(f"argv push --jobs 1 electron {fixed}") == 2,
+                "a tampered archive reached the Attic cache")
+
+
 def check_disk_floor(root: Path) -> None:
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
@@ -404,7 +651,10 @@ CHECKS = (
     ("exact tag", check_exact_tag),
     ("every patch or fail", check_every_patch_or_fail),
     ("patch set bumps build number", check_patch_set_bumps_build_number),
+    ("applied series", check_applied_series),
     ("records hashes", check_records_hashes),
+    ("publish", check_publish),
+    ("cache", check_cache),
     ("disk floor", check_disk_floor),
 )
 
@@ -452,6 +702,30 @@ MUTATIONS: dict[str, tuple[str, str, str]] = {
     "driver-record-overwrites": (DRIVER, "            if existing != fresh:", "            if False:"),
     "driver-skips-version-check": (DRIVER, "    if built_version != version:", "    if False:"),
     "driver-disk-check-inverted": (DRIVER, "    if free < floor:", "    if free > floor:"),
+    "driver-patch-count-unchecked": (DRIVER, "    if count != str(len(series)):", "    if False:"),
+    "driver-package-reads-patch-dir": (DRIVER, "    patch_set = applied_patch_set(cfg, root)\n",
+                                       "    applied_patch_set(cfg, root)\n"
+                                       "    patch_set = patch_set_hash(patch_series(DEFAULT_PATCHES))\n"),
+    "driver-series-head-unchecked": (DRIVER, '    if _series_marker(repo, "ahe-series-head") != head:', "    if False:"),
+    "driver-publish-overwrites-published": (DRIVER, "        raise BuildError(f\"{prefix}/{sums} exists with other hashes",
+                                            "        pass\n        if False: raise BuildError(f\"{prefix}/{sums} exists with other hashes"),
+    "driver-publish-any-failure-is-absent": (DRIVER, "    if remote.returncode not in RCLONE_NOT_FOUND:", "    if False:"),
+    "driver-publish-drops-sums": (DRIVER, '    run([rclone, "copyto", "--s3-no-check-bucket", str(dest / "SHA256SUMS"), f"{prefix}/{sums}"], env=env)\n', ""),
+    "driver-publish-sums-first": (DRIVER,
+        '    for line in local.splitlines():\n        name = line.split("  ", 1)[1]\n'
+        '        run([rclone, "copyto", "--s3-no-check-bucket", str(dest / name), f"{prefix}/{name}"], env=env)\n'
+        '    run([rclone, "copyto", "--s3-no-check-bucket", str(dest / "SHA256SUMS"), f"{prefix}/{sums}"], env=env)\n',
+        '    run([rclone, "copyto", "--s3-no-check-bucket", str(dest / "SHA256SUMS"), f"{prefix}/{sums}"], env=env)\n'
+        '    for line in local.splitlines():\n        name = line.split("  ", 1)[1]\n'
+        '        run([rclone, "copyto", "--s3-no-check-bucket", str(dest / name), f"{prefix}/{name}"], env=env)\n'),
+    "driver-publish-reuploads-same": (DRIVER, "already there with the same hashes\")\n            return\n",
+                                      "already there with the same hashes\")\n"),
+    "driver-cache-skips-hash-check": (DRIVER, "    if digest != entry[\"sha256\"]:", "    if False:"),
+    "driver-cache-skips-push": (DRIVER, '        run([os.environ.get("ATTIC", "attic"), "push"', '        (lambda *a, **k: None)([os.environ.get("ATTIC", "attic"), "push"'),
+    "driver-cache-token-on-argv": (DRIVER, '"push", "--jobs", "1", cache_name, added]', '"push", "--jobs", "1", cache_name, added, token]'),
+    "workflow-no-revision-guard": (WORKFLOW, '            if git merge-base --is-ancestor "$REVISION" "origin/$branch"; then',
+                                   "            if true; then"),
+    "workflow-skips-cache": (WORKFLOW, "electron/build.py cache", "electron/build.py plan"),
 }
 
 

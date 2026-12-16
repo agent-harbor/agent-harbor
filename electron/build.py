@@ -18,6 +18,7 @@ commands. Needs Python 3.11 or newer (tomllib).
     build.py package     --root DIR --platform P
     build.py record      --root DIR --platform P
     build.py publish     --root DIR --platform P
+    build.py cache       --root DIR --platform P
     build.py all         --root DIR --platform P [--expect-version V]
 
 Executor layout under --root (default $AHE_ELECTRON_ROOT): `src/` is the
@@ -57,6 +58,13 @@ SOURCE_URL = "https://github.com/electron/electron"
 DEPOT_TOOLS_URL = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
 PATCH_NAME = re.compile(r"^\d{4}-[A-Za-z0-9._-]+\.patch$")
 SERIES_DOCS = {"README.md"}
+# What the last `patch` run applied, kept in src/electron/.git: the upstream
+# commit, the HEAD the series produced, and the series' hash. verify-source and
+# package read these, never electron/patches/ as it is now.
+SERIES_MARKERS = ("ahe-series-base", "ahe-series-head", "ahe-series-patch-set")
+# rclone's exit codes for a path that does not exist (directory, file):
+# https://rclone.org/docs/#exit-code. Any other failure is not "absent".
+RCLONE_NOT_FOUND = (3, 4)
 GIT_IDENTITY = ["-c", "user.name=Agent Harbor Electron build", "-c", "user.email=electron-build@agent-harbor.invalid",
                 "-c", "commit.gpgsign=false"]
 
@@ -284,15 +292,35 @@ def verify_source(cfg: dict, root: Path) -> None:
     log(f"verify-source: src/electron is {cfg['electron']['tag']} ({commit})")
 
 
+def _series_marker(repo: Path, name: str) -> str | None:
+    path = repo / ".git" / name
+    return path.read_text().strip() if path.is_file() else None
+
+
 def _is_series_on(repo: Path, commit: str) -> bool:
-    """HEAD is the commit plus exactly the commits the last `patch` run made."""
-    marker = repo / ".git" / "ahe-series-base"
-    if not marker.is_file() or marker.read_text().strip() != commit:
+    """HEAD is exactly the commit the last `patch` run produced on `commit`.
+
+    Comparing HEAD with the recorded series head (not just counting commits)
+    means a commit amended or swapped after `patch` is not taken for the series.
+    """
+    if _series_marker(repo, "ahe-series-base") != commit:
         return False
-    count = capture(["git", "-C", str(repo), "rev-list", "--count", f"{commit}..HEAD"])
-    expected = (repo / ".git" / "ahe-series-count").read_text().strip()
+    head = capture(["git", "-C", str(repo), "rev-parse", "HEAD"])
+    if _series_marker(repo, "ahe-series-head") != head:
+        return False
     ancestor = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, "HEAD"]).returncode
-    return ancestor == 0 and count == expected
+    return ancestor == 0
+
+
+def applied_patch_set(cfg: dict, root: Path) -> str:
+    """The patch set the last `patch` run applied, if src/electron is still exactly that."""
+    repo = root / "src" / "src" / "electron"
+    commit = cfg["electron"]["commit"]
+    patch_set = _series_marker(repo, "ahe-series-patch-set")
+    if patch_set is None or not _is_series_on(repo, commit):
+        raise BuildError("src/electron is not the series the last `patch` run applied on "
+                         f"{cfg['electron']['tag']}; run `patch` (or `all`) before packaging")
+    return patch_set
 
 
 def apply_patches(cfg: dict, root: Path, patch_dir: Path) -> str:
@@ -307,7 +335,7 @@ def apply_patches(cfg: dict, root: Path, patch_dir: Path) -> str:
     # series once and a removed patch is really gone.
     run(["git", "-C", str(repo), "checkout", "-q", "--force", "--detach", commit])
     run(["git", "-C", str(repo), "clean", "-q", "-fd"])
-    for marker in ("ahe-series-base", "ahe-series-count"):
+    for marker in (*SERIES_MARKERS, "ahe-series-count"):
         (repo / ".git" / marker).unlink(missing_ok=True)
     verify_source(cfg, root)
     for patch in series:
@@ -322,8 +350,9 @@ def apply_patches(cfg: dict, root: Path, patch_dir: Path) -> str:
     count = capture(["git", "-C", str(repo), "rev-list", "--count", f"{commit}..HEAD"])
     if count != str(len(series)):
         raise BuildError(f"{len(series)} patches in the series, {count} commits applied")
-    (repo / ".git" / "ahe-series-base").write_text(commit + "\n")
-    (repo / ".git" / "ahe-series-count").write_text(f"{len(series)}\n")
+    head = capture(["git", "-C", str(repo), "rev-parse", "HEAD"])
+    for marker, value in zip(SERIES_MARKERS, (commit, head, patch_set)):
+        (repo / ".git" / marker).write_text(value + "\n")
     log(f"patch: {len(series)} patches applied, patch set {patch_set}")
     return patch_set
 
@@ -384,7 +413,7 @@ def build(cfg: dict, root: Path, platform_name: str) -> None:
          plat["dist_manifest"]], cwd=src, env=env)
 
 
-def package(cfg: dict, root: Path, platform_name: str, patch_dir: Path) -> Path:
+def package(cfg: dict, root: Path, platform_name: str) -> Path:
     plat = platform_config(cfg, platform_name)
     version = cfg["electron"]["version"]
     src = root / "src" / "src"
@@ -397,7 +426,9 @@ def package(cfg: dict, root: Path, platform_name: str, patch_dir: Path) -> Path:
         env={"DELETE_DSYMS_AFTER_ZIP": "1"})
     dest = root / "dist" / build_id(cfg) / platform_name
     dest.mkdir(parents=True, exist_ok=True)
-    patch_set = patch_set_hash(patch_series(patch_dir))
+    # The series that was applied, not electron/patches/ as it is now: a patch
+    # edited between `patch` and `package` was not built.
+    patch_set = applied_patch_set(cfg, root)
     check_build_number(cfg, patch_set)
     files = []
     for produced, suffix in plat["files"].items():
@@ -448,37 +479,117 @@ def record(cfg: dict, config_path: Path, root: Path, platform_name: str) -> None
     log(f"record: appended {fresh['id']} {platform_name} to {config_path}")
 
 
-def publish(cfg: dict, root: Path, platform_name: str) -> None:
-    """Upload the archives, then SHA256SUMS.<platform>, under <prefix>/<build id>/."""
+def _store_remote(cfg: dict) -> tuple[str, dict, str]:
+    """rclone, its environment for the S3 store (an `ahe:` remote) and the build's prefix there.
+
+    The keys travel in RCLONE_CONFIG_AHE_* environment variables, never on a
+    command line or in a config file.
+    """
     store = cfg["store"]
     key_id = os.environ.get("ELECTRON_S3_ACCESS_KEY_ID")
     secret = os.environ.get("ELECTRON_S3_SECRET_ACCESS_KEY")
     if not key_id or not secret:
         raise BuildError(f"ELECTRON_S3_ACCESS_KEY_ID / ELECTRON_S3_SECRET_ACCESS_KEY are not set, so nothing is "
-                         f"published to s3://{store['bucket']}/{store['prefix']}/{build_id(cfg)}/")
-    rclone = os.environ.get("RCLONE", "rclone")
+                         f"read from or published to s3://{store['bucket']}/{store['prefix']}/{build_id(cfg)}/")
     env = {
         "RCLONE_CONFIG_AHE_TYPE": "s3", "RCLONE_CONFIG_AHE_PROVIDER": "Other",
         "RCLONE_CONFIG_AHE_ENDPOINT": store["endpoint"], "RCLONE_CONFIG_AHE_REGION": store["region"],
         "RCLONE_CONFIG_AHE_FORCE_PATH_STYLE": "true",
         "RCLONE_CONFIG_AHE_ACCESS_KEY_ID": key_id, "RCLONE_CONFIG_AHE_SECRET_ACCESS_KEY": secret,
     }
+    return os.environ.get("RCLONE", "rclone"), env, f"ahe:{store['bucket']}/{store['prefix']}/{build_id(cfg)}"
+
+
+def publish(cfg: dict, root: Path, platform_name: str) -> None:
+    """Upload the archives, then SHA256SUMS.<platform>, under <prefix>/<build id>/.
+
+    SHA256SUMS.<platform> goes last, so its presence means every file it lists
+    is there. A build id already published with the same SHA256SUMS is left as
+    it is; one published with other hashes is refused, since a published build
+    id is immutable. Only rclone's not-found exit means "not published yet": a
+    network or auth failure stops the job instead of overwriting a published id.
+    """
+    rclone, env, prefix = _store_remote(cfg)
     dest = root / "dist" / build_id(cfg) / platform_name
-    prefix = f"ahe:{store['bucket']}/{store['prefix']}/{build_id(cfg)}"
     sums = f"SHA256SUMS.{platform_name}"
+    local = (dest / "SHA256SUMS").read_text()
     remote = subprocess.run([rclone, "cat", f"{prefix}/{sums}"], capture_output=True, text=True,
                             env={**os.environ, **env})
-    local = (dest / "SHA256SUMS").read_text()
     if remote.returncode == 0:
         if remote.stdout == local:
             log(f"publish: {prefix}/{sums} is already there with the same hashes")
             return
-        raise BuildError(f"{prefix}/{sums} exists with other hashes; a published build id is immutable")
+        raise BuildError(f"{prefix}/{sums} exists with other hashes; a published build id is immutable, "
+                         "bump ah_build")
+    if remote.returncode not in RCLONE_NOT_FOUND:
+        detail = (remote.stderr.strip().splitlines() or ["no output"])[-1]
+        raise BuildError(f"cannot tell whether {prefix}/{sums} is published (rclone cat exited "
+                         f"{remote.returncode}: {detail}); nothing was uploaded")
     for line in local.splitlines():
         name = line.split("  ", 1)[1]
         run([rclone, "copyto", "--s3-no-check-bucket", str(dest / name), f"{prefix}/{name}"], env=env)
     run([rclone, "copyto", "--s3-no-check-bucket", str(dest / "SHA256SUMS"), f"{prefix}/{sums}"], env=env)
     log(f"publish: {prefix}/ holds {platform_name}'s files and {sums}")
+
+
+def _archive_record(cfg: dict, root: Path, platform_name: str) -> dict:
+    """The build's record: build.toml's when recorded, else the one `package` wrote."""
+    for existing in cfg.get("archive", []):
+        if existing.get("id") == build_id(cfg) and existing.get("platform") == platform_name:
+            return existing
+    local = root / "dist" / build_id(cfg) / platform_name / "record.toml"
+    if not local.is_file():
+        raise BuildError(f"no record of {build_id(cfg)} {platform_name}, in build.toml or at {local}")
+    return tomllib.loads(local.read_text())["archive"][0]
+
+
+def cache(cfg: dict, root: Path, platform_name: str) -> str:
+    """Add the dist archive to the Nix store as a fixed-output path and push it to Attic.
+
+    The path is the one a fixed-output derivation (`fetchurl`, flat mode) with
+    the recorded SHA-256 and the archive's name has, so nix/macos-app.nix
+    substitutes it from Attic and never needs an S3 read key. The S3 store is
+    the source of truth: when the archive is not on this executor, it is
+    fetched from there and checked against the record first, so a path the
+    cache lost is restored by running `cache` again.
+    """
+    version = cfg["electron"]["version"]
+    name = f"electron-v{version}-{platform_name}.zip"
+    entry = next((f for f in _archive_record(cfg, root, platform_name)["files"] if f["name"] == name), None)
+    if entry is None:
+        raise BuildError(f"the record of {build_id(cfg)} {platform_name} lists no {name}")
+    dest = root / "dist" / build_id(cfg) / platform_name
+    archive = dest / name
+    if not archive.is_file():
+        rclone, env, prefix = _store_remote(cfg)
+        dest.mkdir(parents=True, exist_ok=True)
+        run([rclone, "copyto", f"{prefix}/{name}", str(archive)], env=env)
+    digest = sha256_file(archive)
+    if digest != entry["sha256"]:
+        raise BuildError(f"{name} has SHA-256 {digest}; its record names {entry['sha256']}")
+    expected = capture([os.environ.get("NIX_STORE", "nix-store"), "--print-fixed-path", "sha256", digest, name])
+    added = capture([os.environ.get("NIX", "nix"), "store", "add-file", str(archive)])
+    if added != expected:
+        raise BuildError(f"nix store add-file made {added}, not the fixed-output path {expected}")
+    endpoint = os.environ.get("ATTIC_ENDPOINT", "")
+    cache_name = os.environ.get("ATTIC_CACHE", "")
+    token = os.environ.get("ATTIC_TOKEN", "")
+    if not (endpoint and cache_name and token):
+        raise BuildError(f"ATTIC_ENDPOINT, ATTIC_CACHE and ATTIC_TOKEN must be set to push {added}")
+    if any(c in token for c in "\r\n"):
+        raise BuildError("ATTIC_TOKEN must not contain line breaks")
+    # attic reads its server and token from $XDG_CONFIG_HOME/attic/config.toml;
+    # a private, temporary one keeps the token off every command line.
+    with tempfile.TemporaryDirectory() as config_home:
+        config = Path(config_home) / "attic" / "config.toml"
+        config.parent.mkdir(mode=0o700)
+        config.touch(mode=0o600)
+        config.write_text(f'default-server = "ahe"\n[servers.ahe]\nendpoint = {json.dumps(endpoint)}\n'
+                          f"token = {json.dumps(token)}\n")
+        run([os.environ.get("ATTIC", "attic"), "push", "--jobs", "1", cache_name, added],
+            env={"XDG_CONFIG_HOME": config_home})
+    log(f"cache: {added} pushed to {cache_name}")
+    return added
 
 
 def plan(cfg: dict, platform_name: str, patch_dir: Path) -> None:
@@ -501,7 +612,7 @@ def plan(cfg: dict, platform_name: str, patch_dir: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=["plan", "check-disk", "sync", "verify-source", "patch", "build",
-                                            "package", "record", "publish", "all"])
+                                            "package", "record", "publish", "cache", "all"])
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--root", type=Path, default=os.environ.get("AHE_ELECTRON_ROOT"))
     parser.add_argument("--platform", default="darwin-arm64")
@@ -537,11 +648,13 @@ def main() -> int:
             with Phase(root, "build", label):
                 build(cfg, root, args.platform)
         elif args.command == "package":
-            package(cfg, root, args.platform, args.patches)
+            package(cfg, root, args.platform)
         elif args.command == "record":
             record(cfg, args.config, root, args.platform)
         elif args.command == "publish":
             publish(cfg, root, args.platform)
+        elif args.command == "cache":
+            cache(cfg, root, args.platform)
         elif args.command == "all":
             plan(cfg, args.platform, args.patches)
             check_disk(root, floor)
@@ -551,7 +664,7 @@ def main() -> int:
             with Phase(root, "build", label):
                 build(cfg, root, args.platform)
             with Phase(root, "package", label):
-                package(cfg, root, args.platform, args.patches)
+                package(cfg, root, args.platform)
     except BuildError as error:
         print(f"electron-build: error: {error}", file=sys.stderr)
         return 1
