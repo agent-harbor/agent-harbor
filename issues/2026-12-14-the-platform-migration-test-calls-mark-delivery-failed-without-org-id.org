@@ -67,3 +67,10 @@
   revision. The 0.6.29 release's landing (=pin-0.6.29-land=) does not move
   the pin: it pins =3413f0c=, a Cargo.lock-only merge onto =867cecb=, so the
   error is unchanged there.
+
+  =3413f0c= lives only on platform branch =release-0.6.29-lock-m33=: its
+  merge into platform =agents= is refused for now, because platform
+  =agents='s lock (since =870e0f9=) carries Hub-Synced-Session-Search
+  edges agent-harbor =agents= does not have yet. Never delete that branch
+  while agents pins =3413f0c=; the pin bump above, to a platform =agents=
+  commit, retires the need for it.
