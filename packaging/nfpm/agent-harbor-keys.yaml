@@ -46,3 +46,9 @@ contents:
     dst: /etc/apk/keys/
     file_info:
       mode: 0644
+
+rpm:
+  # The RPM header records a build host, os.Hostname() unless set, so a fleet
+  # machine's name would be published:
+  # issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org
+  buildhost: agent-harbor
