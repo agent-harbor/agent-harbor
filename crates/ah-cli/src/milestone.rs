@@ -1982,39 +1982,48 @@ fn split_milestone_heading(title: &str) -> Option<(String, String)> {
 /// shared limitation: the same file was a plan to one tool and empty to the
 /// other.
 ///
-/// The accepted shape is now exactly `MILESTONE_HEADLINE_RE` in
-/// `js-libs/milestones-file/src/parser.ts`:
+/// The accepted shape is exactly `MILESTONE_HEADLINE_RE` in
+/// `js-libs/milestones-file/src/parser.ts`, which is the grammar of
+/// `ah-lib/specs/Milestones-Files.md` § "Milestone ID Format" with lowercase
+/// letters also allowed:
 ///
 /// ```text
-/// (?:[A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*
+/// (?:(?:[A-Za-z][A-Za-z0-9]*-)*[A-Za-z][A-Za-z0-9_.]*\d|(?:[A-Za-z][A-Za-z0-9]*-)+\d)[A-Za-z0-9_.]*
 /// ```
 ///
-/// an optional all-alphabetic `PREFIX-`, then a letter, then letters, digits,
-/// `_` and `.` — with at least one digit somewhere after the first letter, so
-/// that ordinary prose headings (`Deliverables`, `Verification`) are not
-/// mistaken for milestones.
+/// Zero or more `PREFIX-` segments (a letter, then letters and digits), then a
+/// core with no `-`: either a letter followed by letters, digits, `_` and `.`
+/// with at least one digit (`M0`, `F.13`, `IP-M1`), so that ordinary prose
+/// headings (`Deliverables`, `Verification`) are not mistaken for milestones;
+/// or, only after at least one prefix, a digit followed by the same characters
+/// (`DEL-9`, `CXP-EVM-6`, `YH-3a`, `M-S0L-12`). A bare `9` is not an id.
 ///
 /// `milestone_parser_conformance` holds the two implementations to this shape
 /// on every `.milestones.org` in `specs/`.
 fn is_milestone_id(value: &str) -> bool {
-    // Optional `PREFIX-`, where PREFIX is non-empty and all alphabetic.
-    // `-` is not in the body character class, so only a leading prefix can
-    // carry one — `M0-a` and `AB-CD-M1` are rejected under both rules.
-    let core = match value.split_once('-') {
-        Some((prefix, rest))
-            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphabetic()) =>
+    // `-` is in neither core's character class, so every `-`-separated
+    // segment but the last is a prefix and the last is the core. No
+    // backtracking is needed: `M0-a` is rejected because `a` is no core.
+    let mut segments = value.split('-');
+    let core = segments.next_back().unwrap_or_default();
+    let mut prefixes = 0usize;
+    for prefix in segments {
+        let mut chars = prefix.chars();
+        if !(chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric()))
         {
-            rest
+            return false;
         }
-        _ => value,
-    };
-
-    let mut chars = core.chars();
-    if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
-        return false;
+        prefixes += 1;
     }
 
-    let mut saw_digit = false;
+    let mut chars = core.chars();
+    let mut saw_digit = match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() => false,
+        // A numeric core (`DEL-9`) needs a prefix; a bare number is no id.
+        Some(c) if c.is_ascii_digit() && prefixes > 0 => true,
+        _ => return false,
+    };
     for c in chars {
         if !(c.is_ascii_alphanumeric() || c == '_' || c == '.') {
             return false;
@@ -2431,6 +2440,56 @@ fn parse_verification_entry(text: &str) -> Option<Verification> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Milestones-Files.md` § "Milestone ID Format", lenient (lowercase) form.
+    #[test]
+    fn milestone_id_grammar_accepts_prefix_numeric_ids() {
+        for id in [
+            "M0",
+            "M0b",
+            "M17B",
+            "F.13",
+            "IP-M1",
+            "P0-M1",
+            "AB-CD-M1",
+            "DEL-9",
+            "CS-5",
+            "ID-1",
+            "CXP-EVM-6",
+            "YH-3a",
+            "SB-2b",
+            "M-S0L-12",
+            "LI0-2",
+            "m1",
+        ] {
+            assert!(is_milestone_id(id), "{id} should be a milestone id");
+        }
+        for id in [
+            "",
+            "9",
+            "12a",
+            "-9",
+            "DEL-",
+            "DEL--9",
+            "Solana",
+            "COMPLETE",
+            "CS-Complete",
+            "none",
+            "[2026-07-16:",
+            "M4-perf",
+            "MR-M3:",
+            "M8/M11",
+            "M0-a",
+            "MW92-EMU-MILESTONES",
+        ] {
+            assert!(!is_milestone_id(id), "{id:?} should not be a milestone id");
+        }
+        assert_eq!(
+            split_milestone_heading("DEL-4: Ship the chain"),
+            Some(("DEL-4".to_string(), "Ship the chain".to_string()))
+        );
+        assert_eq!(split_milestone_heading("9: Not a milestone"), None);
+    }
 
     // No mocks: the domain test parses the same valid Org fixture as the real
     // compiled CLI integration test and executes the production semantic gate.

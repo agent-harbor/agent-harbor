@@ -152,6 +152,8 @@ import {
   type ViewerOpen,
 } from './viewer-opens.js';
 import { PROTOCOL_MAJOR, PROTOCOL_MINOR } from './protocol.js';
+import { resolveStateRoot } from './plugin-storage.js';
+import { TimeseriesStore, retentionFromEnv } from './timeseries-store.js';
 import { parseConsumes, parseProvides } from './services.js';
 
 /** The default tenant a single-tenant (pre-X9b) deployment runs under. */
@@ -795,8 +797,16 @@ async function main(): Promise<void> {
   // core; a recording the environment selects (tests only) answers in-process.
   const coreCalls = new CoreServiceRoundTrip(serviceTimeoutMs());
   const recordedCore = recordedCoreServicesFromEnv();
+  // PF-AREQ6 / PF-AREQ7: the state root a granted plugin's storage directory
+  // and time series live under (`AH_PLUGIN_HOST_STATE_DIR`, else the XDG state
+  // directory); with none, both capabilities answer `unavailable`.
+  const stateRoot = resolveStateRoot(process.env);
   const host = new LiveServiceHost({
     caps,
+    stateRoot,
+    ...(stateRoot !== null
+      ? { timeseriesStore: new TimeseriesStore(stateRoot, retentionFromEnv(process.env)) }
+      : {}),
     // Protocol 1.3: a granted plugin's `ctx.sessions.list`, asked of the core.
     sessionsSource: request => sessions.ask(request),
     // Protocol 1.7: a granted plugin's `ctx.repositories.query`, asked of the core.

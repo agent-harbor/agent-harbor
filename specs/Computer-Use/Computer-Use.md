@@ -308,7 +308,7 @@ All tools in Tiers 1–3 and Script Execution accept an optional `session?: stri
 
 **Remote view.** `desktop_remote_view_start`, `desktop_remote_view_stop` and `desktop_remote_view_status` take a required `session`, and act only on the desktop session the MCP server was started for (`ah desktop mcp-server --session <id>`, which `--with-desktop` configures): a name or id that resolves to any other session is refused, as is every call to a server started with no session. Their answers never carry the access token, and a view an agent starts binds to loopback (`127.0.0.1`, `::1`, `localhost`) or a Unix-domain socket (`unix:<path>`) only: the `wayvnc` server endpoint and, for every provider, the noVNC web client's address. The operator's `ah desktop session remote-view` verbs are not limited this way.
 
-Follow-ups: the RustDesk relay of an agent-started view is the agent's choice today, so its desktop stream can be routed through a relay the agent names (SEC-733; the relay is to come from host or operator configuration only); the RustDesk host's IPC socket is shared system-wide and its owner, mode and peer checks are unverified (SEC-732).
+☐ Targets: the RustDesk relay of an agent-started view is to come from host or operator configuration only, never from the agent (SEC-733); the RustDesk host's IPC socket is to have its owner, mode and peer verified (SEC-732).
 
 #### Agent and Task Integration
 
@@ -827,20 +827,23 @@ Appium is session-scoped, supervised by a host-level session manager:
 - On macOS and Windows, the session manager ensures Appium targets the correct user session.
 - The session manager handles crash recovery: if Appium dies, it is restarted and re-bound to the same session without changing `sessionId`.
 
-**Who can drive a login session's Appium.** Appium authenticates no caller, and on macOS its server runs in the operator's login session, so whoever can send it `POST /session` can drive Terminal. A macOS login session's server is therefore closed to other users and to sandboxed agents; what it does not stop is listed under "Not covered" below:
+**Who can drive a login session's Appium.** On macOS a login session's Appium server runs in the operator's login session and can drive Terminal, so it is closed to other users and to sandboxed agents; the targets and what is not covered are listed below:
 
 - **A secret base path.** Each server serves WebDriver only under its own base path, `/ah-` and 64 hex digits (256 random bits); every other path answers 404. The endpoint a session records (`appiumEndpoint`, the registry entry, the server record) is the origin plus that path, and it is kept where only the operator can read it: the session's metadata is a `0600` file in a `0700` directory this user owns, and one another user owns or could write into is refused rather than used, so a temporary directory shared by several users cannot expose or replace it. Error messages, `restart-appium` and the JSON of `ah desktop session new`, `info`, `list` and `show` print it redacted (`/<secret>`). The path reaches Appium in a `0600` config file (`appium server --config`), never in argv, and the config file and the server's log (which also names the path) live in a `0700` directory of the session's artifacts, below an `ah-desktop-artifacts` directory held to the same rule. A restart keeps the path, so clients that resolved the session keep working.
-- **Reserved ports, denied to sandboxed agents.** The server listens on 127.0.0.1, on a port from the reserved range 47230–47245. A sandboxed agent allowed the network could otherwise read the secret from the session registry (same uid); the macOS sandbox profile denies that whole range, and the Mac2 driver's WebDriverAgent port (10100), which has no secret at all ([Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)).
+- **Reserved ports, denied to sandboxed agents.** The server listens on 127.0.0.1, on a port from the reserved range 47230–47245. The macOS sandbox profile denies that whole range to sandboxed agents, those allowed the network included, and the Mac2 driver's WebDriverAgent port (10100) as well ([Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)).
 - **Bounded by its host.** The server is detached so another `ah` process can restart it, but a watcher beside it stops it once the session's lifecycle host is gone (compared by pid and start time), so a host that dies without its teardown — SIGKILL, a crash — does not leave the login session drivable.
 - **The kill switch ends it.** `ah desktop stop-all` ends every session that drives the operator's own login session, whose teardown stops its server, before it revokes input at the daemon; isolated and mock sessions are left running. That half needs no daemon, so it works when the daemon cannot be reached.
 
 **Starting one is the operator's decision.** Nothing starts a login-session server implicitly: a verb that finds no session refuses instead of creating one, and the daemon ignores a caller's request to create a fresh session (`force_new`), so a caller it admits can use only a session the operator started.
 
+Targets:
+
+- ☐ WebDriverAgentMac (port 10100 by default) binds loopback only and accepts requests only from the session that started it (SEC-764, SEC-776).
+- ☐ On Linux, the AT-SPI WebDriver of a session the operator starts explicitly with the `local` backend accepts requests only from the session that started it (SEC-734, SEC-776). An implicit start is refused there.
+
 Not covered:
 
-- WebDriverAgentMac itself listens unauthenticated (port 10100 by default) while a Mac2 session is open; only sandboxed agents are kept off it, and whether it binds loopback only is unverified (follow-up SEC-764).
 - A process running unsandboxed as the operator's own user can read the secret from the session's metadata or registry entry and drive the server directly, outside the daemon's consent, audit and kill switch. This is by design: such a process already has the operator's privileges.
-- On Linux, the AT-SPI WebDriver of a session the operator starts explicitly with the `local` backend listens on a fixed loopback port with no authentication (follow-up SEC-734). Only the implicit start is refused there.
 
 - This architecture is established as shared infrastructure before platform feature work, not discovered mid-track.
 

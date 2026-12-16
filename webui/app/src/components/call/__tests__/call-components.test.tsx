@@ -140,6 +140,23 @@ describe('CallPanel', () => {
     expect(screen.getByText(/may state details the brief does not back/i)).toBeTruthy();
   });
 
+  it('hides the prototype warning when prototype is false', () => {
+    render(() => (
+      <CallPanel
+        state="listening"
+        talker="minicpm"
+        entries={entries}
+        timings={[]}
+        decisions={[]}
+        brief="# Call brief"
+        prototype={false}
+        onHangup={() => undefined}
+      />
+    ));
+    expect(screen.queryByTestId('call-prototype-disclaimer')).toBeNull();
+    expect(screen.queryByText(/may state details the brief does not back/i)).toBeNull();
+  });
+
   it('reports per-turn latencies and their median', () => {
     render(() => (
       <CallPanel

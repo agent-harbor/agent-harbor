@@ -278,6 +278,17 @@ impl<T: Metric> Family<T> {
         self.series.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
     }
 
+    /// Removes the series for `values`, so the family no longer renders it;
+    /// `true` when there was one. For a series whose value has become unknown,
+    /// which must be absent rather than read a stale value or 0 (the fleet
+    /// balance's supplies, FBAL-M4, choice of 2026-12-15). A caller that
+    /// still holds the series from [`Self::with`] writes to a detached copy;
+    /// the next [`Self::with`] starts a new one.
+    pub fn remove(&self, values: &[&str]) -> bool {
+        let key = self.key(values);
+        self.series.write().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some()
+    }
+
     fn key(&self, values: &[&str]) -> String {
         let mut key = String::new();
         for (i, (name, value)) in self.label_names.iter().zip(values).enumerate() {
@@ -298,6 +309,18 @@ impl<T: Metric> Family<T> {
         let _ = writeln!(out, "# TYPE {} {}", self.name, T::TYPE);
         for (labels, metric) in series.iter() {
             metric.render(out, self.name, labels);
+        }
+    }
+}
+
+impl Family<Gauge> {
+    /// Sets every series recorded so far to 0. The family keeps its series
+    /// (nothing removes one), so a writer that sets the current values after
+    /// a reset leaves the series it no longer sets at 0 rather than at a
+    /// stale value: the fleet balance's gauges, whose pools come and go.
+    pub fn reset(&self) {
+        for series in self.series.read().unwrap_or_else(|e| e.into_inner()).values() {
+            series.set(0.0);
         }
     }
 }
@@ -421,5 +444,46 @@ mod tests {
             out,
             "# HELP s_seconds_total help\n# TYPE s_seconds_total counter\ns_seconds_total 1.75\n"
         );
+    }
+
+    /// A reset zeroes every series a gauge family recorded, and a series set
+    /// after it reads its new value: a pool that disappears reads 0, not its
+    /// last value (FBAL-M4).
+    #[test]
+    fn a_gauge_family_reset_zeroes_every_series() {
+        let family = Family::new("g", "help", &["pool"], Gauge::default);
+        family.with(&["any"]).set(4.0);
+        family.with(&["macos"]).set(2.0);
+        family.reset();
+        family.with(&["any"]).set(5.0);
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(
+            out,
+            "# HELP g help\n# TYPE g gauge\ng{pool=\"any\"} 5\ng{pool=\"macos\"} 0\n"
+        );
+    }
+
+    /// A removed series is no longer rendered, the others are; removing one
+    /// that is not there reports it; a family whose last series is removed
+    /// renders nothing, and a later write starts the series afresh.
+    #[test]
+    fn a_removed_series_is_absent_from_the_render() {
+        let family = Family::new("g", "help", &["pool"], Gauge::default);
+        family.with(&["any"]).set(4.0);
+        family.with(&["macos"]).set(2.0);
+        assert!(family.remove(&["macos"]));
+        assert!(!family.remove(&["macos"]));
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(out, "# HELP g help\n# TYPE g gauge\ng{pool=\"any\"} 4\n");
+        assert!(family.remove(&["any"]));
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(out, "");
+        family.with(&["macos"]).set(1.0);
+        let mut out = String::new();
+        family.render(&mut out);
+        assert_eq!(out, "# HELP g help\n# TYPE g gauge\ng{pool=\"macos\"} 1\n");
     }
 }

@@ -408,8 +408,8 @@ id = "sherpa-onnx-tts"
 kind = "sherpa-onnx-tts"
 model_family = "kokoro"
 model = "/definitely/missing/tts/kokoro-int8-multi-lang-v1_1"
-voice = "af_heart"
-speaker_id = 3
+voice = "af_maple"
+speaker_id = 0
 language = "en"
 
 [[voice.backends.tts]]
@@ -417,8 +417,8 @@ id = "kokoro"
 kind = "sherpa-onnx-tts"
 model_family = "kokoro"
 model = "/definitely/missing/tts/kokoro-int8-multi-lang-v1_1"
-voice = "af_heart"
-speaker_id = 3
+voice = "af_maple"
+speaker_id = 0
 language = "en"
 
 [[voice.backends.tts]]
@@ -446,7 +446,8 @@ language = "en"
     assert_eq!(generic.id(), SHERPA_ONNX_TTS_ID);
     assert_eq!(kokoro.id(), KOKORO_TTS_ID);
     assert_eq!(kitten.id(), KITTEN_TTS_ID);
-    assert_eq!(kokoro.capabilities().voices, vec!["af_heart"]);
+    // The v1.1 model's speaker table (kokoro_speakers.rs): af_maple is 0.
+    assert_eq!(kokoro.capabilities().voices, vec!["af_maple"]);
     assert_eq!(kitten.capabilities().voices, vec!["expr-voice-2-f"]);
     assert!(matches!(
         kokoro.availability(),

@@ -1,0 +1,156 @@
+#+TITLE: A remote-proxy session's gap markers echo through the hub and flood the CLI log at INFO
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ 2a5610a4bf
+  :area: crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs, crates/ah-tui/src/live_usage_feed.rs, crates/ah-tui/src/record.rs, crates/ah-rest-server/src/handlers/sessions.rs
+  :host: xps-nixos, =ah= 0.6.26-dev (=~/.nix-profile=), 12 recorded =ah claude= launches in remote-proxy mode
+  :END:
+
+* Observed
+
+  =~/.local/share/agent-harbor/agent-harbor.log= on xps-nixos rotates at
+  10 MB every 5-7 minutes. Its five files (=.log= to =.log.4=) cover only
+  02:26:23Z-02:52:58Z (26.6 minutes) and hold 177,546 lines:
+
+  | what                                         | lines   |
+  |----------------------------------------------+---------|
+  | =ah::live_usage= "live view counted a usage record" | 175,515 |
+  |   of them =source=gap=                         | 175,497 |
+  |   =source=transcript=                          | 15      |
+  |   =source=remote= (=remote-proxy=)             | 3       |
+  | everything else                              | 2,031   |
+
+  That is about 6,600 =INFO= lines a minute, at up to 344 a second. Every
+  gap line carries an empty =request_id= and =role=, =partial=true=, and the
+  same =counted= as that session's previous line:
+
+  #+begin_example
+  2026-12-16T02:52:44.479308Z  INFO ah::live_usage: live view counted a usage record request_id= role= source=gap counted=13 partial=true estimated=false
+  #+end_example
+
+  The lines come in per-session batches of a fixed size, about every
+  1.6 seconds (=counted= tells the sessions apart):
+
+  | =counted= | gap lines per batch | batches, 02:31:45-02:37:05 | 02:54:48-02:57:31 |
+  |-----------+---------------------+----------------------------+-------------------|
+  | 2         | 8                   | 200                        | 102               |
+  | 13        | 6                   | 217                        | 106               |
+  | 69        | 4                   | 226                        | 107               |
+  | 10918     | 1 + 6               | 398                        | 199               |
+  | 1         | ~76 (several sessions) | –                       | –                 |
+
+  The batch size stays the same for 25 minutes. Over the same window the log
+  has no "usage records of the remote proxy were lost" warning (the reader's
+  own =seq= hole) and no "the hub usage stream ended; reconnecting" line. The
+  rotation leaves less than half an hour of history, which also pushed out
+  the daemon eviction logs agent-upgrades was looking for.
+
+* Expected
+
+  [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] LRC-AREQ1
+  covers the hub's own gap markers (a stream that fell behind, a cut backlog,
+  an unbound owner) and the reader's =seq= holes. The recorder reads the
+  hub's stream and "passes only =remote-proxy= records on", along with those
+  markers. The hub's copy of what the device itself uploaded is not passed on
+  (=usage_feed.rs= module doc). A gap marker is news once. A session with no
+  new loss should add no gap marker, and therefore no log line.
+
+  [[file:../specs/Logging-Guidelines.md][Logging-Guidelines.md]]: INFO is for
+  "regular but significant events" and should have "minimal performance
+  impact". A line per gap marker is unbounded once markers repeat.
+
+* Evidence
+
+  The counts were taken on xps-nixos with read-only commands over the
+  rotated logs, with ANSI colour stripped:
+  - =sed 's/\x1b\[[0-9;]*m//g' agent-harbor.log* | grep ah::live_usage=;
+  - lines counted per =source=, per =counted=, and per 10 ms bucket (=cut -c12-21 | uniq -c=).
+
+  The code was read on origin/agents 2a5610a4bf. None of these files changed
+  between a8db5052db (0.6.26) and 2a5610a4bf, except =record.rs= in unrelated
+  parts:
+  - =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs=;
+  - =crates/ah-tui/src/live_usage_feed.rs=;
+  - =crates/ah-rest-server/src/proxy_usage.rs=;
+  - =crates/ah-llm-cost/src/live_usage.rs=;
+  - =crates/ah-rest-client/src/herd.rs=.
+
+  The loop, read from the code (inferred: not reproduced in a test):
+
+  1. =usage_feed.rs= reads =GET /api/v1/sessions/{id}/events?kinds=llm_usage=.
+     =from_remote_proxy()= admits =remote-proxy= /and/ =gap= records.
+     The replay check (=identified=) applies only to records with a request
+     id, so a gap marker is always sent on.
+  2. For a session with a row, =stream_session_events=
+     (=handlers/sessions.rs=) builds the stream with =build_session_event_sse=.
+     That merges the session's durable timeline (the events the device's
+     daemon uploaded, which carry SSE ids) with the proxy bus's frames (no
+     id). A gap marker the device uploaded therefore comes back on this
+     stream.
+  3. =record.rs= hands each record to =LiveUsageFeed::offer_remote=. A gap
+     marker has no =seq=, so it goes to =admit=, where
+     =UsageLedger::ingest= returns =Ingested::Gap= for every marker. Gap
+     markers are never de-duplicated, so =admit= passes each one on.
+  4. =write_usage_record= writes the passed marker to the recording, to the
+     daemon (which uploads it to the hub timeline, step 2) and to the live
+     view, which logs it at INFO ("live view counted a usage record",
+     =record.rs=, =LIVE_USAGE_LOG_TARGET=).
+
+  Each marker that ever entered a session therefore circulates once per
+  upload round trip (~1.6 s here) for the rest of the session. That fits a
+  fixed batch size per session at a steady period, with no reconnect lines
+  and no =seq= warnings. The paced reconnect (=StreamPacer::ended=, at least
+  the 0-30 s spread) cannot produce a 1.6 s period.
+
+  Also inferred, not measured: each lap writes the markers again to the
+  session's recording and to the hub's timeline, so both grow by a marker per
+  lap. That is about 6,600 events a minute on this host.
+
+* Suggested direction
+
+  - *Break the loop where it starts.* In =usage_feed.rs=, pass on a gap
+    marker only from the proxy bus frames. Those carry no SSE id, and the
+    timeline's events do. An identified =gap= event is the device's own
+    upload coming back, so drop it the way the hub's copy of the device's
+    records is meant to be dropped. The recorder could instead keep only the
+    first gap marker per hub connection, but the id test is exact.
+  - *Log a gap at INFO once.* In =record.rs=, log "live view counted a usage
+    record" at INFO for a record that changed the ledger's count. Log a gap
+    marker at INFO only when it turns the figures partial (the first one).
+    Log later markers at DEBUG. =remote_llm_proxy_e2e.rs= reads the line at
+    =RUST_LOG=info=, but it needs only records with a request id, which stay
+    at INFO.
+  - Both changes are needed. The first removes the traffic and the
+    recording/timeline growth. The second bounds the log for any other
+    repeating gap source, such as a hub whose subscriber keeps lagging.
+
+* Related
+
+  - [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] LRC-AREQ1 (gap markers, the recorder's reading of the hub stream, "Reconnecting to the hub's stream").
+  - [[file:../specs/Logging-Guidelines.md][Logging-Guidelines.md]] (INFO volume).
+  - agent-upgrades' daemon-eviction investigation on xps-nixos, whose logs this rotation erased.
+
+* Proposed red tests
+
+  1. *The loop* (=crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs=
+     tests, which run the feed against a real local axum server):
+     =a_gap_marker_the_timeline_echoes_is_not_passed_on=.
+     - The stand-in hub serves one session stream. It sends the bus's gap
+       marker without an id, then the same marker three times as timeline
+       events with ids (=id: 1..3=), as the device's uploads would come back.
+     - Assert the feed's receiver gets exactly one gap marker.
+     - Red on 2a5610a4bf, which passes on all four.
+  2. *The log bound* (=crates/ah-tui=, a recorder live-view test with a
+     tracing capture, at INFO): =an_idle_session_logs_gap_markers_at_info_at_most_once=.
+     - Feed the live view one usage record, then 100 gap markers over a
+       simulated minute, with no new record.
+     - Assert that at most 2 =ah::live_usage= lines are at INFO: the record
+       and the first gap.
+     - Red on 2a5610a4bf, which logs 101.
+     - Negative control: the same run with 100 distinct request ids logs 100
+       INFO lines, so the bound does not hide real records.
+
+  Not run here; both need a Rust build host.

@@ -407,8 +407,9 @@ and the Desktop App's onboarding wizard
   have a knob for animation speed I guess"). Both are account preferences
   by the same rules, THM-8a to THM-8i word for word with "motion" (or
   "motion speed") for "theme": their account fields are `motion` (`system`,
-  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), both ☐
-  planned on the server ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
+  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), kept by the
+  server as opaque strings it checks only for shape, so a new value needs no
+  server change ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
   their device copies are `ah.ui.motion` and `ah.ui.motionSpeed`, their
   pending marks `ah.ui.motion.pending` and `ah.ui.motionSpeed.pending`;
   `?motion=` / `?motionSpeed=` pins that setting on a page; and `system`

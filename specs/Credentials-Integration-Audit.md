@@ -102,8 +102,11 @@ Notable properties:
   `/healthz`, `/readyz`, `/version`, `/docs/*`, `/openapi.json`,
   `/api/v1/openapi.json` (`auth.rs:251`–`257`).
 - **`requires_auth()` is false when no key/secret is configured**
-  (line 103), which means a deployment without either flag silently
-  serves traffic **unauthenticated**. No startup WARN is logged.
+  (`auth.rs:234`). The server logs at WARN at start when it is false
+  (`AuthConfig::log_startup_summary`, `auth.rs:259`–`283`, called from
+  `server.rs:1243`). `ah server start` refuses a non-loopback REST bind
+  without authentication (`crates/ah-cli/src/daemon/runtime.rs:2166`–`2171`).
+  ☐ Requirement: the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule and refuse to serve unauthenticated on a non-loopback address (SEC-856).
 
 The middleware is wired in `crates/ah-rest-server/src/server.rs:423`–
 `440` alongside `tenant_middleware`, `rate_limit_middleware`, and
@@ -324,7 +327,7 @@ deployments but needs a retention policy for enterprise.
 | K8s/KubeVirt ServiceAccount + Role/RoleBinding gen      | D     | `crates/ah-cloud-vm/src/kubernetes.rs:161`       |
 | Auth + authz events emitted into audit log from auth.rs | G     | `crates/ah-rest-server/src/auth.rs:284`          |
 | Docs reflect shipped vs planned                         | H     | `specs/Executor-Enrollment.md §3.5`              |
-| Server logs WARN when `requires_auth()` is false        | minor | `crates/ah-rest-server/src/auth.rs:103`          |
+| Refuse to serve unauthenticated off loopback (SEC-856)  | minor | `crates/ah-rest-server/src/main.rs`              |
 | K8s adapter drops `danger_accept_invalid_certs(true)`   | minor | `crates/ah-cloud-vm/src/kubernetes.rs:87`        |
 | Audit-log retention / off-host shipping                 | minor | `crates/ah-local-db/src/models.rs`               |
 

@@ -688,8 +688,8 @@ repos:
         files: ^(?:Justfile|\.pre-commit-config\.yaml|scripts/(?:test_just_variadic_args\.py|nix-env\.sh))$
         pass_filenames: false
 
-      # The clippy hook sets a variable that works around a toolchain bug
-      # (scripts/hooks/clippy-lint-args.sh). This hook rebuilds a two-crate
+      # The clippy hook sets variables that work around a toolchain bug
+      # (scripts/hooks/clippy-lint-args.sh). This hook rebuilds a three-crate
       # probe workspace with the hook's arguments whenever the toolchain pin or
       # the workaround changes, and prints a WARNING when the toolchain no
       # longer needs the workaround or the workaround no longer matches. It
@@ -854,15 +854,24 @@ repos:
           # The clippy arguments come from scripts/hooks/clippy-lint-args.sh,
           # together with a workaround derived from them for toolchain 1.94.1
           # (e408947bf): under --no-deps it records them in the dep-info of a
-          # non-primary path dependency as the variable `linux`, so every run
-          # re-checks that crate and every crate above it. Setting `linux` to
-          # the recorded value, for this one cargo only, keeps repeated runs
-          # warm. Remove it once the pinned toolchain records CLIPPY_ARGS for
-          # such crates, which the clippy-depinfo-workaround-check hook reports
-          # (issues/2026-12-04-under-no-deps-clippy-records-clippy-args-as-linux-so-every-run-re-checks-path-dependencies.org).
+          # non-primary path dependency under a variable name that is not
+          # CLIPPY_ARGS and differs by platform and crate (`linux`, `macos`,
+          # `64`, a feature name, ...), so every run re-checks that crate and
+          # every crate above it. The workaround reads those names from the
+          # dep-info earlier runs left in the target directory, and the entry
+          # sets each to the recorded value for this one cargo only, which
+          # keeps repeated runs warm. cargo resolves a relative target
+          # directory against this one. Remove it once the pinned toolchain
+          # records CLIPPY_ARGS for such crates, which the
+          # clippy-depinfo-workaround-check hook reports
+          # (issues/2026-12-15-clippy-records-clippy-args-under-names-other-than-linux-so-the-depinfo-workaround-misses-some-crates.org).
           . scripts/hooks/clippy-lint-args.sh || exit 1
+          clippy_depinfo_workaround_env "${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-target}}"
+          if [ "${#CLIPPY_DEPINFO_WORKAROUND_REFUSED[@]}" -gt 0 ]; then
+            echo "clippy: the dep-info workaround may not set ${CLIPPY_DEPINFO_WORKAROUND_REFUSED[*]}, so the crates recording CLIPPY_ARGS under that name are re-checked on every run (scripts/hooks/clippy-lint-args.sh)" >&2
+          fi
           STARTED=$SECONDS
-          env "$CLIPPY_DEPINFO_WORKAROUND_VAR=$CLIPPY_DEPINFO_WORKAROUND_VALUE" cargo clippy --locked $SCOPE --tests --all-targets $FEATURES "${CLIPPY_HOOK_CARGO_ARGS[@]}" -- "${CLIPPY_HOOK_LINT_ARGS[@]}"
+          env "${CLIPPY_DEPINFO_WORKAROUND_ENV[@]}" cargo clippy --locked $SCOPE --tests --all-targets $FEATURES "${CLIPPY_HOOK_CARGO_ARGS[@]}" -- "${CLIPPY_HOOK_LINT_ARGS[@]}"
           STATUS=$?
           # The pre-push run adds the result and its duration to the report of
           # the push, which the verbose clippy-push-gate-report hook prints.
