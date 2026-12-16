@@ -247,6 +247,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::ExtensionInstallResponse,
             ah_rest_api_contract::ExtensionUninstallRequest,
             ah_rest_api_contract::ExtensionUninstallResponse,
+            ah_rest_api_contract::SetupLeftOperation,
             ah_rest_api_contract::ExtensionPartGrant,
             ah_rest_api_contract::ExtensionGrantsResponse,
             ah_rest_api_contract::ExtensionApprovalsRequest,
