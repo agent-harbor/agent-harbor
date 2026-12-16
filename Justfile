@@ -3428,6 +3428,11 @@ lychee-clean-cache:
 allow-urls *urls:
     ./scripts/lychee-allow-urls.sh {{urls}}
 
+# lint-specs' checks (markdownlint, cspell, lychee) on the given spec paths
+# only, every one fatal; for a plan that verifies its own specs.
+lint-spec-paths +paths:
+    scripts/lint-spec-paths.sh {{paths}}
+
 # Spell-check Markdown with cspell (uses default dictionaries unless configured)
 md-spell:
     cspell "specs/**/*.md"

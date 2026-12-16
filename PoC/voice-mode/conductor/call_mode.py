@@ -55,6 +55,7 @@ from screen import stt_prompt
 import talker_prompts_bg
 import whisper_tokens
 from talker_prompts import brief_item, talker_instructions
+from verdict_review import parse_inbox_command
 
 KINDS = ("urgent", "call_request")
 
@@ -220,6 +221,12 @@ def read_back_decision(reply: str, user_text: str) -> str | None:
     if not m or not _YES.match(user_text or "") or _NO.search(user_text or ""):
         return None
     return m["what"].strip().rstrip(".,;").strip() or None
+
+
+# The engine's own words in the call (a verdict read back, "Next, item 2 of 3: ..."),
+# said by the talker word for word: the verdict's text is the record, so the talker
+# must not paraphrase it (Voice-Read-Back.md § What Is Read Back).
+READ_BACK_ITEM = ("[read back] Say exactly the following words, and nothing else, then stop and listen: \"{text}\"")
 
 
 def next_item_text(n: int, of: int) -> str:
@@ -517,6 +524,16 @@ class CallConductor(Conductor):
         self.opening_prepared = opening_prepared
         self._opening_was_prepared = False
         self.next_turn = None  # the turn whose words were a "next" phrase
+        # Why the item ends on the user's word: user_next, user_skip or user_back. With
+        # `commands` (the engine's review is on: Voice-Channel.md § Moving between items),
+        # "skip", "back" and "end" are commands of their own, and "next" ends an item even
+        # after its decision (the `command` advance waits for it).
+        self.next_reason = None
+        self.commands = False
+        # While the engine waits for an answer (a verdict read back, the 3 s before the next
+        # item), the user's words go to `listening` (call_server.py) instead of being a turn
+        # of the conversation: the talker does not reply and the assistant is not asked.
+        self.listening = None
         self.item_decided = False
         self.item_done_sent = False
         self.item_decisions: list[str] = []
@@ -614,12 +631,52 @@ class CallConductor(Conductor):
             return
         self.summary = summary
         self.next_turn, self.item_decided, self.item_done_sent = None, False, False
+        self.next_reason = None
         self._read_back = None
         self.item_decisions = []
         self.opening_from = time.time()
         await self.talker.inject_text(brief_item(summary), role="system", respond=False)
         self.requests.append({"kind": "opening", "turn": self.turn_no})
         await self.talker.inject_text(self.language.next_item(n, of), role="system", respond=True)
+
+    def command(self, command: str):
+        """The hub's next, back or skip (Voice-Channel.md § Moving between items): the
+        item ends at once; a command never waits."""
+        if not self.multi or self.item_done_sent or self.ended or command not in ("next", "back", "skip"):
+            return
+        self.next_turn, self.next_reason = self.turn_no, f"user_{command}"
+        self.item_done_sent = True
+        self.emit({"type": "item_done", "reason": self.next_reason, "decisions": list(self.item_decisions)})
+
+    async def say(self, text: str):
+        """Have the talker say `text` word for word (a verdict read back, the next item's name)."""
+        if self.ended:
+            return
+        self.requests.append({"kind": "readback", "turn": self.turn_no})
+        await self.talker.inject_text(READ_BACK_ITEM.format(text=text), role="system", respond=True)
+
+    async def _turn_complete(self, now, how):
+        """While the engine waits for an answer, the user's turn is transcribed for it
+        and the talker does not reply."""
+        if self.listening is None:
+            await super()._turn_complete(now, how)
+            return
+        self.cur["turn_end"] = now
+        self.cur["turn_end_how"] = how
+        self.mark("turn_complete", now, self.turn_no, how=how, held_for="answer")
+        await self.talker.commit_and_respond(respond=False)
+        self.quiet_since = now
+        if self.stt is not None:
+            asyncio.create_task(self._transcribe(self.turn_no, bytes(self.turn_audio)))
+
+    def _brain_event(self, event):
+        if self.listening is not None and event.get("type") == "user":
+            return  # an answer to the engine is not asked of the assistant
+        super()._brain_event(event)
+
+    def _maybe_partial(self):
+        if self.listening is None:
+            super()._maybe_partial()
 
     def _maybe_item_done(self):
         """An inbox item is done once its decision is confirmed or the user asked to
@@ -630,7 +687,7 @@ class CallConductor(Conductor):
             replies = [r for r in self.responses.values() if r["kind"] == "reply" and r["turn"] == self.next_turn]
             if not (replies and all(r.get("done") for r in replies)) or self.player.playing:
                 return
-            reason = "user_next"
+            reason = self.next_reason or "user_next"
         elif self.item_decided:
             if self.player.playing or self.requests or self.talker_busy:
                 return
@@ -721,6 +778,19 @@ class CallConductor(Conductor):
             text = (event.get("text") or "").strip()
             if text:
                 self.emit({"type": "transcript", "role": "user", "turn": event.get("turn"), "text": text})
+            if self.listening is not None:
+                self.listening(text)  # an answer to the engine, not a turn of the conversation
+                return
+            command = parse_inbox_command(text) if self.commands and self.multi else None
+            if command == "end" and self.end_turn is None:
+                self.end_turn = event.get("turn")
+                self._timers.append(asyncio.create_task(self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
+                self._maybe_end_after_reply()
+                return
+            if command in ("skip", "back") and self.next_turn is None:
+                self.next_turn, self.next_reason = event.get("turn"), f"user_{command}"
+                self._maybe_item_done()
+                return
             if self.language.end(text) and self.end_turn is None:
                 self.end_turn = event.get("turn")
                 self._timers.append(asyncio.create_task(
@@ -735,7 +805,8 @@ class CallConductor(Conductor):
                         self._decision(confirmed)
                     else:  # the brain's own DECISION for this turn is preferred; this one if it has none
                         self._pending_read_back = confirmed
-            if self.multi and self.language.next(text) and self.next_turn is None and not self.item_decided:
+            if (self.multi and self.language.next(text) and self.next_turn is None
+                    and (not self.item_decided or self.commands)):
                 self.next_turn = event.get("turn")
                 self._maybe_item_done()
         elif stage == "talker_response_done":

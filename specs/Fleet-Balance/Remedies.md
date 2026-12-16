@@ -342,7 +342,11 @@ at `execute` only when all of these hold:
   admissions therefore cannot pass the caps together. A failed provisioning
   releases its reservation; a held unit's reservation is replaced by its
   metered charges as they are reconciled, and released when it is terminated
-  (☐ Proposed 2026-11-30).
+  (☐ Proposed 2026-11-30). Its verification,
+  `test_concurrent_rental_admissions_never_pass_the_caps`, waits under
+  FBAL-M4's Deferred work in
+  [the Fleet-Balance plan](../../milestones/2026-11-18-Fleet-Balance-Feed.milestones.org)
+  for the rental plan.
 - No remedy policy makes Agent Harbor buy a subscription or a machine. A
   purchase is paid by Agent Harbor only in a session the operator granted the
   payment capability, within its caps and payees, from a vault payment method

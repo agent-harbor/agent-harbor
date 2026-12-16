@@ -43,10 +43,11 @@ fn balance_lines() -> Vec<String> {
 
 /// A snapshot sets each pool's supplies, binding flags and waiting work
 /// (the sum of the five kinds, each non-zero in `any`); the next snapshot,
-/// without the macOS pool, resets its series to 0, its waiting work
-/// included.
+/// without the macOS pool, removes its series from all three families
+/// (the choice of 2026-12-16, reversing 2026-12-13's 0), while `any` keeps
+/// its values.
 #[test]
-fn test_a_snapshot_sets_the_balance_gauges_and_resets_a_vanished_pool() {
+fn test_a_pool_that_vanishes_has_no_balance_series() {
     let mut snapshot = fixture("backlog-binding.json");
     let waiting = &mut snapshot.pools[0].waiting_on_operator;
     (waiting.initiatives, waiting.issues) = (4, 5);
@@ -70,16 +71,44 @@ fn test_a_snapshot_sets_the_balance_gauges_and_resets_a_vanished_pool() {
             "{expected} in {lines:#?}"
         );
     }
+    // The macOS pool's series, in each family, before it vanishes: without
+    // them the absence below would hold vacuously.
+    let families = [
+        "ah_fleet_balance_sessions{",
+        "ah_fleet_balance_binding{",
+        "ah_fleet_balance_waiting_on_operator{",
+    ];
+    let mac_series = |lines: &[String], family: &str| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| line.starts_with(family) && line.contains(r#"pool="macos-arm64""#))
+            .cloned()
+            .collect()
+    };
+    for family in families {
+        assert!(
+            !mac_series(&lines, family).is_empty(),
+            "{family} in {lines:#?}"
+        );
+    }
 
     let mut without_mac = snapshot.clone();
     without_mac.pools.retain(|pool| pool.pool == "any");
     assert!(export_snapshot(DeploymentMode::SingleUser, &without_mac));
     let lines = balance_lines();
+    for family in families {
+        assert!(
+            mac_series(&lines, family).is_empty(),
+            "{family} in {lines:#?}"
+        );
+    }
     for expected in [
-        r#"ah_fleet_balance_sessions{pool="macos-arm64",resource="compute"} 0"#,
-        r#"ah_fleet_balance_binding{pool="macos-arm64",resource="compute"} 0"#,
-        r#"ah_fleet_balance_waiting_on_operator{pool="macos-arm64"} 0"#,
         r#"ah_fleet_balance_sessions{pool="any",resource="compute"} 14"#,
+        r#"ah_fleet_balance_sessions{pool="any",resource="inference"} 22"#,
+        r#"ah_fleet_balance_sessions{pool="any",resource="backlog"} 6"#,
+        r#"ah_fleet_balance_sessions{pool="any",resource="operator"} 14"#,
+        r#"ah_fleet_balance_binding{pool="any",resource="backlog"} 1"#,
+        r#"ah_fleet_balance_binding{pool="any",resource="compute"} 0"#,
         r#"ah_fleet_balance_waiting_on_operator{pool="any"} 15"#,
     ] {
         assert!(
