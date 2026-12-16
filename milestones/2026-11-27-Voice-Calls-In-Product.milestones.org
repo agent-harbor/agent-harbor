@@ -558,3 +558,22 @@
     - test_name: vuc_c8_urgent_call_records_review
       description: Carried from VUC-C8 (authoritative there)
       status: pending
+
+** LEGACY-M42A: Live voice transport and disclosure follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The [[file:../docs/archive/milestone-status/Voice-Local-Backends.md][Voice Local Backends archive]] records REST WAV chunking, audio playback,
+   synthetic call coverage and local Tier-1 disclosure. VCP-M1b/M1d/M1g/M1i
+   govern the call bridge, WebUI and app surfaces, and capability declarations.
+   [[file:2026-11-27-Voice-Apps.milestones.org::*VA-I1: Endpoint pairing and registry][Voice Apps VA-I1]] covers endpoint pairing. VA-I3 owns the voice-app triggers.
+
+*** Deliverables
+    - [ ] Verify live low-latency WebRTC input and output, including barge-in and propagation of a manager interruption to active upstream work. Keep the existing REST chunk and deterministic synthetic results as their own evidence.
+    - [ ] Finish live Slack and Telegram call or voice-message adapter acceptance. The VMC6 synthetic Telegram origin test covers metadata; it leaves the transport test pending.
+    - [ ] Close the remaining VMC5b cross-surface disclosure work. Show real active mic and screen/window capture, with actual app/window context and platform capture permissions. Verify retained artifact events and deletion against shared retention policy; the local Tier-1 eligibility and delete callbacks already have recorded tests.
+
+*** Verification
+    Live transport, interruption, disclosure and retained-artifact cases in the
+    archive remain pending for the affected surfaces.

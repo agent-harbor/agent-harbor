@@ -4075,6 +4075,10 @@ impl Server {
             // or a scripted source). Paths are
             // `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
             .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
+            .route(
+                "/fleet/balance/history",
+                get(handlers::fleet_balance::get_balance_history),
+            )
             .route("/fleet/events", get(handlers::fleet_balance::fleet_events))
             // Fleet Balance remedies (Remedies.md § REST; FBAL-M4): the
             // list, one record and its dismissal. Accept is FBAL-M5's.

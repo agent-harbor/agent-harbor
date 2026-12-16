@@ -89,7 +89,7 @@ pub const SECURITY_VNC_AUTH: u8 = 2;
 pub fn read_security_types<R: Read>(r: &mut R) -> Result<Vec<u8>> {
     let count = read_u8(r)?;
     if count == 0 {
-        let reason = read_string_u32(r)?;
+        let reason = read_string_u32(r, "security-failure reason length")?;
         return Err(RfbError::SecurityHandshakeFailed(reason));
     }
     let mut types = vec![0u8; count as usize];
@@ -99,17 +99,28 @@ pub fn read_security_types<R: Read>(r: &mut R) -> Result<Vec<u8>> {
 
 /// Pick the security type to use from the server's offer.
 ///
-/// Prefers None when available and no password is supplied; otherwise selects
-/// VNC-Auth if the server offers it. Returns the chosen type byte.
-pub fn select_security_type(offered: &[u8], have_password: bool) -> Result<u8> {
-    if !have_password && offered.contains(&SECURITY_NONE) {
+/// None (no authentication) is selected only when `allow_unauthenticated` is
+/// `true`: then it is preferred when no password is supplied. Otherwise
+/// VNC-Auth is selected if offered. A server offering only None to a client
+/// that has not opted in yields [`RfbError::UnauthenticatedRefused`]. Returns
+/// the chosen type byte.
+pub fn select_security_type(
+    offered: &[u8],
+    have_password: bool,
+    allow_unauthenticated: bool,
+) -> Result<u8> {
+    let none_offered = offered.contains(&SECURITY_NONE);
+    if allow_unauthenticated && !have_password && none_offered {
         return Ok(SECURITY_NONE);
     }
     if offered.contains(&SECURITY_VNC_AUTH) {
         return Ok(SECURITY_VNC_AUTH);
     }
-    if offered.contains(&SECURITY_NONE) {
-        return Ok(SECURITY_NONE);
+    if none_offered {
+        if allow_unauthenticated {
+            return Ok(SECURITY_NONE);
+        }
+        return Err(RfbError::UnauthenticatedRefused(offered.to_vec()));
     }
     Err(RfbError::UnsupportedSecurity(offered.to_vec()))
 }
@@ -135,8 +146,12 @@ pub fn read_security_result<R: Read>(r: &mut R) -> Result<()> {
     }
     // RFB 3.8: failure is followed by a reason string. Some servers close the
     // stream instead; treat an absent reason as empty rather than erroring on
-    // the read.
-    let reason = read_string_u32(r).unwrap_or_default();
+    // the read. An over-limit length is still a hard error (never allocate).
+    let reason = match read_string_u32(r, "auth-failure reason length") {
+        Ok(reason) => reason,
+        Err(e @ RfbError::LengthLimit { .. }) => return Err(e),
+        Err(_) => String::new(),
+    };
     Err(RfbError::AuthFailed(if reason.is_empty() {
         format!("SecurityResult = {result}")
     } else {
@@ -167,12 +182,30 @@ pub struct ServerInit {
     pub name: String,
 }
 
+/// Largest framebuffer (in pixels) this client accepts from `ServerInit`.
+///
+/// [`Framebuffer::new`] allocates `width * height * 4` bytes; u16 x u16 would
+/// permit ~16 GiB. 8192 x 8192 (64 Mi pixels, 256 MiB RGBA) covers 8K UHD
+/// (7680 x 4320) and the largest Retina guest displays.
+pub const MAX_FRAMEBUFFER_PIXELS: u64 = 8192 * 8192;
+
 /// Read the ServerInit message.
+///
+/// Rejects a framebuffer larger than [`MAX_FRAMEBUFFER_PIXELS`] and a desktop
+/// name longer than [`MAX_STRING_LEN`] with [`RfbError::LengthLimit`].
 pub fn read_server_init<R: Read>(r: &mut R) -> Result<ServerInit> {
     let width = read_u16(r)?;
     let height = read_u16(r)?;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_FRAMEBUFFER_PIXELS {
+        return Err(RfbError::LengthLimit {
+            what: "framebuffer pixel count",
+            len: pixels,
+            max: MAX_FRAMEBUFFER_PIXELS,
+        });
+    }
     let pixel_format = PixelFormat::read(r)?;
-    let name = read_string_u32(r)?;
+    let name = read_string_u32(r, "desktop-name length")?;
     Ok(ServerInit {
         width,
         height,
@@ -523,6 +556,7 @@ fn decode_raw_rect<R: Read>(
             pf.bits_per_pixel
         )));
     }
+    // Bounded by the wire types: u16 width * bpp <= 4 is at most 256 KiB.
     let mut row = vec![0u8; header.width as usize * bpp];
     for dy in 0..header.height {
         r.read_exact(&mut row)?;
@@ -545,10 +579,24 @@ fn decode_raw_rect<R: Read>(
 // Shared helpers
 // ---------------------------------------------------------------------------
 
+/// Cap on any server-supplied `u32`-length-prefixed string (desktop name,
+/// failure reasons). These are short human-readable texts; 64 KiB is generous.
+pub const MAX_STRING_LEN: u32 = 64 * 1024;
+
 /// Read a `u32`-length-prefixed UTF-8 string (used for names and reason texts).
-fn read_string_u32<R: Read>(r: &mut R) -> Result<String> {
-    let len = read_u32(r)? as usize;
-    let mut buf = vec![0u8; len];
+///
+/// A length above [`MAX_STRING_LEN`] is rejected with [`RfbError::LengthLimit`]
+/// before anything is allocated or read. `what` names the field in the error.
+fn read_string_u32<R: Read>(r: &mut R, what: &'static str) -> Result<String> {
+    let len = read_u32(r)?;
+    if len > MAX_STRING_LEN {
+        return Err(RfbError::LengthLimit {
+            what,
+            len: u64::from(len),
+            max: u64::from(MAX_STRING_LEN),
+        });
+    }
+    let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -605,16 +653,70 @@ mod tests {
     }
 
     #[test]
-    fn select_security_prefers_none_without_password() {
+    fn select_security_prefers_none_without_password_when_opted_in() {
         assert_eq!(
-            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], false).unwrap(),
+            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], false, true).unwrap(),
             SECURITY_NONE
         );
         assert_eq!(
-            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], true).unwrap(),
+            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], true, true).unwrap(),
             SECURITY_VNC_AUTH
         );
-        assert!(select_security_type(&[99], false).is_err());
+        assert_eq!(
+            select_security_type(&[SECURITY_NONE], true, true).unwrap(),
+            SECURITY_NONE
+        );
+        assert!(select_security_type(&[99], false, true).is_err());
+    }
+
+    // Falsifying mutation: in `select_security_type`, drop the
+    // `allow_unauthenticated &&` guard (or return `Ok(SECURITY_NONE)` instead of
+    // `UnauthenticatedRefused` in the `none_offered` branch) -> this goes red.
+    #[test]
+    fn select_security_refuses_none_without_opt_in() {
+        for have_password in [false, true] {
+            match select_security_type(&[SECURITY_NONE], have_password, false) {
+                Err(RfbError::UnauthenticatedRefused(offered)) => {
+                    assert_eq!(offered, vec![SECURITY_NONE])
+                }
+                other => panic!("expected UnauthenticatedRefused, got {other:?}"),
+            }
+        }
+        // Both offered, not opted in: VNC-Auth is chosen even without a password
+        // (the handshake then fails with PasswordRequired, never None).
+        assert_eq!(
+            select_security_type(&[SECURITY_NONE, SECURITY_VNC_AUTH], false, false).unwrap(),
+            SECURITY_VNC_AUTH
+        );
+    }
+
+    // Falsifying mutation: delete the `len > MAX_STRING_LEN` check in
+    // `read_string_u32` -> the read hits EOF and yields Io, not LengthLimit.
+    #[test]
+    fn string_length_over_cap_is_rejected_before_reading() {
+        // count=0 (failure), then a reason length one byte over the cap and no
+        // payload: a capped reader errors on the length alone.
+        let mut wire = vec![0x00u8];
+        wire.extend_from_slice(&(MAX_STRING_LEN + 1).to_be_bytes());
+        let mut c = Cursor::new(wire);
+        match read_security_types(&mut c) {
+            Err(RfbError::LengthLimit { len, max, .. }) => {
+                assert_eq!(len, u64::from(MAX_STRING_LEN) + 1);
+                assert_eq!(max, u64::from(MAX_STRING_LEN));
+            }
+            other => panic!("expected LengthLimit, got {other:?}"),
+        }
+        // Exactly at the cap is still accepted.
+        let mut wire = vec![0x00u8];
+        wire.extend_from_slice(&MAX_STRING_LEN.to_be_bytes());
+        wire.extend(std::iter::repeat_n(b'x', MAX_STRING_LEN as usize));
+        let mut c = Cursor::new(wire);
+        match read_security_types(&mut c) {
+            Err(RfbError::SecurityHandshakeFailed(m)) => {
+                assert_eq!(m.len(), MAX_STRING_LEN as usize)
+            }
+            other => panic!("expected SecurityHandshakeFailed, got {other:?}"),
+        }
     }
 
     #[test]

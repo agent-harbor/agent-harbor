@@ -2080,6 +2080,34 @@
 *** Outstanding Tasks
     None. M16 complete and WebUI E2E Testing Architecture 100% implemented!
 
+** LEGACY-M43: WebUI MVVM Enhancements legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/WebUI-MVVM-Enhancements.md][WebUI MVVM Enhancements historical record]].
+
+*** Deliverables
+    - [ ] Retain the M-ENH-1–12 pending task options, timeline, card/search, task/session and feedback ViewModel work only where current WebUI architecture and coverage do not supersede it. The existing E2E plan and WebUI Brief Gaps have authoritative states for covered behavior.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
+** LEGACY-M45: WebUI legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/WebUI.md][WebUI historical record]].
+
+*** Deliverables
+    - [ ] The E2E plan owns autosave, SSE, component scenarios, accessibility and performance testing. Preserve unaccounted-for API contract, authoring/tooling and integration acceptance from Current Outstanding Tasks, while keeping dated skipped-test counts as evidence.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
   - Plan file v2: ~jolly-plotting-rainbow-v2.md~ (historical)
   - TUI Testing Architecture: [[file:../specs/TUI-Testing-Architecture.md][TUI-Testing-Architecture.md]]

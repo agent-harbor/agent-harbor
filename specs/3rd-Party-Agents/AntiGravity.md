@@ -561,3 +561,7 @@ records for each version range.
 | `draft`            | assumption: read from the input box on screen.                                                                                                                                                                                                                                                                                             |
 | `quirks`           | 1.3.5: the conversation store is `<id>.db`; a title request ("You are a conversation title generator") precedes the first turn; `run_command` requires `WaitMsBeforeAsync`, `toolSummary` and `toolAction`.                                                                                                                                |
 | `tested_versions`  | 1.3.5 (`agy_1_3_5_resume_behavior_is_measured`, lab measurement).                                                                                                                                                                                                                                                                          |
+
+## Cloud Sessions (Remote Agents)
+
+For Google Antigravity's cloud-hosted Remote Agents (`agy --remote-agent`, `antigravity.google.com`), including live-measured VM specs, quota mechanics, and the `aicode.googleapis.com` + Remote Control remote LLM proxy requirement (`RLP-AREQ9`), see [AntiGravity-Cloud.md](AntiGravity-Cloud.md) (verified 2026-12-14).

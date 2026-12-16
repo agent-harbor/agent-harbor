@@ -1100,7 +1100,7 @@ impl MyCustomIntegration {
 
 - **ACP Specification**: See `specs/ACP.md` for ACP protocol details
 - **Session Events**: See `specs/Session-Events.md` for TaskEvent specification
-- **Status File**: See `milestones/ACP-Unification.status.md` for architecture evolution history
+- **Status File**: See `docs/archive/milestone-status/ACP-Unification.md` for architecture evolution history
 - **Examples**: See `crates/ah-agents/examples/` for complete working examples
 - **Tests**: See `crates/ah-agents/tests/` for integration test examples
 

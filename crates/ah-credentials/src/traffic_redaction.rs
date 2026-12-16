@@ -370,6 +370,243 @@ impl TrafficRedactor {
         }
         self.redact_text(value)
     }
+
+    /// Redact a body of a credential exchange (an OAuth token request or its
+    /// response; see [`carries_oauth_grant`]) so that it can be written to a
+    /// record without the credentials it carries.
+    ///
+    /// - A JSON document keeps its structure: the value of every credential
+    ///   field ([`is_credential_field_name`]), at any depth, becomes
+    ///   `[REDACTED:credential-field]`, and the document is re-serialized
+    ///   compactly.
+    /// - A form (`application/x-www-form-urlencoded`, RFC 6749 §4.1.3 and §6)
+    ///   keeps every byte except the values of its credential fields.
+    /// - Either then goes through the ordinary detectors ([`Self::redact_body`]
+    ///   / [`Self::redact_text`]), so a known credential value of the
+    ///   exchange (the agent's bearer, echoed by a token-info answer) is also
+    ///   removed.
+    /// - Anything else (not UTF-8, neither JSON nor a form, larger than
+    ///   [`MAX_CREDENTIAL_EXCHANGE_BODY`], or a JSON document that has not
+    ///   fully arrived) is withheld whole: the result is the single marker
+    ///   `[REDACTED:credential-exchange]`. Withholding is the safe answer for
+    ///   a body whose fields cannot be told apart.
+    pub fn redact_credential_exchange_body(&self, body: &[u8]) -> Redacted {
+        let withheld = || Redacted {
+            text: redaction_marker(CREDENTIAL_EXCHANGE_DETECTOR),
+            redactions: 1,
+        };
+        if body.is_empty() {
+            return Redacted {
+                text: String::new(),
+                redactions: 0,
+            };
+        }
+        if body.len() > MAX_CREDENTIAL_EXCHANGE_BODY {
+            return withheld();
+        }
+        let Ok(text) = std::str::from_utf8(body) else {
+            return withheld();
+        };
+        let trimmed = text.trim();
+        if let Ok(mut document) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let fields = redact_json_credential_fields(&mut document);
+            let Ok(serialized) = serde_json::to_string(&document) else {
+                return withheld();
+            };
+            let rest = self.redact_body(&serialized);
+            return Redacted {
+                text: rest.text,
+                redactions: fields + rest.redactions,
+            };
+        }
+        if is_form_body(trimmed) {
+            let (form, fields) = redact_form_fields(trimmed);
+            let rest = self.redact_text(&form);
+            return Redacted {
+                text: rest.text,
+                redactions: fields + rest.redactions,
+            };
+        }
+        withheld()
+    }
+}
+
+/// Detector name for the value of a credential field (a JSON key, form field
+/// or query parameter that names credential material).
+pub const CREDENTIAL_FIELD_DETECTOR: &str = "credential-field";
+
+/// Detector name for the body of a credential exchange withheld whole
+/// ([`TrafficRedactor::redact_credential_exchange_body`]).
+pub const CREDENTIAL_EXCHANGE_DETECTOR: &str = "credential-exchange";
+
+/// The largest body that can be a credential exchange's. OAuth token requests
+/// and responses are well under a kilobyte; a larger body is not classified
+/// as a token request ([`carries_oauth_grant`]) and, in an exchange already
+/// known to be one, is withheld rather than parsed.
+pub const MAX_CREDENTIAL_EXCHANGE_BODY: usize = 64 * 1024;
+
+/// Whether a JSON key, form field or query parameter names credential
+/// material: every name [`is_sensitive_header_name`] matches
+/// (`access_token`, `refresh_token`, `id_token`, `client_secret`, `key`, …),
+/// and the OAuth parameters that carry a credential without saying so: the
+/// authorization `code` (RFC 6749 §4.1.3), the PKCE `code_verifier`
+/// (RFC 7636 §4.5), the `device_code` (RFC 8628 §3.4) and a JWT `assertion` or
+/// `client_assertion` (RFC 7523 §2.1, §2.2). `token_type` names a scheme
+/// (`Bearer`), not a credential, and is kept.
+pub fn is_credential_field_name(name: &str) -> bool {
+    const OAUTH_CREDENTIAL_FIELDS: &[&str] = &[
+        "code",
+        "code_verifier",
+        "device_code",
+        "assertion",
+        "client_assertion",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if lower == "token_type" {
+        return false;
+    }
+    OAUTH_CREDENTIAL_FIELDS.contains(&lower.as_str()) || is_sensitive_header_name(&lower)
+}
+
+/// The value a record writes for header `name`: the marker
+/// `[REDACTED:credential-header]` when the name carries credential material
+/// ([`is_sensitive_header_name`]), else `value` unchanged.
+///
+/// Unlike [`TrafficRedactor::redact_header`], a value under any other name is
+/// not scanned by the pattern detectors: a record that must keep its
+/// non-credential headers byte for byte (the capture's `plaintext/` heads)
+/// uses this.
+pub fn credential_header_value<'a>(name: &str, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if is_sensitive_header_name(name) {
+        std::borrow::Cow::Owned(redaction_marker(SENSITIVE_HEADER_DETECTOR))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// `target`, a request target (origin- or absolute-form), with the value of
+/// every query parameter whose name is a credential field
+/// ([`is_credential_field_name`]; Google's `?key=…` API key, an
+/// `access_token` parameter) replaced by `[REDACTED:credential-field]`.
+/// Every other byte is kept.
+pub fn redact_credential_query(target: &str) -> std::borrow::Cow<'_, str> {
+    let Some((before, rest)) = target.split_once('?') else {
+        return std::borrow::Cow::Borrowed(target);
+    };
+    let (query, fragment) = match rest.split_once('#') {
+        Some((query, fragment)) => (query, Some(fragment)),
+        None => (rest, None),
+    };
+    let (redacted, count) = redact_form_fields(query);
+    if count == 0 {
+        return std::borrow::Cow::Borrowed(target);
+    }
+    let mut out = format!("{before}?{redacted}");
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether `body` is an OAuth 2.0 token request: a JSON object or a form
+/// with a `grant_type` parameter (RFC 6749 §4.1.3, §4.3.2, §4.4.2, §6; RFC
+/// 8628 §3.4; RFC 8693 §2.1). Only the top-level key counts, so a model
+/// request whose prompt mentions `grant_type` is not one. Bodies larger than
+/// [`MAX_CREDENTIAL_EXCHANGE_BODY`] never are, so the large bodies of model
+/// requests are not parsed.
+pub fn carries_oauth_grant(body: &[u8]) -> bool {
+    if body.len() > MAX_CREDENTIAL_EXCHANGE_BODY {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    if !text.contains("grant_type") {
+        return false;
+    }
+    let text = text.trim();
+    if text.starts_with('{') {
+        return serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .is_some_and(|document| document.get("grant_type").is_some_and(|g| g.is_string()));
+    }
+    is_form_body(text)
+        && text.split('&').any(|segment| {
+            segment
+                .split_once('=')
+                .is_some_and(|(name, _)| decoded_form_name(name) == "grant_type")
+        })
+}
+
+/// Replace the value of every credential field of a JSON document, at any
+/// depth, with the marker. A `null` or boolean value carries nothing and is
+/// kept. Returns how many values were replaced.
+fn redact_json_credential_fields(value: &mut serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut count = 0;
+            for (key, field) in map.iter_mut() {
+                if is_credential_field_name(key)
+                    && !matches!(field, serde_json::Value::Null | serde_json::Value::Bool(_))
+                {
+                    *field = serde_json::Value::String(redaction_marker(CREDENTIAL_FIELD_DETECTOR));
+                    count += 1;
+                } else {
+                    count += redact_json_credential_fields(field);
+                }
+            }
+            count
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().map(redact_json_credential_fields).sum()
+        }
+        _ => 0,
+    }
+}
+
+/// Whether `text` is a whole `application/x-www-form-urlencoded` body
+/// (<https://url.spec.whatwg.org/#application/x-www-form-urlencoded>): one or
+/// more `&`-separated `name[=value]` pairs, with at least one `=`, names made
+/// of form-safe bytes and values without whitespace or quotes. A JSON
+/// document, or the start of one, is never a form: `{` is not a name byte.
+fn is_form_body(text: &str) -> bool {
+    !text.is_empty()
+        && text.contains('=')
+        && text.split('&').all(|segment| {
+            let (name, value) = segment.split_once('=').unwrap_or((segment, ""));
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._~%+-*".contains(&b))
+                && !value.bytes().any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\'')
+        })
+}
+
+/// The decoded name of a raw form or query field name (`%5F` and `+`
+/// decoded).
+fn decoded_form_name(raw: &str) -> String {
+    url::form_urlencoded::parse(raw.as_bytes())
+        .next()
+        .map(|(name, _)| name.into_owned())
+        .unwrap_or_default()
+}
+
+/// Replace the value of every credential field of a form or query string
+/// with the marker, keeping every other byte. Returns the new text and how
+/// many values were replaced.
+fn redact_form_fields(form: &str) -> (String, usize) {
+    let marker = redaction_marker(CREDENTIAL_FIELD_DETECTOR);
+    let mut count = 0;
+    let segments: Vec<String> = form
+        .split('&')
+        .map(|segment| match segment.split_once('=') {
+            Some((name, _)) if is_credential_field_name(&decoded_form_name(name)) => {
+                count += 1;
+                format!("{name}={marker}")
+            }
+            _ => segment.to_string(),
+        })
+        .collect();
+    (segments.join("&"), count)
 }
 
 #[cfg(test)]
@@ -612,5 +849,129 @@ mod tests {
         let mut redactor = TrafficRedactor::new();
         redactor.add_known_value("ab");
         assert_eq!(redactor.redact_text("abc").text, "abc");
+    }
+
+    /// A form token request keeps every byte but its credential values; the
+    /// exchange's known header credential is removed too.
+    #[test]
+    fn a_form_token_request_keeps_its_structure_without_credentials() {
+        let mut redactor = TrafficRedactor::new();
+        redactor.learn_from_headers([("authorization", "Bearer dummy-known-bearer-value")]);
+        let body = b"grant_type=refresh_token&refresh_token=dummy-refresh-1&client_id=cid.apps&client_secret=dummy-secret-1&note=dummy-known-bearer-value";
+        assert!(carries_oauth_grant(body));
+        let redacted = redactor.redact_credential_exchange_body(body);
+        assert_eq!(
+            redacted.text,
+            "grant_type=refresh_token&refresh_token=[REDACTED:credential-field]&client_id=cid.apps&client_secret=[REDACTED:credential-field]&note=[REDACTED:known-credential]"
+        );
+        assert_eq!(redacted.redactions, 3);
+    }
+
+    /// A JSON token response loses every credential field, at any depth, and
+    /// keeps the rest.
+    #[test]
+    fn a_json_token_response_keeps_its_structure_without_credentials() {
+        let body = br#"{"access_token":"dummy-access-1","expires_in":3599,"token_type":"Bearer","nested":{"refresh_token":"dummy-refresh-2","id_token":"dummy-id-3"},"code":"dummy-code-4","scope":"openid"}"#;
+        let redacted = TrafficRedactor::new().redact_credential_exchange_body(body);
+        for secret in [
+            "dummy-access-1",
+            "dummy-refresh-2",
+            "dummy-id-3",
+            "dummy-code-4",
+        ] {
+            assert!(!redacted.text.contains(secret), "{}", redacted.text);
+        }
+        let document: serde_json::Value = serde_json::from_str(&redacted.text).expect("JSON");
+        assert_eq!(document["expires_in"], 3599);
+        assert_eq!(document["token_type"], "Bearer");
+        assert_eq!(document["scope"], "openid");
+        assert_eq!(
+            document["nested"]["id_token"],
+            "[REDACTED:credential-field]"
+        );
+        assert_eq!(redacted.redactions, 4);
+    }
+
+    /// A body whose fields cannot be told apart is withheld whole: a partial
+    /// JSON document (a response still arriving), text, or bytes that are not
+    /// UTF-8. An empty body stays empty.
+    #[test]
+    fn an_unparseable_credential_exchange_body_is_withheld() {
+        let redactor = TrafficRedactor::new();
+        let bodies: [&[u8]; 4] = [
+            br#"{"access_token":"dummy-partial-acc"#,
+            b"<html>dummy-html-token</html>",
+            b"\xff\xfe dummy",
+            b"refresh_token: dummy-colon-token",
+        ];
+        for body in bodies {
+            assert_eq!(
+                redactor.redact_credential_exchange_body(body).text,
+                "[REDACTED:credential-exchange]",
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert_eq!(redactor.redact_credential_exchange_body(b"").text, "");
+        let oversized = vec![b'a'; MAX_CREDENTIAL_EXCHANGE_BODY + 1];
+        assert_eq!(
+            redactor.redact_credential_exchange_body(&oversized).text,
+            "[REDACTED:credential-exchange]"
+        );
+    }
+
+    /// Only a top-level `grant_type` makes a token request: a model request
+    /// that mentions one in its prompt is not.
+    #[test]
+    fn only_a_top_level_grant_type_is_a_token_request() {
+        assert!(carries_oauth_grant(
+            br#"{"grant_type":"authorization_code","code":"x"}"#
+        ));
+        assert!(carries_oauth_grant(b"grant_type=client_credentials"));
+        assert!(!carries_oauth_grant(
+            br#"{"model":"m","messages":[{"role":"user","content":"grant_type=refresh_token"}]}"#
+        ));
+        assert!(!carries_oauth_grant(b"what is a grant_type?"));
+        assert!(!carries_oauth_grant(br#"{"model":"m"}"#));
+    }
+
+    /// Credential headers are replaced by the marker; any other value is kept
+    /// exactly, even one the pattern detectors would flag.
+    #[test]
+    fn credential_header_values_are_replaced_and_others_kept() {
+        for name in [
+            "Authorization",
+            "proxy-authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "api-key",
+            "Cookie",
+            "set-cookie",
+        ] {
+            assert_eq!(
+                credential_header_value(name, "dummy-value"),
+                "[REDACTED:credential-header]",
+                "{name}"
+            );
+        }
+        let opaque = "a8Kq2Zx9Lm4Pq7Rt1Vw3Yz6Bc5De0Fg";
+        assert_eq!(credential_header_value("x-request-id", opaque), opaque);
+        assert_eq!(
+            credential_header_value("content-type", "application/json"),
+            "application/json"
+        );
+    }
+
+    /// A credential-named query parameter loses its value; the rest of the
+    /// target keeps its bytes.
+    #[test]
+    fn credential_query_parameters_are_redacted() {
+        assert_eq!(
+            redact_credential_query("/v1beta/models/g:stream?alt=sse&key=dummy-goog-key#frag"),
+            "/v1beta/models/g:stream?alt=sse&key=[REDACTED:credential-field]#frag"
+        );
+        let plain = "/v1/messages?beta=true";
+        assert_eq!(redact_credential_query(plain), plain);
+        assert_eq!(redact_credential_query("/v1/messages"), "/v1/messages");
     }
 }

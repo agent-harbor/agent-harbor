@@ -56,8 +56,10 @@ pub mod multi_os;
 pub mod notification_notice;
 pub mod notification_readers;
 pub mod overload_timing;
+pub mod owned_process;
 pub mod practice_owner;
 pub mod prefix_normalization;
+pub mod private_dir;
 pub mod proxy_note;
 pub mod remote_view;
 pub mod replica_ids;
@@ -91,7 +93,7 @@ pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
-    ExtensionPieceSupport, ExtensionTranslationCapability, ModelInfo,
+    ExtensionPieceSupport, ExtensionTranslationCapability, ModelInfo, REMOTE_PROXY_AGY_AICODE_HOST,
     REMOTE_PROXY_AGY_UNLEASH_HOST, REMOTE_PROXY_AMP_AUTH_HOST, REMOTE_PROXY_AMP_HOST,
     REMOTE_PROXY_AUTH_HOSTS, REMOTE_PROXY_CLAUDE_AUTH_HOST, REMOTE_PROXY_DASHSCOPE_HOSTS,
     REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_IDENTITY_HOSTS, REMOTE_PROXY_OPENROUTER_HOST,

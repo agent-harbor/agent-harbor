@@ -490,7 +490,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_every_job_that_publishes_requires_the_gate(self) -> None:
         publishers = {name for name, body in self.jobs.items() if PUBLISHES.search(body) or "homebrew-tap" in name}
         self.assertLessEqual({"publish", "build-and-upload-repos", "stage-homebrew-tap-release-assets",
-                              "stage-windows-dry-run", "generate-install-script"}, publishers)
+                              "stage-windows-dry-run", "deploy-install-script"}, publishers)
         for name in sorted(publishers):
             body = self.jobs[name]
             with self.subTest(job=name):
@@ -498,18 +498,19 @@ class ReleaseWorkflowTest(unittest.TestCase):
                     # Re-uploads files a gated release already published.
                     self.assertIn("inputs.republish_tag != ''", condition_of(body))
                     continue
-                if name == "generate-install-script":
-                    continue  # scans what it deploys itself (below)
                 self.assertIn(GATE_JOB, needs_of(body))
                 self.assertIn(f"needs.{GATE_JOB}.result == 'success'", condition_of(body))
 
-    def test_the_install_script_is_scanned_before_it_is_deployed(self) -> None:
+    def test_the_install_script_is_scanned_where_it_is_built(self) -> None:
+        # deploy-install-script puts it live only after the release-wide gate
+        # (test_every_job_that_publishes_requires_the_gate); the job that
+        # builds it scans it before uploading it too.
         steps = steps_of(self.jobs["generate-install-script"])
         (index, scanned, step), = check_steps(steps)
         assert_unconditional(self, step, "generate-install-script")
         self.assertIn("dist", scanned)
-        generated, deployed = first(steps, r"bundle-install-script\.sh"), first(steps, r"wrangler pages deploy")
-        self.assertTrue(generated is not None and deployed is not None and generated < index < deployed)
+        generated, uploaded = first(steps, r"bundle-install-script\.sh"), first(steps, r"actions/upload-artifact")
+        self.assertTrue(generated is not None and uploaded is not None and generated < index < uploaded)
 
 
 class OtherPublishingWorkflowsTest(unittest.TestCase):

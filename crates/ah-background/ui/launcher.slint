@@ -144,6 +144,58 @@ component ToolbarChip inherits Pressable {
     }
 }
 
+// A button of the read-back confirm view of an always-on request. A pointer
+// press and release only: it takes no keyboard focus, so a Return or a space
+// typed for something else never presses it, and it has no default
+// accessibility action, because an accessibility press is no input event and
+// cannot be attested as a person's (`ah_voice::ambient_commit`). `pressed`
+// reports where a press begins, so the launcher can ignore one that began
+// before the button armed; `moved` reports that the button moved in the
+// window, which re-arms it.
+component ReadBackButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    callback pressed();
+    callback clicked();
+    callback moved();
+    property <length> window-x: self.absolute-position.x;
+    property <length> window-y: self.absolute-position.y;
+    changed window-x => {
+        root.moved();
+    }
+    changed window-y => {
+        root.moved();
+    }
+
+    height: 32px;
+    width: button-label.preferred-width + 28px;
+    border-radius: 8px;
+    background: root.primary ? Theme.send : touch.has-hover ? Theme.hover : Theme.fill;
+    accessible-role: button;
+    accessible-label: root.text;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                root.pressed();
+            }
+        }
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    button-label := Text {
+        x: 14px;
+        height: parent.height;
+        text: root.text;
+        color: root.primary ? Theme.on-send : Theme.text;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+}
+
 component Segment inherits Pressable {
     in property <string> text;
     in property <bool> selected;
@@ -441,6 +493,13 @@ export component LauncherWindow inherits Window {
     callback desktop-stop-audio();
     callback desktop-stop-screen-context();
     callback desktop-delete-artifact(string);
+    // The read-back confirm view of an always-on request: its buttons, where
+    // a press on "Run task" begins, and a change that re-arms "Run task"
+    // (the launcher ignores a press that began before it armed).
+    callback read-back-cancel();
+    callback read-back-run-pressed();
+    callback read-back-run();
+    callback read-back-rearm();
 
     in-out property <string> prompt-text;
     in property <string> launcher-mode;
@@ -472,6 +531,12 @@ export component LauncherWindow inherits Window {
     in property <string> submission-notice-tone;
     in property <bool> submitting;
     in property <string> launcher-font-family;
+    // The read-back confirm view: shown with exactly the text a "Run task"
+    // commits, and a note when a click did not confirm; while it shows, the
+    // composer neither sends nor changes.
+    in property <bool> read-back-visible;
+    in property <string> read-back-text;
+    in property <string> read-back-note;
     // Set once the window has been placed on screen; later shows keep the
     // position, including one the user dragged it to.
     in-out property <bool> window-placed;
@@ -490,6 +555,19 @@ export component LauncherWindow inherits Window {
     out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
     changed system-dark => {
         root.system-appearance-changed(self.system-dark);
+    }
+    // Anything that changes what the read-back view shows, or moves it,
+    // re-arms "Run task".
+    changed read-back-text => {
+        root.read-back-rearm();
+    }
+    changed read-back-note => {
+        root.read-back-rearm();
+    }
+    changed preferred-window-height => {
+        if (root.read-back-visible) {
+            root.read-back-rearm();
+        }
     }
 
     title: "Agent Harbor";
@@ -535,7 +613,7 @@ export component LauncherWindow inherits Window {
     }
 
     function submit() {
-        if (root.can-send) {
+        if (root.can-send && !root.read-back-visible) {
             root.request-submit(root.prompt-text);
         }
     }
@@ -588,6 +666,63 @@ export component LauncherWindow inherits Window {
             }
 
             layout := VerticalLayout {
+                // The read-back of an always-on request: its text, verbatim,
+                // and the two buttons that answer it with a click.
+                if root.read-back-visible: VerticalLayout {
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    padding-top: 16px;
+                    padding-bottom: 12px;
+                    spacing: 10px;
+
+                    Text {
+                        text: "Run this task? Agent Harbor heard:";
+                        color: Theme.muted;
+                        font-size: 12.5px;
+                    }
+
+                    Text {
+                        text: root.read-back-text;
+                        color: Theme.text;
+                        font-size: 15px;
+                        wrap: word-wrap;
+                        accessible-label: "Heard: " + root.read-back-text;
+                    }
+
+                    if root.read-back-note != "": Text {
+                        text: root.read-back-note;
+                        color: Theme.warning;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+
+                        ReadBackButton {
+                            text: "Cancel";
+                            clicked => {
+                                root.read-back-cancel();
+                            }
+                        }
+
+                        ReadBackButton {
+                            text: "Run task";
+                            primary: true;
+                            pressed => {
+                                root.read-back-run-pressed();
+                            }
+                            clicked => {
+                                root.read-back-run();
+                            }
+                            moved => {
+                                root.read-back-rearm();
+                            }
+                        }
+                    }
+                }
+
                 // Prompt
                 prompt-area := Rectangle {
                     height: clamp(prompt-input.preferred-height, 22px, 200px) + 34px;
@@ -610,7 +745,7 @@ export component LauncherWindow inherits Window {
                             selection-foreground-color: Theme.text;
                             single-line: false;
                             wrap: word-wrap;
-                            read-only: root.submitting;
+                            read-only: root.submitting || root.read-back-visible;
                             accessible-label: root.is-chat ? @tr("Message to web chat services") : @tr("Message to the workspace manager");
 
                             // Keep the caret visible once the prompt outgrows the

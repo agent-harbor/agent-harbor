@@ -3169,6 +3169,15 @@ test-group = 'macos-current-user-desktop'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# SEC-828 runtime check (ignored by default; macOS only): starts its own Appium
+# and Mac2 session, so it shares the serialized desktop group. Its budget covers
+# a cold WebDriverAgentMac build (the patch changes the source path, so the
+# first run after it lands builds from scratch) plus the session round-trips.
+filter = 'package(ah-cli) & binary(desktop_macos_wda_sec828_origin_host)'
+test-group = 'macos-current-user-desktop'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # TPWI M18's credential-isolation CLI tests (`t_plaintext_credential_storage_rejected`,
 # `t_an_invalid_security_critical_layer_is_not_dropped_silently`,
 # `t_explain_security_reports_the_repo_layer_without_an_explicit_flag`).
