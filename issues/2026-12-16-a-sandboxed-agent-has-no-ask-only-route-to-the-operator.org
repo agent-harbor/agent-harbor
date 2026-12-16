@@ -103,6 +103,24 @@
     answer out, with a timeout). It posts with =AH_SESSION_TOKEN= and polls
     for the answer. =fleet-ask= calls it when it finds itself inside a
     sandbox.
+  - *Guards* (review of dafb383c9c, tmux-ah-buttons). Each has a red-test
+    step below.
+    1. *No confused deputy.* The relay uses the daemon's broad hub
+       credential, so the handler builds the hub request itself:
+       - a fixed hub route;
+       - the session from the token's =sid=;
+       - only bounded question fields (the text and the answer options,
+         with a size cap).
+       It never forwards a path, a method or an arbitrary body.
+    2. *Own questions only.* =GET /api/v1/session-questions/{id}= answers
+       only questions of the token's own =sid=. Any other id is 404, so
+       another session's questions are indistinguishable from none.
+    3. *A per-session limit* on open questions and on the rate of asking,
+       so a looping agent cannot flood the operator's inbox. A refusal is
+       429 with =Retry-After=.
+    4. *Nothing privileged in the broker.* The broker socket is the
+       privileged sudo broker. Its =Question= kind does only the same
+       relay: no elevation, no file or network action of its own.
   - An allow-listed egress path to the hub is weaker. It opens the whole
     host:port, since there is no per-path filtering, and it needs a
     credential the hub accepts from inside the sandbox.
@@ -130,6 +148,42 @@
   3. A session token minted without the question claim gets 403 on the ask
      route (the negative control).
   4. A second case runs with no uplink and asks through the broker socket.
+     It asserts that the broker took no privileged action for it
+     (guard 4). The observation:
+     - the broker runs under the test's spy, or the test reads the broker's
+       audit record for the Question request;
+     - it shows no elevation, no spawned process, and no file or network
+       operation besides the relay.
+     Control: the same harness does see an elevation for an existing
+     privileged kind (a sudo request), so the observation is not blind.
+  5. A crafted ask body is refused, or reduced to the question fields, and
+     reaches nothing but the hub's question API (guard 1). The test sends:
+     - an extra task id;
+     - a path or route field;
+     - a method override;
+     - an over-size text.
+     The test hub records each request it receives.
+     - Positive control in the same test: one well-formed ask produces
+       exactly one hub request, on the question route, with the expected
+       fields.
+     - Each crafted ask that is reduced produces exactly one such request,
+       with only the bounded fields. Each crafted ask that is refused
+       produces none.
+     - Nothing reaches any other hub route.
+     Without the positive control, a route that refuses every ask (no route
+     at all on f09b086c37, or a handler that refuses everything) would pass
+     vacuously.
+  6. A question created by session A, read through
+     =GET /api/v1/session-questions/{id}= (guard 2):
+     - with A's token, 200 and the question (the control: the route does
+       answer its owner);
+     - with session B's token, 404.
+  7. Ask up to the per-session limit (guard 3):
+     - each ask up to the limit gets 201, and every one of them is in the
+       operator's inbox;
+     - the next ask gets 429 with =Retry-After=, and the inbox holds exactly
+       the limit.
 
-  Red on f09b086c37, which has no ask route: step 1 fails, while steps 2
-  and 3 already hold.
+  Red on f09b086c37, which has no ask route: steps 1 and 4-7 fail, through
+  their positive controls. Steps 2 and 3 already hold, because the gate
+  refuses those routes and that token today.
