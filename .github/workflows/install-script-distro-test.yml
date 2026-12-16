@@ -88,7 +88,10 @@ jobs:
       - name: Test the install script on ${{ matrix.distro }}
         env:
           AH_TEST_LOG_DIR: ${{ runner.temp }}/install-script-distro-logs
-        run: ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
+        # The harness bundles the install script, which needs python3
+        # (scripts/archive_keyring.py); the runners carry none, so the job
+        # brings it (specs/Packaging.md, Publishing the install script).
+        run: nix shell --inputs-from . nixpkgs#python3 -c ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
 
       - name: Upload test logs
         if: failure()

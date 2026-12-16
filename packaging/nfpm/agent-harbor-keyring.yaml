@@ -70,3 +70,9 @@ archlinux:
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
   scripts:
     postupgrade: ${SCRIPTS_DIR}/keyring-populate-arch.sh
+
+rpm:
+  # The RPM header records a build host, os.Hostname() unless set, so a fleet
+  # machine's name would be published:
+  # issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org
+  buildhost: agent-harbor

@@ -1,0 +1,41 @@
+#+TITLE: No hook checks the Rust literal catalogs, and the TUI's source references have drifted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ origin/agents 7568e54478
+  :area: crates/ah-tui/l10n/en/tui.literals.ftl; .pre-commit-config.yaml (l10n-extract-check); Justfile (l10n-extract, l10n-check)
+  :spec: =specs/Localization.md= § Message API, "Extraction"
+  :kind: bug
+  :severity: medium
+  :source: l10n-ah, while checking `just l10n-check` on agents for the WebUI extraction hook; filed at landing-mgr's request
+  :END:
+
+* Observed
+
+  =just l10n-extract --check= on agents reports
+  =crates/ah-tui/l10n/en/tui.literals.ftl= stale. It still lists every
+  message (no =t!=/=tn!= call was added or removed since it was written), but
+  three =# at:= source references are off by three lines after a TUI change
+  moved code (52c4b0f43). Harmless today; the next literal change in that
+  crate would go unnoticed the same way.
+
+  Nothing catches this. The pre-commit hook =l10n-extract-check= checks only
+  the WebUI leg (=scripts/l10n-extract-webui.ts --check=); the Rust leg
+  (=ah-l10n-extract --check=, which needs a cargo build) runs only inside
+  =just l10n-check=, which no hook or CI job runs.
+
+* Expected
+
+  A change to a crate's =t!=/=tn!= calls that leaves its
+  =l10n/en/*.literals.ftl= stale fails before it lands, as a stale WebUI
+  template does.
+
+* Suggested fix
+
+  Extend the check to the Rust leg: a pre-commit hook (or the CI job that
+  runs =prek run --all-files=) running =ah-l10n-extract --check= over the
+  crates with an =l10n/en= tree, scoped by =files:= to those crates'
+  sources; and regenerate =tui.literals.ftl= on agents with
+  =just l10n-extract=.

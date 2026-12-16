@@ -498,7 +498,10 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   no string literal satisfies.
 - **The source-text form takes only a literal.** `t!` is a procedural macro and accepts a
   string literal only; the TypeScript `t` tag is rewritten at build time by a Vite (and
-  Vitest) plugin and the build fails on a tag whose strings are not static. Options:
+  Vitest) plugin and the build fails on a tag whose strings are not static. Every bundle
+  of WebUI code runs that plugin and resolves `@agent-harbor/webui-shared` to its sources
+  as the app does, the service worker's notes bundle included: a tag the plugin did not
+  rewrite throws at run time. Options:
   `ctx` (gettext's `msgctxt`), `comment` (a translator note), `id` (an explicit key for a
   message whose wording will change), `vars` (arguments the source does not render but a
   translation may select on).
@@ -522,8 +525,8 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
     does not render, and a Fluent translation selects on it (`{ $gender -> … }`), as
     IsoNim's declared variables do.
 - **Plurals.** `tn` and `tn!` are for a source-text message whose only variation is
-  plural; a message with more than one selector, or a select shared by several call
-  sites, is a typed ID instead (§ Which form where).
+  plural; a message with more than one selector is a typed ID instead, while one written
+  at several call sites stays one literal (§ Which form where, ruling D-L10N-REUSE).
 - **Keys.** A message's key is 64 bits, the same derivation in Nim, Rust and TypeScript
   (isonim-pm `spec/isonim-i18n.md` §7.4):
   - the first eight bytes of SHA-256, read as a big-endian unsigned integer, over the
@@ -597,7 +600,8 @@ Nim, Rust and TypeScript in this workspace meets one design three times.
   sites is one message: its key is its text and context, so it is translated once. A
   typed ID in the namespace's English catalog is for a message whose meaning must stay
   the same across components whatever its English wording, for long or structured text
-  (a message with more than one selector), and for key letters, as in the TUI. Where the
+  (a message with more than one selector, for example), and for key letters, as in the
+  TUI. Where the
   same English text means different things, each meaning gets its own context, not an
   ID. Both forms are reviewed the same way. _Ruling D-L10N-REUSE._
 
@@ -1087,7 +1091,7 @@ What each related document states about localization:
   helper example lives in `components/task-details/`, imports this spec's WebUI module
   and returns `Msg` values from `msg.taskDetails` typed IDs
   ([Message API](#message-api-source-text-and-typed-ids), [Namespaces](#namespaces)).
-- [Docs-Site.status.md](../milestones/Docs-Site.status.md): the open i18n item points
+- [Docs-Site.status.md](../docs/archive/milestone-status/Docs-Site.md): the open i18n item points
   to [Docs site and agent-harbor.com](#docs-site-and-agent-harborcom) and L10N.T8.
 - [VS-Code-Extension-PRD.md § Compatibility](Editor-Support/VS-Code-Extension-PRD.md#compatibility):
   localization sets no engine floor; `vscode.l10n` exists since VS Code 1.73.

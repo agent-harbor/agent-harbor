@@ -161,6 +161,7 @@ import { buildStartingPointEvent } from '@agent-harbor/webui-shared/viewmodel/ta
 import { buildContractionPanel } from '@agent-harbor/webui-shared/viewmodel/task-details-contraction-vm';
 import { sessionUpgradeState } from '@agent-harbor/webui-shared/viewmodel/session-upgrade-state-vm';
 import {
+  isSessionlessTask,
   isTaskDetailsRouteResolving,
   resolveTaskScopedRouteId,
 } from '../../viewmodel/task-details-task-scope-vm';
@@ -761,14 +762,6 @@ export function createTaskDetailsPageVM(
     return id;
   });
 
-  const taskScopedId = createMemo(() =>
-    resolveTaskScopedRouteId({
-      routeId: taskId(),
-      taskSessions: taskSessionsData.latest,
-      taskSessionsLoading: taskSessionsResolving(),
-    }),
-  );
-
   const [standaloneSessionData] = createResource(
     standaloneSessionId,
     async id => {
@@ -780,6 +773,30 @@ export function createTaskDetailsPageVM(
       }
     },
     clientOnlyResourceOptions,
+  );
+
+  // A task with no session yet (TDP-AREQ22, "A request with no session"): its page
+  // shows the task's open questions and an empty feed.
+  const sessionlessTask = createMemo(() =>
+    isSessionlessTask({
+      routeId: browserTaskId(),
+      taskSessions: taskSessionsData.latest,
+      taskSessionsLoading: taskSessionsResolving(),
+      standaloneSession: standaloneSessionData.latest,
+      standaloneSessionLoading: standaloneSessionData.loading,
+    }),
+  );
+
+  // The task-scoped reads (its questions, milestones, …) run for a task with
+  // sessions and for one with none; never for a standalone session's id.
+  const taskScopedId = createMemo(() =>
+    sessionlessTask()
+      ? browserTaskId()
+      : resolveTaskScopedRouteId({
+          routeId: taskId(),
+          taskSessions: taskSessionsData.latest,
+          taskSessionsLoading: taskSessionsResolving(),
+        }),
   );
 
   // The graph that decides which session is focused. The list's graph is left out once the
@@ -1120,7 +1137,7 @@ export function createTaskDetailsPageVM(
 
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
-      hasResolvedTask: task() != null,
+      hasResolvedTask: task() != null || sessionlessTask(),
       clientMounted: clientMounted(),
       taskSessionsLoading: taskSessionsResolving(),
       standaloneSessionId: standaloneSessionId(),
@@ -3004,6 +3021,7 @@ export function createTaskDetailsPageVM(
     task,
     taskDetailsLayout,
     taskDetailsResolving,
+    sessionlessTask,
     taskId,
     terminalGrid,
     terminalLinkSpans,

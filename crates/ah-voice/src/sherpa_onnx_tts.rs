@@ -7,11 +7,16 @@
 //! candidates such as Kokoro and KittenTTS. Upstream model notes live at
 //! https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/kokoro.html and
 //! https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/kitten.html.
+//!
+//! A Kokoro voice name resolves to a speaker ID through the speaker table of
+//! the release the configured model belongs to (`crate::kokoro_speakers`):
+//! the releases number their speakers differently.
 
 use crate::backend::{
     AudioFormat, AudioOutput, BackendAvailability, TtsBackend, TtsCapabilities, TtsOptions,
 };
 use crate::config::VoiceBackendDefinition;
+use crate::kokoro_speakers::{KOKORO_FALLBACK_RELEASE, KokoroRelease};
 #[cfg(feature = "sherpa-onnx-runtime")]
 use crate::recorder::AudioRecorder;
 use crate::{Result, VoiceError};
@@ -79,14 +84,23 @@ impl SherpaOnnxTtsOptions {
         let model_path = definition.model.as_deref().map(PathBuf::from);
         let model_dir = model_path.as_deref().and_then(model_dir_from_definition);
         let default_voice = match family {
-            SherpaOnnxTtsFamily::Kokoro => Some("af_heart".to_string()),
+            SherpaOnnxTtsFamily::Kokoro => {
+                Some(kokoro_release(model_path.as_deref()).default_voice.to_string())
+            }
             SherpaOnnxTtsFamily::Kitten => Some("expr-voice-2-f".to_string()),
         };
 
+        // An explicit `speaker_id` wins over the voice name; the shipped
+        // config sets both, and tests/kokoro_speaker_map.rs holds them to the
+        // model's speaker table.
         let voice = definition.voice.clone().or(default_voice);
         let speaker_id = definition
             .speaker_id
-            .or_else(|| voice.as_deref().and_then(voice_name_to_sid))
+            .or_else(|| {
+                voice
+                    .as_deref()
+                    .and_then(|voice| resolve_speaker_id(family, model_path.as_deref(), voice))
+            })
             .unwrap_or(0);
 
         Self {
@@ -262,7 +276,9 @@ impl TtsBackend for SherpaOnnxTtsBackend {
             let sid = options
                 .voice
                 .as_deref()
-                .and_then(voice_name_to_sid)
+                .and_then(|voice| {
+                    resolve_speaker_id(self.options.family(), self.options.model.as_deref(), voice)
+                })
                 .unwrap_or(self.options.speaker_id);
             let generation_config = sherpa_onnx::GenerationConfig {
                 sid,
@@ -317,38 +333,25 @@ fn model_path_looks_like_file(path: &std::path::Path) -> bool {
     path.extension().is_some()
 }
 
-fn voice_name_to_sid(voice: &str) -> Option<i32> {
-    match voice {
-        "af_alloy" => Some(0),
-        "af_aoede" => Some(1),
-        "af_bella" => Some(2),
-        "af_heart" => Some(3),
-        "af_jessica" => Some(4),
-        "af_kore" => Some(5),
-        "af_nicole" => Some(6),
-        "af_nova" => Some(7),
-        "af_river" => Some(8),
-        "af_sarah" => Some(9),
-        "af_sky" => Some(10),
-        "am_adam" => Some(11),
-        "am_echo" => Some(12),
-        "am_eric" => Some(13),
-        "am_fenrir" => Some(14),
-        "am_liam" => Some(15),
-        "am_michael" => Some(16),
-        "am_onyx" => Some(17),
-        "am_puck" => Some(18),
-        "am_santa" => Some(19),
-        "bf_alice" => Some(20),
-        "bf_emma" => Some(21),
-        "bf_isabella" => Some(22),
-        "bf_lily" => Some(23),
-        "bm_daniel" => Some(24),
-        "bm_fable" => Some(25),
-        "bm_george" => Some(26),
-        "bm_lewis" => Some(27),
-        _ => voice.parse::<i32>().ok(),
-    }
+/// The Kokoro release a configured model path belongs to, or the fallback
+/// table for a directory that names no known release.
+fn kokoro_release(model: Option<&std::path::Path>) -> &'static KokoroRelease {
+    model.and_then(KokoroRelease::for_model_path).unwrap_or(KOKORO_FALLBACK_RELEASE)
+}
+
+/// Resolve a voice to a speaker ID: a Kokoro voice name through the speaker
+/// table of the model's release, otherwise a numeric speaker ID string.
+/// KittenTTS voices have no table here, so only the numeric form resolves.
+fn resolve_speaker_id(
+    family: SherpaOnnxTtsFamily,
+    model: Option<&std::path::Path>,
+    voice: &str,
+) -> Option<i32> {
+    let named = match family {
+        SherpaOnnxTtsFamily::Kokoro => kokoro_release(model).speaker_id(voice),
+        SherpaOnnxTtsFamily::Kitten => None,
+    };
+    named.or_else(|| voice.parse::<i32>().ok())
 }
 
 fn ensure_available(availability: &BackendAvailability) -> Result<()> {

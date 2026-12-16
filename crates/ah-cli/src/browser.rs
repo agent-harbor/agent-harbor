@@ -160,6 +160,11 @@ pub enum BrowserCommands {
     #[command(name = "real-sites")]
     RealSites(crate::browser_real_sites::RealSitesArgs),
 
+    /// The captcha solver of the organization: re-enable one an overcharge
+    /// suspended (an administrator's step)
+    #[command(name = "captcha-solver")]
+    CaptchaSolver(crate::browser_captcha::CaptchaSolverArgs),
+
     /// Hidden lifecycle host process used by `instance new`.
     #[command(name = "internal-host", hide = true)]
     Host(HostArgs),
@@ -221,6 +226,7 @@ impl BrowserArgs {
             }
             BrowserCommands::Handoffs(args) => args.run(global_json).await,
             BrowserCommands::RealSites(args) => args.run(global_json).await,
+            BrowserCommands::CaptchaSolver(args) => args.run(global_json).await,
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::InternalRun => internal_run().await,
             BrowserCommands::ElectronProbe => Ok(()),

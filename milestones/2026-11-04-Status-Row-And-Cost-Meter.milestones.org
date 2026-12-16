@@ -1927,6 +1927,78 @@
       vacuity_guard: The same session and template in every case; only the snapshot mode or the environment differs.
       negative_control: Supplying the widget regardless of the multiplexer fails the first case.
 
+** M16b: The status-row tests build their viewers without indexing the checkout
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M16
+   :executor: the M16 driver
+   :END:
+
+   From =issues/2026-12-13-four-status-row-tests-run-past-nextests-60-second-limit-on-agents.org= (clk-mgr's CLK2, 2026-12-13, on =agents= 033f783bd8). Four status-row tests passed but ran past nextest's 60-second limit. On =agents= 732bd38a6d (gpu-server-002, 2026-12-13, each test alone, from its built binary, no timeout):
+   - =m16_default_priorities_reproduce_the_drop_order=: 164 s;
+   - =native_live_row_narrows_in_the_specified_order=: 427 s;
+   - =status_row_tools_widget_lists_configured_tools=: 108 s;
+   - the popup suite failed its 45-second wait for the contributed widget.
+
+   The cause is the tests' fixtures, not the narrowing or priority code. Every session the tests build indexed the agent-harbor checkout, twice. The viewer helper of each test file gave the task entry an enumerator of the working directory (=ah_repo::VcsRepo::new(".")=). The Agent Activity model was given no autocomplete dependencies, so it fell back to =viewer::default_autocomplete_dependencies=, which indexes the working directory too. =DefaultWorkspaceTermsEnumerator= builds an FST of every tracked path in the background for each. A perf profile of the tools test (199 Hz) has 98.9% of its samples on those indexing threads (=fst::raw::*=, memmove, BTree search). The drop-order scan builds about 160 sessions, the narrowing test 404, the popup suite one per case; in the popup suite (=#[tokio::test]=, one thread) the index ran on the test's own thread. The tests did not get slower by a change to their code: the checkout's tracked files went from 13,212 (2026-11-01) to 15,912 (11-15), 20,853 (12-01) and 24,661 (12-13).
+
+   With the index gone the popup suite still took 47 s: 156 cases one after another, each waiting on the plugin host's first widget frame and on the version popup's hubs. It is split into one test per view, each with every case of its view.
+
+*** Deliverables
+    - [X] 1. The viewers and Agent Activity models of =status_row_template.rs=, =status_row_layout.rs= and =status_row_popup.rs= get their autocomplete dependencies from one helper, =tests/support/viewer_dependencies.rs=: the ones =ah session view= gives a viewer outside any repository (=AutocompleteDependencies::without_repository=), so none indexes the checkout.
+    - [X] 2. Two guards, each red first: the helper enumerates no workspace file, and twenty live sessions are built, drawn and dropped in under 5 s.
+    - [X] 3. The popup suite runs as one test per view, each with every case of its view.
+    - [X] 4. Each of the slow tests runs well inside nextest's 60-second limit on the baseline's host. No timeout was raised and no case skipped.
+
+    Notes (2026-12-13, the M16 driver): bare-003 was unreachable, so every run was on gpu-server-002, one step at a time under heavy-slot, debug build. The baseline was =agents= 732bd38a6d, each test alone from its built binary with no timeout. The final run was M16b's change on =agents= 3827d193c6, =just test-rust-package ah-tui= over the three binaries: 32 of 32 passed in 50 s. Closes =issues/2026-12-13-four-status-row-tests-run-past-nextests-60-second-limit-on-agents.org= (CLK2), removed with this change.
+
+*** Verification
+    - test_name: the_status_row_fixtures_do_not_index_the_checkout
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The helper's workspace file stream is empty and its term index is ready within 10 s. Red first: against the helper's old body it failed with =left: 24661, right: 0= (gpu-server-002, 2026-12-13); green in 22 ms.
+      status: passing
+      allowed_mocks: none
+      falsifying_mutation: the helper enumerating the working directory (=ah_repo::VcsRepo::new(".")=, the fixtures' code before M16b) fails the first assertion with the checkout's tracked-file count.
+    - test_name: twenty_live_status_row_sessions_take_seconds_not_minutes
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: Twenty live sessions are built, drawn and dropped in under 5 s. Red first: with the Activity model given no dependencies they took 20.4 s; green in 0.22 s.
+      status: passing
+      allowed_mocks: none
+      falsifying_mutation: =make_activity= passing no autocomplete dependencies fails it.
+    - test_name: m16_default_priorities_reproduce_the_drop_order
+      file: crates/ah-tui/tests/status_row_template.rs
+      description: Passes in 0.48 s under nextest (164 s before).
+      status: passing
+      allowed_mocks: none
+    - test_name: native_live_row_narrows_in_the_specified_order
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: Passes in 3.5 s under nextest (428 s before).
+      status: passing
+      allowed_mocks: none
+    - test_name: status_row_tools_widget_lists_configured_tools
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: Passes in 0.95 s under nextest (95 s before).
+      status: passing
+      allowed_mocks: none
+    - test_name: the_shared_popup_behaves_the_same_for_every_popup_in_the_live_native_view
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: Every case for every popup in the live native view, in 13.5 s under nextest (the single suite took 164 s before M16b, 47 s with the index gone).
+      status: passing
+      allowed_mocks: none
+    - test_name: the_shared_popup_behaves_the_same_for_every_popup_in_the_live_activity_view
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: The same cases in the live Agent Activity view, in 15.7 s.
+      status: passing
+      allowed_mocks: none
+    - test_name: the_shared_popup_behaves_the_same_for_every_popup_in_the_replay_viewer
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: The same cases in the replay viewer, its version popup included, in 14.2 s.
+      status: passing
+      allowed_mocks: none
+
+*** Follow-up Tasks
+    - 34 other =ah-tui= test files build viewers over =VcsRepo::new(".")= the same way, and Activity models with no dependencies index it through =viewer::default_autocomplete_dependencies=. Each builds few, so none is near the limit today, but the cost grows with the checkout. They can move to the same helper.
+
 ** M17: The leader is a widget, and =then= is template text (SVSB-AREQ20)
    :PROPERTIES:
    :status: completed

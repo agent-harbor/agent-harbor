@@ -1,0 +1,300 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+/**
+ * CFM-M3 "cloud-fit panel state, web and TUI rendering, inbox items"
+ * (milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org;
+ * specs/Workspace-Cloud-Fit-Monitor.md § Panel, § Inbox items).
+ *
+ * The plugin's pure state, renderers and inbox conditions over synthetic
+ * states (`cloud-fit-states.ts`) built through the plugin's own pipeline.
+ * The web frame is parsed with a real DOM parser (jsdom), not regular
+ * expressions, so what is checked is what a browser would build.
+ */
+
+import { JSDOM } from 'jsdom';
+import { describe, expect, it } from 'vitest';
+import { renderWeb } from '../plugins/cloud-fit-monitor/render-web.mjs';
+import { WIDE_MIN_COLS, renderTui } from '../plugins/cloud-fit-monitor/render-tui.mjs';
+import { inboxChanges, inboxItems } from '../plugins/cloud-fit-monitor/inbox-items.mjs';
+import {
+  PAGE_ROWS,
+  panelState,
+  reduceEvent,
+  rowOf,
+  verdictOf,
+  visibleRows,
+  type PanelState,
+} from '../plugins/cloud-fit-monitor/panel-state.mjs';
+import { DEFAULT_TIERS } from '../plugins/cloud-fit-monitor/fit.mjs';
+import { DEFAULT_BUDGET } from '../src/live-host.js';
+import {
+  emptyState,
+  fixtureRecords,
+  NOW,
+  SETTINGS,
+  viewsOf,
+  workspaceState,
+} from './cloud-fit-states.js';
+
+const dom = (html: string) => new JSDOM(`<!doctype html><body>${html}</body>`).window.document;
+const rowKeys = (doc: Document) =>
+  [...doc.querySelectorAll('tbody tr[data-repo]')].map(tr => tr.getAttribute('data-repo'));
+const act = (state: PanelState, name: string) => reduceEvent(state, { type: 'action', name })!;
+
+describe('panel state', () => {
+  it('lists every repository once, the most constrained first for the selected tier', () => {
+    const state = workspaceState();
+    expect(state.tier).toBe('claude-code-web');
+    // By verdict (VERDICTS order: does-not-fit, fits-with-tuning, incomplete,
+    // fits, unmeasured), then by disk need or its lower bound, largest first.
+    expect(visibleRows(state).map(r => [r.key, verdictOf(r, state)])).toEqual([
+      ['main:gamma-app', 'does-not-fit'],
+      ['other:alpha-service', 'incomplete'],
+      ['main:beta-lib', 'incomplete'],
+      ['zeta-tool', 'incomplete'],
+      ['main:alpha-service', 'fits'],
+      ['delta-docs', 'fits'],
+      ['omega-new', 'unmeasured'],
+    ]);
+  });
+
+  it('filters by verdict, freshness and search; sorts and reverses; expands; ignores unknown actions', () => {
+    let s = workspaceState();
+    s = act(s, 'verdict:incomplete');
+    expect(visibleRows(s).map(r => r.key)).toEqual([
+      'other:alpha-service',
+      'main:beta-lib',
+      'zeta-tool',
+    ]);
+    s = act(s, 'verdict:all');
+    s = act(s, 'fresh:stale');
+    expect(visibleRows(s).map(r => r.key)).toEqual(['delta-docs']);
+    s = act(s, 'fresh:all');
+    s = reduceEvent(s, { type: 'input', name: 'search', value: 'ALPHA' })!;
+    expect(visibleRows(s).map(r => r.key)).toEqual(['other:alpha-service', 'main:alpha-service']);
+    s = reduceEvent(s, { type: 'input', name: 'search', value: '' })!;
+    s = act(s, 'sort:bundle');
+    expect(s.sort).toEqual({ key: 'bundle', dir: 'desc' });
+    expect(visibleRows(s)[0]!.key).toBe('main:gamma-app');
+    s = act(s, 'sort:bundle');
+    expect(s.sort.dir).toBe('asc');
+    expect(visibleRows(s)[0]!.key).toBe('omega-new');
+    s = act(s, 'tier:cursor-cloud');
+    expect(verdictOf(visibleRows(s).find(r => r.key === 'main:gamma-app')!, s)).toBe('incomplete');
+    s = act(s, 'expand:delta-docs');
+    expect(s.expanded).toBe('delta-docs');
+    expect(act(s, 'expand:delta-docs').expanded).toBeNull();
+    // The negative control: what names nothing known changes nothing.
+    for (const name of [
+      'tier:nope',
+      'verdict:nope',
+      'sort:nope',
+      'expand:nope',
+      'bogus',
+      'filter:x',
+    ]) {
+      expect(reduceEvent(s, { type: 'action', name }), name).toBeNull();
+    }
+    expect(reduceEvent(s, { type: 'input', name: 'other', value: 'x' })).toBeNull();
+  });
+});
+
+describe('web rendering', () => {
+  it('renders every visible row once, in order, with its verdict, and only https links', () => {
+    const state = workspaceState();
+    const doc = dom(renderWeb(state));
+    const keys = rowKeys(doc);
+    // The vacuity guard: the rows are the state's visible rows, non-empty.
+    expect(keys.length).toBeGreaterThan(0);
+    expect(keys).toEqual(visibleRows(state).map(r => r.key));
+    expect(doc.querySelector('section.ahcf')?.getAttribute('data-ah-panel')).toBe('cloud-fit');
+    expect(doc.querySelector('tr[data-repo="main:gamma-app"]')?.getAttribute('data-verdict')).toBe(
+      'does-not-fit',
+    );
+    expect(doc.querySelector('tr[data-repo="delta-docs"]')?.getAttribute('data-fresh')).toBe(
+      'stale',
+    );
+    for (const a of doc.querySelectorAll('a[href]'))
+      expect(a.getAttribute('href')).toMatch(/^https:\/\//);
+    // One dot per tier per row, and one tier chip per tier.
+    expect(
+      doc.querySelectorAll('tr[data-repo="main:gamma-app"] .ahcf-dots .ahcf-dot'),
+    ).toHaveLength(DEFAULT_TIERS.length);
+    expect(
+      [...doc.querySelectorAll('[data-ah-action^="tier:"]')].map(b =>
+        b.getAttribute('aria-pressed'),
+      ),
+    ).toEqual(DEFAULT_TIERS.map(t => String(t.id === 'claude-code-web')));
+    // The search box is a model binding holding the search.
+    const search = doc.querySelector('input[data-ah-model="search"]') as HTMLInputElement;
+    expect(search.getAttribute('value')).toBe('');
+    // A disk need that is only a lower bound says so.
+    expect(doc.querySelector('tr[data-repo="main:beta-lib"]')?.textContent).toContain('≥');
+    // No literal colours: every colour is a token.
+    expect(doc.querySelector('style')?.textContent).not.toMatch(/#[0-9a-f]{3,8}\b|rgb\(/i);
+  });
+
+  it('expands a row into its breakdown, with provenance, the regression and the measure command', () => {
+    const state = act(workspaceState(), 'expand:delta-docs');
+    const doc = dom(renderWeb(state));
+    const detail = doc.querySelector('tr.ahcf-detail[data-detail="delta-docs"]');
+    expect(detail).not.toBeNull();
+    const text = detail!.textContent ?? '';
+    expect(text).toContain('test memory peak');
+    expect(text).toContain('passive-runquota @ ffffffffffff');
+    expect(text).toContain('manual @ eeeeeeeeeeee');
+    expect(text).toMatch(/Grew: test memory peak 900 MiB → 1\.07 GiB \(\+22 %\)/);
+    expect(text).toContain('60 commits behind main');
+    expect(text).toContain('ah-cloud-fit measure --checkout');
+    // The detail row directly follows its row.
+    expect(doc.querySelector('tr[data-repo="delta-docs"]')?.nextElementSibling).toBe(detail);
+  });
+
+  it('escapes every string from a record', () => {
+    const records = fixtureRecords().slice(0, 1);
+    const evil = { ...records[0]!, repo: 'x<script>alert(1)</script>', scope: '' };
+    // The renderer must escape even what the record validator would refuse.
+    const views = [...viewsOf([evil]).values()];
+    const rows = views.map(v => rowOf(v, null, SETTINGS, NOW));
+    const html = renderWeb(panelState({ tiers: DEFAULT_TIERS, rows, expanded: rows[0]!.key }));
+    expect(html).not.toContain('<script>');
+    expect(dom(html).querySelectorAll('script')).toHaveLength(0);
+    expect(html).toContain('x&lt;script&gt;');
+  });
+
+  it('says what to do when nothing is measured, and shows loading and error banners', () => {
+    expect(dom(renderWeb(emptyState())).body.textContent).toContain('ah-cloud-fit import-baseline');
+    const loading = panelState({ tiers: DEFAULT_TIERS, status: 'loading' });
+    expect(dom(renderWeb(loading)).querySelector('[role="status"]')?.textContent).toContain(
+      'Reading',
+    );
+    const error = workspaceState({
+      status: 'error',
+      message: 'Reading the measurements failed: boom',
+    });
+    const doc = dom(renderWeb(error));
+    expect(doc.querySelector('[role="alert"]')?.textContent).toContain('boom');
+    expect(rowKeys(doc).length).toBe(7);
+  });
+});
+
+describe('frame size', () => {
+  it('a 400-repository workspace stays within the per-frame budget, drawing PAGE_ROWS rows at a time', () => {
+    const base = fixtureRecords();
+    const many = Array.from({ length: 400 }, (_, i) => ({
+      ...base[i % base.length]!,
+      repo: `repository-number-${i}`,
+      scope: 'workspace',
+    }));
+    const rows = [...viewsOf(many).values()].map(v => rowOf(v, null, SETTINGS, NOW));
+    expect(rows).toHaveLength(400);
+    let state = panelState({ tiers: DEFAULT_TIERS, rows, expanded: rows[0]!.key });
+    const bytes = () => Buffer.byteLength(renderWeb(state), 'utf8');
+    expect(bytes()).toBeLessThan(DEFAULT_BUDGET.maxFrameBytes);
+    expect(rowKeys(dom(renderWeb(state)))).toHaveLength(PAGE_ROWS);
+    // "Show more" adds a page; the rest stay reachable through the filters and the search.
+    state = act(state, 'more:all');
+    expect(rowKeys(dom(renderWeb(state)))).toHaveLength(2 * PAGE_ROWS);
+    state = reduceEvent(state, { type: 'input', name: 'search', value: 'number-399' })!;
+    expect(rowKeys(dom(renderWeb(state)))).toEqual(['workspace:repository-number-399']);
+  });
+});
+
+/** SGR sequences (ESC [ ... m), matched without a control character in a regex literal. */
+const SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
+
+describe('TUI rendering', () => {
+  const visibleWidth = (line: string) => [...line.replace(SGR, '')].length;
+
+  it('fits every line in the box, wide and narrow, and lists the most constrained first', () => {
+    const state = workspaceState();
+    for (const box of [
+      { cols: 118, rows: 6 },
+      { cols: 78, rows: 6 },
+      { cols: 58, rows: 6 },
+      { cols: 40, rows: 3 },
+      { cols: 10, rows: 1 },
+    ]) {
+      const lines = renderTui(state, box).split('\r\n');
+      expect(lines.length, JSON.stringify(box)).toBeLessThanOrEqual(box.rows);
+      for (const l of lines)
+        expect(visibleWidth(l), `${JSON.stringify(box)}: ${l}`).toBeLessThanOrEqual(box.cols);
+    }
+    const wide = renderTui(state, { cols: 118, rows: 6 }).replace(SGR, '').split('\r\n');
+    expect(wide[0]).toMatch(
+      /^Cloud fit {2}7 repos · Claude Code Web · refreshed 2026-12-16 00:00 UTC/,
+    );
+    expect(wide[1]).toContain('NO-FIT 1');
+    expect(wide[1]).toContain('measure 2');
+    expect(wide[2]).toMatch(/^NO-FIT +gamma-app/);
+    expect(wide[5]).toMatch(/^\+4 more/);
+    // Narrow: counts only, no repository line.
+    const narrow = renderTui(state, { cols: WIDE_MIN_COLS - 1, rows: 6 });
+    expect(narrow).not.toContain('gamma-app');
+    expect(narrow).toContain('NO-FIT');
+  });
+
+  it('strips control characters from names, so no escape sequence is injected', () => {
+    const records = fixtureRecords().slice(0, 1);
+    const evil = { ...records[0]!, repo: 'evil\u001b[2J\u001b]0;pwned\u0007', scope: '' };
+    const rows = [...viewsOf([evil]).values()].map(v => rowOf(v, null, SETTINGS, NOW));
+    const frame = renderTui(panelState({ tiers: DEFAULT_TIERS, rows }), { cols: 118, rows: 6 });
+    expect(frame).toContain('evil[2J]0;pwned');
+    expect(frame).not.toContain('\u001b[2J');
+    expect(frame).not.toContain('\u0007');
+  });
+});
+
+describe('inbox items', () => {
+  it('raises over-target for a target tier, a regression, and one needs-measurement summary', () => {
+    const items = inboxItems(workspaceState());
+    expect(items.map(i => [i.id, i.kind, i.urgency])).toEqual([
+      ['over-target:main:gamma-app', 'cloud-fit.over-target', 'normal'],
+      ['regressed:delta-docs', 'cloud-fit.regressed', 'low'],
+      ['needs-measurement', 'cloud-fit.needs-measurement', 'low'],
+    ]);
+    const [over, grew, need] = items;
+    expect(over!.title).toBe('gamma-app does not fit Claude Code Web: disk 36.0 GiB of 30.0 GiB');
+    expect(grew!.title).toBe('delta-docs grew: test memory peak +22 percent since eeeeeeeeeeee');
+    expect(grew!.actions).toEqual([
+      {
+        id: 'open',
+        label: 'Open repository',
+        kind: 'open',
+        href: 'https://github.com/example/delta-docs',
+      },
+    ]);
+    expect(need!.title).toBe('2 repositories need a cloud-fit measurement (1 stale, 1 unmeasured)');
+    expect(need!.body).toContain('Stale: delta-docs.');
+    expect(need!.body).toContain('Unmeasured: omega-new.');
+    for (const i of items) {
+      expect(i.title).not.toMatch(/[&<>"']/);
+      expect(i.title.length).toBeLessThanOrEqual(120);
+    }
+  });
+
+  it('raises nothing for a fresh, fitting workspace without target tiers, and retracts what cleared', () => {
+    const fresh = workspaceState(
+      { targetTiers: [] },
+      {
+        'delta-docs': {
+          branch: 'main',
+          behind: new Map([
+            ['e'.repeat(40), 1],
+            ['f'.repeat(40), 0],
+          ]),
+        },
+      },
+    );
+    // Only the unmeasured repository and the regression remain.
+    expect(inboxItems(fresh).map(i => i.id)).toEqual(['regressed:delta-docs', 'needs-measurement']);
+    const first = inboxChanges(new Map(), inboxItems(workspaceState()));
+    expect(first.upserts).toHaveLength(3);
+    expect(first.retracts).toEqual([]);
+    // Unchanged items are not sent again; a cleared one is retracted by id.
+    const again = inboxChanges(first.held, inboxItems(fresh));
+    expect(again.upserts.map(i => i.id)).toEqual(['needs-measurement']);
+    expect(again.retracts).toEqual(['over-target:main:gamma-app']);
+  });
+});

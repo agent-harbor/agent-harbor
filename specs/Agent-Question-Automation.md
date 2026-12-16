@@ -145,7 +145,7 @@ It is just **not** the native-TUI pipe, which remains the gap above.
   [`Manager-Agent.md`](Manager-Agent.md) and its milestones; this spec covers the _mechanism
   and its tests_.
 - The full scenario-format ACP extension backlog — tracked in
-  [`Scenario-Format.status.md`](../milestones/Scenario-Format.status.md); this spec adds only the
+  [`Scenario-Format.status.md`](../docs/archive/milestone-status/Scenario-Format.md); this spec adds only the
   `agentQuestion` event and its per-agent automation.
 
 ## Synchronous Blocking Questions vs. Async Feedback Requests
@@ -1290,7 +1290,7 @@ answer (human path and Manager path with the M8 golden). See
 
 ## Cross-References
 
-- [`Scenario-Format.md`](Scenario-Format.md) / [`Scenario-Format.status.md`](../milestones/Scenario-Format.status.md) — where `agentQuestion` is added.
+- [`Scenario-Format.md`](Scenario-Format.md) / [`Scenario-Format.status.md`](../docs/archive/milestone-status/Scenario-Format.md) — where `agentQuestion` is added.
 - [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md) — the tool-definition fixture corpus + the M2 schema-drift check (`present_question_tools`/`extract_question_tool`/`TRACKED_QUESTION_TOOLS`) that is the **validation substrate** for the fixture-grounded capability registry (M9), keeping this spec's per-agent capability table honest.
 - [`Manager-Agent.md`](Manager-Agent.md), [`Session-Lifecycle.md`](Session-Lifecycle.md) — the Manager-reply behavior and the delivery path under test.
 - [`Configuration.md`](Configuration.md) — the `[manager] auto-answer` knob (CLI/env/TOML/REST surfaces, precedence, engine-derived default).

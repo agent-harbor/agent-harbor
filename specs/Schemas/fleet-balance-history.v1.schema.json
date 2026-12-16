@@ -1,0 +1,300 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-harbor.com/fleet-balance-history.v1.schema.json",
+  "title": "Fleet balance history",
+  "description": "The body of GET /api/v1/fleet/balance/history?from=&to=&step=&pool= (Balance-Model.md, Balance history, its Choices made in implementation 2026-12-11, and Interfaces; Fleet-Summary.md, Data sources and gaps, G3). Proposed with FBAL-M4 (2026-12-11). One pool per response.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "from",
+    "to",
+    "step_seconds",
+    "pool",
+    "samples",
+    "waste"
+  ],
+  "properties": {
+    "from": {
+      "$ref": "#/$defs/date_time_utc",
+      "description": "The start of the range served, inclusive."
+    },
+    "to": {
+      "$ref": "#/$defs/date_time_utc",
+      "description": "The end of the range served, exclusive."
+    },
+    "step_seconds": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The length of one sample's step: the requested step, or the sample interval when the requested step is shorter and the raw samples are served."
+    },
+    "pool": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The capacity pool the samples are of (Balance-Model.md, Capacity pools)."
+    },
+    "samples": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/sample"
+      },
+      "description": "One entry per step with data, oldest first. A step longer than the sample interval aggregates its samples: each number is the mean of the known values (null when none is known) and state the most frequent, ties to the latest."
+    },
+    "waste": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/waste"
+      },
+      "description": "The waste events in the range, oldest first."
+    }
+  },
+  "$defs": {
+    "date_time_utc": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "sessions": {
+      "description": "A supply in sustainable sessions. Fractional values occur (inference is a ratio of remaining quota to burn).",
+      "type": "number",
+      "minimum": 0
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "state": {
+      "description": "Balance-Model.md, Binding resource and state. A single resource names the binding resource. Two or three binding resources are joined by + in alphabetical order. The reported state is the one that has held for fleet.balance.window. The states naming operator are proposed (2026-11-24).",
+      "type": "string",
+      "enum": [
+        "balanced",
+        "backlog",
+        "compute",
+        "inference",
+        "operator",
+        "backlog+compute",
+        "backlog+inference",
+        "backlog+operator",
+        "compute+inference",
+        "compute+operator",
+        "inference+operator",
+        "backlog+compute+inference",
+        "backlog+compute+operator",
+        "backlog+inference+operator",
+        "compute+inference+operator",
+        "unknown"
+      ]
+    },
+    "sample": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "at",
+        "compute",
+        "inference",
+        "backlog",
+        "throughput",
+        "state",
+        "running",
+        "ready",
+        "waiting_on_operator"
+      ],
+      "description": "One sample of the pool, or the aggregate of a step's samples (Fleet-Summary.md G3).",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/date_time_utc",
+          "description": "When the sample was taken, or the start of its step (an hourly rollup: the start of its hour)."
+        },
+        "compute": {
+          "$ref": "#/$defs/sessions",
+          "description": "Compute supply C."
+        },
+        "inference": {
+          "$ref": "#/$defs/sessions",
+          "description": "Inference supply I."
+        },
+        "backlog": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Backlog supply B; null while the server has no source of ready work."
+        },
+        "operator": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sessions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Operator supply O (G3, amended 2026-11-24); null while the operator verdict is unknown. Optional."
+        },
+        "operator_verdict": {
+          "description": "The operator verdict (G3, amended 2026-11-24). Optional.",
+          "type": "string",
+          "enum": [
+            "room",
+            "ok",
+            "overwhelmed",
+            "away",
+            "unknown"
+          ]
+        },
+        "throughput": {
+          "$ref": "#/$defs/sessions",
+          "description": "T, the min of the known supplies."
+        },
+        "state": {
+          "$ref": "#/$defs/state"
+        },
+        "running": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Running work (G3). Fleet-wide: the pool any carries it, other pools null."
+        },
+        "ready": {
+          "oneOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ready work (G3). Fleet-wide: the pool any carries it, other pools null."
+        },
+        "waiting_on_operator": {
+          "type": "number",
+          "minimum": 0,
+          "description": "The sum of the snapshot's waiting_on_operator counts (G3)."
+        }
+      }
+    },
+    "waste": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "at",
+        "subject"
+      ],
+      "description": "A waste event (Balance-Model.md, Balance history). quota_expired carries session_hours; backlog_starved and operator_bound carry hours (the samples in the state times the sample interval, one event per pool and UTC hour). executor_idle (FBAL-M9) and away_unused (FBAL-M7) are not recorded yet.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "quota_expired",
+            "backlog_starved",
+            "operator_bound"
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/date_time_utc",
+          "description": "When it happened: the window's end for quota_expired, the end of the UTC hour for the hour kinds."
+        },
+        "session_hours": {
+          "type": "number",
+          "minimum": 0,
+          "description": "quota_expired: the unused quota at the reset, in session-hours (the unspent share over the window's burn prior)."
+        },
+        "hours": {
+          "type": "number",
+          "minimum": 0,
+          "description": "backlog_starved, operator_bound: the hours the condition held."
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What it is about: the account (<agent>:<name>) for quota_expired, the pool for the hour kinds."
+        },
+        "tag": {
+          "type": "string",
+          "enum": [
+            "present",
+            "away"
+          ],
+          "description": "operator_bound only: away when the operator verdict was away, else present."
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "quota_expired"
+            }
+          },
+          "required": [
+            "session_hours"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "hours"
+                ]
+              },
+              {
+                "required": [
+                  "tag"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "backlog_starved"
+            }
+          },
+          "required": [
+            "hours"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "session_hours"
+                ]
+              },
+              {
+                "required": [
+                  "tag"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "operator_bound"
+            }
+          },
+          "required": [
+            "hours",
+            "tag"
+          ],
+          "not": {
+            "required": [
+              "session_hours"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

@@ -529,7 +529,7 @@ See also:
 
 - [Cloud-VM-Adapters.md](../../specs/Cloud-VM-Adapters.md) — campaign
   parent.
-- [Cloud-VM-Adapters.status.md](../../milestones/Cloud-VM-Adapters.status.md)
+- [Cloud-VM-Adapters.status.md](../archive/milestone-status/Cloud-VM-Adapters.md)
   — milestone status board.
 - CV1–CV7 §7 sections for per-cloud detail.
 - CV12 — Incus harness — for the OpenStack/KubeVirt/Nomad "local

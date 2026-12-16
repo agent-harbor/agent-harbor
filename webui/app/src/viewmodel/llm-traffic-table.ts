@@ -23,6 +23,7 @@ import type {
 } from '@agent-harbor/webui-shared/lib/history-completion';
 import { modelLabel } from '@agent-harbor/webui-shared/lib/model-display-name';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
+import { formatDecimal } from '~/lib/voice/number-format';
 
 import type {
   LlmTrafficExchangeSummary,
@@ -69,9 +70,16 @@ export function cachedShare(tokens: PromptTokens | undefined): number {
 /** `92.1k`, `640`, `1.21M`. */
 export function compactNumber(value: number | undefined): string {
   if (value === undefined) return '–';
-  if (value >= 1e6) return `${(value / 1e6).toFixed(value >= 1e7 ? 1 : 2)}M`;
-  if (value >= 1e4) return `${(value / 1e3).toFixed(1)}k`;
-  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}k`;
+  // Decimals in the interface locale; the k and M suffixes are messages, so
+  // a translation can use its own abbreviations.
+  if (value >= 1e6) {
+    const millions = formatDecimal(value / 1e6, value >= 1e7 ? 1 : 2);
+    return format(t({ comment: 'millions, abbreviated: 1.21M' })`${millions}M`);
+  }
+  if (value >= 1e3) {
+    const thousands = formatDecimal(value / 1e3, 1);
+    return format(t({ comment: 'thousands, abbreviated: 92.1k' })`${thousands}k`);
+  }
   return String(Math.round(value));
 }
 
@@ -79,9 +87,12 @@ export function compactNumber(value: number | undefined): string {
 export function formatCost(usd: number | undefined): string {
   if (usd === undefined) return '–';
   if (usd === 0) return '$0';
-  if (usd < 0.001) return '<$0.001';
-  if (usd < 1) return `$${usd.toFixed(3)}`;
-  return `$${usd.toFixed(2)}`;
+  if (usd < 0.001) {
+    const least = formatDecimal(0.001, 3);
+    return format(t({ comment: 'an amount in US dollars below the least shown' })`<$${least}`);
+  }
+  const amount = formatDecimal(usd, usd < 1 ? 3 : 2);
+  return format(t({ comment: 'an amount in US dollars: $1.20' })`$${amount}`);
 }
 
 /** The WebUI's one byte format (`812 B`, `~88 KB`, `~12 MB`; webui-shared lib/pipe-bytes.ts). */
@@ -90,23 +101,37 @@ export { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
 /** `0.3s`, `2.1s`, `1m12s`. */
 export function formatSeconds(ms: number | undefined): string {
   if (ms === undefined) return '–';
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  if (ms < 60_000) {
+    const secs = formatDecimal(ms / 1000, ms < 10_000 ? 1 : 0);
+    return format(t({ comment: 'a duration in seconds, abbreviated: 2.1s' })`${secs}s`);
+  }
   const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes}m${String(seconds).padStart(2, '0')}s`;
+  const seconds = String(Math.round((ms % 60_000) / 1000)).padStart(2, '0');
+  return format(
+    t({ comment: 'a duration in minutes and seconds, abbreviated: 1m12s' })`${minutes}m${seconds}s`,
+  );
 }
 
 /** `+41.2s`, `+3m05s`, relative to the session's first exchange. */
 export function relativeTime(ms: number | undefined, origin: number | undefined): string {
   if (ms === undefined || origin === undefined) return '–';
   const delta = Math.max(0, ms - origin);
-  if (delta < 60_000) return `+${(delta / 1000).toFixed(1)}s`;
-  if (delta < 3_600_000) {
-    const m = Math.floor(delta / 60_000);
-    return `+${m}m${String(Math.floor((delta % 60_000) / 1000)).padStart(2, '0')}s`;
+  if (delta < 60_000) {
+    const secs = formatDecimal(delta / 1000, 1);
+    return format(t({ comment: 'time since the first exchange, abbreviated: +41.2s' })`+${secs}s`);
   }
-  const h = Math.floor(delta / 3_600_000);
-  return `+${h}h${String(Math.floor((delta % 3_600_000) / 60_000)).padStart(2, '0')}m`;
+  if (delta < 3_600_000) {
+    const minutes = Math.floor(delta / 60_000);
+    const seconds = String(Math.floor((delta % 60_000) / 1000)).padStart(2, '0');
+    return format(
+      t({ comment: 'time since the first exchange, abbreviated: +3m05s' })`+${minutes}m${seconds}s`,
+    );
+  }
+  const hours = Math.floor(delta / 3_600_000);
+  const minutes = String(Math.floor((delta % 3_600_000) / 60_000)).padStart(2, '0');
+  return format(
+    t({ comment: 'time since the first exchange, abbreviated: +1h05m' })`+${hours}h${minutes}m`,
+  );
 }
 
 /** The time before the first byte of the response. */

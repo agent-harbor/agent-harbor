@@ -86,3 +86,17 @@
     - test_name: test_pass_requires_negative_test_coverage
       description: A pass artifact whose test_suite_digest lacks the required negative denial cases is not accepted by the router.
       status: pending
+
+** LEGACY-M24: Local Sandboxing on macOS legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Local-Sandboxing-on-macOS.md][Local Sandboxing on macOS historical record]].
+
+*** Deliverables
+    - [ ] Retain legacy M2/M8 cross-platform mount and acceptance gaps and the M4–M7/M9–M11 deferred platform/security checks subject to current sandbox and signing design. FSKit integration owns corresponding transport work; preserve Endpoint Security as a legacy approach pending comparison with governing specs.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

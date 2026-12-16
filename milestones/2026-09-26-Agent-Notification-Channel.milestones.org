@@ -3548,7 +3548,7 @@
 
 *** Goal
     Verify on Linux (`gpu-server-001`) all platform-specific paths of `M9`–`M12`
-    and close `M32` of `milestones/Agent-Anti-Halting.status.md`: Linux cgroup v2
+    and close `M32` of `docs/archive/milestone-status/Agent-Anti-Halting.md`: Linux cgroup v2
     containment (`CgroupContainer` / `cgroup.kill`), `/proc/<pid>/environ` +
     cgroup crash-recovery reaping (`reap_orphaned_leases`), Linux `/proc/<pid>/wchan`
     and Netlink `sock_diag` inspection in `HangDiagnosticEngine` through
@@ -3764,7 +3764,7 @@
       spelling, and classified even that as `WaitingForEvent`. A FIFO open with
       no writer is file I/O on a path the command named, and is classified as
       such.
-    - [X] Update `milestones/Agent-Anti-Halting.status.md` M32 to Completed once
+    - [X] Update `docs/archive/milestone-status/Agent-Anti-Halting.md` M32 to Completed once
       both macOS (`m4`) and Linux (`gpu-server-001`) verification suites pass
 
       Done, with what each host verified and the two residual gates named with

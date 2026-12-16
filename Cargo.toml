@@ -443,6 +443,10 @@ members = [
   "crates/ah-vm-provision",
   "crates/ah-vm-recipe",
   "crates/ah-voice",
+  # Voice-Apps.md § "Pairing and signed requests": the voice endpoint protocol
+  # (pairing code, request signatures, the endpoint key) shared by the hub and
+  # the endpoint.
+  "crates/ah-voice-endpoint",
   # Windows per-process DOS device-map primitives shared by the sandbox
   # launcher and the AgentHarborFS interpose shim
   "crates/ah-win-device-map",
@@ -552,7 +556,7 @@ exclude = [
 resolver = "2"
 
 [workspace.package]
-version = "0.6.19"
+version = "0.6.29"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -797,6 +801,7 @@ ah-vm-lifecycle = { path = "./crates/ah-vm-lifecycle" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-vm-recipe = { path = "./crates/ah-vm-recipe" }
 ah-voice = { path = "./crates/ah-voice", default-features = false }
+ah-voice-endpoint = { path = "./crates/ah-voice-endpoint" }
 ah-win-device-map = { path = "./crates/ah-win-device-map" }
 ah-win-image = { path = "./crates/ah-win-image" }
 ah-win-short-names = { path = "./crates/ah-win-short-names" }

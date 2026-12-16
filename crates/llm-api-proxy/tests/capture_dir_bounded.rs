@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use ah_config_types::monitoring::PlaintextArtifactDir;
 use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
+use llm_api_proxy::capture_dir::launch_plaintext_artifacts;
 use llm_api_proxy::mitm::{
     GeneratedCa, GeneratedServerCertificate, MitmRoute, TlsMitmConfig, TlsMitmProxy, generate_ca,
     issue_server_certificate, write_ca_to_dir,
@@ -192,15 +193,18 @@ async fn start_session(setup: &Setup) -> Session {
     std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write");
     let provider = start_provider(upstream_ca, leaf).await;
 
-    // The writer as the capture wrapper configures it (`run_raw_tls_mitm_launch`).
+    // The writer as the capture wrapper configures it (`run_raw_tls_mitm_launch`
+    // calls the same `launch_plaintext_artifacts`).
     let trust_class = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
     let plaintext = setup.plaintext.then(|| {
-        PlaintextArtifactDir::for_trusted_local(
-            trust_class.trusted_local().expect("a trusted-local class yields the witness"),
-            out_dir.join("plaintext"),
+        launch_plaintext_artifacts(
+            PlaintextArtifactDir::for_trusted_local(
+                trust_class.trusted_local().expect("a trusted-local class yields the witness"),
+                out_dir.join("plaintext"),
+            ),
+            setup.max_bytes,
+            setup.fixtures,
         )
-        .with_max_bytes(setup.max_bytes)
-        .removing_recorded_exchanges()
     });
     let log = out_dir.join("requests.jsonl").to_string_lossy().into_owned();
     let recorder = if setup.fixtures {
@@ -339,12 +343,15 @@ fn log_lines(path: &Path) -> Vec<serde_json::Value> {
 
 const REQUESTS: usize = 20;
 
-/// LRC-AREQ8: with the plaintext writer on (fixtures asked for) and a
-/// recorder connected, the session leaves no `plaintext/` body, and a log
-/// without fixtures carries the metadata and no body. The negative controls:
-/// without a recorder the bodies are kept for the fallback, and with fixtures
-/// asked for the log keeps every request byte for byte. Falsified by the
-/// writer not removing a recorded exchange's files.
+/// LRC-AREQ8: with the plaintext writer on and no fixtures asked for (the
+/// writer as `--plaintext-artifacts` alone starts it) and a recorder
+/// connected, the session leaves no `plaintext/` body, and a log without
+/// fixtures carries the metadata and no body. The negative controls: without
+/// a recorder the bodies are kept for the fallback, and with fixtures asked
+/// for the log keeps every request byte for byte (what such a session keeps
+/// in `plaintext/` is
+/// [`a_recorded_session_with_fixtures_keeps_its_redacted_plaintext`]'s).
+/// Falsified by the writer not removing a recorded exchange's files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recorded_exchanges_leave_no_body_behind() {
     let mut log = TestLog::new("recorded_exchanges_leave_no_body_behind");
@@ -427,10 +434,92 @@ async fn recorded_exchanges_leave_no_body_behind() {
         recorded, sent,
         "with fixtures the log keeps every request body"
     );
-    assert!(
-        eventually(|| bodies(&fixtures.plaintext()).is_empty()).await,
-        "the recovery bodies are still released"
-    );
+}
+
+/// The dummy bearer [`a_recorded_session_with_fixtures_keeps_its_redacted_plaintext`]
+/// sends; no file of the capture may hold it.
+const DUMMY_BEARER: &str = "dummy-capture-dir-bounded-bearer-7Q4K";
+
+/// LRC-AREQ8's fixtures exception: a recorded session that asked for request
+/// fixtures keeps its `plaintext/` files (within the cap) after the recorder
+/// has the events, because the fixtures' readers need the bodies the request
+/// log does not record (the SAC-M8 matrix reads Amp's thread socket and
+/// Cursor CLI's Connect RPC turns from them; operator decision of
+/// 2026-12-13). What is kept is redacted as § "Captured Data Model" says: the
+/// `Authorization` value is a marker. The negative control: the same session
+/// without fixtures removes them, so the files are not merely still there
+/// because the release had not run yet. Falsified by the capture wrapper's
+/// writer removing a recorded exchange's files whether or not fixtures were
+/// asked for (`launch_plaintext_artifacts`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_session_with_fixtures_keeps_its_redacted_plaintext() {
+    let mut log = TestLog::new("a_recorded_session_with_fixtures_keeps_its_redacted_plaintext");
+    let requests = 5;
+    let mut kept = Vec::new();
+    for fixtures in [true, false] {
+        let session = start_session(&Setup {
+            plaintext: true,
+            recorder: true,
+            fixtures,
+            max_bytes: 1 << 30,
+        })
+        .await;
+        for n in 1..=requests {
+            let response = session
+                .client
+                .post("https://api.anthropic.com/v1/messages")
+                .header("authorization", format!("Bearer {DUMMY_BEARER}"))
+                .json(&request(n, 64))
+                .send()
+                .await
+                .expect("the request through the capture");
+            assert_eq!(response.status(), 200);
+            let _ = response.bytes().await.expect("the answer");
+        }
+        // The release follows each exchange's request-log line, so once every
+        // line is there an exchange to be removed is gone within the poll.
+        assert!(
+            eventually(|| log_lines(&session.request_log()).len() == requests).await,
+            "every request has its line in requests.jsonl"
+        );
+        let emptied = eventually(|| bodies(&session.plaintext()).is_empty()).await;
+        let left = bodies(&session.plaintext());
+        log.line(format!(
+            "fixtures={fixtures}: emptied={emptied}, left in plaintext/: {left:?}"
+        ));
+        if !fixtures {
+            assert!(
+                emptied,
+                "control: without fixtures a recorded exchange's files are removed: {left:?}"
+            );
+            continue;
+        }
+        let request_bodies = left.iter().filter(|name| name.ends_with(".request.body")).count();
+        assert_eq!(
+            request_bodies, requests,
+            "with fixtures every request body is kept: {left:?}"
+        );
+        for file in files_under(&session.out_dir) {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()).into_owned();
+            assert!(
+                !text.contains(DUMMY_BEARER),
+                "{} holds the bearer",
+                file.display()
+            );
+            if file.to_string_lossy().ends_with(".request.txt") {
+                log.line(format!("{}:\n{text}", file.display()));
+                assert!(
+                    text.to_ascii_lowercase()
+                        .contains("authorization: [redacted:credential-header]"),
+                    "{} keeps the header's name with a marker",
+                    file.display()
+                );
+                kept.push(file);
+            }
+        }
+    }
+    assert_eq!(kept.len(), requests, "one kept request head per request");
 }
 
 /// LRC-AREQ8: with a small cap and no recorder, `plaintext/` stays within
