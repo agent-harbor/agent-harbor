@@ -51,6 +51,7 @@
    in the service's 3rd-Party-Agents note with the date and the session id.
 
 *** Deliverables
+    - [ ] Claude Code: whether `POST /v1/environment_providers/cloud/create` (the CLI's `teleport_default_environment_create`, claude 2.1.322; found by Track G) accepts a non-null `init_script` and `network_config.allowed_hosts`, and whether a session on the environment runs that script; whether any call edits an environment (the CLI has none).
     - [ ] Claude Code: from the setup script of a fresh environment, with the artifact repository attached, read a private release asset and a private contents-API file (a) with no token, (b) with a token minted from an App key; and reach a non-GitHub host on the environment's allowlist.
     - [ ] Codex: how a bundle's Nix half reaches a task. An API-published install script never runs and the agent user has no root or `sudo` (Track G and CODEX-M1, 2026-12-16), so measure: whether the web app's onboarding thread runs privileged and its snapshot keeps `/nix`; whether rootless Nix in a user namespace works in the sandbox; whether a relocated store restores.
     - [ ] Codex: a Secret is readable from the setup script and absent in the agent phase.
