@@ -10512,6 +10512,19 @@ partId, approved }] }`: each listed part's approval becomes exactly its
   parts' recorded states are re-resolved in the same write, so the next use
   sees the change. Response: the grants, as `GET` returns them.
 
+- ☐ Setup ([Extensions.md → The setup plan and its operations](../Extensions.md#the-setup-plan-and-its-operations)). _Approved 2026-12-16 by ZK (VA-I4 setup plan and operations, with the failure rule)._
+  - `POST /api/v1/extensions/{name}/setup/plans` → the setup session submits its plan,
+    `{ "operations": [...] }`; `201 { planId, planHash, approvalRequestId }`, or `422` naming
+    the first operation a setup may not make.
+  - `POST /api/v1/extensions/{name}/setup/plans/{planId}/apply` → apply the next operation,
+    `{ "operation": {...} }`; `200` with its record. `409` until the plan is approved, and for
+    any operation other than the plan's next unapplied one. An operation that fails answers
+    `422` with the revert's result: the plan stops and the applied operations are reverted.
+  - `GET /api/v1/extensions/{name}/setup` → the current plan, its decision and each
+    operation's record.
+  - Removing or disabling the Extension reverts the records; its response lists the operations
+    left because their target changed since.
+
 - `POST /api/v1/extensions/{name}/grants/revoke` → revoke one grant.
   Organization owner or operator only. Body `{ partType, partId, access }`:
   the access leaves the part's approval and the next use of it is refused.
