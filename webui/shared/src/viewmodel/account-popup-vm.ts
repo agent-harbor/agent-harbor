@@ -51,7 +51,18 @@ import {
   type AccountSwitchResponse,
 } from '@agent-harbor/rest-client';
 
-import { AccountPickerVM, formatSpanMs, type AccountPickerChoice } from './account-picker-vm.js';
+import { format, t } from '../l10n';
+
+import {
+  AccountPickerVM,
+  daysShort,
+  formatSpanMs,
+  hoursShort,
+  lessThanAMinuteShort,
+  minutesShort,
+  noReadingLabel,
+  type AccountPickerChoice,
+} from './account-picker-vm.js';
 import { formatColdCost, type ColdCost } from './context-breakdown-vm.js';
 
 // =============================================================================
@@ -64,18 +75,45 @@ export const ACCOUNT_REFRESH_INTERVAL_MS = 30_000;
 /** The runway under which the chip is in the warning color (SVSB § Colors). */
 export const WARNING_RUNWAY_MS = 30 * 60 * 1000;
 
-/** The Switch Account button's label. */
-export const SWITCH_BUTTON_LABEL = 'Switch Account';
+/** The Switch Account button's label, in the current locale. */
+export function switchButtonLabel(): string {
+  return format(t`Switch Account`);
+}
 
 /** Why the button is disabled for a session launched with a named account. */
-export const PINNED_REASON = 'pinned';
+export function pinnedReason(): string {
+  return format(
+    t({
+      ctx: 'account switch disabled',
+      comment: 'the session was launched with a named account',
+    })`pinned`,
+  );
+}
 
-/** What the cost line says before the figure or the reason: the next request reads no cache the old account wrote. */
-export const COST_STEM = 'The next request rewrites the cached prefix: ';
+/** A figure the server did not state. */
+function unknownWord(): string {
+  return format(t({ ctx: 'account figure' })`unknown`);
+}
 
-const UNKNOWN = 'unknown';
-const CHECKING = 'checking…';
-const NO_SUCH_ACCOUNT = 'the hub lists no such account';
+/** A figure still being read from the hub. */
+function checkingWord(): string {
+  return format(t`checking…`);
+}
+
+/** The session's account is not in the hub's account limits. */
+function noSuchAccount(): string {
+  return format(t`the hub lists no such account`);
+}
+
+/** A window (or runway) that reached its limit. */
+function limitedWord(): string {
+  return format(t({ ctx: 'usage limit state' })`limited`);
+}
+
+/** A whole percentage of a usage limit (`42%`); `percent` is already worded as digits. */
+function percentFigure(percent: string): string {
+  return format(t({ comment: 'percent: a whole percentage of a usage limit (42)' })`${percent}%`);
+}
 /** The most characters of a served name or plan the popup shows. */
 const MAX_SERVED_TEXT_CHARS = 48;
 
@@ -95,21 +133,38 @@ function clean(text: string): string {
  * truncated (`3d4h`, `1h12m`, `22m`; `<1m` under a minute).
  */
 export function shortDuration(ms: number): string {
-  if (ms < 60_000) return '<1m';
+  if (ms < 60_000) return lessThanAMinuteShort();
   const total = Math.floor(ms / 60_000);
-  const days = Math.floor(total / (24 * 60));
+  const dayCount = Math.floor(total / (24 * 60));
+  // A string, so a span of 1,000 days or more keeps its English digits ungrouped.
+  const days = String(dayCount);
   const hours = Math.floor(total / 60) % 24;
   const minutes = total % 60;
-  if (days === 0) {
-    if (hours === 0) return `${minutes}m`;
-    return minutes === 0 ? `${hours}h` : `${hours}h${minutes}m`;
+  if (dayCount === 0) {
+    if (hours === 0) return minutesShort(minutes);
+    return minutes === 0
+      ? hoursShort(hours)
+      : format(
+          t({
+            comment:
+              'hours, minutes: a span in hours and minutes, abbreviated without a space (1h12m)',
+          })`${hours}h${minutes}m`,
+        );
   }
-  return hours === 0 ? `${days}d` : `${days}d${hours}h`;
+  return hours === 0
+    ? daysShort(days)
+    : format(
+        t({
+          comment: 'days, hours: a span in days and hours, abbreviated without a space (3d4h)',
+        })`${days}d${hours}h`,
+      );
 }
 
 /** Why a request for account data failed, in a fixed vocabulary: the viewer never shows response text. */
 export function sourceErrorReason(status: number): string {
-  return status > 0 ? `the hub answered HTTP ${status}` : 'the hub did not answer';
+  return status > 0
+    ? format(t({ comment: 'status: an HTTP status code (503)' })`the hub answered HTTP ${status}`)
+    : format(t`the hub did not answer`);
 }
 
 /** The HTTP status of a failed read; `0` when it got no answer. */
@@ -180,7 +235,7 @@ export function runwaySegment(account: AccountLimits, nowMs: number): RunwaySegm
     })
     .filter((at): at is number => at !== null && at > nowMs);
   if (limitedAt.length > 0) {
-    return { text: `⟳ resets ${shortDuration(Math.max(...limitedAt) - nowMs)}`, tone: 'error' };
+    return { text: runwayResetsText(shortDuration(Math.max(...limitedAt) - nowMs)), tone: 'error' };
   }
   const bindingKind = account.runway?.binding ?? null;
   const binding = bindingKind === null ? null : servedRunway(account, bindingKind);
@@ -190,8 +245,14 @@ export function runwaySegment(account: AccountLimits, nowMs: number): RunwaySegm
       : null;
   if (exhaustsAt !== null) {
     const left = exhaustsAt - nowMs;
+    const duration = shortDuration(left);
     return {
-      text: `⟳ ${shortDuration(left)}`,
+      text: format(
+        t({
+          comment:
+            'The runway chip. duration: the time until the account reaches its limit (1h40m)',
+        })`⟳ ${duration}`,
+      ),
       tone: left < WARNING_RUNWAY_MS ? 'warning' : 'normal',
     };
   }
@@ -199,7 +260,16 @@ export function runwaySegment(account: AccountLimits, nowMs: number): RunwaySegm
     .map(w => w.reset_at_ms)
     .filter((at): at is number => at !== null && at > nowMs);
   if (resets.length === 0) return null;
-  return { text: `⟳ resets ${shortDuration(Math.min(...resets) - nowMs)}`, tone: 'normal' };
+  return { text: runwayResetsText(shortDuration(Math.min(...resets) - nowMs)), tone: 'normal' };
+}
+
+/** The runway chip while it counts to a reset: `⟳ resets 2h`. */
+function runwayResetsText(duration: string): string {
+  return format(
+    t({
+      comment: 'The runway chip. duration: the time until the usage window resets (2h)',
+    })`⟳ resets ${duration}`,
+  );
 }
 
 // =============================================================================
@@ -247,15 +317,15 @@ export function findAccount(list: AccountLimitsList, name: string): AccountLimit
 function windowTitle(kind: string): string {
   switch (kind) {
     case 'rolling_5h':
-      return '5-hour window';
+      return format(t`5-hour window`);
     case 'weekly':
-      return 'Weekly window';
+      return format(t`Weekly window`);
     case 'daily':
-      return 'Daily window';
+      return format(t`Daily window`);
     case 'monthly':
-      return 'Monthly window';
+      return format(t`Monthly window`);
     default:
-      return 'Window';
+      return format(t({ ctx: 'usage-limit window' })`Window`);
   }
 }
 
@@ -265,15 +335,15 @@ function runwayValue(runway: AccountRunway, nowMs: number): string {
     case 'exhausts_at':
       return runway.at_ms != null && runway.at_ms > nowMs
         ? shortDuration(runway.at_ms - nowMs)
-        : UNKNOWN;
+        : unknownWord();
     case 'not_before_reset':
-      return 'not before the reset';
+      return format(t`not before the reset`);
     case 'limited':
-      return 'limited';
+      return limitedWord();
     case 'idle':
-      return 'idle';
+      return format(t({ ctx: 'usage runway state' })`idle`);
     default:
-      return UNKNOWN;
+      return unknownWord();
   }
 }
 
@@ -287,38 +357,54 @@ function windowRows(
     { kind: 'heading', text: windowTitle(window.window_kind) },
     {
       kind: 'figure',
-      label: 'Used',
-      value: window.used_percent === null ? UNKNOWN : `${window.used_percent.toFixed(0)}%`,
+      label: format(t({ ctx: 'usage-limit utilization' })`Used`),
+      value:
+        window.used_percent === null
+          ? unknownWord()
+          : percentFigure(window.used_percent.toFixed(0)),
     },
     {
       kind: 'figure',
-      label: 'Resets in',
+      label: format(t`Resets in`),
       value:
         window.reset_at_ms !== null && window.reset_at_ms > nowMs
           ? shortDuration(window.reset_at_ms - nowMs)
-          : UNKNOWN,
+          : unknownWord(),
     },
   ];
   const runway = servedRunway(account, window.window_kind);
   if (runway) {
+    let rate: string | null = null;
+    if (runway.rate_pct_per_hour != null) {
+      const percent = runway.rate_pct_per_hour.toFixed(1);
+      rate = format(
+        t({
+          comment: 'percent: percentage points of a usage limit used per hour (4.2)',
+        })`${percent}%/h`,
+      );
+    }
     rows.push({
       kind: 'figure',
-      label: 'Burn rate',
-      value:
-        runway.rate_pct_per_hour == null ? UNKNOWN : `${runway.rate_pct_per_hour.toFixed(1)}%/h`,
+      label: format(t`Burn rate`),
+      value: rate ?? unknownWord(),
     });
-    rows.push({ kind: 'figure', label: 'Runway', value: runwayValue(runway, nowMs) });
+    rows.push({
+      kind: 'figure',
+      label: format(t({ ctx: 'time until a usage limit is reached' })`Runway`),
+      value: runwayValue(runway, nowMs),
+    });
   }
   return rows;
 }
 
 /** The alternates group: the accounts the server offers to move the session to, in the order it serves them. */
 function alternatesRows(current: string, state: AlternatesState, nowMs: number): AccountPopupRow[] {
-  const rows: AccountPopupRow[] = [{ kind: 'heading', text: 'Alternates' }];
+  const alternatesLabel = format(t({ ctx: 'other accounts to switch to' })`Alternates`);
+  const rows: AccountPopupRow[] = [{ kind: 'heading', text: alternatesLabel }];
   switch (state.kind) {
     case 'not-asked':
     case 'loading':
-      rows.push({ kind: 'figure', label: 'Alternates', value: CHECKING });
+      rows.push({ kind: 'figure', label: alternatesLabel, value: checkingWord() });
       break;
     case 'failed':
       rows.push({ kind: 'note', text: sourceErrorReason(state.status) });
@@ -327,7 +413,7 @@ function alternatesRows(current: string, state: AlternatesState, nowMs: number):
       if (state.items.pinned) {
         rows.push({
           kind: 'note',
-          text: 'launched with a named account: the proxy picks no alternate',
+          text: format(t`launched with a named account: the proxy picks no alternate`),
         });
         break;
       }
@@ -335,20 +421,33 @@ function alternatesRows(current: string, state: AlternatesState, nowMs: number):
         account => !account.current && account.disabled === null && account.account !== current,
       );
       if (choosable.length === 0) {
-        rows.push({ kind: 'note', text: 'no other account is available' });
+        rows.push({ kind: 'note', text: format(t`no other account is available`) });
       }
       for (const account of choosable) {
         const label = account.plan
           ? `${clean(account.account)} · ${clean(account.plan)}`
           : clean(account.account);
-        let value = 'no reading';
+        let value = noReadingLabel();
         if (account.headroom) {
           const left = Math.round(
             Math.min(1, Math.max(0, account.headroom.remainingFraction)) * 100,
           );
-          value = `${left}% left (${clean(account.headroom.window)})`;
+          const window = clean(account.headroom.window);
           if (account.resetsAtMs !== null && account.resetsAtMs > nowMs) {
-            value += ` · resets in ${formatSpanMs(account.resetsAtMs - nowMs)}`;
+            const span = formatSpanMs(account.resetsAtMs - nowMs);
+            value = format(
+              t({
+                comment:
+                  'left: the share of the usage limit still available, 0 to 100; window: the usage window as the server names it (5h); span: when it resets (12m)',
+              })`${left}% left (${window}) · resets in ${span}`,
+            );
+          } else {
+            value = format(
+              t({
+                comment:
+                  'left: the share of the usage limit still available, 0 to 100; window: the usage window as the server names it (5h)',
+              })`${left}% left (${window})`,
+            );
           }
         }
         rows.push({ kind: 'figure', label, value });
@@ -371,7 +470,9 @@ export function accountPopupRows(
   nowMs: number,
 ): AccountPopupRow[] {
   if (account === null) {
-    return [{ kind: 'note', text: 'no request of this session has named its account yet' }];
+    return [
+      { kind: 'note', text: format(t`no request of this session has named its account yet`) },
+    ];
   }
   const name = clean(account);
   if (snapshot.list === null) {
@@ -379,7 +480,7 @@ export function accountPopupRows(
     rows.push(
       snapshot.listErrorStatus !== null
         ? { kind: 'note', text: sourceErrorReason(snapshot.listErrorStatus) }
-        : { kind: 'figure', label: 'Account', value: CHECKING },
+        : { kind: 'figure', label: accountLabel(), value: checkingWord() },
     );
     return rows;
   }
@@ -387,7 +488,7 @@ export function accountPopupRows(
   if (!active) {
     return [
       { kind: 'heading', text: name },
-      { kind: 'note', text: NO_SUCH_ACCOUNT },
+      { kind: 'note', text: noSuchAccount() },
     ];
   }
   const rows: AccountPopupRow[] = [{ kind: 'heading', text: clean(active.name) }];
@@ -399,11 +500,20 @@ export function accountPopupRows(
           ?.plan
       : undefined;
   const plan = worded ?? active.plan_tier;
-  rows.push({ kind: 'figure', label: 'Plan', value: plan ? clean(plan) : UNKNOWN });
+  rows.push({
+    kind: 'figure',
+    label: format(t({ ctx: 'subscription plan' })`Plan`),
+    value: plan ? clean(plan) : unknownWord(),
+  });
   if (snapshot.listErrorStatus !== null) {
+    const reason = sourceErrorReason(snapshot.listErrorStatus);
     rows.push({
       kind: 'note',
-      text: `${sourceErrorReason(snapshot.listErrorStatus)}; showing the last answer`,
+      text: format(
+        t({
+          comment: 'reason: why the account limits could not be read (the hub did not answer)',
+        })`${reason}; showing the last answer`,
+      ),
     });
   }
   for (const window of accountWideWindows(active)) {
@@ -411,6 +521,11 @@ export function accountPopupRows(
   }
   rows.push(...alternatesRows(name, snapshot.alternates, nowMs));
   return rows;
+}
+
+/** The `Account` figure's label. */
+function accountLabel(): string {
+  return format(t({ ctx: 'subscription account' })`Account`);
 }
 
 // =============================================================================
@@ -436,7 +551,9 @@ export interface CostPopupAccount {
 
 /** A window's short name in the `Limits` row. */
 function shortWindowName(kind: string): string {
-  return kind === 'rolling_5h' ? '5h' : 'week';
+  return kind === 'rolling_5h'
+    ? format(t({ comment: 'the 5-hour usage window, abbreviated' })`5h`)
+    : format(t({ ctx: 'usage window', comment: 'the weekly usage window, abbreviated' })`week`);
 }
 
 /**
@@ -457,26 +574,37 @@ export function costPopupAccount(
   if (snapshot.list === null) {
     return {
       account: name,
-      limits: word(snapshot.listErrorStatus !== null ? UNKNOWN : CHECKING),
+      limits: word(snapshot.listErrorStatus !== null ? unknownWord() : checkingWord()),
     };
   }
   const active = findAccount(snapshot.list, name);
-  if (!active) return { account: name, limits: word(UNKNOWN) };
+  if (!active) return { account: name, limits: word(unknownWord()) };
   const windows = accountWideWindows(active).filter(
     window => window.window_kind === 'rolling_5h' || window.window_kind === 'weekly',
   );
   const parts = windows.map(window => {
     const used =
       window.status === 'limited'
-        ? 'limited'
+        ? limitedWord()
         : window.used_percent === null
-          ? UNKNOWN
-          : `${window.used_percent.toFixed(0)}%`;
-    const reset =
-      window.reset_at_ms !== null && window.reset_at_ms > nowMs
-        ? `, resets ${shortDuration(window.reset_at_ms - nowMs)}`
-        : '';
-    return `${shortWindowName(window.window_kind)} ${used}${reset}`;
+          ? unknownWord()
+          : percentFigure(window.used_percent.toFixed(0));
+    const name = shortWindowName(window.window_kind);
+    if (window.reset_at_ms !== null && window.reset_at_ms > nowMs) {
+      const duration = shortDuration(window.reset_at_ms - nowMs);
+      return format(
+        t({
+          comment:
+            'name: a usage window, abbreviated (5h, week); used: its utilization (42%, limited, unknown); duration: when it resets (1h40m)',
+        })`${name} ${used}, resets ${duration}`,
+      );
+    }
+    return format(
+      t({
+        comment:
+          'name: a usage window, abbreviated (5h, week); used: its utilization (42%, limited, unknown)',
+      })`${name} ${used}`,
+    );
   });
   return {
     account: active.plan_tier
@@ -499,19 +627,28 @@ export type SwitchButton = { state: 'enabled' } | { state: 'disabled'; reason: s
 /**
  * The cost line of the confirmation: one of the four forms of § Account popup,
  * "The confirmation" (`about ~$0.0792 if the cache is warm`, `counting…`,
- * `cost not known`, `the cache has expired: no extra cost`), after
- * {@link COST_STEM}.
+ * `cost not known`, `the cache has expired: no extra cost`), after the stem
+ * `The next request rewrites the cached prefix: ` (the next request reads no
+ * cache the old account wrote). Each form is one whole message.
  */
 export function switchCostText(cost: ColdCost): string {
   switch (cost.kind) {
     case 'counting':
-      return `${COST_STEM}counting…`;
+      return format(t`The next request rewrites the cached prefix: counting…`);
     case 'unknown':
-      return `${COST_STEM}cost not known`;
+      return format(t`The next request rewrites the cached prefix: cost not known`);
     case 'expired':
-      return `${COST_STEM}the cache has expired: no extra cost`;
-    case 'warm':
-      return `${COST_STEM}about ~${formatColdCost(cost.microUsd)} if the cache is warm`;
+      return format(
+        t`The next request rewrites the cached prefix: the cache has expired: no extra cost`,
+      );
+    case 'warm': {
+      const amount = formatColdCost(cost.microUsd);
+      return format(
+        t({
+          comment: 'amount: the estimated extra cost in US dollars ($0.0792)',
+        })`The next request rewrites the cached prefix: about ~${amount} if the cache is warm`,
+      );
+    }
   }
 }
 
@@ -523,10 +660,18 @@ export function switchCostText(cost: ColdCost): string {
  * promise).
  */
 export function switchTargetText(choice: AccountPickerChoice, items: AccountPickerItems): string {
-  if (choice.kind === 'account') return `Switch to ${choice.account}`;
+  if (choice.kind === 'account') {
+    const account = choice.account;
+    return format(t({ comment: 'account: the name of an account' })`Switch to ${account}`);
+  }
   const title =
     items.strategies.find(served => served.name === choice.strategy)?.title ?? choice.strategy;
-  return `Switch to the account ${title} picks`;
+  return format(
+    t({
+      comment:
+        'title: an account-selection strategy (Balanced); it picks the account when the request is sent',
+    })`Switch to the account ${title} picks`,
+  );
 }
 
 /**
@@ -545,26 +690,27 @@ export function switchRequestFor(choice: AccountPickerChoice): AccountSwitchRequ
  * viewer's own words for each reason, never response text.
  */
 export function switchFailureWords(failure: AccountSwitchFailure): string {
-  if (failure.reason === 'pinned') return 'the session was launched with a named account';
-  if (failure.reason === 'no_alternate') return 'no other account is permitted and not limited';
-  if (failure.reason === 'target_not_permitted') return 'that account cannot be used now';
+  if (failure.reason === 'pinned') return format(t`the session was launched with a named account`);
+  if (failure.reason === 'no_alternate') {
+    return format(t`no other account is permitted and not limited`);
+  }
+  if (failure.reason === 'target_not_permitted') return format(t`that account cannot be used now`);
   switch (failure.status) {
     case 400:
       return failure.code === 'unknown_strategy'
-        ? 'the proxy host does not serve that strategy'
-        : 'the hub refused the request';
+        ? format(t`the proxy host does not serve that strategy`)
+        : format(t`the hub refused the request`);
     case 429:
-      return 'another switch is in progress, try again';
+      return format(t`another switch is in progress, try again`);
     case 503:
-      return 'no proxy is serving this session';
+      return format(t`no proxy is serving this session`);
     case 504:
-      return 'the proxy did not answer in time';
+      return format(t`the proxy did not answer in time`);
     case 502:
-      return 'the proxy answered with an error';
-    case 0:
-      return 'the hub did not answer';
+      return format(t`the proxy answered with an error`);
     default:
-      return `the hub answered HTTP ${failure.status}`;
+      // 0 (no answer) and any other status: the words every failed read uses.
+      return sourceErrorReason(failure.status);
   }
 }
 
@@ -574,11 +720,28 @@ export function switchNotes(state: SwitchState): string[] {
     case 'idle':
       return [];
     case 'sending':
-      return ['switching…'];
-    case 'switched':
-      return [`Switched to ${clean(state.account)}: the next request uses it`];
-    case 'failed':
-      return [`Not switched: ${state.words}`, 'The session stays on its account'];
+      return [format(t`switching…`)];
+    case 'switched': {
+      const account = clean(state.account);
+      return [
+        format(
+          t({
+            comment: 'account: the account the session now uses',
+          })`Switched to ${account}: the next request uses it`,
+        ),
+      ];
+    }
+    case 'failed': {
+      const words = state.words;
+      return [
+        format(
+          t({
+            comment: 'words: why the switch failed (the proxy did not answer in time)',
+          })`Not switched: ${words}`,
+        ),
+        format(t`The session stays on its account`),
+      ];
+    }
   }
 }
 
@@ -810,14 +973,14 @@ export class AccountPopupVM {
 
   /**
    * The Switch Account button: offered once the hub has listed the session's
-   * account (the picker needs its agent), disabled with {@link PINNED_REASON}
+   * account (the picker needs its agent), disabled with {@link pinnedReason}
    * for a session launched with a named account (`pinned` of the picker's
    * answer).
    */
   switchButton(): SwitchButton | null {
     if (this.sessionAgent() === null) return null;
     return this.alternates.kind === 'ready' && this.alternates.items.pinned
-      ? { state: 'disabled', reason: PINNED_REASON }
+      ? { state: 'disabled', reason: pinnedReason() }
       : { state: 'enabled' };
   }
 
@@ -892,7 +1055,7 @@ export class AccountPopupVM {
         picker.setError(sourceErrorReason(this.alternates.status));
         break;
       case 'not-asked':
-        picker.setError(NO_SUCH_ACCOUNT);
+        picker.setError(noSuchAccount());
         break;
       case 'loading':
         if (picker.status !== 'ready') picker.setLoading();

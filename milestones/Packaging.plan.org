@@ -1308,7 +1308,7 @@
    :END:
 
    Create Windows installers (NSIS .exe and MSI) that include CLI tools.
-   This milestone is tracked in detail in [[file:Windows.Release.status.md][Windows.Release.status.md]].
+   Current release validation is tracked in the [[file:2026-11-23-Version-0.7.0-Release.milestones.org][0.7.0 release plan]]. The [[file:../docs/archive/milestone-status/Windows.Release.md][Windows release archive]] preserves the original checklist.
 
    *Addresses:* REQ-IM8
 
@@ -1328,7 +1328,7 @@
       status: pending
 
 *** Implementation Details
-    See [[file:Windows.Release.status.md][Windows.Release.status.md]] for detailed implementation plan covering:
+    The [[file:../docs/archive/milestone-status/Windows.Release.md][Windows release archive]] records the original implementation plan covering:
     - Development environment setup (PowerShell + winget/choco)
     - Cross-compilation from Linux/macOS vs native Windows builds
     - WinFsp integration for AgentHarborFS
@@ -1340,7 +1340,7 @@
     - Code signing: Requires EV certificate or cloud HSM for SmartScreen reputation
 
 *** Key Source Files
-    - milestones/Windows.Release.status.md - Detailed Windows release plan
+    - docs/archive/milestone-status/Windows.Release.md - Detailed Windows release plan
 
 ** M13: Linux Package Split
    :PROPERTIES:

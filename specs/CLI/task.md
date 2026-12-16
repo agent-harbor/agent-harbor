@@ -539,16 +539,15 @@ This enables sophisticated workflows where different AI agents can collaborate o
 
 #### Cloud Agent Support
 
-See [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for the dedicated implementation roadmap covering browser automation workers, secure tunnels, and provider-specific adapters.
+See [Cloud Sessions plan](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for current cloud session implementation. The [historical cloud automation record](../../docs/archive/milestone-status/Cloud-Automation.md) documents the earlier workers, tunnels, and adapters.
 
-The following cloud agent types are supported: `cloud-codex`, `cloud-copilot`, `cloud-cursor`, and `cloud-jules`. These agents run on external cloud platforms, typically configured and operated through a web interface.
+The following cloud agent types are supported: `cloud-codex`, `cloud-copilot` and `cloud-cursor`. These agents run on external cloud platforms, typically configured and operated through a web interface.
 
 **Cloud Agent Types:**
 
 - `cloud-codex`: OpenAI Codex running on ChatGPT platform
 - `cloud-copilot`: GitHub Copilot with cloud execution
 - `cloud-cursor`: Anthropic Claude via Cursor IDE cloud
-- `cloud-jules`: Google Jules
 
 **Workspace Configuration:**
 
@@ -557,7 +556,6 @@ The following cloud agent types are supported: `cloud-codex`, `cloud-copilot`, `
   - `--codex-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-codex
   - `--copilot-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-copilot
   - `--cursor-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-cursor
-  - `--jules-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-jules
 
 **Launch Methods:**
 
@@ -585,7 +583,7 @@ ah config workspace "workspace-name-used-everywhere-else"
 Behavior overview:
 
 - Local vs Remote: With a configured/provided `remote-server`, AH calls the server's REST API to create/manage the task. Otherwise, AH runs locally.
-- Third‑party clouds: Some agents can run on external clouds (e.g., Google Jules, OpenAI Cloud Codex). In such cases, flags like `--instances`, `--browser-*`, or `--codex-workspace` apply only when supported by the selected agent/platform. AH surfaces capabilities via discovery and validates flags accordingly.
+- Third‑party clouds: Some agents can run on external clouds (e.g., OpenAI Cloud Codex, Antigravity Remote Agents). In such cases, flags like `--instances`, `--browser-*`, or `--codex-workspace` apply only when supported by the selected agent/platform. AH surfaces capabilities via discovery and validates flags accordingly.
 - Sandbox/runtime: `ah task create` reduces the shared sandbox selection and override flags ([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), `AH_SANDBOX_*` and the configuration to one spec before it creates anything, and hands that spec to each agent process it launches (`--resolved-sandbox-spec`, a file in the session directory; the agent does not resolve again). With no selection the spec is the built-in `local` profile (process sandbox using namespaces/seccomp on Linux or Seatbelt profiles on macOS); `--no-sandbox` (`disabled`, policy‑gated) runs the agents directly on the host. Local runs host the `local` and `disabled` kinds; another kind is refused before launch. A task routed to a server does not carry the spec yet. See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
 - Target branch: `--target-branch` specifies the branch where agent results should be delivered/pushed (used with `--delivery branch` or `--delivery pr` modes).
 
@@ -976,7 +974,7 @@ When agents are spawned, the execution follows this detailed process:
 
 ##### Cloud Agent Execution
 
-See the implementation roadmap in [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for detailed milestones covering browser automation workers, access-point tunnels, and CLI integration.
+See the implementation roadmap in [Cloud Sessions plan](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for current cloud session milestones and verification.
 
 1. **Browser Automation Launch**: Cloud agents are launched using browser automation that:
    - Handles authentication and session management

@@ -16,7 +16,7 @@ SOURCE = ROOT / "nix/webui-csr.nix"
 # in the same commit. 2026-10-30: `4179bbe584` moved only the Nix side, and
 # `lint` kept failing in `Verify executable Nix flake outputs` on this file
 # rather than on the one that had been repinned.
-EXPECTED_FINGERPRINT = "c79e83a56661115361b123da0ba5ffb46697bad48864ead971bf404b3671d140"
+EXPECTED_FINGERPRINT = "a76bfe35eece30c31871d01d61f9f70113a4b749ecfba805363caaff37fb36ef"
 EXPECTED_CACHE_HASH = "sha256-JEYOUV4LMbZcKC5mtNx6qiB+YlQlqmI/IHymJkG2F4c="
 
 
@@ -129,6 +129,9 @@ def validate(source: str) -> None:
         raise ContractError("dependency fingerprint, cache staging, or Yarn override reordered")
 
     build_source = section(source, "  webuiBuildSrc =", "  # ---- Offline yarn cache")
+    # The l10n Vite plugin reads webui/l10n at config load, so the hermetic
+    # build source must carry it (fleet-review-2, review-l10n-ah-webui-part4d).
+    require_once(build_source, 'cp -a ${../webui/l10n} "$out/webui/l10n"')
     if "dependencyArchitecturesRc" in build_source:
         raise ContractError(
             "the ordinary CSR build source must not override host architectures"
@@ -228,6 +231,7 @@ def hostile_mutations(source: str) -> int:
         ('cp -r ${webui-csr-deps} ./.yarn-cache', ': # skip cache'),
         ('src = webuiDepsSrc;', 'src = webuiBuildSrc;'),
         ('cp -a ${../.yarn} "$out/.yarn"', ': # skip vendored yarn'),
+        ('cp -a ${../webui/l10n} "$out/webui/l10n"', ': # skip the localization tree'),
     )
     rejected = 0
     for needle, replacement in mutants:

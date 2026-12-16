@@ -10,10 +10,10 @@ import { fileURLToPath } from 'node:url';
 import solidSvg from 'vite-plugin-solid-svg';
 import { checker } from 'vite-plugin-checker';
 import { resolveServerApiTarget } from './src/lib/api-target';
-import { createPlatformContractAliases } from './platform-contract-aliases';
+import { sourceAliases } from './source-aliases';
+import { ahL10nPlugin } from '../shared/src/l10n/tooling/plugin';
 
 const configDir = dirname(fileURLToPath(import.meta.url));
-const sharedSourceRoot = resolve(configDir, '../shared/src');
 
 // -----------------------------------------------------------------------------
 // Platform feature-slot seam (M0a — Architectural Separation)
@@ -40,13 +40,11 @@ const sharedSourceRoot = resolve(configDir, '../shared/src');
 // BOTH configurations via `just webui-build-matrix`, so "works without the
 // platform package" is a verified build, not an assumption.
 // -----------------------------------------------------------------------------
-const platformSubmoduleRoot = resolve(configDir, '../../platform');
-const platformSubmoduleSrc = resolve(platformSubmoduleRoot, 'src');
-// Resolve each commercial implementation independently. A published platform
-// revision can lag a newly added product shell; missing feature files must keep
-// using the always-present contract fallback instead of creating a dangling
-// Vite alias.
-const platformContractAliases = createPlatformContractAliases(platformSubmoduleSrc);
+// The aliases themselves are built by sourceAliases (source-aliases.ts), from
+// the submodule's `src/`. Each commercial implementation resolves
+// independently: a published platform revision can lag a newly added product
+// shell, and missing feature files must keep using the always-present contract
+// fallback instead of creating a dangling Vite alias.
 
 // Suppress specific SolidJS Start warnings in quiet mode
 if (process.env['QUIET_MODE'] === 'true') {
@@ -180,42 +178,14 @@ export default defineConfig({
       // Solid so components imported from `webui/shared` register effects with
       // the same runtime owner as the SolidStart route that renders them.
       dedupe: ['solid-js'],
-      alias: [
-        // Platform feature-slot seam: when the private submodule is present,
-        // the contract's viewmodel subpaths resolve to the commercial
-        // implementations; when absent, these aliases are empty and the
-        // contract resolves to its own open-source stubs (see the
-        // `platformContractAliases` definition above). Place the more specific
-        // contract subpath aliases first so they win over the bare
-        // `@agent-harbor/platform-contract` package resolution.
-        ...platformContractAliases,
-        {
-          find: '@agent-harbor/rest-client',
-          replacement: resolve(configDir, '../../js-libs/rest-client/src/index.ts'),
-        },
-        {
-          find: '@agent-harbor/sse-client',
-          replacement: resolve(configDir, '../../js-libs/sse-client/src/index.ts'),
-        },
-        {
-          // EXPERIMENTAL Plugin Framework (X7a): the framework-agnostic
-          // mini-LiveView client runtime. We alias only this browser-safe
-          // subpath (it imports nothing from `node:*`) — never the package
-          // barrel, whose live host / worker modules pull in `worker_threads`.
-          find: '@agent-harbor/plugin-host/client-runtime',
-          replacement: resolve(configDir, '../../js-libs/plugin-host/src/client-runtime.ts'),
-        },
-        {
-          find: /^@agent-harbor\/webui-shared$/,
-          replacement: resolve(sharedSourceRoot, 'index.ts'),
-        },
-        {
-          find: /^@agent-harbor\/webui-shared\/(.*)$/,
-          replacement: `${sharedSourceRoot}/$1`,
-        },
-      ],
+      // The source resolution every bundle of this app shares (source-aliases.ts):
+      // the service worker's notes bundle (sw-notes.config.ts) uses it too.
+      alias: sourceAliases(configDir),
     },
     plugins: [
+      // The l10n plugin (specs/Localization.md § WebUI, § Message API): rewrites
+      // t`…` and tn(…) into keys and serves the compiled catalogs and msg typed IDs.
+      ahL10nPlugin({ root: resolve(configDir, '../..') }),
       tailwindcss(),
       solidSvg({ defaultAsComponent: false }),
       // Disable checker for CSR builds (faster builds, linting happens separately)

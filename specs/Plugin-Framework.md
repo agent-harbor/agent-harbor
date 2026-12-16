@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-11-24
+last_updated: 2026-12-16
 ---
 
 # Plugin Framework
@@ -89,7 +89,11 @@ PMON-P1 "Operator review, round 2") (PF-AREQ1 to PF-AREQ3), and the operator's
 decisions of 2026-11-22 on how a plugin reads the session list (PF-AREQ4,
 approved 2026-11-22 by the operator, relayed by the promotions manager; same
 file, PMON-M3) and how it reads GitHub (PF-AREQ5, approved the same way; same
-file, PMON-M4). The contracts specified before 2026-11-11 carry no areq ids.
+file, PMON-M4), and the operator's decision of 2026-12-16 on where a plugin
+keeps its data (PF-AREQ6 and PF-AREQ7, approved 2026-12-16 by ZK in the
+cloud-fit monitor's planning,
+[2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org),
+CFM-M1). The contracts specified before 2026-11-11 carry no areq ids.
 
 <a id="pf-areq1"></a>
 
@@ -169,6 +173,41 @@ phase on a server whose GitHub token is configured; the token appears in
 neither the plugin host's environment nor any line between the server and the
 host. Design: [Core providers](#core-providers),
 [Forge & CI Provider Contracts](Forge-CI-Provider-Contracts.md#refs-comparisons-and-pull-request-checks-11).
+
+<a id="pf-areq6"></a>
+
+### PF-AREQ6: A plugin keeps time series without a database of its own
+
+A plugin granted `timeseries` appends points to series it names, and reads
+them back by time range and labels, including the newest points of each label
+group. The host keeps the points across plugin and host restarts and owns
+their retention. A plugin never sees another plugin's series, nor another
+tenant's. The operator, verbatim (2026-12-16, choosing how the cloud-fit
+monitor stores its measurements): "I think you should build the timeseries
+abstraction." _Why:_ every monitoring plugin needs history (the latest value
+per repository, a regression against the previous one), and one store owned
+by the host beats a database per plugin. _Observed:_ the cloud-fit monitor
+appends a measurement and reads it back as the newest point for its
+repository after the plugin host restarts. A plugin whose manifest does not
+declare `"timeseries": true` is refused with `not-granted`, and tenant B's
+worker of the same plugin reads none of tenant A's points. Design:
+[Time series](#time-series).
+
+<a id="pf-areq7"></a>
+
+### PF-AREQ7: A plugin can be given a private directory
+
+A plugin granted `storage` gets a directory of its own on the server's disk,
+per tenant, that persists across restarts. It can build any storage it needs
+there. The operator, verbatim (2026-12-16): "Extensions can also be given a
+directory they can use to implement arbitrary storage solutions". _Why:_ a
+fixed set of host stores cannot anticipate every plugin, and an extension's
+own tools (a CLI, a CI step) need somewhere to hand data to its plugin.
+_Observed:_ the cloud-fit monitor, whose manifest declares
+`"storage": ["dir"]`, reads the measurement files its CLI wrote into that
+directory. Two tenants get two directories, and a plugin without the
+declaration is refused with `not-granted`. Design:
+[Plugin storage](#plugin-storage).
 
 ## Status and Stability
 
@@ -1281,11 +1320,12 @@ granted at install; "trusted-ish" still means _scoped_.
 | Capability                                                                                                                      | Grants                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Backed by                                                                                                                                              |
 | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `data.read`                                                                                                                     | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                                                                                                                                                                                                                                                                                                                                                                                               | [`ah-analytics`](../crates/ah-analytics) views                                                                                                         |
-| `timeseries`                                                                                                                    | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                                                                                                                                                                                                                                                                                                                                                                                                   | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
+| `timeseries`                                                                                                                    | A plugin-namespaced append/query time-series store; host owns retention + rollup (◐ served by the JavaScript plugin host from its own store, CFM-M1; [Time series](#time-series))                                                                                                                                                                                                                                                                                                                                  | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
 | `secrets`                                                                                                                       | Named secrets from the host secret store (e.g. `github_token`)                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Host secret store                                                                                                                                      |
 | `network`                                                                                                                       | Egress to an allow-listed host set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Host egress proxy                                                                                                                                      |
 | `webhook`                                                                                                                       | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                                                                                                                                                                                                                                                                                                                                                                                           | `ah-rest-server`                                                                                                                                       |
 | `poll`                                                                                                                          | A managed poll scheduler with durable cursors (watermark resume)                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Host scheduler                                                                                                                                         |
+| `storage` (◐ CFM-M1, [PF-AREQ7](#pf-areq7))                                                                                     | A private directory per `(tenant, plugin)` on the server's disk, persisting across restarts ([Plugin storage](#plugin-storage))                                                                                                                                                                                                                                                                                                                                                                                    | The plugin host's state root                                                                                                                           |
 | `sessions.read`                                                                                                                 | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content                                                                                                                                                                                                                                                                                                                                                                     | `ah-rest-server` session store                                                                                                                         |
 | `repositories.read` (◐ implemented, protocol 1.7, RSF-M3; _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._) | Read-only, tenant-scoped Git-visible facts of repositories the tenant's model holds (branches, tips, default branch, freshness, ahead/behind, containment), and interest registration by forge URL for the repositories the plugin's own options name in fields marked `format: repository-url`, at most 200 per plugin per tenant (_Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ _Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._) | `ah-repository-fetcher` model ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)) |
 
@@ -1444,6 +1484,87 @@ the repositories its own options name.
   whose model changed, and only for a plugin holding a live interest in
   that canonical form for that tenant and granted the capability. The host
   refuses a malformed prefix or comparison `invalid` itself.
+
+### Time series
+
+◐ Implemented in the JavaScript plugin host (CFM-M1; serves
+[PF-AREQ6](#pf-areq6); approved 2026-12-16 by ZK). A plugin granted
+`timeseries` (`"capabilities": { "timeseries": true }`) gets
+`ctx.timeseries`:
+
+- **`append(series, points)`** stores up to 1000 points per call. A point is
+  `{ ts, value, unit?, labels? }`. `ts` is milliseconds since the epoch or an
+  RFC 3339 time. `value` is a finite number. `labels` holds at most 32 string
+  pairs, each key matching `[A-Za-z0-9_.-]{1,64}` and each value at most 256
+  bytes. `unit` is at most 32 bytes. The series name matches
+  `[A-Za-z0-9_.:-]{1,128}`. The call resolves `{ appended }` only after the
+  points are on disk. A malformed call is refused `invalid` and stores
+  nothing.
+- **`query(series, { from?, to?, labels?, latestBy?, perGroup?, limit? })`**
+  returns `{ points, truncated }`, oldest first. `from` and `to` bound `ts`,
+  inclusive. `labels` keeps the points whose labels include every pair
+  given. `latestBy` (an array of label keys) groups the points by those
+  labels' values and keeps the newest `perGroup` (default 1, at most 100) of
+  each group. `limit` (default and maximum 10,000) caps the answer, keeping
+  the newest, and sets `truncated` when points were dropped. Points with
+  equal `ts`, `value`, `unit` and labels are returned once.
+- **Isolation.** Every series is keyed by `(tenant, plugin, series)`: no
+  parameter names another plugin or tenant. A shared-tier worker is refused
+  (`shared-tier`), and a plugin that did not declare the capability is
+  refused (`not-granted`), before anything is read.
+- **Retention (host-owned).** The host keeps at most 50,000 points per series
+  and drops points older than 400 days. It compacts a series when its file
+  has grown a quarter past that cap. A deployment may lower both with
+  `AH_PLUGIN_HOST_TIMESERIES_MAX_POINTS` and
+  `AH_PLUGIN_HOST_TIMESERIES_MAX_AGE_DAYS`.
+- **Where it lives.** One append-only JSON Lines file per series under
+  `<state root>/tenants/<tenant>/plugins/<plugin>/timeseries/`. The state
+  root is the plugin host's, as for [Plugin storage](#plugin-storage). The
+  files are the host's, not the plugin's: the plugin reaches them only
+  through `ctx.timeseries`, and they are not inside its storage directory.
+  Writes to one series are serialized in the host, and compaction replaces
+  the file atomically (written beside it, then renamed).
+- **Refusals.** `not-granted`, `shared-tier`, `invalid`, `unavailable` (a host
+  with no state root; the in-process batch host and live session host keep
+  none and answer every such call `unavailable` at once) and `failed` (the
+  disk write or read failed; the reason goes to the host's stderr). A plugin
+  treats a code it does not know as `failed`.
+- **The wire.** The calls are answered inside the JavaScript host: no line
+  goes to the core, so the frozen Host→Core `timeseries/append` and
+  `timeseries/query` lines stay as specified and unused. Moving the store
+  into `ah-analytics`, so that plugin series can be correlated with core
+  metrics, is a later step: it would use those lines and add a reply method
+  as a new additive minor.
+
+### Plugin storage
+
+◐ Implemented in the JavaScript plugin host (CFM-M1; serves
+[PF-AREQ7](#pf-areq7); approved 2026-12-16 by ZK). A plugin that declares
+`"capabilities": { "storage": ["dir"] }` gets
+`ctx.storage.dir()`, which resolves to the absolute path of its private
+directory and creates it (mode `0700`) on first use.
+
+- **Per tenant and plugin.** The directory is
+  `<state root>/tenants/<tenant>/plugins/<plugin>/storage/`. Each path
+  segment is percent-encoded, with `.` encoded too, so no tenant or plugin
+  id can name another directory. A shared-tier worker is refused
+  (`shared-tier`), and a plugin without the declaration is refused
+  (`not-granted`).
+- **The state root** is `AH_PLUGIN_HOST_STATE_DIR` when set, else
+  `$XDG_STATE_HOME/agent-harbor/plugin-host`, else
+  `~/.local/state/agent-harbor/plugin-host`. A host with no usable state
+  root (a relative `AH_PLUGIN_HOST_STATE_DIR`, no home directory, or an
+  in-process batch host or live session host) refuses `unavailable`. The layout under
+  the root is a contract: an Extension's own tools, such as a CLI that hands
+  files to its plugin, compute the same path for the same tenant and plugin.
+- **What the host does not do.** It sets no quota and does not clean the
+  directory. It does not stop plugin code from reaching other paths: like
+  every other grant, the capability is a declaration that install prompts
+  for, and a marketplace review checks, within the trusted-ish tier
+  ([Trust and Security Model](#trust-and-security-model)).
+- **Install prompt.** `storage.dir` is prompted for on its own line. ☐ The
+  Rust install planner (`ah_plugin_protocol::marketplace::requested_capabilities`)
+  does not list it yet (CFM-M6); the JavaScript host's planner does.
 
 ## Plugin Options
 
@@ -2055,7 +2176,9 @@ The goal is thorough golden coverage **without ballooning the git repo**.
   host.
 - **Data isolation.** `data.read` and `timeseries` are scope-checked against the
   viewer's tenant and the host's current scope. A plugin cannot read outside its
-  granted scopes or another plugin's namespaced series. `sessions.read` returns
+  granted scopes or another plugin's namespaced series. A plugin's `storage`
+  directory and its series are keyed by `(tenant, plugin)`
+  ([Time series](#time-series), [Plugin storage](#plugin-storage)). `sessions.read` returns
   only the asking worker's tenant's sessions, only their identifying fields,
   and only to a plugin that declared it ([Sessions read](#sessions-read)).
 - **Credential isolation.** Secrets are held by the provider that declares them,

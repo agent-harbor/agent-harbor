@@ -1,0 +1,37 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-codex-cloud"
+description = "Client for Codex Cloud's environment configurations: list, read, create, edit and publish (CODEX-AREQ1, CODEX-AREQ2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# specs/Browser-Automation/Codex.md § Environment operations. The crate is a
+# library: errors are typed (`CodexCloudError`), never a process exit, and it
+# never refreshes the Codex login it reads (a refresh would rotate the refresh
+# token the Codex CLI holds).
+
+[dependencies]
+# The access token's `exp` claim is read from its base64url JWT payload.
+base64 = { workspace = true }
+# The default `CODEX_HOME` is `~/.codex`.
+dirs = { workspace = true }
+# The environment-config HTTPS calls (rustls, as every other API client here).
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# The publication wait sleeps between reads.
+tokio = { workspace = true }
+# The base URL and its override check.
+url = { workspace = true }
+
+[dev-dependencies]
+# The fixture server of the client tests (`tests/common/mod.rs`), the same
+# axum line `ah-claude-cloud` uses.
+axum = { version = "0.7", features = ["tokio"] }
+tempfile = { workspace = true }

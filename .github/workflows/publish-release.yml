@@ -80,7 +80,9 @@ jobs:
   publish:
     name: Publish Release Assets
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 120
+    # 240 minutes of it for the fleet-name scan, which opens every package,
+    # installer and archive (see release.yml's release-fleet-names-gate).
+    timeout-minutes: 360
     permissions:
       # `gh release create/upload` in this repository.
       contents: write
@@ -290,6 +292,15 @@ jobs:
           if ((${#skipped[@]} > 0)); then
             echo "::warning::publishing without ${#skipped[@]} arm64 artifact(s) (allow_missing_arm64); their latest aliases stay on the previous release: ${skipped[*]}"
           fi
+
+      # No published file may name a machine of the internal fleet
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      # The runs this job promotes may not have passed release.yml's
+      # release-fleet-names-gate, so it scans everything it publishes itself:
+      # every later step publishes from dist/ only. In every mode, dry runs
+      # included. Pinned by tests/release_fleet_names_test.py.
+      - name: Refuse internal fleet host names in every artifact to publish
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist
 
       # GitHub refuses a release asset of 2 GiB or more
       # (https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas).

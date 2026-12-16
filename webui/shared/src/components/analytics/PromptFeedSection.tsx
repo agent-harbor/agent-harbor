@@ -32,6 +32,7 @@ import {
   type PromptFeedFilter,
   type PromptFeedView,
 } from '../../viewmodel/prompt-feed-view-vm.js';
+import { format, t } from '../../l10n';
 
 export interface PromptFeedSectionProps {
   /** The derived prompt-feed view (from `buildPromptFeedView`). */
@@ -44,12 +45,13 @@ const card = 'rounded-xl border border-bdr-subtle bg-surface-card p-4';
 function kindLabel(kind: string): string {
   switch (kind) {
     case 'task_prompt':
-      return 'Task prompt';
+      return format(t`Task prompt`);
     case 'follow_up':
-      return 'Follow-up';
+      return format(t`Follow-up`);
     case 'feedback_response':
-      return 'Feedback response';
+      return format(t`Feedback response`);
     default:
+      // An unknown kind is a server key: shown as-is.
       return kind;
   }
 }
@@ -86,8 +88,8 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
   return (
     <div class="flex flex-col gap-4" data-testid="prompt-feed">
       <div class="flex items-center justify-between">
-        <h2 class="text-base font-bold text-heading">Prompt feed</h2>
-        <span class="text-xs text-muted" data-testid="prompt-feed-user">
+        <h2 class="text-base font-bold text-heading">{format(t`Prompt feed`)}</h2>
+        <span class="text-xs text-muted" dir="ltr" data-testid="prompt-feed-user">
           {props.view.userId}
         </span>
       </div>
@@ -101,7 +103,7 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
             value={projectId() ?? ''}
             onChange={e => setProjectId(toFacet(e.currentTarget.value))}
           >
-            <option value="">All projects</option>
+            <option value="">{format(t`All projects`)}</option>
             <For each={props.view.facets.projects}>
               {p => <option value={p.value}>{p.label}</option>}
             </For>
@@ -114,7 +116,7 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
             value={agent() ?? ''}
             onChange={e => setAgent(toFacet(e.currentTarget.value))}
           >
-            <option value="">All agents</option>
+            <option value="">{format(t`All agents`)}</option>
             <For each={props.view.facets.agents}>
               {a => <option value={a.value}>{a.label}</option>}
             </For>
@@ -127,7 +129,7 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
             value={model() ?? ''}
             onChange={e => setModel(toFacet(e.currentTarget.value))}
           >
-            <option value="">All models</option>
+            <option value="">{format(t`All models`)}</option>
             <For each={props.view.facets.models}>
               {m => <option value={m.value}>{m.label}</option>}
             </For>
@@ -154,7 +156,7 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
           each={items()}
           fallback={
             <li class="text-xs text-muted" data-testid="prompt-feed-empty">
-              No authored messages in scope.
+              {format(t`No authored messages in scope.`)}
             </li>
           }
         >
@@ -170,6 +172,7 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
               {/* PRIMARY: the reviewed user's authored message, full text. */}
               <p
                 class="whitespace-pre-wrap text-base font-semibold text-heading"
+                dir="auto"
                 data-testid="prompt-feed-item-text"
               >
                 {item.text}
@@ -178,12 +181,16 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
               {/* SECONDARY, de-emphasized: surrounding agent activity. */}
               <Show when={item.context.length > 0}>
                 <ul
-                  class="mt-2 space-y-1 border-l-2 border-bdr-subtle pl-3 text-xs text-muted"
+                  class="mt-2 space-y-1 border-s-2 border-bdr-subtle ps-3 text-xs text-muted"
                   data-testid="prompt-feed-item-context"
                 >
                   <For each={item.context}>
                     {ctx => (
-                      <li data-testid="prompt-feed-context-entry" data-context-kind={ctx.kind}>
+                      <li
+                        dir="auto"
+                        data-testid="prompt-feed-context-entry"
+                        data-context-kind={ctx.kind}
+                      >
                         {ctx.summary}
                       </li>
                     )}
@@ -198,14 +205,14 @@ export const PromptFeedSection = (props: PromptFeedSectionProps) => {
                   data-testid="prompt-feed-item-session-link"
                   href={item.links.sessionTimelineRoute}
                 >
-                  Session timeline
+                  {format(t`Session timeline`)}
                 </a>
                 <a
                   class="text-brand-primary underline"
                   data-testid="prompt-feed-item-task-link"
                   href={item.links.taskDetailsRoute}
                 >
-                  Task Details
+                  {format(t`Task Details`)}
                 </a>
               </div>
             </li>

@@ -987,6 +987,20 @@ fn not_enforced(spec: &SandboxSpec, field: &str, why: String) -> SandboxSelectio
     })
 }
 
+/// Two settings of one launch that cannot both be given, as the command's
+/// exit-2 error (`sandbox_keys_conflict`), naming `key`: a launch path's own
+/// rule between a flag outside the spec and the spec it runs, such as `ah
+/// sandbox --allow-nested-sandbox yes` under `containers = false`.
+pub fn conflicting_settings(spec: &SandboxSpec, key: &str, why: String) -> SandboxSelectionRefused {
+    SandboxSelectionRefused::one(SandboxResolutionError {
+        kind: ResolutionErrorKind::ConflictingKeys,
+        key: Some(key.to_string()),
+        origin: None,
+        profile: Some(spec.origin.profile.as_str().to_string()),
+        message: why,
+    })
+}
+
 /// Linux: the backend's admission; the Linux `local` lowering when it is
 /// `local`.
 #[cfg(target_os = "linux")]

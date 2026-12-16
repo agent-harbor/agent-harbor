@@ -24,8 +24,21 @@
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { ScheduledTaskDetailVM } from '../../viewmodel/scheduled-task-detail-vm.js';
-import { managedByLabel, type ScheduledTaskRunDto } from '../../services/scheduled-tasks-client.js';
-import { describeScheduleSpec } from './ScheduledTasksList.jsx';
+import type { ScheduledTaskRunDto } from '../../services/scheduled-tasks-client.js';
+import { format, t } from '../../l10n';
+import {
+  actionsLabel,
+  deleteLabel,
+  describeScheduleSpec,
+  lastFireLabel,
+  managedByText,
+  nextFireLabel,
+  pauseLabel,
+  resumeLabel,
+  scheduledTaskStatusLabel,
+  scheduleLabel,
+  statusLabel,
+} from './ScheduledTasksList.jsx';
 
 export interface ScheduledTaskDetailProps {
   vm: ScheduledTaskDetailVM;
@@ -53,7 +66,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
       </Show>
       <Show when={state().loading && !state().task}>
         <div data-testid="scheduled-task-detail-loading" class="text-sm text-secondary">
-          Loading task…
+          {format(t`Loading task…`)}
         </div>
       </Show>
       <Show when={state().task}>
@@ -61,9 +74,12 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
           <>
             <header class="flex items-baseline justify-between gap-4">
               <div>
-                <h1 class="text-xl font-semibold text-heading">{task().name}</h1>
+                <h1 class="text-xl font-semibold text-heading" dir="auto">
+                  {task().name}
+                </h1>
                 <p class="text-sm text-secondary">
-                  {describeScheduleSpec(task().schedule)} · {task().status}
+                  {describeScheduleSpec(task().schedule)} ·{' '}
+                  {scheduledTaskStatusLabel(task().status)}
                 </p>
               </div>
               <div class="flex gap-2">
@@ -74,7 +90,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                     class="rounded bg-surface-overlay px-3 py-1.5 text-sm hover:bg-surface-hover"
                     onClick={() => void props.vm.pause()}
                   >
-                    Pause
+                    {pauseLabel()}
                   </button>
                 </Show>
                 <Show when={task().status === 'Paused'}>
@@ -84,7 +100,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                     class="rounded bg-surface-overlay px-3 py-1.5 text-sm hover:bg-surface-hover"
                     onClick={() => void props.vm.resume()}
                   >
-                    Resume
+                    {resumeLabel()}
                   </button>
                 </Show>
                 <button
@@ -93,7 +109,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                   class="rounded bg-surface-overlay px-3 py-1.5 text-sm hover:bg-surface-hover"
                   onClick={() => void props.vm.trigger()}
                 >
-                  Trigger now
+                  {format(t`Trigger now`)}
                 </button>
                 <button
                   type="button"
@@ -101,7 +117,7 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                   class="rounded bg-surface-overlay px-3 py-1.5 text-sm text-status-error-text hover:bg-surface-hover"
                   onClick={() => void props.vm.delete()}
                 >
-                  Delete
+                  {deleteLabel()}
                 </button>
               </div>
             </header>
@@ -112,16 +128,31 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
                   data-testid="scheduled-task-managed"
                   class="space-y-1 rounded-lg border border-status-active/30 bg-status-active-bg p-4 text-sm"
                 >
-                  <p class="font-medium text-heading">Managed by {managedByLabel(task())}</p>
+                  <p class="font-medium text-heading">{managedByText(task())}</p>
                   <p class="text-secondary">
-                    Extension {owner().extension}, part {owner().part_id}. Change its schedule,
-                    target or concurrency through the practice's options; pause and resume stay
-                    available here.
+                    {(() => {
+                      const extension = owner().extension;
+                      const part = owner().part_id;
+                      return format(
+                        t({
+                          comment:
+                            'extension: the identifier of the extension that owns the task; part: its part identifier',
+                        })`Extension ${extension}, part ${part}. Change its schedule, target or concurrency through the practice's options; pause and resume stay available here.`,
+                      );
+                    })()}
                   </p>
                   <For each={Object.entries(owner().controls ?? {})}>
                     {([field, option]) => (
                       <p data-testid={`scheduled-task-control-${field}`} class="text-secondary">
-                        {field.replace('_', ' ')}: option {option}
+                        {(() => {
+                          const name = field.replace('_', ' ');
+                          return format(
+                            t({
+                              comment:
+                                'name: a task field the practice controls (schedule, target, concurrency); option: the option name that sets it',
+                            })`${name}: option ${option}`,
+                          );
+                        })()}
                       </p>
                     )}
                   </For>
@@ -141,14 +172,17 @@ export function ScheduledTaskDetail(props: ScheduledTaskDetailProps) {
             </Show>
 
             <dl class="grid grid-cols-1 gap-4 rounded-lg border border-bdr bg-surface-overlay p-4 sm:grid-cols-2">
-              <FieldRow label="Schedule" value={describeScheduleSpec(task().schedule)} />
-              <FieldRow label="Timezone" value={task().schedule.timezone} />
-              <FieldRow label="Status" value={task().status} />
-              <FieldRow label="Next fire" value={task().next_fire_at ?? '—'} />
-              <FieldRow label="Last fire" value={task().last_fire_at ?? '—'} />
-              <FieldRow label="Last run state" value={task().last_run_state ?? '—'} />
-              <FieldRow label="Concurrency" value={task().concurrency_policy} />
-              <FieldRow label="Notify on failure" value={task().notify_on_failure ? 'Yes' : 'No'} />
+              <FieldRow label={scheduleLabel()} value={describeScheduleSpec(task().schedule)} />
+              <FieldRow label={format(t`Timezone`)} value={task().schedule.timezone} />
+              <FieldRow label={statusLabel()} value={scheduledTaskStatusLabel(task().status)} />
+              <FieldRow label={nextFireLabel()} value={task().next_fire_at ?? '—'} />
+              <FieldRow label={lastFireLabel()} value={task().last_fire_at ?? '—'} />
+              <FieldRow label={format(t`Last run state`)} value={task().last_run_state ?? '—'} />
+              <FieldRow label={format(t`Concurrency`)} value={task().concurrency_policy} />
+              <FieldRow
+                label={format(t`Notify on failure`)}
+                value={task().notify_on_failure ? format(t`Yes`) : format(t`No`)}
+              />
             </dl>
 
             <RunHistoryPanel
@@ -181,23 +215,23 @@ function RunHistoryPanel(props: {
 }) {
   return (
     <section data-testid="run-history-panel" class="space-y-2">
-      <h2 class="text-lg font-medium text-heading">Recent runs</h2>
+      <h2 class="text-lg font-medium text-heading">{format(t`Recent runs`)}</h2>
       <Show when={props.loading && props.runs.length === 0}>
-        <div class="text-sm text-secondary">Loading runs…</div>
+        <div class="text-sm text-secondary">{format(t`Loading runs…`)}</div>
       </Show>
       <Show when={!props.loading && props.runs.length === 0}>
-        <div class="text-sm text-secondary">No recent runs.</div>
+        <div class="text-sm text-secondary">{format(t`No recent runs.`)}</div>
       </Show>
       <Show when={props.runs.length > 0}>
         <table class="w-full table-auto border-collapse text-sm">
           <thead>
-            <tr class="text-left text-xs uppercase tracking-wider text-secondary">
-              <th class="px-3 py-2">Fire at</th>
-              <th class="px-3 py-2">State</th>
-              <th class="px-3 py-2">Started</th>
-              <th class="px-3 py-2">Ended</th>
-              <th class="px-3 py-2">Detail</th>
-              <th class="px-3 py-2 text-right">Actions</th>
+            <tr class="text-start text-xs uppercase tracking-wider text-secondary">
+              <th class="px-3 py-2">{format(t`Fire at`)}</th>
+              <th class="px-3 py-2">{format(t({ ctx: 'column header' })`State`)}</th>
+              <th class="px-3 py-2">{format(t({ ctx: 'column header' })`Started`)}</th>
+              <th class="px-3 py-2">{format(t({ ctx: 'column header' })`Ended`)}</th>
+              <th class="px-3 py-2">{format(t({ ctx: 'column header' })`Detail`)}</th>
+              <th class="px-3 py-2 text-end">{actionsLabel()}</th>
             </tr>
           </thead>
           <tbody>
@@ -208,10 +242,10 @@ function RunHistoryPanel(props: {
                   <td class="px-3 py-2">{r.state}</td>
                   <td class="px-3 py-2 text-secondary">{r.started_at ?? '—'}</td>
                   <td class="px-3 py-2 text-secondary">{r.ended_at ?? '—'}</td>
-                  <td class="px-3 py-2 text-secondary">
+                  <td class="px-3 py-2 text-secondary" dir="auto">
                     {r.error ?? r.failure_reason ?? r.target_task_id ?? '—'}
                   </td>
-                  <td class="px-3 py-2 text-right">
+                  <td class="px-3 py-2 text-end">
                     <Show when={r.state === 'Pending' || r.state === 'Running'}>
                       <button
                         type="button"
@@ -220,7 +254,7 @@ function RunHistoryPanel(props: {
                         disabled={props.pendingRunActions.has(r.id)}
                         onClick={() => props.onCancelRun(r.id)}
                       >
-                        Cancel
+                        {format(t({ ctx: 'verb' })`Cancel`)}
                       </button>
                     </Show>
                   </td>

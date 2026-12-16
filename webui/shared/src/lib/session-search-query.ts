@@ -30,10 +30,12 @@
  * the CLI count the same positions in Unicode scalar values.
  */
 
+import { format, t, tn } from '../l10n';
 import catalogueJson from './session-search-catalogue.json';
 import {
   FILTER_TERM,
   desugarFilterTerm,
+  negationUnsupportedMessage,
   parseValues,
   splitTerms,
   type FilterQueryErrorCode,
@@ -43,11 +45,17 @@ import {
 } from './filter-language.js';
 import {
   computeFilterCompletions,
+  sharedFilterHelp,
   type Candidate,
   type FilterCompletionLanguage,
   type HistoryCompletionResult,
 } from './history-completion.js';
-import { formatHistoryQueryValue } from './history-query.js';
+import {
+  dateSyntaxMessage,
+  formatHistoryQueryValue,
+  needsValueMessage,
+  singleDateMessage,
+} from './history-query.js';
 
 // =============================================================================
 // The catalogue
@@ -101,6 +109,125 @@ export const SESSION_SEARCH_SIGILS: Partial<Record<FilterSigil, string>> = Objec
 /** The key spec of `key` (lower case). */
 export function sessionSearchKey(key: string): SessionSearchKeySpec | undefined {
   return SESSION_SEARCH_CATALOGUE.keys.find(k => k.key === key);
+}
+
+/**
+ * A key's description in the current locale. The catalogue's `description`
+ * is the English source (the hub and the CLI read it too); each known key's
+ * is a message of the same text, and a key the messages do not know yet
+ * shows the catalogue's. `undefined` for a key the catalogue does not have.
+ */
+export function sessionSearchKeyDescription(key: string): string | undefined {
+  switch (key) {
+    case 'title':
+      return format(t`Search session titles`);
+    case 'session':
+      return format(t`Search session handles and ids`);
+    case 'content':
+      return format(t`Search session contents`);
+    case 'issue':
+      return format(t`Search issues`);
+    case 'milestone':
+      return format(t`Search milestones`);
+    case 'agent':
+      return format(t`Agent that ran the session (@)`);
+    case 'host':
+      return format(t`Host the session ran on`);
+    case 'repo':
+      return format(t`Repository name or remote`);
+    case 'branch':
+      return format(t`Branch (#)`);
+    case 'cwd':
+      return format(t`Working directory prefix`);
+    case 'model':
+      return sharedFilterHelp('model');
+    case 'tool':
+      return format(t`Tool the agent called`);
+    case 'file':
+      return format(t`File the session read or changed`);
+    case 'url':
+      return format(t`URL the session fetched or cited`);
+    case 'pr':
+      return format(t`Pull request: 123, owner/repo#123 or its URL`);
+    case 'role':
+      return format(t`Text matches only in turns of this role`);
+    case 'source':
+      return format(t`Where the session comes from`);
+    case 'has':
+      return format(
+        t`Sessions carrying citations, attachments, a PR, a file, a tool call or a URL`,
+      );
+    case 'after':
+      return sharedFilterHelp('after');
+    case 'before':
+      return sharedFilterHelp('before');
+    case 'since':
+      return format(t`Updated since: 7d, 4w, 6m, 1y or a date`);
+    case 'kind':
+      return sharedFilterHelp('kind');
+    case 'provider':
+      return format(t`Chat service or coding agent`);
+    case 'account':
+      return sharedFilterHelp('account');
+    case 'profile':
+      return sharedFilterHelp('profile');
+    case 'origin':
+      return sharedFilterHelp('origin');
+    case 'sort':
+      return format(t`Order other than the default ranking: recent`);
+    default:
+      return sessionSearchKey(key)?.description;
+  }
+}
+
+/**
+ * An enumerated value's description in the current locale (`role:user` →
+ * "Turns a person wrote"), as {@link sessionSearchKeyDescription} reads the
+ * catalogue's.
+ */
+export function sessionSearchValueDescription(key: string, value: string): string | undefined {
+  switch (`${key}:${value}`) {
+    case 'role:user':
+      return format(t`Turns a person wrote`);
+    case 'role:assistant':
+      return format(t`The agent's replies`);
+    case 'role:tool':
+      return format(t`Tool calls and results`);
+    case 'role:system':
+      return format(t`System messages`);
+    case 'source:native':
+      return format(t`Recorded by Agent Harbor`);
+    case 'source:imported':
+      return format(t`Imported from an agent's own files`);
+    case 'source:chat':
+      return format(t`A chat synced from a chat service`);
+    case 'source:browser':
+      return format(t`A chat made by browser automation`);
+    case 'has:citations':
+      return sharedFilterHelp('has:citations');
+    case 'has:attachments':
+      return sharedFilterHelp('has:attachments');
+    case 'has:pr':
+      return format(t`Linked to a pull request`);
+    case 'has:file':
+      return format(t`Read or changed a file`);
+    case 'has:tool':
+      return format(t`Called a tool`);
+    case 'has:url':
+      return format(t`Fetched or cited a URL`);
+    case 'kind:coding':
+      return sharedFilterHelp('kind:coding');
+    case 'kind:chat':
+      return format(t({ ctx: 'session kind' })`Chats`);
+    case 'origin:human':
+      return sharedFilterHelp('origin:human');
+    case 'origin:ask':
+      return sharedFilterHelp('origin:ask');
+    case 'sort:recent':
+      return format(t`Most recently updated first`);
+    default:
+      return sessionSearchKey(key)?.values?.find(v => v.value === value)?.description;
+  }
 }
 
 // =============================================================================
@@ -163,8 +290,6 @@ type TextResult =
   | { ok: true; term: SessionSearchText }
   | { ok: false; code: FilterQueryErrorCode; operator: string; offset: number; message: string };
 
-const QUOTE_HINT = 'quote the term to search for it as text';
-
 /**
  * A URL-shaped term: a scheme (an ASCII letter, then ASCII letters, digits,
  * `+`, `.` or `-`; RFC 3986 §3.1, https://www.rfc-editor.org/rfc/rfc3986#section-3.1),
@@ -179,6 +304,18 @@ export function isUrlShaped(term: string): boolean {
   return URL_SHAPED.test(term);
 }
 
+/** The error of a regular-expression construct in a text term. */
+function regexUnsupportedMessage(operator: string): string {
+  return format(
+    t({
+      comment: 'operator: the regular-expression construct found, as typed (.*, [a-z])',
+    })`Regular expressions are not supported (${operator}); quote the term to search for it as text`,
+  );
+}
+
+/** "Quote a phrase as a whole: "…"". */
+const quoteWholePhraseMessage = () => format(t`Quote a phrase as a whole: "…"`);
+
 /** Reads one text term: a URL, a phrase, a word or a prefix; refuses regular expressions. */
 export function classifySessionSearchText(term: string): TextResult {
   if (isUrlShaped(term)) return { ok: true, term: { kind: 'url', text: term } };
@@ -190,7 +327,7 @@ export function classifySessionSearchText(term: string): TextResult {
       code: 'regex_unsupported',
       operator: regex.operator,
       offset: regex.offset,
-      message: `Regular expressions are not supported (${regex.operator}); ${QUOTE_HINT}`,
+      message: regexUnsupportedMessage(regex.operator),
     };
   }
   const quote = term.indexOf('"');
@@ -200,7 +337,7 @@ export function classifySessionSearchText(term: string): TextResult {
       code: 'invalid_value',
       operator: '"',
       offset: quote,
-      message: 'Quote a phrase as a whole: "…"',
+      message: quoteWholePhraseMessage(),
     };
   }
   if (term.endsWith('*')) {
@@ -213,11 +350,23 @@ export function classifySessionSearchText(term: string): TextResult {
         code: 'prefix_too_short',
         operator: '*',
         offset: stem.length,
-        message: `A prefix search needs at least ${MIN_PREFIX_CHARS} letters or digits before the *`,
+        message: prefixTooShortMessage(),
       };
     }
   }
   return { ok: true, term: { kind: 'word', text: term } };
+}
+
+/** The error of a prefix with too few letters before its `*`. */
+function prefixTooShortMessage(): string {
+  const count = MIN_PREFIX_CHARS;
+  return format(
+    tn(
+      'A prefix search needs at least {$count} letter or digit before the *',
+      'A prefix search needs at least {$count} letters or digits before the *',
+      { count },
+    ),
+  );
 }
 
 function phrase(term: string): TextResult {
@@ -244,7 +393,7 @@ function phrase(term: string): TextResult {
       code: 'invalid_value',
       operator: '"',
       offset: close,
-      message: 'Unexpected text after the closing quote; quote a phrase as a whole',
+      message: format(t`Unexpected text after the closing quote; quote a phrase as a whole`),
     };
   }
   if (text === '') {
@@ -253,7 +402,7 @@ function phrase(term: string): TextResult {
       code: 'missing_value',
       operator: '""',
       offset: 0,
-      message: 'An empty phrase',
+      message: format(t`An empty phrase`),
     };
   }
   return { ok: true, term: { kind: 'phrase', text } };
@@ -404,6 +553,16 @@ type CheckResult =
   | { ok: true; values: string[] }
   | { ok: false; code: FilterQueryErrorCode; message: string };
 
+/** `"x" is not a valid role; expected user, assistant, tool, system`. */
+function invalidEnumerationMessage(bad: string, key: string, expected: string): string {
+  return format(
+    t({
+      comment:
+        'bad: the value as typed; key: the filter key; expected: the accepted values, comma-separated',
+    })`"${bad}" is not a valid ${key}; expected ${expected}`,
+  );
+}
+
 function checkValues(
   spec: SessionSearchKeySpec,
   values: string[],
@@ -413,20 +572,26 @@ function checkValues(
   switch (spec.value) {
     case 'date': {
       if (values.length !== 1) {
-        return { ok: false, code: 'single_value_key', message: `${key}: takes a single date` };
+        return { ok: false, code: 'single_value_key', message: singleDateMessage(key) };
       }
       const canonical = canonicalSessionSearchDate(values[0]!);
       if (canonical === null) {
         return {
           ok: false,
           code: 'invalid_value',
-          message: `${key}: takes YYYY-MM-DD or a relative age such as 7d, 4w, 6m, 1y`,
+          message: dateSyntaxMessage(key),
         };
       }
       const which = spec.bound === 'upper' ? 'upper' : 'lower';
       if (bounds[which]) {
-        const name = which === 'upper' ? 'before:' : 'after: or since:';
-        return { ok: false, code: 'single_value_key', message: `A query has one ${name} bound` };
+        return {
+          ok: false,
+          code: 'single_value_key',
+          message:
+            which === 'upper'
+              ? format(t`A query has one before: bound`)
+              : format(t`A query has one after: or since: bound`),
+        };
       }
       bounds[which] = true;
       return { ok: true, values: [canonical] };
@@ -439,7 +604,7 @@ function checkValues(
         return {
           ok: false,
           code: 'invalid_value',
-          message: `"${bad}" is not a valid ${key}; expected ${allowed.join(', ')}`,
+          message: invalidEnumerationMessage(bad, key, allowed.join(', ')),
         };
       }
       return { ok: true, values: lowered };
@@ -450,7 +615,11 @@ function checkValues(
         return {
           ok: false,
           code: 'invalid_value',
-          message: `"${bad}" is not a pull request: give 123, owner/repo#123 or its URL`,
+          message: format(
+            t({
+              comment: 'bad: the value as typed',
+            })`"${bad}" is not a pull request: give 123, owner/repo#123 or its URL`,
+          ),
         };
       }
       return { ok: true, values };
@@ -529,20 +698,28 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
           'regex_unsupported',
           operator,
           raw.start,
-          `Regular expressions are not supported (${operator}); the language has none`,
+          format(
+            t({
+              comment: 'operator: the regular-expression key as typed (regex:)',
+            })`Regular expressions are not supported (${operator}); the language has none`,
+          ),
         );
       } else {
         invalid(
           'unknown_key',
           operator,
           raw.start,
-          `Unknown filter key "${typedKey}"; quote the term to search for it as text`,
+          format(
+            t({
+              comment: 'key: the key as typed',
+            })`Unknown filter key "${typedKey}"; quote the term to search for it as text`,
+          ),
         );
       }
       continue;
     }
     if (negated && !spec.negatable) {
-      invalid('negation_unsupported', operator, raw.start, `-${key}: is not supported`);
+      invalid('negation_unsupported', operator, raw.start, negationUnsupportedMessage(key));
       continue;
     }
     const canonical = `${negated ? '-' : ''}${key}:${valueText}`;
@@ -558,7 +735,11 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
           'negation_unsupported',
           '-',
           valueStart,
-          `${key}:-… is not supported: write -term outside the scope; it drops the sessions that hold the term anywhere`,
+          format(
+            t({
+              comment: 'key: a scope key, kept as it is; -term is query syntax',
+            })`${key}:-… is not supported: write -term outside the scope; it drops the sessions that hold the term anywhere`,
+          ),
         );
         continue;
       }
@@ -568,7 +749,7 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
       continue;
     }
     if (valueText === '') {
-      invalid('missing_value', operator, raw.start, `${key}: needs a value`);
+      invalid('missing_value', operator, raw.start, needsValueMessage(key));
       continue;
     }
     const parsed = parseValues(key, valueText);
@@ -610,7 +791,7 @@ function exclusion(raw: RawTerm, invalid: InvalidReporter): SessionSearchTerm | 
       'missing_value',
       '-',
       raw.start,
-      '- needs a term to exclude: -word drops the sessions that hold the word',
+      format(t`- needs a term to exclude: -word drops the sessions that hold the word`),
     );
     return null;
   }
@@ -619,7 +800,7 @@ function exclusion(raw: RawTerm, invalid: InvalidReporter): SessionSearchTerm | 
       'invalid_value',
       '--',
       raw.start,
-      'One - excludes a term; quote text that starts with - to search for it',
+      format(t`One - excludes a term; quote text that starts with - to search for it`),
     );
     return null;
   }
@@ -646,15 +827,22 @@ function refuseExclusionsAlone(
   terms: SessionSearchTerm[],
   errors: SessionSearchError[],
 ): ParsedSessionSearchQuery {
-  const selects = terms.some(t => t.type === 'text' || t.type === 'scope' || t.type === 'filter');
-  if (selects || !terms.some(t => t.type === 'exclusion')) return { terms, errors };
+  const selects = terms.some(
+    term => term.type === 'text' || term.type === 'scope' || term.type === 'filter',
+  );
+  if (selects || !terms.some(term => term.type === 'exclusion')) return { terms, errors };
   const refused = terms.map((term): SessionSearchTerm => {
     if (term.type !== 'exclusion') return term;
+    const excluded = displayText(term.term);
     const error: SessionSearchError = {
       start: term.start,
       end: term.end,
       code: 'exclusion_only',
-      message: `-${displayText(term.term)} only excludes; add a word to search for, a scope or a filter`,
+      message: format(
+        t({
+          comment: 'excluded: the excluded term as typed (draft, "a phrase")',
+        })`-${excluded} only excludes; add a word to search for, a scope or a filter`,
+      ),
       operator: '-',
       position: term.start,
     };
@@ -662,7 +850,7 @@ function refuseExclusionsAlone(
   });
   return {
     terms: refused,
-    errors: refused.flatMap(t => (t.type === 'invalid' ? [t.error] : [])),
+    errors: refused.flatMap(term => (term.type === 'invalid' ? [term.error] : [])),
   };
 }
 
@@ -682,9 +870,9 @@ export function canonicalSessionSearchQuery(input: string): string {
   }
   out += input.slice(at);
   const changed = terms.some(
-    t =>
-      t.type === 'pending' ||
-      ((t.type === 'filter' || t.type === 'scope') && t.canonical !== t.text),
+    term =>
+      term.type === 'pending' ||
+      ((term.type === 'filter' || term.type === 'scope') && term.canonical !== term.text),
   );
   return changed ? out.replace(/ {2,}/g, ' ').trim() : input;
 }
@@ -696,11 +884,11 @@ export function canonicalSessionSearchQuery(input: string): string {
 /** The values the box offers per key (hosts, agents, repos the hub knows). */
 export type SessionSearchValues = Partial<Record<string, Candidate[]>>;
 
-/** Starting points offered for the date keys. */
-const DATE_STARTING_POINTS: Candidate[] = [
-  { value: '7d', detail: '7 days ago' },
-  { value: '30d', detail: '30 days ago' },
-  { value: '1y', detail: 'A year ago' },
+/** Starting points offered for the date keys (their details in the current locale). */
+const dateStartingPoints = (): Candidate[] => [
+  { value: '7d', detail: sharedFilterHelp('date:7d') },
+  { value: '30d', detail: sharedFilterHelp('date:30d') },
+  { value: '1y', detail: sharedFilterHelp('date:1y') },
 ];
 
 /**
@@ -713,7 +901,7 @@ export function sessionSearchCompletionLanguage(
 ): FilterCompletionLanguage {
   return {
     keys: SESSION_SEARCH_KEYS,
-    describe: key => sessionSearchKey(key)?.description,
+    describe: key => sessionSearchKeyDescription(key),
     sigils: SESSION_SEARCH_SIGILS,
     parse: parseSessionSearchQuery,
     negatable: key => sessionSearchKey(key)?.negatable ?? false,
@@ -721,9 +909,12 @@ export function sessionSearchCompletionLanguage(
       const spec = sessionSearchKey(key);
       if (!spec) return [];
       if (spec.value === 'enumeration') {
-        return (spec.values ?? []).map(v => ({ value: v.value, detail: v.description }));
+        return (spec.values ?? []).map(v => {
+          const detail = sessionSearchValueDescription(key, v.value) ?? v.description;
+          return { value: v.value, detail };
+        });
       }
-      if (spec.value === 'date') return DATE_STARTING_POINTS;
+      if (spec.value === 'date') return dateStartingPoints();
       return values[key] ?? [];
     },
     fixedOrder: key => {

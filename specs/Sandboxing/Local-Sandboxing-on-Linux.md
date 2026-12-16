@@ -490,16 +490,17 @@ fails with `EROFS`, and passes after.
 
 ## 9) Nested virtualization (optional capability)
 
-- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories. With containers allowed, both `ah sandbox` and `ah agent start` leave the host's `/dev/fuse` reachable (sandbox-core hides it only when `ProcessConfig::allow_containers` is false).
+- **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories. With containers allowed, both `ah sandbox` and `ah agent start` leave the host's `/dev/fuse` reachable (sandbox-core hides it only when `ProcessConfig::allow_containers` is false), and the workload creates user namespaces as on the host.
+
+- **Disabling containers** (`containers = false`, `--allow-containers no`) denies what a rootless container runtime needs, on both `ah sandbox` and `ah agent start`:
+  - `/dev/fuse` is hidden (a `/dev/null` bind covers it);
+  - the workload, and every process it starts, cannot create a namespace. `unshare` and `setns` fail with `EPERM`, as does `clone` with any `CLONE_NEW*` flag, and `clone3` answers `ENOSYS`, so `unshare -U` fails and glibc falls back to `clone` for threads and processes. The sandbox installs the namespace rules of the deny‑risky seccomp program (§10) alone on the workload, right before its `execve`; everything else that program denies (`ptrace`, `mount`, `io_uring`, the kernel keyring, socket families, …) keeps its default, since `containers` does not govern it. A nested sandboxed launch (§31) needs a user namespace, so `--allow-nested-sandbox yes` is refused with it.
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
-- **Disabling them is refused.** `containers = false`
-  (`--allow-containers no`) hides `/dev/fuse` but does not stop the workload
-  from creating user namespaces, and `vms = false`
-  (`--allow-vms no`) is read by no launcher, so on both `ah sandbox` and
-  `ah agent start` each is refused before launch with exit code `2`
-  (`sandbox_field_not_enforced`), naming `nesting.containers` or
+- **Disabling VMs is refused.** `vms = false` (`--allow-vms no`) is read by
+  no launcher, so on both `ah sandbox` and `ah agent start` it is refused
+  before launch with exit code `2` (`sandbox_field_not_enforced`), naming
   `nesting.vms` ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
   `--allow-kvm yes` is admitted.
 
@@ -531,9 +532,11 @@ fails with `EROFS`, and passes after.
 
     The rules are native‑architecture only; the x32 and i386 entry points are killed, so `socketcall` and the x32 syscall numbers cannot bypass them. A session whose sandbox-core was built without the `seccomp` feature fails to launch rather than running unfiltered.
 
+  - **Namespace‑creation program.** A sandbox with `containers = false` (§9) built by `ah sandbox` or `ah agent start` installs [`build_deny_namespace_creation_seccomp_program`](../../crates/sandbox-seccomp/src/deny_risky_filter.rs): the deny‑risky program's namespace rules alone (`unshare` and `setns` with `EPERM`, `clone` with a `CLONE_NEW*` flag with `EPERM`, every `clone3` with `ENOSYS`), on the same default‑allow, native‑architecture base, at the same point of the launch (`ProcessManager::with_namespace_creation_denied`). A launch that cannot compile or install it fails rather than running without it.
+
 - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
 
-- **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user).
+- **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user). The helpers run on the host, outside the sandbox, so sandbox-core never runs them by bare name or from `PATH` (audit SEC-474, SEC-722). The launcher resolves both once, before the sandbox forks, in fixed directories only: `/run/wrappers/bin` (NixOS's setuid wrappers), `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`. A copy counts only when every directory entry on the way to it is root's and writable by nobody else (a directory may be group-writable only with the sticky bit), and when it is setuid root or carries file capabilities; a copy without either (NixOS's system profile, anything in `/nix/store`) could map nothing and is passed over as absent. They run by that absolute path, with `argv[0]` their name and an environment of `PATH` (the system directories) and `LC_ALL=C` only. A launch whose helpers exist there only where something other than root controls them fails closed before forking, naming them.
 
 - **User identity plumbing**: Bind‑mount `/etc/passwd`, `/etc/group`, and `/etc/nsswitch.conf` read‑only into the sandbox so libc name lookups keep working with the mapped UID/GID. Propagate `USER`, `LOGNAME`, and `HOME` from the host; set `container=agent-harbor-sandbox` to signal the contained context. `SUDO_*` indirection is not required when the real UID is mapped directly.
 
@@ -881,7 +884,7 @@ fails with `EROFS`, and passes after.
 
 **Containers mode**
 
-- Use rootless Podman/Docker; require `/dev/fuse`, delegated cgroup subtree, pre‑allowed storage dirs (`$XDG_DATA_HOME/containers` or rootless Docker dirs`).
+- Use rootless Podman/Docker; require `/dev/fuse`, delegated cgroup subtree, pre‑allowed storage dirs (`$XDG_DATA_HOME/containers` or rootless Docker dirs), and an unprivileged user namespace. `containers = true` leaves all of them to the workload; `containers = false` hides `/dev/fuse` and denies namespace creation (§9), so no rootless runtime starts.
 
 - Whitelist runtime binaries and their storage paths to minimize gating noise; still prohibit host control sockets.
 
@@ -1366,6 +1369,8 @@ so it could not create one either. Both refusals stay the default.
   launch has them). It is refused, before anything starts, together with:
   - the deny-risky seccomp filter (§10), which denies `unshare` and so every
     nested namespace;
+  - `containers = false` (§9), whose namespace-creation filter denies the
+    same;
   - the minimal `/dev` of session sandboxes (§29), which has no
     `/dev/net/tun`;
   - a host whose cgroup v2 hierarchy is not mounted with `nsdelegate`

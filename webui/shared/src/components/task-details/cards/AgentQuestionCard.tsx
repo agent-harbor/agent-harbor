@@ -49,8 +49,10 @@ import type {
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
 } from '@agent-harbor/rest-client';
+import { format, t } from '../../../l10n';
 import { ActivityCard } from '../ActivityCard.js';
 import { ComposerTextarea } from '../../common/ComposerTextarea.js';
+import { approvalActionLabel, rejectLabel } from './card-labels.js';
 import { CommandLine } from './CommandLine.js';
 import {
   dangerReason,
@@ -109,6 +111,27 @@ export interface AgentQuestionCardProps {
 }
 
 // =============================================================================
+// Labels
+// =============================================================================
+
+/** "Answered: <text>", the resolved card's line for a typed answer. */
+function answeredWith(answer: string): string {
+  return format(t({ comment: 'answer: the text the person answered with' })`Answered: ${answer}`);
+}
+
+/** An option key's tooltip: the key the terminal agent takes for it. */
+function terminalKeyTitle(key: string): string {
+  return format(
+    t({
+      comment: 'key: the key the option has in the terminal agent, e.g. y or 1',
+    })`In the terminal: ${key}`,
+  );
+}
+
+/** The answer field's placeholder. */
+const answerPlaceholder = (): string => format(t`Type your answer...`);
+
+// =============================================================================
 // Component
 // =============================================================================
 
@@ -140,11 +163,11 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
     const answer = props.answer;
     if (!answer) return undefined;
     if ('optionIds' in answer) {
-      return answer.text ? `Answered: ${answer.text}` : 'Answered.';
+      return answer.text ? answeredWith(answer.text) : format(t`Answered.`);
     }
-    if ('text' in answer) return `Answered: ${answer.text}`;
-    if ('confirm' in answer) return answer.confirm ? 'Approved.' : 'Rejected.';
-    return 'Answered.';
+    if ('text' in answer) return answeredWith(answer.text);
+    if ('confirm' in answer) return answer.confirm ? format(t`Approved.`) : format(t`Rejected.`);
+    return format(t`Answered.`);
   };
   const [submitError, setSubmitError] = createSignal<string | null>(null);
   const [submitting, setSubmitting] = createSignal(false);
@@ -183,7 +206,12 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
     if (!auto) return undefined;
     const option = options().find(o => optionKey(o) === auto.optionId);
     const at = new Date(auto.at).toLocaleTimeString();
-    return `The agent answers “${option?.label ?? auto.optionId}” by itself at ${at} unless someone answers first.`;
+    const answer = option?.label ?? auto.optionId;
+    return format(
+      t({
+        comment: 'answer: the option the agent will choose, in its own words; at: a time of day',
+      })`The agent answers “${answer}” by itself at ${at} unless someone answers first.`,
+    );
   };
 
   const canSubmit = (): boolean => {
@@ -209,7 +237,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
       await props.onSubmit(answer);
       setSubmittedAnswer(answer);
     } catch (error) {
-      setSubmitError(error instanceof Error ? error.message : 'Failed to submit answer');
+      setSubmitError(error instanceof Error ? error.message : format(t`Failed to submit answer`));
       if (refusalClosesPrompt((error as { reason?: string } | null)?.reason)) setClosed(true);
     } finally {
       setSubmitting(false);
@@ -261,7 +289,11 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   return (
     <ActivityCard
       type="agent-question"
-      title={props.answered ? 'Resolved' : 'Pending'}
+      title={
+        props.answered
+          ? format(t({ ctx: 'question state' })`Resolved`)
+          : format(t({ ctx: 'question state' })`Pending`)
+      }
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}
@@ -283,14 +315,14 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <span class="h-2 w-2 rounded-full bg-status-waiting animate-pulse" aria-hidden="true" />
             <span class="text-xs text-question-fg font-medium">
               {props.onSubmit
-                ? 'Agent has stopped and is waiting for your answer'
-                : 'Agent is waiting for an answer'}
+                ? format(t`Agent has stopped and is waiting for your answer`)
+                : format(t`Agent is waiting for an answer`)}
             </span>
           </div>
         </Show>
 
         <Show when={(props.submittedAnswer ?? submittedAnswer()) && !props.answered}>
-          <p role="status">Answer sent; waiting for the agent to continue.</p>
+          <p role="status">{format(t`Answer sent; waiting for the agent to continue.`)}</p>
         </Show>
         <Show when={submitError()}>
           <p role="alert">{submitError()}</p>
@@ -302,6 +334,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <Show when={props.title}>
               <span
                 class="rounded bg-question-chip-bg px-1.5 py-0.5 font-medium text-question-fg"
+                dir="auto"
                 data-testid="agent-question-title"
               >
                 {props.title}
@@ -310,7 +343,16 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             <Show when={props.step}>
               {step => (
                 <span class="text-secondary" data-testid="agent-question-step">
-                  Question {step().index} of {step().count}
+                  {(() => {
+                    const index = step().index;
+                    const count = step().count;
+                    return format(
+                      t({
+                        comment:
+                          'index: the question’s place in a questionnaire (1-based); count: its questions',
+                      })`Question ${index} of ${count}`,
+                    );
+                  })()}
                 </span>
               )}
             </Show>
@@ -335,13 +377,16 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
             >
               <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01" />
             </svg>
-            <span class="min-w-0 break-words">{danger()}</span>
+            <span class="min-w-0 break-words" dir="auto">
+              {danger()}
+            </span>
           </p>
         </Show>
 
         <Show when={props.detail}>
           <p
             class="mb-2 whitespace-pre-wrap break-words text-xs text-secondary"
+            dir="auto"
             data-testid="agent-question-detail"
           >
             {props.detail}
@@ -373,7 +418,9 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           }
           data-testid="agent-question-prompt"
         >
-          <p class="text-sm text-primary whitespace-pre-wrap break-words">{promptText(props)}</p>
+          <p class="text-sm text-primary whitespace-pre-wrap break-words" dir="auto">
+            {promptText(props)}
+          </p>
         </div>
 
         {/* Read-only options: the chosen one checked and marked, the others muted. */}
@@ -419,7 +466,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                   <Show when={chosen(option)}>
                     <span class="sr-only"> — </span>
                     <span class="flex-none rounded bg-status-success-bg px-1.5 text-[11px] font-medium leading-4 text-status-success-text">
-                      Chosen
+                      {format(t({ ctx: 'answer option' })`Chosen`)}
                     </span>
                   </Show>
                 </li>
@@ -431,7 +478,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
         {/* Resolved: one quiet line (the answer, or that none is awaited any more). */}
         <Show when={props.answered}>
           <p class="text-xs text-secondary" data-testid="agent-question-answered">
-            {answerSummary() ?? 'No longer waiting for an answer.'}
+            {answerSummary() ?? format(t`No longer waiting for an answer.`)}
           </p>
         </Show>
 
@@ -446,29 +493,31 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                   return (
                     <button
                       type="button"
-                      class={`focus-ring rounded-lg border px-3 py-1.5 text-left text-sm transition-colors duration-base ${
+                      class={`focus-ring rounded-lg border px-3 py-1.5 text-start text-sm transition-colors duration-base ${
                         approves()
                           ? 'border-bdr bg-surface-hover text-primary hover:border-question-edge'
                           : 'border-bdr bg-surface-hover text-secondary hover:border-question-border hover:text-primary'
                       }`}
                       disabled={submitting() || armed() !== undefined}
-                      title={option.key ? `In the terminal: ${option.key}` : undefined}
+                      title={option.key ? terminalKeyTitle(option.key) : undefined}
                       onClick={() => choose(option)}
                       data-testid="agent-question-decision"
                       data-option-key={optionKey(option)}
                       data-approves={approves() ? '' : undefined}
                     >
-                      <span data-testid="agent-question-option-label">{option.label}</span>
+                      <span dir="auto" data-testid="agent-question-option-label">
+                        {option.label}
+                      </span>
                       <Show when={option.key}>
                         <kbd
-                          class="ml-2 rounded border border-bdr px-1 font-mono text-[11px] text-secondary"
+                          class="ms-2 rounded border border-bdr px-1 font-mono text-[11px] text-secondary"
                           aria-hidden="true"
                         >
                           {option.key}
                         </kbd>
                       </Show>
                       <Show when={option.description}>
-                        <span class="mt-0.5 block text-xs text-secondary">
+                        <span class="mt-0.5 block text-xs text-secondary" dir="auto">
                           {option.description}
                         </span>
                       </Show>
@@ -510,7 +559,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       role="radio"
                       aria-checked={single() === key}
                       class={`
-                        focus-ring w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
+                        focus-ring w-full text-start px-3 py-2 rounded-lg text-sm border transition-all duration-base
                         cursor-pointer
                         ${
                           single() === key
@@ -542,6 +591,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                 {text => (
                   <pre
                     class="overflow-x-auto rounded-lg border border-bdr bg-surface-hover px-3 py-2 font-mono text-xs text-primary"
+                    dir="ltr"
                     data-testid="agent-question-preview"
                   >
                     {text()}
@@ -575,7 +625,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                       role="checkbox"
                       aria-checked={multi().has(key)}
                       class={`
-                        focus-ring w-full text-left px-3 py-2 rounded-lg text-sm border transition-all duration-base
+                        focus-ring w-full text-start px-3 py-2 rounded-lg text-sm border transition-all duration-base
                         cursor-pointer
                         ${
                           multi().has(key)
@@ -626,7 +676,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
               <ComposerTextarea
                 aria-labelledby={promptId}
                 class="block w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none font-sans"
-                placeholder="Type your answer..."
+                placeholder={answerPlaceholder()}
                 value={text()}
                 onInput={e => setText(e.currentTarget.value)}
                 data-testid="agent-question-text-input"
@@ -650,7 +700,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                 onClick={() => submit({ confirm: true })}
                 data-testid="agent-question-approve"
               >
-                Approve
+                {approvalActionLabel('approve')}
               </button>
               <button
                 type="button"
@@ -658,7 +708,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
                 onClick={() => submit({ confirm: false })}
                 data-testid="agent-question-reject"
               >
-                Reject
+                {rejectLabel()}
               </button>
             </div>
           </Show>
@@ -666,7 +716,9 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 
         {/* Guard against unused warning for isChoice in some build modes */}
         <Show when={isChoice() && options().length === 0}>
-          <p class="text-xs text-muted italic mt-2">No options were provided for this question.</p>
+          <p class="text-xs text-muted italic mt-2">
+            {format(t`No options were provided for this question.`)}
+          </p>
         </Show>
       </div>
     </ActivityCard>
@@ -681,18 +733,22 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 function OptionText(props: { option: SessionAgentQuestionOption }): JSX.Element {
   return (
     <span class="min-w-0">
-      <span data-testid="agent-question-option-label">{props.option.label}</span>
+      <span dir="auto" data-testid="agent-question-option-label">
+        {props.option.label}
+      </span>
       <Show when={props.option.key}>
         <kbd
-          class="ml-2 rounded border border-bdr px-1 font-mono text-[11px] text-secondary"
-          title={`In the terminal: ${props.option.key}`}
+          class="ms-2 rounded border border-bdr px-1 font-mono text-[11px] text-secondary"
+          title={terminalKeyTitle(props.option.key ?? '')}
           aria-hidden="true"
         >
           {props.option.key}
         </kbd>
       </Show>
       <Show when={props.option.description}>
-        <span class="mt-0.5 block text-xs text-secondary">{props.option.description}</span>
+        <span class="mt-0.5 block text-xs text-secondary" dir="auto">
+          {props.option.description}
+        </span>
       </Show>
     </span>
   );
@@ -707,9 +763,9 @@ function FreeTextField(props: {
   return (
     <Show when={props.when}>
       <ComposerTextarea
-        aria-label="Your answer"
+        aria-label={format(t`Your answer`)}
         class="block w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-question-edge focus-ring focus:outline-none font-sans"
-        placeholder="Type your answer..."
+        placeholder={answerPlaceholder()}
         value={props.value}
         onInput={e => props.onInput(e.currentTarget.value)}
         data-testid="agent-question-free-text"
@@ -735,11 +791,18 @@ function ApproveConfirm(props: {
     <div
       class="mb-3 rounded-lg border border-status-error/40 bg-status-error-bg px-3 py-2"
       role="group"
-      aria-label="Approve the dangerous command"
+      aria-label={format(t`Approve the dangerous command`)}
       data-testid="agent-question-approve-confirm"
     >
       <p class="mb-2 text-sm text-status-error-text">
-        Answering “{props.option.label}” lets the agent run this command:
+        {(() => {
+          const answer = props.option.label;
+          return format(
+            t({
+              comment: 'answer: the approving option of a safety prompt, in the agent’s own words',
+            })`Answering “${answer}” lets the agent run this command:`,
+          );
+        })()}
       </p>
       <Show when={props.command}>
         {cmd => (
@@ -755,14 +818,22 @@ function ApproveConfirm(props: {
           class="focus-ring rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary transition-colors duration-base hover:border-question-edge"
           onClick={() => props.onCancel()}
         >
-          Keep it stopped
+          {format(t`Keep it stopped`)}
         </button>
         <button
           type="button"
           class="focus-ring rounded-lg border border-status-error/40 bg-transparent px-3 py-1.5 text-sm font-medium text-status-error-text transition-colors duration-base hover:bg-status-error/15"
           onClick={() => props.onApprove()}
         >
-          {props.option.label}, run it
+          {(() => {
+            const answer = props.option.label;
+            return format(
+              t({
+                comment:
+                  'answer: the approving option of a safety prompt, in the agent’s own words',
+              })`${answer}, run it`,
+            );
+          })()}
         </button>
       </div>
     </div>
@@ -789,7 +860,7 @@ function SubmitButton(props: {
       onClick={props.onClick}
       data-testid={props.testid}
     >
-      Submit Answer
+      {format(t`Submit Answer`)}
     </button>
   );
 }

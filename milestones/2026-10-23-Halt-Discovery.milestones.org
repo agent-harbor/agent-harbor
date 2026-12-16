@@ -860,3 +860,17 @@
       Codex waits for response headers without one; there the budget stands
       and an HTTP red/green has nothing to fail.
     - Every test proven by a falsifying mutation of the code it guards.
+
+** LEGACY-M4: Agent Anti Halting legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Agent-Anti-Halting.md][Agent Anti Halting historical record]].
+
+*** Deliverables
+    - [ ] Retain unanswered platform blocked-on-what diagnostics and cross-platform/third-party-agent acceptance from the legacy platform milestones and verification checklist. H3–H7 govern overlapping silent-session classification, macOS investigation and auto-resume, while the Agent Session Supervision plan governs shared supervision.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

@@ -16,6 +16,7 @@
 import { Show, type JSX } from 'solid-js';
 import type { LlmTrafficAvailability } from '@agent-harbor/rest-client';
 import type { Verbosity } from '@agent-harbor/webui-shared/lib/activity-presentation';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import type { SessionViewKind } from '../../viewmodel/reframed-question-vm';
@@ -79,11 +80,16 @@ export function SessionViewSwitch(props: SessionViewSwitchProps): JSX.Element {
               role="tab"
               aria-selected={props.view === 'activity'}
               data-testid={`${props.testIdPrefix}-tab-activity`}
-              title="GUI: the conversation and the agent's activity, rendered"
+              title={format(t`GUI: the conversation and the agent's activity, rendered`)}
               onClick={() => props.onView('activity')}
-              class="self-stretch py-0.5 pl-1 pr-2.5"
+              class="self-stretch py-0.5 ps-1 pe-2.5"
             >
-              GUI
+              {format(
+                t({
+                  comment:
+                    "The view switch's tab of the rendered conversation; an abbreviation usually kept as is",
+                })`GUI`,
+              )}
             </button>
           </span>
           <button
@@ -91,11 +97,16 @@ export function SessionViewSwitch(props: SessionViewSwitchProps): JSX.Element {
             role="tab"
             aria-selected={props.view === 'terminal'}
             data-testid={`${props.testIdPrefix}-tab-terminal`}
-            title="TUI: the agent's own terminal interface"
+            title={format(t`TUI: the agent's own terminal interface`)}
             onClick={() => props.onView('terminal')}
             class={TAB_CLASS}
           >
-            TUI
+            {format(
+              t({
+                comment:
+                  "The view switch's tab of the agent's terminal; an abbreviation usually kept as is",
+              })`TUI`,
+            )}
           </button>
           <Show when={props.sessionId} keyed>
             {sessionId => (

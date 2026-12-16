@@ -56,6 +56,7 @@ pub mod budget_release;
 pub mod cache_warmth;
 pub mod call_records;
 pub(crate) mod campaign_telemetry;
+pub mod captcha_ledger;
 pub mod changes_source;
 pub mod channel_inbound;
 pub mod chat_install_state;
@@ -306,7 +307,10 @@ pub mod vcs_activity_consumer;
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+/// Voice endpoint pairing and the endpoint registry (VA-I1).
+pub mod voice_endpoints;
 pub mod voice_engine;
+pub mod voice_inbox_mode;
 pub mod voice_notes;
 pub mod voice_rings;
 pub mod voice_surfaces;

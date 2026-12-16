@@ -3,7 +3,15 @@
   "namespaces": {
     "task-details": [
       "webui/app/src/components/task-details",
-      "webui/app/src/pages/task-details"
+      "webui/app/src/pages/task-details",
+      "webui/app/src/viewmodel/agent-display-name",
+      "webui/app/src/viewmodel/center-view-vm",
+      "webui/app/src/viewmodel/fork-title",
+      "webui/app/src/viewmodel/priority-light-vm",
+      "webui/app/src/viewmodel/reframed-question-vm",
+      "webui/app/src/viewmodel/task-details-route-breadcrumbs-vm",
+      "webui/app/src/viewmodel/task-details-task-scope-vm",
+      "webui/app/src/viewmodel/warm-item-cache-vm"
     ],
     "task-feed": [
       "webui/app/src/components/task-feed",
@@ -14,13 +22,20 @@
       "webui/app/src/components/common",
       "webui/app/src/pages/home",
       "webui/app/src/routes/(app)",
-      "webui/app/src/routes/(app).tsx"
+      "webui/app/src/routes/(app).tsx",
+      "webui/app/src/viewmodel/org-chart-vm",
+      "webui/app/src/viewmodel/workspace-index-vm",
+      "webui/app/src/viewmodel/workspace-template-picker-vm"
     ],
     "portal": [
       "webui/app/src/components/portal",
       "webui/app/src/pages/portal",
       "webui/app/src/routes/portal",
-      "webui/app/src/routes/portal.tsx"
+      "webui/app/src/routes/portal.tsx",
+      "webui/app/src/viewmodel/configure-credentials-vm",
+      "webui/app/src/viewmodel/connector-credential-health-vm",
+      "webui/app/src/viewmodel/department-connectors-vm",
+      "webui/app/src/viewmodel/onboarding-vm"
     ],
     "admin": [
       "webui/app/src/components/admin",
@@ -40,7 +55,12 @@
       "webui/app/src/components/llm-traffic",
       "webui/app/src/pages/llm-traffic",
       "webui/app/src/components/platform",
-      "webui/app/src/lib/voice"
+      "webui/app/src/lib/voice",
+      "webui/app/src/viewmodel/llm-traffic-cache",
+      "webui/app/src/viewmodel/llm-traffic-page-vm",
+      "webui/app/src/viewmodel/llm-traffic-table",
+      "webui/app/src/viewmodel/llm-traffic-turn",
+      "webui/app/src/viewmodel/llm-traffic-vm"
     ],
     "shared": [
       "webui/shared/src"
@@ -57,6 +77,6 @@
     "webui/app/src/architecture",
     "webui/app/src/assets",
     "webui/app/src/styles",
-    "webui/app/src/viewmodel"
+    "webui/shared/src/l10n"
   ]
 }

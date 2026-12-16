@@ -35,6 +35,30 @@ export function resolveTaskScopedRouteId(input: TaskDetailsTaskScopeInput): stri
   return sessions.length > 0 ? input.routeId : undefined;
 }
 
+export interface SessionlessTaskInput {
+  routeId: string | undefined;
+  taskSessions: TaskSessionsResponse | null | undefined;
+  taskSessionsLoading: boolean;
+  /** `GET /sessions/{routeId}`: the session, `null` once it failed, `undefined` before. */
+  standaloneSession: unknown;
+  standaloneSessionLoading: boolean;
+}
+
+/**
+ * Whether the route names a task that has no session yet, such as one whose
+ * only content is a human-response wait's feedback request (TDP-AREQ22, "A
+ * request with no session"; ah-manager-questions q6). The server answers `GET
+ * /tasks/{id}/sessions` with no sessions both for such a task and for a
+ * standalone session's id; only the session read tells them apart: a
+ * standalone session resolves, a task with no session does not. False while
+ * either read is still in flight.
+ */
+export function isSessionlessTask(input: SessionlessTaskInput): boolean {
+  if (!input.routeId || input.taskSessionsLoading || input.standaloneSessionLoading) return false;
+  if (!input.taskSessions || input.taskSessions.sessions.length > 0) return false;
+  return input.standaloneSession === null;
+}
+
 /**
  * Returns true while the `/tasks/:id` page is still deciding whether the route
  * id names a logical task or a standalone session. A missing task-session DAG

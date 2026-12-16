@@ -17,6 +17,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, type Msg, t } from '@agent-harbor/webui-shared/l10n';
+
 import { ThemeList } from '../common/ThemeList';
 
 export interface OnboardingThemeStepProps {
@@ -31,12 +33,12 @@ export interface OnboardingThemeStepProps {
   headingLevel?: 1 | 2;
 }
 
-export const ONBOARDING_THEME_HEADING = 'Choose a theme';
+export const ONBOARDING_THEME_HEADING: Msg = t`Choose a theme`;
 
 export function OnboardingThemeStep(props: OnboardingThemeStepProps) {
   const heading = (
     <span id="onboarding-theme-heading" class="text-xl font-semibold text-heading">
-      {ONBOARDING_THEME_HEADING}
+      {format(ONBOARDING_THEME_HEADING)}
     </span>
   );
   return (
@@ -48,10 +50,10 @@ export function OnboardingThemeStep(props: OnboardingThemeStepProps) {
       <div class="flex flex-col gap-1">
         {props.headingLevel === 1 ? <h1 class="m-0">{heading}</h1> : <h2 class="m-0">{heading}</h2>}
         <p class="m-0 text-sm text-secondary" data-testid="onboarding-theme-description">
-          Pick how Agent Harbor looks.{' '}
+          {format(t`Pick how Agent Harbor looks.`)}{' '}
           {props.accountLinked
-            ? "We'll use it everywhere you sign in to Agent Harbor."
-            : 'Saved on this computer.'}
+            ? format(t`We'll use it everywhere you sign in to Agent Harbor.`)
+            : format(t`Saved on this computer.`)}
         </p>
       </div>
       <ThemeList
@@ -60,7 +62,9 @@ export function OnboardingThemeStep(props: OnboardingThemeStepProps) {
         aria-labelledby="onboarding-theme-heading"
         data-testid="onboarding-theme-list"
       />
-      <p class="m-0 text-xs text-muted">You can change it any time from the menu or in Settings.</p>
+      <p class="m-0 text-xs text-muted">
+        {format(t`You can change it any time from the menu or in Settings.`)}
+      </p>
       <Show when={props.actions}>
         <div class="onboarding-theme-actions flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           {props.actions}

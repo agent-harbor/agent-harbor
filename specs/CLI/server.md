@@ -2583,7 +2583,7 @@ The `ah sandbox` command provides a seamless workflow for launching a process (e
 **Integration Points:**
 
 - **FS Snapshots**: Leverages the `ah-fs-snapshots-daemon` for sudo-less privileged operations
-- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md)
+- **Sandbox Core**: Uses Linux sandboxing implementation from [Local-Sandboxing-on-Linux.status.md](../../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md)
 - **TUI Dashboard**: Provides the interactive interface described in [TUI-PRD.md](../TUI-PRD.md)
 - **Security Model**: Maximum isolation by default with explicit opt-in for additional capabilities
 
@@ -2628,7 +2628,7 @@ See also: Local-Sandboxing-on-Linux.md for detailed semantics.
 > **Status: provisional / unverified.** This command exists in the
 > spec only. The injection mechanisms it relies on (`ptrace`
 > syscall interpose, `LD_PRELOAD` re-exec, PATH-wrap shim) and the
-> per-provider permission posture (Codex Cloud / Jules / GitHub
+> per-provider permission posture (Codex Cloud / Antigravity / GitHub
 > Coding Agent / Claude.ai Code / Cursor) have not been validated
 > end-to-end against any real provider sandbox. Operators MUST
 > NOT depend on it for production observability of managed-agent
@@ -2656,7 +2656,7 @@ DESCRIPTION
   lives in the attached parent, not in this CLI.
 
   Intended ONLY for invocation by agent processes running inside
-  a managed-agent sandbox (Class 3 executor; Codex Cloud / Jules
+  a managed-agent sandbox (Class 3 executor; Codex Cloud / Antigravity
   / GitHub Coding Agent / Claude.ai Code / Cursor hosted agents).
   Humans operating the CLI directly should not invoke this — for
   observing agent runs the user controls themselves, use

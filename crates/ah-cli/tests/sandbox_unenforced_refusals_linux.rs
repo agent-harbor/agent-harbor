@@ -9,9 +9,8 @@
 //!
 //! Each case runs the real `ah` binary, `ah sandbox` or `ah agent start`,
 //! with one setting at a value its launch path was measured not to enforce
-//! (from inside the sandbox, against an unconfined control): `containers =
-//! false` (nested user namespaces are still created), `vms = false` (no
-//! launcher reads it), `debug = false` (ptrace is not denied), a
+//! (from inside the sandbox, against an unconfined control): `vms = false`
+//! (no launcher reads it), `debug = false` (ptrace is not denied), a
 //! `mmap-exec` policy other than `allow` or an allowlist (no launcher reads
 //! them). The setting comes from a flag, from an `AH_SANDBOX_*` variable or
 //! from the user configuration. Each must exit `2` with
@@ -22,12 +21,16 @@
 //! Controls: the same launch with no setting runs the command (the marker
 //! appears), so an absent marker is the refusal, not a command that could
 //! never run; and the values the path enforces are admitted and run:
-//! `--tmpfs-size` on both paths, `--allow-kvm yes`, and `--no-escape`, whose
-//! refusal waits on the REST `local-sandbox` substrate's specification.
-//! `ah_sandbox_enforces_tmpfs_size` and `ah_agent_start_enforces_tmpfs_size`
-//! observe the value admitted because it is enforced: each path's private
-//! `/tmp` refuses a write beyond `--tmpfs-size` that it takes at the default
-//! size, and the host takes.
+//! `--tmpfs-size` and `--allow-containers no` on both paths, `--allow-kvm
+//! yes`, and `--no-escape`, whose refusal waits on the REST `local-sandbox`
+//! substrate's specification. `ah_sandbox_enforces_tmpfs_size` and
+//! `ah_agent_start_enforces_tmpfs_size` observe a value admitted because it
+//! is enforced: each path's private `/tmp` refuses a write beyond
+//! `--tmpfs-size` that it takes at the default size, and the host takes.
+//! `containers_false_denies_user_namespaces_on_both_paths` observes the
+//! other: under `containers = false` neither path's sandbox lets the
+//! workload create a user namespace, which it creates under `containers =
+//! true` and on the host.
 //!
 //! **Mocks, and why.** `ah agent start` launches a stand-in `claude`
 //! (`AH_CLAUDE_BINARY`, a shell script) whose only act is to create the
@@ -311,11 +314,6 @@ fn expect_launched(h: &mut Harness, label: &str, path: Launcher, source: Source<
 
 /// The unenforced values both launch paths refuse, by flag.
 const REFUSED_ON_BOTH: &[(&str, &[&str], &str)] = &[
-    (
-        "containers-no",
-        &["--allow-containers", "no"],
-        "nesting.containers",
-    ),
     ("vms-no", &["--allow-vms", "no"], "nesting.vms"),
     ("debug-no", &["--debug", "no"], "process.debug"),
     (
@@ -367,19 +365,50 @@ fn ah_sandbox_refuses_each_unenforced_value_before_launching() {
     );
     expect_refused(
         &mut h,
+        "sandbox-config-vms",
+        Launcher::Sandbox,
+        Source::Config("[sandbox]\nvm = false\n"),
+        "nesting.vms",
+    );
+    // What `ah sandbox` enforces (or still admits) runs; that it enforces
+    // `--tmpfs-size` is `ah_sandbox_enforces_tmpfs_size`, and that it
+    // enforces `containers = false` (from a flag or the configuration) is
+    // `containers_false_denies_user_namespaces_on_both_paths`.
+    expect_launched(
+        &mut h,
         "sandbox-config-containers",
         Launcher::Sandbox,
         Source::Config("[sandbox]\ncontainers = false\n"),
-        "nesting.containers",
     );
-    // What `ah sandbox` enforces (or still admits) runs; that it enforces
-    // `--tmpfs-size` is `ah_sandbox_enforces_tmpfs_size`.
     for (label, flags) in [
         ("sandbox-tmpfs", &["--tmpfs-size", "8M"][..]),
+        ("sandbox-containers-no", &["--allow-containers", "no"][..]),
         ("sandbox-kvm-yes", &["--allow-kvm", "yes"][..]),
         ("sandbox-no-escape", &["--no-escape"][..]),
     ] {
         expect_launched(&mut h, label, Launcher::Sandbox, Source::Flags(flags));
+    }
+    // A nested sandbox starts by creating a user namespace, which
+    // `containers = false` denies: `--allow-nested-sandbox yes` with it is
+    // refused before launch (exit 2, `sandbox_keys_conflict`), while
+    // `--allow-containers no` alone runs (above).
+    let (out, launched) = launch(
+        &mut h,
+        "sandbox-nested-containers-no",
+        Launcher::Sandbox,
+        Source::Flags(&["--allow-containers", "no", "--allow-nested-sandbox", "yes"]),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if launched
+        || out.status.code() != Some(2)
+        || !stderr.contains("sandbox_keys_conflict")
+        || !stderr.contains("`allow-nested-sandbox`")
+    {
+        h.fail(format!(
+            "--allow-nested-sandbox yes with --allow-containers no: exit {:?}, marker \
+             {launched}; it must be refused with exit 2 naming the flag: {stderr}",
+            out.status
+        ));
     }
 }
 
@@ -402,8 +431,15 @@ fn ah_agent_start_refuses_each_unenforced_value_before_launching() {
         );
     }
     // `ah agent start` sizes its private /tmp from `tmpfs-size`
-    // (`ah_agent_start_enforces_tmpfs_size`): admitted, from a flag or the
-    // configuration.
+    // (`ah_agent_start_enforces_tmpfs_size`) and denies namespace creation
+    // under `containers = false`
+    // (`containers_false_denies_user_namespaces_on_both_paths`): admitted.
+    expect_launched(
+        &mut h,
+        "agent-containers-no",
+        Launcher::AgentStart,
+        Source::Flags(&["--allow-containers", "no"]),
+    );
     expect_launched(
         &mut h,
         "agent-tmpfs",
@@ -641,9 +677,8 @@ fn fuse_probe(out: &Path) -> String {
 /// `/dev/fuse` is not the hidden bind's `1:3`, and `ah sandbox` with the
 /// default sees the host's device too; inside the agent's sandbox the
 /// always-hidden `/dev/mem` reads `1:3`, so the probe tells a hidden device
-/// apart. `containers = false` is still refused (it does not stop user
-/// namespaces), so no admitted launch hides `/dev/fuse` for a control of
-/// its own. A host without `/dev/fuse` records a skip.
+/// apart, and under `--allow-containers no` the agent's `/dev/fuse` is that
+/// hidden bind. A host without `/dev/fuse` records a skip.
 #[test]
 fn ah_agent_start_exposes_dev_fuse_with_containers() {
     const TEST: &str = "ah_agent_start_exposes_dev_fuse_with_containers";
@@ -729,10 +764,200 @@ fn ah_agent_start_exposes_dev_fuse_with_containers() {
         }
         agent_mem = mem;
     }
+    let (hidden, _) = observe(
+        &mut h,
+        "fuse-agent-no",
+        Some(Launcher::AgentStart),
+        &["--allow-containers", "no"],
+    );
+    if !hidden.starts_with("1:3,") {
+        h.fail(format!(
+            "--allow-containers no: the agent's /dev/fuse is {hidden}, not the hidden bind's \
+             1:3 (negative control)"
+        ));
+    }
     if host_mem != "absent" && (host_mem == "1:3" || agent_mem != "1:3") {
         h.fail(format!(
             "control: /dev/mem is {host_mem} on the host and {agent_mem} in the agent's \
              sandbox; it must read the hidden bind's 1:3 only inside (vacuity)"
         ));
+    }
+}
+
+/// The user-namespace probe's Python half: a raw `clone(CLONE_NEWUSER)`
+/// (the call glibc's `clone3` fallback makes) and a raw
+/// `unshare(CLONE_NEWUSER)`, each reported as `ok` or its errno, and
+/// `ptrace(PTRACE_TRACEME)` in a forked child, which `containers` does not
+/// govern (`debug = true`, the default, allows it). Written as
+/// `clone_newuser=`, `unshare_newuser=` and `ptrace_traceme=` lines.
+const USERNS_PY: &str = r#"
+import ctypes, os, sys
+CLONE_NEWUSER = 0x10000000
+SIGCHLD = 17
+PTRACE_TRACEME = 0
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+out = open(sys.argv[1], "a")
+def errno_of(ret):
+    return "ok" if ret >= 0 else "errno%d" % ctypes.get_errno()
+nr_clone, nr_ptrace = {"x86_64": (56, 101), "aarch64": (220, 117)}[os.uname().machine]
+zero = ctypes.c_ulong(0)
+ret = libc.syscall(ctypes.c_long(nr_clone), ctypes.c_ulong(CLONE_NEWUSER | SIGCHLD),
+                   zero, zero, zero, zero)
+if ret == 0:
+    os._exit(0)
+if ret > 0:
+    os.waitpid(ret, 0)
+out.write("clone_newuser=%s\n" % errno_of(ret))
+out.flush()
+pid = os.fork()
+if pid == 0:
+    ret = libc.syscall(ctypes.c_long(nr_ptrace), ctypes.c_long(PTRACE_TRACEME), zero, zero, zero)
+    os._exit(0 if ret == 0 else 100 + ctypes.get_errno())
+_, status = os.waitpid(pid, 0)
+code = os.waitstatus_to_exitcode(status)
+out.write("ptrace_traceme=%s\n" % ("ok" if code == 0 else "errno%d" % (code - 100)))
+out.write("unshare_newuser=%s\n" % errno_of(libc.unshare(CLONE_NEWUSER)))
+out.write("done=1\n")
+"#;
+
+/// The user-namespace probe, as a shell script run with the probe's output
+/// file: whether `unshare -U true` creates a user namespace (`userns=`),
+/// then [`USERNS_PY`]. Every tool is named by its absolute path.
+fn userns_probe(py: &Path, out: &Path) -> String {
+    let (unshare, python) = (tool("unshare"), tool("python3"));
+    format!(
+        "if {unshare} -U true 2>/dev/null; then echo userns=ok; else echo userns=denied; fi > {out}\n\
+         {python} {py} {out}",
+        py = py.display(),
+        out = out.display()
+    )
+}
+
+/// `containers = false` denies the workload a user namespace on both Linux
+/// `local` launch paths: inside `ah sandbox --allow-containers no` and
+/// inside the agent's sandbox under `ah agent start --allow-containers no`
+/// (and under a configured `containers = false`), `unshare -U true` fails,
+/// and so do a raw `clone(CLONE_NEWUSER)` and `unshare(CLONE_NEWUSER)`, with
+/// `EPERM`. `ptrace(PTRACE_TRACEME)` still succeeds there: only namespace
+/// creation is denied, not what `debug` governs. Controls: all of them
+/// succeed on the host and inside the same kind of sandbox under
+/// `--allow-containers yes`, so a denial is the setting's. A host that
+/// cannot create an unprivileged user namespace records a skip.
+#[test]
+fn containers_false_denies_user_namespaces_on_both_paths() {
+    const TEST: &str = "containers_false_denies_user_namespaces_on_both_paths";
+    let mut h = Harness::new(TEST);
+    let py = h.scratch.path().join("userns_probe.py");
+    std::fs::write(&py, USERNS_PY).expect("probe script");
+    let observe = |h: &mut Harness, label: &str, launcher: Option<Launcher>, flags: &[&str]| {
+        let ws = h.workspace(label);
+        let out_file = ws.join("userns.out");
+        let probe = userns_probe(&py, &out_file);
+        let out = match launcher {
+            Some(Launcher::AgentStart) => agent_start(h, &ws, label, flags, &probe)
+                .reliable_output()
+                .expect("ah agent start"),
+            Some(Launcher::Sandbox) => h
+                .ah(&ws)
+                .arg("sandbox")
+                .args(flags)
+                .args(["--fs-snapshots", "disable", "--", "/bin/sh", "-c"])
+                .arg(&probe)
+                .reliable_output()
+                .expect("ah sandbox"),
+            None => Command::new("/bin/sh")
+                .args(["-c", &probe])
+                .current_dir(&ws)
+                .reliable_output()
+                .expect("host control"),
+        };
+        h.record(label, &out);
+        h.user_config(None);
+        let text = std::fs::read_to_string(&out_file).unwrap_or_default();
+        h.note(format!("{label}: {text}"));
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+                .map(str::to_string)
+        };
+        match (
+            field("userns"),
+            field("clone_newuser"),
+            field("unshare_newuser"),
+            field("ptrace_traceme"),
+            field("done"),
+        ) {
+            (Some(userns), Some(clone), Some(unshare), Some(ptrace), Some(_)) => {
+                [userns, clone, unshare, ptrace]
+            }
+            _ => h.fail(format!(
+                "{label}: the user-namespace probe did not run ({}): {text:?}",
+                out_file.display()
+            )),
+        }
+    };
+    const ALLOWED: [&str; 4] = ["ok", "ok", "ok", "ok"];
+    const DENIED: [&str; 4] = ["denied", "errno1", "errno1", "ok"];
+    let host = observe(&mut h, "userns-host", None, &[]);
+    if host[0] != "ok" {
+        let reason = "the host cannot create an unprivileged user namespace";
+        ci_skip_tracker::record_skipped_test(TEST, reason);
+        #[allow(clippy::disallowed_methods)] // test-only skip diagnostic
+        {
+            eprintln!("SKIPPED {TEST}: {reason}");
+        }
+        return;
+    }
+    if host != ALLOWED {
+        h.fail(format!(
+            "control: on the host the probe saw {host:?}, not {ALLOWED:?} (vacuity)"
+        ));
+    }
+    for (label, launcher, flags, config, expected) in [
+        (
+            "userns-sandbox-yes",
+            Launcher::Sandbox,
+            &["--allow-containers", "yes"][..],
+            None,
+            ALLOWED,
+        ),
+        (
+            "userns-sandbox-no",
+            Launcher::Sandbox,
+            &["--allow-containers", "no"][..],
+            None,
+            DENIED,
+        ),
+        (
+            "userns-agent-yes",
+            Launcher::AgentStart,
+            &["--allow-containers", "yes"][..],
+            None,
+            ALLOWED,
+        ),
+        (
+            "userns-agent-no",
+            Launcher::AgentStart,
+            &["--allow-containers", "no"][..],
+            None,
+            DENIED,
+        ),
+        (
+            "userns-agent-config-no",
+            Launcher::AgentStart,
+            &[][..],
+            Some("[sandbox]\ncontainers = false\n"),
+            DENIED,
+        ),
+    ] {
+        h.user_config(config);
+        let seen = observe(&mut h, label, Some(launcher), flags);
+        if seen != expected {
+            h.fail(format!(
+                "{label}: [unshare -U, clone(CLONE_NEWUSER), unshare(CLONE_NEWUSER), \
+                 ptrace(PTRACE_TRACEME)] gave {seen:?}, not {expected:?}"
+            ));
+        }
     }
 }

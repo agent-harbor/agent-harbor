@@ -32,6 +32,64 @@ import type {
   CredentialKind,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
+// =============================================================================
+// Shared words (also used by channels-vm.ts)
+// =============================================================================
+
+/** `Never`: a time that has not happened (last used, last refreshed). */
+export function neverLabel(): string {
+  return format(t({ ctx: 'last used or refreshed' })`Never`);
+}
+
+/** `5m ago`: whole minutes in the past, abbreviated. */
+export function minutesAgoLabel(count: number): string {
+  // Strings in these helpers, so any count reads as `String(n)` did (no grouping).
+  const minutes = String(count);
+  return format(
+    t({ comment: 'minutes: whole minutes in the past (abbreviated "m")' })`${minutes}m ago`,
+  );
+}
+
+/** `5h ago`: whole hours in the past, abbreviated. */
+export function hoursAgoLabel(count: number): string {
+  const hours = String(count);
+  return format(t({ comment: 'hours: whole hours in the past (abbreviated "h")' })`${hours}h ago`);
+}
+
+/** `5d ago`: whole days in the past, abbreviated. */
+export function daysAgoLabel(count: number): string {
+  // A string, so a long-ago day count reads `1234d` rather than `1,234d`.
+  const days = String(count);
+  return format(t({ comment: 'days: whole days in the past (abbreviated "d")' })`${days}d ago`);
+}
+
+/** `Expired`: a credential, or its expiry, that has passed. */
+function expiredLabel(): string {
+  return format(t({ ctx: 'credential' })`Expired`);
+}
+
+/** `Healthy`: a credential or lineage that needs nothing. */
+function healthyLabel(): string {
+  return format(t({ ctx: 'credential health' })`Healthy`);
+}
+
+/** `Needs attention`: a credential or lineage a person must recover. */
+function needsAttentionLabel(): string {
+  return format(t({ ctx: 'credential health' })`Needs attention`);
+}
+
+/** `Refresh now`: the recommended recovery action. */
+function refreshNowLabel(): string {
+  return format(t`Refresh now`);
+}
+
+/** `Just now`: a refresh less than a minute ago. */
+function justNowLabel(): string {
+  return format(t`Just now`);
+}
+
 // =============================================================================
 // Type Display Helpers
 // =============================================================================
@@ -62,11 +120,11 @@ export function getCredentialStatusColor(status: CredentialStatus): string {
 export function getCredentialStatusLabel(status: CredentialStatus): string {
   switch (status) {
     case 'active':
-      return 'Active';
+      return format(t({ ctx: 'credential status' })`Active`);
     case 'expired':
-      return 'Expired';
+      return expiredLabel();
     case 'invalid':
-      return 'Invalid';
+      return format(t({ ctx: 'credential status' })`Invalid`);
   }
 }
 
@@ -113,25 +171,34 @@ export function formatCredentialAge(createdAt: string, now?: Date): string {
   const diffDays = Math.floor(diffMs / 86400000);
 
   if (diffDays < 1) {
-    return 'Today';
+    return format(t`Today`);
   }
 
   if (diffDays < 7) {
-    return `${diffDays}d ago`;
+    return daysAgoLabel(diffDays);
   }
 
   const diffWeeks = Math.floor(diffDays / 7);
   if (diffDays < 30) {
-    return `${diffWeeks}w ago`;
+    return format(
+      t({ comment: 'diffWeeks: whole weeks in the past (abbreviated "w")' })`${diffWeeks}w ago`,
+    );
   }
 
   const diffMonths = Math.floor(diffDays / 30);
   if (diffDays < 365) {
-    return `${diffMonths}mo ago`;
+    return format(
+      t({
+        comment: 'diffMonths: whole months in the past (abbreviated "mo")',
+      })`${diffMonths}mo ago`,
+    );
   }
 
-  const diffYears = Math.floor(diffDays / 365);
-  return `${diffYears}y ago`;
+  // A string, so a far-past date reads `1234y` rather than `1,234y`.
+  const diffYears = String(Math.floor(diffDays / 365));
+  return format(
+    t({ comment: 'diffYears: whole years in the past (abbreviated "y")' })`${diffYears}y ago`,
+  );
 }
 
 // =============================================================================
@@ -201,13 +268,13 @@ export function urgencyRank(urgency: RefreshUrgency): number {
 export function formatUrgency(urgency: RefreshUrgency): UrgencyDisplay {
   switch (urgency) {
     case 'none':
-      return { label: 'Healthy', severity: 'ok' };
+      return { label: healthyLabel(), severity: 'ok' };
     case 'rotation-due':
-      return { label: 'Rotation due', severity: 'info' };
+      return { label: format(t`Rotation due`), severity: 'info' };
     case 'expiry-re-login':
-      return { label: 'Re-login soon', severity: 'warn' };
+      return { label: format(t`Re-login soon`), severity: 'warn' };
     case 'reactive-invalidation':
-      return { label: 'Needs attention', severity: 'critical' };
+      return { label: needsAttentionLabel(), severity: 'critical' };
   }
 }
 
@@ -229,11 +296,11 @@ export function worstUrgency(credential: CredentialHealthView): RefreshUrgency {
 export function healthLabel(health: string): string {
   switch (health) {
     case 'healthy':
-      return 'Healthy';
+      return healthyLabel();
     case 'recovering':
-      return 'Recovering';
+      return format(t({ ctx: 'credential health' })`Recovering`);
     case 'needs-attention':
-      return 'Needs attention';
+      return needsAttentionLabel();
     default:
       return health;
   }
@@ -243,19 +310,19 @@ export function healthLabel(health: string): string {
 export function credentialKindLabel(kind: CredentialKind): string {
   switch (kind) {
     case 'static-key':
-      return 'Static key';
+      return format(t`Static key`);
     case 'long-lived-issued-token':
-      return 'Long-lived token';
+      return format(t`Long-lived token`);
     case 'rotating-token':
-      return 'Rotating token';
+      return format(t`Rotating token`);
     case 'browser-session':
-      return 'Browser session';
+      return format(t`Browser session`);
   }
 }
 
 /** Display label for one executor lineage (a shared kind has no executor id). */
 export function executorLabel(entry: ExecutorHealthEntry): string {
-  return entry.executor ?? 'Shared (fleet-wide)';
+  return entry.executor ?? format(t`Shared (fleet-wide)`);
 }
 
 /**
@@ -272,17 +339,27 @@ export function formatExpiry(expiresAt?: string, now?: Date): string {
   const current = now ?? new Date();
   const diffMs = expiry.getTime() - current.getTime();
 
-  if (diffMs <= 0) return 'Expired';
+  if (diffMs <= 0) return expiredLabel();
 
   const minutes = Math.floor(diffMs / 60000);
-  if (minutes < 1) return '<1m';
-  if (minutes < 60) return `in ${minutes}m`;
+  if (minutes < 1)
+    return format(t({ comment: 'Less than one minute left (abbreviated "m")' })`<1m`);
+  if (minutes < 60) {
+    return format(
+      t({ comment: 'minutes: whole minutes until expiry (abbreviated "m")' })`in ${minutes}m`,
+    );
+  }
 
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `in ${hours}h`;
+  if (hours < 24) {
+    return format(
+      t({ comment: 'hours: whole hours until expiry (abbreviated "h")' })`in ${hours}h`,
+    );
+  }
 
-  const days = Math.floor(hours / 24);
-  return `in ${days}d`;
+  // A string, so a far expiry reads `1234d` rather than `1,234d`.
+  const days = String(Math.floor(hours / 24));
+  return format(t({ comment: 'days: whole days until expiry (abbreviated "d")' })`in ${days}d`);
 }
 
 /**
@@ -314,21 +391,20 @@ export function expirySeverity(expiresAt?: string, now?: Date): UrgencySeverity 
  * AH has never re-minted this lineage.
  */
 export function formatLastRefresh(lastRefresh?: string, now?: Date): string {
-  if (!lastRefresh) return 'Never';
+  if (!lastRefresh) return neverLabel();
   const refreshed = new Date(lastRefresh);
   const current = now ?? new Date();
   const diffMs = current.getTime() - refreshed.getTime();
 
-  if (diffMs < 0) return 'Just now';
+  if (diffMs < 0) return justNowLabel();
   const minutes = Math.floor(diffMs / 60000);
-  if (minutes < 1) return 'Just now';
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1) return justNowLabel();
+  if (minutes < 60) return minutesAgoLabel(minutes);
 
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
+  if (hours < 24) return hoursAgoLabel(hours);
 
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
+  return daysAgoLabel(Math.floor(hours / 24));
 }
 
 /**
@@ -373,26 +449,28 @@ export function recommendAction(credential: CredentialHealthView): RecommendedAc
     case 'reactive-invalidation':
       return {
         action: 'refresh',
-        label: 'Refresh now',
-        reason: 'A 401/403 was observed for this credential — re-run the login flow to recover.',
+        label: refreshNowLabel(),
+        reason: format(
+          t`A 401/403 was observed for this credential — re-run the login flow to recover.`,
+        ),
       };
     case 'expiry-re-login':
       return {
         action: 'refresh',
-        label: 'Refresh now',
-        reason: 'The identity session is at or near expiry — re-login ahead of it.',
+        label: refreshNowLabel(),
+        reason: format(t`The identity session is at or near expiry — re-login ahead of it.`),
       };
     case 'rotation-due':
       return {
         action: 'rotate',
-        label: 'Rotate',
-        reason: 'The static key is older than its rotation policy allows.',
+        label: format(t({ ctx: 'verb' })`Rotate`),
+        reason: format(t`The static key is older than its rotation policy allows.`),
       };
     case 'none':
       return {
         action: 'none',
-        label: 'Healthy',
-        reason: 'No AH-driven action is needed.',
+        label: healthyLabel(),
+        reason: format(t`No AH-driven action is needed.`),
       };
   }
 }
@@ -417,8 +495,9 @@ export function getResetRecommendation(credential: CredentialHealthView): ResetR
   if (reactive) {
     return {
       recommended: true,
-      reason:
-        'This credential hit a reactive fault; if the provider exposes a usage meter, a reset may clear it.',
+      reason: format(
+        t`This credential hit a reactive fault; if the provider exposes a usage meter, a reset may clear it.`,
+      ),
     };
   }
   return { recommended: false, reason: '' };
@@ -453,7 +532,13 @@ export interface CredentialRenderModel {
   recommendation: RecommendedAction;
   reset: ResetRecommendation;
   executors: Array<{
+    /** The executor's label, in the current locale ("Shared (fleet-wide)" for a shared kind). */
     executor: string;
+    /**
+     * The executor id as the server sent it, absent for a shared kind: what a
+     * caller passes back (a refresh), never the label, which is translated.
+     */
+    executorId?: string;
     urgency: UrgencyDisplay;
     health: string;
     healthLabel: string;
@@ -492,6 +577,9 @@ export function toCredentialRenderModel(credential: CredentialHealthView): Crede
         lastRefreshLabel: formatLastRefresh(entry.last_refresh),
         reactiveUnauthorized: entry.reactive_unauthorized,
       };
+      if (entry.executor != null) {
+        model.executorId = entry.executor;
+      }
       if (entry.mint_count !== undefined) {
         model.mintCount = entry.mint_count;
       }
@@ -513,11 +601,11 @@ export interface FactorRenderModel {
 export function factorKindLabel(kind: string): string {
   switch (kind.toLowerCase()) {
     case 'totp':
-      return 'Authenticator (TOTP)';
+      return format(t`Authenticator (TOTP)`);
     case 'passkey':
-      return 'Passkey';
+      return format(t`Passkey`);
     case 'email':
-      return 'Email code';
+      return format(t`Email code`);
     default:
       return kind;
   }
@@ -543,9 +631,9 @@ export function isSessionMigratable(session: CredentialBrowserSessionView): bool
 export function migratabilityLabel(migratability: string): string {
   switch (migratability) {
     case 'migratable':
-      return 'Migratable';
+      return format(t`Migratable`);
     case 'device-bound':
-      return 'Device-bound';
+      return format(t`Device-bound`);
     default:
       return migratability;
   }

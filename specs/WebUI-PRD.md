@@ -3814,7 +3814,9 @@ assistant's confidence with the turns it cites. A low confidence is shown first.
 - **Edit** opens the verdict's text; **Confirm** then relays the edited text.
 - **Discard** keeps the record and relays nothing.
 - A decision the user has delegated shows as "Recorded as decided", without
-  Confirm.
+  Confirm. ☐ With **Undo** for 10 s, before the Manager relays it
+  ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  _Approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
 confirm", and is listed under its call in the call history (WCALL-AREQ7).
@@ -3825,7 +3827,11 @@ Confirming it twice relays it once.
 **Inbox by voice** is a toggle in the header of the bell's dropdown and in the
 status bar beside the bell
 ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
-It is disabled when nothing waits. Turning it on is the answer: the microphone
+It is disabled when nothing waits, but only for turning the mode on: while the mode is on it stays
+enabled, so it can always end the mode, even after the last item is answered. While on, both
+toggles show as pressed (`aria-pressed="true"`), in the on style of the status bar's other
+toggles, labelled or titled "Inbox by voice: on", and the bell dropdown's toggle mirrors the
+status bar's (☐ proposed by ux-home, 2026-12-14). Turning it on is the answer: the microphone
 is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
 item's title
 ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
@@ -3917,7 +3923,11 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
-    sends the call to the one chosen.
+    sends the call to the one chosen. ✓ The list leaves out the surface carrying the call's audio,
+    shows each surface by its label, and says "No other screen is open" when it is empty. It is
+    read when **Show on…** opens. Online is as the hub reports it
+    ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+    _Approved 2026-12-12 by ZK (online surfaces)._
   - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
@@ -4645,7 +4655,7 @@ Standard ELO calculation tracks model performance across categories.
 
 ### Implementation Plan
 
-Planning and status tracking for this WebUI implementation live in [WebUI.status.md](../milestones/WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+Planning and status tracking for this WebUI implementation live in [WebUI E2E plan](../milestones/WebUI-E2E-Testing.plan.org). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
 
 ### Local Mode (--local)
 

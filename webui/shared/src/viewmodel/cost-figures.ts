@@ -9,6 +9,8 @@
  * cost chip.
  */
 
+import { format, t } from '../l10n';
+
 /** `count` with thousands separators (`68,000`). */
 export function formatTokenCount(count: number): string {
   return Math.max(0, Math.round(count))
@@ -29,20 +31,45 @@ export function formatMicroUsd(microUsd: number): string {
 
 /**
  * What the real figure is (WUI-AREQ1): subscription-equivalent dollars, the
- * name's tooltip wherever a real figure is shown.
+ * name's tooltip wherever a real figure is shown. The English source text:
+ * display code calls {@link realCostTooltip}, which formats it in the current
+ * locale; the constant stays for tests that compare against English.
  */
 export const REAL_COST_TOOLTIP =
   "Subscription-equivalent: a subscription request costs its share of the plan's price for the quota it used; an API-key request costs what it was charged at API rates.";
 
+/** {@link REAL_COST_TOOLTIP} in the current locale. */
+export function realCostTooltip(): string {
+  return format(
+    t`Subscription-equivalent: a subscription request costs its share of the plan's price for the quota it used; an API-key request costs what it was charged at API rates.`,
+  );
+}
+
 /**
  * What an API-equivalent figure is (WUI-AREQ1): the tooltip of every figure,
- * row or heading labelled `API-equivalent`.
+ * row or heading labelled `API-equivalent`. The English source text: display
+ * code calls {@link apiEquivalentTooltip}.
  */
 export const API_EQUIVALENT_TOOLTIP =
   "API-rate equivalent: what the same tokens would cost at the provider's API list prices. Not what a subscription pays.";
 
-/** The label a section or figure in the API-equivalent figure carries. */
+/** {@link API_EQUIVALENT_TOOLTIP} in the current locale. */
+export function apiEquivalentTooltip(): string {
+  return format(
+    t`API-rate equivalent: what the same tokens would cost at the provider's API list prices. Not what a subscription pays.`,
+  );
+}
+
+/**
+ * The label a section or figure in the API-equivalent figure carries. The
+ * English source text: display code calls {@link apiEquivalentLabel}.
+ */
 export const API_EQUIVALENT_LABEL = 'API-equivalent';
+
+/** {@link API_EQUIVALENT_LABEL} in the current locale. */
+export function apiEquivalentLabel(): string {
+  return format(t({ ctx: 'cost figure label' })`API-equivalent`);
+}
 
 /**
  * The suffix of a compact figure in the API-rate equivalent (a chip with Show
@@ -56,9 +83,18 @@ export function labelledFigure(
   text: string,
   figure: CostFigure,
 ): { text: string; title: string | undefined } {
-  return figure === 'api-equivalent'
-    ? { text: `${text}${API_EQUIVALENT_SUFFIX}`, title: API_EQUIVALENT_TOOLTIP }
-    : { text, title: undefined };
+  if (figure !== 'api-equivalent') return { text, title: undefined };
+  const amount = text;
+  return {
+    // One message, not `text + API_EQUIVALENT_SUFFIX`, so a translation can
+    // place the mark where its language puts it.
+    text: format(
+      t({
+        comment: 'amount: a compact dollar figure such as $0.61, in the API-rate equivalent',
+      })`${amount} API`,
+    ),
+    title: apiEquivalentTooltip(),
+  };
 }
 
 /** The mark of a figure that is the API-equivalent although the real one was chosen. */

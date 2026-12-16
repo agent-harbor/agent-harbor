@@ -11,7 +11,10 @@ pub mod filter;
 pub mod notify;
 pub mod path_resolver;
 
-pub use deny_risky_filter::{DenyRiskySeccompProgram, build_deny_risky_seccomp_program};
+pub use deny_risky_filter::{
+    DenyRiskySeccompProgram, build_deny_namespace_creation_seccomp_program,
+    build_deny_risky_seccomp_program,
+};
 pub use filter::{FilterBuilder, SeccompFilter};
 pub use notify::{NotificationHandler, SupervisorClient};
 pub use path_resolver::PathResolver;

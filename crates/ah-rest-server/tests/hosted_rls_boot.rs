@@ -1634,6 +1634,45 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 sec = names.sec_schema
             ),
         ),
+        // FBAL-M4: the fleet balance history.
+        (
+            "fleet_balance_samples",
+            "ALTER TABLE public.fleet_balance_samples NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_balance_samples FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "fleet_balance_samples",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_balance_samples TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_balance_samples FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_balance_rollups",
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_balance_rollups FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_balance_rollups TO {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_balance_waste",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_balance_waste TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_balance_waste FROM {}",
+                names.request
+            ),
+        ),
         // FBAL-M4: the Fleet Balance remedies, their snoozes and rules.
         (
             "fleet_remedies",

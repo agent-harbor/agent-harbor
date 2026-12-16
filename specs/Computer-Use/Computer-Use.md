@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+<!-- cspell:words webdriveragentmac XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
 
 ## Computer Use Automation
 
@@ -122,6 +122,8 @@ The default-resolution algorithm (process-tree ancestor walk → env var → uni
 | Cost-to-create     | 10–60 s (compositor spin-up on Linux, account login on macOS/Windows).                                                                                                                                                                             |
 | Cost-to-keep-alive | Whole desktop session (compositor + driver + any apps the agent launches).                                                                                                                                                                         |
 | Idle default       | **30 min**, matching `ah browser` for consistency. Heavyweight sessions that an agent owns should be created with `--idle-timeout 0` to opt out — see below.                                                                                       |
+| Auto-create        | Isolated (`real`) and `mock` sessions only. A session on the operator's own login session (`local`; every macOS session) starts only on an explicit `ah desktop session new` or `--new`; a verb that finds none fails and says so.                 |
+| Session id         | `d-` and 12 hex digits from the OS random source (48 bits). The id carries no creation time, so it cannot be guessed from when a session started.                                                                                                  |
 
 ```bash
 # Create a session
@@ -150,6 +152,10 @@ ah desktop screenshot --output two.png
 # Or jump into a subshell with the env var set
 ah desktop session new --start-shell
 ```
+
+**No implicit login-session desktop.** A verb that resolves no session creates one only when that session is isolated (or a mock). A `local` session drives the operator's real desktop — on macOS it runs an Appium server in the login session, which can type into Terminal — so starting one is the operator's decision: `ah desktop session new`, or `--new` on the verb. Without one, the verb fails with a message naming `ah desktop session new`, and nothing is spawned.
+
+**A missing session is an error, not an exit.** A session named by `--session` or `AH_DESKTOP_SESSION` that does not exist ends an `ah` command with `EX_UNAVAILABLE` (69) and its message on stderr. Inside the daemon, which performs the macOS verbs, the same condition answers that one request with the error; it never ends the daemon.
 
 **Idle reaper trade-off.** Desktop sessions are expensive to spawn (10–60 s) and to retain (whole compositor or RDP session), so the 30-min reaper is a meaningful default. Agent-owned sessions should opt out by passing `--idle-timeout 0` to `session new` — and `ah agent start --with-desktop` does this automatically: any session it allocates is created with the reaper disabled because the agent's lifetime is the right bound there. Manual users running long interactive workflows should also pass `--idle-timeout 0` (or extend the window) when 30 min is too short.
 
@@ -299,6 +305,10 @@ The [idle pacing helper](../Browser-Automation/README.md#human-like-interaction-
 | `with_desktop_kill` | `session: string`                                         | Destroy a desktop session and release its resources.                                                                                            |
 
 All tools in Tiers 1–3 and Script Execution accept an optional `session?: string` parameter to target a specific desktop session. When omitted, the default session is used.
+
+**Remote view.** `desktop_remote_view_start`, `desktop_remote_view_stop` and `desktop_remote_view_status` take a required `session`, and act only on the desktop session the MCP server was started for (`ah desktop mcp-server --session <id>`, which `--with-desktop` configures): a name or id that resolves to any other session is refused, as is every call to a server started with no session. Their answers never carry the access token, and a view an agent starts binds to loopback (`127.0.0.1`, `::1`, `localhost`) or a Unix-domain socket (`unix:<path>`) only: the `wayvnc` server endpoint and, for every provider, the noVNC web client's address. The operator's `ah desktop session remote-view` verbs are not limited this way.
+
+☐ Targets: the RustDesk relay of an agent-started view is to come from host or operator configuration only, never from the agent (SEC-733); the RustDesk host's IPC socket is to have its owner, mode and peer verified (SEC-732).
 
 #### Agent and Task Integration
 
@@ -816,7 +826,56 @@ Appium is session-scoped, supervised by a host-level session manager:
 - On Linux, this means each Appium instance is bound to a specific `WAYLAND_DISPLAY` and AT-SPI bus instance.
 - On macOS and Windows, the session manager ensures Appium targets the correct user session.
 - The session manager handles crash recovery: if Appium dies, it is restarted and re-bound to the same session without changing `sessionId`.
+
+**Who can drive a login session's Appium.** On macOS a login session's Appium server runs in the operator's login session and can drive Terminal, so it is closed to other users and to sandboxed agents; the targets and what is not covered are listed below:
+
+- **A secret base path.** Each server serves WebDriver only under its own base path, `/ah-` and 64 hex digits (256 random bits); every other path answers 404. The endpoint a session records (`appiumEndpoint`, the registry entry, the server record) is the origin plus that path, and it is kept where only the operator can read it: the session's metadata is a `0600` file in a `0700` directory this user owns, and one another user owns or could write into is refused rather than used, so a temporary directory shared by several users cannot expose or replace it. Error messages, `restart-appium` and the JSON of `ah desktop session new`, `info`, `list` and `show` print it redacted (`/<secret>`). The path reaches Appium in a `0600` config file (`appium server --config`), never in argv, and the config file and the server's log (which also names the path) live in a `0700` directory of the session's artifacts, below an `ah-desktop-artifacts` directory held to the same rule. A restart keeps the path, so clients that resolved the session keep working.
+- **Reserved ports, denied to sandboxed agents.** The server listens on 127.0.0.1, on a port from the reserved range 47230–47245. The macOS sandbox profile denies that whole range to sandboxed agents, those allowed the network included, and the Mac2 driver's WebDriverAgent port (10100) as well ([Local-Sandboxing-on-macOS.md](../Sandboxing/Local-Sandboxing-on-macOS.md)).
+- **Bounded by its host.** The server is detached so another `ah` process can restart it, but a watcher beside it stops it once the session's lifecycle host is gone (compared by pid and start time), so a host that dies without its teardown — SIGKILL, a crash — does not leave the login session drivable.
+- **The kill switch ends it.** `ah desktop stop-all` ends every session that drives the operator's own login session, whose teardown stops its server, before it revokes input at the daemon; isolated and mock sessions are left running. That half needs no daemon, so it works when the daemon cannot be reached.
+
+**Starting one is the operator's decision.** Nothing starts a login-session server implicitly: a verb that finds no session refuses instead of creating one, and the daemon ignores a caller's request to create a fresh session (`force_new`), so a caller it admits can use only a session the operator started.
+
+Targets:
+
+- ☐ WebDriverAgentMac (port 10100 by default) binds loopback only and accepts requests only from the session that started it (SEC-764, SEC-776).
+- ☐ On Linux, the AT-SPI WebDriver of a session the operator starts explicitly with the `local` backend accepts requests only from the session that started it (SEC-734, SEC-776). An implicit start is refused there.
+
+Not covered:
+
+- A process running unsandboxed as the operator's own user can read the secret from the session's metadata or registry entry and drive the server directly, outside the daemon's consent, audit and kill switch. This is by design: such a process already has the operator's privileges.
+
 - This architecture is established as shared infrastructure before platform feature work, not discovered mid-track.
+
+##### macOS: WebDriverAgentMac endpoint (SEC-828)
+
+On macOS the pinned Appium Mac2 driver builds and starts WebDriverAgentMac, an
+HTTP server on a loopback port (`appium:systemPort`, default 10100), from the
+sources vendored in the Nix `appium` package. Agent Harbor patches those sources
+(`nix/patches/webdriveragentmac-sec828-origin-host.patch`, tied to the pinned
+driver version; the Nix build fails if it does not apply):
+
+- The shipped WebDriverAgentMac sends no CORS (`Access-Control-*`) response
+  headers. (SEC-828)
+- It answers `403 Forbidden` and closes the connection, before reading any
+  request body or running any route, for every request that carries an
+  `Origin` header, carries `Sec-Fetch-Site: cross-site` or `same-site`, has no
+  `Host` header, or has a `Host` other than `127.0.0.1:<port>` or
+  `localhost:<port>` (host part case-insensitive, `<port>` the port it is bound
+  to). A request with more than one `Host` header is answered `400 Bad
+Request`. The Mac2 driver's own requests (`Host: 127.0.0.1:<port>`, no
+  `Origin`, no `Sec-Fetch-Site`) are unaffected. (SEC-828)
+- This applies only to the WebDriverAgentMac that Agent Harbor builds from its
+  packaged Mac2 driver. Another Appium or driver found on `PATH`, or a
+  WebDriverAgentMac still running from before an upgrade, is not covered until
+  it is restarted from the packaged driver. (SEC-828)
+- ☐ Target: an Agent Harbor-owned loopback proxy that requires a per-session
+  secret is placed in front of both the Appium server and WebDriverAgentMac,
+  and only that proxy reaches either of them. (SEC-828)
+
+Verified by `tests/computer-use/smoke_mac2_wda_sec828_patch_applies_to_pinned_sources.sh`
+(`just computer-use-mac2-wda-sec828-patch`, runs on Linux) and, on macOS, by
+`crates/ah-cli/tests/desktop_macos_wda_sec828_origin_host.rs` (ignored by default).
 
 ### Isolated Agent Desktop Sessions
 
@@ -918,6 +977,8 @@ Regardless of which creation method succeeds:
 2. `launchctl bootstrap gui/<uid>` and `launchctl asuser <uid>` are used for ongoing service management.
 3. RustDesk is attached to that session for user-facing remote intervention.
 4. The session persists as long as the `agent-harbor` account remains logged in. Whether the creating connection (ARD/VNC/private API) must stay attached is validated by the M0 probes.
+
+**Dispatch files.** On the managed executor image each isolated verb is dispatched (as root) as a per-invocation LaunchAgent (`crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs`, `IsolatedSession::dispatch`). The shared directory `/var/tmp/agent-harbor/isolated` stays mode `1777` because `--output` captures are written there by the `agent-harbor` account, so the dispatch keeps none of its own files directly in it. Before use, every directory on its resolved path must be owned by root (or the caller) and not writable by others unless sticky, and the directory itself must not be a symlink. Each dispatch then creates a private directory `<dispatch dir>/<label>/` with `mkdir` (exclusive), owned by root with mode `0711`: `agent-harbor` can open a file in it by name but cannot create, rename or remove entries. The job's `job.out` / `job.err` (its `StandardOutPath` / `StandardErrorPath`) and `<label>.plist` are created there with `O_CREAT|O_EXCL|O_NOFOLLOW`. Owner and mode are set on the open descriptor and never by path: the outputs are owned by `agent-harbor` with mode `0600` (root reads them back), and the plist is owned by root with mode `0644`. A link or file planted at any of those names is refused. Nothing is `chown`ed or `chmod`ed by path. Helpers and their Unix-wide tests: `crates/ah-cli/src/use_cmd/desktop/isolated_dispatch_files.rs`.
 
 ##### First-Use Experience
 
@@ -1024,6 +1085,7 @@ The normative requirements are:
 - Browser access through the RustDesk web client.
 - Scripted client configuration using generated config strings or equivalent non-interactive config injection.
 - A provider-neutral Agent Harbor remote-view API so a later fork or alternate provider can be added without changing higher layers.
+- Host state only the operator can reach. Each start of a session's RustDesk host gets a state dir made afresh (`0700`) under a private base — `rustdesk` in the user's private runtime base (`$XDG_RUNTIME_DIR` when it is the user's own `0700` directory, else `<temp>/ah-runtime-<uid>`) — each level refused unless it is a real directory owned by the user with no group or other access (checked with `lstat`). Nothing from an earlier start, or placed by anyone else, survives into the host: both config files (`RustDesk2.toml`, `RustDesk.toml`) are created exclusively, `0600`, never through a link, and the permanent password is exactly the token of this start, or none. Stopping the host removes its state dir. The cost is that the host's signing key pair is new on every start; its id, derived from the NIC MAC, is not.
 
 RustDesk is chosen because it is:
 
@@ -1122,7 +1184,7 @@ These fields are written by the host when the desktop session is provisioned and
 
 Appium and automation scripts never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-AREQ11](../Packaging.md#pkg-areq11-the-app-runs-its-nodejs-programs-on-ah-node-and-never-runs-electron-as-nodejs-statusapproved)).
 
-- **macOS:** they run on the app's `ah-node`, which starts the Node.js inside Agent Harbor's own Electron framework, so no separate Node.js installation is needed and the version is the app's ([Agent-Harbor-Electron.md § The ah-node gate](../Agent-Harbor-Electron.md#the-ah-node-gate)).
+- **macOS:** they run on the app's `ah-node`, which starts the Node.js inside Agent Harbor's own Electron framework, so no separate Node.js installation is needed and the version is the app's ([Agent-Harbor-Electron.md § The ah-node gate](../Agent-Harbor-Electron.md#the-ah-node-gate)). Until `ah-node` ships on macOS (AHE-M3) they run on `node` on `PATH`, as on Linux and Windows (operator, 2026-12-16; PKG-AREQ11 as amended), and with none they fail with a message that names the fix.
 - **Linux and Windows:** they run on `node` on `PATH` until `ah-node` ships there (AHE-M4), then on `ah-node` as on macOS. Until then the Linux packages depend on `nodejs`, and on Windows Node.js is a system dependency of computer use.
 
 The MCP server manages the Appium lifecycle:
@@ -1152,19 +1214,19 @@ Computer use functionality is split into **bundled components** (shipped with Ag
 
 These components are npm packages managed as part of Agent Harbor's Electron app. Their versions are pinned for consistency across installations.
 
-| Component                                                                                   | License      | Purpose                                         |
-| ------------------------------------------------------------------------------------------- | ------------ | ----------------------------------------------- |
-| [Appium](https://github.com/appium/appium) server                                           | Apache-2.0   | Core automation engine                          |
-| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)                          | Apache-2.0   | macOS desktop automation                        |
-| [NovaWindows Appium driver](https://github.com/AutomateThePlanet/appium-novawindows-driver) | Apache-2.0   | Windows desktop automation (default)            |
-| [Appium windows driver](https://github.com/appium/appium-windows-driver)                    | Apache-2.0   | Windows desktop automation (compat)             |
-| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi)               | BSD-3-Clause | Linux desktop automation via AT-SPI             |
-| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                              | MIT          | Managed Sway virtual-pointer input              |
-| Node.js runtime                                                                             | MIT          | macOS: `ah-node`; Linux, Windows: system `node` |
+| Component                                                                                   | License      | Purpose                                                                             |
+| ------------------------------------------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------- |
+| [Appium](https://github.com/appium/appium) server                                           | Apache-2.0   | Core automation engine                                                              |
+| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)                          | Apache-2.0   | macOS desktop automation                                                            |
+| [NovaWindows Appium driver](https://github.com/AutomateThePlanet/appium-novawindows-driver) | Apache-2.0   | Windows desktop automation (default)                                                |
+| [Appium windows driver](https://github.com/appium/appium-windows-driver)                    | Apache-2.0   | Windows desktop automation (compat)                                                 |
+| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi)               | BSD-3-Clause | Linux desktop automation via AT-SPI                                                 |
+| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                              | MIT          | Managed Sway virtual-pointer input                                                  |
+| Node.js runtime                                                                             | MIT          | `ah-node` from AHE-M3 (macOS) and AHE-M4 (Linux, Windows); system `node` until then |
 
-All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
+All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers never run on the app's Electron as Node.js ([§ Electron Node.js Runtime](#electron-nodejs-runtime)): they run on system `node` until `ah-node` ships, then on `ah-node`.
 
-These npm packages are **pre-bundled at build time** into the Electron app's `node_modules`. They ship as part of the Electron app bundle (macOS `.app`), the platform packages (`.deb`, `.rpm`, etc.), and the Nix closure. No internet connection is required at runtime — `ah desktop` works offline. Electron's bundled Node.js interpreter (`ELECTRON_RUN_AS_NODE=1`) drives Appium directly, exactly as it already drives Playwright for browser automation.
+These npm packages are **pre-bundled at build time** into the Electron app's `node_modules`. They ship as part of the Electron app bundle (macOS `.app`), the platform packages (`.deb`, `.rpm`, etc.), and the Nix closure. No internet connection is required at runtime — `ah desktop` works offline. Appium runs on the Node.js runtime of [§ Electron Node.js Runtime](#electron-nodejs-runtime) (system `node` until `ah-node` ships), never on the app's Electron as Node.js.
 
 #### Dependencies by Capability
 
@@ -1338,7 +1400,7 @@ The following questions from earlier drafts have been resolved:
 - [VM-Powered-Computer-Use](VM-Powered-Computer-Use.md) — Visual-only driving of a guest VM through its hypervisor's screen
 - [Browser-Automation](../Browser-Automation/README.md) — Web application automation via Playwright
 - [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions
-- [Cloud-Automation](../../milestones/Cloud-Automation.status.md) — Cloud agent integration status
+- [Cloud-Automation](../../docs/archive/milestone-status/Cloud-Automation.md) — Cloud agent integration status
 - [CLI](../CLI.md) — Command-line interface specification
 - [Configuration](../Configuration.md) — Configuration system
 

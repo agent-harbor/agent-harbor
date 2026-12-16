@@ -23,7 +23,9 @@ import {
   anchoredPopupStyle,
   type AnchoredPopupPosition,
 } from '../../lib/popup-position.js';
+import { format, t } from '../../l10n';
 import { MilestoneTracker } from './MilestoneTracker.js';
+import { copiedLabel } from './SessionHandleChip.js';
 import { SessionGraph } from './SessionGraph.js';
 import type { Milestone, PlanProgress } from '../../viewmodel/milestone-vm.js';
 import type { SessionInfo } from '../../viewmodel/session-breadcrumbs-vm.js';
@@ -73,22 +75,25 @@ export interface TaskProgressViewerProps {
 // Component
 // =============================================================================
 
+/** The accessible name of a switch between views (this popup's, the output modal's). */
+export const viewGroupLabel = () => format(t({ ctx: 'noun' })`View`);
+
 /** The [Milestones | Sessions] switch. */
 function ViewToggle(props: { mode: ViewMode; onMode: (mode: ViewMode) => void }): JSX.Element {
-  const button = (mode: ViewMode, label: string) => (
+  const button = (mode: ViewMode, label: () => string) => (
     <button
       type="button"
       onClick={() => props.onMode(mode)}
       aria-pressed={props.mode === mode}
       class="segmented-item cursor-pointer"
     >
-      {label}
+      {label()}
     </button>
   );
   return (
-    <div class="segmented flex-none" role="group" aria-label="View">
-      {button('milestones', 'Milestones')}
-      {button('sessions', 'Sessions')}
+    <div class="segmented flex-none" role="group" aria-label={viewGroupLabel()}>
+      {button('milestones', () => format(t({ ctx: 'view' })`Milestones`))}
+      {button('sessions', () => format(t({ ctx: 'view' })`Sessions`))}
     </div>
   );
 }
@@ -99,6 +104,14 @@ function BranchCopy(props: {
   onCopy?: (() => void) | undefined;
   state: 'idle' | 'copied' | 'failed';
 }): JSX.Element {
+  const branchTitle = () => {
+    const branch = props.branch;
+    return format(t({ comment: 'branch: a Git branch name' })`Branch ${branch}`);
+  };
+  const copyLabel = () => {
+    const branch = props.branch;
+    return format(t({ comment: 'branch: a Git branch name' })`Copy branch ${branch}`);
+  };
   return (
     <div class="flex min-w-0 items-center gap-1" data-testid="task-progress-branch">
       <svg
@@ -117,7 +130,8 @@ function BranchCopy(props: {
       </svg>
       <span
         class="min-w-0 select-text truncate font-mono text-[11px] text-secondary"
-        title={`Branch ${props.branch}`}
+        title={branchTitle()}
+        dir="ltr"
         data-testid="task-progress-branch-name"
       >
         {props.branch}
@@ -130,16 +144,18 @@ function BranchCopy(props: {
               props.state === 'failed' ? 'font-medium text-status-error-text' : 'text-muted'
             }`}
             onClick={() => onCopy()()}
-            aria-label={`Copy branch ${props.branch}`}
+            aria-label={copyLabel()}
             title={
-              props.state === 'failed' ? 'The clipboard refused the copy' : 'Copy the branch name'
+              props.state === 'failed'
+                ? format(t`The clipboard refused the copy`)
+                : format(t`Copy the branch name`)
             }
             data-testid="task-progress-branch-copy"
             data-state={props.state}
           >
             <Show
               when={props.state === 'idle'}
-              fallback={props.state === 'copied' ? 'Copied' : 'Copy failed'}
+              fallback={props.state === 'copied' ? copiedLabel() : format(t`Copy failed`)}
             >
               <svg
                 class="h-3.5 w-3.5"
@@ -225,7 +241,7 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
       }`}
       style={position() ? anchoredPopupStyle(position()!) : {}}
       role="dialog"
-      aria-label="Milestones and sessions"
+      aria-label={format(t`Milestones and sessions`)}
       data-testid="task-progress-viewer"
       data-anchored=""
     >
@@ -235,7 +251,9 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
           when={props.branch}
           fallback={
             <Show when={props.taskName}>
-              <span class="min-w-0 truncate text-xs text-secondary">{props.taskName}</span>
+              <span class="min-w-0 truncate text-xs text-secondary" dir="auto">
+                {props.taskName}
+              </span>
             </Show>
           }
         >

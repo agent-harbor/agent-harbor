@@ -18,6 +18,7 @@
 
 import { createSignal, onCleanup, onMount } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   TelemetryBadgePanel,
   type BadgeCopyState,
@@ -123,8 +124,9 @@ export function TelemetryBadgeSettings(props: TelemetryBadgeSettingsProps) {
     if (!clipboard) {
       setCopy({
         phase: 'failed',
-        message:
-          'This browser does not allow clipboard access here. Select the snippet and copy it.',
+        message: format(
+          t`This browser does not allow clipboard access here. Select the snippet and copy it.`,
+        ),
       });
       return;
     }
@@ -135,10 +137,16 @@ export function TelemetryBadgeSettings(props: TelemetryBadgeSettingsProps) {
       copiedTimer = setTimeout(() => setCopy({ phase: 'idle' }), COPIED_NOTICE_MS);
     } catch (error) {
       if (disposed) return;
-      const reason = error instanceof Error && error.message ? ` (${error.message})` : '';
+      const reason = error instanceof Error ? error.message : '';
       setCopy({
         phase: 'failed',
-        message: `The browser refused clipboard access${reason}. Select the snippet and copy it.`,
+        message: reason
+          ? format(
+              t({
+                comment: "reason is the browser's own error text, shown untranslated",
+              })`The browser refused clipboard access (${reason}). Select the snippet and copy it.`,
+            )
+          : format(t`The browser refused clipboard access. Select the snippet and copy it.`),
       });
     }
   };

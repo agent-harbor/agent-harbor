@@ -1,0 +1,46 @@
+{
+  "artifacts": {
+    "settings/environment.json": {
+      "destination": {
+        "kind": "setting",
+        "setting": "environment"
+      },
+      "sha256": "c7700196ba748cea8d4ec343d10f096af2bd9f124d8fb2f010dc4b06775bd62d"
+    },
+    "settings/session-start.sh": {
+      "destination": {
+        "kind": "setting",
+        "setting": "SessionStart hook"
+      },
+      "sha256": "7b060d1f3b008fae3f534e0d41c94e0a5ad30fc1e4a3f8272b28e3369a3bc4c1"
+    },
+    "settings/setup.sh": {
+      "destination": {
+        "kind": "setting",
+        "setting": "setup script"
+      },
+      "sha256": "cc9365541de43352851b40106f02eda21b5f2121c21546a6784c0d4b85ca22a2"
+    }
+  },
+  "bundle": {
+    "family": "devshell-reprobuild",
+    "selector": "reprobuild"
+  },
+  "credential_secret": "ARTIFACT_READER",
+  "credential_tier": "long-lived",
+  "digest": "sha256:5ef0e665df9c99b38a8d70b392f99b163dd008ea7208462fbfb6d0da35662665",
+  "environment": "reprobuild",
+  "network_hosts": [
+    "devshells.example.com"
+  ],
+  "network_level": "limited",
+  "repos": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ],
+  "secret_names": [
+    "ARTIFACT_READER"
+  ],
+  "service": "claude",
+  "service_name": "ah-reprobuild"
+}

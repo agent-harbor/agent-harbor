@@ -11,6 +11,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { JSX } from 'solid-js';
 
 import { DataSourceAuditPageView } from '~/pages/data-source-audit/DataSourceAuditPageView';
@@ -21,7 +22,7 @@ export default function DataSourceAuditPage(): JSX.Element {
   const vm = createDataSourceAuditPageVM(useDataSourceAuditPageServices());
   return (
     <>
-      <Title>Data-source audit - Agent Harbor</Title>
+      <Title>{format(t`Data-source audit - Agent Harbor`)}</Title>
       <DataSourceAuditPageView vm={vm} />
     </>
   );

@@ -463,7 +463,9 @@ pub(crate) fn bind_monitor_drain_endpoint(
 /// ([`crate::notification_drain::database_accepts_writes`]): inside an
 /// enclosing sandbox that declared no session it cannot.
 pub(crate) async fn own_monitor_can_record(agent_in_local_sandbox: bool, database: &Path) -> bool {
-    !agent_in_local_sandbox && crate::notification_drain::database_accepts_writes(database).await
+    !agent_in_local_sandbox
+        && !crate::daemon::direct_db_open::skip_monitor_write_probe()
+        && crate::notification_drain::database_accepts_writes(database).await
 }
 
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
@@ -577,6 +579,9 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
         // Hidden here (a Linux sandbox's `/dev/null`, a Seatbelt deny), or
         // unreadable for another reason.
         _ => return None,
+    }
+    if crate::daemon::direct_db_open::skip_monitor_bootstrap_check() {
+        return None;
     }
     let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
     let unknown = |error: &dyn std::fmt::Display| {
@@ -4336,8 +4341,8 @@ pub struct AgentStartArgs {
     /// When using the agent-harbor task executor, a Node.js runtime is required
     /// to execute the TypeScript loop driver. This option controls which
     /// interpreter is used:
-    /// - auto: Automatically detect the best available interpreter (default).
-    ///   Prefers Electron when available, falls back to system node.
+    /// - auto: The node on PATH (default). The GUI app's Electron is never
+    ///   chosen automatically: its RunAsNode fuse is off.
     /// - electron: Use the Electron binary bundled with the GUI application.
     ///   Sets ELECTRON_RUN_AS_NODE=1 environment variable.
     /// - <path>: Use a specific Node.js executable at the given path.
@@ -13109,6 +13114,10 @@ impl AgentStartArgs {
                     ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
                 ));
 
+                // Local-Sandboxing-on-Windows.md § 5.3.1 (SEC-699).
+                let hiding =
+                    super::windows_state_hiding::prepare(&self.sandbox_settings, &config).await?;
+
                 // The agent runs from here: the stop-signal handling of a row this
                 // launch registered stops acting (no signal settles the row `stopped`
                 // or ends the launch before its cleanup; `Self::run` settles it from
@@ -13116,11 +13125,12 @@ impl AgentStartArgs {
                 // without that handling (the default action, or the arm's own forwarder).
                 self.release_launch_stop_signals(true).await;
                 launch_preparation.handoff();
-                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
+                let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls_hiding_state(
                     &full_cmd,
                     &config.working_dir,
                     &env_vars,
                     &interpose_dll_refs,
+                    &hiding,
                 )
                 .map_err(|e| anyhow::anyhow!("Windows sandbox failed: {e}"))?;
 
@@ -16036,6 +16046,7 @@ impl AgentStartArgs {
                 config = config.env("XAI_API_KEY", credential.token);
             }
         }
+        config = home_credential_files::mask_inherited_api_key(account.agent, config);
         if account.agent == AgentSoftware::Amp {
             // Amp's access token, which it prefers to any stored login; the
             // adapter applies the launch environment after an inherited
@@ -16615,6 +16626,7 @@ impl AgentStartArgs {
             // on Linux, `~/.local/share/amp` on macOS); the token itself
             // travels as `AMP_API_KEY` (`apply_projected_account_env`).
             AgentSoftware::Amp => PathBuf::from(".local/share/amp/secrets.json"),
+            AgentSoftware::Muse => PathBuf::from(home_credential_files::MUSE_CREDENTIAL_PATH),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
     }
@@ -16692,6 +16704,10 @@ impl AgentStartArgs {
                     first_error.get_or_insert(error);
                     continue;
                 }
+            };
+            let Some(credentials) = Self::stored_from_agent_home_file(agent, credentials, &path)
+            else {
+                continue;
             };
             if !Self::agent_home_credential_is_usable(agent, &credentials) {
                 tracing::warn!(
@@ -17014,6 +17030,7 @@ impl AgentStartArgs {
                     paths.extend(locations.cli_token_file);
                     paths.extend(locations.jetski_token_file);
                 }
+                AgentSoftware::Muse => {}
                 _ => {
                     paths.push(real_home.join(Self::agent_home_credential_relative_path(agent)));
                 }
@@ -17183,38 +17200,6 @@ impl AgentStartArgs {
         }
 
         registry.active_accounts_for_agent(&account.agent).await.len() > 1
-    }
-
-    fn credential_shapes_compatible(
-        agent: AgentSoftware,
-        registry_credentials: &serde_json::Value,
-        agent_home_credentials: &serde_json::Value,
-    ) -> bool {
-        match (
-            ah_credentials::provider_headers::credential_info_from_stored(
-                agent,
-                registry_credentials,
-            ),
-            ah_credentials::provider_headers::credential_info_from_stored(
-                agent,
-                agent_home_credentials,
-            ),
-        ) {
-            (
-                Some((registry_provider, registry_credential)),
-                Some((home_provider, home_credential)),
-            ) => Self::proxy_alternate_is_compatible(
-                registry_provider,
-                registry_credential.auth_mode,
-                home_provider,
-                home_credential.auth_mode,
-            ),
-            // For agents whose stored credential shape is not proxy-compatible,
-            // fall back to the projection marker and mtime rules. This preserves
-            // agent-native refreshes without pretending the proxy can use them.
-            (None, None) => true,
-            _ => false,
-        }
     }
 
     fn insert_json_identity(
@@ -17833,6 +17818,10 @@ impl AgentStartArgs {
             ah_agents::opencode::auth_content_from_account(&material.credentials)
                 .map(serde_json::Value::Object)
                 .unwrap_or_else(|| material.credentials.clone())
+        } else if let Some(file) =
+            Self::agent_home_file_from_stored(account.agent, &material.credentials)
+        {
+            file
         } else if account.agent == AgentSoftware::Claude
             && ah_credentials::provider_headers::claude_setup_token(&material.credentials).is_some()
         {
@@ -22232,6 +22221,10 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 // Stored-account projection for `--home-isolation host` launches (HL5).
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
+
+// What an AH-managed home's credential file holds, against the stored account.
+#[path = "start_home_credential_files.rs"]
+mod home_credential_files;
 
 // Recording the workspace a direct or ACP launch prepared on its session row.
 #[path = "start_launch_workspace.rs"]

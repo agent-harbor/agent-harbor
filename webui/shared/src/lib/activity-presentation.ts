@@ -10,9 +10,19 @@
  * The rules are data: assets/activity-presentation.json (its `$comment` states
  * the algorithm), the table the TUI's Agent Activity view reads too. This file
  * is a pure function over it: events and a level in, rows out.
+ *
+ * The table's display texts (`levels[].name`, `runs.titles`, `runs.summary`,
+ * `subagents.done` and `subagents.parts`) are English, the TUI's source. The
+ * WebUI shows each through a message of the same English text
+ * (`levelName`, `runTitle`, `summaryPart`, …), so a locale can translate it;
+ * a category or part the messages do not know falls back to the table's text.
+ * Tool-call titles (`Read(src/a.rs)`, `Bash(cargo test)`, `Agent(…)`) name
+ * tools as the agents do and stay as they are.
  */
 
 import tableText from '../../../../assets/activity-presentation.json?raw';
+
+import { format, t, tn } from '../l10n';
 
 // =============================================================================
 // The table
@@ -118,9 +128,30 @@ const failurePatterns = table.failure.outputPatterns.map(source => new RegExp(so
 const breakOn = new Set(table.runs.breakOn);
 const mergeRules = new Map(table.merge.map(rule => [rule.rule, rule]));
 
-/** The verbosity levels, from the table: 0 Summary … 3 Everything. */
+/** A level's name in the current locale; the table's own for a level the messages do not know. */
+function levelName(level: number, tableName: string): string {
+  switch (level) {
+    case 0:
+      return format(t({ ctx: 'activity verbosity level' })`Summary`);
+    case 1:
+      return format(t({ ctx: 'activity verbosity level' })`Default`);
+    case 2:
+      return format(t({ ctx: 'activity verbosity level' })`Detailed`);
+    case 3:
+      return format(t({ ctx: 'activity verbosity level' })`Everything`);
+    default:
+      return tableName;
+  }
+}
+
+/** The verbosity levels, from the table: 0 Summary … 3 Everything (`name` read in the current locale). */
 export const VERBOSITY_LEVELS: ReadonlyArray<{ level: Verbosity; name: string }> = table.levels.map(
-  ({ level, name }) => ({ level, name }),
+  ({ level, name }) => ({
+    level,
+    get name() {
+      return levelName(level, name);
+    },
+  }),
 );
 /** The default level (AFP-AREQ4). */
 export const DEFAULT_VERBOSITY: Verbosity = table.defaultVerbosity;
@@ -130,7 +161,7 @@ export function nextVerbosity(level: Verbosity): Verbosity {
   return ((level + 1) % VERBOSITY_LEVELS.length) as Verbosity;
 }
 
-/** A level's name. */
+/** A level's name, in the current locale. */
 export function verbosityName(level: Verbosity): string {
   return VERBOSITY_LEVELS[level]?.name ?? String(level);
 }
@@ -735,10 +766,79 @@ function firstLine(text: string): string {
 
 const baseName = (path: string) => path.split('/').filter(Boolean).pop() ?? path;
 
-function plural(template: string, n: number, extra: Record<string, string> = {}): string {
-  let text = template.replace(/\{n\}/g, String(n)).replace(/\{s\}/g, n === 1 ? '' : 's');
-  for (const [key, value] of Object.entries(extra)) text = text.replace(`{${key}}`, value);
-  return text;
+/** A table template's English text for `n`: `{n}` the count, `{s}` an `s` unless n is 1. */
+function plural(template: string, n: number): string {
+  return template.replace(/\{n\}/g, String(n)).replace(/\{s\}/g, n === 1 ? '' : 's');
+}
+
+/**
+ * A run's title (`runs.titles`): `Read 3 files`, `Used 2 tools`. The
+ * activity feed's own summaries reuse it (`Ran 3 commands`).
+ */
+export function runTitle(category: string, count: number): string {
+  switch (category) {
+    case 'read':
+      return format(tn('Read {$count} file', 'Read {$count} files', { count }));
+    case 'search':
+      return format(tn('Searched {$count} time', 'Searched {$count} times', { count }));
+    case 'edit':
+      return format(tn('Edited {$count} file', 'Edited {$count} files', { count }));
+    case 'command':
+      return format(tn('Ran {$count} command', 'Ran {$count} commands', { count }));
+    case 'tool':
+    case 'mixed':
+      return format(tn('Used {$count} tool', 'Used {$count} tools', { count }));
+    default:
+      return plural(table.runs.titles[category] ?? table.runs.titles['mixed']!, count);
+  }
+}
+
+/**
+ * Work done, lower case, as a part of a longer line: `read 3 files`,
+ * `edited 1 file`, `ran 2 commands`, `used 4 tools` (the turn summary's
+ * parts here; the activity feed's titles and summaries).
+ */
+export function workCountPhrase(kind: 'read' | 'edit' | 'command' | 'tool', count: number): string {
+  switch (kind) {
+    case 'read':
+      return format(tn('read {$count} file', 'read {$count} files', { count }));
+    case 'edit':
+      return format(tn('edited {$count} file', 'edited {$count} files', { count }));
+    case 'command':
+      return format(tn('ran {$count} command', 'ran {$count} commands', { count }));
+    case 'tool':
+      return format(tn('used {$count} tool', 'used {$count} tools', { count }));
+  }
+}
+
+/** A part of a turn summary's detail (`runs.summary.parts`): `read 3 files`, `2 messages`. */
+function summaryPart(category: string, template: string, count: number): string {
+  switch (category) {
+    case 'read':
+    case 'command':
+    case 'edit':
+    case 'tool':
+      return workCountPhrase(category as 'read' | 'command' | 'edit' | 'tool', count);
+    case 'search':
+      return format(tn('searched {$count} time', 'searched {$count} times', { count }));
+    case 'subagent':
+      return format(tn('{$count} sub-agent', '{$count} sub-agents', { count }));
+    case 'message':
+      return format(tn('{$count} message', '{$count} messages', { count }));
+    case 'thought':
+      return format(tn('{$count} thought', '{$count} thoughts', { count }));
+    default:
+      return plural(template, count);
+  }
+}
+
+/** "Running…": a call or sub-agent still at work. */
+const runningText = () => format(t`Running…`);
+
+/** `Error: <first line>`, or `Error: failed` when the output says nothing. */
+function errorDetail(line: string): string {
+  if (!line) return format(t`Error: failed`);
+  return format(t({ comment: "line: the first line of the failed call's output" })`Error: ${line}`);
 }
 
 /** `12s`, `2m 5s`, `1h 4m`. */
@@ -793,15 +893,23 @@ function describeCall(fact: Fact, events: readonly AnyEvent[], failed: boolean, 
       : shown;
   const output = outputOf(fact, events);
   let detail: string;
-  if (running) detail = 'Running…';
+  if (running) detail = runningText();
   else if (failed) {
-    const line = firstLine(output).replace(/^Error:\s*/, '');
-    detail = `Error: ${line || 'failed'}`;
-  } else if (fact.category === 'read') detail = `Read ${lineCountOf(output)} lines`;
-  else if (fact.category === 'edit') {
+    // The agent's own `Error:` prefix is removed, so the line reads once.
+    detail = errorDetail(firstLine(output).replace(/^Error:\s*/, ''));
+  } else if (fact.category === 'read') {
+    const count = lineCountOf(output);
+    // English says "lines" for one too (`Read 1 lines`), as the TUI does.
+    detail = format(
+      tn('Read {$count} lines', 'Read {$count} lines', { count }, { ctx: "a read call's result" }),
+    );
+  } else if (fact.category === 'edit') {
     const counts = editCounts(fact, events);
-    detail = counts ? `+${counts.added} −${counts.removed}` : `Updated ${baseName(path)}`;
-  } else detail = firstLine(output) || '(no output)';
+    const file = baseName(path);
+    detail = counts
+      ? `+${counts.added} −${counts.removed}`
+      : format(t({ comment: 'file: the name of the file the call wrote' })`Updated ${file}`);
+  } else detail = firstLine(output) || format(t`(no output)`);
   return { title, detail, output, tool, path };
 }
 
@@ -884,14 +992,18 @@ function factRow(
     case 'message':
     case 'thought':
       row.text = str(first['thought']) || str(first['text']) || str(first['content']);
-      row.title = fact.category === 'thought' ? 'Thinking' : firstLine(row.text);
+      row.title =
+        fact.category === 'thought'
+          ? format(t({ ctx: "an activity row: the agent's reasoning" })`Thinking`)
+          : firstLine(row.text);
       row.detail = fact.category === 'thought' ? firstLine(row.text) : '';
       row.clampLines = fact.category === 'thought' ? level.thoughtLines : null;
       if (models[row.primary]) row.model = models[row.primary]!;
       break;
     case 'question':
       row.text = str(first['prompt']);
-      row.title = firstLine(row.text) || 'Question';
+      row.title =
+        firstLine(row.text) || format(t({ ctx: 'an activity row: the agent asks' })`Question`);
       break;
     case 'read':
       row.path = pathOf(first);
@@ -938,31 +1050,50 @@ function describeSubagent(
   live: boolean,
 ): void {
   const sub = fact.subagent!;
-  const rules = table.subagents!;
   row.tool = fact.tool ?? '';
-  row.title = `Agent(${sub.name || row.tool || 'sub-agent'})`;
+  row.title = `Agent(${sub.name || row.tool || format(t({ ctx: 'an unnamed sub-agent' })`sub-agent`)})`;
   if (sub.promptText) row.prompt = sub.promptText;
   if (sub.result !== undefined) row.text = sub.result;
   row.clampLines = level.outputLines;
   if (failed) {
     const error = firstLine(outputOf(fact, events));
-    row.detail = sub.status && !error ? `Failed (${sub.status})` : `Error: ${error || 'failed'}`;
+    const status = sub.status;
+    row.detail =
+      status && !error
+        ? format(
+            t({
+              comment: "status: the sub-agent's reported status, as the agent reports it (killed)",
+            })`Failed (${status})`,
+          )
+        : errorDetail(error);
     return;
   }
   if (sub.doneAt === undefined) {
     // No report yet: still at work in a live session; else it never reported.
-    row.detail = live ? 'Running…' : 'Launched';
+    row.detail = live
+      ? runningText()
+      : format(t({ ctx: 'a sub-agent that never reported' })`Launched`);
     if (live) row.state = 'running';
     return;
   }
+  // The table's `parts` and `done` (`{n} tool use{s}`, `{k} tokens`,
+  // `{duration}`, `Done ({parts})`), as messages.
   const parts: string[] = [];
-  if (sub.toolUses !== undefined) parts.push(plural(rules.parts.toolUses, sub.toolUses));
-  if (sub.tokens !== undefined) {
-    parts.push(rules.parts.tokens.replace('{k}', formatTokens(sub.tokens)));
+  if (sub.toolUses !== undefined) {
+    const count = sub.toolUses;
+    parts.push(format(tn('{$count} tool use', '{$count} tool uses', { count })));
   }
-  const duration = sub.durationMs ?? sub.doneAt - fact.start;
-  parts.push(rules.parts.duration.replace('{duration}', formatWorkDuration(duration)));
-  row.detail = rules.done.replace('{parts}', parts.join(' · '));
+  if (sub.tokens !== undefined) {
+    const tokens = formatTokens(sub.tokens);
+    parts.push(format(t({ comment: 'tokens: a rounded token count (2k, 666)' })`${tokens} tokens`));
+  }
+  parts.push(formatWorkDuration(sub.durationMs ?? sub.doneAt - fact.start));
+  const summary = parts.join(' · ');
+  row.detail = format(
+    t({
+      comment: 'summary: what the sub-agent used, joined by " · " (4 tool uses · 2k tokens · 2s)',
+    })`Done (${summary})`,
+  );
 }
 
 function technicalTitle(event: AnyEvent, fact?: Fact, events?: readonly AnyEvent[]): string {
@@ -983,6 +1114,18 @@ function technicalTitle(event: AnyEvent, fact?: Fact, events?: readonly AnyEvent
   return label ? `${type} · ${label}` : type;
 }
 
+/** `3 hidden`: a run of technical events folded into one row. */
+function hiddenCountTitle(count: number): string {
+  return format(
+    tn(
+      '{$count} hidden',
+      '{$count} hidden',
+      { count },
+      { comment: 'count: technical events not shown' },
+    ),
+  );
+}
+
 function hiddenRow(members: ActivityRow[], marker: boolean): ActivityRow {
   const events = members.flatMap(member => member.events);
   return {
@@ -992,7 +1135,7 @@ function hiddenRow(members: ActivityRow[], marker: boolean): ActivityRow {
     events: [],
     members,
     primary: members[0]!.primary,
-    title: `${events.length} hidden`,
+    title: hiddenCountTitle(events.length),
     detail: '',
     clampLines: null,
     state: 'ok',
@@ -1060,7 +1203,7 @@ function groupRow(members: ActivityRow[]): ActivityRow {
   const tools = toolRowsOf(members);
   const categories = new Set(tools.map(row => row.category));
   const category = categories.size === 1 ? [...categories][0]! : 'mixed';
-  const title = plural(table.runs.titles[category] ?? table.runs.titles['mixed']!, tools.length);
+  const title = runTitle(category, tools.length);
   let detail: string;
   switch (category) {
     case 'read':
@@ -1114,13 +1257,29 @@ function summaryRow(members: ActivityRow[]): ActivityRow {
   members.forEach(count);
   const parts = Object.entries(table.runs.summary.parts)
     .filter(([category]) => (counts.get(category) ?? 0) > 0)
-    .map(([category, template]) => plural(template, counts.get(category)!));
+    .map(([category, template]) => summaryPart(category, template, counts.get(category)!));
   const tools = toolRowsOf(members);
   const failed = tools.reduce((n, row) => n + row.failed, 0);
-  if (failed) parts.push(`${failed} failed`);
+  if (failed) {
+    const count = failed;
+    parts.push(
+      format(
+        tn(
+          '{$count} failed',
+          '{$count} failed',
+          { count },
+          { comment: 'count: tool calls that failed' },
+        ),
+      ),
+    );
+  }
   const start = Math.min(...members.map(row => row.startMs));
   const end = Math.max(...members.map(row => row.endMs));
-  const title = plural(table.runs.summary.title, 0, { duration: formatWorkDuration(end - start) });
+  // The table's `runs.summary.title`, `Worked {duration}`.
+  const duration = formatWorkDuration(end - start);
+  const title = format(
+    t({ comment: 'duration: how long the turn worked (12s, 2m 5s, 1h 4m)' })`Worked ${duration}`,
+  );
   return aggregate('summary', members, title, parts.join(' · '));
 }
 

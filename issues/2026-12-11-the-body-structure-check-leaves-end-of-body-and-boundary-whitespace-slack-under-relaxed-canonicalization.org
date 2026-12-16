@@ -1,0 +1,73 @@
+#+TITLE: The body-structure check leaves end-of-body and boundary-whitespace slack under relaxed canonicalization, and its tests miss tab and run padding
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc (with the uncommitted email-relay authentication unit)
+  :area: crates/ah-bot-manager/src/adapters/email/dkim.rs, crates/ah-bot-manager/src/adapters/email/authentication.rs, crates/ah-bot-manager/src/adapters/email/tests.rs
+  :END:
+
+* Observed
+
+  A delta review of the email-relay authentication unit's last fix round
+  (verdict LAND, no HIGH or MEDIUM) left four LOW items. None lets a
+  holder of a signed message inject text the signature does not cover;
+  each is hardening of the body-command rule in
+  =specs/Communication-Channels.md= § "Commands from the body".
+
+  1. End-of-body slack. =relaxed_body_whitespace= (=dkim.rs=) mirrors
+     cfdkim's relaxed body canonicalization for whitespace inside lines,
+     but keeps trailing empty lines and does not add a missing final
+     CRLF, both of which cfdkim normalizes. A holder of a signed message
+     can therefore present "the body as signed", "plus N CRLFs" or
+     "without the final CRLF". In mail-parser that can change one thing:
+     a last MIME part whose header lines run to the end of the message
+     with no blank line is dropped on the EOF path of =parse_headers=,
+     but kept, with an empty body, once a CRLF is added. Anything added
+     follows all the signed text, so no command is injected, but the doc
+     comment's claim that removing trailing lines "moves nothing a reader
+     starts from" is not strictly true.
+  2. Header-side relaxed canonicalization. Under =c=relaxed/*= the
+     top-level =Content-Type:= may be refolded or have its whitespace
+     widened; a quoted boundary containing whitespace (=boundary="a b"=)
+     can then be broken. The raw message and the canonicalized copy read
+     the same broken structure, so the check passes. No injection was
+     found; such boundaries are rare.
+  3. Extra parses. =has_header_field_disagreement= (=authentication.rs=)
+     runs a full MIME parse, body included, of every inbound message on
+     the gate and the chat path, though only the root headers are
+     compared; the body-structure check adds two more full parses on a
+     =Pass=. The cost scales with message size, bounded only by the size
+     caps (see the issue on the first DKIM verification not being capped
+     per pass).
+  4. Test gaps. =email_dkim_detailed_body_structure_survives_relaxed_canonicalization=
+     pads with single spaces only. A =relaxed_body_whitespace= that
+     ignored tabs, or that dropped one space before a CRLF without
+     collapsing runs, would still pass it, and an attacker could then pad
+     with "\t\r\n" or "  \r\n".
+
+* Expected
+
+  Every relaxed-equivalent variant of a signed body reads as one text
+  (=specs/Communication-Channels.md= § "Commands from the body": body
+  commands count only when the signature binds how the body is read),
+  checks cost no more parsing than they need, and the tests catch each
+  weakening of the canonicalization.
+
+* Suggested direction
+
+  1. Compare against cfdkim's full canonical body: strip trailing empty
+     lines and append the final CRLF before parsing the copy.
+  2. Report =body_structure_signed= false when the top-level boundary
+     parameter contains whitespace.
+  3. Compare root header names with =MessageParser::default().parse_headers(raw)=
+     instead of a full parse, and mention the extra parses in the
+     per-pass cost issue.
+  4. Add tab-padded and double-space-padded variants to the test, with
+     matching falsifying mutations in the unit's mutation kit.
+
+* Related
+
+  - =issues/2026-12-11-the-first-dkim-verification-of-each-polled-message-is-not-capped-per-pass.org=
+  - =issues/2026-12-11-email-thread-routing-and-addressing-trust-header-fields-the-signature-does-not-cover.org=

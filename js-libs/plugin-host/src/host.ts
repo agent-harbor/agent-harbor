@@ -371,6 +371,19 @@ export class PluginHost {
             case 'tuiFrame':
               tuiFrames.push({ contributionId: m.contributionId, ansi: m.ansi });
               break;
+            case 'timeseriesAppend':
+            case 'timeseriesQuery':
+            case 'storageDir':
+              // PF-AREQ6 / PF-AREQ7: the batch host keeps no state, so it
+              // answers at once rather than leaving the plugin waiting.
+              handle.postMessage({
+                type: 'storeResult',
+                reqId: m.reqId,
+                ok: false,
+                code: 'unavailable',
+                error: 'the batch plugin host keeps no state directory',
+              });
+              break;
             case 'error':
               finish(() => reject(new Error(m.message)));
               break;

@@ -301,6 +301,62 @@ impl Drop for TestEnv {
     }
 }
 
+/// SEC-498: a verb that finds no desktop session must not start one implicitly
+/// when it would drive the operator's own login session (`local` backend,
+/// the only backend on macOS). At the base `ah desktop tree` spawned a
+/// lifecycle host for one — on macOS an unauthenticated Appium in the real
+/// login session — with no request from the operator. Control: an
+/// on-demand `mock` session is still created implicitly.
+#[test]
+#[serial_test::serial(env)]
+#[cfg(target_os = "linux")]
+fn e2e_desktop_verb_does_not_implicitly_start_a_login_session_desktop() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let env = TestEnv::new("e2e_desktop_verb_does_not_implicitly_start_a_login_session_desktop");
+    let tmpdir = env._tmp.path().join("tmpdir");
+    fs::create_dir_all(&tmpdir).expect("TMPDIR");
+    let lifecycle_logs = tmpdir.join("ah-desktop-lifecycle-logs");
+
+    let mut local = env.command();
+    local
+        .env("AH_DESKTOP_SESSION_BACKEND", "local")
+        .env("TMPDIR", &tmpdir)
+        // Whatever happens, never reach the desktop of whoever runs the suite.
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .args(["desktop", "tree", "--json"]);
+    let refused = local.reliable_output().expect("run ah desktop tree");
+    env.log_output("tree-local", &["desktop", "tree", "--json"], &refused);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+
+    assert!(
+        !refused.status.success(),
+        "the verb must fail without a session"
+    );
+    assert!(
+        stderr.contains("ah desktop session new"),
+        "the refusal must name the explicit command; stderr: {stderr}"
+    );
+    assert!(
+        !lifecycle_logs.exists(),
+        "a lifecycle host was spawned for an implicit login-session desktop; {}",
+        env.failure_context()
+    );
+    let registry = env.runtime_dir.join("desktop-entities");
+    let registered = fs::read_dir(&registry).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(
+        registered, 0,
+        "a login-session desktop was registered implicitly"
+    );
+
+    // Control: the mock backend still creates its session on demand.
+    let mut mock = env.command();
+    mock.env("TMPDIR", &tmpdir).args(["desktop", "tree", "--json"]);
+    let created = mock.reliable_output().expect("run ah desktop tree (mock)");
+    env.log_output("tree-mock", &["desktop", "tree", "--json"], &created);
+    env.assert_success("mock tree", &created);
+}
+
 #[test]
 #[serial_test::serial(env)]
 #[cfg(target_os = "linux")]

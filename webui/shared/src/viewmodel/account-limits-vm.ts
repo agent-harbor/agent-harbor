@@ -76,6 +76,8 @@ import type {
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
 import { expirySeverity, factorKindLabel, formatExpiry } from './credentials-vm.js';
 import type { UrgencySeverity } from './credentials-vm.js';
 import { formatCountdown } from './session-account-affinity-vm.js';
@@ -174,32 +176,104 @@ export function toSyncLine(
   const server = status.server ?? '?';
   switch (status.state) {
     case 'local':
-      return { tone: 'muted', text: "This device's data only (no sync server)" };
+      return { tone: 'muted', text: format(t`This device's data only (no sync server)`) };
     case 'connected': {
-      const last =
-        status.last_sync_at_ms === undefined
-          ? ''
-          : `, last sync ${formatAge(Math.max(0, nowMs - status.last_sync_at_ms))}`;
-      return { tone: 'ok', text: `Merged from server ${server}${last}` };
+      if (status.last_sync_at_ms === undefined) {
+        return {
+          tone: 'ok',
+          text: format(
+            t({ comment: 'server: the sync server name' })`Merged from server ${server}`,
+          ),
+        };
+      }
+      const age = formatAge(Math.max(0, nowMs - status.last_sync_at_ms));
+      return {
+        tone: 'ok',
+        text: format(
+          t({
+            comment:
+              'server: the sync server name; age: how long ago, e.g. "12s ago" or "just now"',
+          })`Merged from server ${server}, last sync ${age}`,
+        ),
+      };
     }
     case 'unreachable': {
       const since =
         status.unreachable_since_ms === undefined
-          ? ''
-          : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
-      const reason =
+          ? null
+          : formatClockTime(status.unreachable_since_ms, nowMs, clock);
+      const why =
         status.reason === 'device_identity_required'
-          ? " (it refused this device's credential)"
+          ? 'refused'
           : status.reason === 'not_configured'
-            ? ' (not in the [servers] catalog)'
-            : '';
-      return {
-        tone: 'warning',
-        text: `Server ${server} unreachable${since}${reason} — showing this device's data`,
-      };
+            ? 'not_configured'
+            : null;
+      return { tone: 'warning', text: serverUnreachableText(server, since, why) };
     }
     default:
-      return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
+      return {
+        tone: 'muted',
+        text: format(
+          t({
+            comment: 'server: the sync server name',
+          })`Connecting to server ${server} — showing this device's data`,
+        ),
+      };
+  }
+}
+
+/** Why a sync server or hub is unreachable, when the daemon names a reason the operator fixes. */
+type UnreachableWhy = 'refused' | 'not_configured' | null;
+
+/**
+ * The sync line of an unreachable server (AL16), one whole sentence per
+ * combination of a known start time and a known reason.
+ */
+function serverUnreachableText(server: string, since: string | null, why: UnreachableWhy): string {
+  if (since === null) {
+    switch (why) {
+      case 'refused':
+        return format(
+          t({
+            comment: 'server: the sync server name',
+          })`Server ${server} unreachable (it refused this device's credential) — showing this device's data`,
+        );
+      case 'not_configured':
+        return format(
+          t({
+            comment: 'server: the sync server name; [servers] is a configuration section name',
+          })`Server ${server} unreachable (not in the [servers] catalog) — showing this device's data`,
+        );
+      default:
+        return format(
+          t({
+            comment: 'server: the sync server name',
+          })`Server ${server} unreachable — showing this device's data`,
+        );
+    }
+  }
+  switch (why) {
+    case 'refused':
+      return format(
+        t({
+          comment:
+            'server: the sync server name; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`Server ${server} unreachable since ${since} (it refused this device's credential) — showing this device's data`,
+      );
+    case 'not_configured':
+      return format(
+        t({
+          comment:
+            'server: the sync server name; since: a local clock time such as "13:02"; [servers] is a configuration section name',
+        })`Server ${server} unreachable since ${since} (not in the [servers] catalog) — showing this device's data`,
+      );
+    default:
+      return format(
+        t({
+          comment:
+            'server: the sync server name; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`Server ${server} unreachable since ${since} — showing this device's data`,
+      );
   }
 }
 
@@ -238,36 +312,155 @@ export interface ViewLineModel {
   text: string;
 }
 
-const LIVE_WORDS: Record<AccountLimitsLiveMode, string> = {
-  connecting: 'connecting',
-  live: 'live',
-  polling: 'updating every 60 s',
-};
+/** How the page receives updates, as the hub's view line says it (`· live`). */
+function liveWords(mode: AccountLimitsLiveMode): string {
+  switch (mode) {
+    case 'connecting':
+      return format(t({ ctx: 'live updates' })`connecting`);
+    case 'live':
+      return format(t({ ctx: 'live updates' })`live`);
+    case 'polling':
+      return format(t`updating every 60 s`);
+  }
+}
+
+/** A hub as the subject of a sentence: "Hub hub-a", or "The hub" when it has no name. */
+function hubSubject(hubName: string | null): string {
+  return hubName === null
+    ? format(t({ ctx: 'sentence subject' })`The hub`)
+    : format(
+        t({ ctx: 'sentence subject', comment: 'hubName: the hub server name' })`Hub ${hubName}`,
+      );
+}
+
+/** A hub inside a sentence: "hub hub-a", or "the hub" when it has no name. */
+function hubObject(hubName: string | null): string {
+  return hubName === null
+    ? format(t({ ctx: 'inside a sentence' })`the hub`)
+    : format(
+        t({ ctx: 'inside a sentence', comment: 'hubName: the hub server name' })`hub ${hubName}`,
+      );
+}
 
 /**
  * What the hub did, in words, from the view's `reason`: the fixed vocabulary
  * only, never the hub's response text (spec § Failure modes). An unknown
  * reason (a later daemon may add one) reads as "could not be read".
  */
-function hubFailurePhrase(hub: string, reason: string | undefined): string {
+function hubFailurePhrase(hub: string, reason: string | undefined, since: string | null): string {
+  if (since !== null) return hubFailureSincePhrase(hub, reason, since);
   switch (reason) {
     case 'unreachable':
-      return `${hub} unreachable`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} unreachable`,
+      );
     case 'timeout':
-      return `${hub} not answering`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} not answering`,
+      );
     case 'refused':
-      return `${hub} refused this device's credential`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} refused this device's credential`,
+      );
     case 'unavailable':
-      return `${hub} unavailable (server error)`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} unavailable (server error)`,
+      );
     case 'unsupported':
-      return `${hub} does not serve account limits`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} does not serve account limits`,
+      );
     // Milestone AL49: a hub named by several addresses (`fallback_urls`).
     case 'all_addresses_unreachable':
-      return `${hub} unreachable at every address`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} unreachable at every address`,
+      );
     case 'all_addresses_timeout':
-      return `${hub} not answering at any address`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} not answering at any address`,
+      );
     default:
-      return `${hub} could not be read`;
+      return format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} could not be read`,
+      );
+  }
+}
+
+/** {@link hubFailurePhrase} with the time the hub was lost (`since`, a friendly local time). */
+function hubFailureSincePhrase(hub: string, reason: string | undefined, since: string): string {
+  switch (reason) {
+    case 'unreachable':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} unreachable since ${since}`,
+      );
+    case 'timeout':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} not answering since ${since}`,
+      );
+    case 'refused':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} refused this device's credential since ${since}`,
+      );
+    case 'unavailable':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} unavailable (server error) since ${since}`,
+      );
+    case 'unsupported':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} does not serve account limits since ${since}`,
+      );
+    case 'all_addresses_unreachable':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} unreachable at every address since ${since}`,
+      );
+    case 'all_addresses_timeout':
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} not answering at any address since ${since}`,
+      );
+    default:
+      return format(
+        t({
+          comment:
+            'hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"',
+        })`${hub} could not be read since ${since}`,
+      );
   }
 }
 
@@ -279,17 +472,46 @@ function hubFailurePhrase(hub: string, reason: string | undefined): string {
  * does not carry the bound itself, so the line names the copy's time.
  */
 function copyPhrase(view: AccountLimitsView, nowMs: number, clock: ClockFormat): string {
-  const asOf = typeof view.as_of_ms === 'number' ? view.as_of_ms : null;
+  const asOf =
+    typeof view.as_of_ms === 'number' ? formatClockTime(view.as_of_ms, nowMs, clock) : null;
   if (view.scope === 'own_device') {
-    const fleet =
-      asOf === null
-        ? 'this device has no fleet copy'
-        : `the fleet copy, as of ${formatClockTime(asOf, nowMs, clock)}, is too old to show`;
-    return `showing this device's own readings only (${fleet})`;
+    return asOf === null
+      ? format(t`showing this device's own readings only (this device has no fleet copy)`)
+      : format(
+          t({
+            comment: 'asOf: a local clock time such as "12:58" or "Thu 12:58"',
+          })`showing this device's own readings only (the fleet copy, as of ${asOf}, is too old to show)`,
+        );
   }
   return asOf === null
-    ? "showing this device's local copy"
-    : `showing this device's local copy as of ${formatClockTime(asOf, nowMs, clock)}`;
+    ? format(t`showing this device's local copy`)
+    : format(
+        t({
+          comment: 'asOf: a local clock time such as "12:58" or "Thu 12:58"',
+        })`showing this device's local copy as of ${asOf}`,
+      );
+}
+
+/** {@link copyPhrase} opening a sentence (the `local` origin's line). */
+function copyPhraseSentence(view: AccountLimitsView, nowMs: number, clock: ClockFormat): string {
+  const asOf =
+    typeof view.as_of_ms === 'number' ? formatClockTime(view.as_of_ms, nowMs, clock) : null;
+  if (view.scope === 'own_device') {
+    return asOf === null
+      ? format(t`Showing this device's own readings only (this device has no fleet copy)`)
+      : format(
+          t({
+            comment: 'asOf: a local clock time such as "12:58" or "Thu 12:58"',
+          })`Showing this device's own readings only (the fleet copy, as of ${asOf}, is too old to show)`,
+        );
+  }
+  return asOf === null
+    ? format(t`Showing this device's local copy`)
+    : format(
+        t({
+          comment: 'asOf: a local clock time such as "12:58" or "Thu 12:58"',
+        })`Showing this device's local copy as of ${asOf}`,
+      );
 }
 
 /** Options of {@link toViewLine}. */
@@ -327,18 +549,22 @@ export function toViewLine(
       origin: 'local',
       tone: 'warning',
       banner: true,
-      text: "Showing this device's local copy; this daemon does not report a hub view",
+      text: format(t`Showing this device's local copy; this daemon does not report a hub view`),
     };
   }
   const hubName = typeof view.hub === 'string' && view.hub !== '' ? view.hub : null;
   switch (view.origin) {
     case 'hub': {
-      const live = options.live === undefined ? '' : ` · ${LIVE_WORDS[options.live]}`;
+      const live = options.live === undefined ? '' : ` · ${liveWords(options.live)}`;
+      const fleetView =
+        hubName === null
+          ? format(t`Fleet view from this hub`)
+          : format(t({ comment: 'hubName: the hub server name' })`Fleet view from hub ${hubName}`);
       return {
         origin: 'hub',
         tone: 'info',
         banner: false,
-        text: `${hubName === null ? 'Fleet view from this hub' : `Fleet view from hub ${hubName}`}${live}`,
+        text: `${fleetView}${live}`,
       };
     }
     case 'local_only':
@@ -346,34 +572,63 @@ export function toViewLine(
         origin: 'local_only',
         tone: 'info',
         banner: false,
-        text: "This device's data only (no hub configured)",
+        text: format(t`This device's data only (no hub configured)`),
       };
     case 'local_fallback': {
-      const hub = hubName === null ? 'The hub' : `Hub ${hubName}`;
       const since =
         typeof view.hub_unreachable_since_ms === 'number'
-          ? ` since ${formatClockTime(view.hub_unreachable_since_ms, nowMs, clock)}`
-          : '';
+          ? formatClockTime(view.hub_unreachable_since_ms, nowMs, clock)
+          : null;
+      const failure = hubFailurePhrase(hubSubject(hubName), view.reason, since);
+      const copy = copyPhrase(view, nowMs, clock);
       // A refused credential is the one failure the operator fixes on this
       // device: name the catalog entry and the command (spec § Failure modes).
-      const fix =
-        view.reason === 'refused'
-          ? `. Check its [servers${hubName === null ? '' : `.${hubName}`}] entry, or run ah login${hubName === null ? '' : ` --server ${hubName}`}`
-          : '';
+      // Both are configuration and a command line, never translated.
+      let text: string;
+      if (view.reason === 'refused') {
+        const entry = `[servers${hubName === null ? '' : `.${hubName}`}]`;
+        const command = `ah login${hubName === null ? '' : ` --server ${hubName}`}`;
+        text = format(
+          t({
+            comment:
+              'failure: what went wrong with the hub; copy: which copy the page shows instead; entry: a configuration section such as "[servers.hub-a]"; command: a shell command such as "ah login --server hub-a"',
+          })`${failure}; ${copy}. Check its ${entry} entry, or run ${command}`,
+        );
+      } else {
+        text = format(
+          t({
+            comment:
+              'failure: what went wrong with the hub, e.g. "Hub hub-a unreachable since 13:02"; copy: which copy the page shows instead, e.g. "showing this device\'s local copy as of 12:58"',
+          })`${failure}; ${copy}`,
+        );
+      }
       return {
         origin: 'local_fallback',
         tone: 'warning',
         banner: true,
-        text: `${hubFailurePhrase(hub, view.reason)}${since}; ${copyPhrase(view, nowMs, clock)}${fix}`,
+        text,
       };
     }
     case 'local': {
-      const hub = hubName === null ? 'the hub' : `hub ${hubName}`;
+      const copy = copyPhraseSentence(view, nowMs, clock);
       return {
         origin: 'local',
         tone: 'warning',
         banner: true,
-        text: `${sentenceStart(copyPhrase(view, nowMs, clock))}, as asked; not ${hub}'s fleet view`,
+        text:
+          hubName === null
+            ? format(
+                t({
+                  comment:
+                    'copy: which copy the page shows, e.g. "Showing this device\'s local copy as of 12:58"',
+                })`${copy}, as asked; not the hub's fleet view`,
+              )
+            : format(
+                t({
+                  comment:
+                    'copy: which copy the page shows, e.g. "Showing this device\'s local copy as of 12:58"; hubName: the hub server name',
+                })`${copy}, as asked; not hub ${hubName}'s fleet view`,
+              ),
       };
     }
     default:
@@ -383,14 +638,9 @@ export function toViewLine(
         origin: view.origin,
         tone: 'warning',
         banner: true,
-        text: "Showing data that is not the hub's fleet view",
+        text: format(t`Showing data that is not the hub's fleet view`),
       };
   }
-}
-
-/** `text` with its first letter capitalized. */
-function sentenceStart(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 /**
@@ -407,30 +657,79 @@ export function toPushLine(
   clock: ClockFormat = {},
 ): SyncLineModel | null {
   if (!status) return null;
-  const named = typeof status.server === 'string' && status.server !== '';
+  const hubName = typeof status.server === 'string' && status.server !== '' ? status.server : null;
   if (status.state === 'unreachable') {
     const since =
       status.unreachable_since_ms === undefined
-        ? ''
-        : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
-    const why =
+        ? null
+        : formatClockTime(status.unreachable_since_ms, nowMs, clock);
+    const why: UnreachableWhy =
       status.reason === 'device_identity_required' || status.reason === 'refused'
-        ? " (it refused this device's credential)"
+        ? 'refused'
         : status.reason === 'not_configured'
-          ? ' (not in the [servers] catalog)'
-          : '';
-    return {
-      tone: 'warning',
-      text: `This device's readings have not reached ${named ? `hub ${status.server}` : 'the hub'}${since}${why}`,
-    };
+          ? 'not_configured'
+          : null;
+    return { tone: 'warning', text: readingsNotReachedText(hubObject(hubName), since, why) };
   }
   if (status.state === 'connected' && status.reason === 'hub_partial') {
+    const hub = hubSubject(hubName);
     return {
       tone: 'warning',
-      text: `${named ? `Hub ${status.server}` : 'The hub'} does not store credential expiry or refresh state; update it`,
+      text: format(
+        t({
+          comment: 'hub: "Hub hub-a" or "The hub", the subject of the sentence',
+        })`${hub} does not store credential expiry or refresh state; update it`,
+      ),
     };
   }
   return null;
+}
+
+/** The push line of readings that do not reach the hub, one sentence per combination. */
+function readingsNotReachedText(hub: string, since: string | null, why: UnreachableWhy): string {
+  if (since === null) {
+    switch (why) {
+      case 'refused':
+        return format(
+          t({
+            comment: 'hub: "hub hub-a" or "the hub"',
+          })`This device's readings have not reached ${hub} (it refused this device's credential)`,
+        );
+      case 'not_configured':
+        return format(
+          t({
+            comment: 'hub: "hub hub-a" or "the hub"; [servers] is a configuration section name',
+          })`This device's readings have not reached ${hub} (not in the [servers] catalog)`,
+        );
+      default:
+        return format(
+          t({
+            comment: 'hub: "hub hub-a" or "the hub"',
+          })`This device's readings have not reached ${hub}`,
+        );
+    }
+  }
+  switch (why) {
+    case 'refused':
+      return format(
+        t({
+          comment: 'hub: "hub hub-a" or "the hub"; since: a local clock time such as "13:02"',
+        })`This device's readings have not reached ${hub} since ${since} (it refused this device's credential)`,
+      );
+    case 'not_configured':
+      return format(
+        t({
+          comment:
+            'hub: "hub hub-a" or "the hub"; since: a local clock time such as "13:02"; [servers] is a configuration section name',
+        })`This device's readings have not reached ${hub} since ${since} (not in the [servers] catalog)`,
+      );
+    default:
+      return format(
+        t({
+          comment: 'hub: "hub hub-a" or "the hub"; since: a local clock time such as "13:02"',
+        })`This device's readings have not reached ${hub} since ${since}`,
+      );
+  }
 }
 
 /** What applying an SSE update did. */
@@ -835,10 +1134,39 @@ export function bankedResetsOf(
   const next = (row ? row.reset_at_ms : served?.next_available_at_ms) ?? null;
   const window = (row ? row.label : served?.window) ?? null;
   const codex = account.limit_provider === 'openai-chatgpt';
-  let label = `${count} ${codex ? 'banked' : 'available'}`;
+  let label = codex
+    ? format(
+        tn(
+          '{$count} banked',
+          '{$count} banked',
+          { count },
+          { comment: 'count: banked rate-limit resets' },
+        ),
+      )
+    : format(
+        tn(
+          '{$count} available',
+          '{$count} available',
+          { count },
+          { comment: 'count: rate-limit resets usable now' },
+        ),
+      );
   if (count === 0 && next !== null) {
     const at = formatClockTime(next, nowMs, clock);
-    label = next <= nowMs ? `next: ${at} (passed; not observed since)` : `next: ${at}`;
+    label =
+      next <= nowMs
+        ? format(
+            t({
+              comment:
+                'at: a local clock time such as "18:00" when the next reset became available',
+            })`next: ${at} (passed; not observed since)`,
+          )
+        : format(
+            t({
+              comment:
+                'at: a local clock time such as "18:00" when the next reset becomes available',
+            })`next: ${at}`,
+          );
   }
   // Claude's grants (CLD-M10): the expiry row read with the same body.
   const expiryRow = row
@@ -854,12 +1182,34 @@ export function bankedResetsOf(
       ? ((expiryRow ? expiryRow.reset_at_ms : served?.expires_at_ms) ?? null)
       : null;
   if (bankedCount !== null) {
-    label = `${bankedCount} banked`;
+    label = format(
+      tn(
+        '{$bankedCount} banked',
+        '{$bankedCount} banked',
+        { bankedCount },
+        { comment: 'bankedCount: banked rate-limit resets' },
+      ),
+    );
     if (expiresAtMs !== null) {
       const at = formatClockTime(expiresAtMs, nowMs, clock);
-      label += expiresAtMs <= nowMs ? ` · expired ${at}` : ` · expires ${at}`;
+      label +=
+        ' · ' +
+        (expiresAtMs <= nowMs
+          ? format(t({ comment: 'at: a local clock time such as "18:00"' })`expired ${at}`)
+          : format(t({ comment: 'at: a local clock time such as "18:00"' })`expires ${at}`));
     }
-    if (count > 0) label += ` · ${count} usable`;
+    if (count > 0) {
+      label +=
+        ' · ' +
+        format(
+          tn(
+            '{$count} usable',
+            '{$count} usable',
+            { count },
+            { comment: 'count: banked rate-limit resets usable now' },
+          ),
+        );
+    }
   }
   return {
     count,
@@ -1362,12 +1712,42 @@ export const DEFAULT_SORT: AccountLimitsSortMode = 'underutilization';
 
 /** The sort choices, in the order the control lists them. */
 export const SORT_OPTIONS: ReadonlyArray<{ value: AccountLimitsSortMode; label: string }> = [
-  { value: 'underutilization', label: '5h underutilization' },
-  { value: 'nearest_reset', label: 'Nearest reset' },
-  { value: 'alphabetical', label: 'Alphabetical' },
-  { value: 'account_age', label: 'Account age (oldest first)' },
-  { value: 'availability', label: 'Soonest available' },
-  { value: 'provider', label: 'By provider' },
+  {
+    value: 'underutilization',
+    get label() {
+      return format(t`5h underutilization`);
+    },
+  },
+  {
+    value: 'nearest_reset',
+    get label() {
+      return format(t`Nearest reset`);
+    },
+  },
+  {
+    value: 'alphabetical',
+    get label() {
+      return format(t({ ctx: 'sort order' })`Alphabetical`);
+    },
+  },
+  {
+    value: 'account_age',
+    get label() {
+      return format(t`Account age (oldest first)`);
+    },
+  },
+  {
+    value: 'availability',
+    get label() {
+      return format(t`Soonest available`);
+    },
+  },
+  {
+    value: 'provider',
+    get label() {
+      return format(t({ ctx: 'sort order' })`By provider`);
+    },
+  },
 ];
 
 /**
@@ -1542,6 +1922,11 @@ export interface ExpiryModel {
  */
 export const ORDERING_DECIDED_LABEL = 'ordering decided this binding';
 
+/** {@link ORDERING_DECIDED_LABEL} in the interface language. */
+function orderingDecidedLabel(): string {
+  return format(t`ordering decided this binding`);
+}
+
 /** What the card says of an account's latest binding (EWS10). */
 export interface BindingDecisionModel {
   /** Whether the weekly-reset ordering decided the binding (MAS-AREQ7). */
@@ -1570,22 +1955,44 @@ export function toBindingDecisionModel(
   const reason = typeof binding.reason === 'string' ? binding.reason.trim() : '';
   return {
     orderingDecided,
-    orderingLabel: orderingDecided ? ORDERING_DECIDED_LABEL : null,
+    orderingLabel: orderingDecided ? orderingDecidedLabel() : null,
     reason,
-    reasonLabel: reason === '' ? 'reason not stated' : `reason: ${reason.replaceAll('_', ' ')}`,
+    reasonLabel: reasonLabelOf(reason),
     atMs: binding.at_ms,
   };
 }
 
+/** `reason: load fallback`, or `reason not stated`; the reason is the proxy host's own word. */
+function reasonLabelOf(reason: string): string {
+  if (reason === '') return format(t`reason not stated`);
+  const words = reason.replaceAll('_', ' ');
+  return format(
+    t({
+      comment:
+        'words: the proxy host\'s decision reason code, e.g. "load fallback"; not translated',
+    })`reason: ${words}`,
+  );
+}
+
 /** `3d 12h`, `5h 30m` or `45m`: the span to a reset in the card's words. */
-export function formatDaysToReset(days: number): string {
-  const totalMinutes = Math.max(0, Math.round(days * 24 * 60));
+export function formatDaysToReset(span: number): string {
+  const totalMinutes = Math.max(0, Math.round(span * 24 * 60));
+
   const d = Math.floor(totalMinutes / (24 * 60));
   const h = Math.floor(totalMinutes / 60) % 24;
   const m = totalMinutes % 60;
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  return `${m}m`;
+  const [days, hours, minutes] = [String(d), String(h), String(m)];
+  if (d > 0)
+    return format(
+      t({ comment: 'days, hours: numbers; d and h abbreviate days and hours' })`${days}d ${hours}h`,
+    );
+  if (h > 0)
+    return format(
+      t({
+        comment: 'hours, minutes: numbers; h and m abbreviate hours and minutes',
+      })`${hours}h ${minutes}m`,
+    );
+  return format(t({ comment: 'minutes: a number; m abbreviates minutes' })`${minutes}m`);
 }
 
 /** The card's expiry lines for `account` at `nowMs`. */
@@ -1595,17 +2002,29 @@ export function toExpiryModel(
   clock?: ClockFormat,
 ): ExpiryModel {
   const weekly = weeklyExpiryOf(account.windows, nowMs);
-  let weeklyResetLabel = 'Weekly reset unknown';
+  let weeklyResetLabel = format(t`Weekly reset unknown`);
   if (weekly !== null) {
-    weeklyResetLabel =
-      weekly.daysToReset === null
-        ? 'Weekly window rolled over'
-        : `Weekly reset ${formatClockTime(weekly.resetAtMs, nowMs, clock)} (in ${formatDaysToReset(weekly.daysToReset)})`;
+    if (weekly.daysToReset === null) {
+      weeklyResetLabel = format(t`Weekly window rolled over`);
+    } else {
+      const at = formatClockTime(weekly.resetAtMs, nowMs, clock);
+      const span = formatDaysToReset(weekly.daysToReset);
+      weeklyResetLabel = format(
+        t({
+          comment: 'at: a local clock time such as "Thu 18:00"; span: the time left, e.g. "3d 12h"',
+        })`Weekly reset ${at} (in ${span})`,
+      );
+    }
   }
-  const unspentLabel =
-    weekly?.unspentShare === null || weekly?.unspentShare === undefined
-      ? 'unspent share unknown'
-      : `${Math.round(weekly.unspentShare * 100)}% unspent`;
+  let unspentLabel: string;
+  if (weekly?.unspentShare === null || weekly?.unspentShare === undefined) {
+    unspentLabel = format(t`unspent share unknown`);
+  } else {
+    const percent = String(Math.round(weekly.unspentShare * 100));
+    unspentLabel = format(
+      t({ comment: 'percent: a whole number from 0 to 100' })`${percent}% unspent`,
+    );
+  }
   return {
     weekly,
     weeklyResetLabel,
@@ -1734,8 +2153,9 @@ export function providerOptions(
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
+// Product and company names, which are not translated; the two descriptive
+// labels are localized in providerLabel.
 const PROVIDER_LABELS: Record<string, string> = {
-  anthropic: 'Claude subscription',
   'anthropic-api': 'Anthropic API',
   'openai-chatgpt': 'ChatGPT / Codex',
   'openai-api': 'OpenAI API',
@@ -1751,11 +2171,12 @@ const PROVIDER_LABELS: Record<string, string> = {
   zai: 'Z.ai',
   minimax: 'MiniMax',
   qwen: 'Qwen',
-  unknown: 'Other providers',
 };
 
 /** A human label for a limit provider; an unknown id is shown as is. */
 export function providerLabel(provider: string): string {
+  if (provider === 'anthropic') return format(t`Claude subscription`);
+  if (provider === 'unknown') return format(t`Other providers`);
   return PROVIDER_LABELS[provider] ?? provider;
 }
 
@@ -1824,7 +2245,14 @@ export function formatResetCountdown(ms: number): string {
   if (whole >= DAY_MS) {
     const days = Math.floor(whole / DAY_MS);
     const hours = Math.floor((whole % DAY_MS) / HOUR_MS);
-    return `${days}d ${String(hours).padStart(2, '0')}h`;
+    const dayCount = String(days);
+    const paddedHours = String(hours).padStart(2, '0');
+    return format(
+      t({
+        comment:
+          'dayCount, paddedHours: numbers (hours as two digits); d and h abbreviate days and hours',
+      })`${dayCount}d ${paddedHours}h`,
+    );
   }
   return formatCountdown(whole / SECOND_MS);
 }
@@ -1835,24 +2263,49 @@ export function formatResetCountdown(ms: number): string {
  */
 export function formatCompactDuration(ms: number): string {
   const whole = Math.max(0, ms);
-  if (whole < MINUTE_MS) return `${Math.floor(whole / SECOND_MS)}s`;
-  if (whole < HOUR_MS) return `${Math.floor(whole / MINUTE_MS)}m`;
-  if (whole < DAY_MS) {
-    const hours = Math.floor(whole / HOUR_MS);
-    const minutes = Math.floor((whole % HOUR_MS) / MINUTE_MS);
-    return `${hours}h${String(minutes).padStart(2, '0')}m`;
+  if (whole < MINUTE_MS) {
+    const seconds = String(Math.floor(whole / SECOND_MS));
+    return format(
+      t({ comment: 'seconds: a number; s abbreviates seconds (compact)' })`${seconds}s`,
+    );
   }
-  const days = Math.floor(whole / DAY_MS);
-  return `${days}d${Math.floor((whole % DAY_MS) / HOUR_MS)}h`;
+  if (whole < HOUR_MS) {
+    const minutes = String(Math.floor(whole / MINUTE_MS));
+    return format(
+      t({ comment: 'minutes: a number; m abbreviates minutes (compact)' })`${minutes}m`,
+    );
+  }
+  if (whole < DAY_MS) {
+    const hours = String(Math.floor(whole / HOUR_MS));
+    const minutes = String(Math.floor((whole % HOUR_MS) / MINUTE_MS)).padStart(2, '0');
+    return format(
+      t({
+        comment: 'hours, minutes: numbers (minutes as two digits); compact, no space',
+      })`${hours}h${minutes}m`,
+    );
+  }
+  const days = String(Math.floor(whole / DAY_MS));
+  const dayHours = String(Math.floor((whole % DAY_MS) / HOUR_MS));
+  return format(t({ comment: 'days, dayHours: numbers; compact, no space' })`${days}d${dayHours}h`);
 }
 
 /** An age as its largest unit: `just now`, `12s ago`, `3m ago`, `2h ago`, `4d ago`. */
 export function formatAge(ms: number): string {
-  if (ms < 5 * SECOND_MS) return 'just now';
-  if (ms < MINUTE_MS) return `${Math.floor(ms / SECOND_MS)}s ago`;
-  if (ms < HOUR_MS) return `${Math.floor(ms / MINUTE_MS)}m ago`;
-  if (ms < DAY_MS) return `${Math.floor(ms / HOUR_MS)}h ago`;
-  return `${Math.floor(ms / DAY_MS)}d ago`;
+  if (ms < 5 * SECOND_MS) return format(t`just now`);
+  if (ms < MINUTE_MS) {
+    const seconds = String(Math.floor(ms / SECOND_MS));
+    return format(t({ comment: 'seconds: a number; s abbreviates seconds' })`${seconds}s ago`);
+  }
+  if (ms < HOUR_MS) {
+    const minutes = String(Math.floor(ms / MINUTE_MS));
+    return format(t({ comment: 'minutes: a number; m abbreviates minutes' })`${minutes}m ago`);
+  }
+  if (ms < DAY_MS) {
+    const hours = String(Math.floor(ms / HOUR_MS));
+    return format(t({ comment: 'hours: a number; h abbreviates hours' })`${hours}h ago`);
+  }
+  const days = String(Math.floor(ms / DAY_MS));
+  return format(t({ comment: 'days: a number; d abbreviates days' })`${days}d ago`);
 }
 
 /** How clock times are formatted. Injectable so tests are deterministic. */
@@ -1885,26 +2338,26 @@ function localYear(atMs: number, timeZone: string | undefined): string {
  * `14:05` on the day of `nowMs`; the weekday within six days either way
  * (`Thu 14:05`); otherwise the date (`Oct 19, 14:05`), with the year when it
  * is not the current one (`Oct 19, 2025, 14:05`). In the browser's time zone
- * and locale unless `format` names others.
+ * and locale unless `clock` names others.
  */
-export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+export function formatClockTime(atMs: number, nowMs: number, clock: ClockFormat = {}): string {
   const days = Math.abs(
-    localDayNumber(atMs, format.timeZone) - localDayNumber(nowMs, format.timeZone),
+    localDayNumber(atMs, clock.timeZone) - localDayNumber(nowMs, clock.timeZone),
   );
-  const sameYear = localYear(atMs, format.timeZone) === localYear(nowMs, format.timeZone);
+  const sameYear = localYear(atMs, clock.timeZone) === localYear(nowMs, clock.timeZone);
   let date: Intl.DateTimeFormatOptions = {};
   if (days >= 1 && days <= 6) date = { weekday: 'short' };
   else if (days > 6) {
     date = { month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) };
   }
   const options: Intl.DateTimeFormatOptions = {
-    timeZone: format.timeZone,
+    timeZone: clock.timeZone,
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
     ...date,
   };
-  return new Intl.DateTimeFormat(format.locale, options).format(atMs);
+  return new Intl.DateTimeFormat(clock.locale, options).format(atMs);
 }
 
 /**
@@ -1912,34 +2365,49 @@ export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat
  * when it is not the current one (`Oct 21, 2025`). For dates without a time
  * of day (a factor's enrolment, an implausibly distant expiry).
  */
-export function formatFriendlyDate(atMs: number, nowMs: number, format: ClockFormat = {}): string {
-  const sameYear = localYear(atMs, format.timeZone) === localYear(nowMs, format.timeZone);
-  return new Intl.DateTimeFormat(format.locale, {
-    timeZone: format.timeZone,
+export function formatFriendlyDate(atMs: number, nowMs: number, clock: ClockFormat = {}): string {
+  const sameYear = localYear(atMs, clock.timeZone) === localYear(nowMs, clock.timeZone);
+  return new Intl.DateTimeFormat(clock.locale, {
+    timeZone: clock.timeZone,
     month: 'short',
     day: 'numeric',
     ...(sameYear ? {} : { year: 'numeric' }),
   }).format(atMs);
 }
 
-const WINDOW_KIND_LABELS: Record<string, string> = {
-  rolling_5h: '5-hour',
-  weekly: 'Weekly',
-  daily: 'Daily',
-  monthly: 'Monthly',
-  per_minute: 'Per minute',
-  credits: 'Credits',
-  overage: 'Extension usage',
-  other: 'Other',
-};
+/** The label of a window kind; an unknown kind is shown as is. */
+function windowKindLabel(kind: string): string {
+  switch (kind) {
+    case 'rolling_5h':
+      return format(t({ ctx: 'limit window' })`5-hour`);
+    case 'weekly':
+      return format(t({ ctx: 'limit window' })`Weekly`);
+    case 'daily':
+      return format(t({ ctx: 'limit window' })`Daily`);
+    case 'monthly':
+      return format(t({ ctx: 'limit window' })`Monthly`);
+    case 'per_minute':
+      return format(t({ ctx: 'limit window' })`Per minute`);
+    case 'credits':
+      return format(t({ ctx: 'limit window' })`Credits`);
+    case 'overage':
+      return format(t({ ctx: 'limit window' })`Extension usage`);
+    case 'other':
+      return format(t({ ctx: 'limit window' })`Other`);
+    default:
+      return kind;
+  }
+}
 
 /**
  * A window's label: its kind, narrowed by its scope (`Weekly · opus`), with
  * the provider's own name when the kind is `other` and the provider gave one.
  */
 export function windowLabel(window: AccountLimitWindow): string {
-  const kind = WINDOW_KIND_LABELS[window.window_kind] ?? window.window_kind;
-  const base = window.window_kind === 'other' && window.label ? window.label : kind;
+  const base =
+    window.window_kind === 'other' && window.label
+      ? window.label
+      : windowKindLabel(window.window_kind);
   return window.scope ? `${base} · ${window.scope}` : base;
 }
 
@@ -1948,15 +2416,15 @@ export function sourceLabel(source: string): string {
   switch (source) {
     case 'proxy_header':
     case 'proxy_body':
-      return 'proxy';
+      return format(t({ ctx: 'observation source' })`proxy`);
     case 'provider_api':
-      return 'provider API';
+      return format(t({ ctx: 'observation source' })`provider API`);
     case 'browser_page':
-      return 'browser';
+      return format(t({ ctx: 'observation source' })`browser`);
     case 'agent_output':
-      return 'agent output';
+      return format(t({ ctx: 'observation source' })`agent output`);
     case 'legacy_accounts_toml':
-      return 'legacy import';
+      return format(t({ ctx: 'observation source' })`legacy import`);
     default:
       return source;
   }
@@ -1973,12 +2441,69 @@ function formatNumber(value: number): string {
  */
 export function formatBalance(window: AccountLimitWindow): string {
   if (window.limit_value === null) {
-    return window.label === 'unlimited' ? 'unlimited' : 'unknown';
+    return window.label === 'unlimited'
+      ? format(t({ ctx: 'balance' })`unlimited`)
+      : format(t({ ctx: 'balance' })`unknown`);
   }
   const amount = window.limit_value.toFixed(2);
   const unit = window.unit;
-  if (!unit || unit === 'credits') return `${amount} credits`;
-  return `${amount} ${unit.toUpperCase()}`;
+  if (!unit || unit === 'credits') {
+    return format(
+      t({ comment: 'amount: a number with two decimals, e.g. "50.00"' })`${amount} credits`,
+    );
+  }
+  const currency = unit.toUpperCase();
+  return format(
+    t({
+      comment: 'amount: a number with two decimals; currency: a currency or unit code, e.g. "USD"',
+    })`${amount} ${currency}`,
+  );
+}
+
+/** A whole percentage, `72%`. */
+function percentText(value: number): string {
+  const percent = String(Math.round(value));
+  return format(t({ comment: 'percent: a whole number' })`${percent}%`);
+}
+
+/** `limited`: a depleted window's word (the dense bar's share and its ETA). */
+function limitedWord(): string {
+  return format(t({ ctx: 'limit state' })`limited`);
+}
+
+/** `reset since`: a window whose reset passed without a reading since. */
+function resetSinceLabel(): string {
+  return format(t`reset since`);
+}
+
+/** `Refreshing…`: a refresh runs (the button, its status, the Refresh all button). */
+function refreshingLabel(): string {
+  return format(t`Refreshing…`);
+}
+
+/** `signed out`: an account the provider reports signed out. */
+function signedOutWord(): string {
+  return format(t({ ctx: 'account state' })`signed out`);
+}
+
+/** `credential refused`: the provider refused the account's credential. */
+function credentialRefusedWord(): string {
+  return format(t`credential refused`);
+}
+
+/** `stale`: a reading older than its freshness budget. */
+function staleWord(): string {
+  return format(t({ ctx: 'freshness' })`stale`);
+}
+
+/** `Browser session`: a credential kind, and the expiry row of one. */
+function browserSessionLabel(): string {
+  return format(t`Browser session`);
+}
+
+/** `refresh failed`: the dense row's word on a failed refresh. */
+function refreshFailedWord(): string {
+  return format(t`refresh failed`);
 }
 
 // =============================================================================
@@ -2237,24 +2762,26 @@ export interface TablePlaceholderModel {
   hint: string | null;
 }
 
-const TABLE_PLACEHOLDERS: Record<TablePlaceholderKind, TablePlaceholderModel> = {
-  loading: { kind: 'loading', title: 'Loading account limits…', hint: null },
-  unavailable: {
-    kind: 'unavailable',
-    title: 'No account limits to show yet',
-    hint: 'The list could not be read; the page keeps trying.',
-  },
-  empty: {
-    kind: 'empty',
-    title: 'No accounts yet',
-    hint: 'Add an agent account on the Credentials page to see its limits here.',
-  },
-  filtered: { kind: 'filtered', title: 'No account matches these filters.', hint: null },
-};
-
-/** The placeholder of `kind` (a fresh copy). */
+/** The placeholder of `kind` (a fresh copy, in the interface language). */
 export function tablePlaceholder(kind: TablePlaceholderKind): TablePlaceholderModel {
-  return { ...TABLE_PLACEHOLDERS[kind] };
+  switch (kind) {
+    case 'loading':
+      return { kind, title: format(t`Loading account limits…`), hint: null };
+    case 'unavailable':
+      return {
+        kind,
+        title: format(t`No account limits to show yet`),
+        hint: format(t`The list could not be read; the page keeps trying.`),
+      };
+    case 'empty':
+      return {
+        kind,
+        title: format(t`No accounts yet`),
+        hint: format(t`Add an agent account on the Credentials page to see its limits here.`),
+      };
+    case 'filtered':
+      return { kind, title: format(t`No account matches these filters.`), hint: null };
+  }
 }
 
 /**
@@ -2332,18 +2859,33 @@ export function toWindowMeterModel(
   let resetLabel: string | null = null;
   if (reset !== null && resetClock !== null) {
     if (rolledOver) {
-      resetLabel = `reset ${resetClock} — not observed since`;
+      resetLabel = format(
+        t({
+          comment: 'resetClock: a local clock time such as "14:05"',
+        })`reset ${resetClock} — not observed since`,
+      );
     } else if (freshness === 'held') {
-      resetLabel = `limited until ${resetClock} (in ${formatResetCountdown(reset - nowMs)})`;
+      const countdown = formatResetCountdown(reset - nowMs);
+      resetLabel = format(
+        t({
+          comment:
+            'resetClock: a local clock time such as "14:05"; countdown: the time left, e.g. "22m 05s"',
+        })`limited until ${resetClock} (in ${countdown})`,
+      );
     } else if (reset > nowMs) {
-      resetLabel = `resets in ${formatResetCountdown(reset - nowMs)}`;
+      const countdown = formatResetCountdown(reset - nowMs);
+      resetLabel = format(
+        t({
+          comment: 'countdown: the time left, e.g. "1h 12m" or "3d 04h"',
+        })`resets in ${countdown}`,
+      );
     }
   }
 
   // AL51: a rolled-over window shows no share, not the presumed 0 %.
   let percentLabel = '—';
   if (rolledOver) percentLabel = '';
-  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+  else if (used !== null) percentLabel = percentText(used);
 
   // An overage the provider rejected: extra usage is not available, which
   // is no limit to wait for (AL-INVALID-FIX).
@@ -2355,7 +2897,7 @@ export function toWindowMeterModel(
       freshness,
       tone: 'unknown',
       barPercent: null,
-      percentLabel: 'not available',
+      percentLabel: format(t({ ctx: 'extra usage' })`not available`),
       usedLabel: null,
       balanceLabel: null,
       resetLabel: null,
@@ -2448,7 +2990,11 @@ export interface LimitBarModel {
  * same (`ah_account_limits_hub::dense::rolled_over_cell`).
  */
 export function rolledOverCellLabel(resetClock: string | null): string {
-  return resetClock === null ? 'reset since' : `reset at ${resetClock}`;
+  return resetClock === null
+    ? resetSinceLabel()
+    : format(
+        t({ comment: 'resetClock: a local clock time such as "14:05"' })`reset at ${resetClock}`,
+      );
 }
 
 /**
@@ -2456,7 +3002,18 @@ export function rolledOverCellLabel(resetClock: string | null): string {
  * `5h limit reset at 14:05; not read since`.
  */
 export function rolledOverDescription(label: string, resetClock: string | null): string {
-  return `${label} limit ${rolledOverCellLabel(resetClock)}; not read since`;
+  return resetClock === null
+    ? format(
+        t({
+          comment: 'label: the window\'s name, e.g. "5h" or "Weekly"',
+        })`${label} limit reset since; not read since`,
+      )
+    : format(
+        t({
+          comment:
+            'label: the window\'s name, e.g. "5h" or "Weekly"; resetClock: a local clock time such as "14:05"',
+        })`${label} limit reset at ${resetClock}; not read since`,
+      );
 }
 
 /**
@@ -2487,47 +3044,100 @@ export function toLimitEtaModel(
     window.reset_at_ms === null ? null : formatClockTime(window.reset_at_ms, nowMs, clock);
   switch (eta.state) {
     case 'exhausts_at': {
-      const at = eta.atMs ?? nowMs;
+      const atMs = eta.atMs ?? nowMs;
+      const duration = formatCompactDuration(atMs - nowMs);
+      const at = formatClockTime(atMs, nowMs, clock);
       return {
         state: eta.state,
-        label: `limit in ~${formatCompactDuration(at - nowMs)}`,
+        label: format(
+          t({ comment: 'duration: a compact time, e.g. "1h40m"' })`limit in ~${duration}`,
+        ),
         title:
-          `At this rate the ${label} limit is reached at ${formatClockTime(at, nowMs, clock)}` +
-          (resetAt === null ? '' : `, before it resets at ${resetAt}`),
+          resetAt === null
+            ? format(
+                t({
+                  comment:
+                    'label: the window, e.g. "5h" or "weekly"; at: a local clock time such as "14:05"',
+                })`At this rate the ${label} limit is reached at ${at}`,
+              )
+            : format(
+                t({
+                  comment:
+                    'label: the window, e.g. "5h" or "weekly"; at, resetAt: local clock times such as "14:05"',
+                })`At this rate the ${label} limit is reached at ${at}, before it resets at ${resetAt}`,
+              ),
       };
     }
     case 'not_before_reset':
       return {
         state: eta.state,
-        label: 'ok until reset',
-        title: `At this rate the ${label} window resets${resetAt === null ? '' : ` at ${resetAt}`} before its limit is reached`,
+        label: format(t`ok until reset`),
+        title:
+          resetAt === null
+            ? format(
+                t({
+                  comment: 'label: the window, e.g. "5h" or "weekly"',
+                })`At this rate the ${label} window resets before its limit is reached`,
+              )
+            : format(
+                t({
+                  comment:
+                    'label: the window, e.g. "5h" or "weekly"; resetAt: a local clock time such as "14:05"',
+                })`At this rate the ${label} window resets at ${resetAt} before its limit is reached`,
+              ),
       };
-    case 'limited':
+    case 'limited': {
+      if (eta.atMs === null) {
+        return {
+          state: eta.state,
+          label: limitedWord(),
+          title: format(
+            t({
+              comment: 'label: the window, e.g. "5h" or "weekly"',
+            })`The ${label} limit is reached; the reset time is not known`,
+          ),
+        };
+      }
+      const until = formatClockTime(eta.atMs, nowMs, clock);
       return {
         state: eta.state,
-        label: 'limited',
-        title:
-          eta.atMs === null
-            ? `The ${label} limit is reached; the reset time is not known`
-            : `The ${label} limit is reached until ${formatClockTime(eta.atMs, nowMs, clock)}`,
+        label: limitedWord(),
+        title: format(
+          t({
+            comment:
+              'label: the window, e.g. "5h" or "weekly"; until: a local clock time such as "14:05"',
+          })`The ${label} limit is reached until ${until}`,
+        ),
       };
+    }
     case 'idle':
       return {
         state: eta.state,
-        label: 'idle',
-        title: `Nothing used in this ${label} window yet`,
+        label: format(t({ ctx: 'limit state' })`idle`),
+        title: format(
+          t({
+            comment: 'label: the window, e.g. "5h" or "weekly"',
+          })`Nothing used in this ${label} window yet`,
+        ),
       };
     default:
       return { state: eta.state, label: null, title: null };
   }
 }
 
-const PACE_WORDS: Record<PaceTone, string> = {
-  under: 'under ideal burn',
-  over: 'over ideal burn',
-  depleted: 'depleted',
-  unknown: 'pace unknown',
-};
+/** A bar's pace in words, for its description. */
+function paceWords(pace: PaceTone): string {
+  switch (pace) {
+    case 'under':
+      return format(t`under ideal burn`);
+    case 'over':
+      return format(t`over ideal burn`);
+    case 'depleted':
+      return format(t({ ctx: 'limit state' })`depleted`);
+    case 'unknown':
+      return format(t`pace unknown`);
+  }
+}
 
 /** Build the dense row's bar of the account-wide window of `kind` at `nowMs`, or `null`. */
 export function toLimitBarModel(
@@ -2538,7 +3148,10 @@ export function toLimitBarModel(
 ): LimitBarModel | null {
   const window = accountWideWindow(windows, kind);
   if (!window) return null;
-  const label = kind === 'rolling_5h' ? '5h' : 'Weekly';
+  const label =
+    kind === 'rolling_5h'
+      ? format(t({ ctx: 'limit window' })`5h`)
+      : format(t({ ctx: 'limit window' })`Weekly`);
   const reset = window.reset_at_ms;
   const resetAt = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
   if (windowFreshnessAt(window, nowMs) === 'rolled_over') {
@@ -2570,11 +3183,32 @@ export function toLimitBarModel(
   }
   const percent = depleted ? 100 : used === null ? null : Math.min(100, Math.max(0, used));
   let percentLabel = '—';
-  if (used !== null) percentLabel = `${Math.round(used)}%`;
-  else if (depleted) percentLabel = 'limited';
+  if (used !== null) percentLabel = percentText(used);
+  else if (depleted) percentLabel = limitedWord();
   const resetAhead = reset !== null && reset > nowMs;
-  const ideal =
-    expectedPercent === null ? '' : `, ideal burn ${Math.round(expectedPercent)}% by now`;
+  const paceText = paceWords(pace);
+  let description: string;
+  if (expectedPercent === null) {
+    description = format(
+      t({
+        comment:
+          'label: the window, e.g. "5h" or "Weekly"; percentLabel: the used share, e.g. "42%"; paceText: e.g. "under ideal burn"',
+      })`${label} limit ${percentLabel} used (${paceText})`,
+    );
+  } else {
+    const ideal = percentText(expectedPercent);
+    description = format(
+      t({
+        comment:
+          'label: the window, e.g. "5h" or "Weekly"; percentLabel, ideal: shares such as "42%"; paceText: e.g. "under ideal burn"',
+      })`${label} limit ${percentLabel} used, ideal burn ${ideal} by now (${paceText})`,
+    );
+  }
+  // The window's name inside the ETA's sentences.
+  const etaLabel =
+    kind === 'rolling_5h'
+      ? format(t({ ctx: 'limit window inside a sentence' })`5h`)
+      : format(t({ ctx: 'limit window inside a sentence' })`weekly`);
   return {
     kind: 'bar',
     key: kind,
@@ -2587,8 +3221,8 @@ export function toLimitBarModel(
     tone: statusTone(windowStatusAt(window, nowMs)),
     resetIn: resetAhead ? formatCompactDuration(reset - nowMs) : null,
     resetAt,
-    description: `${label} limit ${percentLabel} used${ideal} (${PACE_WORDS[pace]})`,
-    eta: toLimitEtaModel(window, label.toLowerCase(), nowMs, options.clock),
+    description,
+    eta: toLimitEtaModel(window, etaLabel, nowMs, options.clock),
   };
 }
 
@@ -2600,21 +3234,43 @@ export function toLimitBarModel(
 export function pacingLabel(pacing: PacingModel): string {
   const weeklyBasis = pacing.basis === 'weekly';
   switch (pacing.state) {
-    case 'paced':
-      return `${(pacing.score ?? 0).toFixed(2)}× ideal pace${weeklyBasis ? ' (weekly)' : ''}`;
+    case 'paced': {
+      const score = (pacing.score ?? 0).toFixed(2);
+      return weeklyBasis
+        ? format(
+            t({
+              comment: 'score: a number with two decimals, e.g. "0.40"',
+            })`${score}× ideal pace (weekly)`,
+          )
+        : format(
+            t({ comment: 'score: a number with two decimals, e.g. "0.40"' })`${score}× ideal pace`,
+          );
+    }
     case 'depleted':
-      return `depleted (${pacing.depletedWindow === 'weekly' ? 'weekly' : '5h'})`;
+      return pacing.depletedWindow === 'weekly'
+        ? format(t`depleted (weekly)`)
+        : format(t`depleted (5h)`);
     default:
-      return weeklyBasis ? 'unknown (no weekly reading)' : 'unknown (no 5h reading)';
+      return weeklyBasis
+        ? format(t`unknown (no weekly reading)`)
+        : format(t`unknown (no 5h reading)`);
   }
 }
 
-/** The 5h cell's text for an account with no 5-hour limit (AL48). */
+/** The 5h cell's text for an account with no 5-hour limit (AL48), in English. */
 export const NO_FIVE_HOUR_CAP_LABEL = 'No 5h cap';
 
-/** Its accessible name and hover sentence (AL48). */
+/** Its accessible name and hover sentence (AL48), in English. */
 export const NO_FIVE_HOUR_CAP_TITLE =
   'No 5-hour limit: verified account; the weekly limit is the only one';
+
+/** {@link NO_FIVE_HOUR_CAP_LABEL} and {@link NO_FIVE_HOUR_CAP_TITLE} in the interface language. */
+function noFiveHourCap(): NoFiveHourCapModel {
+  return {
+    label: format(t`No 5h cap`),
+    title: format(t`No 5-hour limit: verified account; the weekly limit is the only one`),
+  };
+}
 
 /** The 5h cell of an account with no 5-hour limit, in place of the bar (AL48). */
 export interface NoFiveHourCapModel {
@@ -2624,12 +3280,19 @@ export interface NoFiveHourCapModel {
   title: string;
 }
 
-/** The words of an {@link AccountFiveHourLimit} evidence signal. */
-const FIVE_HOUR_SIGNAL_LABELS: Record<string, string> = {
-  usage_api: 'usage API',
-  usage_page: 'usage page',
-  window: '5-hour reading',
-};
+/** The words of an {@link AccountFiveHourLimit} evidence signal; `other signal` for one this version does not know. */
+function fiveHourSignalLabel(signal: string): string {
+  switch (signal) {
+    case 'usage_api':
+      return format(t`usage API`);
+    case 'usage_page':
+      return format(t`usage page`);
+    case 'window':
+      return format(t`5-hour reading`);
+    default:
+      return format(t`other signal`);
+  }
+}
 
 /**
  * The row detail's line on the 5-hour limit (AL48), worded as the terminal
@@ -2648,17 +3311,28 @@ export function fiveHourLimitNote(
   if (!limit) return null;
   if (isFiveHourLimitAbsent(limit)) {
     const evidence = limit.evidence;
-    const detail = evidence
-      ? ` (${FIVE_HOUR_SIGNAL_LABELS[evidence.signal] ?? 'other signal'}, ${formatAge(
-          Math.max(0, nowMs - evidence.observed_at_ms),
-        )})`
-      : '';
-    return limit.verified === true
-      ? `Verified: no 5-hour limit${detail}`
-      : `5-hour limit: none${detail}`;
+    const verified = limit.verified === true;
+    if (!evidence) {
+      return verified ? format(t`Verified: no 5-hour limit`) : format(t`5-hour limit: none`);
+    }
+    const signal = fiveHourSignalLabel(evidence.signal);
+    const age = formatAge(Math.max(0, nowMs - evidence.observed_at_ms));
+    return verified
+      ? format(
+          t({
+            comment:
+              'signal: where it was read, e.g. "usage API"; age: how long ago, e.g. "12m ago"',
+          })`Verified: no 5-hour limit (${signal}, ${age})`,
+        )
+      : format(
+          t({
+            comment:
+              'signal: where it was read, e.g. "usage API"; age: how long ago, e.g. "12m ago"',
+          })`5-hour limit: none (${signal}, ${age})`,
+        );
   }
   if (limit.state === 'unknown' && limit.reason === 'signals_disagree') {
-    return '5-hour limit: signals disagree';
+    return format(t`5-hour limit: signals disagree`);
   }
   return null;
 }
@@ -2673,20 +3347,37 @@ export function planLabel(plan: AccountPlan | null | undefined): string | null {
   return plan?.label ? `Claude · ${plan.label}` : null;
 }
 
-const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
-  fresh: 'fresh',
-  stale: 'stale',
-  held: 'held',
-  rolled_over: 'reset since',
-};
+/** The provenance badge of a freshness. */
+function freshnessLabel(freshness: WindowFreshness): string {
+  switch (freshness) {
+    case 'fresh':
+      return format(t({ ctx: 'freshness' })`fresh`);
+    case 'stale':
+      return staleWord();
+    case 'held':
+      return format(t({ ctx: 'freshness' })`held`);
+    case 'rolled_over':
+      return resetSinceLabel();
+  }
+}
 
-const UNKNOWN_REASON_LABELS: Record<string, string> = {
-  signed_out: 'signed out',
-  invalid: 'credential refused',
-  no_source: 'no observations yet',
-  limited_reset_unknown: 'limited, reset time not reported',
-  stale: 'stale',
-};
+/** Why an account's availability is unknown, in words; `null` for a reason this version does not know. */
+function unknownReasonLabel(reason: string): string | null {
+  switch (reason) {
+    case 'signed_out':
+      return signedOutWord();
+    case 'invalid':
+      return credentialRefusedWord();
+    case 'no_source':
+      return format(t`no observations yet`);
+    case 'limited_reset_unknown':
+      return format(t`limited, reset time not reported`);
+    case 'stale':
+      return staleWord();
+    default:
+      return null;
+  }
+}
 
 /** Build the drawable availability of `account` at `nowMs`. */
 export function toAvailabilityModel(account: AccountLimits, nowMs: number): AvailabilityModel {
@@ -2707,15 +3398,20 @@ function availabilityModelOf(
   if (availability.state === 'now') {
     return {
       state: 'now',
-      label: availability.stale ? 'Available now (stale)' : 'Available now',
+      label: availability.stale ? format(t`Available now (stale)`) : format(t`Available now`),
       tone: availability.stale ? 'unknown' : 'ok',
       stale: availability.stale,
     };
   }
   if (availability.state === 'at' && availability.available_at_ms !== null) {
+    const countdown = formatResetCountdown(availability.available_at_ms - nowMs);
     return {
       state: 'at',
-      label: `Available in ${formatResetCountdown(availability.available_at_ms - nowMs)}`,
+      label: format(
+        t({
+          comment: 'countdown: the time left, e.g. "22m 05s" or "3d 04h"',
+        })`Available in ${countdown}`,
+      ),
       tone: 'limited',
       stale: false,
     };
@@ -2723,26 +3419,48 @@ function availabilityModelOf(
   // A provider with a readable source that has not been observed yet has
   // no data yet, which is not "unknown" (AL4b; the CLI's "no data yet").
   if (!noLimitSource && availability.reason === 'no_source') {
-    return { state: 'unknown', label: 'No data yet', tone: 'unknown', stale: availability.stale };
+    return {
+      state: 'unknown',
+      label: format(t`No data yet`),
+      tone: 'unknown',
+      stale: availability.stale,
+    };
   }
+  // A reason this version does not know is the server's code, shown as is.
   const reason =
     noLimitSource && availability.reason === 'no_source'
-      ? 'no limit source'
-      : (UNKNOWN_REASON_LABELS[availability.reason ?? ''] ?? availability.reason ?? 'unknown');
+      ? format(t`no limit source`)
+      : (unknownReasonLabel(availability.reason ?? '') ??
+        availability.reason ??
+        format(t({ ctx: 'availability reason' })`unknown`));
   return {
     state: 'unknown',
-    label: `Unknown (${reason})`,
+    label: format(
+      t({
+        comment:
+          'reason: why the availability is unknown, e.g. "signed out", or a code the server sent',
+      })`Unknown (${reason})`,
+    ),
     tone: availability.reason === 'limited_reset_unknown' ? 'limited' : 'unknown',
     stale: availability.stale,
   };
 }
 
-const SIGNED_IN_LABELS: Record<string, string> = {
-  signed_in: 'Signed in',
-  signed_out: 'Signed out',
-  invalid: 'Credential refused',
-  unknown: 'Sign-in state unknown',
-};
+/** A device's sign-in state in words; an unknown state is shown as is. */
+function signedInLabel(signedIn: string): string {
+  switch (signedIn) {
+    case 'signed_in':
+      return format(t`Signed in`);
+    case 'signed_out':
+      return format(t`Signed out`);
+    case 'invalid':
+      return format(t`Credential refused`);
+    case 'unknown':
+      return format(t`Sign-in state unknown`);
+    default:
+      return signedIn;
+  }
+}
 
 /**
  * The coarse label of a stored `credential_kind`, in the words of the
@@ -2750,12 +3468,21 @@ const SIGNED_IN_LABELS: Record<string, string> = {
  * The summary's own label, which also tells a Claude setup token and a
  * Google OAuth login apart, wins for the device it describes.
  */
-const CREDENTIAL_KIND_LABELS: Record<string, string> = {
-  'static-key': 'API key',
-  'long-lived-issued-token': 'Long-lived token',
-  'rotating-token': 'OAuth',
-  'browser-session': 'Browser session',
-};
+function storedCredentialKindLabel(kind: string): string {
+  switch (kind) {
+    case 'static-key':
+      return format(t`API key`);
+    case 'long-lived-issued-token':
+      return format(t`Long-lived token`);
+    case 'rotating-token':
+      // A protocol's name.
+      return 'OAuth';
+    case 'browser-session':
+      return browserSessionLabel();
+    default:
+      return kind;
+  }
+}
 
 /**
  * How far ahead a credential expiry is still counted down: 365 days, as in
@@ -2783,11 +3510,44 @@ function sentenceCase(label: string): string {
   return label.charAt(0).toUpperCase() + label.slice(1);
 }
 
-const FACTOR_KIND_SHORT_LABELS: Record<string, string> = {
-  totp: 'TOTP',
-  passkey: 'passkey',
-  email: 'email',
-};
+/** A hard factor's kind in a word; an unknown kind is shown as is. */
+function factorKindShortLabel(kind: string): string {
+  switch (kind) {
+    case 'totp':
+      return 'TOTP';
+    case 'passkey':
+      return format(t`passkey`);
+    case 'email':
+      return format(t({ ctx: 'sign-in factor' })`email`);
+    default:
+      return kind;
+  }
+}
+
+/**
+ * A soft credential's time left, as `formatExpiry` rounds it (down to one
+ * unit, as the CLI's badge does): `session 9d`, `session 3h`, `session <1m`.
+ * `atMs` is ahead of `nowMs`.
+ */
+function sessionLeftLabel(atMs: number, nowMs: number): string {
+  const totalMinutes = Math.floor((atMs - nowMs) / MINUTE_MS);
+  if (totalMinutes < 1) return format(t`session <1m`);
+  if (totalMinutes < 60) {
+    const minutes = String(totalMinutes);
+    return format(
+      t({ comment: 'minutes: whole minutes left; m abbreviates minutes' })`session ${minutes}m`,
+    );
+  }
+  const totalHours = Math.floor(totalMinutes / 60);
+  if (totalHours < 24) {
+    const hours = String(totalHours);
+    return format(
+      t({ comment: 'hours: whole hours left; h abbreviates hours' })`session ${hours}h`,
+    );
+  }
+  const days = String(Math.floor(totalHours / 24));
+  return format(t({ comment: 'days: whole days left; d abbreviates days' })`session ${days}d`);
+}
 
 /**
  * The drawable form of a server's `credential_summary` at `nowMs`: the CLI's
@@ -2797,26 +3557,26 @@ export function toCredentialSummaryModel(
   summary: AccountCredentialSummary,
   nowMs: number,
 ): CredentialSummaryModel {
-  let softLabel = 'none';
+  let softLabel = format(t({ ctx: 'soft credential' })`none`);
   if (summary.soft.present) {
     const at = summary.soft.expires_at_ms;
     if (at === null) {
-      softLabel = 'session';
+      softLabel = format(t({ ctx: 'soft credential' })`session`);
     } else if (at <= nowMs) {
-      softLabel = 'session expired';
+      softLabel = format(t`session expired`);
     } else if (at - nowMs > COUNTDOWN_HORIZON_MS) {
-      softLabel = 'session >1y';
+      softLabel = format(t`session >1y`);
     } else {
-      // `formatExpiry` rounds down to one unit, as the CLI's badge does.
-      softLabel = `session ${formatExpiry(new Date(at).toISOString(), new Date(nowMs)).replace(/^in /, '')}`;
+      softLabel = sessionLeftLabel(at, nowMs);
     }
   }
-  const kinds = summary.hard.factor_kinds.map(kind => FACTOR_KIND_SHORT_LABELS[kind] ?? kind);
+  const kinds = summary.hard.factor_kinds.map(factorKindShortLabel);
   return {
+    // The server's own label, shown as it words it.
     agentLabel:
       summary.agent_credential.label === null ? null : sentenceCase(summary.agent_credential.label),
     softLabel,
-    hardLabel: kinds.length === 0 ? 'none enrolled' : kinds.join(' + '),
+    hardLabel: kinds.length === 0 ? format(t`none enrolled`) : kinds.join(' + '),
   };
 }
 
@@ -2835,8 +3595,16 @@ function expiryRow(
   if (atMs - nowMs > COUNTDOWN_HORIZON_MS) {
     const date = formatFriendlyDate(atMs, nowMs, clock);
     return kind === 'access'
-      ? { kind, label, value: `Implausible (${date})`, severity: 'warn', at }
-      : { kind, label, value: 'in >1y', severity: 'ok', at };
+      ? {
+          kind,
+          label,
+          value: format(
+            t({ comment: 'date: a friendly date such as "Oct 21, 2099"' })`Implausible (${date})`,
+          ),
+          severity: 'warn',
+          at,
+        }
+      : { kind, label, value: format(t`in >1y`), severity: 'ok', at };
   }
   // `credentials-vm.ts` takes ISO timestamps and an injectable `now`; the
   // dashboard reuses its formatting and severity rather than a second rule.
@@ -2859,40 +3627,51 @@ export function toCredentialDeviceModel(
 ): CredentialDeviceModel {
   const expiries: ExpiryRowModel[] = [];
   if (facts.access_expires_at_ms !== null) {
-    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs, clock));
+    expiries.push(
+      expiryRow('access', format(t`Access token`), facts.access_expires_at_ms, nowMs, clock),
+    );
   }
+  const refreshTokenLabel = format(t`Refresh token`);
   if (facts.refresh_expires_at_ms !== null) {
-    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs, clock));
+    expiries.push(
+      expiryRow('refresh', refreshTokenLabel, facts.refresh_expires_at_ms, nowMs, clock),
+    );
   } else if (facts.credential_kind === 'rotating-token') {
     // Spec: NULL refresh expiry "is shown as 'not stated'".
     expiries.push({
       kind: 'refresh',
-      label: 'Refresh token',
-      value: 'not stated',
+      label: refreshTokenLabel,
+      value: format(t({ ctx: 'expiry' })`not stated`),
       severity: 'ok',
       at: null,
     });
   }
   if (facts.issued_token_expires_at_ms !== null) {
     expiries.push(
-      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs, clock),
+      expiryRow(
+        'issued_token',
+        format(t`Issued token`),
+        facts.issued_token_expires_at_ms,
+        nowMs,
+        clock,
+      ),
     );
   }
   if (facts.session_expires_at_ms !== null) {
     expiries.push(
-      expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs, clock),
+      expiryRow('session', browserSessionLabel(), facts.session_expires_at_ms, nowMs, clock),
     );
   }
   return {
     deviceId: facts.device_id,
     signedIn: facts.signed_in,
-    signedInLabel: SIGNED_IN_LABELS[facts.signed_in] ?? facts.signed_in,
+    signedInLabel: signedInLabel(facts.signed_in),
     kindLabel:
       summaryLabel !== null
         ? sentenceCase(summaryLabel)
         : facts.credential_kind === null
           ? null
-          : (CREDENTIAL_KIND_LABELS[facts.credential_kind] ?? facts.credential_kind),
+          : storedCredentialKindLabel(facts.credential_kind),
     planTier: facts.plan_tier,
     lastVerifiedLabel:
       facts.last_verified_at_ms === null
@@ -2909,14 +3688,25 @@ export function toCredentialDeviceModel(
   };
 }
 
-const COLLECTOR_OUTCOME_LABELS: Record<string, string> = {
-  signed_out: 'signed out',
-  invalid: 'credential refused',
-  throttled: 'provider throttled',
-  drift: 'drift',
-  unsupported: 'unsupported',
-  error: 'error',
-};
+/** A collector's outcome in words; an outcome this version does not know is shown as is. */
+function collectorOutcomeLabel(outcome: string): string {
+  switch (outcome) {
+    case 'signed_out':
+      return signedOutWord();
+    case 'invalid':
+      return credentialRefusedWord();
+    case 'throttled':
+      return format(t`provider throttled`);
+    case 'drift':
+      return format(t({ ctx: 'collector outcome' })`drift`);
+    case 'unsupported':
+      return format(t({ ctx: 'collector outcome' })`unsupported`);
+    case 'error':
+      return format(t({ ctx: 'collector outcome' })`error`);
+    default:
+      return outcome;
+  }
+}
 
 /**
  * The note a collector's bookkeeping warrants, or `null` when it is fine:
@@ -2930,17 +3720,36 @@ export function collectorNote(
   clock: ClockFormat = {},
 ): string | null {
   const outcome = collector.last_outcome;
-  const reason = outcome ? (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome) : null;
+  const reason = outcome ? collectorOutcomeLabel(outcome) : null;
   if (collector.backoff_until_ms !== null && collector.backoff_until_ms > nowMs) {
     const until = formatClockTime(collector.backoff_until_ms, nowMs, clock);
-    return reason ? `Backoff until ${until} (${reason})` : `Backoff until ${until}`;
+    return reason
+      ? format(
+          t({
+            comment:
+              'until: a local clock time such as "14:20"; reason: the collector\'s last outcome, e.g. "provider throttled"',
+          })`Backoff until ${until} (${reason})`,
+        )
+      : format(t({ comment: 'until: a local clock time such as "14:20"' })`Backoff until ${until}`);
   }
-  if (outcome === 'drift') return 'Collector needs update (drift)';
-  if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  if (outcome === 'drift') return format(t`Collector needs update (drift)`);
+  if (outcome && outcome !== 'ok') {
+    return format(
+      t({
+        comment: 'reason: the collector\'s last outcome, e.g. "error" or "provider throttled"',
+      })`Collector: ${reason}`,
+    );
+  }
   // AL23: a fallback whose last three or more exercises in a row disagreed
   // with the primary collector's reading.
   if (collector.disagrees_with) {
-    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+    const name = collector.collector;
+    const other = collector.disagrees_with;
+    return format(
+      t({
+        comment: 'name, other: collector identifiers, not translated',
+      })`${name}: disagrees with ${other}`,
+    );
   }
   return null;
 }
@@ -3002,28 +3811,32 @@ export function accountGuidance(account: AccountLimits): AccountGuidanceModel | 
     account.collectors.some(collector => REFUSED_OUTCOMES.has(collector.last_outcome ?? ''));
   if (refused) {
     const plan = KEY_PLAN_REAUTH[account.limit_provider];
+    const name = account.name;
     return {
       kind: 'reauth',
       tone: 'error',
-      title: `Re-authenticate ${account.name}`,
-      text:
-        'The provider no longer accepts this account’s credential (it expired or was revoked). ' +
-        'Its limits stop updating until you sign in again; the readings below are the last ones.',
+      title: format(t({ comment: 'name: the account name' })`Re-authenticate ${name}`),
+      text: format(
+        t`The provider no longer accepts this account’s credential (it expired or was revoked). Its limits stop updating until you sign in again; the readings below are the last ones.`,
+      ),
       command: plan
         ? `ah accounts add ${plan.provider} --label ${account.name} --replace`
         : `ah credentials reauth ${account.name}`,
       href: plan?.dashboard ?? null,
-      hrefLabel: plan ? 'Create a new API key' : null,
+      hrefLabel: plan ? format(t`Create a new API key`) : null,
     };
   }
   if (account.collectors.some(collector => collector.last_outcome === 'drift')) {
+    const provider = providerLabel(account.limit_provider);
     return {
       kind: 'update',
       tone: 'warning',
-      title: 'Update Agent Harbor to keep these limits accurate',
-      text:
-        `${providerLabel(account.limit_provider)} changed how it reports usage, and this ` +
-        'version cannot read the new answer. The readings below are the last ones it understood.',
+      title: format(t`Update Agent Harbor to keep these limits accurate`),
+      text: format(
+        t({
+          comment: 'provider: the provider\'s name, e.g. "ChatGPT / Codex"',
+        })`${provider} changed how it reports usage, and this version cannot read the new answer. The readings below are the last ones it understood.`,
+      ),
       command: null,
       href: null,
       hrefLabel: null,
@@ -3033,10 +3846,10 @@ export function accountGuidance(account: AccountLimits): AccountGuidanceModel | 
     return {
       kind: 'no_source',
       tone: 'info',
-      title: 'No usage limits for this account',
-      text:
-        'Agent Harbor does not read usage limits for this kind of account yet, so none are ' +
-        'shown. The account still works.',
+      title: format(t`No usage limits for this account`),
+      text: format(
+        t`Agent Harbor does not read usage limits for this kind of account yet, so none are shown. The account still works.`,
+      ),
       command: null,
       href: null,
       hrefLabel: null,
@@ -3095,8 +3908,15 @@ export function toSubscriptionModel(
   const tierLabel = known ?? subscription.raw_tier ?? null;
   const tierUnknown = known === null && tierLabel !== null;
   const surfaceLabels = (subscription.surfaces ?? []).map(s => FAMILY_LABELS[s] ?? s);
-  const tierPart =
-    tierLabel === null ? '' : ` · ${tierLabel}${tierUnknown ? ' (unrecognized)' : ''}`;
+  const shownTier =
+    tierLabel !== null && tierUnknown
+      ? format(
+          t({
+            comment: 'tierLabel: a subscription tier as the provider names it',
+          })`${tierLabel} (unrecognized)`,
+        )
+      : tierLabel;
+  const tierPart = shownTier === null ? '' : ` · ${shownTier}`;
   return {
     familyLabel,
     tierLabel,
@@ -3143,14 +3963,43 @@ export interface RefreshRecordModel {
 }
 
 function attemptOutcomeLabel(outcome: string): string {
-  return outcome === 'ok' ? 'ok' : (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome);
+  return outcome === 'ok'
+    ? format(t({ ctx: 'collector outcome' })`ok`)
+    : collectorOutcomeLabel(outcome);
 }
 
 /** What a path answered, in words: `provider API: error (status_5xx)`. */
 function attemptPhrase(attempt: RefreshAttemptModel): string {
-  const code = attempt.errorCode ? ` (${attempt.errorCode})` : '';
-  const passed = attempt.called ? '' : ', passed over';
-  return `${attempt.sourceLabel}: ${attempt.outcomeLabel}${code}${passed}`;
+  const source = attempt.sourceLabel;
+  const outcome = attempt.outcomeLabel;
+  // The failure's fixed code (`status_5xx`), never translated.
+  const code = attempt.errorCode;
+  if (code) {
+    return attempt.called
+      ? format(
+          t({
+            comment:
+              'source: a refresh path, e.g. "provider API"; outcome: e.g. "error"; code: a fixed error code such as "status_5xx"',
+          })`${source}: ${outcome} (${code})`,
+        )
+      : format(
+          t({
+            comment:
+              'source: a refresh path, e.g. "provider API"; outcome: e.g. "error"; code: a fixed error code such as "status_5xx"',
+          })`${source}: ${outcome} (${code}), passed over`,
+        );
+  }
+  return attempt.called
+    ? format(
+        t({
+          comment: 'source: a refresh path, e.g. "provider API"; outcome: e.g. "error"',
+        })`${source}: ${outcome}`,
+      )
+    : format(
+        t({
+          comment: 'source: a refresh path, e.g. "provider API"; outcome: e.g. "error"',
+        })`${source}: ${outcome}, passed over`,
+      );
 }
 
 /**
@@ -3181,14 +4030,11 @@ export function toRefreshRecordModel(
   // the device that ran it (`device_id`, which a server older than AL39 does
   // not send).
   const deviceId = record.device_id ?? null;
-  const on = deviceId === null ? '' : ` on ${deviceId}`;
-  let text: string;
-  if (served) {
-    text = `${label} ${age}${on} via ${source}`;
-    if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
-  } else {
-    text = `${label} ${age}${on}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
-  }
+  const text = refreshRecordText(label, age, deviceId, served ? source : null, {
+    fellBack: record.fell_back,
+    before,
+    outcome: record.outcome,
+  });
   return {
     text,
     tone: served ? 'ok' : 'warning',
@@ -3200,6 +4046,85 @@ export function toRefreshRecordModel(
     finishedAtMs: record.finished_at_ms,
     attempts,
   };
+}
+
+/**
+ * The sentence of a refresh record: `Last refresh 2m ago on dev-b via
+ * browser, after provider API: error (status_5xx)`, or `… : no path served
+ * (…)` when `source` is `null`. One whole sentence per form; `label` is
+ * `Last refresh` or `Last fallback`, `before` the phrases of the paths
+ * tried before.
+ */
+function refreshRecordText(
+  label: string,
+  age: string,
+  deviceId: string | null,
+  source: string | null,
+  record: { fellBack: boolean; before: string[]; outcome: string },
+): string {
+  const tried = record.before.join('; ');
+  if (source === null) {
+    const detail = tried || attemptOutcomeLabel(record.outcome);
+    return deviceId === null
+      ? format(
+          t({
+            comment:
+              'label: "Last refresh" or "Last fallback"; age: e.g. "2m ago"; detail: what each path answered',
+          })`${label} ${age}: no path served (${detail})`,
+        )
+      : format(
+          t({
+            comment:
+              'label: "Last refresh" or "Last fallback"; age: e.g. "2m ago"; deviceId: a device name; detail: what each path answered',
+          })`${label} ${age} on ${deviceId}: no path served (${detail})`,
+        );
+  }
+  if (record.fellBack && record.before.length > 0) {
+    return deviceId === null
+      ? format(
+          t({
+            comment:
+              'label: "Last refresh" or "Last fallback"; age: e.g. "2m ago"; source: the path that served, e.g. "browser"; tried: what the paths before it answered',
+          })`${label} ${age} via ${source}, after ${tried}`,
+        )
+      : format(
+          t({
+            comment:
+              'label: "Last refresh" or "Last fallback"; age: e.g. "2m ago"; deviceId: a device name; source: the path that served, e.g. "browser"; tried: what the paths before it answered',
+          })`${label} ${age} on ${deviceId} via ${source}, after ${tried}`,
+        );
+  }
+  return deviceId === null
+    ? format(
+        t({
+          comment:
+            'label: "Last refresh" or "Last fallback"; age: e.g. "2m ago"; source: the path that served, e.g. "browser"',
+        })`${label} ${age} via ${source}`,
+      )
+    : format(
+        t({
+          comment:
+            'label: "Last refresh" or "Last fallback"; age: e.g. "2m ago"; deviceId: a device name; source: the path that served, e.g. "browser"',
+        })`${label} ${age} on ${deviceId} via ${source}`,
+      );
+}
+
+/** `Refreshing… (started 4s ago)`, naming the device that runs it when the server says. */
+function refreshingNote(
+  refreshing: NonNullable<AccountLimits['refreshing']>,
+  nowMs: number,
+): string {
+  const age = formatAge(Math.max(0, nowMs - refreshing.started_at_ms));
+  const deviceId = refreshing.device_id;
+  return deviceId
+    ? format(
+        t({
+          comment: 'deviceId: a device name; age: how long ago it started, e.g. "4s ago"',
+        })`Refreshing… on ${deviceId} (started ${age})`,
+      )
+    : format(
+        t({ comment: 'age: how long ago it started, e.g. "4s ago"' })`Refreshing… (started ${age})`,
+      );
 }
 
 /** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
@@ -3255,9 +4180,7 @@ export function toAccountCardModel(
     bankableResets,
     bankableSupported: bankableResets !== null || providerHasBankableResets(account.limit_provider),
     fiveHour: toLimitBarModel(inForce, 'rolling_5h', nowMs, options),
-    noFiveHourCap: fiveHourAbsent(account)
-      ? { label: NO_FIVE_HOUR_CAP_LABEL, title: NO_FIVE_HOUR_CAP_TITLE }
-      : null,
+    noFiveHourCap: fiveHourAbsent(account) ? noFiveHourCap() : null,
     fiveHourLimitNote: fiveHourLimitNote(account.five_hour_limit, nowMs),
     weekly: toLimitBarModel(inForce, 'weekly', nowMs, options),
     pacing,
@@ -3270,7 +4193,7 @@ export function toAccountCardModel(
             source: sourceLabel(newest.source),
             age: formatAge(Math.max(0, nowMs - newest.observed_at_ms)),
             freshness: windowFreshnessAt(newest, nowMs),
-            freshnessLabel: FRESHNESS_LABELS[windowFreshnessAt(newest, nowMs)],
+            freshnessLabel: freshnessLabel(windowFreshnessAt(newest, nowMs)),
             observedAt: formatClockTime(newest.observed_at_ms, nowMs, options.clock),
             deviceId: newest.device_id,
           },
@@ -3278,12 +4201,9 @@ export function toAccountCardModel(
     otherDevices: devices.slice(1),
     collectorNotes,
     guidance: accountGuidance(account),
-    refreshing:
-      account.refreshing === undefined
-        ? null
-        : `Refreshing…${account.refreshing.device_id ? ` on ${account.refreshing.device_id}` : ''} (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    refreshing: account.refreshing === undefined ? null : refreshingNote(account.refreshing, nowMs),
     lastRefresh: account.last_refresh
-      ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
+      ? toRefreshRecordModel(account.last_refresh, format(t`Last refresh`), nowMs)
       : null,
     lastFallback:
       account.last_fallback &&
@@ -3291,9 +4211,9 @@ export function toAccountCardModel(
         account.last_refresh?.fell_back &&
         account.last_refresh.finished_at_ms === account.last_fallback.finished_at_ms
       )
-        ? toRefreshRecordModel(account.last_fallback, 'Last fallback', nowMs)
+        ? toRefreshRecordModel(account.last_fallback, format(t`Last fallback`), nowMs)
         : null,
-    refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
+    refreshNote: isSetupToken(account) ? setupTokenRefreshNote() : null,
     refresh: account.no_limit_source
       ? null
       : toRefreshButtonModel(
@@ -3332,7 +4252,11 @@ export function toDashboardModel(
   let groups: ProviderGroupModel[];
   if (sort !== 'provider') {
     groups = [
-      { provider: 'all', label: 'All accounts', cards: sortAccounts(shown, sort, nowMs).map(card) },
+      {
+        provider: 'all',
+        label: format(t`All accounts`),
+        cards: sortAccounts(shown, sort, nowMs).map(card),
+      },
     ];
   } else {
     const byProvider = new Map<string, AccountLimits[]>();
@@ -3690,6 +4614,13 @@ export const SETUP_TOKEN_REFRESH_NOTE =
   'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
   'refreshed for free';
 
+/** {@link SETUP_TOKEN_REFRESH_NOTE} in the interface language. */
+function setupTokenRefreshNote(): string {
+  return format(
+    t`Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is refreshed for free`,
+  );
+}
+
 /** Whether the account's agent credential is a Claude setup token. */
 function isSetupToken(account: AccountLimits): boolean {
   return account.credential_summary?.agent_credential.kind === 'setup_token';
@@ -3710,107 +4641,167 @@ export function refreshPhrase(
   nowMs: number,
   clock: ClockFormat = {},
 ): { text: string; tone: RefreshTone } {
-  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  const until = untilMs === null ? null : formatClockTime(untilMs, nowMs, clock);
   switch (code) {
     case 'ok':
       // A setup token's only active path is the probe (AL25).
       if (isSetupToken(account)) {
         return {
-          text: `Refreshed by a one-token probe of the Messages API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+          text: format(
+            tn(
+              'Refreshed by a one-token probe of the Messages API ({$windows} window)',
+              'Refreshed by a one-token probe of the Messages API ({$windows} windows)',
+              { windows },
+              { comment: 'windows: the number of limit windows the refresh read' },
+            ),
+          ),
           tone: 'ok',
         };
       }
       return {
-        text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+        text: format(
+          tn(
+            'Refreshed from the provider API ({$windows} window)',
+            'Refreshed from the provider API ({$windows} windows)',
+            { windows },
+            { comment: 'windows: the number of limit windows the refresh read' },
+          ),
+        ),
         tone: 'ok',
       };
     case 'no_collector':
       if (detail === 'probe_excluded') {
         return {
-          text:
-            'Not refreshed: probes are turned off for this account ' +
-            '(credentials.account-limits.probe.exclude-accounts)',
+          text: format(
+            t({
+              comment: 'the parenthesized text is a configuration key, not translated',
+            })`Not refreshed: probes are turned off for this account (credentials.account-limits.probe.exclude-accounts)`,
+          ),
           tone: 'info',
         };
       }
       return isSetupToken(account)
         ? {
-            text:
-              "No refresh source: a Claude setup token can't read the usage API, and this " +
-              'daemon runs no setup-token probe. Its limits appear when the proxy carries the ' +
-              "account's traffic.",
+            text: format(
+              t`No refresh source: a Claude setup token can't read the usage API, and this daemon runs no setup-token probe. Its limits appear when the proxy carries the account's traffic.`,
+            ),
             tone: 'info',
           }
-        : { text: 'No refresh source yet for this account', tone: 'info' };
+        : { text: format(t`No refresh source yet for this account`), tone: 'info' };
     case 'unsupported':
       // A collector that could not serve the account, or a usage endpoint's
       // 403 (`no_usage_scope`): the credential may still serve inference.
       return {
-        text: "No refresh source yet: this credential can't read the provider's usage",
+        text: format(t`No refresh source yet: this credential can't read the provider's usage`),
         tone: 'info',
       };
     case 'awaiting_agent_refresh':
       return {
-        text:
-          'The access token has expired; the agent renews it the next time it runs with ' +
-          'this account',
+        text: format(
+          t`The access token has expired; the agent renews it the next time it runs with this account`,
+        ),
         tone: 'info',
       };
     case 'credential_unavailable':
       return {
         text:
           detail === 'credential_encrypted'
-            ? "The stored credential is encrypted and the daemon can't open it"
+            ? format(t`The stored credential is encrypted and the daemon can't open it`)
             : detail === 'credential_missing'
-              ? 'No credential is stored for this account'
+              ? format(t`No credential is stored for this account`)
               : detail === 'credential_unhealthy'
-                ? 'Not probed: the registry reports this credential unhealthy; run ah credentials verify'
-                : "The stored credential can't be used for a refresh",
+                ? format(
+                    t({
+                      comment: '"ah credentials verify" is a command, not translated',
+                    })`Not probed: the registry reports this credential unhealthy; run ah credentials verify`,
+                  )
+                : format(t`The stored credential can't be used for a refresh`),
         tone: 'info',
       };
     case 'backoff':
       if (detail === 'probe_min_interval') {
         return {
-          text: `Probed recently; next probe allowed${untilMs === null ? ' later' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+          text:
+            until === null
+              ? format(t`Probed recently; next probe allowed later`)
+              : format(
+                  t({
+                    comment: 'until: a local clock time such as "14:32"',
+                  })`Probed recently; next probe allowed at ${until}`,
+                ),
           tone: 'warning',
         };
       }
-      return { text: `Backing off${until}`, tone: 'warning' };
+      return {
+        text:
+          until === null
+            ? format(t`Backing off`)
+            : format(
+                t({
+                  comment: 'until: a local clock time such as "14:32"',
+                })`Backing off until ${until}`,
+              ),
+        tone: 'warning',
+      };
     case 'host_cap':
       return {
-        text: `This device made its calls to the provider this minute; try again${untilMs === null ? ' shortly' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+        text:
+          until === null
+            ? format(t`This device made its calls to the provider this minute; try again shortly`)
+            : format(
+                t({
+                  comment: 'until: a local clock time such as "14:32"',
+                })`This device made its calls to the provider this minute; try again at ${until}`,
+              ),
         tone: 'warning',
       };
     case 'throttled':
-      return { text: `The provider asked to wait${until}`, tone: 'warning' };
-    case 'signed_out':
       return {
         text:
-          'The provider says the account is signed out; refresh stops until its credential ' +
-          'changes',
+          until === null
+            ? format(t`The provider asked to wait`)
+            : format(
+                t({
+                  comment: 'until: a local clock time such as "14:32"',
+                })`The provider asked to wait until ${until}`,
+              ),
+        tone: 'warning',
+      };
+    case 'signed_out':
+      return {
+        text: format(
+          t`The provider says the account is signed out; refresh stops until its credential changes`,
+        ),
         tone: 'error',
       };
     case 'invalid':
       return {
-        text: 'The provider refused the credential; refresh stops until it changes',
+        text: format(t`The provider refused the credential; refresh stops until it changes`),
         tone: 'error',
       };
     case 'drift':
       return {
-        text: "The provider's answer changed shape; the collector needs an update",
+        text: format(t`The provider's answer changed shape; the collector needs an update`),
         tone: 'error',
       };
     case 'error':
-      return { text: 'The call failed; try again later', tone: 'error' };
+      return { text: format(t`The call failed; try again later`), tone: 'error' };
     case 'settings_invalid':
       return {
-        text: "The daemon's account limits configuration could not be read",
+        text: format(t`The daemon's account limits configuration could not be read`),
         tone: 'error',
       };
     case REFRESH_IN_PROGRESS:
-      return { text: 'A refresh of this account is already running', tone: 'progress' };
+      return { text: format(t`A refresh of this account is already running`), tone: 'progress' };
     default:
-      return { text: `Not refreshed (${code})`, tone: 'warning' };
+      return {
+        text: format(
+          t({
+            comment: 'code: a refresh code the server sent, not translated',
+          })`Not refreshed (${code})`,
+        ),
+        tone: 'warning',
+      };
   }
 }
 
@@ -3824,15 +4815,25 @@ export function refreshFailureMessage(status: number | null): string {
       // The cookie is accepted on a refresh POST only same-origin and with
       // `X-AH-Requested-With: webui`; a window that reads the list may still
       // be refused here (a cross-origin dev setup, an expired session).
-      return "The daemon didn't accept this window's sign-in for a refresh; run ah webui --open";
+      return format(
+        t({
+          comment: '"ah webui --open" is a command, not translated',
+        })`The daemon didn't accept this window's sign-in for a refresh; run ah webui --open`,
+      );
     case 404:
-      return 'This account is no longer in the credential registry';
+      return format(t`This account is no longer in the credential registry`);
     case 503:
-      return 'No refresh is possible here: refresh runs in the Agent Harbor daemon';
+      return format(t`No refresh is possible here: refresh runs in the Agent Harbor daemon`);
     case null:
-      return 'Could not reach the daemon to refresh';
-    default:
-      return `The refresh request failed (HTTP ${status})`;
+      return format(t`Could not reach the daemon to refresh`);
+    default: {
+      const httpStatus = String(status);
+      return format(
+        t({
+          comment: 'httpStatus: an HTTP status code such as 500',
+        })`The refresh request failed (HTTP ${httpStatus})`,
+      );
+    }
   }
 }
 
@@ -3849,24 +4850,51 @@ function pushPhrase(
   phrase: { text: string; tone: RefreshTone },
   nowMs: number,
 ): { text: string; tone: RefreshTone } {
+  const outcome = phrase.text;
   switch (state.push) {
     case undefined:
       return phrase;
     case 'acked':
-      return { text: `${phrase.text}; the hub has it`, tone: phrase.tone };
+      return {
+        text: format(
+          t({
+            comment:
+              'outcome: how the refresh went, e.g. "Refreshed from the provider API (3 windows)"',
+          })`${outcome}; the hub has it`,
+        ),
+        tone: phrase.tone,
+      };
     case 'failed':
       return {
-        text: `${phrase.text} on this device; the hub has not acknowledged it yet`,
+        text: format(
+          t({
+            comment:
+              'outcome: how the refresh went, e.g. "Refreshed from the provider API (3 windows)"',
+          })`${outcome} on this device; the hub has not acknowledged it yet`,
+        ),
         tone: 'warning',
       };
   }
   // `waiting`
   return nowMs - state.atMs >= REFRESH_RESULT_TIMEOUT_MS
     ? {
-        text: `${phrase.text} on this device; the hub has not confirmed it yet`,
+        text: format(
+          t({
+            comment:
+              'outcome: how the refresh went, e.g. "Refreshed from the provider API (3 windows)"',
+          })`${outcome} on this device; the hub has not confirmed it yet`,
+        ),
         tone: 'warning',
       }
-    : { text: `${phrase.text} on this device; sending it to the hub…`, tone: 'progress' };
+    : {
+        text: format(
+          t({
+            comment:
+              'outcome: how the refresh went, e.g. "Refreshed from the provider API (3 windows)"',
+          })`${outcome} on this device; sending it to the hub…`,
+        ),
+        tone: 'progress',
+      };
 }
 
 /** The Refresh button of `account` at `nowMs` (the server's clock). */
@@ -3878,9 +4906,15 @@ export function toRefreshButtonModel(
 ): RefreshButtonModel {
   // The agent too: two agents' accounts can share a name (`claude:work-a`,
   // `codex:work-a`).
-  const ariaLabel = `Refresh limits of ${account.name} (${account.agent})`;
+  const name = account.name;
+  const agent = account.agent;
+  const ariaLabel = format(
+    t({
+      comment: 'name: the account name; agent: the agent, e.g. "claude"',
+    })`Refresh limits of ${name} (${agent})`,
+  );
   const idle: RefreshButtonModel = {
-    label: 'Refresh',
+    label: format(t({ ctx: 'verb' })`Refresh`),
     ariaLabel,
     disabled: false,
     busy: false,
@@ -3894,16 +4928,16 @@ export function toRefreshButtonModel(
       if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) {
         return {
           ...idle,
-          status: 'No result reached this page; the limits show what is stored',
+          status: format(t`No result reached this page; the limits show what is stored`),
           tone: 'warning',
         };
       }
       return {
         ...idle,
-        label: 'Refreshing…',
+        label: refreshingLabel(),
         disabled: true,
         busy: true,
-        status: 'Refreshing…',
+        status: refreshingLabel(),
         tone: 'progress',
       };
     }
@@ -3957,37 +4991,62 @@ function shortRefreshReason(
   nowMs: number,
   clock: ClockFormat,
 ): string | null {
-  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  const until = untilMs === null ? null : formatClockTime(untilMs, nowMs, clock);
   switch (code) {
     case 'ok':
     case REFRESH_IN_PROGRESS:
       return null;
     case 'no_collector':
-      return detail === 'probe_excluded' ? 'probe turned off' : 'no refresh path';
+      return detail === 'probe_excluded' ? format(t`probe turned off`) : format(t`no refresh path`);
     case 'unsupported':
-      return 'no usage access';
+      return format(t`no usage access`);
     case 'awaiting_agent_refresh':
-      return 'token expired';
+      return format(t`token expired`);
     case 'credential_unavailable':
-      return 'credential unavailable';
+      return format(t`credential unavailable`);
     case 'backoff':
-      return detail === 'probe_min_interval' ? `probed recently${until}` : `backing off${until}`;
+      if (detail === 'probe_min_interval') {
+        return until === null
+          ? format(t`probed recently`)
+          : format(
+              t({
+                comment: 'until: a local clock time such as "14:32"',
+              })`probed recently until ${until}`,
+            );
+      }
+      return until === null
+        ? format(t`backing off`)
+        : format(
+            t({ comment: 'until: a local clock time such as "14:32"' })`backing off until ${until}`,
+          );
     case 'host_cap':
-      return `rate-capped${until}`;
+      return until === null
+        ? format(t`rate-capped`)
+        : format(
+            t({ comment: 'until: a local clock time such as "14:32"' })`rate-capped until ${until}`,
+          );
     case 'throttled':
-      return `throttled${until}`;
+      return until === null
+        ? format(t`throttled`)
+        : format(
+            t({ comment: 'until: a local clock time such as "14:32"' })`throttled until ${until}`,
+          );
     case 'signed_out':
-      return 'signed out';
+      return signedOutWord();
     case 'invalid':
-      return 'credential refused';
+      return credentialRefusedWord();
     case 'drift':
-      return 'collector outdated';
+      return format(t`collector outdated`);
     case 'error':
-      return 'refresh failed';
+      return refreshFailedWord();
     case 'settings_invalid':
-      return 'settings unreadable';
+      return format(t`settings unreadable`);
     default:
-      return `not refreshed (${code})`;
+      return format(
+        t({
+          comment: 'code: a refresh code the server sent, not translated',
+        })`not refreshed (${code})`,
+      );
   }
 }
 
@@ -4015,14 +5074,16 @@ export function toRowRefreshNote(
     if (state.refreshId === null) return null;
     if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) return null;
     return {
-      text: 'queued',
+      text: format(t({ ctx: 'refresh state' })`queued`),
       tone: 'progress',
-      title: 'Waiting for its turn in this refresh (the provider allows six calls a minute)',
+      title: format(
+        t`Waiting for its turn in this refresh (the provider allows six calls a minute)`,
+      ),
     };
   }
   if (newestObservedAtMs !== null && newestObservedAtMs >= state.atMs) return null;
   if (state.phase === 'failed') {
-    return { text: 'refresh failed', tone: 'error', title: `Not refreshed: ${state.message}` };
+    return { text: refreshFailedWord(), tone: 'error', title: notRefreshedTitle(state.message) };
   }
   const code = state.phase === 'finished' ? state.outcome : state.reason;
   if (TIMED_CODES.has(code) && state.untilMs !== null && state.untilMs <= nowMs) return null;
@@ -4037,7 +5098,16 @@ export function toRowRefreshNote(
     nowMs,
     clock,
   );
-  return { text, tone: phrase.tone, title: `Not refreshed: ${phrase.text}` };
+  return { text, tone: phrase.tone, title: notRefreshedTitle(phrase.text) };
+}
+
+/** The dense row note's hover sentence: `Not refreshed: <why>`. */
+function notRefreshedTitle(why: string): string {
+  return format(
+    t({
+      comment: 'why: a sentence saying why, e.g. "The provider asked to wait until 14:32"',
+    })`Not refreshed: ${why}`,
+  );
 }
 
 /** What the page's "Refresh all" request is doing. */
@@ -4056,10 +5126,6 @@ export interface RefreshAllModel {
   status: string | null;
 }
 
-function accountsPhrase(count: number): string {
-  return `${count} ${count === 1 ? 'account' : 'accounts'}`;
-}
-
 /**
  * The "Refresh all" button: disabled while its request is on its way and
  * while any account's refresh runs (each card says how its own went).
@@ -4076,20 +5142,34 @@ export function toRefreshAllModel(
   );
   const busy = state.phase === 'requesting' || anyRunning;
   let status: string | null = null;
-  if (state.phase === 'requesting') status = 'Asking the daemon to refresh every account…';
+  if (state.phase === 'requesting') status = format(t`Asking the daemon to refresh every account…`);
   else if (state.phase === 'failed') status = state.message;
   else if (state.phase === 'accepted') {
-    const started =
-      state.started === 0
-        ? 'No account could be refreshed now'
-        : `${anyRunning ? 'Refreshing' : 'Refreshed'} ${accountsPhrase(state.started)}`;
+    const count = state.started;
+    const startedText =
+      count === 0
+        ? format(t`No account could be refreshed now`)
+        : anyRunning
+          ? format(tn('Refreshing {$count} account', 'Refreshing {$count} accounts', { count }))
+          : format(tn('Refreshed {$count} account', 'Refreshed {$count} accounts', { count }));
+    const skipped = state.skipped;
     status =
-      state.skipped === 0
-        ? started
-        : `${started}; ${accountsPhrase(state.skipped)} not refreshed (each row says why)`;
+      skipped === 0
+        ? startedText
+        : format(
+            tn(
+              '{$startedText}; {$skipped} account not refreshed (each row says why)',
+              '{$startedText}; {$skipped} accounts not refreshed (each row says why)',
+              { skipped, startedText },
+              {
+                comment:
+                  'startedText: how many accounts the refresh started, e.g. "Refreshing 2 accounts"; skipped: how many it did not',
+              },
+            ),
+          );
   }
   return {
-    label: busy ? 'Refreshing…' : 'Refresh all',
+    label: busy ? refreshingLabel() : format(t`Refresh all`),
     disabled: busy,
     busy,
     status,

@@ -135,3 +135,16 @@ export const GuidanceRow: Story = {
 
 /** Thirty accounts: the table scrolls. */
 export const ManyAccounts: Story = { render: () => page({ accounts: standInAccounts(30) }) };
+
+/** Thirty accounts from a live hub view: fleet view line without the local-copy warning banner. */
+export const ManyAccountsHub: Story = {
+  render: () =>
+    page({
+      accounts: standInAccounts(30),
+      view: {
+        origin: 'hub',
+        hub: 'hub-a',
+        as_of_ms: Date.now(),
+      },
+    }),
+};

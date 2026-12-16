@@ -18,6 +18,7 @@
  */
 
 import { useNavigate } from '@solidjs/router';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   createEffect,
   createSignal,
@@ -30,7 +31,7 @@ import {
 } from 'solid-js';
 
 import {
-  NO_SIDE_PANEL_REASON,
+  noSidePanelReason,
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
@@ -67,6 +68,7 @@ import {
   createLargeScreenService,
 } from '../../lib/voice/calls/large-screen-mode';
 import type { CallVM } from '../../lib/voice/calls/call';
+import { createInboxModeVM } from '../../lib/voice/calls/inbox-mode';
 import { createLiveCallsServices } from '../calls/live-services';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import {
@@ -157,6 +159,26 @@ function ShellRings(props: {
     onDisplay: call => props.onCallDisplay?.(call.callId),
   });
   onCleanup(() => vm.dispose());
+  // "Inbox by voice" (WCALL-AREQ6): its call is held as an answered ring's,
+  // and the mode is off once that call ends, however it ended.
+  const start = props.services.startInboxMode;
+  const stop = props.services.stopInboxMode;
+  const inboxMode =
+    start && stop && props.answeredCalls
+      ? createInboxModeVM(
+          {
+            surface: props.services.surface,
+            requestMicrophone: () => props.services.requestMicrophone(),
+            start: on => start.call(props.services, on),
+            stop: () => stop.call(props.services),
+          },
+          { onStarted: call => setActive(call) },
+        )
+      : undefined;
+  createEffect(() => {
+    const call = callVM();
+    if (inboxMode && call && call.endedReason() !== undefined) inboxMode.ended(call.callId);
+  });
   props.ringAlert?.(() =>
     vm
       .shown()
@@ -164,7 +186,7 @@ function ShellRings(props: {
       .map(item => item.ring),
   );
   return (
-    <ShellCallsContext.Provider value={{ rings: vm, answered: active, call: callVM }}>
+    <ShellCallsContext.Provider value={{ rings: vm, answered: active, call: callVM, inboxMode }}>
       {props.children}
       <RingToast
         vm={vm}
@@ -183,7 +205,10 @@ function ShellRings(props: {
             barMount={props.band}
             panelPlace={props.panelPlace}
             onPanelOpen={props.onPanelOpen}
-            onDismiss={() => setActive(undefined)}
+            onDismiss={() => {
+              inboxMode?.ended(call.callId);
+              setActive(undefined);
+            }}
             onCallVM={setCallVM}
             largeScreen={largeScreen.enabled}
             ring={
@@ -226,9 +251,13 @@ function ShellCallsArea(props: {
   );
 }
 
-/** A side panel's name as its full-screen overlay's title ("inspector" → "Inspector"). */
+/**
+ * A side panel's name as its full-screen overlay's title ("inspector" → "Inspector").
+ * The page's label arrives already localized; capitalizing its first letter is
+ * a no-op in scripts without case.
+ */
 const overlayName = (label: string | undefined) =>
-  label ? label.charAt(0).toUpperCase() + label.slice(1) : 'Side panel';
+  label ? label.charAt(0).toUpperCase() + label.slice(1) : format(t`Side panel`);
 
 /** The left sidebar's tree; built while the shell shows it, so it reads only then. */
 function ShellTree(props: {
@@ -332,11 +361,17 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
     return (
       <TaskDetailsSidebarToggleButton
         side={side}
-        label={
-          side === 'left'
-            ? 'Toggle the conversations and branches sidebar'
-            : `Toggle the ${panel()?.label ?? 'side panel'}`
-        }
+        label={(() => {
+          if (side === 'left') return format(t`Toggle the conversations and branches sidebar`);
+          // The page's panel name, already localized by the page ("inspector").
+          const panelName = panel()?.label;
+          if (!panelName) return format(t`Toggle the side panel`);
+          return format(
+            t({
+              comment: 'panelName: what a page’s side panel holds, lowercase, e.g. inspector',
+            })`Toggle the ${panelName}`,
+          );
+        })()}
         active={side === 'left' ? leftShown() : rightShown()}
         onClick={() => toggle(side)}
         maximized={expanded() === side}
@@ -345,7 +380,8 @@ export function AppShellView(props: AppShellViewProps): JSX.Element {
         {...(available()
           ? {}
           : {
-              disabledReason: side === 'left' ? 'This page has no sidebar' : NO_SIDE_PANEL_REASON,
+              disabledReason:
+                side === 'left' ? format(t`This page has no sidebar`) : noSidePanelReason(),
             })}
       />
     );

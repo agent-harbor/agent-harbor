@@ -20,13 +20,15 @@
 
 import { createSignal, type Accessor } from 'solid-js';
 
+import { t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 export type CallActivationMode = 'open' | 'click' | 'hold';
 
 /** The modes, in the order the panel offers them, with their words. */
-export const CALL_ACTIVATION_MODES: { mode: CallActivationMode; label: string }[] = [
-  { mode: 'open', label: 'Open microphone' },
-  { mode: 'click', label: 'Click to talk' },
-  { mode: 'hold', label: 'Hold to talk' },
+export const CALL_ACTIVATION_MODES: { mode: CallActivationMode; label: Msg }[] = [
+  { mode: 'open', label: t`Open microphone` },
+  { mode: 'click', label: t`Click to talk` },
+  { mode: 'hold', label: t`Hold to talk` },
 ];
 
 /** The storage key of the remembered mode. */

@@ -1272,8 +1272,7 @@ crates/cloud-providers/
 
 ## References
 
-- [Cloud-Automation.status.md](../../../milestones/Cloud-Automation.status.md) - Overall status tracking
-- [ChatGPT.status.md](../../../specs/Cloud-Providers/ChatGPT.status.md) - ChatGPT milestones
-- [Claude-Code-Web.status.md](../../../milestones/Cloud-Providers/Claude-Code-Web.status.md) - Claude milestones
-- [Gemini.status.md](../../../specs/Cloud-Providers/Gemini.status.md) - Gemini milestones
-- [Grok.status.md](../../../specs/Cloud-Providers/Grok.status.md) - Grok milestones
+- [Cloud Sessions](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) LEGACY-M10 tracks current chat adapter work.
+- [Adapter inventory](../../../docs/archive/milestone-status/adapters.md) links to the historical designs and verification evidence.
+- [Cloud Automation archive](../../../docs/archive/milestone-status/Cloud-Automation.md)
+- [Claude Code for Web archive](../../../docs/archive/milestone-status/Cloud-Providers/Claude-Code-Web.md)

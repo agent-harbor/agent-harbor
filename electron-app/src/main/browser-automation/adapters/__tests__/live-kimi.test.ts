@@ -28,7 +28,8 @@
  * - Real-time web search capability
  * - 200K token context window (one of the longest)
  *
- * @see milestones/Cloud-Automation.status.md - Milestone M-Live-Kimi
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) - Milestone M-Live-Kimi
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

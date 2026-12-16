@@ -10,6 +10,7 @@
 
 import { useParams, useSearchParams } from '@solidjs/router';
 import { Meta, Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { SharedSessionPageView } from '~/pages/shared-session/SharedSessionPageView';
 import { createSharedSessionPageVM } from '~/pages/shared-session/shared-session-page-vm';
@@ -28,10 +29,10 @@ export default function SharedSession() {
 
   return (
     <>
-      <Title>Agent Harbor — Shared Session</Title>
+      <Title>{format(t`Agent Harbor — Shared Session`)}</Title>
       <Meta
         name="description"
-        content="A read-only view of a shared Agent Harbor session — live or completed."
+        content={format(t`A read-only view of a shared Agent Harbor session — live or completed.`)}
       />
       <SharedSessionPageView vm={vm} />
     </>

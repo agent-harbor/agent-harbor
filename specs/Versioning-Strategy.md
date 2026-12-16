@@ -28,37 +28,38 @@ enables identification of builds in logs, telemetry, and support requests.
 | Dirty       | `X.Y.Z-dev+SHA.dirty (profile, date, channel C)`  | `0.1.0-dev+a1b2c3d.dirty (debug, 2026-02-18, channel dev, checkout 0123456789ab)` |
 
 The last field is the [build channel](Local-State-Channels.md#build-channels)
-(`release` or `dev`), followed for a `dev` build by its checkout id. The
-channel is independent of the build type above: every packaged build of a
-commit on a release ref is `channel release`, tagged or not. A build given
-neither the profile nor the date reports only the channel fields
-(`0.1.0-dev (channel dev, checkout 0123456789ab)`).
+(`release` or `dev`), followed for a `dev` build by its checkout id. A build
+given neither the profile nor the date reports only the channel fields
+(`0.1.0 (channel release)`, `0.1.0-dev (channel dev, checkout 0123456789ab)`).
 
 ### Build Identification
 
-A **release build** is identified when:
+The build type is the [build channel](Local-State-Channels.md#build-channels),
+fixed at build time (`AH_BUILD_CHANNEL`), never derived from git metadata:
 
-- The git working tree is clean (no uncommitted changes)
-- `git describe --tags` returns exactly `vX.Y.Z` (no commits after tag)
+- A **release build** is a `release`-channel build: every packaged build of a
+  commit on a release ref, tagged or not (the Nix `-release` outputs, the
+  release workflows). Its version is the plain workspace version, `X.Y.Z`,
+  in `--version` and in the REST `/api/v1/version` response alike.
+- A **development build** is a `dev`-channel build: a Cargo build, a dev
+  shell, CI, the default Nix outputs. Its version is `X.Y.Z-dev`, followed by
+  `+SHA.branch` (or `+SHA.dirty`) when the build was given git metadata.
 
-A **development build** is any build that doesn't meet release criteria:
-
-- Commits exist after the last version tag
-- Working tree has uncommitted changes ("dirty" build)
-- Built from a non-release branch
+So a release workflow's tag run and the Nix `-release` output of the same
+commit report the same version without anything injecting git metadata.
 
 ### Build Metadata
 
 The following metadata is embedded at compile time via `build.rs`:
 
-| Variable          | Description                                  | Example             |
-| ----------------- | -------------------------------------------- | ------------------- |
-| `GIT_SHA`         | Short commit hash                            | `a1b2c3d`           |
-| `GIT_BRANCH`      | Current branch name                          | `main`              |
-| `GIT_DIRTY`       | Whether working tree has uncommitted changes | `true`/`false`      |
-| `GIT_DESCRIBE`    | Git describe output (includes tag info)      | `v0.1.0-5-ga1b2c3d` |
-| `BUILD_PROFILE`   | Cargo build profile                          | `debug`/`release`   |
-| `BUILD_TIMESTAMP` | Build date (YYYY-MM-DD)                      | `2026-02-18`        |
+| Variable          | Description                                                         | Example             |
+| ----------------- | ------------------------------------------------------------------- | ------------------- |
+| `GIT_SHA`         | Short commit hash                                                   | `a1b2c3d`           |
+| `GIT_BRANCH`      | Current branch name                                                 | `main`              |
+| `GIT_DIRTY`       | Whether working tree has uncommitted changes                        | `true`/`false`      |
+| `GIT_DESCRIBE`    | Git describe output, in `/api/v1/version` only (not the build type) | `v0.1.0-5-ga1b2c3d` |
+| `BUILD_PROFILE`   | Cargo build profile                                                 | `debug`/`release`   |
+| `BUILD_TIMESTAMP` | Build date (YYYY-MM-DD)                                             | `2026-02-18`        |
 
 ### Reproducible Builds
 

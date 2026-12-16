@@ -12,6 +12,7 @@ import solidSvg from 'vite-plugin-solid-svg';
 
 import { ahRecordingPlugin } from '../vite/ah-recording-plugin';
 import { ahTuiCapturePlugin } from '../vite/ah-tui-capture-plugin';
+import { ahL10nPlugin } from '../../shared/src/l10n/tooling/plugin';
 import {
   FEEDBACK_KIT_STATIC_ROOT,
   feedbackKitStaticPath,
@@ -160,6 +161,18 @@ const config: StorybookConfig = {
     config.resolve.alias = [
       ...inheritedEntries,
       ...Object.entries(prefixAliases).map(([find, replacement]) => ({ find, replacement })),
+      // Resolve `@agent-harbor/rest-client` and `@agent-harbor/sse-client` from
+      // SOURCE, mirroring `source-aliases.ts` and `vitest.config.ts`, so
+      // Storybook never hits a stale `dist/` missing newer exports such as
+      // `TASK_EXECUTOR_LABEL`.
+      {
+        find: /^@agent-harbor\/rest-client$/,
+        replacement: resolve(__dirname, '../../../js-libs/rest-client/src/index.ts'),
+      },
+      {
+        find: /^@agent-harbor\/sse-client$/,
+        replacement: resolve(__dirname, '../../../js-libs/sse-client/src/index.ts'),
+      },
       // Resolve the shared WebUI package from SOURCE, exactly as app.config.ts
       // and vitest.config.ts do. Its published `dist/` is built by
       // webui/shared/vite.config.ts, which has no `vite-plugin-solid-svg`, so
@@ -180,6 +193,8 @@ const config: StorybookConfig = {
 
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
     config.plugins = config.plugins || [];
+    // The l10n plugin, as in app.config.ts: stories render t`…`, tn and msg.
+    config.plugins.push(ahL10nPlugin({ root: resolve(__dirname, '../../..') }));
     config.plugins.push(solidSvg({ defaultAsComponent: false }));
     // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
     // recorded once and cached under target/webui-recordings/ (WTA-AREQ13),

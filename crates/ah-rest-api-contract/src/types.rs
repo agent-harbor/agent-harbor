@@ -19507,6 +19507,14 @@ pub struct UserPreferences {
     /// Theme preference (e.g. "light", "dark", "system").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// The WebUI's motion setting (`ui.motion`): "system", "on" or "off";
+    /// stored as an opaque token (1-64 characters of `[a-z0-9-]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<String>,
+    /// The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or
+    /// "fast"; stored as an opaque token (1-64 characters of `[a-z0-9-]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_speed: Option<String>,
     /// Preferred IDE for local `agent-harbor://task/...` Open IDE actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_ide_preference: Option<OpenIdePreference>,
@@ -19519,6 +19527,14 @@ pub struct UserPreferences {
     /// (`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_real_cost: Option<bool>,
+    /// The user's **default auto-answer set** (`specs/REST-Service/API.md`
+    /// § User Preferences, q7): the auto-answer categories a Manager may act
+    /// under on the user's requests that name no session, such as a
+    /// human-response wait's feedback request. It never applies to a request
+    /// that names a session, whose own consent decides it. Unset means
+    /// `questions`, `permissions`, `feedback` and `continue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_default_auto_answer: Option<Vec<String>>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.

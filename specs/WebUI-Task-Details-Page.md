@@ -1114,7 +1114,13 @@ below, which replaced the three groups of the reference design's footer,
   ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)),
   disabled when nothing waits, as Next in inbox is (proposed: call-surfaces
   question 1, D3 (a), approved 2026-11-27 by Zahary Karadjov; reviewed by
-  ux-home);
+  ux-home). ☐ _Proposed (ux-home, 2026-12-14, relayed by voice-mgr):_ being
+  disabled when nothing waits applies only to turning the mode on; while the
+  mode is on, the toggle stays enabled, so it can always end the mode, even
+  after the last item is answered. While on, it shows as pressed
+  (`aria-pressed="true"`), in the on style of the status bar's other toggles,
+  and its label or tooltip reads "Inbox by voice: on". The toggle in the bell
+  dropdown's header mirrors it: the same state and the same action;
   `⌘N New conversation` (it replaces "New task"); `⌘? All shortcuts` (the existing
   shortcut-help key), which opens the list of every shortcut. Ctrl replaces ⌘
   and Alt replaces ⌥ on Linux and Windows. With no waiting item the bell has
@@ -1253,7 +1259,7 @@ opened feedback request/question item."
 - **Inbox navigation.** When Next in inbox (or Alt+[ back) lands on a feedback
   request, the page shows it in the central column with its row opened, the
   strip paged to it.
-- ☐ **A request with no session** (operator, 2026-12-04, ah-manager-questions
+- ✓ **A request with no session** (built 3b9b134366; operator, 2026-12-04, ah-manager-questions
   q6: "the agent activity feed may be displayed empty, with no instructions
   composer"). A request that names no session, such as a human-response wait's,
   is a row of its task's page. The page opens for a task with no session: the
@@ -1287,9 +1293,10 @@ opened feedback request/question item."
 - _Observed by:_ a component test that opening a row leaves the feed's and the
   card's bounding boxes unchanged; a component test of the lightbox keys; a
   story per rich-content example; a component test that Next onto a feedback
-  request opens its row and pages the strip to it; ☐ a component test that a
+  request opens its row and pages the strip to it; ✓ a component test that a
   task with no session renders the rows and the open form, the empty feed's
-  line, and no card, terminal, pill or glyphs.
+  line, and no card, terminal, pill or glyphs
+  (`webui/app/src/pages/__tests__/task-details-sessionless-task.test.tsx`).
   _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit

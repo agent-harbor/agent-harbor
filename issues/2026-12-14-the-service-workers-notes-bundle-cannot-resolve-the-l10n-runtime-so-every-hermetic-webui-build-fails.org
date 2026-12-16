@@ -1,0 +1,49 @@
+#+TITLE: The service worker's notes bundle cannot resolve the l10n runtime, so every hermetic WebUI build fails
+# cspell:words esbuild iife vinxi uncompiled
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-12-14, branch webui-sw-notes-l10n: the notes bundle is a Vite build with the app's aliases and the l10n plugin; tests/webui-sw-notes-bundle.test.mjs)
+  :recorded: 2026-12-14
+  :observed_in: agent-harbor pin/0.6.29 a84cc088a1 (from agents 65fd64645c); the code is unchanged on agents 661170c62b; =.#ah-release= x86_64-linux on gpu-server-001, 2026-12-14 16:04
+  :area: webui/app/scripts/build-csr.sh (the =sw.js= step), webui/app/src/lib/notes/note-queue.ts, nix/webui-csr.nix (=ah-webui-csr=)
+  :spec: specs/Localization.md § Message API (the =t= tag is rewritten at build time by the Vite plugin), specs/Phone-PWA.md § The Service Worker
+  :kind: defect
+  :severity: high (no =.#ah=, =.#ah-release= or macOS app builds from agents: the 0.6.29 release is blocked on it)
+  :source: light-gate (agent-upgrades), the 0.6.29 release build
+  :END:
+
+* Observed
+
+  =nix build .#packages.x86_64-linux.ah-release= fails in =ah-webui-csr=.
+  Both Vinxi routers build (=ssr=, then =client=: "Client bundle built
+  successfully"); the failure is the next step of
+  =webui/app/scripts/build-csr.sh=, "Generating sw.js", which bundles
+  =src/lib/notes/note-queue.ts= with esbuild's API as the worker's =AHNotes=
+  global:
+
+  #+begin_example
+  ✘ [ERROR] Could not resolve "@agent-harbor/webui-shared/l10n"
+      src/lib/notes/note-queue.ts:23:26:
+        23 │ import { format, t } from '@agent-harbor/webui-shared/l10n';
+    The module "./dist/client/l10n/index.js" was not found on the file system:
+      ../../node_modules/@agent-harbor/webui-shared/package.json:40:17
+  #+end_example
+
+  The esbuild call has none of =app.config.ts='s resolution: Vite aliases
+  =@agent-harbor/webui-shared/*= to the shared sources, esbuild resolves the
+  package's =exports=, whose =dist/= nothing in the build produces. The import
+  came with L10N.T15's string extraction (the queue's error messages became
+  =t`…`=).
+
+  Resolving the import alone would not be enough: an uncompiled =t`…`= throws
+  (=NOT_COMPILED=, webui/shared/src/l10n/index.ts). Only the l10n Vite plugin
+  rewrites it, so in a worker bundled by plain esbuild the queue's error paths
+  would throw that instead of their messages.
+
+* Expected
+
+  Every bundle of WebUI code, the worker's notes bundle included, is built
+  with the app's source resolution and the l10n plugin, so the =t= tag is
+  compiled in it as in the app (specs/Localization.md § Message API), and the
+  hermetic WebUI build succeeds.
