@@ -18,6 +18,8 @@
  *    the `repos` option lists and nothing measured;
  * 3. reads each repository's branch tip through `repositories.read` and how
  *    many commits each measured commit is behind it (`freshness.mjs`);
+ *    A closures document in the spool (`overlap.mjs`) is merged into the
+ *    develop-set closures the panel's expanded rows read;
  * 4. computes the verdict per tier (`fit.mjs`) and the rows
  *    (`panel-state.mjs`), pushes the web and TUI frames (`render-web.mjs`,
  *    `render-tui.mjs`) and syncs the inbox items (`inbox-items.mjs`).
@@ -41,7 +43,8 @@ import { PANEL_ID, renderWeb } from './render-web.mjs';
 import { renderTui } from './render-tui.mjs';
 import { INBOX_CONTRIBUTION_ID, inboxChanges, inboxItems } from './inbox-items.mjs';
 import { Poller, monitorSettings, urlKey } from './settings.mjs';
-import { INCOMING, ingestSpool } from './spool.mjs';
+import { INCOMING, ingestSpool, readClosures } from './spool.mjs';
+import { emptyClosures } from './overlap.mjs';
 
 /** The panel's declared `minSize` (as in `ah-plugin.json`). */
 export const PANEL_MIN_SIZE = Object.freeze({ w: 40, h: 3 });
@@ -192,6 +195,9 @@ export async function activate(ctx, deps = {}) {
 
   /** @type {import('./panel-state.mjs').IngestNote | null} */
   let lastIngest = null;
+  /** The develop-set closures; read from storage at the first refresh and after each ingest that adds some. */
+  let closures = emptyClosures();
+  let closuresRead = false;
   /** The repository URLs whose interest was registered (renewed when the option changes). */
   let registered = '';
 
@@ -216,6 +222,10 @@ export async function activate(ctx, deps = {}) {
           };
         }
         if (ingested.problems.length) notes.push(`Some spool files could not be read: ${ingested.problems.join('; ')}`);
+        if (!closuresRead || ingested.closures > 0) {
+          closures = await readClosures(storageDir);
+          closuresRead = true;
+        }
       } catch (err) {
         notes.push(`Reading the spool failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -267,6 +277,8 @@ export async function activate(ctx, deps = {}) {
         rows,
         tiers: settings.tiers,
         targetTiers: settings.targetTiers,
+        headroom: settings.headroom,
+        closures,
         refreshedAt: new Date(t).toISOString(),
         nextRefreshAt: new Date(t + settings.refreshMs).toISOString(),
         message: notes.length ? notes.join(' ') : null,

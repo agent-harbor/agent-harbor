@@ -25,6 +25,7 @@
 import { formatBytes, tierSpecParts } from './fit.mjs';
 import { PRICED_ON, estimate, money, rentalFor } from './pricing.mjs';
 import {
+  developSetOf,
   FRESH_TONE,
   bundleSize,
   diskOf,
@@ -170,6 +171,32 @@ function rentLine(state, cols) {
   return forms.find(f => widthOf(f) <= cols) ?? /** @type {Segment[]} */ (forms[1]);
 }
 
+/**
+ * The expanded repository's develop set, once the viewer has checked a
+ * sibling in the web panel: its size, what the siblings add, and the
+ * selected tier's verdict with it; without the names when narrow.
+ *
+ * @param {PanelState} state @param {number} cols @returns {Segment[] | null}
+ */
+function developSetLine(state, cols) {
+  const row = state.expanded ? state.rows.find(r => r.key === state.expanded) : undefined;
+  const ds = row ? developSetOf(state, row) : null;
+  if (!row || !ds || ds.overlap.checked.length === 0) return null;
+  const { overlap: o, fit } = ds;
+  const names = o.siblings.filter(s => s.checked).map(s => s.repo).join(' ');
+  const size = `${formatBytes(o.total.bytes)} (+${formatBytes(o.added.bytes)})`;
+  /** @type {Segment[]} */
+  const verdict = fit
+    ? [{ text: ' → ' }, { text: VERDICT_SHORT[fit.verdict] ?? fit.verdict, sgr: sgrOf(verdictTone(fit.verdict)) }]
+    : [];
+  const name = stripControls(row.repo);
+  const forms = [
+    [{ text: `dev set ${name} + ${stripControls(names)}: ${size}`, sgr: '90' }, ...verdict],
+    [{ text: `dev set ${name} +${o.checked.length}: ${size}`, sgr: '90' }, ...verdict],
+  ];
+  return forms.find(f => widthOf(f) <= cols) ?? /** @type {Segment[]} */ (forms[1]);
+}
+
 /** @param {PanelState} state @returns {Segment[][]} */
 function bannerLines(state) {
   if (state.status === 'loading') return [[{ text: state.message ?? 'Reading the measurements…', sgr: TONE_SGR.active }]];
@@ -262,14 +289,19 @@ export function renderTui(state, box = DEFAULT_TUI_BOX) {
   // same terms, keeping three lines for the repositories in a wide box.
   const spec = state.rows.length > 0 ? tierSpecLine(state, cols) : null;
   const rent = spec ? rentLine(state, cols) : null;
+  // The develop set of the expanded repository, once a sibling is checked,
+  // on the rental summary's terms.
+  const devset = developSetLine(state, cols);
   if (cols < WIDE_MIN_COLS) {
     if (left() > 0) lines.push(...packGroups(groups, cols, Math.max(1, left() - (spec ? 1 : 0))));
     if (spec && left() > 0) lines.push(spec);
     if (rent && left() > 0) lines.push(rent);
+    if (devset && left() > 0) lines.push(devset);
   } else {
     if (left() > 0 && groups.length > 0) lines.push(...packGroups(groups, cols, 1));
     if (spec && left() >= 3) lines.push(spec);
     if (rent && spec && left() >= 4) lines.push(rent);
+    if (devset && left() >= 4) lines.push(devset);
     const rows = visibleRows(state);
     if (left() > 0 && rows.length > 0) {
       const fits = rows.length <= left() ? rows.length : left() - 1;

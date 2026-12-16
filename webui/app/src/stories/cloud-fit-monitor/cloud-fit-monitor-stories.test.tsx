@@ -111,9 +111,9 @@ describe("cloud-fit stories render the plugin's own output", () => {
     return box!;
   }
 
-  it('the stories exist: 10 web panels, 5 TUI bands, 2 inbox stories', () => {
-    expect(panels).toHaveLength(10);
-    expect(tuis).toHaveLength(5);
+  it('the stories exist: 12 web panels, 6 TUI bands, 2 inbox stories', () => {
+    expect(panels).toHaveLength(12);
+    expect(tuis).toHaveLength(6);
     expect(inboxes).toHaveLength(2);
   });
 
@@ -165,6 +165,32 @@ describe("cloud-fit stories render the plugin's own output", () => {
     expect(box.querySelector('tbody tr[data-repo]')!.getAttribute('data-repo')).toBe(
       'main:gamma-app',
     );
+  });
+
+  it('a develop-set checkbox re-renders the overlap and the tier verdict through the plugin', () => {
+    const { args, container } = mountStory(panelStories.default, panelStories.DevelopSet);
+    const box = boxOf(container);
+    const sec = () => box.querySelector('section.ahcf-devset[data-devset="main:alpha-service"]')!;
+    expect(sec().querySelector('[data-devset-verdict]')!.getAttribute('data-devset-verdict')).toBe(
+      'fits-with-tuning',
+    );
+    box
+      .querySelector<HTMLElement>('[data-ah-action="devset:main:alpha-service|main:gamma-app"]')!
+      .click();
+    const both = reduceEvent(args.state, {
+      type: 'action',
+      name: 'devset:main:alpha-service|main:gamma-app',
+    })!;
+    expect(box.innerHTML).toBe(normalise(renderWeb(both)));
+    // beta-lib and gamma-app share a 1.46 GiB rust: counted once, and the set no longer fits.
+    expect(sec().querySelector('[data-devset-verdict]')!.getAttribute('data-devset-verdict')).toBe(
+      'does-not-fit',
+    );
+    expect(
+      sec()
+        .querySelector('[data-sibling="main:gamma-app"] [role="checkbox"]')!
+        .getAttribute('aria-checked'),
+    ).toBe('true');
   });
 
   it.each(tuis)('TUI band %s: the terminal receives renderTui(state, box)', async (_key, story) => {
