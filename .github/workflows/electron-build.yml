@@ -1,0 +1,137 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Build Agent Harbor's Electron from source (specs/Agent-Harbor-Electron.md
+# § Build and Release; AHE-AREQ4: a cached build artifact the release and the
+# Nix app consume by hash). Built in AHE-M1 of
+# milestones/2026-12-06-Agent-Harbor-Electron.milestones.org;
+# tests/electron_build_contract.py pins this file's shape.
+#
+# One job per platform, on a persistent build executor (runner label
+# ah-electron-build): never an ephemeral runner VM, and never inside
+# release.yml (no workflow_call trigger). The executor keeps the checkout and
+# the build output under AHE_ELECTRON_ROOT between runs, so a patch-only
+# change rebuilds incrementally. Which hosts carry the label is recorded in
+# the operator's dotfiles (docs/home-fleet.md), not here.
+#
+# Every step is electron/build.py, from the revision being built:
+#   check-disk  refuse to start below build.toml's free-disk floor;
+#   all         sync the exact commit build.toml names, apply every patch in
+#               electron/patches/ or fail, gn gen + ninja, package the dist
+#               archive, symbols and SHA256SUMS in upstream's names;
+#   publish     upload them to the S3 store under electron/<build id>/;
+#   record      write the [[archive]] record whose hashes build.toml keeps;
+#               the run uploads it as an artifact, to be committed.
+#
+# Start a run (never on a branch push; the executor is a single slot):
+#   git push origin <revision>:refs/tags/electron-build/<version>-ah.<n>
+#   gh workflow run electron-build.yml --ref <ref> -f version=<version> -f revision=<40-hex sha>
+# workflow_dispatch needs this file on the default branch; the tag form runs
+# from the tagged commit.
+
+name: Electron build
+
+on:
+  push:
+    tags:
+      - 'electron-build/*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Upstream Electron version; must be the one electron/build.toml names at the revision'
+        required: true
+        type: string
+      revision:
+        description: 'Full 40-hex commit of agent-harbor/agent-harbor whose electron/ (build.toml, patches) to build'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: electron-build-darwin-arm64
+  cancel-in-progress: false
+
+jobs:
+  build-darwin-arm64:
+    name: Electron darwin-arm64
+    runs-on: [self-hosted, macOS, ARM64, ah-electron-build]
+    timeout-minutes: 1440
+    env:
+      PLATFORM: darwin-arm64
+    steps:
+      - name: Resolve the build
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" == push ]]; then
+            # electron-build/<version>-ah.<n>: the tag's commit is the revision.
+            if [[ ! "$REF_NAME" =~ ^electron-build/([0-9]+\.[0-9]+\.[0-9]+)-ah\.[0-9]+$ ]]; then
+              echo "::error::tag $REF_NAME is not electron-build/<version>-ah.<n>" >&2
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}"
+            revision="$SHA"
+          else
+            version="$INPUT_VERSION"
+            revision="$INPUT_REVISION"
+          fi
+          if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::revision must be a full 40-hex commit, got '$revision'" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout the revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.resolve.outputs.revision }}
+          persist-credentials: false
+
+      - name: Check free disk
+        run: |
+          set -euo pipefail
+          : "${AHE_ELECTRON_ROOT:?the executor sets AHE_ELECTRON_ROOT, where its checkout and cache persist}"
+          nix shell --inputs-from . nixpkgs#python3 -c python3 electron/build.py check-disk --root "$AHE_ELECTRON_ROOT"
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          heavy_slot="$(command -v heavy-slot || echo "$HOME/dotfiles/bin/heavy-slot")"
+          # The largest single process peaked at 30.1 GB in the Linux proof build.
+          "$heavy_slot" --timeout 22h --mem 32 -- \
+            nix shell --inputs-from . nixpkgs#python3 -c python3 electron/build.py all \
+              --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM" --expect-version "$VERSION"
+
+      - name: Publish to the S3 store
+        env:
+          ELECTRON_S3_ACCESS_KEY_ID: ${{ secrets.ELECTRON_S3_ACCESS_KEY_ID }}
+          ELECTRON_S3_SECRET_ACCESS_KEY: ${{ secrets.ELECTRON_S3_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#rclone -c python3 electron/build.py publish \
+            --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM"
+
+      - name: Write the archive record
+        run: |
+          set -euo pipefail
+          nix shell --inputs-from . nixpkgs#python3 -c python3 electron/build.py record \
+            --root "$AHE_ELECTRON_ROOT" --platform "$PLATFORM"
+          git diff -- electron/build.toml | tee "$RUNNER_TEMP/electron-build-record.diff"
+
+      - name: Keep the record
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-build-record-${{ env.PLATFORM }}
+          path: ${{ runner.temp }}/electron-build-record.diff
+          retention-days: 30
