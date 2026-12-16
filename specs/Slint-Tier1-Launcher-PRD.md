@@ -46,7 +46,7 @@ separate transcription or routing implementation.
   remaining non-Linux shortcut, microphone, tray, and footprint work for M12i.
 - **Tier-1/Tier-2 architecture**:
   [Auto-Daemonization.md](Auto-Daemonization.md) and
-  [Auto-Daemonization.status.md](../milestones/Auto-Daemonization.status.md) - daemon and M12
+  [Auto-Daemonization.status.md](../docs/archive/milestone-status/Auto-Daemonization.md) - daemon and M12
   implementation tracker.
 - **Web chat command path**:
   [Ask-Expert-Command.md](../docs/Ask-Expert-Command.md) - supported service,
@@ -175,11 +175,13 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   one. Until a name is chosen the listener does not run. An optional leader
   suffix (empty by default) makes the listener require a word after the name,
   such as `Vega, please ...`. The spoken prefix is removed, and the remainder
-  is read back in the active audio overlay (the corrected text and the
+  is to be read back in the active audio overlay (the corrected text and the
   understood action, spoken when the launcher is hidden) before it is sent; the
   user's OK sends it, a correction amends it, and silence or cancel sends
   nothing ([Voice Read-Back](Voice-Read-Back.md)). Where it goes is
   [Voice Activation → Always-On Listening](Voice-Activation.md#always-on-listening).
+  It is sent only when a person confirms it on the device (**Ambient
+  requests run only on a person's confirm**, below).
 - Each workspace may give its Manager its own name. The listener listens for
   every workspace's name at once and sends an utterance to the Manager of the
   workspace whose name opened it; two workspaces may not share a name
@@ -207,13 +209,77 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
   gigaspeech model, in the prototypes) checks each utterance for the names, and
   a hit counts only when the name starts within 0.5 s of the utterance's speech
   onset (the onset rule). Only an utterance that passes both is handed to
-  `ah task create --voice-prompt-file <wav> --voice-required-leader "<leader>"`,
-  which transcribes it with the shared pipeline and creates a task only when
-  the transcript opens with the name. The background process loads the
-  spotter but no ASR model. Matching
+  `ah task create --voice-prompt-file <wav> --print-voice-prompt`, which
+  transcribes it with the shared pipeline, prints the transcript and creates
+  nothing. The listener strips the name itself (`ah_voice::leader`, a parser
+  that never implies a commit); a transcript that does not open with the name
+  is dropped. The background process loads the spotter but no ASR model.
+  Matching
   (`ah_voice::leader`) ignores case and punctuation, skips up to two leading
   filler words ("Hey", "OK"), and lets a word of five or more letters differ
   by one edit, so transcription variants such as "Wiggle." for "Wiggles," count.
+- **Ambient requests run only on a person's confirm** (security fix,
+  2026-12-10, revised 2026-12-12). Always-on input is ambient
+  ([Voice Apps → Ambient and explicit input](Voice-Apps.md#ambient-and-explicit-input)):
+  anyone near the microphone, a recording or a television can say the name.
+  The ambient commit gate of `ah-voice` (`ah_voice::ambient_commit`) creates
+  a task from an ambient request only when its own confirm surface attests
+  the confirming input as a person's (`InputOrigin::Person`)
+  ([Voice Read-Back → Ambient input](Voice-Read-Back.md#ambient-input) has the
+  threat model: agents on the same desktop, Agent Harbor's own desktop
+  automation among them, are adversaries).
+  - The listener transcribes (`--print-voice-prompt`), strips the name, and
+    reads the request back on this device, in the launcher's confirm view. A
+    notification read-back (Cancel, Edit and Run task, from an allowlisted
+    server on a Wayland session) exists, but its allowlist ships empty until
+    the nixosTest `ah-voice-read-back-desktop-test` has run under the VM
+    isolation unit and gated an entry, so no server gets it today. It keeps
+    none of the audio and puts nothing into the composer by itself.
+  - The confirm view is a section above the composer with the request text
+    and Cancel and Run task. Run task takes only a pointer press that begins
+    at least 1 s after the view appeared and after its last change (a new
+    read-back, a note, a layout change, the button or the window moving, the
+    window resizing or gaining or losing focus, the launcher showing again
+    after it was hidden, or starting to hide); every such change re-arms
+    it. The buttons take no keyboard focus and have no default accessibility
+    action (an accessibility press is no input event and is never attested).
+    While the view shows, the composer neither changes nor sends.
+  - The view is offered only where its window is a native Wayland client: on
+    X11 (Xwayland included), macOS and Windows the toolkit does not report
+    whether a click was injected, so a click there cannot count as a
+    person's, and the request is refused with "use hold-to-talk or the
+    launcher". Windows also has no clock that counts sleep for the
+    read-back's deadline.
+  - A click that does not confirm (one the platform cannot attribute to a
+    person, or any click pressed or released while an `ah desktop` session
+    is registered, whatever its metadata says) leaves the read-back pending
+    and on screen with a note saying why; the person's own click can still
+    confirm it until the deadline.
+  - "Edit" (notification only) places the request into an empty composer,
+    never appended to a draft, and neither shows nor focuses the launcher.
+  - A request holding a format character (Unicode general category Cf:
+    bidirectional controls, zero-width characters, joiners, the byte-order
+    mark, tags) or another default-ignorable code point, a control character
+    other than whitespace, a character of a right-to-left or explicit
+    bidirectional class (R, AL, AN, embeddings, overrides, isolates), or more
+    than two combining marks in a row is refused, not cleaned; so is one
+    wider than 100 display columns (a CJK character counts two). Runs of
+    whitespace become one space.
+  - The confirmed request runs as `ah task create --prompt=<read-back text>`,
+    exactly the text shown, and a notice "Starting this task" repeats it.
+  - `ah task create` refuses `--voice-required-leader` without
+    `--print-voice-prompt`, so no CLI invocation turns ambient speech into a
+    task by itself, whoever runs it.
+  - Hold-to-talk and the launcher, explicit acts at the device, run
+    requests as before.
+
+  The real-session checks this still needs are listed in
+  `issues/2026-12-10-ambient-voice-requests-need-a-confirm-surface-a-person-can-prove.org`.
+  _Proposed, 2026-12-10 (security fix); awaiting operator approval. The
+  read-back was already required by the bullet above; the implementation
+  skipped it and created a task from any ambient utterance that opened with
+  the name._
+
 - The normal resident Tier-1 memory budget applies with always-on disabled.
   Always-on mode must report its additional RSS, idle CPU, thread, and audio
   device costs separately and must not load ASR/TTS or large semantic-index

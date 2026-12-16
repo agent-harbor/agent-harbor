@@ -1,0 +1,57 @@
+#+TITLE: The per-install Mailgun relay webhook cannot parse Mailgun's urlencoded raw-MIME forward, and re-encodes the raw message lossily
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc
+  :area: crates/ah-rest-server/src/handlers/email_relay.rs
+  :severity: high (since the bound-sender DKIM gate: a mangled message is silently dropped)
+  :END:
+
+* Observed
+
+  =handlers::email_relay::relay_webhook= parses every SendGrid and Mailgun
+  body with its own =parse_multipart=, which requires a
+  =multipart/form-data= boundary and returns each field as
+  =String::from_utf8_lossy=. Mailgun posts a raw-MIME forward (a route to a
+  URL ending in =mime=) as =application/x-www-form-urlencoded=, as the
+  =ah_bot_manager= Mailgun module documents and as the deployment-level
+  route (=inbound_email::relay=, =parse_form_body=) handles. For such a
+  request the per-install route answers =400 malformed multipart= before it
+  can read the signature fields. A message with 8-bit content would
+  also be altered by the lossy conversion, which breaks its DKIM body hash.
+
+  Since the bound-sender DKIM gate landed (only mail with an aligned DKIM
+  pass acts for a bound address), the second defect is no longer cosmetic:
+  a genuine, correctly signed message from a bound user whose body is not
+  UTF-8 (a Latin-1 or binary attachment part, say) verifies as =Fail= after
+  the lossy re-encode and is dropped — answered =200=, logged at WARN, never
+  dispatched and never retried. The user sees no reply and no error.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound email: agent mailboxes",
+  "Relay webhooks", for the deployment routes: the raw message is taken
+  byte-for-byte, because "Agent Harbor verifies DKIM itself, which needs the
+  message byte-for-byte". The per-install relay feeds the same DKIM gate
+  (§ "Inbound authentication", "Bound senders"), so it needs the same.
+
+* Evidence
+
+  Inferred from the code: =parse_multipart= returns
+  =Err("missing or malformed boundary ...")= for any content type without a
+  =boundary= parameter, and inserts =String::from_utf8_lossy(val)=. The
+  tests in =crates/ah-rest-server/tests/email_m3.rs= post Mailgun requests
+  as multipart, which is why they pass.
+
+* Suggested direction
+
+  Use =ah_bot_manager::adapters::email::relay::parse_form_body= (both
+  encodings, bytes preserved) and =mailgun_delivery= /
+  =sendgrid_delivery=, as =inbound_email::relay= does, and drop the
+  hand-rolled parser.
+
+* Related
+
+  =issues/2026-12-11-the-mailgun-token-store-is-per-process-so-a-replay-to-another-replica-is-accepted.org=.

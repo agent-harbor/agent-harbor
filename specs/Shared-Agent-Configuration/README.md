@@ -107,6 +107,19 @@ unverified, with the native form it is delivered as; the translator and the
 launch report read support from that facet and from nothing else; a new agent
 release gets a facet-diff line from the upkeep check.
 
+### SAC-AREQ6: Every launched agent loads AGENTS.md, and Agent Harbor normalizes the agents' behaviour
+
+_Approved 2026-12-13 by sac-mgr on the operator's decision of 2026-12-13._
+Stated by the operator on 2026-12-13 (relayed by sac-mgr): "Agent harbor
+should aim to normalize the behavior of all third-party agents by
+configuring them to load AGENTS.md files, and potentially even by
+implementing some of the other more advanced rules through clever use of our
+proxy/shims/etc". Why: the same instructions and rules should govern every
+agent the operator runs, whether or not the agent loads them by itself.
+Observed: every launcher agent loads `AGENTS.md` in a session Agent Harbor
+starts, whether or not it does natively. How Agent Harbor brings an agent
+there through its proxy or shims is an [open design point](#open-design-points).
+
 ## Concept index
 
 | Concept                                                                                                                                                        | Keys                                                                                                                                                                                                                          | Page                                                                  |
@@ -548,6 +561,19 @@ matcher = "edit"
 command = ["just", "fmt-changed"]
 ```
 
+## Open design points
+
+1. Antigravity CLI's rules on a Google sign-in (SAC-AREQ6) [status:open].
+   Antigravity CLI loads its rules and instruction files (`AGENTS.md`, its
+   rule directories) only when its `listExperiments` answer turns
+   `enable-customization-kind-rule` on (measured on agy 1.5.18, 2026-12-12;
+   [Scenario-Format.md § Antigravity CLI's experiment flags](../Scenario-Format.md#antigravity-clis-experiment-flags)).
+   Google's answer turned it on that day, but nothing guarantees it will for
+   every account or release. Proposed: for a real Google session, Agent
+   Harbor turns `enable-customization-kind-rule` on itself through its proxy
+   (in the `listExperiments` answer it relays) if agy would otherwise not
+   load rules. Not in SAC-M8; it needs its own design and approval.
+
 ## Implementation
 
 SAC-M1 (the configuration schema) is implemented:
@@ -821,9 +847,17 @@ on the command's turn, calls the agent's own file-reading tool on the file the
 deny rule protects) and refuses every other outside connection of a process
 its connect shim loads into (a statically linked agent, which the shim cannot
 load into, reaches the stand-in only through its base-URL variables), and the
-checks read the requests the agent sent from that capture. An agent that will not
-start against the stand-in with dummy credentials is reported blocked by name,
-with the error it showed. The tests are
+checks read the requests the agent sent from that capture's request log, which
+keeps each request whole because the launch asks for request fixtures
+([LLM-Request-Capture.md](../LLM-Request-Capture.md) LRC-AREQ8), and from its
+per-request `plaintext/` files, which a launch with request fixtures keeps,
+for the requests the log does not record (Amp's thread socket, Cursor CLI's
+Connect RPC turns). An agent that
+will not start against the stand-in with dummy credentials is reported blocked
+by name, with the error it showed. Muse Code's row is not run and is reported
+blocked by name as partial, waiting on SAC-M15, which imports Muse's login
+into Agent Harbor's credential vault (operator decision 2026-12-11); SAC-M8
+does not wait for it. The tests are
 `sac_m8_command_expands_in_real_agent`,
 `sac_m8_launch_prompt_command_expands_in_real_agent` and
 `sac_m8_launch_report_matches_effect`.

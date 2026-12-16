@@ -791,20 +791,30 @@ one beside it, and after asking an unreachable daemon to stop they confirm it is
 A client never replaces a running daemon because it is slow. After discovery, a
 command that reaches the local daemon over REST (`ah session list` and the other
 `ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
-per attempt. A running daemon that has not answered is probed again every 0.5 s until
+per request (`AH_DAEMON_PROBE_TIMEOUT_SECS` sets it, below). A running daemon that has not answered is probed again every 0.5 s until
 the discovery timeout runs out, and the wait is announced once on stderr, so a slow
 daemon (a loaded host, a recorder) is used as soon as it answers. Between attempts the
 client re-reads the PID file, so it follows a hot upgrade to the successor's port; the
 window in which a daemon holds the instance lock but no PID file exists yet (the
 predecessor removed its file, the successor has not written one) is waited out within
-the same budget. Each attempt is two requests of at most 5 s, so the probing phase
-ends within the budget plus about 10 s; a wedged daemon therefore holds a command for
+the same budget. Each attempt is two requests of at most the probe timeout, so the
+probing phase ends within the budget plus two probe timeouts; a wedged daemon therefore holds a command for
 the whole budget before it reports. When the probe still fails, the client:
 
 - replaces the daemon only when the process the PID file records is gone (its PID
-  file is stale; nothing is killed), or when the daemon is running and answered
-  `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
-  to create work. A read-only observer such as `ah session list` or
+  file is stale; nothing is killed), or when the daemon is running, answered
+  `/readyz` with HTTP 503 (its session schema is not ready), does not run this
+  client's own binary, and the command is about to create work. A running daemon
+  that runs the client's own binary (the same executable file, by device and inode:
+  `/proc/<pid>/exe`, else the PID file's `executable`) is never stopped by a
+  client, whatever it answers: `/readyz` answers 503 whenever its query of the
+  session database fails, which a daemon whose database is busy (write-locked by
+  its own startup passes, a pool waiting under a recorder) does as well as one whose
+  schema is missing, and a replacement from the same binary would run the same
+  migrations. Its 503 is probed again like a timeout until the discovery timeout
+  runs out. There is no flag or environment variable that lets a client stop such
+  a daemon: whoever wants it replaced stops it (`kill <pid>`), and the next command
+  starts a new one. A read-only observer such as `ah session list` or
   `ah session traffic` never replaces a running daemon. Before it replaces one, the
   client prints the reason on stderr whatever the log level, because replacing a
   daemon ends the sessions it runs. It stops only the daemon it judged: when the PID
@@ -817,7 +827,9 @@ the whole budget before it reports. When the probe still fails, the client:
   `AH_DAEMON_DISCOVERY_TIMEOUT`, `ah daemon status`, or `kill <pid>` for a wedged
   daemon. A daemon that misses a probe on a loaded host, or under a recorder or
   tracer, is slow, not dead; clients used to send it SIGTERM and then SIGKILL after a
-  single 5 s probe, which ended every session it served.
+  single 5 s probe, which ended every session it served, and later, while its
+  database was busy, after one 503 from `/readyz` (`ah session start` against a
+  recorded daemon, 2026-11-26).
 
 #### Startup: what the PID file waits for
 
@@ -858,6 +870,53 @@ daemon's cold start by an order of magnitude (a hub recorded under MCR took abou
 minutes to listen), sets it in the environment of both the daemon and its clients,
 for example `AH_DAEMON_DISCOVERY_TIMEOUT=2h`. A spawned daemon inherits it.
 
+A launch (`ah <agent>`, `ah review`, a detached start) waits for the local daemon to
+start or accept it before it registers its session, and goes on without the daemon
+when that wait runs out. The wait is 30 s while `AH_DAEMON_DISCOVERY_TIMEOUT` is
+unset, so a daemon stuck on its own database does not hold the user at a blank
+terminal for the full discovery timeout. While the variable is set, the wait is the
+discovery timeout, and its parsing and limits apply (an unusable value means the
+120 s default). A harness that raised the variable for a recorded daemon had its
+launches give up after 30 s, and those launches then opened the daemon's database
+themselves. When the wait runs out, the launch says on stderr and in the log only
+what it saw: which wait ran out and after how long, the pid the PID file records (or
+that there was no PID file), and the last readiness-probe error of the process, if
+one failed. It no longer guesses a cause; it used to print "the daemon is probably
+busy on its own database (daemon.sqlite is write-locked)" whatever the daemon was
+doing.
+
+Each readiness-probe request (`/api/v1/healthz`, then `/api/v1/readyz`) has its own
+budget, 5 s by default. The environment variable `AH_DAEMON_PROBE_TIMEOUT_SECS`
+sets it for every readiness probe a client makes of the local daemon, as a whole
+number of seconds from 1 to 31536000 (one year), with the rules of
+`AH_DB_ACQUIRE_TIMEOUT_SECS`: it is read once per process; unset or empty keeps
+5 s; a value that is set but unusable (zero, `2h`, `1.5`, `+5`, more than a year) is
+an error printed on stderr, naming the variable and the value, and logged, and 5 s
+applies. A daemon recorded under a tracer answers `/healthz` in tens of seconds, so
+with 5 s every attempt timed out, and `ah session list` gave up after the whole
+discovery timeout (about an hour) although the daemon was answering. A harness that
+records the daemon sets it beside the discovery timeout, for example
+`AH_DAEMON_PROBE_TIMEOUT_SECS=300`. The discovery timeout still bounds the whole
+wait, so it should be several probe timeouts long.
+
+The same slowdown also reaches the daemon's database pools. A pool waits a bounded time
+for a free connection (sqlx's acquire timeout): 30 s for every pool built from the
+default pool configuration (the daemon's own database, which it opens about ten times
+during startup with four connections each, and the REST server's), and 10 s for the
+read pools of a SQLite database, the read-only reader and the notification store.
+Under a recorder those waits run out during startup ("pool timed out while waiting for
+an open connection"), and the daemon exits before it writes its PID file. The
+environment variable `AH_DB_ACQUIRE_TIMEOUT_SECS` sets the acquire timeout of all of
+these pools at once, as a whole number of seconds from 1 to 31536000 (one year). It
+is read once per process. Unset or empty keeps each pool's default. A value that is
+set but unusable (zero, anything but a whole number of seconds such as `2h` or `1.5`,
+or more than a year) is an error: the process prints it on stderr, naming the
+variable and the value, logs it, and keeps the defaults. Pools that choose their own
+timeout explicitly (an explicit PostgreSQL pool configuration, the chat-history
+database) are not affected. A harness that records the
+daemon sets it beside the discovery timeout, for example
+`AH_DB_ACQUIRE_TIMEOUT_SECS=7200`; a spawned daemon and every `ah` it starts inherit it.
+
 A wait inside the daemon process for something the same process does is not a
 discovery wait and has no deadline. `ah server start` (the hub) runs its fleet QUIC
 listener beside the unified server, and the listener adds its bound endpoint
@@ -875,6 +934,42 @@ logged as a warning. A hot-upgrade successor also writes the step it is in as th
 `detail` of its `starting` hand-over record, so the coordinator's progress lines
 and its reports name it
 ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current implementation: signal-based hand-over_).
+
+### Clients and the daemon's database
+
+The daemon's database (`daemon.sqlite`) is the daemon's. A second process that
+opens it maps its WAL index (`daemon.sqlite-shm`) too, read-only opens included, and
+a daemon recorded under a tracer (CodeTracer's MCR keeps a private copy of that
+mapping) has its whole recording refused when another process does. Until every
+client reaches the daemon's data through its API, a client that would open the
+database itself first asks whether a daemon holds the instance lock:
+
+- a fallback, taken only because the daemon did not answer (the account limits a
+  `ah credentials status` reads when no daemon answers), is refused whenever a daemon
+  holds the lock: the daemon is running, so the database is its;
+- a primary path (a launch writing its session rows itself, which it does only when
+  the daemon does not perform the session writes for it, `ah session cost` and the
+  `ah review` account pick reading plan usage) is refused only when the environment
+  variable `AH_DAEMON_DB_DIRECT_OPEN` is `refuse`. Refused always, a launch whose
+  daemon predates the session writes would register no session row. A harness that
+  records the daemon sets it, beside `AH_DAEMON_DISCOVERY_TIMEOUT`; a launch still
+  registers its session through the daemon, goes on without its row when the daemon
+  does not perform the write, and the plan-usage reads report the refusal.
+
+A launch's optional opens are skipped under `refuse` with a warning, the way each
+already degrades when the database cannot be opened: the run's notification channel
+(queue and workspace feed: the run publishes no notifications), the write probe for the
+agent's own monitor (the Active Proxy note is withheld), account affinity (the launch
+scores accounts without live counts, and a resumed session re-runs selection), the
+prompt snapshot (not recorded), sub-session reporting (no report file), and the check
+of the session record before the monitor bootstrap (it cannot tell, so the bootstrap
+stays armed). Reading the affinity and recording the rest through the daemon are the
+later fix.
+
+A refusal says what was not opened and why, naming the daemon's pid and PID file (or
+its instance lock, before it has written a PID file). Without a daemon holding the
+lock nothing is refused, so a host that never started a daemon still registers its
+sessions.
 
 ### Sockets and ports
 

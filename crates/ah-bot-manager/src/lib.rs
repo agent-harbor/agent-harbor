@@ -88,6 +88,7 @@ pub use telegram_api::{
     Update, User, WebhookInfo,
 };
 
+pub use adapters::email::DkimVerification as EmailDkimVerification;
 pub use adapters::email::{
     BounceInfo as EmailBounceInfo, BounceKind as EmailBounceKind, DkimResult as EmailDkimResult,
     DmarcAction, DmarcAlignment, DmarcOverride, DmarcPolicy, DmarcVerdict, EMAIL_CHANNEL_TYPE,
@@ -169,4 +170,6 @@ pub use project_bindings::{
     ChatProjectBinding, ChatProjectBindingError, ChatProjectBindingStore,
     CreateProjectBindingParams,
 };
-pub use webhook_deliveries::{ChatWebhookDeliveryError, ChatWebhookDeliveryStore};
+pub use webhook_deliveries::{
+    ChatWebhookDeliveryError, ChatWebhookDeliveryStore, ClaimToken, DeliveryClaim,
+};

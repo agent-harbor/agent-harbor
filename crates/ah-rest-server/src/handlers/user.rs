@@ -21,7 +21,7 @@ use ah_local_db::TenantContext;
 use ah_rest_api_contract::{UpdatePreferencesRequest, UserPreferences, UserVoicePreferences};
 use axum::{Extension, Json, extract::State};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Serializes the read-merge-write of a `PUT`, so two concurrent updates of one
@@ -151,13 +151,9 @@ pub(crate) fn read_preferences_of(
         DeploymentMode::SingleUser => single_user_preferences_path()?,
         DeploymentMode::MultiTenant => multi_tenant_preferences_path(config, tenant_ctx, user_id)?,
     };
-    if !path.exists() {
-        return Ok(UserPreferences::default());
-    }
-    let data = std::fs::read_to_string(&path)
-        .map_err(|e| ServerError::Internal(format!("Failed to read preferences file: {}", e)))?;
-    serde_json::from_str(&data)
-        .map_err(|e| ServerError::Internal(format!("Failed to parse preferences file: {}", e)))
+    let mut prefs = read_preferences_file(&path)?;
+    overlay_local_default_set(config, &mut prefs)?;
+    Ok(prefs)
 }
 
 /// Read the current preferences from disk, returning defaults when the file
@@ -168,14 +164,97 @@ pub(crate) fn read_preferences(
     principal: &AuthenticatedTenantPrincipal,
 ) -> Result<UserPreferences, ServerError> {
     let path = preferences_path(config, tenant_ctx, principal)?;
+    let mut prefs = read_preferences_file(&path)?;
+    overlay_local_default_set(config, &mut prefs)?;
+    Ok(prefs)
+}
+
+/// The preferences document at `path`; defaults when there is none.
+fn read_preferences_file(path: &Path) -> Result<UserPreferences, ServerError> {
     if !path.exists() {
         return Ok(UserPreferences::default());
     }
-    let data = std::fs::read_to_string(&path)
+    let data = std::fs::read_to_string(path)
         .map_err(|e| ServerError::Internal(format!("Failed to read preferences file: {}", e)))?;
-    let prefs: UserPreferences = serde_json::from_str(&data)
-        .map_err(|e| ServerError::Internal(format!("Failed to parse preferences file: {}", e)))?;
-    Ok(prefs)
+    serde_json::from_str(&data)
+        .map_err(|e| ServerError::Internal(format!("Failed to parse preferences file: {}", e)))
+}
+
+/// The dotted configuration key that holds the default auto-answer set on a
+/// local server (`specs/Configuration.md` § `[manager]`, q7).
+const LOCAL_DEFAULT_SET_KEY: &str = "manager.default-auto-answer";
+
+/// On a local (single-user) server the user's default auto-answer set is
+/// their configuration file's `[manager] default-auto-answer`, not a field of
+/// the preferences document (`specs/REST-Service/API.md` § User Preferences,
+/// q7, approved 2026-12-10): put it on `prefs`, whatever the document holds.
+/// A multi-user server keeps it in the document and changes nothing.
+fn overlay_local_default_set(
+    config: &ServerConfig,
+    prefs: &mut UserPreferences,
+) -> Result<(), ServerError> {
+    if matches!(config.deployment_mode, DeploymentMode::SingleUser) {
+        prefs.manager_default_auto_answer = read_default_set_from(&local_config_path())?;
+    }
+    Ok(())
+}
+
+/// The user's configuration file, where every user-scope writer writes
+/// (`config_core::paths::resolve_user_config_path`).
+fn local_config_path() -> PathBuf {
+    config_core::paths::resolve_user_config_path(&config_core::paths::system_config_path())
+}
+
+/// `[manager] default-auto-answer` in the configuration file at `path`:
+/// `None` when the file or the key is absent. A value that is not a list of
+/// strings is an error naming the key and the file.
+fn read_default_set_from(path: &Path) -> Result<Option<Vec<String>>, ServerError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ServerError::Internal(format!(
+                "read {} for {LOCAL_DEFAULT_SET_KEY}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let document: toml::Value = toml::from_str(&text).map_err(|error| {
+        ServerError::Internal(format!(
+            "parse {} for {LOCAL_DEFAULT_SET_KEY}: {error}",
+            path.display()
+        ))
+    })?;
+    let Some(value) =
+        document.get("manager").and_then(|manager| manager.get("default-auto-answer"))
+    else {
+        return Ok(None);
+    };
+    let not_a_list = || {
+        ServerError::Internal(format!(
+            "{LOCAL_DEFAULT_SET_KEY} in {} is not a list of auto-answer categories",
+            path.display()
+        ))
+    };
+    value
+        .as_array()
+        .ok_or_else(not_a_list)?
+        .iter()
+        .map(|entry| entry.as_str().map(str::to_string).ok_or_else(not_a_list))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// Write `set` as `[manager] default-auto-answer` in the configuration file at
+/// `path`, keeping the rest of the file as it is (`config_core::writer`).
+fn write_default_set_to(path: &Path, set: &[String]) -> Result<(), ServerError> {
+    let value = toml::Value::Array(set.iter().cloned().map(toml::Value::String).collect());
+    config_core::writer::write_config_key(path, LOCAL_DEFAULT_SET_KEY, value).map_err(|error| {
+        ServerError::Internal(format!(
+            "write {LOCAL_DEFAULT_SET_KEY} to {}: {error:#}",
+            path.display()
+        ))
+    })
 }
 
 /// Write preferences to disk, creating the parent directory if necessary.
@@ -288,6 +367,32 @@ pub(crate) fn default_set_allows_feedback(preferences: &UserPreferences) -> bool
     set.iter().any(|name| name == "feedback" || name == "all")
 }
 
+/// Whether `value` is a preference token: 1–64 characters of `[a-z0-9-]`
+/// (specs/REST-Service/API.md § User Preferences).
+fn is_preference_token(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Refuses a `PUT` whose `motion` or `motion_speed` is not a preference
+/// token. The values themselves are opaque, as `theme`'s are: a value a newer
+/// client adds is stored, and clients treat one they do not know as unset.
+fn validate_preferences(incoming: &UserPreferences) -> Result<(), ServerError> {
+    for (field, value) in [
+        ("motion", &incoming.motion),
+        ("motion_speed", &incoming.motion_speed),
+    ] {
+        if let Some(value) = value {
+            if !is_preference_token(value) {
+                return Err(ServerError::BadRequest(format!(
+                    "{field} must be 1-64 characters of [a-z0-9-], not {value:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) {
     if incoming.auto_show_inbox.is_some() {
         existing.auto_show_inbox = incoming.auto_show_inbox;
@@ -297,6 +402,12 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     }
     if incoming.theme.is_some() {
         existing.theme = incoming.theme;
+    }
+    if incoming.motion.is_some() {
+        existing.motion = incoming.motion;
+    }
+    if incoming.motion_speed.is_some() {
+        existing.motion_speed = incoming.motion_speed;
     }
     if incoming.open_ide_preference.is_some() {
         existing.open_ide_preference = incoming.open_ide_preference;
@@ -356,12 +467,36 @@ pub async fn update_preferences(
     if let Some(set) = body.preferences.manager_default_auto_answer.as_deref() {
         validate_default_auto_answer(set).map_err(ServerError::BadRequest)?;
     }
+    validate_preferences(&body.preferences)?;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut existing = read_preferences(&state.config, &tenant_ctx, &principal)?;
-    merge_preferences(&mut existing, body.preferences);
+    apply_update(&state.config, &tenant_ctx, &principal, body.preferences).map(Json)
+}
 
-    write_preferences(&state.config, &tenant_ctx, &principal, &existing)?;
-    Ok(Json(existing))
+/// Merge `incoming` into the caller's preferences and store them, answering
+/// what the caller now has. On a local server the default auto-answer set
+/// goes to the user's configuration file and never into the document
+/// ([`overlay_local_default_set`]); a `PUT` that does not name it leaves the
+/// file untouched. The caller holds [`WRITE_LOCK`].
+fn apply_update(
+    config: &ServerConfig,
+    tenant_ctx: &TenantContext,
+    principal: &AuthenticatedTenantPrincipal,
+    mut incoming: UserPreferences,
+) -> Result<UserPreferences, ServerError> {
+    let local = matches!(config.deployment_mode, DeploymentMode::SingleUser);
+    if local {
+        if let Some(set) = incoming.manager_default_auto_answer.take() {
+            write_default_set_to(&local_config_path(), &set)?;
+        }
+    }
+    let mut existing = read_preferences(config, tenant_ctx, principal)?;
+    merge_preferences(&mut existing, incoming);
+    let mut stored = existing.clone();
+    if local {
+        stored.manager_default_auto_answer = None;
+    }
+    write_preferences(config, tenant_ctx, principal, &stored)?;
+    Ok(existing)
 }
 
 #[cfg(test)]
@@ -495,6 +630,132 @@ mod tests {
         ));
     }
 
+    /// A single-user server's configuration, with the user's configuration
+    /// file and preferences document in `dir` (`AH_HOME`,
+    /// `AH_USER_PREFERENCES_PATH`), so no test touches the real ones.
+    fn local_server_in(dir: &Path) -> ServerConfig {
+        // Nextest runs each test in its own process, and these tests are
+        // `serial(env)`, so the variables reach no other test.
+        std::env::set_var("AH_HOME", dir);
+        std::env::set_var(PREFERENCES_PATH_ENV, dir.join("preferences.json"));
+        ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..ServerConfig::default()
+        }
+    }
+
+    /// q7 on a local server: the default auto-answer set is the user's
+    /// `[manager] default-auto-answer`. A `PUT` writes the key and keeps the
+    /// rest of the file (another `[manager]` key, a comment); the preferences
+    /// document never holds it, and a value left there is ignored; a `PUT`
+    /// that does not name it leaves the file untouched; and the consent read
+    /// of a request with no session ([`read_preferences_of`]) sees it.
+    ///
+    /// Fails if the set is stored in the document instead (the file stays
+    /// as it was), or if a later unrelated `PUT` rewrites the file.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_local_server_keeps_the_default_set_in_the_user_config_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let config = local_server_in(dir.path());
+        let config_file = dir.path().join("config.toml");
+        std::fs::write(
+            &config_file,
+            "# the user's own notes\n[manager]\nclaim-lifetime = \"5m\"\n",
+        )
+        .expect("seed the user's configuration file");
+        // A value a document holds is not the local server's set.
+        std::fs::write(
+            dir.path().join("preferences.json"),
+            r#"{"manager_default_auto_answer":["all"],"theme":"dark"}"#,
+        )
+        .expect("seed the preferences document");
+        let tenant = TenantContext::default();
+        let principal = AuthenticatedTenantPrincipal::default();
+        assert_eq!(
+            read_preferences(&config, &tenant, &principal)
+                .expect("read")
+                .manager_default_auto_answer,
+            None,
+            "the document's value is not the local set"
+        );
+
+        let answered = apply_update(
+            &config,
+            &tenant,
+            &principal,
+            UserPreferences {
+                manager_default_auto_answer: Some(vec!["questions".to_string()]),
+                ..UserPreferences::default()
+            },
+        )
+        .expect("the PUT");
+        assert_eq!(
+            answered.manager_default_auto_answer,
+            Some(vec!["questions".to_string()])
+        );
+        assert_eq!(answered.theme.as_deref(), Some("dark"));
+        let written = std::fs::read_to_string(&config_file).expect("the configuration file");
+        assert!(
+            written.contains("default-auto-answer = [\"questions\"]"),
+            "{written}"
+        );
+        assert!(written.contains("claim-lifetime = \"5m\""), "{written}");
+        assert!(written.contains("# the user's own notes"), "{written}");
+        let document =
+            std::fs::read_to_string(dir.path().join("preferences.json")).expect("the document");
+        assert!(
+            !document.contains("manager_default_auto_answer"),
+            "{document}"
+        );
+
+        // The consent read sees it.
+        let of_owner = read_preferences_of(&config, &tenant, None).expect("read the owner's");
+        assert_eq!(
+            of_owner.manager_default_auto_answer,
+            Some(vec!["questions".to_string()])
+        );
+        assert!(!default_set_allows_feedback(&of_owner));
+
+        // An unrelated PUT leaves the file as it was.
+        let before = std::fs::read_to_string(&config_file).expect("the configuration file");
+        apply_update(
+            &config,
+            &tenant,
+            &principal,
+            UserPreferences {
+                theme: Some("light".to_string()),
+                ..UserPreferences::default()
+            },
+        )
+        .expect("an unrelated PUT");
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("the file"),
+            before
+        );
+    }
+
+    /// A `[manager] default-auto-answer` that is not a list of strings is an
+    /// error naming the key, not a silent "unset" (which would consent to the
+    /// broad default the user did not choose).
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_malformed_local_default_set_is_an_error_naming_it() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let config = local_server_in(dir.path());
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[manager]\ndefault-auto-answer = \"feedback\"\n",
+        )
+        .expect("seed the user's configuration file");
+        let error = read_preferences_of(&config, &TenantContext::default(), None)
+            .expect_err("a string is not a list");
+        assert!(
+            error.to_string().contains("manager.default-auto-answer"),
+            "{error}"
+        );
+    }
+
     /// q7's default auto-answer set: unset means `questions`, `permissions`,
     /// `feedback` and `continue`, so a request with no session may be
     /// answered; a set the user narrows without `feedback` (or `none`) may
@@ -556,6 +817,8 @@ mod tests {
             auto_show_inbox: Some(true),
             agent_selection: Some(json!({"agent": "codex"})),
             theme: Some("dark".to_string()),
+            motion: Some("off".to_string()),
+            motion_speed: Some("slow".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
             show_real_cost: Some(false),
             manager_default_auto_answer: Some(vec!["questions".to_string()]),

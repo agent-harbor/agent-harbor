@@ -6,7 +6,7 @@ References:
 
 - `specs/FS-Snapshots/FS-Snapshots-Overview.md`
 - `specs/ah-agent-record.md`
-- `milestones/ACP.server.status.md`
+- `docs/archive/milestone-status/ACP.server.md`
 
 ---
 

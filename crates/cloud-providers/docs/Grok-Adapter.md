@@ -45,7 +45,7 @@ the model menu (Auto, Fast, Expert, Heavy, Build). `set_extended_thinking` maps
 Expert when the account does not offer Heavy, reporting the substitution. Which models an account offers is recorded per profile
 (`specs/Agent-Browsers/Agent-Browser-Profiles.md`, "Account capabilities"), not
 in this table. The observed controls are in
-`electron-app/src/main/browser-automation/adapters/docs/Grok.status.md`,
+`electron-app/src/main/browser-automation/adapters/docs/Grok.design.md`,
 "Live UI state".
 
 ### Grok Imagine
@@ -486,6 +486,6 @@ M-Grok-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [Grok.status.md](../../../specs/Cloud-Providers/Grok.status.md) - Status tracking
+- [Grok milestones](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
 - [xAI Grok](https://x.ai/grok) - Official Grok page
 - [Grok Model Card](https://data.x.ai/) - Model documentation

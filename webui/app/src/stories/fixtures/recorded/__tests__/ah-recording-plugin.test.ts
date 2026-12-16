@@ -132,6 +132,43 @@ describe('wta_areq13 the ah-recording cache', () => {
     expect(spawn).toHaveBeenCalledTimes(1);
   });
 
+  it('two caches in one process share a recording in progress, without waiting on their own lock', async () => {
+    // Storybook and Vitest make a cache per plugin. A recording longer than the
+    // lock timeout must not time the second cache out on its own process's lock.
+    const spawn = fakeSpawn(200);
+    const make = () =>
+      createRecordingCache({
+        repoRoot: root,
+        env: { PATH: bin },
+        exec: (command, args) =>
+          args[0] === '--list' ? `demo\tcodex\t${SCENARIO}\n` : `${command.split('/').pop()} 1.0\n`,
+        spawn: spawn as unknown as NonNullable<RecordingCacheOptions['spawn']>,
+        lockTimeoutMs: 50,
+      });
+    const dirs = await Promise.all([make().ensure('demo'), make().ensure('demo')]);
+    expect(new Set(dirs).size).toBe(1);
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the checkout's own build of ah before the one on PATH, unless AH names one", () => {
+    const built = join(root, 'target/debug/ah');
+    mkdirSync(join(root, 'target/debug'), { recursive: true });
+    writeFileSync(built, '#!/bin/sh\n');
+    chmodSync(built, 0o755);
+    const exec = (command: string, args: readonly string[]) =>
+      args[0] === '--list' ? `demo\tcodex\t${SCENARIO}\n` : `${command} 1.0\n`;
+    const workspace = createRecordingCache({ repoRoot: root, env: { PATH: bin }, exec });
+    expect(workspace.tool('demo', 'ah', 'AH').path).toBe(built);
+    const named = createRecordingCache({
+      repoRoot: root,
+      env: { PATH: bin, AH: join(bin, 'ah') },
+      exec,
+    });
+    expect(named.tool('demo', 'ah', 'AH').path).toBe(join(bin, 'ah'));
+    // Tools the checkout does not build still come from PATH.
+    expect(workspace.tool('demo', 'codex').path).toBe(join(bin, 'codex'));
+  });
+
   it('editing the scenario, the exporter, the recorder, its driver or the runner changes the key', async () => {
     const spawn = fakeSpawn();
     const { cache: recordings } = cache(spawn);

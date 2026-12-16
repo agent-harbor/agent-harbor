@@ -820,8 +820,8 @@
    - [[file:../specs/AgentHarborFS/macOS-FS-Hooks.md][macOS-FS-Hooks.md]] - macOS interpose/DYLD injection approach
 
 ** Related Status Files
-   - [[file:AgentHarborFS/AgentHarborFS.status.md][AgentHarborFS.status.md]] - Overall AgentHarborFS implementation status
-   - [[file:AgentHarborFS/FUSE.status.md][FUSE.status.md]] - FUSE adapter implementation status
+   - [[file:../docs/archive/milestone-status/AgentHarborFS/AgentHarborFS.md][AgentHarborFS.status.md]] - Overall AgentHarborFS implementation status
+   - [[file:../docs/archive/milestone-status/AgentHarborFS/FUSE.md][FUSE.status.md]] - FUSE adapter implementation status
 
 ** Testing Architecture
    - [[file:../specs/Testing-Architecture.md][Testing-Architecture.md]] - Project-wide testing strategy

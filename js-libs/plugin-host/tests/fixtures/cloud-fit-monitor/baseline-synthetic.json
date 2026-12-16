@@ -1,0 +1,150 @@
+{
+ "schema": "reprobuild-pm.cloud-fit-baseline.v1",
+ "generated": "2026-12-15T12:00:00+00:00",
+ "host": "synthetic-builder (8 logical cores, 32 GiB RAM)",
+ "tiers": [
+  {
+   "name": "Small",
+   "vcpu": 2,
+   "ram_gib": 8,
+   "swap_gib": 0,
+   "disk_gib": 8,
+   "note": ""
+  }
+ ],
+ "repos": [
+  {
+   "repo": "alpha-service",
+   "workspace": "/work/main",
+   "projects": [
+    "p"
+   ],
+   "head": "aaaaaaaaaaaa",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 4294967296,
+   "nix_half_zstd19_derived": 1610612736,
+   "sources_half_unpacked": 209715200,
+   "sources_half_zstd19": 83886080,
+   "initial_storage": 4504682496,
+   "restore_peak_storage": 6227702579,
+   "work_disk_growth": 734003200,
+   "headroom": 268435456,
+   "steady_storage": 5507121152,
+   "peak_anon": 1503238553,
+   "build_test_ok": true,
+   "tests_ran": true,
+   "functional_failures": false,
+   "breakdown": {
+    "by_category_bytes": {
+     "target": 524288000,
+     "node_modules": 125829120,
+     "other": 83886080,
+     "git": 10485760
+    }
+   },
+   "probe": {
+    "name": "alpha-r1",
+    "host": "synthetic-builder",
+    "started": "2026-12-15T10:00:00+00:00",
+    "revs": {
+     "alpha-service": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     ".": "0000000000000000000000000000000000000000"
+    },
+    "phases": {
+     "build": {
+      "rc": 0,
+      "peak_anon": 1181116006
+     },
+     "test": {
+      "rc": 0,
+      "peak_anon": 1503238553
+     }
+    }
+   },
+   "fit": {
+    "Small": "FIT"
+   }
+  },
+  {
+   "repo": "beta-lib",
+   "workspace": "/work/main",
+   "projects": [
+    "p"
+   ],
+   "head": "bbbbbbbbbbbb",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked_root_only": 3221225472,
+   "nix_half_zstd19_derived": 1181116006,
+   "sources_half_unpacked": 5242880,
+   "sources_half_zstd19": 2097152,
+   "initial_storage": 3226468352,
+   "restore_peak_storage": 4402341478,
+   "fit": {
+    "Small": "disk-ok/build-unmeasured"
+   }
+  },
+  {
+   "repo": "gamma-app",
+   "workspace": "/work/main",
+   "projects": [
+    "p"
+   ],
+   "head": "cccccccccccc",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 21474836480,
+   "nix_half_zstd19_derived": 8160437862,
+   "sources_half_unpacked": 1073741824,
+   "sources_half_zstd19": 419430400,
+   "initial_storage": 22548578304,
+   "restore_peak_storage": 31138512896,
+   "work_disk_growth": 12884901888,
+   "headroom": 3221225472,
+   "steady_storage": 38654705664,
+   "peak_anon": 5905580032,
+   "build_test_ok": false,
+   "tests_ran": false,
+   "functional_failures": false,
+   "probe": {
+    "name": "gamma-r1",
+    "host": "synthetic-builder",
+    "started": "2026-12-15T11:00:00+00:00",
+    "revs": {
+     "gamma-app": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    "phases": {
+     "build": {
+      "rc": 1,
+      "peak_anon": 5905580032
+     }
+    }
+   },
+   "fit": {
+    "Small": "DISK"
+   }
+  },
+  {
+   "repo": "alpha-service",
+   "workspace": "/work/other",
+   "projects": [
+    "q"
+   ],
+   "head": "dddddddddddd",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 4294967296,
+   "nix_half_zstd19_derived": 1610612736,
+   "sources_half_unpacked": 199229440,
+   "sources_half_zstd19": 78643200,
+   "initial_storage": 4294967296,
+   "restore_peak_storage": 6120328396,
+   "fit": {
+    "Small": "disk-ok/build-unmeasured"
+   }
+  },
+  {
+   "repo": "bad name!",
+   "workspace": "/work/main",
+   "head": "zzz",
+   "restore_peak_storage": 1
+  }
+ ]
+}

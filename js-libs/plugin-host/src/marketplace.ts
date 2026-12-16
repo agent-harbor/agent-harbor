@@ -105,6 +105,10 @@ export function requestedCapabilities(caps: unknown): string[] {
   if (Array.isArray(c['repositories']) && (c['repositories'] as unknown[]).includes('read')) {
     out.push('repositories.read');
   }
+  // PF-AREQ7: a private directory, prompted for on its own.
+  if (Array.isArray(c['storage']) && (c['storage'] as unknown[]).includes('dir')) {
+    out.push('storage.dir');
+  }
   return out;
 }
 

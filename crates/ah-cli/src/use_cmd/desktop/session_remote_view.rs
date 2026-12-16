@@ -426,9 +426,48 @@ pub(crate) fn surface_state(session_id: &str) -> Result<Option<SessionSurfaceEnt
 // `remote_view_payloads_are_the_cli_verbs_own` test, which compares the two
 // call sites' values — and that is exactly why it exists.
 
-/// The `start` verb's payload: the registered surface entry.
+/// The `start` verb's payload: the registered surface entry, without its
+/// access token.
 pub(crate) fn start_payload(entry: &SessionSurfaceEntry) -> Result<serde_json::Value> {
-    Ok(serde_json::to_value(entry)?)
+    Ok(shown(serde_json::to_value(entry)?))
+}
+
+/// A surface entry as a payload shows it: without `config.accessToken` (SEC-514).
+/// The token is the credential a viewer connects with. Whoever started the
+/// surface supplied it and has it already; a `start` or `status` answer — to an
+/// MCP client in particular — must not hand it to whoever asks.
+fn shown(mut entry: serde_json::Value) -> serde_json::Value {
+    if let Some(config) = entry.get_mut("config").and_then(|c| c.as_object_mut()) {
+        config.remove("accessToken");
+    }
+    entry
+}
+
+/// Refuse a bind endpoint that is not on loopback (SEC-514).
+///
+/// wayvnc and the noVNC web client listen where their endpoints say, so an
+/// endpoint of `0.0.0.0:5900` or a routable address publishes the desktop on
+/// the network. A verb started by an agent may bind loopback or a Unix-domain
+/// socket (`unix:<path>`) only; the operator's CLI is not limited.
+pub(crate) fn require_loopback_bind(endpoint: &str) -> Result<()> {
+    if endpoint.strip_prefix("unix:").is_some_and(|path| !path.is_empty()) {
+        return Ok(());
+    }
+    let host = endpoint
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(endpoint)
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        bail!(
+            "refusing to bind the remote view on {endpoint}: an agent's remote view binds \
+             to loopback only (127.0.0.1 or ::1)"
+        );
+    }
+    Ok(())
 }
 
 /// The `stop` verb's payload. Tears the surface down as a side effect, exactly
@@ -447,7 +486,7 @@ pub(crate) fn status_payload(
     entry: Option<&SessionSurfaceEntry>,
 ) -> serde_json::Value {
     match entry {
-        Some(entry) => serde_json::to_value(entry).unwrap_or_else(
+        Some(entry) => serde_json::to_value(entry).map(shown).unwrap_or_else(
             // `SessionSurfaceEntry` is a plain struct of strings, enums and
             // integers, so this is unreachable; reporting the session's state
             // as unknown is still better than panicking inside a status verb.

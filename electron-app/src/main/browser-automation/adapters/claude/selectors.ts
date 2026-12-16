@@ -12,7 +12,8 @@
  * - Artifacts panel for code/documents/React previews
  * - Projects feature for Pro/Max users
  *
- * @see Claude.status.md for the full selector specification
+ * @see ../docs/Claude.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import { selector } from '../selector.js';

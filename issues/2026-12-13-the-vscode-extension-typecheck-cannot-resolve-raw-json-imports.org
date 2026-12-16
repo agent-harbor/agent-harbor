@@ -1,0 +1,33 @@
+#+TITLE: The VS Code extension's typecheck cannot resolve the shared web UI's ?raw JSON imports
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ bf2ab5f5adc3 (and unchanged by the SEC-667/806 unit)
+  :area: ide-plugins/vscode/tsconfig.json, webui/shared/src/lib/activity-presentation.ts, webui/shared/src/lib/model-display-name.ts
+  :kind: bug
+  :severity: low
+  :END:
+
+* Observed
+
+  `yarn workspace agent-harbor-vscode-extension run typecheck` fails with
+  two TS2307 errors:
+  - webui/shared/src/lib/activity-presentation.ts(15,23): cannot find
+    module '../../../../assets/activity-presentation.json?raw'
+  - webui/shared/src/lib/model-display-name.ts(16,23): cannot find
+    module '../../../../assets/model-names.json?raw'
+  The JSON files exist; the extension's tsconfig `types` list
+  (node, vscode, vitest/globals) has no declaration for `*?raw` modules
+  (Vite's `vite/client` provides one).
+
+* Expected
+
+  The typecheck passes: add a `*?raw` module declaration (or
+  `vite/client`) to the extension's TypeScript configuration.
+
+* Evidence
+
+  Reproduced at bf2ab5f5 without any patch and with the SEC-667/806
+  unit applied (identical errors), on m3 in the repo's dev shell.

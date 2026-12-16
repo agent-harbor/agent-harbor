@@ -1,0 +1,33 @@
+#+TITLE: ACP server Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Verify the outstanding behavior against the governing specification.
+  :last_updated: 2026-12-14
+  :current_milestone: LEGACY-M3
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Track outstanding implementation and verification for ACP server.
+  :related_specs: [[file:../specs/ACP.md][ACP specification]], [[file:../specs/ACP.extensions.md][ACP extensions]]
+  :END:
+
+* Milestones
+
+** LEGACY-M3: ACP server legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/ACP.server.md][ACP server historical record]].
+
+*** Deliverables
+    - [ ] Derive terminal follower commands and streams from recorded execution history, and finish lifecycle dispatch and SDK notifications (legacy M4/M6).
+    - [ ] Cover the supported access-point transports for identical transcripts, daemon reuse and idle exit (M5). Existing notes retire server-side stdio; validate the UDS/WS path.
+    - [ ] Finish session mapping, project/tenant parity and paused-session load verification from the hand-off notes. Keep the compatibility matrix and negative protocol cases with the ACP gateway.
+    - [ ] Verify the remaining terminal/snapshot/diff and hybrid relay scenarios (M6 onward), and track workspace and tool-pipeline extension work here under the ACP extension specification.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

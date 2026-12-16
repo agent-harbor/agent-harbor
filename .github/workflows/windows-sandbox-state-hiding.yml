@@ -1,0 +1,323 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words bindgen libclang LASTEXITCODE platlib vswhere winfsp
+
+name: Windows sandbox state hiding
+
+# The Windows sandbox hides Agent Harbor's sensitive state from its workload
+# (specs/Sandboxing/Local-Sandboxing-on-Windows.md § 5.3.1), checked on a real
+# Windows host with real NTFS permissions and the real sandbox launcher:
+#
+#   * the hiding plan's unit tests (ah-domain-types, windows_state_hiding);
+#   * the derived SIDs' unit tests (ah-sandbox-windows, state_hiding);
+#   * crates/ah-sandbox-windows-e2e-tests/tests/state_hiding_tests.rs: a
+#     workload started under the restricted token tries to reach each hidden
+#     path, its own carve-outs and what is not hidden.
+#
+# The end-to-end tests run in a scratch profile (they point USERPROFILE,
+# LOCALAPPDATA, APPDATA and the XDG and AH_* overrides into a temporary
+# directory and refuse a plan reaching outside it), so they change no
+# permission of the runner's own profile.
+#
+# Like windows-update-tests.yml, this runs on a branch push or a pull request
+# into `dev` that touches the code it covers, never on `agents` or an
+# `agents-to-dev-*` branch (tests/agents_branch_ci_contract.py).
+
+on:
+  push:
+    branches-ignore:
+      - agents
+      - 'agents-to-dev-*'
+    paths:
+      - crates/ah-sandbox-windows/**
+      - crates/ah-sandbox-windows-e2e-tests/**
+      - crates/ah-domain-types/src/agent_harbor_state.rs
+      - crates/ah-domain-types/src/windows_state_hiding.rs
+      - crates/ah-domain-types/src/windows_state_hiding/**
+      - crates/ah-domain-types/src/client_stores.rs
+      - crates/ah-domain-types/src/browser_stores.rs
+      - crates/ah-cli/src/agent/start.rs
+      - crates/ah-cli/src/agent/windows_state_hiding.rs
+      - .github/workflows/windows-sandbox-state-hiding.yml
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - crates/ah-sandbox-windows/**
+      - crates/ah-sandbox-windows-e2e-tests/**
+      - crates/ah-domain-types/src/agent_harbor_state.rs
+      - crates/ah-domain-types/src/windows_state_hiding.rs
+      - crates/ah-domain-types/src/windows_state_hiding/**
+      - crates/ah-domain-types/src/client_stores.rs
+      - crates/ah-domain-types/src/browser_stores.rs
+      - crates/ah-cli/src/agent/start.rs
+      - crates/ah-cli/src/agent/windows_state_hiding.rs
+      - .github/workflows/windows-sandbox-state-hiding.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  state-hiding:
+    name: Windows sandbox | state hiding
+    runs-on: [self-hosted, windows, x64]
+    # Windows capacity is scarce; bound a hung run instead of holding a runner.
+    # A cold build of the test crates takes 30 to 65 minutes (65 after a
+    # toolchain change, run 48995976085), and the end-to-end suite about 5.
+    timeout-minutes: 150
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The `platform` submodule is required: cargo will not load the
+      # workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      # MSVC is host-provided (Detours is built from source with it); the
+      # step only checks, as windows-update-tests.yml's does.
+      - name: Check the required Visual Studio components
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME'. This job needs VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if (-not $satisfied) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image."
+            exit 1
+          }
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          # The Rust release repro.nim pins (the stdlib catalog's one Rust
+          # release); a newer stable does not build every locked dependency.
+          $rust = '1.94.0'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+            & $init -y --profile minimal --default-toolchain none
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install $rust --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed ($LASTEXITCODE)" }
+          "RUSTUP_TOOLCHAIN=$rust" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Detours (detours-rs) builds with nmake and the MSVC tools, which only
+      # the Visual Studio developer environment puts on PATH; load it once
+      # for every later step.
+      - name: Enter the Visual Studio developer environment
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio installation with the x64 C++ tools" }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed ($LASTEXITCODE)" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-Host "Visual Studio developer environment from $vs"
+
+      - name: Hiding plan and derived SIDs (unit tests)
+        shell: pwsh
+        run: |
+          cargo test --locked -p ah-domain-types --lib windows_state_hiding
+          if ($LASTEXITCODE -ne 0) { throw "ah-domain-types tests failed ($LASTEXITCODE)" }
+          cargo test --locked -p ah-sandbox-windows --lib state_hiding
+          if ($LASTEXITCODE -ne 0) { throw "ah-sandbox-windows tests failed ($LASTEXITCODE)" }
+
+      # One at a time: the tests point the process environment at their
+      # scratch profile (they are #[serial] as well).
+      # `ah agent start` injects the interpose shim into the workload; one
+      # end-to-end test launches the same way (find_shim_dll_path).
+      - name: Build the interpose shim
+        shell: pwsh
+        run: |
+          cargo build --locked -p ah-sandbox-interpose-shim
+          if ($LASTEXITCODE -ne 0) { throw "shim build failed ($LASTEXITCODE)" }
+          Get-ChildItem -Recurse -Filter 'ah_sandbox_interpose_shim*.dll' target\debug | ForEach-Object { $_.FullName }
+
+      - name: The real sandbox hides each path (end to end)
+        shell: pwsh
+        run: |
+          cargo test --locked -p ah-sandbox-windows-e2e-tests --test state_hiding_tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw "state_hiding_tests failed ($LASTEXITCODE)" }
+
+  # `ah agent start` launches through the hiding; the Windows test shards
+  # exclude ah-cli (ci.yml), so its Windows branch is type-checked here. The
+  # Reprobuild dev environment timed out on these runners (runs 48899944890,
+  # 48928603218, 48953734173), so this job uses the same plain toolchain as the
+  # state-hiding job plus the two tools ah-cli's build needs that the runner
+  # lacks, each pinned by SHA-256: a Windows Perl for the vendored OpenSSL
+  # (which builds with no-asm when nasm is absent) and libclang for the
+  # winfsp-sys bindings.
+  ah-cli-check:
+    name: Windows sandbox | ah agent start compiles (ah-cli type check)
+    runs-on: [self-hosted, windows, x64]
+    # A cold type check of ah-cli's dependency tree takes over an hour.
+    timeout-minutes: 200
+    steps:
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      # The `platform` submodule is required: cargo will not load the
+      # workspace manifest without it.
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Job identity
+        shell: pwsh
+        run: whoami /user /groups
+
+      # MSVC is host-provided (Detours is built from source with it); the
+      # step only checks, as windows-update-tests.yml's does.
+      - name: Check the required Visual Studio components
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $required = @(
+            'Microsoft.VisualStudio.Workload.VCTools',
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+            'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+          )
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::No Visual Studio installation on runner '$env:RUNNER_NAME'. This job needs VS Build Tools with $($required -join ', ') preinstalled."
+            exit 1
+          }
+          $requiresArgs = @('-products', '*') + ($required | ForEach-Object { @('-requires', $_) }) + @('-format', 'json')
+          $satisfied = & $vswhere @requiresArgs | ConvertFrom-Json
+          if (-not $satisfied) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' lacks VS components $($required -join ', '). Provision them in the runner image."
+            exit 1
+          }
+
+      - name: Install the Rust toolchain
+        shell: pwsh
+        run: |
+          # The Rust release repro.nim pins (the stdlib catalog's one Rust
+          # release); a newer stable does not build every locked dependency.
+          $rust = '1.94.0'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $init = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+            & $init -y --profile minimal --default-toolchain none
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed ($LASTEXITCODE)" }
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+          }
+          rustup toolchain install $rust --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed ($LASTEXITCODE)" }
+          "RUSTUP_TOOLCHAIN=$rust" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Detours (detours-rs) builds with nmake and the MSVC tools, which only
+      # the Visual Studio developer environment puts on PATH; load it once
+      # for every later step.
+      - name: Enter the Visual Studio developer environment
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual Studio installation with the x64 C++ tools" }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed ($LASTEXITCODE)" }
+          foreach ($line in $lines) {
+            if ($line -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-Host "Visual Studio developer environment from $vs"
+
+      - name: Install a pinned portable Strawberry Perl (vendored OpenSSL)
+        shell: pwsh
+        env:
+          PERL_URL: https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54001_64bit_UCRT/strawberry-perl-5.40.0.1-64bit-portable.zip
+          PERL_SHA256: 754f3e2a8e473dc68d1540c7802fb166a025f35ef18960c4564a31f8b5933907
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'strawberry-perl.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'strawberry-perl'
+          Invoke-WebRequest -Uri $env:PERL_URL -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:PERL_SHA256) { throw "Strawberry Perl checksum mismatch: $got" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          # Only perl\bin: the bundle's c\bin (a MinGW toolchain) must not
+          # shadow MSVC.
+          (Join-Path $dir 'perl\bin') | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # winfsp-sys generates its bindings with bindgen, which loads libclang.
+      # The libclang wheel on PyPI ships libclang.dll alone; pinned by SHA-256.
+      - name: Install a pinned libclang (winfsp-sys bindings)
+        shell: pwsh
+        env:
+          LIBCLANG_URL: https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl
+          LIBCLANG_SHA256: 4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'libclang.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'libclang'
+          Invoke-WebRequest -Uri $env:LIBCLANG_URL -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:LIBCLANG_SHA256) { throw "libclang checksum mismatch: $got" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $native = Join-Path $dir 'libclang-18.1.1.data\platlib\clang\native'
+          if (-not (Test-Path (Join-Path $native 'libclang.dll'))) { throw "libclang.dll not in the wheel" }
+          "LIBCLANG_PATH=$native" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: ah agent start's Windows launch compiles (type check)
+        shell: pwsh
+        run: |
+          perl -v | Select-Object -First 2
+          cargo check --locked -p ah-cli
+          if ($LASTEXITCODE -ne 0) { throw "ah-cli type check failed ($LASTEXITCODE)" }

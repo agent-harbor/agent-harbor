@@ -428,6 +428,39 @@ terminal app meets this contract on a phone (the microphone foreground service, 
 boot, charging) is Phone PWA's; this section holds what every endpoint must do, whatever the device.
 _D9 decided 2026-11-27 by ZK (mobile-pwa q2, Decision 1)._
 
+### Pairing and signed requests
+
+The steps of pairing, and how an endpoint's requests are signed afterwards:
+
+1. **The endpoint makes its key.** On first start, the endpoint creates an Ed25519 device key,
+   in the platform's key store where the device has one (Android Keystore, a TPM) and otherwise in
+   a file only the endpoint's user can read. The key never leaves the device.
+2. **It asks the hub.** It sends its device name, its public key, its [surface](#voice-endpoints)
+   and a random 32-byte nonce. The hub answers with a pairing id, a nonce of its own and an expiry
+   5 minutes later. At most 5 pairings from one source address wait on a hub at once; a sixth is
+   refused, as is a key that is already paired.
+3. **Both show the code.** The endpoint and the hub derive the same 6-digit code: an HMAC-SHA256
+   keyed with the label `AH/voice-endpoint/pairing/code/v1` over the device key, both nonces and
+   the pairing id, reduced to 6 decimal digits. The endpoint shows it, or reads it out through its speaker.
+4. **The user confirms on a trusted device.** The pending pairing is listed there, to every user
+   allowed to pair endpoints on that hub, with the device name and surface; the typed code is what
+   binds it to the device the user can see. The user **types the code** the endpoint shows and picks its room; a matching
+   code pairs it. Three wrong codes cancel the pairing. The hub pins the key and writes the
+   endpoint's entry in [`voice-endpoints.toml`](#endpoint-configuration).
+5. **The endpoint learns the outcome** by asking about its pairing, signed with its key (step 6);
+   it is told `pending`, `paired` with its endpoint id, or `cancelled`.
+6. **Every later request is signed.** An endpoint request carries its endpoint id, a timestamp and
+   a nonce, and an Ed25519 signature over the label `AH/voice-endpoint/request/v1`, the method,
+   the path and query, the timestamp, the nonce and the SHA-256 of the body. The hub refuses a
+   request from an unknown key or one that was unpaired, with a timestamp more than 60 s from its
+   clock, or with a nonce it has seen in that window. A WebSocket is signed at its upgrade.
+
+**Unpairing** from a trusted device deletes the pinned key at once: the hub closes the endpoint's
+open connections and refuses its next request. The entry in `voice-endpoints.toml` stays, so a
+device paired again keeps its settings. The registry lists every endpoint with its device name,
+room, surface, when it was paired and when it was last seen; the room can be changed there.
+_Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
+
 ### Health
 
 _Approved 2026-11-27 by ZK, with the outage grouping and the deaf window (voice-apps q5)._ An
@@ -619,11 +652,23 @@ none of them refers to a thinking assistant or any agent.
 - **Addressed to the group:** one or two characters answer, chosen by the brain. A character with a
   mischief budget may answer out of turn within it.
 - **Not addressed:** no character speaks. Silence is a correct reply.
-- **Barge-in:** the user's speech stops the current segment (the call's VAD policy).
+- **Barge-in:** the user's speech stops the current segment (the call's VAD policy), and the
+  reply's later segments are not spoken: the next reply answers what the user said.
 - **Who is speaking:** the call's panel on a screen shows the character whose segment is playing.
   _Approved 2026-12-07 by ZK (voice-apps design to spec)._
 - **Actions:** a character asked to do something says in words what it does. A character never asks
   for a physical action of its own accord.
+
+**How a segment is tagged.** The talker writes each segment on its own line, opening with the
+character's name in square brackets: `[Miss Sophie] Well done, that's right!`. The call engine splits
+the reply at those lines and never speaks the brackets or the name. A line with no tag continues
+the segment before it; a reply whose first line has no tag, or a tag naming no declared character,
+is spoken by the app's first character, and the engine counts it in the call's timings, so a
+talker that drifts from the format can be seen. The talker learns the names and the format from
+the app's prompt, which the product opens with the declared characters. A call with no characters
+has no tags. The call's `transcript` event carries the segment's `character`, and the panel shows
+it while the segment plays.
+_Approved 2026-12-12 by ZK (VA-I8 segment tags)._
 
 The brain keeps each character's state (its card, what it has said, and any per-character counters
 the app's prompt defines) and refreshes the talker's brief with it between turns.

@@ -3919,7 +3919,7 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
-    sends the call to the one chosen. ☐ The list leaves out the surface carrying the call's audio,
+    sends the call to the one chosen. ✓ The list leaves out the surface carrying the call's audio,
     shows each surface by its label, and says "No other screen is open" when it is empty. It is
     read when **Show on…** opens. Online is as the hub reports it
     ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
@@ -4651,7 +4651,7 @@ Standard ELO calculation tracks model performance across categories.
 
 ### Implementation Plan
 
-Planning and status tracking for this WebUI implementation live in [WebUI.status.md](../milestones/WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+Planning and status tracking for this WebUI implementation live in [WebUI E2E plan](../milestones/WebUI-E2E-Testing.plan.org). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
 
 ### Local Mode (--local)
 

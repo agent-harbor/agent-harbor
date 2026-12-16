@@ -140,6 +140,12 @@ pub struct HubMetrics {
     // The session store's in-memory event cache (HF-mem, 0.6.18).
     pub session_event_cache_sessions: Family<Gauge>,
     pub session_event_cache_events: Family<Gauge>,
+    // The fleet balance (specs/Fleet-Balance/Balance-Model.md, Interfaces,
+    // Metrics; FBAL-M4), set by the balance aggregator of a single-user hub.
+    pub fleet_balance_sessions: Family<Gauge>,
+    pub fleet_balance_binding: Family<Gauge>,
+    pub fleet_balance_waiting_on_operator: Family<Gauge>,
+    pub fleet_quota_expired_session_hours_total: Family<SecondsCounter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -519,6 +525,30 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            fleet_balance_sessions: Family::new(
+                "ah_fleet_balance_sessions",
+                "Sustainable sessions the resource supplies over the balance horizon.",
+                &["pool", "resource"],
+                Gauge::default,
+            ),
+            fleet_balance_binding: Family::new(
+                "ah_fleet_balance_binding",
+                "1 when the reported balance state names the resource as binding.",
+                &["pool", "resource"],
+                Gauge::default,
+            ),
+            fleet_balance_waiting_on_operator: Family::new(
+                "ah_fleet_balance_waiting_on_operator",
+                "Work waiting on the operator's decision, not counted in the backlog supply.",
+                &["pool"],
+                Gauge::default,
+            ),
+            fleet_quota_expired_session_hours_total: Family::new(
+                "ah_fleet_quota_expired_session_hours_total",
+                "Session-hours of quota that reset unused.",
+                &["provider", "plan"],
+                SecondsCounter::default,
+            ),
             history_load_events_total: Family::new(
                 "ah_hub_history_load_events_total",
                 "Events decoded by whole-history reads.",
@@ -646,6 +676,10 @@ impl HubMetrics {
             &self.ended_cards_entries,
             &self.session_event_cache_sessions,
             &self.session_event_cache_events,
+            &self.fleet_balance_sessions,
+            &self.fleet_balance_binding,
+            &self.fleet_balance_waiting_on_operator,
+            &self.fleet_quota_expired_session_hours_total,
             &BuildInfo,
         ]
     }

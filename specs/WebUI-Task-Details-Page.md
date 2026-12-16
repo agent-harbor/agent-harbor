@@ -1253,7 +1253,7 @@ opened feedback request/question item."
 - **Inbox navigation.** When Next in inbox (or Alt+[ back) lands on a feedback
   request, the page shows it in the central column with its row opened, the
   strip paged to it.
-- ☐ **A request with no session** (operator, 2026-12-04, ah-manager-questions
+- ✓ **A request with no session** (built 3b9b134366; operator, 2026-12-04, ah-manager-questions
   q6: "the agent activity feed may be displayed empty, with no instructions
   composer"). A request that names no session, such as a human-response wait's,
   is a row of its task's page. The page opens for a task with no session: the
@@ -1287,9 +1287,10 @@ opened feedback request/question item."
 - _Observed by:_ a component test that opening a row leaves the feed's and the
   card's bounding boxes unchanged; a component test of the lightbox keys; a
   story per rich-content example; a component test that Next onto a feedback
-  request opens its row and pages the strip to it; ☐ a component test that a
+  request opens its row and pages the strip to it; ✓ a component test that a
   task with no session renders the rows and the open form, the empty feed's
-  line, and no card, terminal, pill or glyphs.
+  line, and no card, terminal, pill or glyphs
+  (`webui/app/src/pages/__tests__/task-details-sessionless-task.test.tsx`).
   _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
