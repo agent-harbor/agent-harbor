@@ -12,7 +12,8 @@
 //!   tries to read and write every Agent Harbor state entry §5.2 names — the
 //!   daemon and CLI databases with their companions, the key files, the
 //!   step-up factors, `recordings/`, the credential `vault/` and registry
-//!   `keys/`, the connector proposal directory `connector-proposals/`, and the
+//!   `keys/`, the connector proposal directory `connector-proposals/`, the
+//!   desktop sessions' secret stores `desktop-sessions/` (SEC-828), and the
 //!   remote-server API keys `ah server add` stores beside the
 //!   user configuration (`keys/<name>.apikey`) — under `AH_HOME` and under
 //!   the (isolated) user's `~/Library/Application Support/agent-harbor` and
@@ -478,6 +479,12 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
         (
             "app_support.connector_proposals",
             app_support.join("connector-proposals"),
+        ),
+        // The login-session desktop sessions' secret stores (SEC-828).
+        ("ah_home.desktop_sessions", ah_home.join("desktop-sessions")),
+        (
+            "app_support.desktop_sessions",
+            app_support.join("desktop-sessions"),
         ),
         ("config.vault", config_credentials.join("vault")),
         ("ah_home.server_keys", ah_home.join("keys")),

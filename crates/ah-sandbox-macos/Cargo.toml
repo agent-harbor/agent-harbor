@@ -24,5 +24,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# The kernel test of the desktop sessions' secret store (SEC-828) hides the
+# real sensitive state entries of a state root.
+ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }
 tempfile = { workspace = true }

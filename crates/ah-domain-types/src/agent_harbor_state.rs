@@ -15,6 +15,8 @@
 //!   `daemon.sqlite`) and the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
 //! - the connector proposal directory and its approver credential (`connector-proposals/`);
+//! - the secret stores of the login-session desktop sessions
+//!   (`desktop-sessions/`, SEC-828);
 //! - the credential vault (`credentials/vault/`), the credential registry's
 //!   key files (`credentials/keys/`) and its login acquisition directory
 //!   (`credentials/temp/`);
@@ -373,13 +375,29 @@ pub fn mark_agent_sandbox_env(env: &mut Vec<(String, String)>) {
 /// (`ah_extensions::proposal::ApproverCredentialDir`).
 pub const CONNECTOR_PROPOSALS_DIR_NAME: &str = "connector-proposals";
 
+/// The directory in a state root holding the host-only secret stores of the
+/// macOS login-session desktop sessions
+/// (`ah_cli::use_cmd::desktop::secret_store`, SEC-828): one `0700`
+/// directory per session with the client token and base path of the
+/// session's gate and the WebDriverAgent token
+/// (`specs/Computer-Use/Login-Session-Gate.md` § "Secret store").
+pub const DESKTOP_SESSIONS_DIR_NAME: &str = "desktop-sessions";
+
 /// Directory names inside a state root whose whole content is sensitive.
 /// `connector-proposals` ([`CONNECTOR_PROPOSALS_DIR_NAME`]) holds the approver
 /// credential of the Department SaaS connector proposals
 /// (`ah_extensions::proposal::ApproverCredentialDir`): a sandboxed agent that
 /// could read it could approve its own write-gated tool call.
-pub const SENSITIVE_STATE_DIR_NAMES: &[&str] =
-    &["recordings", "vault", CONNECTOR_PROPOSALS_DIR_NAME];
+/// `desktop-sessions` ([`DESKTOP_SESSIONS_DIR_NAME`]) holds the secrets that
+/// admit a request to a login-session desktop session's gate and to its
+/// WebDriverAgentMac (SEC-828): a sandboxed agent that could read them could
+/// drive the operator's login session outside the daemon's consent and audit.
+pub const SENSITIVE_STATE_DIR_NAMES: &[&str] = &[
+    "recordings",
+    "vault",
+    CONNECTOR_PROPOSALS_DIR_NAME,
+    DESKTOP_SESSIONS_DIR_NAME,
+];
 
 /// Directory names inside a credentials directory whose whole content is
 /// sensitive: the credential vault, the credential registry's key files
@@ -696,6 +714,17 @@ pub fn agent_harbor_sensitive_paths_on_host(
                 if std::fs::symlink_metadata(&entry).is_ok() {
                     push_unique(&mut out, entry);
                 }
+            }
+            // A development build's desktop session creates its secret store
+            // (SEC-828) in its worktree directory when the session starts,
+            // possibly after a sandbox started: name it whether or not it
+            // exists yet, as the base roots' entries are named.
+            let is_worktree_dir = child
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::workspace::is_worktree_namespace_component);
+            if is_worktree_dir {
+                push_unique(&mut out, child.join(DESKTOP_SESSIONS_DIR_NAME));
             }
         }
     }
@@ -1551,6 +1580,88 @@ mod tests {
     fn no_home_and_no_overrides_yields_nothing() {
         assert!(paths(StatePlatform::Linux, &[]).is_empty());
         assert!(paths(StatePlatform::Windows, &[]).is_empty());
+    }
+
+    /// SEC-828: the login-session desktop sessions' secret store
+    /// (`desktop-sessions/`) is in the hidden set of every state root on every
+    /// platform, `$AH_HOME` included, before it exists; and in a development
+    /// build's worktree directory (`<root>/<worktree>/`, the
+    /// `ah_state_base_dir` of a dev build) whether or not it exists there.
+    #[test]
+    fn desktop_sessions_is_hidden_for_every_state_root() {
+        assert!(SENSITIVE_STATE_DIR_NAMES.contains(&DESKTOP_SESSIONS_DIR_NAME));
+        assert_eq!(DESKTOP_SESSIONS_DIR_NAME, "desktop-sessions");
+        // (platform, environment, state roots)
+        type Case = (
+            StatePlatform,
+            &'static [(&'static str, &'static str)],
+            &'static [&'static str],
+        );
+        let cases: [Case; 4] = [
+            (
+                StatePlatform::MacOs,
+                &[("HOME", "/Users/u")],
+                &["/Users/u/Library/Application Support/agent-harbor"],
+            ),
+            (
+                StatePlatform::MacOs,
+                &[("HOME", "/Users/u"), ("AH_HOME", "/Users/u/isolated-ah")],
+                &[
+                    "/Users/u/Library/Application Support/agent-harbor",
+                    "/Users/u/isolated-ah",
+                ],
+            ),
+            (
+                StatePlatform::Linux,
+                &[("HOME", "/home/u"), ("AH_HOME", "/srv/ah")],
+                &[
+                    "/home/u/.local/state/agent-harbor",
+                    "/home/u/.local/share/agent-harbor",
+                    "/srv/ah",
+                ],
+            ),
+            (
+                StatePlatform::Windows,
+                &[("LOCALAPPDATA", "C:\\L"), ("APPDATA", "C:\\R")],
+                &["C:\\L/agent-harbor", "C:\\R/agent-harbor"],
+            ),
+        ];
+        for (platform, env, roots) in cases {
+            let set = paths(platform, env);
+            for root in roots {
+                let expected = PathBuf::from(root).join("desktop-sessions");
+                assert!(
+                    set.contains(&expected),
+                    "{platform:?} {env:?}: missing {}: {set:?}",
+                    expected.display()
+                );
+            }
+        }
+
+        // A development build keeps its state in `<root>/<worktree>/`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("state").join("agent-harbor");
+        let worktree = root.join("gate-1a2b3c4d");
+        std::fs::create_dir_all(&worktree).expect("mkdir");
+        let unrelated = root.join("logs");
+        std::fs::create_dir_all(&unrelated).expect("mkdir");
+        assert!(entries_of_state_root(&worktree).any(|p| p == worktree.join("desktop-sessions")));
+        let env = env_of(&[(
+            "XDG_STATE_HOME",
+            &dir.path().join("state").to_string_lossy(),
+        )]);
+        let set = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &|key| {
+            env.get(key).cloned()
+        });
+        assert!(set.contains(&root.join("desktop-sessions")), "{set:?}");
+        assert!(
+            set.contains(&worktree.join("desktop-sessions")),
+            "a worktree directory's store is hidden before it exists: {set:?}"
+        );
+        assert!(
+            !set.contains(&unrelated.join("desktop-sessions")),
+            "only worktree directories are named: {set:?}"
+        );
     }
 
     #[test]

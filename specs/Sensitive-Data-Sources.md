@@ -255,7 +255,9 @@ What exists today, stated plainly so the planned work is measured against it:
   the user configuration; since 2026-11-25 on Linux and macOS also the
   daemon's `daemon.sock`, `acp.sock` and `server.pid` in each state root,
   and since 2026-11-27 the Background Process's `ah-background.sock` and
-  `ah-background.lock` beside them)
+  `ah-background.lock` beside them; since 2026-12-15 also the secret stores
+  of the login-session desktop sessions, `desktop-sessions/` in each state
+  root, SEC-828)
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Since SDS9 the local stores of the mail and chat clients are hidden too

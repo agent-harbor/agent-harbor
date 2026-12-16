@@ -1089,6 +1089,110 @@ mod tests {
         );
     }
 
+    /// SEC-828 (`specs/Computer-Use/Login-Session-Gate.md` § "Secret store"),
+    /// enforced by the kernel: a login-session desktop session's secret store,
+    /// `<state root>/desktop-sessions/<id>/gate.json`, under a profile that
+    /// hides the real sensitive entries of the state root
+    /// (`ah_domain_types::agent_harbor_state::entries_of_state_root`, so the
+    /// test fails if `desktop-sessions` leaves that set), can be neither read,
+    /// written, created beside, nor renamed, nor carried out by renaming an
+    /// ancestor, with the network denied and with it allowed.
+    /// The state root lies under a write allowance, so each refusal is the
+    /// hiding's; the unsandboxed-profile controls show each command succeeds
+    /// without it.
+    #[test]
+    #[ignore = "kernel-enforced Seatbelt check; run on macOS with --ignored"]
+    fn a_desktop_session_secret_store_is_hidden_in_both_network_postures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let state = root.join("state");
+        let sessions = state.join("desktop-sessions");
+        let session = sessions.join("x");
+        std::fs::create_dir_all(&session).expect("mkdir");
+        let gate = session.join("gate.json");
+        std::fs::write(&gate, "{}").expect("write store");
+        let q = |p: &std::path::Path| format!("'{}'", p.display());
+        let moved = root.join("moved");
+        let profile_with = |hide: bool, network: bool| {
+            let mut builder = SbplBuilder::new()
+                .allow_read_subpath("/")
+                .allow_exec_subpath("/bin")
+                .allow_exec_subpath("/usr/bin")
+                .allow_write_subpath("/dev")
+                .allow_write_subpath(root.to_string_lossy())
+                .allow_process_fork();
+            if network {
+                builder = builder.allow_network();
+            }
+            if hide {
+                for entry in ah_domain_types::agent_harbor_state::entries_of_state_root(&state) {
+                    builder = builder.deny_read_subpath(entry.to_string_lossy().into_owned());
+                }
+            }
+            builder.build()
+        };
+        assert!(
+            profile_with(true, false).contains(&*sessions.to_string_lossy()),
+            "the hidden entries of a state root include desktop-sessions"
+        );
+        let cases = [
+            ("read", format!("/bin/cat {}", q(&gate))),
+            ("write", format!("echo x >> {}", q(&gate))),
+            (
+                "create",
+                format!("/usr/bin/touch {}", q(&session.join("new"))),
+            ),
+            (
+                "rename the file",
+                format!("/bin/mv {} {}", q(&gate), q(&root.join("g"))),
+            ),
+            (
+                "rename the session directory",
+                format!("/bin/mv {} {}", q(&session), q(&root.join("s"))),
+            ),
+            (
+                "rename an ancestor",
+                format!(
+                    "/bin/mv {} {} && /bin/cat {}",
+                    q(&state),
+                    q(&moved),
+                    q(&moved.join("desktop-sessions/x/gate.json"))
+                ),
+            ),
+        ];
+        let restore = || {
+            for (from, to) in [
+                (moved.clone(), state.clone()),
+                (root.join("s"), session.clone()),
+                (root.join("g"), gate.clone()),
+            ] {
+                if from.exists() {
+                    std::fs::rename(&from, &to).expect("restore");
+                }
+            }
+            let _ = std::fs::remove_file(session.join("new"));
+            std::fs::write(&gate, "{}").expect("restore store");
+        };
+        for network in [false, true] {
+            let hidden = profile_with(true, network);
+            let open = profile_with(false, network);
+            for (what, script) in &cases {
+                assert!(
+                    !sandboxed_sh(&hidden, script),
+                    "network {network}: {what} of the secret store must be refused:\n{hidden}"
+                );
+                restore();
+            }
+            for (what, script) in &cases {
+                assert!(
+                    sandboxed_sh(&open, script),
+                    "network {network}: control: {what} succeeds without the hiding"
+                );
+                restore();
+            }
+        }
+    }
+
     /// A read-only carry follows every write allowance, a re-opened one
     /// included, and pins the carried directory's ancestors like a hidden
     /// path's.

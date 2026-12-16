@@ -22,6 +22,10 @@ pub mod daemon_input;
 pub mod doctor;
 pub mod elements;
 pub mod focus_window;
+// SEC-828: the login-session gate and its host-only secret store. Unix-wide
+// rather than macOS-only so their refusals run on every Unix CI host.
+#[cfg(unix)]
+pub mod gate;
 // Unix-wide rather than macOS-only so its symlink/ownership refusals run on
 // every Unix CI host; only `macos_isolated` (its caller) is gated.
 #[cfg(unix)]
@@ -57,6 +61,8 @@ pub mod remote_view_registry;
 pub mod rustdesk_host_claim;
 pub mod rustdesk_provider;
 pub mod script_runner;
+#[cfg(unix)]
+pub mod secret_store;
 pub mod session;
 pub mod session_remote_view;
 pub mod session_supervisor;

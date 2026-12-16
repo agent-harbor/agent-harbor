@@ -1700,6 +1700,8 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.0.1",
  "http-body-util",
+ "httparse",
+ "hyper 1.10.1",
  "hyper-util",
  "ignore",
  "jsonwebtoken 10.4.0",
@@ -1707,6 +1709,7 @@ dependencies = [
  "libc",
  "llm-api-proxy",
  "mailparse",
+ "memchr",
  "nix 0.30.1",
  "nucleo-matcher",
  "once_cell",
@@ -1750,6 +1753,7 @@ dependencies = [
  "slog",
  "spiffe",
  "sqlx",
+ "subtle",
  "syn 2.0.117",
  "sysinfo",
  "tar",
@@ -4747,6 +4751,7 @@ dependencies = [
 name = "ah-sandbox-macos"
 version = "0.6.19"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "anyhow",
  "nix 0.30.1",
