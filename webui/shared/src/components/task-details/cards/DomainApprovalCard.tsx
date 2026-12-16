@@ -21,10 +21,13 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import type { DomainApproval } from '@agent-harbor/rest-client';
+
+import { format, t } from '../../../l10n';
 import {
   DomainApprovalVM,
   type DomainApprovalAction,
 } from '../../../viewmodel/domain-approval-vm.js';
+import { approvalActionLabel } from './card-labels.js';
 
 // =============================================================================
 // View-layer presentation helpers (text lives in the View, not the VM)
@@ -35,22 +38,23 @@ import {
  * user-facing copy (i18n-translatable), per the WebUI ViewModel guidelines.
  */
 export function domainRequestSummary(approval: DomainApproval): string {
-  const base = `The agent requested network access to \`${approval.host}\``;
+  const host = approval.host;
   const reason = approval.reason?.trim();
-  return reason ? `${base} in order to: '${reason}'` : `${base}.`;
+  return reason
+    ? format(
+        t({
+          comment: 'host: the network host the agent asks to reach; reason: the agent’s own words',
+        })`The agent requested network access to \`${host}\` in order to: '${reason}'`,
+      )
+    : format(
+        t({
+          comment: 'host: the network host the agent asks to reach',
+        })`The agent requested network access to \`${host}\`.`,
+      );
 }
 
 /** Human label for each action (View layer). */
-function actionLabel(action: DomainApprovalAction): string {
-  switch (action) {
-    case 'approve':
-      return 'Approve';
-    case 'approve-session':
-      return 'Approve for session';
-    case 'deny':
-      return 'Deny';
-  }
-}
+const actionLabel = (action: DomainApprovalAction): string => approvalActionLabel(action);
 
 // =============================================================================
 // Props
@@ -75,7 +79,7 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
   // Render tick: bump after each VM mutation so the View re-reads VM getters.
   const [tick, setTick] = createSignal(0);
   const bump = (): void => {
-    setTick(t => t + 1);
+    setTick(n => n + 1);
   };
 
   // Reactive view over the VM's pending list (re-read on every tick).
@@ -96,7 +100,7 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
         when={approvals().length > 0}
         fallback={
           <div class="text-muted py-2 text-xs" data-testid="domain-approval-empty">
-            No pending network-access requests.
+            {format(t`No pending network-access requests.`)}
           </div>
         }
       >
@@ -137,7 +141,9 @@ export function DomainApprovalCard(props: DomainApprovalCardProps): JSX.Element 
                       d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
                     />
                   </svg>
-                  <span class="text-sm font-medium text-question-fg">Network access request</span>
+                  <span class="text-sm font-medium text-question-fg">
+                    {format(t`Network access request`)}
+                  </span>
                 </div>
 
                 {/* Spec framing */}

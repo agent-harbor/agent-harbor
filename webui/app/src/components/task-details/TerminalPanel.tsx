@@ -67,6 +67,7 @@ import {
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
 import {
   momentEndOffset,
@@ -551,13 +552,16 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   const [disconnected, setDisconnected] = createSignal(false);
   const strip = (): { tone: 'neutral' | 'warning' | 'error'; text: string } | null => {
     if (props.recordingUrl)
-      return { tone: 'neutral', text: 'Session ended: replaying the recording' };
-    if (exited()) return { tone: 'neutral', text: 'Session ended: the agent exited' };
+      return { tone: 'neutral', text: format(t`Session ended: replaying the recording`) };
+    if (exited()) return { tone: 'neutral', text: format(t`Session ended: the agent exited`) };
     if (disconnected())
-      return { tone: 'error', text: 'Disconnected: reconnecting to the terminal…' };
+      return { tone: 'error', text: format(t`Disconnected: reconnecting to the terminal…`) };
     // Watching only says so in words even when nobody said why (VIEW-8).
     return readOnly()
-      ? { tone: 'warning', text: readOnlyReason() ?? 'Watching only: what you type is not sent.' }
+      ? {
+          tone: 'warning',
+          text: readOnlyReason() ?? format(t`Watching only: what you type is not sent.`),
+        }
       : null;
   };
   // Nobody types into a read-only terminal or an ended one: no cursor, even
@@ -626,13 +630,25 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           return;
         }
         const anchor = panelPoint(event);
+        const text = link.text;
         setLinkMenu({
-          title: `Choose a file for ${link.text}`,
-          items: action.targets.map(target => ({
-            label: target.path,
-            description: `Open ${target.path} in the sidebar`,
-            choose: () => props.onOpenFileLink?.(target),
-          })),
+          title: format(
+            t({
+              comment: 'text is the path the terminal shows; several files match it.',
+            })`Choose a file for ${text}`,
+          ),
+          items: action.targets.map(target => {
+            const path = target.path;
+            return {
+              label: path,
+              description: format(
+                t({
+                  comment: 'path is a file path in the session workspace.',
+                })`Open ${path} in the sidebar`,
+              ),
+              choose: () => props.onOpenFileLink?.(target),
+            };
+          }),
           ...(anchor ? { anchor } : {}),
         });
         return;
@@ -831,8 +847,18 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         if (key === lastSizeNote) return;
         lastSizeNote = key;
         setSizeNote({
-          short: `${gridCols} × ${gridRows} · showing ${shownCols} × ${shownRows}`,
-          long: `Session is ${gridCols} × ${gridRows}; this view shows ${shownCols} × ${shownRows}. Scroll for the rest.`,
+          short: format(
+            t({
+              comment:
+                'Terminal sizes in columns × rows: the session grid, then the part this view shows.',
+            })`${gridCols} × ${gridRows} · showing ${shownCols} × ${shownRows}`,
+          ),
+          long: format(
+            t({
+              comment:
+                'Terminal sizes in columns × rows: the session grid, then the part this view shows.',
+            })`Session is ${gridCols} × ${gridRows}; this view shows ${shownCols} × ${shownRows}. Scroll for the rest.`,
+          ),
         });
       };
       let noteFrame = 0;
@@ -1025,8 +1051,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         const links = await smartLinks(top, rows, spans);
         if (disposed) return;
         setLinkMenu({
-          title: 'Links on screen',
-          emptyText: 'No links on the screen',
+          title: format(t`Links on screen`),
+          emptyText: format(t`No links on the screen`),
           items: links.map(link => ({
             label: link.text,
             description: describeTerminalLink(link),
@@ -1363,7 +1389,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
                 data-testid="terminal-size-note"
                 title={note().long}
                 class={`
-                  ml-auto shrink-0 whitespace-nowrap px-2 py-0.5 text-xs tabular-nums text-muted
+                  ms-auto shrink-0 whitespace-nowrap px-2 py-0.5 text-xs tabular-nums text-muted
                 `}
               >
                 {note().short}
@@ -1375,11 +1401,17 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
               type="button"
               data-testid="terminal-local-echo-toggle"
               aria-pressed={localEchoOn()}
-              title="Draw typed characters before the agent echoes them, on a slow link. Stored in this browser."
+              title={format(
+                t`Draw typed characters before the agent echoes them, on a slow link. Stored in this browser.`,
+              )}
               onClick={() => setLocalEchoEnabled(!localEchoOn())}
-              class={`btn btn-ghost btn-sm ${sizeNote() ? '' : 'ml-auto'}`}
+              class={`btn btn-ghost btn-sm ${sizeNote() ? '' : 'ms-auto'}`}
             >
-              Local echo: {localEchoOn() ? 'on' : 'off'}
+              {localEchoOn()
+                ? format(t({ comment: 'A toggle: predictive local echo is on.' })`Local echo: on`)
+                : format(
+                    t({ comment: 'A toggle: predictive local echo is off.' })`Local echo: off`,
+                  )}
             </button>
           </Show>
         </div>
@@ -1391,6 +1423,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           relative flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-md
           border border-terminal-frame bg-terminal focus-within:border-brand-primary
         `}
+        dir="ltr"
       >
         {/* Hidden (laid out, not shown) until it has caught up: the backlog
             is never replayed in view. It keeps 8 px clear of the frame on
@@ -1440,7 +1473,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             aria-hidden="true"
             data-testid="terminal-more-below"
             class={`
-              pointer-events-none absolute left-0 z-10 h-6 bg-gradient-to-t from-terminal
+              pointer-events-none absolute inset-x-0 z-10 h-6 bg-gradient-to-t from-terminal
               to-transparent
             `}
             style={{ right: `${moreBeyond().barX}px`, bottom: `${moreBeyond().barY}px` }}
@@ -1472,14 +1505,14 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             type="button"
             data-testid="terminal-links-button"
             aria-keyshortcuts="Control+Shift+L"
-            title="Links on screen (Ctrl+Shift+L)"
+            title={format(t`Links on screen (Ctrl+Shift+L)`)}
             onClick={() => void open()()}
             class={`
-              sr-only absolute right-3 top-2 z-10 rounded border border-bdr bg-surface-card px-2 py-0.5
+              sr-only absolute end-3 top-2 z-10 rounded border border-bdr bg-surface-card px-2 py-0.5
               text-xs text-secondary focus:not-sr-only focus:absolute
             `}
           >
-            Links…
+            {format(t`Links…`)}
           </button>
         )}
       </Present>

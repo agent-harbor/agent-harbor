@@ -15,6 +15,8 @@
 import { Title } from '@solidjs/meta';
 import { useNavigate } from '@solidjs/router';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { OnboardingPageView } from '~/pages/onboarding/OnboardingPageView';
 import { createOnboardingPageVM } from '~/pages/onboarding/onboarding-page-vm';
 import { useOnboardingPageServices } from '~/pages/onboarding/services-context';
@@ -26,7 +28,13 @@ export default function OnboardingRoute() {
   });
   return (
     <>
-      <Title>Get Started - Agent Harbor</Title>
+      <Title>
+        {format(
+          t({
+            comment: 'The browser tab title of the onboarding page.',
+          })`Get Started - Agent Harbor`,
+        )}
+      </Title>
       <OnboardingPageView vm={vm} />
     </>
   );

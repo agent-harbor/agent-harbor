@@ -11,13 +11,14 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { PortalDashboardPageView } from '../../pages/portal/PortalDashboardPageView';
 
 export default function PortalDashboardPage() {
   return (
     <>
-      <Title>Dashboard - Agent Harbor Portal</Title>
+      <Title>{format(t`Dashboard - Agent Harbor Portal`)}</Title>
       <PortalDashboardPageView />
     </>
   );

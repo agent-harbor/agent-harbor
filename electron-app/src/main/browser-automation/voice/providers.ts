@@ -49,8 +49,8 @@ const PROVIDERS: Record<Exclude<VoiceServiceId, 'local-test'>, VoiceModeControls
       source:
         'adapters/chatgpt/selectors.ts chatGptVoiceModeSelectors (public help documentation; ' +
         'not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 ' +
-        '(m1-mini, headless) chatgpt.com showed the voice browser a bot challenge). ' +
-        'On 2026-11-17 (m1-mini, installed Chrome, end-user posture) the start and stop ' +
+        '(headless) chatgpt.com showed the voice browser a bot challenge). ' +
+        'On 2026-11-17 (installed Chrome, end-user posture) the start and stop ' +
         'controls were observed and drove 9 voice turns, and the side channel was verified: a ' +
         'question typed into the voice-mode "Type" box during voice mode was answered aloud with ' +
         'voice mode still on. Still unverified as a whole: the page shows no transcript during ' +
@@ -71,7 +71,7 @@ const PROVIDERS: Record<Exclude<VoiceServiceId, 'local-test'>, VoiceModeControls
       source:
         'adapters/gemini/selectors.ts geminiVoiceModeSelectors (public help documentation; ' +
         'not observed: the managed profile was not signed in, 2026-11-03; on 2026-11-15 ' +
-        "(m1-mini) still signed out once Google's consent was answered)",
+        "still signed out once Google's consent was answered)",
     },
   },
   grok: {
@@ -87,8 +87,8 @@ const PROVIDERS: Record<Exclude<VoiceServiceId, 'local-test'>, VoiceModeControls
       status: 'verified',
       source:
         'adapters/grok/selectors.ts grokVoiceModeSelectors: driven on a signed-in grok.com ' +
-        '(VMP-M7 probe, voice turns and side-channel check; 2026-11-03 on m4, re-observed ' +
-        'and fixed 2026-11-15 on m1-mini, driven again 2026-11-17 on m1-mini: 9 voice turns ' +
+        '(VMP-M7 probe, voice turns and side-channel check; 2026-11-03, re-observed ' +
+        'and fixed 2026-11-15, driven again 2026-11-17: 9 voice turns ' +
         'and the side-channel check, installed Chrome, end-user posture)',
       observedAt: '2026-11-17',
     },

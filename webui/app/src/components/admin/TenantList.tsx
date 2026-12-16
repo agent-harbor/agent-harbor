@@ -14,6 +14,7 @@ import { createSignal, createMemo, For, Show, onMount } from 'solid-js';
 import { A } from '@solidjs/router';
 import type { Tenant, TenantStatus, TenantListResponse } from '~/services/admin/types';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { useAdminApi } from '~/services/admin/context';
 
 export interface TenantListProps {
@@ -33,6 +34,13 @@ export const TENANT_STATUS_CHIP: Record<TenantStatus, string> = {
   deleted: 'chip-error',
 };
 
+/** A tenant status's chip text, as the status reads in a list (TenantList, TenantDetail, dashboard). */
+export const TENANT_STATUS_LABEL: Record<TenantStatus, Msg> = {
+  active: t({ comment: 'A tenant status chip.' })`active`,
+  suspended: t({ comment: 'A tenant status chip.' })`suspended`,
+  deleted: t({ comment: 'A tenant status chip.' })`deleted`,
+};
+
 export function TenantList(props: TenantListProps) {
   const api = useAdminApi();
   // State for tenant data
@@ -42,7 +50,8 @@ export function TenantList(props: TenantListProps) {
     props.initialData?.next_cursor,
   );
   const [loading, setLoading] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
+  // A message, formatted when shown; the API's own error text is carried verbatim.
+  const [error, setError] = createSignal<Msg | null>(null);
 
   // Filter state
   const [searchQuery, setSearchQuery] = createSignal('');
@@ -74,7 +83,7 @@ export function TenantList(props: TenantListProps) {
       setCurrentCursor(cursor);
     } catch (err) {
       console.error('Failed to fetch tenants:', err);
-      setError(err instanceof Error ? err.message : 'Failed to load tenants');
+      setError(err instanceof Error ? verbatim(err.message) : t`Failed to load tenants`);
     } finally {
       setLoading(false);
     }
@@ -144,6 +153,31 @@ export function TenantList(props: TenantListProps) {
     }
   }
 
+  /** "Showing 3 of 12 tenants": the filtered page against the server's total. */
+  const showingSummary = () => {
+    const count = total();
+    const shown = filteredTenants().length;
+    return format(
+      tn('Showing {$shown} of {$count} tenant', 'Showing {$shown} of {$count} tenants', {
+        count,
+        shown,
+      }),
+    );
+  };
+
+  /** The pager's summary: this page's results against the server's total. */
+  const pageSummary = () => {
+    const count = filteredTenants().length;
+    const all = total();
+    return format(
+      tn(
+        'Showing page with {$count} result of {$all} total',
+        'Showing page with {$count} results of {$all} total',
+        { count, all },
+      ),
+    );
+  };
+
   return (
     <div class="space-y-4">
       {/* Search and Filter Controls */}
@@ -153,14 +187,14 @@ export function TenantList(props: TenantListProps) {
           <div class="relative flex-1 max-w-md">
             <input
               type="text"
-              placeholder="Search tenants by name or slug..."
+              placeholder={format(t`Search tenants by name or slug...`)}
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
-              class="input w-full pl-10 pr-4 text-sm"
-              aria-label="Search tenants"
+              class="input w-full ps-10 pe-4 text-sm"
+              aria-label={format(t`Search tenants`)}
             />
             <svg
-              class="absolute left-3 top-2.5 h-5 w-5 text-secondary"
+              class="absolute start-3 top-2.5 h-5 w-5 text-secondary"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -180,16 +214,16 @@ export function TenantList(props: TenantListProps) {
             <select
               value={statusFilter()}
               onChange={e => setStatusFilter(e.currentTarget.value as TenantStatus | '')}
-              class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-2 pr-8 text-sm focus:border-brand/50 focus-ring focus:outline-none"
-              aria-label="Filter by status"
+              class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-2 pe-8 text-sm focus:border-brand/50 focus-ring focus:outline-none"
+              aria-label={format(t`Filter by status`)}
             >
-              <option value="">All Statuses</option>
-              <option value="active">Active</option>
-              <option value="suspended">Suspended</option>
-              <option value="deleted">Deleted</option>
+              <option value="">{format(t`All Statuses`)}</option>
+              <option value="active">{format(t`Active`)}</option>
+              <option value="suspended">{format(t`Suspended`)}</option>
+              <option value="deleted">{format(t`Deleted`)}</option>
             </select>
             <svg
-              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              class="pointer-events-none absolute end-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -207,7 +241,7 @@ export function TenantList(props: TenantListProps) {
 
         {/* Create Tenant Button */}
         <A href="/admin/tenants/new" class="btn btn-primary justify-center">
-          <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="me-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -215,30 +249,30 @@ export function TenantList(props: TenantListProps) {
               d="M12 4v16m8-8H4"
             />
           </svg>
-          New Tenant
+          {format(t`New Tenant`)}
         </A>
       </div>
 
       {/* Results Count */}
-      <div class="text-sm text-secondary">
-        Showing {filteredTenants().length} of {total()} tenants
-      </div>
+      <div class="text-sm text-secondary">{showingSummary()}</div>
 
       {/* Error Message */}
       <Show when={error()}>
-        <div
-          class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
-          role="alert"
-        >
-          {error()}
-        </div>
+        {message => (
+          <div
+            class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
+            role="alert"
+          >
+            {format(message())}
+          </div>
+        )}
       </Show>
 
       {/* Loading State */}
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-secondary">Loading tenants...</span>
+          <span class="ms-2 text-secondary">{format(t`Loading tenants...`)}</span>
         </div>
       </Show>
 
@@ -250,30 +284,30 @@ export function TenantList(props: TenantListProps) {
               <tr>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Tenant
+                  {format(t`Tenant`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Slug
+                  {format(t`Slug`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Status
+                  {format(t`Status`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-secondary"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-secondary"
                 >
-                  Created
+                  {format(t`Created`)}
                 </th>
                 <th scope="col" class="relative px-6 py-3">
-                  <span class="sr-only">Actions</span>
+                  <span class="sr-only">{format(t`Actions`)}</span>
                 </th>
               </tr>
             </thead>
@@ -290,9 +324,11 @@ export function TenantList(props: TenantListProps) {
                         <div class="flex h-10 w-10 items-center justify-center rounded-full bg-surface-hover text-secondary">
                           {tenant.name.charAt(0).toUpperCase()}
                         </div>
-                        <div class="ml-4">
+                        <div class="ms-4">
                           <div class="text-sm font-medium text-heading">{tenant.name}</div>
-                          <div class="text-sm text-secondary">{tenant.id.slice(0, 8)}...</div>
+                          <div class="text-sm text-secondary" dir="ltr">
+                            {tenant.id.slice(0, 8)}...
+                          </div>
                         </div>
                       </div>
                     </td>
@@ -303,19 +339,19 @@ export function TenantList(props: TenantListProps) {
                     </td>
                     <td class="whitespace-nowrap px-6 py-4">
                       <span class={`chip ${TENANT_STATUS_CHIP[tenant.status]}`}>
-                        {tenant.status}
+                        {format(TENANT_STATUS_LABEL[tenant.status] ?? verbatim(tenant.status))}
                       </span>
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-sm text-secondary">
                       {formatDate(tenant.created_at)}
                     </td>
-                    <td class="whitespace-nowrap px-6 py-4 text-right text-sm font-medium">
+                    <td class="whitespace-nowrap px-6 py-4 text-end text-sm font-medium">
                       <A
                         href={`/admin/tenants/${tenant.id}`}
                         class="text-brand hover:text-brand"
                         onClick={e => e.stopPropagation()}
                       >
-                        View
+                        {format(t({ ctx: 'verb' })`View`)}
                       </A>
                     </td>
                   </tr>
@@ -342,16 +378,16 @@ export function TenantList(props: TenantListProps) {
               d="M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-heading">No tenants found</h3>
+          <h3 class="mt-2 text-sm font-medium text-heading">{format(t`No tenants found`)}</h3>
           <p class="mt-1 text-sm text-secondary">
             {searchQuery() || statusFilter()
-              ? 'Try adjusting your search or filter criteria.'
-              : 'Get started by creating a new tenant.'}
+              ? format(t`Try adjusting your search or filter criteria.`)
+              : format(t`Get started by creating a new tenant.`)}
           </p>
           <Show when={!searchQuery() && !statusFilter()}>
             <div class="mt-6">
               <A href="/admin/tenants/new" class="btn btn-primary">
-                <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <svg class="me-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
                     stroke-linecap="round"
                     stroke-linejoin="round"
@@ -359,7 +395,7 @@ export function TenantList(props: TenantListProps) {
                     d="M12 4v16m8-8H4"
                   />
                 </svg>
-                New Tenant
+                {format(t`New Tenant`)}
               </A>
             </div>
           </Show>
@@ -375,41 +411,38 @@ export function TenantList(props: TenantListProps) {
               disabled={!currentCursor()}
               class="relative inline-flex items-center rounded-lg border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
-              First
+              {format(t`First`)}
             </button>
             <button
               onClick={loadNextPage}
               disabled={!nextCursor()}
-              class="relative ml-3 inline-flex items-center rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative ms-3 inline-flex items-center rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Next
+              {format(t`Next`)}
             </button>
           </div>
           <div class="hidden sm:flex sm:flex-1 sm:items-center sm:justify-between">
             <div>
-              <p class="text-sm text-primary">
-                Showing page with <span class="font-medium">{filteredTenants().length}</span>{' '}
-                results of <span class="font-medium">{total()}</span> total
-              </p>
+              <p class="text-sm text-primary">{pageSummary()}</p>
             </div>
             <div>
               <nav
                 class="isolate inline-flex -space-x-px rounded-md shadow-sm"
-                aria-label="Pagination"
+                aria-label={format(t`Pagination`)}
               >
                 <button
                   onClick={loadFirstPage}
                   disabled={!currentCursor()}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-s-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  First
+                  {format(t`First`)}
                 </button>
                 <button
                   onClick={loadNextPage}
                   disabled={!nextCursor()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-e-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  Next
+                  {format(t`Next`)}
                 </button>
               </nav>
             </div>

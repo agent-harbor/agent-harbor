@@ -13,9 +13,16 @@
  * and the two status reads' view models.
  */
 
-import type { TaskDetailsStartingPointImageGcVM } from './task-details-starting-point-image-gc-vm.js';
+import { format, t, tn } from '../l10n';
+import {
+  imageCleanupLabel,
+  type TaskDetailsStartingPointImageGcVM,
+} from './task-details-starting-point-image-gc-vm.js';
 import type { TaskDetailsStartingPointMaintenanceVM } from './task-details-starting-point-maintenance-vm.js';
-import type { TaskDetailsStartingPointSummaryVM } from './task-details-starting-point-summary-vm.js';
+import {
+  startingPointLabel,
+  type TaskDetailsStartingPointSummaryVM,
+} from './task-details-starting-point-summary-vm.js';
 
 /** A state worth raising on the event: a build in flight or failing, a pending or failed cleanup. */
 export interface StartingPointEventAlert {
@@ -67,62 +74,84 @@ export function buildStartingPointEvent(
   const parts: string[] = [];
   if (maintenance) {
     const commit = maintenance.resolvedSourceCommit;
-    parts.push(
-      `build ${commit ? `${shortIdentity(commit)} ` : ''}${maintenance.stateLabel}`.trim(),
-    );
+    const state = maintenance.stateLabel;
+    if (commit) {
+      const shortCommit = shortIdentity(commit);
+      parts.push(
+        format(
+          t({
+            comment:
+              'Part of the starting-point headline. shortCommit: an abbreviated commit id; state: the build state (built, failed)',
+          })`build ${shortCommit} ${state}`,
+        ),
+      );
+    } else {
+      parts.push(
+        format(
+          t({
+            comment: 'Part of the starting-point headline. state: the build state (built, failed)',
+          })`build ${state}`,
+        ),
+      );
+    }
   }
   if (summary.snapshotKind === 'starting-point-image' || summary.selectedArtifactIdentity) {
-    parts.push(
-      summary.selectedArtifactIdentity
-        ? `image ${shortIdentity(summary.selectedArtifactIdentity)}`
-        : 'image',
-    );
+    if (summary.selectedArtifactIdentity) {
+      const artifact = shortIdentity(summary.selectedArtifactIdentity);
+      parts.push(
+        format(
+          t({
+            comment:
+              'Part of the starting-point headline. artifact: an abbreviated image artifact id',
+          })`image ${artifact}`,
+        ),
+      );
+    } else {
+      parts.push(format(t({ ctx: 'starting point headline' })`image`));
+    }
   } else if (summary.snapshotKind === 'starting-point') {
-    parts.push('snapshot');
+    parts.push(format(t({ ctx: 'starting point headline' })`snapshot`));
   }
 
   const name = summary.startingPointId;
-  const headline = [`Started from ${name ?? 'a starting point'}`, ...parts].join(' · ');
+  const startedFrom =
+    name !== undefined
+      ? format(t({ comment: 'name: the starting point name' })`Started from ${name}`)
+      : format(t`Started from a starting point`);
+  const headline = [startedFrom, ...parts].join(' · ');
 
   const details: { label: string; value: string }[] = [];
   const add = (label: string, value: string | number | undefined) => {
     if (value !== undefined && value !== '') details.push({ label, value: String(value) });
   };
-  add('Starting point', summary.startingPointId);
-  add('Selection', summary.selectionKind);
-  add('Artifact', summary.selectedArtifactIdentity);
-  add('Fallback', summary.fallbackReason);
+  add(startingPointLabel(), summary.startingPointId);
+  add(format(t({ ctx: 'starting point detail' })`Selection`), summary.selectionKind);
+  add(format(t({ ctx: 'starting point detail' })`Artifact`), summary.selectedArtifactIdentity);
+  add(format(t({ ctx: 'starting point detail' })`Fallback`), summary.fallbackReason);
   if (maintenance) {
-    add('Build', `${maintenance.repoUrl} ${maintenance.refName} (${maintenance.stateLabel})`);
-    add('Build message', maintenance.message);
-    add('Source commit', maintenance.resolvedSourceCommit);
-    add('Built artifact', maintenance.selectedArtifactIdentity);
-    add('Previous artifact', maintenance.previousArtifactIdentity);
-    add('Build started', maintenance.startedAt);
-    add('Build completed', maintenance.completedAt);
-    add('Consecutive failures', maintenance.consecutiveFailures);
-    add('Next retry', maintenance.nextRetryAt);
+    const repoUrl = maintenance.repoUrl;
+    const refName = maintenance.refName;
+    const state = maintenance.stateLabel;
+    add(
+      format(t({ ctx: 'starting point detail' })`Build`),
+      format(
+        t({
+          comment:
+            'repoUrl: the repository URL; refName: the git ref; state: the build state (built, failed)',
+        })`${repoUrl} ${refName} (${state})`,
+      ),
+    );
+    add(format(t`Build message`), maintenance.message);
+    add(format(t`Source commit`), maintenance.resolvedSourceCommit);
+    add(format(t`Built artifact`), maintenance.selectedArtifactIdentity);
+    add(format(t`Previous artifact`), maintenance.previousArtifactIdentity);
+    add(format(t`Build started`), maintenance.startedAt);
+    add(format(t`Build completed`), maintenance.completedAt);
+    add(format(t`Consecutive failures`), maintenance.consecutiveFailures);
+    add(format(t`Next retry`), maintenance.nextRetryAt);
   }
   if (imageGc) {
-    add(
-      'Image cleanup',
-      [
-        imageGc.stateLabel,
-        `${imageGc.activeImageArtifactCount} active image artifacts`,
-        `${imageGc.activeProviderNativeReferenceCount} provider-native refs`,
-        imageGc.missingProviderNativeReferenceCount > 0
-          ? `${imageGc.missingProviderNativeReferenceCount} missing refs`
-          : undefined,
-        imageGc.unfinishedIntentCount > 0
-          ? `${imageGc.unfinishedIntentCount} unfinished cloud image intents`
-          : undefined,
-        imageGc.groupLabels.length > 0 ? imageGc.groupLabels.join(', ') : undefined,
-        `intent tracking ${imageGc.intentStatus}`,
-        `last reconciliation ${imageGc.lastReconciliationStatus}`,
-      ]
-        .filter(Boolean)
-        .join(' · '),
-    );
+    add(imageCleanupLabel(), imageCleanupSummary(imageGc));
   }
 
   const alerts: StartingPointEventAlert[] = [];
@@ -132,7 +161,7 @@ export function buildStartingPointEvent(
       const alert: StartingPointEventAlert = {
         kind: 'build',
         tone: failed && !maintenance.isInFlight ? 'failed' : 'pending',
-        label: `Starting point build ${maintenance.stateLabel}`,
+        label: buildAlertLabel(maintenance.stateLabel),
       };
       if (maintenance.message !== undefined) alert.message = maintenance.message;
       alerts.push(alert);
@@ -142,7 +171,7 @@ export function buildStartingPointEvent(
     const alert: StartingPointEventAlert = {
       kind: 'image-cleanup',
       tone: imageGc.tone === 'error' ? 'failed' : 'pending',
-      label: `Image cleanup ${imageGc.stateLabel}`,
+      label: imageCleanupAlertLabel(imageGc.stateLabel),
     };
     if (imageGc.message !== undefined) alert.message = imageGc.message;
     alerts.push(alert);
@@ -159,4 +188,67 @@ export function buildStartingPointEvent(
   const at = input.createdAt?.trim();
   if (at) event.at = at;
   return event;
+}
+
+/** The alert raised for a build in flight or failing. `state`: the build state label. */
+function buildAlertLabel(state: string): string {
+  return format(
+    t({
+      comment: 'state: the build state (building, failed, backing off)',
+    })`Starting point build ${state}`,
+  );
+}
+
+/** The alert raised for a pending or failed image cleanup. `state`: the cleanup state label. */
+function imageCleanupAlertLabel(state: string): string {
+  return format(
+    t({
+      comment: 'state: the image cleanup state (pending intents, reconcile failed)',
+    })`Image cleanup ${state}`,
+  );
+}
+
+/**
+ * The image-cleanup detail value: the state, the counts, the groups and the
+ * two machine statuses, joined with " · ". The English texts have always used
+ * the plural for every count, so both plural forms read the same in English.
+ */
+function imageCleanupSummary(imageGc: TaskDetailsStartingPointImageGcVM): string {
+  const active = imageGc.activeImageArtifactCount;
+  const refs = imageGc.activeProviderNativeReferenceCount;
+  const missing = imageGc.missingProviderNativeReferenceCount;
+  const unfinished = imageGc.unfinishedIntentCount;
+  // The two statuses are the server's machine values, shown as they are.
+  const intentStatus = imageGc.intentStatus;
+  const reconciliationStatus = imageGc.lastReconciliationStatus;
+  return [
+    imageGc.stateLabel,
+    format(tn('{$active} active image artifacts', '{$active} active image artifacts', { active })),
+    format(tn('{$refs} provider-native refs', '{$refs} provider-native refs', { refs })),
+    missing > 0
+      ? format(tn('{$missing} missing refs', '{$missing} missing refs', { missing }))
+      : undefined,
+    unfinished > 0
+      ? format(
+          tn(
+            '{$unfinished} unfinished cloud image intents',
+            '{$unfinished} unfinished cloud image intents',
+            { unfinished },
+          ),
+        )
+      : undefined,
+    imageGc.groupLabels.length > 0 ? imageGc.groupLabels.join(', ') : undefined,
+    format(
+      t({
+        comment: 'intentStatus: the intent-tracking status key (available, partial)',
+      })`intent tracking ${intentStatus}`,
+    ),
+    format(
+      t({
+        comment: 'reconciliationStatus: the last reconciliation status key (succeeded, failed)',
+      })`last reconciliation ${reconciliationStatus}`,
+    ),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }

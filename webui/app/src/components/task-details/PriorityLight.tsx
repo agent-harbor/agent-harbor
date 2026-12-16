@@ -28,8 +28,10 @@ import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { For, Show, createSignal, onCleanup, createUniqueId, type JSX } from 'solid-js';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   PRIORITY_LIGHT_LEVELS,
+  priorityLevelName,
   priorityLight,
   type PriorityLightTone,
 } from '../../viewmodel/priority-light-vm';
@@ -102,6 +104,20 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
   let menu: HTMLDivElement | undefined;
 
   const light = () => priorityLight(props.priority);
+  const buttonTitle = () => {
+    const label = light().label;
+    return format(
+      t({
+        comment: 'Tooltip of the priority light; label is its whole label, as in "Priority: high"',
+      })`${label} (click to change)`,
+    );
+  };
+  const changeError = (message: string) =>
+    format(
+      t({
+        comment: "A failed priority change; message is the server's reason",
+      })`Could not change the priority: ${message}`,
+    );
   const items = (): HTMLElement[] =>
     menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')) : [];
 
@@ -202,7 +218,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
         // The bar's trigger look: its pressed fill while the menu is open (POP-13).
         class={`${barIconButtonClass({ size: props.compact ? 'sm' : 'md', on: open() })} disabled:opacity-50`}
         aria-label={light().label}
-        title={`${light().label} (click to change)`}
+        title={buttonTitle()}
         aria-haspopup="menu"
         aria-expanded={open()}
         aria-controls={menuId}
@@ -226,8 +242,8 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           ref={menu}
           id={menuId}
           role="menu"
-          aria-label="Priority"
-          class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 w-40"
+          aria-label={format(t`Priority`)}
+          class="popup-surface popup-list absolute start-0 top-full z-50 mt-1 w-40"
           data-testid="priority-light-menu"
           onKeyDown={onMenuKeyDown}
         >
@@ -245,7 +261,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
                   <span class="w-3 text-brand" aria-hidden="true">
                     {entry.level === light().level ? '✓' : ''}
                   </span>
-                  {entry.name}
+                  {priorityLevelName(entry.level)}
                 </span>
                 <kbd class="kbd">{entry.key}</kbd>
               </div>
@@ -254,7 +270,7 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
           <Present when={error()}>
             {message => (
               <p class="popup-item-meta px-2.5 py-1 text-status-error" role="alert">
-                Could not change the priority: {message()}
+                {changeError(message())}
               </p>
             )}
           </Present>

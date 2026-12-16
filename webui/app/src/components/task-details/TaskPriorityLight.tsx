@@ -13,6 +13,7 @@
 import { createEffect, createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
 
 import { SESSION_PRIORITIES, type SessionPriority } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { isTextEntry, useInbox } from '../../contexts/InboxContext';
 import { PriorityLight } from './PriorityLight';
 
@@ -66,7 +67,7 @@ export function createSessionPriority(
   };
   const change = async (level: SessionPriority): Promise<SessionPriority> => {
     const id = sessionId();
-    if (!inbox || !id) throw new Error('The inbox is not available');
+    if (!inbox || !id) throw new Error(format(t`The inbox is not available`));
     const confirmedLevel = await inbox.setPriority(id, level);
     setConfirmed(confirmedLevel);
     return confirmedLevel;

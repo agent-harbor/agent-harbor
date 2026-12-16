@@ -1735,6 +1735,11 @@ pub async fn item_waits(
         let inbox = Box::pin(inbox_for(state, filters, org_id, team, allow_unscoped)).await?;
         anyhow::Ok(inbox.items.iter().any(|item| item.id == item_id))
     };
+    // A feedback request that names no session (`feedback:<requestId>`, q6)
+    // has no session to read: only the whole inbox lists it.
+    if item_id.starts_with(FEEDBACK_ITEM_PREFIX) {
+        return whole_inbox().await;
+    }
     let Some(session_id) = crate::inbox_claims::item_session(item_id) else {
         return Ok(false);
     };
@@ -3663,19 +3668,30 @@ pub(crate) async fn default_inbox_items(
     state: &AppState,
 ) -> anyhow::Result<(Vec<WaitingItem>, DateTime<Utc>)> {
     let (org_id, allow_unscoped) = default_inbox_scope(state);
-    let ranked = ranked_inbox(
+    let filters = FilterQuery::default();
+    // The pending feedback requests are the scheduler's too: the Manager
+    // answers an async one under its session's `feedback` consent (q7,
+    // `specs/Manager-Agent.md` § The evaluation scheduler). They are not in
+    // [`ranked_inbox`], which the waiting-sessions count also reads.
+    let feedback = caller_async_feedback(state, &filters, &org_id, None, allow_unscoped).await?;
+    let ranked = Box::pin(ranked_inbox_with_notes(
         state,
-        &FilterQuery::default(),
+        &filters,
         &org_id,
         None,
         allow_unscoped,
-    )
+        CallerItems {
+            feedback,
+            ..CallerItems::default()
+        },
+    ))
     .await?;
     let items = ranked
         .items
         .into_iter()
         // The default inbox lists the sessions' items alone; an item without
-        // a session would be none of the scheduler's anyway.
+        // a session (a feedback request with none, until its consent is the
+        // user's default set) is none of the scheduler's yet.
         .filter_map(|(item, context)| {
             Some(WaitingItem {
                 id: item.candidate.id,

@@ -38,6 +38,7 @@
 //! - **Presentation Only**: Focus on visual appearance and user experience
 //! - **Testable**: Rendering logic can be tested independently
 
+use crate::l10n::msg::tui;
 use crate::l10n::tr;
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
 use crate::view::draft_card;
@@ -155,8 +156,8 @@ fn render_limits_button(
         .into_iter()
         .next();
     let label = match key {
-        Some(key) => format!(" {} {key} ", tr(&t!("Limits"))),
-        None => format!(" {} ", tr(&t!("Limits"))),
+        Some(key) => format!(" {} {key} ", tr(&tui::label_limits())),
+        None => format!(" {} ", tr(&tui::label_limits())),
     };
     let width = label.width() as u16;
     if area.width < width + 4 {

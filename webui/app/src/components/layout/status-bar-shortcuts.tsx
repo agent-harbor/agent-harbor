@@ -19,6 +19,7 @@
 import type { JSX } from 'solid-js';
 
 import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 export interface StatusBarShortcut {
   /** Stable id (`data-shortcut`). */
@@ -27,7 +28,7 @@ export interface StatusBarShortcut {
   keys: string;
   /** The `aria-keyshortcuts` value. */
   ariaKeys: string;
-  /** What it does, as the bar shows it. */
+  /** What it does, as the bar shows it: already localized (a getter that formats it). */
   label: string;
   /** The action: what the key does. */
   run: () => void;
@@ -117,6 +118,13 @@ export function ShortcutButton(props: {
   on?: boolean;
 }): JSX.Element {
   const enabled = () => props.shortcut.enabled?.() ?? true;
+  const accessibleName = () => {
+    const label = props.shortcut.label;
+    const keys = props.shortcut.keys;
+    return format(
+      t({ comment: 'label: what the shortcut does; keys: its keys, e.g. ⌘N' })`${label} (${keys})`,
+    );
+  };
   return (
     <button
       type="button"
@@ -124,7 +132,7 @@ export function ShortcutButton(props: {
       class={`group ${props.display ?? 'inline-flex'} h-5 flex-none items-center gap-1 whitespace-nowrap rounded-md px-1 text-xs leading-none ${barIconToneClass(props.on)} ${props.class ?? ''}`}
       aria-expanded={props.on}
       disabled={!enabled()}
-      aria-label={`${props.shortcut.label} (${props.shortcut.keys})`}
+      aria-label={accessibleName()}
       aria-keyshortcuts={props.shortcut.ariaKeys}
       data-shortcut={props.shortcut.id}
       data-testid={props.testId ?? `shortcut-${props.shortcut.id}`}

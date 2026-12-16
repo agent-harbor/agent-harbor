@@ -3251,6 +3251,258 @@ mod tests {
         }
     }
 
+    /// A hub state on a file database with `accounts` accounts of `readings`
+    /// readings each, its view built (HF-al-view2's gates).
+    async fn seeded_view_state(
+        temp: &std::path::Path,
+        accounts: usize,
+        readings: usize,
+    ) -> (AppState, Vec<tokio::task::AbortHandle>) {
+        let config = crate::ServerConfig {
+            database_path: temp.join("daemon.sqlite").to_string_lossy().to_string(),
+            ..crate::ServerConfig::default()
+        };
+        let deps = Box::pin(crate::dependencies::DefaultServerDependencies::new_read_only(config))
+            .await
+            .expect("dependencies");
+        let (state, aborts) = deps.into_state_with_abort_handles();
+        {
+            let store = AccountLimitStore::for_database(&state.db);
+            let start = now_ms() - 3_600_000;
+            for account in 0..accounts {
+                for n in 0..readings {
+                    let at = start + i64::try_from(n * 1_000).expect("at");
+                    let mut observation =
+                        wal_reading(at, f64::from(u32::try_from(n % 90).expect("n")));
+                    observation.values.account_id = format!("claude:al-view2-{account}");
+                    store
+                        .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, at)
+                        .await
+                        .expect("record a reading");
+                }
+            }
+        }
+        let tenant = TenantContext::default();
+        let first = read_limits_list(
+            &state,
+            &tenant,
+            &AccountLimitsQuery::default(),
+            ReadMode::Hub,
+        )
+        .await
+        .expect("the first read");
+        assert_eq!(first.accounts.len(), accounts);
+        (state, aborts)
+    }
+
+    /// One list read, timed.
+    async fn timed_list(state: &AppState) -> (Duration, AccountLimitsList) {
+        let started = std::time::Instant::now();
+        let list = read_limits_list(
+            state,
+            &TenantContext::default(),
+            &AccountLimitsQuery::default(),
+            ReadMode::Hub,
+        )
+        .await
+        .expect("a read");
+        (started.elapsed(), list)
+    }
+
+    /// Production 0.6.18 HF-al-view2: with the MAIN pool saturated (every
+    /// connection held, as on production at 13:04), an in-process write's
+    /// readers neither hang nor depend on MAIN. The view's rebuild runs
+    /// detached from every read and reads through the read pool; a first
+    /// reader dropped mid-wait (its client gone) stalls nobody. Every read
+    /// completes within the bound
+    /// ([`crate::account_limits::view::VIEW_WAIT_BOUND`] + 1 s), and, with MAIN
+    /// still held, the view takes the write within [`TAKES_THE_WRITE_WITHIN`].
+    ///
+    /// Bounded staleness, not a 2 s window: a read may be served the previous
+    /// view when the detached rebuild has not installed within the bound (on a
+    /// loaded host it first opens the probe's and the read pool's keyed
+    /// connections), so the write is asserted within a generous deadline of
+    /// repeated reads rather than on the first ones (the HF-al-view2 merge-back's
+    /// A/B: the fixed 2 s window failed 1 run in 10 at load ~40, with the fix in).
+    ///
+    /// Revert check (the reader-driven rebuild on the main pool): the rebuild
+    /// waits on the held MAIN, so a read blocks past its bound and fails it
+    /// ("the readers hang"); were the reads served stale instead, the view
+    /// would never take the write and the deadline would fail it ("the view
+    /// took the write while MAIN was saturated").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn a_saturated_main_pool_and_a_dropped_reader_stall_no_view_read() {
+        /// How long the view may take to include the write while MAIN is held.
+        const TAKES_THE_WRITE_WITHIN: Duration = Duration::from_secs(30);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _aborts) = seeded_view_state(temp.path(), 10, 50).await;
+        let bound = crate::account_limits::view::VIEW_WAIT_BOUND + Duration::from_secs(1);
+        let has_write = |list: &AccountLimitsList| {
+            list.accounts.iter().any(|account| account.account_id == "claude:al-view2-new")
+        };
+        let (outcome, took_the_write) = tokio::time::timeout(Duration::from_secs(45), async {
+            // The write, before MAIN is taken (a write needs MAIN).
+            let at = now_ms();
+            let mut observation = wal_reading(at, 77.0);
+            observation.values.account_id = "claude:al-view2-new".to_string();
+            AccountLimitStore::for_database(&state.db)
+                .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, at)
+                .await
+                .expect("the write");
+            let main = state.db.pool();
+            let mut held = Vec::new();
+            for _ in 0..main.options().get_max_connections() {
+                held.push(main.acquire().await.expect("a main-pool connection"));
+            }
+            // The first reader, dropped mid-wait.
+            let first = tokio::spawn({
+                let state = state.clone();
+                async move { timed_list(&state).await }
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            first.abort();
+            let readers = (0..10)
+                .map(|_| {
+                    let state = state.clone();
+                    tokio::spawn(async move { timed_list(&state).await })
+                })
+                .collect::<Vec<_>>();
+            let mut outcomes = Vec::new();
+            for reader in readers {
+                outcomes.push(reader.await.expect("a reader"));
+            }
+            // MAIN still held: read again until the view has the write, or the
+            // deadline passes.
+            let deadline = std::time::Instant::now() + TAKES_THE_WRITE_WITHIN;
+            let mut took_the_write = outcomes.iter().any(|(_, list)| has_write(list));
+            while !took_the_write && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let again = tokio::time::timeout(bound, timed_list(&state))
+                    .await
+                    .expect("the readers hang (the reader-driven rebuild waits on MAIN)");
+                took_the_write = has_write(&again.1);
+                outcomes.push(again);
+            }
+            drop(held);
+            (outcomes, took_the_write)
+        })
+        .await
+        .expect("the readers hang (the reader-driven rebuild waits on MAIN)");
+        for (took, _) in &outcome {
+            assert!(*took <= bound, "a read took {took:?}");
+        }
+        assert!(
+            took_the_write,
+            "the view took the write while MAIN was saturated"
+        );
+    }
+
+    /// Production 0.6.18 HF-al-view2: writes arriving faster than the view
+    /// can be rebuilt (four writers committing back to back over a MAIN pool
+    /// held down to one free connection, as production's was saturated, over
+    /// a view of 30 accounts; the seeding is kept small so the test runs well
+    /// inside nextest's limit on a loaded host) do not livelock the readers:
+    /// each read waits for at most
+    /// one rebuild that took the writes it saw, or the bound, and then
+    /// answers. Every read completes within the bound, and the reads keep
+    /// coming. Afterwards the view has every write.
+    ///
+    /// Revert check (a reader rebuilds on MAIN, then re-checks, while marks
+    /// remain): its rebuild queues for MAIN's one free connection behind the
+    /// writers, new marks arrive meanwhile, and the readers never answer within
+    /// the bound (the test's own timeout, or the bound, fails it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
+    async fn a_stream_of_writes_livelocks_no_view_read() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (state, _aborts) = seeded_view_state(temp.path(), 30, 20).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let written = Arc::new(AtomicU64::new(0));
+        // MAIN held down to one free connection: the writers share it.
+        let main = state.db.pool();
+        let mut held = Vec::new();
+        for _ in 1..main.options().get_max_connections() {
+            held.push(main.acquire().await.expect("a main-pool connection"));
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(40), async {
+            let writers = (0..4_u32)
+                .map(|w| {
+                    let (db, stop, written) = (
+                        Arc::clone(&state.db),
+                        Arc::clone(&stop),
+                        Arc::clone(&written),
+                    );
+                    tokio::spawn(async move {
+                        let mut n = 0_u32;
+                        while !stop.load(Ordering::Relaxed) {
+                            let at = now_ms();
+                            let mut observation =
+                                wal_reading(at, f64::from((n * 7 + w) % 90) + 0.25);
+                            observation.values.account_id =
+                                format!("claude:al-view2-{}", (n + w) % 30);
+                            AccountLimitStore::for_database(&db)
+                                .record_observation(
+                                    ah_local_db::DEFAULT_TENANT_ID,
+                                    &observation,
+                                    None,
+                                    at,
+                                )
+                                .await
+                                .expect("a write");
+                            written.fetch_add(1, Ordering::Relaxed);
+                            n += 1;
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            let readers = (0..10)
+                .map(|_| {
+                    let (state, stop) = (state.clone(), Arc::clone(&stop));
+                    tokio::spawn(async move {
+                        let mut took = Vec::new();
+                        while !stop.load(Ordering::Relaxed) {
+                            took.push(timed_list(&state).await.0);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        took
+                    })
+                })
+                .collect::<Vec<_>>();
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            stop.store(true, Ordering::Relaxed);
+            for writer in writers {
+                writer.await.expect("a writer");
+            }
+            let mut took = Vec::new();
+            for reader in readers {
+                took.extend(reader.await.expect("a reader"));
+            }
+            took
+        })
+        .await
+        .expect("the readers livelock (each rebuilds again while writes keep coming)");
+        drop(held);
+        let bound = crate::account_limits::view::VIEW_WAIT_BOUND + Duration::from_secs(1);
+        assert!(
+            written.load(Ordering::Relaxed) >= 20,
+            "the premise: {} writes",
+            written.load(Ordering::Relaxed)
+        );
+        assert!(
+            outcome.len() >= 50,
+            "the premise: {} reads answered",
+            outcome.len()
+        );
+        let slowest = outcome.iter().max().copied().unwrap_or_default();
+        assert!(
+            slowest <= bound,
+            "the slowest read took {slowest:?} (bound {bound:?})"
+        );
+    }
+
     /// Production 0.6.18 HF-al-view: `GET /api/v1/account-limits` does not
     /// convoy behind the view's rebuilds. A hub that commits unrelated rows
     /// all the time (event appends), records a reading in-process every 2 s

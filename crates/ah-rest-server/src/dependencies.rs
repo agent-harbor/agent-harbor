@@ -271,7 +271,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 61] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 64] = [
     "agents",
     "runtimes",
     "operations",
@@ -303,6 +303,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 61] = [
     "cloud_account_records",
     "cloud_launches",
     "claude_reset_claims",
+    "captcha_ledger_spend",
+    "captcha_ledger_reservations",
+    "captcha_ledger_suspensions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",

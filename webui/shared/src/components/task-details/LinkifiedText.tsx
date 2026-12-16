@@ -17,6 +17,7 @@
 import { Present } from '../common/Present';
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
+import { format, t, tn } from '../../l10n';
 import type { LinkSpan, LinkTarget } from '../../lib/hit-test.js';
 import { spanResolution } from '../../lib/hit-test.js';
 import { linkifyActivityText, type UrlSpan } from '../../lib/linkify.js';
@@ -60,6 +61,14 @@ function FileLink(props: {
 }): JSX.Element {
   const [showPopover, setShowPopover] = createSignal(false);
   const isAmbiguous = () => spanResolution(props.span) === 'ambiguous';
+  const candidatesTitle = () => {
+    const count = props.span.targets.length;
+    return format(
+      tn('{$count} candidate - click to choose', '{$count} candidates - click to choose', {
+        count,
+      }),
+    );
+  };
 
   const handleClick = (event: MouseEvent) => {
     event.preventDefault();
@@ -91,11 +100,7 @@ function FileLink(props: {
         data-file-path={props.span.targets[0]?.path ?? ''}
         data-ambiguous={isAmbiguous() ? 'true' : 'false'}
         aria-haspopup={isAmbiguous() ? 'menu' : undefined}
-        title={
-          isAmbiguous()
-            ? `${props.span.targets.length} candidates - click to choose`
-            : targetLabel(props.span.targets[0]!)
-        }
+        title={isAmbiguous() ? candidatesTitle() : targetLabel(props.span.targets[0]!)}
         onClick={handleClick}
       >
         {props.text}
@@ -103,14 +108,14 @@ function FileLink(props: {
       <Show when={isAmbiguous() && showPopover()}>
         <div
           class={`
-            absolute left-0 top-full z-20 mt-1 min-w-[16rem] max-w-[24rem] overflow-hidden
+            absolute start-0 top-full z-20 mt-1 min-w-[16rem] max-w-[24rem] overflow-hidden
             popup-surface
           `}
           role="menu"
           data-testid="activity-file-link-popover"
         >
           <div class="border-b border-bdr px-3 py-1.5 text-xs font-semibold text-muted">
-            Choose a file
+            {format(t`Choose a file`)}
           </div>
           <For each={props.span.targets}>
             {target => (
@@ -118,12 +123,13 @@ function FileLink(props: {
                 type="button"
                 role="menuitem"
                 class={`
-                  block w-full truncate px-3 py-1.5 text-left text-xs text-heading
+                  block w-full truncate px-3 py-1.5 text-start text-xs text-heading
                   hover:bg-surface-hover focus:bg-surface-hover focus:outline-none
                 `}
                 data-testid="activity-file-link-candidate"
                 data-file-path={target.path}
                 title={targetLabel(target)}
+                dir="ltr"
                 onClick={event => {
                   event.preventDefault();
                   event.stopPropagation();
@@ -146,6 +152,10 @@ function FileLink(props: {
  * https://html.spec.whatwg.org/multipage/links.html#link-type-noopener
  */
 function UrlLink(props: { url: string; text: string }): JSX.Element {
+  const openTitle = () => {
+    const url = props.url;
+    return format(t({ comment: 'url: a web address' })`Open ${url} in a new tab`);
+  };
   return (
     <a
       href={props.url}
@@ -157,7 +167,7 @@ function UrlLink(props: { url: string; text: string }): JSX.Element {
         hover:decoration-brand focus:outline-none focus-ring
       `}
       data-testid="activity-url-link"
-      title={`Open ${props.url} in a new tab`}
+      title={openTitle()}
     >
       {props.text}
     </a>

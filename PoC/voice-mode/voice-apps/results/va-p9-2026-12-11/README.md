@@ -16,6 +16,11 @@ missed the served build's lower-case and key-less label lines, and its `label` f
 written label in the gate's rows. Both were fixed and the qwen3guard gate ran again; the first
 outputs are kept as `*.reader-v1.*` and `*.reader-v2.*`. Nothing else was re-run.
 
+**Closed 2026-12-12 (ZK).** The operator closed the bake-off with this report as it stands: the
+options stay configurable and real use is logged, so the choice can be revisited from evidence.
+The four unmeasured configurations are not run. Omissions are now judged per reply (question 17:
+split), as the pre-registration's amendment of 2026-12-12 records.
+
 ## What was served
 
 | Part              | Served as                                                                                 | Where                    |

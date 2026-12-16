@@ -41,10 +41,10 @@ export function Switch(props: SwitchProps): JSX.Element {
     >
       <span
         aria-hidden="true"
-        class="absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-[left] duration-fast"
+        class="absolute top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full transition-[inset-inline-start] duration-fast"
         classList={{
-          'left-[18px] bg-[var(--text-inverse)]': props.checked,
-          'left-[2px] bg-[var(--border-interactive)]': !props.checked,
+          'start-[18px] bg-[var(--text-inverse)]': props.checked,
+          'start-[2px] bg-[var(--border-interactive)]': !props.checked,
         }}
       />
     </button>

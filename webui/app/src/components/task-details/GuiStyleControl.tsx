@@ -16,6 +16,7 @@
  */
 
 import { createSignal, For, onMount, Show } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { PopupMenu } from '../llm-traffic/TrafficToolbar';
 import { verbosityKeyLabel, type VerbosityMenuButtonProps } from './VerbosityControl';
@@ -34,6 +35,24 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
   const style = (): GuiStyle => STYLE_FOR_VERBOSITY[props.level];
   const info = () => GUI_STYLES[style()];
   const savedStyle = () => STYLE_FOR_VERBOSITY[props.saved];
+  const buttonLabel = () => {
+    const name = info().label;
+    return format(
+      t({
+        comment: 'Name of the GUI style control; name is the current style, e.g. Executive',
+      })`GUI style: ${name}`,
+    );
+  };
+  const buttonTitle = () => {
+    const name = info().label;
+    const key = verbosityKeyLabel();
+    return format(
+      t({
+        comment:
+          'Tooltip of the GUI style control; name is the current style, key the shortcut (Alt+V)',
+      })`GUI style: ${name} (${key} cycles)`,
+    );
+  };
   const choose = (next: GuiStyle) => {
     props.onChange(VERBOSITY_FOR_STYLE[next]);
     if (!props.guiShown) props.onShowGui();
@@ -61,9 +80,9 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
         data-level={props.level}
         aria-haspopup="menu"
         aria-expanded={open()}
-        aria-label={`GUI style: ${info().label}`}
+        aria-label={buttonLabel()}
         aria-keyshortcuts="Alt+V"
-        title={`GUI style: ${info().label} (${verbosityKeyLabel()} cycles)`}
+        title={buttonTitle()}
         onClick={() => setOpen(value => !value)}
         onKeyDown={event => {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -80,16 +99,22 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
         <PopupMenu
           anchor={button}
           onClose={() => setOpen(false)}
-          label="GUI style"
+          label={format(t`GUI style`)}
           testId="gui-style-menu"
           align="left"
           above
           class="gsc-menu w-[27rem]"
         >
           <div class="flex items-center justify-between px-3 pb-1 pt-0.5 text-[11px] uppercase tracking-wide text-muted">
-            <span>GUI style</span>
+            <span>{format(t`GUI style`)}</span>
             <span class="flex items-center gap-1 normal-case tracking-normal">
-              <kbd class="kbd">{verbosityKeyLabel()}</kbd> cycles
+              <kbd class="kbd">{verbosityKeyLabel()}</kbd>{' '}
+              {format(
+                t({
+                  comment:
+                    'Follows the shortcut key (Alt+V) shown before it: the key cycles the styles',
+                })`cycles`,
+              )}
             </span>
           </div>
           <For each={GUI_STYLE_IDS}>
@@ -101,7 +126,7 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
                   type="button"
                   role="menuitemradio"
                   aria-checked={checked()}
-                  class="gsc-item flex w-full items-start gap-2.5 px-3 py-1.5 text-left text-primary hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none"
+                  class="gsc-item flex w-full items-start gap-2.5 px-3 py-1.5 text-start text-primary hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none"
                   data-gui-style-item={id}
                   onClick={() => choose(id)}
                 >
@@ -115,7 +140,9 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
                         <span class="text-[11px] text-secondary">({entry.qualifier})</span>
                       </Show>
                       <Show when={savedStyle() === id}>
-                        <span class="ml-auto text-[11px] text-muted">your default</span>
+                        <span class="ms-auto text-[11px] text-muted">
+                          {format(t`your default`)}
+                        </span>
                       </Show>
                     </span>
                     <span class="truncate text-[11px] text-secondary" title={entry.description}>
@@ -134,9 +161,9 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
             type="button"
             role="menuitem"
             aria-disabled={props.level === props.saved}
-            class="flex w-full items-center gap-2.5 px-3 py-1.5 text-left hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none aria-disabled:text-muted"
+            class="flex w-full items-center gap-2.5 px-3 py-1.5 text-start hover:bg-surface-overlay focus:bg-surface-overlay focus:outline-none aria-disabled:text-muted"
             classList={{ 'text-primary': props.level !== props.saved }}
-            title="Use this style for every session (ui.activity.verbosity)"
+            title={format(t`Use this style for every session (ui.activity.verbosity)`)}
             onClick={() => {
               if (props.level === props.saved) return;
               props.onSave();
@@ -147,7 +174,7 @@ export function GuiStyleMenuButton(props: VerbosityMenuButtonProps) {
             <span class="w-[18px] flex-none text-center" aria-hidden="true">
               {props.level === props.saved ? '✓' : ''}
             </span>
-            {props.level === props.saved ? 'Saved as default' : 'Save as default'}
+            {props.level === props.saved ? format(t`Saved as default`) : format(t`Save as default`)}
           </button>
         </PopupMenu>
       </Show>

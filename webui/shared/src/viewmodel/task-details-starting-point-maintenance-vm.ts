@@ -10,6 +10,8 @@ import type {
   Layer4ArtifactSummary,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 type OptionalString = string | null | undefined;
 
 export interface TaskDetailsStartingPointMaintenanceSessionInput {
@@ -93,15 +95,15 @@ function statusWeight(status: BranchMaintenanceStatus): number {
 function outcomeLabel(outcome: BranchMaintenanceOutcome | undefined): string {
   switch (outcome) {
     case 'built':
-      return 'built';
+      return format(t({ ctx: 'starting point build state' })`built`);
     case 'already-current':
-      return 'current';
+      return format(t({ ctx: 'starting point build state' })`current`);
     case 'failed':
-      return 'failed';
+      return format(t({ ctx: 'starting point build state' })`failed`);
     case 'backing-off':
-      return 'backing off';
+      return format(t({ ctx: 'starting point build state' })`backing off`);
     default:
-      return 'status';
+      return format(t({ ctx: 'starting point build state' })`status`);
   }
 }
 
@@ -149,11 +151,13 @@ export function buildTaskDetailsStartingPointMaintenanceStatus(
 
   const vm: TaskDetailsStartingPointMaintenanceVM = {
     kind: 'starting-point-maintenance-status',
-    title: 'Starting point build',
+    title: format(t`Starting point build`),
     repoUrl: sessionRepo,
     refName: trimString(status.key.ref_name) ?? sessionRef,
     isInFlight,
-    stateLabel: isInFlight ? 'building' : outcomeLabel(outcome),
+    stateLabel: isInFlight
+      ? format(t({ ctx: 'starting point build state' })`building`)
+      : outcomeLabel(outcome),
   };
   if (outcome !== undefined) {
     vm.outcome = outcome;

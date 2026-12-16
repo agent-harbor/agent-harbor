@@ -13,6 +13,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useParams } from '@solidjs/router';
 
 import { TenantSectionPageView } from '~/pages/admin/TenantSectionPageView';
@@ -27,7 +28,7 @@ export default function TenantUsagePage() {
   });
   return (
     <>
-      <Title>Usage Analytics - Agent Harbor Admin</Title>
+      <Title>{format(t`Usage Analytics - Agent Harbor Admin`)}</Title>
       <TenantSectionPageView vm={vm} />
     </>
   );

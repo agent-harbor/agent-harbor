@@ -21,6 +21,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { SignOutPageView } from '../../pages/sign-out/SignOutPageView';
 import { useSignOutServices } from '../../pages/sign-out/services-context';
@@ -30,7 +31,7 @@ export default function SignOutRoute() {
   const vm = createSignOutPageVM(useSignOutServices());
   return (
     <>
-      <Title>Sign Out - Agent Harbor</Title>
+      <Title>{format(t`Sign Out - Agent Harbor`)}</Title>
       <SignOutPageView vm={vm} />
     </>
   );

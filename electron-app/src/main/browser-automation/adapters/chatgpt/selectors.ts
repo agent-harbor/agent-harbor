@@ -259,7 +259,7 @@ export const chatGptFeatureSelectors = {
  * challenge page; headed: redirected to /auth/login), so the page with the
  * Voice icon was never reached.
  *
- * Observed 2026-11-17 on a signed-in chatgpt.com (VMP-M7, m1-mini; the
+ * Observed 2026-11-17 on a signed-in chatgpt.com (VMP-M7; the
  * installed Google Chrome 157 in the voice backend's `end-user` posture, a
  * copy of the managed profile `default`): the composer shows a "Dictate"
  * button and a "Start Voice" button. "Start Voice" opens voice mode in a new
@@ -292,7 +292,7 @@ export const chatGptVoiceModeSelectors = {
    * shown one (0x0, both during and after the spoken reply), so it is matched
    * by visibility, never by position (voice/web-voice-session.ts
    * `visibleMatch`); the first side-channel check missed it for that reason.
-   * Verified for the side channel on 2026-11-17 (m1-mini, the second check):
+   * Verified for the side channel on 2026-11-17 (the second check):
    * typed into during voice mode, voice mode stayed on and the question was
    * answered aloud.
    */

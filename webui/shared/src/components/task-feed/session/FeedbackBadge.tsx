@@ -16,6 +16,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t, tn } from '../../../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -40,19 +42,38 @@ export interface FeedbackBadgeProps {
  */
 export function FeedbackBadge(props: FeedbackBadgeProps): JSX.Element {
   const label = () => {
-    if (props.pendingCount === 1) {
-      return 'Needs Follow-up';
+    const count = props.pendingCount;
+    if (count === 1) {
+      return format(t`Needs Follow-up`);
     }
-    return `${props.pendingCount} pending`;
+    return format(
+      tn(
+        '{$count} pending',
+        '{$count} pending',
+        { count },
+        {
+          comment: 'count: the number of pending feedback requests on a session card',
+        },
+      ),
+    );
+  };
+  const ariaLabel = () => {
+    const count = props.pendingCount;
+    return format(
+      tn(
+        '{$count} pending feedback request',
+        '{$count} pending feedback requests',
+        { count },
+        {
+          comment: 'count: the number of pending feedback requests on a session card',
+        },
+      ),
+    );
   };
 
   return (
     <Show when={props.pendingCount > 0}>
-      <span
-        class="chip chip-waiting"
-        data-testid="feedback-badge"
-        aria-label={`${props.pendingCount} pending feedback request${props.pendingCount !== 1 ? 's' : ''}`}
-      >
+      <span class="chip chip-waiting" data-testid="feedback-badge" aria-label={ariaLabel()}>
         <svg
           class="h-3 w-3"
           fill="none"

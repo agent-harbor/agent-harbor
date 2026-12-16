@@ -34,6 +34,8 @@ import type {
   TelemetryBadgeVisibility,
 } from '../services/telemetry-badge-client.js';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Choices and labels
 // =============================================================================
@@ -44,25 +46,30 @@ export const BADGE_WINDOWS: readonly BadgeWindow[] = ['7d', '30d', '90d'];
 /** The badge themes, in the order the selector lists them. */
 export const BADGE_THEMES: readonly BadgeTheme[] = ['dark', 'light'];
 
-const WINDOW_LABELS: Record<BadgeWindow, string> = {
-  '7d': 'Last 7 days',
-  '30d': 'Last 30 days',
-  '90d': 'Last 90 days',
-};
-
 /** Human label for a window; an unknown window shows its id. */
 export function windowLabel(window: BadgeWindow | string): string {
-  return WINDOW_LABELS[window as BadgeWindow] ?? window;
+  switch (window) {
+    case '7d':
+      return format(t`Last 7 days`);
+    case '30d':
+      return format(t`Last 30 days`);
+    case '90d':
+      return format(t`Last 90 days`);
+    default:
+      return window;
+  }
 }
-
-const THEME_LABELS: Record<BadgeTheme, string> = {
-  dark: 'Dark',
-  light: 'Light',
-};
 
 /** Human label for a theme; an unknown theme shows its id. */
 export function themeLabel(theme: BadgeTheme | string): string {
-  return THEME_LABELS[theme as BadgeTheme] ?? theme;
+  switch (theme) {
+    case 'dark':
+      return format(t({ ctx: 'badge theme' })`Dark`);
+    case 'light':
+      return format(t({ ctx: 'badge theme' })`Light`);
+    default:
+      return theme;
+  }
 }
 
 /** One category opt-in of the visibility form. */
@@ -76,22 +83,67 @@ export interface VisibilityCategory {
 /**
  * The nine category opt-ins, in badge order. The token split is shown only
  * when token totals are on too, because the split sums to the total it would
- * otherwise reveal (§ "Privacy & Redaction Rules", item 2).
+ * otherwise reveal (§ "Privacy & Redaction Rules", item 2). The labels and the
+ * note are getters, formatted in the current locale when read.
  */
 export const VISIBILITY_CATEGORIES: readonly VisibilityCategory[] = [
-  { key: 'expose_project_and_repo_counts', label: 'Project & repository counts' },
-  { key: 'expose_token_counts', label: 'LLM token totals' },
+  {
+    key: 'expose_project_and_repo_counts',
+    get label() {
+      return format(t`Project & repository counts`);
+    },
+  },
+  {
+    key: 'expose_token_counts',
+    get label() {
+      return format(t`LLM token totals`);
+    },
+  },
   {
     key: 'expose_token_breakdown',
-    label: 'Token cached/input/output split',
-    note: 'Shown only when LLM token totals are also on.',
+    get label() {
+      return format(t`Token cached/input/output split`);
+    },
+    get note() {
+      return format(t`Shown only when LLM token totals are also on.`);
+    },
   },
-  { key: 'expose_agent_families', label: 'Agent families' },
-  { key: 'expose_autonomous_sessions', label: 'Autonomous sessions' },
-  { key: 'expose_prevented_halts', label: 'Anti-halting recoveries' },
-  { key: 'expose_deep_research', label: 'Deep research' },
-  { key: 'expose_git_throughput', label: 'Git throughput' },
-  { key: 'expose_codebase_totals', label: 'Tracked code & tests' },
+  {
+    key: 'expose_agent_families',
+    get label() {
+      return format(t`Agent families`);
+    },
+  },
+  {
+    key: 'expose_autonomous_sessions',
+    get label() {
+      return format(t`Autonomous sessions`);
+    },
+  },
+  {
+    key: 'expose_prevented_halts',
+    get label() {
+      return format(t`Anti-halting recoveries`);
+    },
+  },
+  {
+    key: 'expose_deep_research',
+    get label() {
+      return format(t`Deep research`);
+    },
+  },
+  {
+    key: 'expose_git_throughput',
+    get label() {
+      return format(t`Git throughput`);
+    },
+  },
+  {
+    key: 'expose_codebase_totals',
+    get label() {
+      return format(t`Tracked code & tests`);
+    },
+  },
 ];
 
 // =============================================================================
@@ -199,6 +251,8 @@ export function badgeSvgUrl(origin: string, handle: string): string {
  * Every attribute value is XML-escaped.
  */
 export function buildEmbedSnippet(origin: string, handle: string): string {
+  // Not localized: the snippet is published README content and must match
+  // the CLI's output byte for byte, including the image's alt text.
   const url = badgeSvgUrl(origin, handle);
   const attr = escapeXmlAttribute;
   return [
@@ -267,15 +321,16 @@ export function savedBadgePreviews(saved: TelemetryBadgeConfigResponse): BadgePr
 /** Where an organization stands in the draft. */
 export type OrgBadgeStatus = 'included' | 'hidden' | 'opted_out';
 
-const ORG_STATUS_LABELS: Record<OrgBadgeStatus, string> = {
-  included: 'Included',
-  hidden: 'Hidden',
-  opted_out: 'Opted out by the organization',
-};
-
 /** Human label for an organization status. */
 export function orgStatusLabel(status: OrgBadgeStatus): string {
-  return ORG_STATUS_LABELS[status];
+  switch (status) {
+    case 'included':
+      return format(t({ ctx: 'organization badge status' })`Included`);
+    case 'hidden':
+      return format(t({ ctx: 'organization badge status' })`Hidden`);
+    case 'opted_out':
+      return format(t`Opted out by the organization`);
+  }
 }
 
 /** One row of the included-organizations list. */
@@ -387,17 +442,22 @@ export function describeBadgeError(error: unknown, operation: 'load' | 'save'): 
   const status = errorStatus(error);
   const title =
     operation === 'load'
-      ? 'Could not load the badge settings'
-      : 'Could not save the badge settings';
+      ? format(t`Could not load the badge settings`)
+      : format(t`Could not save the badge settings`);
   if (status === 401) {
-    return { status, title: 'Signed out', message: 'Sign in again to manage your badge.' };
+    return {
+      status,
+      title: format(t`Signed out`),
+      message: format(t`Sign in again to manage your badge.`),
+    };
   }
   if (status === 404 && operation === 'load') {
-    return { status, title, message: 'This server does not serve telemetry badges.' };
+    return { status, title, message: format(t`This server does not serve telemetry badges.`) };
   }
+  // The server's own explanation is shown as it is; only the fallback is ours.
   return {
     status,
     title,
-    message: serverDetail(error) ?? 'The server could not be reached.',
+    message: serverDetail(error) ?? format(t`The server could not be reached.`),
   };
 }

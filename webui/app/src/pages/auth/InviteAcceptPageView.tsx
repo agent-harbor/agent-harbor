@@ -11,12 +11,13 @@
 import { onMount, type JSX } from 'solid-js';
 import { InviteAcceptView } from '@agent-harbor/webui-shared/components/sign-in/index';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
 import type { InviteAcceptPageVM } from './invite-accept-page-vm';
 
 export function InviteAcceptPageView(props: { vm: InviteAcceptPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="auth" featureLabel="Authentication">
+    <PlatformOnly feature="auth" featureLabel={format(t`Authentication`)}>
       <InvitePage vm={props.vm} />
     </PlatformOnly>
   );
