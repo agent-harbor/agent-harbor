@@ -48,6 +48,8 @@ const pendingRepositories = new Map();
 const pendingRegistrations = new Map();
 /** Pending `repositories.compare` round-trips (protocol 1.8), keyed by reqId. */
 const pendingComparisons = new Map();
+/** Pending `timeseries` / `storage` requests (PF-AREQ6, PF-AREQ7), keyed by reqId. */
+const pendingStore = new Map();
 /** The `repositories.onChanged` handlers (protocol 1.8), in registration order. */
 const changeHandlers = [];
 /** Live consumer sinks, keyed by host-minted subId (F3). */
@@ -75,6 +77,15 @@ async function run() {
   if (typeof activate !== 'function') {
     throw new Error(`plugin ${pluginId} does not export an activate(ctx) function`);
   }
+
+  /** Send one `timeseries` / `storage` request and await the host's `storeResult`. */
+  const storeRequest = message => {
+    const reqId = `store${pluginId}-${seq++}`;
+    return new Promise((resolve, reject) => {
+      pendingStore.set(reqId, { resolve, reject });
+      parentPort.postMessage({ ...message, reqId });
+    });
+  };
 
   const ctx = {
     pluginId,
@@ -220,6 +231,23 @@ async function run() {
             ...(viewer !== undefined ? { viewer } : {}),
           });
         });
+      },
+    }),
+    // PF-AREQ6: the plugin's own time series, kept by the host. The host
+    // checks the grant, the tier and the arguments; a refusal rejects with an
+    // Error carrying the `code`.
+    timeseries: Object.freeze({
+      append(series, points) {
+        return storeRequest({ type: 'timeseriesAppend', series, points });
+      },
+      query(series, query) {
+        return storeRequest({ type: 'timeseriesQuery', series, query: query ?? {} });
+      },
+    }),
+    // PF-AREQ7: the plugin's private directory, created by the host.
+    storage: Object.freeze({
+      dir() {
+        return storeRequest({ type: 'storageDir' });
       },
     }),
     upsertInbox(contributionId, item) {
@@ -454,6 +482,21 @@ async function run() {
             pending.resolve(msg.state);
           } else {
             const err = new Error(msg.error ?? 'repositories read refused');
+            err.code = msg.code ?? 'failed';
+            pending.reject(err);
+          }
+        }
+        break;
+      }
+      case 'storeResult': {
+        // PF-AREQ6 / PF-AREQ7: the host answered a `timeseries` or `storage` call.
+        const pending = pendingStore.get(msg.reqId);
+        if (pending) {
+          pendingStore.delete(msg.reqId);
+          if (msg.ok) {
+            pending.resolve(msg.value);
+          } else {
+            const err = new Error(msg.error ?? 'store request refused');
             err.code = msg.code ?? 'failed';
             pending.reject(err);
           }

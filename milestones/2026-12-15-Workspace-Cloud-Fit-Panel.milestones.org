@@ -1,0 +1,403 @@
+#+TITLE: Workspace Cloud-Fit Monitor: Bundle, Disk and Memory Fit per Repository in the WebUI and TUI Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: CFM-M0 to CFM-M4 are done and CFM-P1's stories are built (2026-12-16, arch:cloud-fit-panel@agy-cloud-mgr). The operator reviews the design sections of the two specs and the stories (CFM-P1 manual step). Then CFM-M5 (passive integrations; waits on reprobuild-pm BLO-M1 for RunQuota attribution and on a reprobuild bundle metrics output), CFM-M6 (TUI PTY and WebUI e2e tests, the Rust install prompt for storage.dir) and CFM-M7 (ah cloud fit reads the same records; waits on CENV's plan).
+  :last_updated: 2026-12-16
+  :current_milestone: CFM-P1
+  :executive_summary: Cloud-fit monitor built: timeseries and storage host capabilities, the plugin (web panel, TUI band, inbox), its CLI and stories; verdicts match the real baseline on 1176 of 1176 pairs. Passive producers next.
+  :manager: @agy-cloud-mgr
+  :landing_branch: agents
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: (1) An operator sees, for every repository of the workspace, its last measured bundle sizes, build and test memory, clean and incremental disk, and whether it fits each cloud agent VM, on the WebUI Analytics screen and in the TUI. (2) The first measurement is taken on purpose with the extension's CLI; after that, normal builds, tests, bundle creations and CI runs keep the figures current, and the panel asks for a measurement only when one is missing or stale. (3) Repositories that outgrow a target tier, regress, or need a measurement surface as inbox items.
+  :related_specs: [[file:../specs/Workspace-Cloud-Fit-Monitor.md][Workspace-Cloud-Fit-Monitor.md]], [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md][Cloud-Coding-Agents-Summary.md]], [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]]
+  :executor: arch:cloud-fit-panel@agy-cloud-mgr
+  :END:
+
+  Operator direction (2026-12-15, 23:44 to 23:53 EET, relayed by
+  agy-cloud-mgr; ledger row R75), verbatim:
+
+  #+begin_quote
+  "I believe agent harbor has some precedents for custom pages in the WebUI
+  developed as extensions. You can try studying these extensibility mechanism
+  to design a page that lists all repos in the workspace and reports last
+  measurement of bundle sizes and memory requirements for build/test. WDYT?"
+
+  "I think the promotion monitor is a close fit. Is it currently defined as an
+  Analytics screen?"
+
+  "Yeah, that's the model. It's quite similar. Both focus on different
+  questions asked on a per-repo basis. Please plan this in a milestones file
+  and deliver it"
+
+  "I think the principle here is that the initial measurement is manually
+  triggered by the user or by CLI tooling related to the extension. Then, I
+  expect the data to be self-updating as the tooling is being used. As long as
+  the data never goes stale, there is no need for more manual measurements.
+  Does this makes sense?"
+  #+end_quote
+
+  Operator decision (2026-12-16, ZK, in this plan's planning session),
+  verbatim, answering where the plugin reads its measurements (the framework
+  had no filesystem capability and the specified =timeseries= capability was
+  not built): "I think you should build the timeseries abstraction.
+  Extensions can also be given a directory they can use to implement
+  arbitrary storage solutions". Recorded as PF-AREQ6 and PF-AREQ7 in
+  specs/Plugin-Framework.md and built in CFM-M1.
+
+  *Precedent.* The promotion monitor
+  (milestones/2026-11-04-Promotion-Monitor.milestones.org,
+  =js-libs/plugin-host/plugins/promotion-monitor/=) is the model the operator
+  chose: a Plugin Framework plugin with a full-row Analytics panel
+  (=span: "row"=, PF-AREQ1), a TUI band frame laid out for the reported box
+  (PF-AREQ3), options passed by the host (PF-AREQ2), =repositories.read=
+  for branch tips, and inbox items with stable ids. The cloud-fit monitor
+  copies its module split (pure state, renderers and inbox conditions;
+  =index.mjs= owns the I/O) and its testing layers.
+
+  *Data.* The first real data set is the workspace cloud-fit baseline of the
+  cloud-environment campaign's measurement track: 196 repositories, bundle
+  sizes for all of them, build and test probes for 40, in the format
+  =reprobuild-pm.cloud-fit-baseline.v1=. The plugin reads that format as
+  well as its own record format and custom-metrics lines (spec § Record
+  format). Committed fixtures are synthetic. The real file is only used in a
+  scratch smoke check, never committed here.
+
+  Executors: arch (this branch). The Rust work in CFM-M6 needs a host with
+  room for a workspace clippy run: arch's 10 GiB session scope is too small
+  for a cold one.
+
+  Cross-plan dependencies:
+  - CFM-M5 RunQuota integration: reprobuild-pm BLO-M1 (RunQuota rows
+    attributed to the repository and commit), owned by
+    nixos-ci-bare-001:build-link-opt-research@agy-cloud-mgr.
+  - CFM-M7: specs/Cloud-Environments.md CENV-AREQ5 and its fit section, on
+    origin/cloud-env-orchestration-wip (proposed), owned by
+    nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr.
+
+* Milestones
+
+** CFM-M0: Specify the cloud-fit monitor and record the request
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] Ledger row R75 in milestones/2026-11-05-Operator-Requests-Ledger.milestones.org quotes the operator's words of 2026-12-15 and of 2026-12-16 and names the spec, the areqs, this plan and the executor.
+    - [X] specs/Workspace-Cloud-Fit-Monitor.md: CFM-AREQ1 to CFM-AREQ3 from the operator's words; the record format (native, custom-metrics lines, the baseline format); the store; freshness; fit verdicts; regressions; panel, inbox items, options and CLI; security.
+    - [X] specs/Plugin-Framework.md: PF-AREQ6 (time series), PF-AREQ7 (plugin storage), the capability table rows, § Time series and § Plugin storage, and the data isolation line of the trust model.
+
+*** Manual steps required
+    - The operator reviews the design sections of both specs (the areqs restate approved decisions; the design under them is this plan's, and the amendments made while building are listed under each milestone's Implementation Details).
+
+*** Verification
+    - test_name: ah lint milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org
+      description: This plan passes the milestones linter.
+      status: passing 2026-12-16
+    - test_name: markdownlint-cli2 specs/Workspace-Cloud-Fit-Monitor.md specs/Plugin-Framework.md
+      description: The changed specs pass the repository's Markdown lint, prettier and cspell hooks.
+      status: passing 2026-12-16; the pre-commit hooks (cspell, Lint Markdown specs, markdownlint-cli2, prettier) passed on 49a63eae33
+
+*** Spec Changes
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Authoritative requirements; Design; Security
+      summary: New spec for the cloud-fit monitor plugin: what it shows per repository, how measurements enter (spool, three formats), how freshness and fit verdicts are decided, and the extension CLI.
+      commits: 49a63eae33
+      approval: approved 2026-12-15 by operator (relayed by agy-cloud-mgr)
+    - spec: specs/Plugin-Framework.md
+      sections: Authoritative requirements; Host Capabilities; Time series; Plugin storage; Trust and Security Model
+      summary: Adds PF-AREQ6 and PF-AREQ7: the timeseries capability is served by the JavaScript plugin host from a host-owned per (tenant, plugin) store with retention, and a new storage capability gives a plugin a private directory per tenant; the frozen Host->Core timeseries lines stay unused.
+      commits: 49a63eae33
+      approval: approved 2026-12-16 by ZK (relayed by agy-cloud-mgr)
+
+*** Implementation Details
+    - Why a spool in the plugin's storage directory rather than a CLI writing the series: the plugin stays the only writer and the only validator of its series, and the series file format stays the host's private business (PF-AREQ6). The spool layout under the state root is the contract an Extension's tools share with its plugin (spec § Plugin storage).
+    - Why the host serves timeseries itself instead of routing to the core: the frozen wire has =timeseries/append= and =timeseries/query= but no reply method, and no core handler exists; serving it in the host needs no protocol minor, no Rust change and no re-freeze, and keeps the store beside the plugin storage under one state root. Moving it into =ah-analytics= is recorded as a later step in the spec.
+
+*** Key Source Files
+    - specs/Workspace-Cloud-Fit-Monitor.md - the governing spec.
+    - specs/Plugin-Framework.md - PF-AREQ6, PF-AREQ7 and their design sections.
+
+** CFM-M1: The timeseries and storage capabilities in the plugin host
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFM-M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] =ctx.timeseries.append(series, points)= and =ctx.timeseries.query(series, opts)= in the worker, answered by the live host (=LiveServiceHost=) from a file-backed store keyed by (tenant, plugin, series): validation, label filter, =latestBy= / =perGroup=, =limit=, duplicate collapse, retention and atomic compaction (spec § Time series).
+    - [X] =ctx.storage.dir()= answered with =<state root>/tenants/<tenant>/plugins/<plugin>/storage/=, created 0700, segments percent-encoded (spec § Plugin storage).
+    - [X] Grants: =storage: ["dir"]= parsed into =CapabilityGrants.storageDir=, =timeseries= and =storage.dir= brokered like =sessions.read= (shared tier refused, not declared refused), =storage.dir= in the host's install prompt.
+    - [X] =serve.ts= resolves the state root (=AH_PLUGIN_HOST_STATE_DIR=, XDG, home); a host with none answers =unavailable=.
+
+*** Verification
+    - test_name: timeseries capability append, query, isolation and retention
+      file: js-libs/plugin-host/tests/timeseries-capability.test.ts
+      description: A real worker appends and queries its series; points survive a new store over the same root (a host restart); latestBy/perGroup, label filter, range and limit answer as specified; tenant B and another plugin read none of tenant A's points; an undeclared plugin is refused not-granted and a shared-tier worker shared-tier; malformed points are refused invalid and store nothing; retention drops the oldest beyond the cap and points past the age limit.
+      vacuity_guard: Asserts the appended points come back with their exact values and labels before asserting what other tenants and plugins do not see.
+      negative_control: A plugin without the declaration and a second tenant of the same plugin each read an empty or refused answer while tenant A's read is non-empty.
+      falsifying_mutation: Dropping the tenant from the store key makes tenant B read tenant A's points and the isolation case fails; skipping the grant check makes the undeclared plugin's append succeed.
+      status: passing 2026-12-16; 11 of 11 (with the batch host's unavailable answer); both mutations applied and seen red, then reverted
+    - test_name: plugin storage directory per tenant and plugin
+      file: js-libs/plugin-host/tests/plugin-storage.test.ts
+      description: A granted worker gets an existing 0700 directory under the state root, the same across calls and host restarts, different per tenant; an undeclared plugin is refused not-granted; a host without a state root answers unavailable; hostile tenant and plugin ids cannot escape the root.
+      vacuity_guard: Writes a file through the returned path and reads it back from the expected location on disk.
+      negative_control: Two tenants' directories differ and neither contains the other's file.
+      falsifying_mutation: Leaving '.' unencoded lets a plugin id of '..' resolve outside the root and the escape case fails.
+      status: passing 2026-12-16; 4 of 4; the mutation applied and seen red, then reverted
+    - test_name: yarn workspace @agent-harbor/plugin-host run test
+      description: The plugin-host package's tests and typecheck pass with the new capabilities.
+      status: passing 2026-12-16; 33 files, 285 tests, 0 failed; tsc --noEmit clean
+
+*** Implementation Details
+    - Commit 42c4ec394d. The worker's =ctx.timeseries= and =ctx.storage= post =timeseriesAppend= / =timeseriesQuery= / =storageDir= to the host and await one =storeResult=. =LiveServiceHost.answerStore= authorizes the capability for the worker's own context (shared tier and undeclared plugins are refused before anything is read), validates the arguments, and keys the store by the worker's tenant and plugin id, never by anything the plugin sends.
+    - The store (=timeseries-store.ts=) is one JSON Lines file per series under =<state root>/tenants/<tenant>/plugins/<plugin>/timeseries/=: appends serialised per file, a torn last line skipped on read, compaction to the newest =maxPoints= younger than =maxAgeMs= written beside the file and renamed over it.
+    - Found while building (spec amended in 49a63eae33): the in-process batch host (=host.ts=) and live session host (=live-host.ts=) never answered the new requests, so a plugin awaiting =ctx.storage.dir()= during activation hung =PluginHost.load()= (the panel-span test timed out once the cloud-fit monitor joined the reference plugins). Both now answer =unavailable= at once; specs/Plugin-Framework.md § Time series, "Refusals", says so.
+    - Deviation, recorded for CFM-M6: the Rust install planner (=ah_plugin_protocol::marketplace::requested_capabilities=) does not list =storage.dir= yet. The host grants from the manifest, so the capability works; only the Rust prompt is short. Not done here because any Rust change makes the pre-push gate lint the whole workspace, which arch's 10 GiB session scope cannot hold from a cold target directory.
+
+*** Key Source Files
+    - js-libs/plugin-host/src/timeseries-store.ts - the host-owned store, validation and retention.
+    - js-libs/plugin-host/src/plugin-storage.ts - the state root, the path-segment encoding and the per-(tenant, plugin) directories.
+    - js-libs/plugin-host/src/live-services.ts - =answerStore=, the broker's handling of both capabilities.
+    - js-libs/plugin-host/src/worker.mjs - =ctx.timeseries= and =ctx.storage=.
+    - js-libs/plugin-host/src/capabilities.ts, js-libs/plugin-host/src/marketplace.ts - the =storage.dir= grant and prompt.
+    - js-libs/plugin-host/src/host.ts, js-libs/plugin-host/src/live-host.ts - the =unavailable= answers of the in-process hosts.
+    - js-libs/plugin-host/src/serve.ts - resolves the state root and the retention for the live host.
+
+** CFM-M2: Measurement model: records, importers, freshness and fit
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFM-M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] =records.mjs=: parse and validate the three spool formats into measurement records with bounded strings and figures; reasons for every rejected line.
+    - [X] =fit.mjs=: disk need, memory need, lower bound, verdict per tier (=does-not-fit=, =fits-with-tuning=, =fits=, =incomplete=, =unmeasured=) and bottleneck, exactly as spec § Fit verdicts.
+    - [X] =freshness.mjs=: current figures from the newest point per figure, oldest contributing record, =fresh= / =stale= / =unmeasured= by commits behind, age and environment digest, age-only fallback.
+    - [X] Regressions against the newest point at an earlier commit.
+
+*** Verification
+    - test_name: cloud-fit records, importers, freshness and fit
+      file: js-libs/plugin-host/tests/cloud-fit-model.test.ts
+      description: Synthetic fixtures in all three formats parse into the expected records; malformed lines are rejected with reasons; every verdict is produced at its boundary (exactly at capacity, inside the headroom, one byte over); the lower bound alone decides does-not-fit; freshness turns stale on each of commits, age and digest; regressions compare against an earlier commit only.
+      vacuity_guard: Each verdict and freshness value appears at least once across the fixture rows.
+      negative_control: A record equal to capacity minus the headroom stays fits, and a re-measure at the same commit raises no regression.
+      falsifying_mutation: Counting swap as RAM turns the 8 GiB + 8 GiB tier case into a fit and fails; comparing against the newest point instead of the oldest contributing one leaves the stale-figure row fresh.
+      status: passing 2026-12-16; 9 of 9; both mutations applied and seen red (the swap one in the boundary test, the min-instead-of-max one in the freshness test), then reverted
+    - test_name: the real baseline's verdicts (scratch smoke check, not committed)
+      description: The workspace cloud-fit baseline (196 repositories, the 2026-12-15 Edition 2) imported with ah-cloud-fit import-baseline into a scratch state root, its records read back through the store and judged at headroom 0 (the baseline's own rule) on the six default tiers, against the baseline's own fit columns.
+      status: passing 2026-12-16; 1176 of 1176 repository-tier pairs agree (212 fits, 81 does-not-fit, 883 incomplete, where the baseline says disk-ok/build-unmeasured or build-FAILED)
+
+*** Implementation Details
+    - Commit 0af6e751e2. =records.mjs= reads the three formats into one record shape with a flat figure map (=<group>.<name>= -> bytes); =store.mjs= turns a record into one point per figure series plus a =cfm.measurement= metadata point, and the query answers back into one view per repository (newest point per figure, up to 10 for regressions); =freshness.mjs= and =fit.mjs= are pure.
+    - Spec amendments while building (in 49a63eae33, before the first commit): five verdicts, not four (=incomplete= says honestly that what is measured fits but a need is not measured, which the baseline reports as disk-ok/build-unmeasured); =fits-with-tuning= is defined by the headroom option (default 10 %, the gate's headroom in specs/Cloud-Environments.md); repository keys are =<scope>:<repo>= so the same name in two workspaces stays two rows (the baseline has four such names).
+    - The verdict rule reproduces the baseline's own fit rule exactly at headroom 0 (the smoke check above), which is the first evidence for CFM-M7's single source of truth.
+    - The pure modules use =TextEncoder=, not =Buffer=, so the WebUI stories run them in a browser.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/records.mjs - the formats and their validation.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/store.mjs - records as series points, and back into views.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/freshness.mjs - freshness and regressions.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/fit.mjs - the tiers and the verdict rule.
+
+** CFM-M3: The plugin: spool ingestion, panel, TUI band and inbox items
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFM-M1 CFM-M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [X] =ah-plugin.json= (=surfaces: ["web", "tui"]=, panel =cloud-fit= with =span: "row"=, inbox =cloud-fit-needs=, the options of spec § Options, capabilities =timeseries=, =storage: ["dir"]=, =repositories: ["read"]=).
+    - [X] =index.mjs=: ingest the spool (watch plus poll) into the series, move files to =processed/= or =rejected/=, query the current figures, read tips through =repositories.read=, build the state, push web and TUI frames, sync inbox items; options applied without a restart.
+    - [X] =render-web.mjs= (scoped CSS from WebUI tokens only, sticky header, pinned repository column, filters, sort, search, expand) and =render-tui.mjs= (box-sized, control characters stripped).
+    - [X] =inbox-items.mjs=: over-target, regressed, needs-measurement with stable ids and retraction.
+
+*** Verification
+    - test_name: cloud-fit panel state, web and TUI rendering, inbox items
+      file: js-libs/plugin-host/tests/cloud-fit-render.test.ts
+      description: The pure renderers over synthetic states: every repository once, escaped names, only https links, sort and filter and search reduce as specified, expand shows provenance and the CLI command, TUI lines never exceed the box and carry no injected escape, narrow box shows counts only; inbox items raised and retracted by stable ids.
+      vacuity_guard: Asserts the rendered rows equal the state's visible rows by name and order, non-empty.
+      negative_control: A fresh fitting repository raises no inbox item; a name with an escape sequence renders without it.
+      falsifying_mutation: Removing the escape of the repository name lets the injected <script> through and the escaping case fails.
+      status: passing 2026-12-16; 11 of 11 (with the 400-repository frame-size case); the mutation applied and seen red, then reverted
+    - test_name: cloud-fit monitor in the live host
+      file: js-libs/plugin-host/tests/cloud-fit-live.test.ts
+      description: The real serve.ts with the plugin enabled for a tenant and a temporary state root: a spool file written by the CLI's writer appears in the next web frame (span row) and TUI frame; the record is in the series after a host restart; a repositories/compare answer that puts the commit 60 commits behind turns the row stale and raises needs-measurement; an options update (target-tiers) raises an over-target item without a restart.
+      vacuity_guard: Waits for a frame that names the spooled repository; asserts the spool file moved to processed/.
+      negative_control: A rejected line lands in rejected/ with its reason and adds no row.
+      falsifying_mutation: Not re-reading the spool on the directory watch leaves the frame without the new row until the 1 h refresh and the test times out.
+      status: passing 2026-12-16; 2 of 2, three consecutive runs; the mutation applied and seen to time out at 60 s, then reverted
+
+*** Implementation Details
+    - Commit 0af6e751e2. =index.mjs= refreshes in four steps: ingest the spool (=spool.mjs=) into the series, query every figure series with =latestBy: [repo, scope]=, read each repository's tip (=repositories.query= for the default branch when the record names none, then one =repositories.compare= with the contributing commits as heads), build the rows and push both frames and the inbox changes. A =fs.watch= on =incoming/= (debounced 300 ms) refreshes at once; the =refresh-interval= poll is the fallback.
+    - Found with the real baseline (spec amended in 49a63eae33, § Panel, "Size"): 196 rows made a 392 KB web frame, past the live session host's 256 KiB frame budget, and the frame is re-sent on every search keystroke. The table now draws 100 rows per page (=more:all= adds 100) and the per-tier dots carry one title for the group; 196 real rows render 167 KB, and a test keeps a 400-repository workspace with an expanded row under the budget.
+    - Viewer state (tier, filters, search, sort, expanded row, page) lives in the worker and survives refreshes and option changes; options apply without a restart.
+
+*** Spec Changes
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Status; Implementation; Key Integration Tests
+      summary: Marks CFM-M1 to CFM-M4 implemented and lists the entry points and tests as built; no behaviour changes.
+      commits: 0b449878f1
+      approval: editorial
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/ah-plugin.json - the manifest: panel, inbox contribution, options, capabilities.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/index.mjs - the worker: ingest, query, tips, frames, inbox, watch and poll.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/spool.mjs - the spool layout, atomic writes and ingestion, shared with the CLI.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/settings.mjs - options into settings, and the poller.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/panel-state.mjs - rows, filters, sort, search, paging and the event reducer.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/render-web.mjs - the web frame.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/render-tui.mjs - the TUI frame.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/inbox-items.mjs - the three inbox conditions.
+    - js-libs/plugin-host/tests/cloud-fit-states.ts - synthetic states built through the plugin's pipeline, shared by the render tests.
+
+** CFM-M4: The extension CLI
+   :PROPERTIES:
+   :status: completed
+   :depends_on: CFM-M2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [X] =cli.mjs= (=ah-cloud-fit=): =path=, =record= (with =--checkout= reading Git), =measure= (user systemd scope with a memory cap, sampled cgroup =anon=, disk growth), =import-baseline=, =ingest-metrics=, =harvest-runquota=; atomic spool writes; state root resolved as the host does.
+
+*** Verification
+    - test_name: cloud-fit CLI writes spool records the plugin accepts
+      file: js-libs/plugin-host/tests/cloud-fit-cli.test.ts
+      description: Each subcommand writes into a temporary state root's spool a file that records.mjs accepts with the expected figures; record --checkout reads repo, https url (credentials removed), commit and branch from a real temporary Git repository; harvest-runquota takes the newest clean commit's maximum peak RSS and writes nothing for exit status 3 data; measure records memory and disk of a real child process where a user systemd exists.
+      vacuity_guard: Parses every spooled file back and asserts a non-empty record list.
+      negative_control: A local-path origin gives no URL and an https origin loses its credentials; a record with no figure is refused before anything is written; RunQuota exit 3 writes nothing and exit 4 fails.
+      falsifying_mutation: Writing the spool file in place instead of tmp-then-rename lets the watcher read a partial file (the partial-read case fails).
+      allowed_mocks: harvest-runquota reads synthetic NDJSON rows through --from, since a test cannot create history in the host's RunQuota store; its own runquota invocation is checked with a recorded process runner (exit 3 and exit 4). The no-systemd refusal uses a runner that fails systemd-run; the measure cases themselves use the host's real user systemd.
+      status: passing 2026-12-16; 12 of 12, including measure in a real 2 GiB scope (200 MiB test peak, 5 MB disk growth) and a test OOM-killed under a 256 MiB cap recorded as testsRan false
+
+*** Implementation Details
+    - Commit 0af6e751e2. =cli.mjs= is a library (=main(argv, io)= returns the exit code and never exits) and a script. It validates every record with the worker's own =validateRecord= before writing, and writes each file as =.<name>.tmp= renamed into =incoming/=.
+    - Spec amendments while building (in 49a63eae33): =measure= samples the scope's =memory.stat= =anon= every 0.5 s (the quantity the workspace baseline reports) instead of reading =memory.peak=, which counts page cache; it has no =--bundle-dir= (a bundle's part layout is not specified anywhere, so bundle sizes come from =record --figure= or a passive bundle producer); an SSH origin is rewritten to its https form; =import-baseline= writes native records rather than copying the document with a URL sidecar.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/cli.mjs - =ah-cloud-fit=.
+
+** CFM-P1: StoryBook stories for the operator's review
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: CFM-M3
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] Stories under =webui/app/src/stories/cloud-fit-monitor/=: the web panel in the production =LivePluginPanels= with =span: "row"= (synthetic workspace, filtered by tier, sorted, expanded row, empty, every repository stale), the TUI band at 118 x 6 and 58 x 6, and the inbox cards; both themes by the toolbar.
+    - [X] A stories test that renders each story and compares its DOM with the plugin's own renderers' output.
+    - [X] Operator feedback 2026-12-16 12:57: the selected tier's hardware (vCPU, RAM with swap, usable disk, note) printed directly below the tier selector, and in the TUI band when space permits.
+    - [X] Operator feedback 2026-12-16: the default order lists fits before incomplete (does-not-fit, fits-with-tuning, fits, incomplete, unmeasured), so the first page shows every fitting repository.
+
+*** Verification
+    - test_name: cloud-fit stories render the plugin's own output
+      file: webui/app/src/stories/cloud-fit-monitor/cloud-fit-monitor-stories.test.tsx
+      description: Every story's box holds exactly renderWeb(state), the TUI terminal receives exactly renderTui(state, box), the inbox cards carry inboxItems(state)'s titles, and the row panel spans the grid.
+      vacuity_guard: Each story's compared HTML is non-empty and names at least one repository.
+      negative_control: The one-cell story carries no span.
+      falsifying_mutation: A story that renders its own table differs from renderWeb and fails.
+      allowed_mocks: xterm.js is replaced by a recorder of what the story writes, since jsdom has no canvas (as the promotion monitor's stories test does).
+      status: passing 2026-12-16; 19 of 19 (10 web panels, 5 TUI bands, 2 inbox stories, the click round-trip); webui type-check passed in the pre-commit hook
+
+    - test_name: tier hardware
+      file: js-libs/plugin-host/tests/cloud-fit-render.test.ts
+      description: The web frame's element right after the tier selector is the selected tier's hardware line; Antigravity Ultra reads "2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay", Codex Plus "2 vCPU · 8 GiB RAM, no swap · 8 GiB disk"; the line follows tier:<id> actions and equals each tab's tooltip; a custom tier without swap or note omits both; no line before any repository is listed. The TUI case checks the third line at 118 x 6, the note dropped and the line cut in narrow boxes, no line when the box has no room, and the line following a tier switch.
+      vacuity_guard: Asserts the exact text of the line for three tiers, and its position as the selector's next sibling.
+      negative_control: An empty workspace draws no line; a 118 x 4 box and a 40 x 2 box draw none.
+      falsifying_mutation: Dropping the line from the web frame, printing swap only above 99 GiB, and never placing the TUI line each turned 2 cases red; reverted after each.
+      status: passing 2026-12-16; cloud-fit-render 16 of 16, the plugin-host suite 290 of 290, the stories 19 of 19 (the click round-trip now also checks the hardware line)
+
+    - test_name: the first page shows every fitting repository even when more than a page is incomplete
+      file: js-libs/plugin-host/tests/cloud-fit-render.test.ts
+      description: 150 incomplete rows plus the synthetic workspace; the rendered first page (PAGE_ROWS rows) holds both fitting repositories, and the verdict tabs read all, does-not-fit, fits, incomplete, unmeasured. The default-order case and the stories test's Workspace story check fits ahead of incomplete.
+      vacuity_guard: Asserts the page has exactly PAGE_ROWS rows and that the fitting set is the two expected repositories.
+      negative_control: The does-not-fit repository stays first.
+      falsifying_mutation: Restoring the old order (incomplete before fits) turned 3 cases red; reverted.
+      status: passing 2026-12-16; cloud-fit-render 17 of 17, the plugin-host suite 291 of 291, the stories 19 of 19
+
+*** Manual steps required
+    - The operator looks at the stories in both themes and gives feedback.
+
+*** Implementation Details
+    - Commit 0af6e751e2. Stories under =Cloud Fit Monitor/=: Web panel (10), TUI band (5), Inbox items (2). Every state is built by the plugin's own modules from the synthetic fixture files (=fixtures.ts=); the transports (=transport.ts=) push the plugin's own frames and answer events with its own reducer.
+    - The promotion monitor's stories test could not run in this checkout (its in-context stories need WebUI recordings that =scripts/record-webui-fixtures.sh= makes with a Rust build); nothing it covers changed.
+
+    - Commit 0db9a1984e: the tier hardware line. One formatter (=fit.mjs= =tierSpecs=) serves the web line, the tab tooltips and the TUI line; it adds about 200 bytes to a frame. The live-host test's TUI frame now has five lines (title, counts, hardware, two repositories).
+    - Commit e825fee1c9 regenerated =webui/l10n/templates/calls.pot=: it was stale on agents (CallPanel.tsx line references), which made the l10n hook refuse every WebUI commit.
+
+*** Spec Changes
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Panel (Tier hardware; Web; TUI)
+      summary: The panel prints the selected tier's hardware directly below the tier selector, and the TUI band prints it under the verdict counts when space permits.
+      commits: 0db9a1984e
+      approval: pending
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Panel (Order)
+      summary: The default verdict order is does-not-fit, fits-with-tuning, fits, incomplete, unmeasured, so fitting repositories are not pushed past the first page by incomplete ones; the tabs, counts and summary bar follow it.
+      commits: 9ef0df25fc
+      approval: pending
+
+*** Key Source Files
+    - webui/app/src/stories/cloud-fit-monitor/fixtures.ts - the synthetic states.
+    - webui/app/src/stories/cloud-fit-monitor/transport.ts - the stand-in host for the panel and the inbox.
+    - webui/app/src/stories/cloud-fit-monitor/CloudFitTuiBand.tsx - the TUI band component.
+
+** CFM-M5: Passive updates from normal tool use
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFM-M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] RunQuota: after a build or test in a checkout, its keys are harvested into the spool (=passive-runquota=). Needs reprobuild-pm BLO-M1 (rows attributed to repository and commit).
+    - [ ] Reprobuild: =repro bundle create= reports its part sizes as custom-metrics lines (=passive-bundle=); an upstream reprobuild change, specified in reprobuild-pm.
+    - [ ] CI: a documented step runs =ah-cloud-fit ingest-metrics .ah/metrics=.
+
+*** Verification
+    - test_name: a passive update keeps a manually measured repository fresh
+      description: A repository measured with ah-cloud-fit measure, then built 60 commits later with the passive hook installed, stays fresh with its memory figure from passive-runquota at the new commit, and the panel asks for nothing.
+      status: pending
+
+** CFM-M6: TUI PTY, WebUI end-to-end, and the Rust install prompt
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFM-M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =crates/ah-tui/tests/tui_dashboard_pty_cloud_fit_monitor.rs= after the promotion monitor's PTY test.
+    - [ ] =webui/e2e-tests/tests/plugin-cloud-fit-monitor.spec.ts= after the promotion monitor's.
+    - [ ] =ah_plugin_protocol::marketplace::requested_capabilities= lists =storage.dir= (parity with the host's planner), with its test.
+
+*** Verification
+    - test_name: cloud-fit monitor in the TUI Analytics band
+      file: crates/ah-tui/tests/tui_dashboard_pty_cloud_fit_monitor.rs
+      description: The real TUI shows the plugin's frame in the band for the reported box.
+      status: pending
+
+** CFM-M7: One fit source of truth with ah cloud fit
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CFM-M2
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] The =ah cloud fit= gate (CENV-AREQ5) reads the same records and applies =fit.mjs='s rule (or a Rust port tested against the same fixtures), agreed with the cloud-environment track before its fit milestone.
+
+*** Verification
+    - test_name: ah cloud fit and the panel agree on the fixture set
+      description: For every fixture record and tier, the gate's verdict equals the panel's.
+      status: pending
