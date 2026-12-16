@@ -1944,6 +1944,93 @@ async fn test_start_up_samples_once() {
     assert_eq!(source.published(), 1, "one sample at start-up");
 }
 
+/// FBAL-M4 (Balance-Model.md, Balance history; the verifier's F2): the
+/// aggregator records the history of what it publishes. After the start-up
+/// sample, one sample per pool is stored for the organization, read back
+/// from the history store the route reads. The history is written after the
+/// publish, so the read waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_the_aggregator_records_the_history_of_its_samples() {
+    let config = server_config(DeploymentMode::SingleUser);
+    let mut state = state_for(&config).await;
+    let source = FleetBalanceSource::computed(FleetBalanceSettings {
+        config: config_with_interval(chrono::Duration::hours(1)),
+        ..FleetBalanceSettings::default()
+    });
+    state.fleet_balance = Some(source.clone());
+    let db = state.db.clone();
+    let _server = TestServer::start(config, state).await;
+    wait_published(&source, 1).await;
+    let snapshot = source.current(ORG).expect("the start-up snapshot");
+    wait_history_stored(&db, &snapshot).await;
+}
+
+/// FBAL-M4 (Balance-Model.md, Interfaces, Metrics; the verifier's N7): the
+/// aggregator of a single-user server writes what it publishes into the
+/// balance gauges of the hub registry, the body `--metrics-listen` serves.
+/// The gauges are written before the history sample, so once the sample is
+/// stored the gauges hold the start-up snapshot. The registry is
+/// process-global; nextest runs this test in its own process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_the_aggregator_exports_the_balance_gauges() {
+    let config = server_config(DeploymentMode::SingleUser);
+    let mut state = state_for(&config).await;
+    let source = FleetBalanceSource::computed(FleetBalanceSettings {
+        config: config_with_interval(chrono::Duration::hours(1)),
+        ..FleetBalanceSettings::default()
+    });
+    state.fleet_balance = Some(source.clone());
+    let db = state.db.clone();
+    let _server = TestServer::start(config, state).await;
+    wait_published(&source, 1).await;
+    let snapshot = source.current(ORG).expect("the start-up snapshot");
+    wait_history_stored(&db, &snapshot).await;
+    let rendered = ah_hub_metrics::hub().render();
+    for pool in &snapshot.pools {
+        let compute = format!(
+            r#"ah_fleet_balance_sessions{{pool="{}",resource="compute"}} "#,
+            pool.pool
+        );
+        let waiting = format!(
+            r#"ah_fleet_balance_waiting_on_operator{{pool="{}"}} "#,
+            pool.pool
+        );
+        for prefix in [compute, waiting] {
+            assert!(
+                rendered.lines().any(|line| line.starts_with(&prefix)),
+                "{prefix}in {rendered}"
+            );
+        }
+    }
+}
+
+/// Waits until the history holds one sample per pool of `snapshot`, which
+/// the aggregator writes after publishing it.
+async fn wait_history_stored(db: &ah_local_db::Database, snapshot: &FleetBalanceSnapshot) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let mut tx = db.begin_tenant_tx(ORG).await.expect("tenant tx");
+        let mut stored = 0;
+        for pool in &snapshot.pools {
+            stored +=
+                ah_local_db::FleetBalanceHistory::samples(tx.as_mut(), ORG, &pool.pool, "", "~")
+                    .await
+                    .expect("read samples")
+                    .len();
+        }
+        drop(tx);
+        if stored == snapshot.pools.len() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the aggregator stored {stored} samples for {} pools",
+            snapshot.pools.len()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The operator signals of [`ScriptedOperator`], except that the first call
 /// panics: a provider with a bug. A test double of the operator seam (the
 /// header), here to make a provider fail in the one way no reading reports.

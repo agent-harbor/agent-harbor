@@ -17,7 +17,7 @@ manager =sac-mgr= = =m4:claude:a852a4f9=):
 | nixos-ci-bare-003 | SAC-M0 SAC-M4 SAC-M6         | per-agent spec corrections first (no code dependency), then subagents and permissions                                                                                                         |
 | xps-nixos         | SAC-M5 SAC-M12               | hooks and the =ah agent-hook run= shim; waits for SAC-M2                                                                                                                                      |
 | arch              | SAC-M7 SAC-M11 SAC-M8        | session settings, then the real-agent end-to-end matrix (arch has the most agents installed)                                                                                                  |
-| m4                | SAC-M9                       | macOS-only legs (Cursor and Antigravity GUI launchers); launched by the manager when SAC-M8 is completed                                                                                      |
+| m3                | SAC-M9                       | macOS-only legs (Cursor and Antigravity GUI launchers); launched by the manager when SAC-M8 is completed; moved from m4 to m3 on 2026-12-15 because m4 had 20 GB free                         |
 | eli-pc            | SAC-M13                      | Windows leg; the manager starts this driver by hand in eli-pc's psmux session when SAC-M8 and SAC-M12 are completed                                                                           |
 | nixos-ci-bare-001 | SAC-M14                      | world data in ah-lib, model tiers from it; fresh driver (operator, 2026-12-08)                                                                                                                |
 | xps-nixos         | SAC-M16                      | AGENTS.md normalized across launcher agents (SAC-AREQ6)                                                                                                                                       |
@@ -1395,14 +1395,14 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M9: macOS legs
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M8
 :requires: os.macos
 :END:
 
 *** Deliverables
 - [ ] The Cursor and Antigravity GUI launchers get commands and rules by
-  delivery rule 3 only, verified on m4; anything else they cannot host is
+  delivery rule 3 only, verified on m3; anything else they cannot host is
   reported.
 
 *** Verification

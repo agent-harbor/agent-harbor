@@ -73,7 +73,7 @@ export function DataSourceAuditPageView(props: { vm: DataSourceAuditPageVM }): J
                   <For each={data().records.map(auditRow)}>
                     {row => (
                       <tr class="border-t border-bdr" data-testid="data-source-audit-record">
-                        <td class="py-1 pe-2 font-mono" dir="ltr">
+                        <td class="whitespace-nowrap py-1 pe-2 font-mono" dir="ltr">
                           {row.time}
                         </td>
                         <td class="py-1 pe-2" dir="ltr">

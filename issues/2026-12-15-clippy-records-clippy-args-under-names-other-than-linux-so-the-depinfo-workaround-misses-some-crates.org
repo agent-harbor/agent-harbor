@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (fixed on macOS 2026-12-16, see Resolution; verification on Linux pending)
   :recorded: 2026-12-15
   :observed_in: agent-harbor =agents= at c33e57bc0f and its parents (the pre-commit =clippy= hook's own command); toolchain rustc and clippy 1.94.1 (e408947bf 2026-03-25), /nix/store/3zgasv06biscyblgcxsgclgb3ckmj09l-rust-minimal-1.94.1; high-mem-server
   :area: the pre-commit =clippy= hook and the pre-push =clippy-workspace= gate (=scripts/hooks/clippy-lint-args.sh=, =scripts/hooks/check-clippy-depinfo-workaround.sh=)
@@ -100,3 +100,98 @@
     (every =# env-dep:= line carrying the clippy argument value) instead of
     only a two-crate probe, and to run when a hook run is slow rather than
     only when the toolchain pin changes.
+
+* Resolution (2026-12-16, on m3, macOS 26.5.1)
+
+  Fixed and verified on macOS. The Linux names (=linux=, =64=, =32=, =16=,
+  =gnu=, =neovim=) are covered by the same mechanism but not verified on a
+  Linux host; that part stays open.
+
+  - *Cause, confirmed against the clippy source of 1.94.1*
+    (=src/tools/clippy= in rust-lang/rust tag =1.94.1=). Under =--no-deps=,
+    =clippy-driver= compiles a crate that is not the primary package with
+    =RustcCallbacks= (=src/driver.rs=), whose =psess_created= still calls
+    =track_clippy_args=, inserting =(sym::CLIPPY_ARGS, value)= into
+    =env_depinfo=. =sym::CLIPPY_ARGS= is
+    =Symbol::new(PREDEFINED_SYMBOLS_COUNT + 5)= (=clippy_utils/src/sym.rs=,
+    the sixth entry of =generate!=). Only =ClippyCallbacks= sets
+    =config.extra_symbols = sym::EXTRA_SYMBOLS=, so in a =RustcCallbacks=
+    session index =PREDEFINED_SYMBOLS_COUNT + 5= is not =CLIPPY_ARGS=: the
+    interner (=Interner::prefill= and =intern_inner= in
+    =rustc_span/src/symbol.rs=) appends each new string after rustc's own
+    symbols, so it is the sixth string that session interned. That is a target
+    cfg value (=linux=, =macos=, =64=, =little=, ...) or one of the crate's
+    =--cfg feature=...= values, and which one depends on the target and on how
+    many features the crate has. None of the names is a symbol rustc
+    predefines. The =CLIPPY_CONF_DIR= line is missing because only
+    =ClippyCallbacks= records it.
+  - *Reproduced on macOS*: a workspace with =top= depending on path crates
+    =dep2= (no features) and =dep= (two features enabled), clippy 0.1.94
+    (e408947bfd 2026-03-25) from the dev shell,
+    =cargo clippy -p top --no-deps -- -D warnings=: =dep2='s dep-info
+    records =# env-dep:macos=…=, =dep='s =# env-dep:64=…=. With only =macos=
+    set, the next run re-checked =dep= and =top=; with =macos= and =64= set,
+    nothing. The same holds for a build script's dep-info
+    (=debug/build/<pkg>-<hash>/build_script_build-<hash>.d=). The dev target
+    directory of this checkout (9,190 dep-info files) recorded the hook's
+    value under =macos= (319 files), =128= (50), =64= (10), =32= (8),
+    =neovim=, =little=, =sandbox-net=, =screen= (2 each) and =copilot-cli= (1).
+    This is also why the =clippy= hook's =verify-clippy-depinfo-workaround=
+    self-test failed on macOS since 2026-12-04: the probe's non-primary crate
+    recorded =macos=, not =linux=.
+  - *Fix*: the hook no longer sets one fixed name. =scripts/hooks/clippy-lint-args.sh=
+    gains =clippy_depinfo_workaround_env=, which reads every
+    =# env-dep:<name>=<value>= line carrying the hook's value from the dep-info
+    in the target directory (=<profile>/deps/*.d= and
+    =<profile>/build/*/*.d=, for the host and any target triple) and returns
+    one =<name>=<value>= per distinct name; the =clippy-entry= in
+    =.pre-commit-config.yaml= calls it with cargo's target directory and runs
+    =env "${CLIPPY_DEPINFO_WORKAROUND_ENV[@]}" cargo clippy …=. A crate
+    checked for the first time is checked anyway; from the next run on its
+    name is set. =clippy_depinfo_workaround_may_set= refuses names that could
+    change the build rather than the fingerprint (anything not lower-case
+    letters, digits, =_=, =-= and =.=, the =*proxy= variables, and any name
+    the environment already sets), and =clippy_depinfo_workaround_env= also
+    refuses a name some crate in the target directory reads (its dep-info
+    records the name unset or with a value that is no clippy argument
+    encoding, i.e. =env!= or =option_env!=) or a build script there declares
+    with =rerun-if-env-changed= (added in review, 2026-12-16); the entry
+    prints refused names, whose crates keep being re-checked. Reading the 9,190 files takes about 1.5 s.
+    Changing the entry text invalidates the pre-push gate's cached passes
+    once.
+  - *Detector*: =scripts/hooks/check-clippy-depinfo-workaround.sh= derives the
+    variables from the probe's target directory before each of its two runs,
+    as the hook does, and its probe has a second non-primary crate with two
+    features, so the two record different names (=macos= and =64= here) and
+    a single fixed name cannot pass. Its OK line names the variables set.
+  - *Effect on a real scope* (m3, =CARGO_TARGET_DIR=~/.cache/ah/cargo-target/sac-m9=,
+    =cargo clippy --locked -p ah-config-types -p ah-proc-contain --tests
+    --all-targets --no-deps -- -D warnings=, =CARGO_INCREMENTAL=0=, one
+    heavy-slot step each):
+    | run | variables set                     | re-checked | seconds |
+    |-----+-----------------------------------+------------+---------|
+    |   1 | derived (9 names)                 |         98 |      43 |
+    |   2 | derived                           |          0 |       1 |
+    |   3 | =linux= only (the old workaround) |          9 |      25 |
+    |   4 | =linux= only                      |          9 |      39 |
+    |   5 | derived                           |          0 |       1 |
+    Runs 3 and 4 each re-checked =ah-process-output=, =ah-automation-pacing=,
+    =agentharborfs-proto=, =agentharborfs-core=, =ah-sandbox=,
+    =ah-proc-contain= and =ah-config-types=, and rebuilt the build scripts of
+    =ah-domain-types= and =config-core= (=Compiling= lines).
+  - *Tests*: =scripts/test_check_clippy_depinfo_workaround.py=
+    (=just test-clippy-depinfo-workaround=): =WorkaroundNamesTests= (names
+    read from crates' and build scripts' dep-info and from a target-triple
+    directory, each once, other values and deeper files ignored, refused
+    names, names a crate or build script reads, the given value), =HookEntryTests= (the entry, run with stub
+    tools, passes the derived names to its =cargo clippy= only and reports a
+    refused one), the classification of a single dep-info under several names,
+    and the toolchain test, which now also requires the probe to record at
+    least two names.
+  - *Left open*: verifying on Linux that the derived names cover the crates
+    of the 2026-12-15 observation (=ah-config-types= and =ah-cli= scope on
+    high-mem-server) and that the probe's two crates record two different
+    names there; the toolchain test asserts the latter and fails if they
+    coincide. The issue's other suggestions (reading the real target
+    directory in the detector, running it when a hook run is slow) are not
+    done: the hook itself now reads the real target directory.
