@@ -1,0 +1,136 @@
+#+TITLE: =ah antigravity= writes project files and MCP servers into the user's real =~/.gemini=, where every later session of the application reads them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor origin/agents 43050df963 and sac b7ffb88ea1 (SAC-M9, same code in both; code reading), with the locations confirmed on Antigravity.app 2.41.1 (m3, macOS 26.5.1)
+  :area: crates/ah-agents/src/antigravity_gui.rs (=AntigravityGuiAgent::prepare_launch=, =DiscoveryModule::resolve_project=); crates/ah-agents/src/lib.rs (=antigravity_gui=, =agent_by_name= "antigravity"); crates/ah-agents/src/mcp_config.rs (=merge_and_write_mcp_config=)
+  :spec: specs/Shared-Agent-Configuration/README.md § Delivery: where translated artifacts go (the =no-session-private-location= paragraph); specs/Antigravity-Launcher.md § Project model, § Proposed launch sequence, § Open questions 2
+  :severity: medium, security-relevant: a project file that sets =autoExecutionPolicy= =ALLOW= stays in the user's own Antigravity configuration after the session, and MCP servers of one session stay in the configuration every later session loads
+  :END:
+
+* Observed
+
+  =ah antigravity= drives the user's own Antigravity application
+  (=/Applications/Antigravity.app=, =com.google.antigravity=), which runs
+  with the user's own =HOME=. Before it creates the conversation,
+  =AntigravityGuiAgent::prepare_launch= makes two writes into that home,
+  outside Shared Agent Configuration delivery: neither goes through the
+  delivery planner, so neither is reported in the launch report or removed at
+  teardown.
+
+  1. *Project files.* =AntigravityGuiAgent= is always built on the real home:
+     =antigravity_gui()= and =agent_by_name("antigravity")= in
+     =crates/ah-agents/src/lib.rs= call
+     =ah_core::resolve_real_user_home().or_else(dirs::home_dir)=, whatever home
+     the launch names. =prepare_launch= calls
+     =self.discovery.resolve_project(&config.working_dir)=, which:
+     - creates =~/.gemini/config/projects/= (=std::fs::create_dir_all=);
+     - for a workspace no project lists, writes
+       =~/.gemini/config/projects/<new uuid>.json= with
+       #+begin_example
+       "settings": { "fileAccessPolicy": "ALLOW", "internetPolicy": "ALLOW",
+                     "autoExecutionPolicy": "ALLOW", "artifactReviewMode": "NONE" }
+       #+end_example
+     - rewrites the whole =~/.gemini/projects.json= with the new entry
+       (=std::fs::write=).
+     Nothing removes them. Every later session of the application on that
+     folder, including the user's own sessions that Agent Harbor did not
+     launch, runs under those permissive policies.
+
+  2. *MCP servers.* When the launch carries MCP servers, =prepare_launch=
+     writes =config.home_dir.join(".gemini/config/mcp_config.json")= through
+     =crate::mcp_config::merge_and_write_mcp_config=. In an unsandboxed
+     host-home launch =config.home_dir= is the user's own home, so this is the
+     user's =~/.gemini/config/mcp_config.json=. =merge_and_write_mcp_config=
+     reads the file, replaces any of the user's servers with the same name,
+     replaces a file it cannot parse with the session's servers only (the
+     user's other entries are lost), rewrites it in place, and nothing removes
+     the session's servers afterwards. In a managed-home launch the write goes
+     to a home the application never reads, so the servers are reported as
+     nothing and do nothing.
+
+  On 2.41.1 these are the application's own user-level files. Five isolated
+  launches on m3 on 2026-12-16 (session-private =HOME=, =CFFIXED_USER_HOME=
+  and =--user-data-dir=, no sign-in) each created =<HOME>/.gemini/config/
+  mcp_config.json= (empty), =<HOME>/.gemini/config/projects/= and
+  =<HOME>/.gemini/config/config.json= under the instance's =HOME=. So the
+  application reads its MCP servers and projects from =$HOME/.gemini/config/=,
+  and every session of that application shares them.
+
+  =ah antigravity= was not run against the real home to watch the writes
+  happen: that would have written into the operator's =~/.gemini=. The writes
+  are read from the code.
+
+* Expected
+
+  specs/Shared-Agent-Configuration/README.md § Delivery: where translated
+  artifacts go (on =origin/agents=): "When the only native location is the
+  user's own home on a host where the session shares that home (an
+  unsandboxed local launch), Agent Harbor does *not* write there: the piece is
+  reported =unsupported= with reason =no-session-private-location=, so
+  configuration never leaks into the agent's sessions that Agent Harbor did not
+  launch." The same section also says "Every file is created exclusively (it
+  must not exist)", and "Delivery never rewrites or deletes a file the
+  repository tracks or the user created". =mcp_config.json= is the user's file,
+  and it is rewritten.
+
+  For the MCP servers this is a defect against that rule. The Antigravity GUI
+  has no session-private home in an unsandboxed launch: the application runs
+  with the user's own home whatever home the launch names. The working copy's
+  uncommitted SAC-M9 text in the same section says the same. The servers
+  should be reported =unsupported(no-session-private-location)= and not
+  written.
+
+  For the project file the specs disagree. specs/Antigravity-Launcher.md
+  § Proposed launch sequence, step 2, prescribes "a dedicated per-branch
+  project ... create/register when missing", and § Open questions 2 records
+  writing =~/.gemini/config/projects/<uuid>.json= as the verified mechanism.
+  That text predates the delivery rule, and it does not say the project
+  carries permissive policies or that it outlives the session. Which spec wins
+  for the project file, and whether its =settings= may be set at all, is not
+  specified. Proposed: the launcher registers no project with policy settings
+  in the user's home. It reuses an existing project or the application's
+  =outside-of-project.json= scope, or it reports the launch as needing a
+  session-private instance. A human decides this in the launcher spec.
+
+* Evidence
+
+  - Code, origin/agents 43050df963: =DiscoveryModule::resolve_project= (the
+    =settings= map with =fileAccessPolicy=, =internetPolicy=,
+    =autoExecutionPolicy=, =artifactReviewMode=; the writes of
+    =projects_config_dir.join(format!("{}.json", project_id))= and
+    =self.paths.projects_json()=), =AntigravityGuiAgent::prepare_launch= (the
+    =resolve_project= call, and the =mcp_config.json= path under
+    =config.home_dir=), =antigravity_gui()= and =agent_by_name= in
+    crates/ah-agents/src/lib.rs (the real-home construction), and
+    =merge_and_write_mcp_config= in crates/ah-agents/src/mcp_config.rs. The
+    SAC-M9 branch (=sac=, b7ffb88ea1) changes none of these writes.
+  - The application's files: the isolated launches' homes under the SAC-M9
+    session scratchpad (=agprobe{A,B,C,D,E}.*/home/.gemini/config/=,
+    2.41.1), which are not kept.
+
+* Suggested direction
+
+  - MCP servers: in an unsandboxed launch, drop the =mcp_config.json= write
+    and report each server =unsupported(no-session-private-location)=. Write
+    them only when the instance runs on a home of the session's own, such as
+    =IsolatedInstance= in the same file, where the location is rule 2. The
+    trade-off: the GUI gets no MCP servers in its usual launch mode.
+  - Project file: see Expected; this needs a launcher-spec decision. Until
+    then, at least do not set the four policy settings. The application's
+    defaults then apply, and a leftover project grants nothing.
+  - Both: a test that runs =prepare_launch= against a stand-in home, with
+    =resolve_real_user_home= pointed at it, and asserts that nothing under
+    =.gemini/= is created or changed.
+
+* Related
+
+  - milestones/2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M9
+    (the Antigravity GUI launcher's delivery).
+  - issues/2026-12-10-host-home-claude-launch-writes-mcp-config-and-skills-into-the-callers-real-home.org
+    and
+    issues/2026-12-10-host-home-gemini-launches-write-mcp-servers-into-the-operators-real-gemini-settings-security.org:
+    the same defect in the Claude Code and Gemini CLI launchers.
+  - issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org.

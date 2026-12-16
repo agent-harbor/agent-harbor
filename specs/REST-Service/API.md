@@ -735,7 +735,7 @@ executor's provisioning step — either via a long-lived SPIRE
 enrollment (Class 1, local workstation; Class 2 at the
 host-machine level) or via a per-VM first-boot bootstrap (Class 2,
 cloud VMs). A third class of executor — **managed agent sandboxes**
-such as Codex Cloud / ChatGPT Codex, Google Jules, GitHub Coding
+such as Codex Cloud / ChatGPT Codex, Antigravity Remote Agents, GitHub Coding
 Agent, Claude.ai Code's hosted sandbox, Cursor's hosted agents —
 does not give AH that control:
 
@@ -839,7 +839,7 @@ executor_unreachable` error contract.
 
 - **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
   substate)_. The third-executor-class track for Codex Cloud /
-  Jules / GitHub Coding Agent / Claude.ai Code / Cursor hosted
+  Antigravity / GitHub Coding Agent / Claude.ai Code / Cursor hosted
   sandboxes. Per-user attach-token mint and revocation REST
   endpoints; the `crates/ah-managed-sandbox/` runtime that ships
   the `ah agent inject-into-parent` command (with the `ptrace` →
@@ -1217,7 +1217,7 @@ Notes:
   - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
 
 - `agents` (required): Array of agent configurations for task execution. REST clients should use the client JSON shape:
-  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`)
   - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
   - `settings.model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
   - `count`: Number of instances to spawn (default: 1)
@@ -7079,29 +7079,32 @@ are updated.
     `401`, `403`, `404`, `405` or `501` here treats the theme as local only
     (no error is shown). ☐ Planned: the server refuses (`400`) a `theme`
     that is not 1–64 characters of `[a-z0-9-]`.
-  - ☐ `motion` (planned; operator, 2026-11-25; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+  - `motion` (operator, 2026-11-25; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
     when set, is the user's `ui.motion` setting as an account preference:
     `system` (follow the device's `prefers-reduced-motion`), `on` or `off`.
     It is a field of `ah_rest_api_contract::UserPreferences`
     (`motion: Option<String>`, merged like `theme` in `merge_preferences`)
-    and is synced by clients exactly as `theme` is. Until it is added, a
-    hub drops it from a `PUT` and never returns it, and clients keep the
-    setting on the device. The account mirror below covers it too.
-  - ☐ `motion_speed` (planned; operator, 2026-11-25: "We can also have a
+    and is synced by clients exactly as `theme` is. The account mirror
+    below covers it too.
+  - `motion_speed` (operator, 2026-11-25: "We can also have a
     knob for animation speed I guess"; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
     when set, is the user's `ui.motionSpeed` setting as an account
     preference: `slow` (×1.5), `normal` (×1) or `fast` (×0.6), the factor
     every motion duration is multiplied by while motion is on. It is a
     field of `ah_rest_api_contract::UserPreferences`
     (`motion_speed: Option<String>`, merged like `theme`) and is synced by
-    clients exactly as `theme` is; until it is added, clients keep it on
-    the device. The account mirror below covers it too.
+    clients exactly as `theme` is. The account mirror below covers it too.
+  - The server stores `motion` and `motion_speed` as opaque strings, as it
+    does `theme`, so a value a newer release adds needs no server change:
+    clients validate them and treat a value they do not know as unset. It
+    refuses (`400`, changing nothing) a value that is not 1–64 characters of
+    `[a-z0-9-]`, the rule `theme` is planned to follow.
   - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
     single-user server the document above belongs to the machine, so a
     theme chosen there would not reach the user's other machines or the
     hosted app. When the local server holds a platform session (`ah login`,
     the onboarding wizard's Connect Account step), it mirrors the `theme`
-    field (and `motion` and `motion_speed` once they exist; only those fields) with the signed-in account's preferences on the
+    field (and `motion` and `motion_speed`; only those fields) with the signed-in account's preferences on the
     platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
     session's credential):
     - `GET` answers with the account's `theme` when the platform answers
