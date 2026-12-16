@@ -62,9 +62,13 @@
      --> crates/ah-migrate-hosted/tests/migration_pg.rs:580:10
   #+end_example
 
-  What remains is a platform pin bump on agents, to a platform =agents=
-  commit that contains =31826a45e2=, moved in all six places that name the
-  revision. The 0.6.29 release's landing (=pin-0.6.29-land=) does not move
+  What remains is a platform pin bump on agents, moved in all six places
+  that name the revision, to a platform =agents= commit that contains
+  =4b4710dbbe= (2026-12-14, =test(migrate): force tenant isolation on the
+  fleet balance history tables=, FBAL batch 3's test), not only
+  =31826a45e2=: =4b4710d= builds on =31826a45e2= and is missing from
+  =867cecb= too, so a pin at =31826a45e2= would still leave batch 3's
+  tenant-isolation test out of agents. The 0.6.29 release's landing (=pin-0.6.29-land=) does not move
   the pin: it pins =3413f0c=, a Cargo.lock-only merge onto =867cecb=, so the
   error is unchanged there.
 
