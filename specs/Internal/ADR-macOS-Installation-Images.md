@@ -331,11 +331,11 @@ $ nix build .#macos-sonoma-vm --option sandbox false --no-link
 
 ### Technical Resources
 
-- **Apple Software Update Catalog**: <https://swscan.apple.com/content/catalogs/others/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>
-- **OSX-KVM Project**: <https://github.com/kholia/OSX-KVM>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>M>
-- **fetch-macOS-v2.py**: <https://github.com/kholia/OSX-KVM/blob/master/fetch-macOS-v2.py>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>y>
-- **NixThePlanet**: <https://github.com/tpwrules/nixos-apple-silicon>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>
-- **QEMU Documentation**: <https://www.qemu.org/docs/master/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>/>
+- **Apple Software Update Catalog**: <https://swscan.apple.com/content/catalogs/others/index-15-14-13-12-10.16-10.15-10.14-10.13-10.12-10.11-10.10-10.9-mountainlion-lion-snowleopard-leopard.merged-1.sucatalog>
+- **OSX-KVM Project**: <https://github.com/kholia/OSX-KVM>
+- **fetch-macOS-v2.py**: <https://github.com/kholia/OSX-KVM/blob/master/fetch-macOS-v2.py>
+- **NixThePlanet**: <https://github.com/tpwrules/nixos-apple-silicon>
+- **QEMU Documentation**: <https://www.qemu.org/docs/master/>
 
 ### Community Discussion
 

@@ -31,7 +31,7 @@ observations.
 **Related:** [Credentials-Management.md](Credentials-Management.md) (the weekly boundary, MAS-INV29: the hub
 holds no state outside its database), [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) (window
 readings and their retention, AL18),
-[Repository-Account-Routing-and-Session-Affinity.md](Repository-Account-Routing-and-Session-Affinity.md)
+[Credentials-Management.md → Session-to-Account Affinity and Persistence](Credentials-Management.md#session-to-account-affinity-and-persistence-)
 (RAR1 cache affinity and the account cache ledger).
 
 <a id="loss-decisions"></a>
