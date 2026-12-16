@@ -1356,10 +1356,12 @@ jobs:
           nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
-      # The bundled claude-code-acp (K1 (a), specs/Packaging.md "Bundled AI
-      # agents") runs from the signed app without Nix: the app's executable
-      # started as Node.js under the hardened runtime loads the adapter, and
-      # the adapter runs the bundled Claude Code, which must be the pinned
+      # The bundled claude-code-acp (specs/Packaging.md "Bundled AI agents")
+      # runs from the signed app without Nix: until ah-node ships (AHE-M3) its
+      # launcher runs the adapter on the node on PATH (PKG-AREQ11, amended
+      # 2026-12-16; here the dev shell's, which Setup Nix exports), the app's
+      # RunAsNode fuse must read off (the check fails if it is on), and the
+      # adapter runs the bundled Claude Code, which must be the pinned
       # claude-code-default. Every earlier step would let a broken launcher,
       # a missing npm tree or a Claude Code signed without its entitlements
       # through.

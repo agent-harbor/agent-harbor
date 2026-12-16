@@ -14,10 +14,13 @@
 //!
 //! # Fallback Chain
 //!
-//! In `Auto` mode, the interpreter is selected using the following priority:
-//! 1. Try to find the Electron binary from the GUI installation
-//! 2. If not found, try to find `node` in the system PATH
-//! 3. If neither is available, return a helpful error message
+//! In `Auto` mode the interpreter is the `node` on the system PATH, and with
+//! none (or none adequate) the lookup fails with a message that names the fix
+//! ([`auto_candidates`]). It never offers the installed GUI application's
+//! Electron: the shipped app's `RunAsNode` fuse is off on every platform, so
+//! Electron ignores `ELECTRON_RUN_AS_NODE` and probing it would start the GUI
+//! (specs/Packaging.md PKG-AREQ11, amended 2026-12-16). Agent Harbor's own
+//! `ah-node` takes this place from AHE-M3 (macOS) and AHE-M4 (Linux, Windows).
 //!
 //! A runtime that is found is used only if it is *adequate*: it can `require()`
 //! an ES module (see [`probe_runtime`]). The ah-lib loop driver compiles to
@@ -185,8 +188,9 @@ impl NodejsCommand {
 /// This is the main entry point for interpreter resolution. It handles all three
 /// interpreter modes:
 ///
-/// - `Auto`: Try Electron first, then system node, then error; a runtime that
-///   cannot load the loop driver ([`probe_runtime`]) is skipped
+/// - `Auto`: The system `node` on PATH, never the GUI app's Electron
+///   ([`auto_candidates`]); a runtime that cannot load the loop driver
+///   ([`probe_runtime`]) is skipped, and with none the error names the fix
 /// - `Electron`: Locate the Electron binary from the GUI installation
 /// - `Path`: Validate and use the specified path
 ///
@@ -252,42 +256,64 @@ pub async fn find_nodejs_interpreter_async(
     }
 }
 
-/// Auto-detect the best available Node.js interpreter.
-///
-/// Implements the fallback chain:
-/// 1. Try to find Electron binary
-/// 2. If not found, or it is not adequate, try to find system `node` in PATH
-/// 3. If no adequate runtime is found, return a helpful error message
+/// Auto-detect the Node.js interpreter: the first adequate runtime of
+/// [`auto_candidates`], or an error that names the fix
+/// ([`auto_not_found_message`]).
 fn find_auto_interpreter() -> Result<NodejsCommand> {
-    let mut candidates = Vec::new();
-    // First, Electron (preferred for GUI installations: no separate Node.js
-    // installation is needed)
-    if let Ok(electron_path) = find_electron_binary() {
-        tracing::debug!("Auto mode: found Electron at {}", electron_path.display());
-        candidates.push(NodejsCommand::from_electron(electron_path));
-    }
-    // Second, system node
-    if let Ok(node_path) = find_system_node() {
-        tracing::debug!("Auto mode: found system node at {}", node_path.display());
-        candidates.push(NodejsCommand::new(node_path));
-    }
-
-    select_adequate_runtime(candidates).map_err(|rejected| NodejsInterpreterError::NotFound {
-        message: format!(
-            "The agent-harbor task executor requires Node.js to run the TypeScript loop driver. \
-             Please either:\n\
-             \n\
-             1. Install the Agent Harbor GUI application (includes Electron)\n\
-             2. Install Node.js and ensure it's in your PATH\n\
-             3. Use --nodejs-interpreter <path> to specify an explicit path\n\
-             \n\
-             {}\
-             Expected Electron locations:\n\
-             {}",
-            rejected_runtimes_help(&rejected),
-            expected_electron_paths_help()
-        ),
+    let installed_electron = find_electron_binary().ok();
+    let system_node = find_system_node().ok();
+    select_adequate_runtime(auto_candidates(installed_electron, system_node)).map_err(|rejected| {
+        NodejsInterpreterError::NotFound {
+            message: auto_not_found_message(&rejected),
+        }
     })
+}
+
+/// The runtimes `Auto` tries, in order: the system `node` on PATH, when there
+/// is one.
+///
+/// The installed GUI application's Electron (`installed_electron`) is never
+/// offered. Its `RunAsNode` fuse is off on every platform, so it ignores
+/// `ELECTRON_RUN_AS_NODE`: probing it would start the GUI app (opening a
+/// window) until the probe gave up, and it could never run the loop driver.
+/// Until `ah-node` ships (AHE-M3 on macOS, AHE-M4 on Linux and Windows) the
+/// loop driver runs on `node` on PATH everywhere (specs/Packaging.md
+/// PKG-AREQ11, amended 2026-12-16). `--nodejs-interpreter electron` still
+/// names the app's Electron explicitly.
+fn auto_candidates(
+    installed_electron: Option<PathBuf>,
+    system_node: Option<PathBuf>,
+) -> Vec<NodejsCommand> {
+    if let Some(electron) = installed_electron {
+        tracing::debug!(
+            "Auto mode: not offering the installed app's Electron at {} (its RunAsNode fuse is off)",
+            electron.display()
+        );
+    }
+    system_node
+        .map(|node| {
+            tracing::debug!("Auto mode: found system node at {}", node.display());
+            NodejsCommand::new(node)
+        })
+        .into_iter()
+        .collect()
+}
+
+/// The error `Auto` reports when no adequate runtime was found: what to
+/// install, and why each runtime it found was skipped.
+fn auto_not_found_message(rejected: &[(NodejsCommand, String)]) -> String {
+    format!(
+        "The agent-harbor task executor requires Node.js to run the TypeScript loop driver, \
+         and found no adequate `node` on PATH. Until Agent Harbor ships its own runtime \
+         (ah-node), it runs on the node on PATH. Please either:\n\
+         \n\
+         1. Install Node.js 22.12 or newer (for example `brew install node` on macOS, or \
+         from https://nodejs.org) and make sure `node` is on your PATH\n\
+         2. Use --nodejs-interpreter <path> to name a Node.js executable explicitly\n\
+         \n\
+         {}",
+        rejected_runtimes_help(rejected)
+    )
 }
 
 /// The first of `candidates`, in order, that [`probe_runtime`] finds
@@ -1527,6 +1553,47 @@ mod tests {
         }
     }
 
+    /// `Auto` never offers the installed app's Electron (PKG-AREQ11, amended
+    /// 2026-12-16): its RunAsNode fuse is off, so it would start the GUI.
+    mod auto_choice {
+        use super::*;
+
+        #[test]
+        fn auto_offers_the_system_node_and_never_the_installed_electron() {
+            let electron =
+                PathBuf::from("/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor");
+            let node = PathBuf::from("/opt/homebrew/bin/node");
+            let candidates = auto_candidates(Some(electron.clone()), Some(node.clone()));
+            assert_eq!(candidates.len(), 1, "{candidates:?}");
+            assert_eq!(candidates[0].path, node);
+            assert!(
+                candidates[0].env_vars.iter().all(|(key, _)| key != "ELECTRON_RUN_AS_NODE"),
+                "{candidates:?}"
+            );
+            assert!(
+                candidates.iter().all(|c| c.path != electron),
+                "{candidates:?}"
+            );
+        }
+
+        #[test]
+        fn with_no_node_on_path_auto_has_nothing_to_offer() {
+            let electron =
+                PathBuf::from("/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor");
+            assert!(auto_candidates(Some(electron), None).is_empty());
+            assert!(auto_candidates(None, None).is_empty());
+        }
+
+        #[test]
+        fn the_no_runtime_error_names_node_on_path_and_not_the_gui_app() {
+            let message = auto_not_found_message(&[]);
+            assert!(message.contains("Node.js 22.12 or newer"), "{message}");
+            assert!(message.contains("PATH"), "{message}");
+            assert!(message.contains("--nodejs-interpreter"), "{message}");
+            assert!(!message.contains("GUI application"), "{message}");
+        }
+    }
+
     /// Runtime adequacy (`select_adequate_runtime` / `probe_runtime`).
     ///
     /// The runtimes here are fake: shell scripts that answer the capability
@@ -1843,28 +1910,21 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_auto_mode_fallback() {
-        // This test verifies the fallback logic works - it will succeed if either
-        // Electron or node is available, and fail gracefully if neither is.
+        // Whatever this host has installed, Auto picks the node on PATH or
+        // reports how to get one; it never picks the GUI app's Electron
+        // (PKG-AREQ11, amended 2026-12-16).
         let result = find_nodejs_interpreter(&NodejsInterpreter::Auto);
 
         match result {
             Ok(cmd) => {
-                // One of the interpreters was found
-                assert!(cmd.path.exists() || !cmd.path.exists()); // Just verify we got a result
-
-                if cmd.is_electron {
-                    // Electron should have ELECTRON_RUN_AS_NODE
-                    assert!(
-                        cmd.env_vars.iter().any(|(k, v)| k == "ELECTRON_RUN_AS_NODE" && v == "1")
-                    );
-                }
+                assert!(!cmd.is_electron, "Auto chose an Electron: {cmd:?}");
+                assert!(
+                    cmd.env_vars.iter().all(|(k, _)| k != "ELECTRON_RUN_AS_NODE"),
+                    "{cmd:?}"
+                );
             }
             Err(NodejsInterpreterError::NotFound { message }) => {
-                // Neither interpreter available - verify helpful error message
-                assert!(
-                    message.contains("Node.js") || message.contains("Electron"),
-                    "Error message should mention Node.js or Electron"
-                );
+                assert!(message.contains("Node.js"), "{message}");
             }
             Err(e) => {
                 panic!("Unexpected error type: {:?}", e);

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fix on agents (K1 (a), 2026-11-23) fails on the signed app: the RunAsNode fuse is disabled (issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org); awaiting an operator decision
+  :status: fix on agents: the bundled launcher runs the adapter without Nix, on the node on PATH until ah-node (AHE-M3), per the operator decision of 2026-12-16 (branch macos-node-on-path); closes when a release dry run passes "Check bundled claude-code-acp (app)"
   :recorded: 2026-11-20
   :observed_in: working tree on =agents= @ =80b5962029b=; inspected on =x86_64-linux= (=.#ai-coding-agents=), the =aarch64-darwin= output was not built
   :area: =Justfile= =build-ai-agents-darwin= (=scripts/stage-macos-ai-agents.sh=); =electron-app/electron-builder.yml= (=cli/claude-code-acp=); =claude-code-acp-package= in =nix/package-sets/tools.nix=
@@ -97,3 +97,11 @@
   Electron executable under the hardened runtime. Delete this file when it
   passes.
 
+* Decision (2026-12-16)
+
+  The operator reversed the 2026-12-06 "macOS releases wait for AHE-M3, no
+  interim runtime": ah-node stays the target, but until AHE-M3 the bundled
+  launcher runs the adapter on the =node= on =PATH=, as on Linux and Windows,
+  and with none exits 127 naming the fix (specs/Packaging.md PKG-AREQ11 as
+  amended 2026-12-16; branch =macos-node-on-path=). The RunAsNode fuse stays
+  off and the release check fails if it is on.
