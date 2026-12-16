@@ -1,0 +1,135 @@
+#+TITLE: A sandboxed agent has no ask-only route to the operator's questions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ f09b086c37
+  :area: crates/ah-rest-server/src/data_auth.rs, crates/ah-rest-server/src/sdk_auth.rs, crates/ah-cli/src/agent/start.rs, crates/sandbox-core/src/process/fs_policy.rs
+  :reported_by: main-manager, via agent-upgrades (home-pc lanes cutting FRW6 ZFS branches inside AH sandboxes)
+  :END:
+
+* Observed
+
+  Lanes that run inside an Agent Harbor sandbox (home-pc, the FRW6 ZFS
+  branch cuts) have neither =fleet-ask= nor an ssh agent. The operator's
+  rule of 2026-12-16 15:52 is that every question goes through =fleet-ask=,
+  answered on m4's hub. These lanes cannot follow it, and they cannot reach
+  landing-mgr. Their managers relay their questions by hand.
+
+* Expected
+
+  Not specified. Proposed: a sandboxed agent can put a question to the
+  operator and read the answer, and that grant opens nothing else. No other
+  hub or daemon route, no network beyond what the sandbox already allows,
+  no ssh. =fleet-ask= (dotfiles) then uses this route inside a sandbox;
+  main-manager adapts the client once the AH side exists.
+
+* Evidence
+
+  Read on origin/agents f09b086c37. Nothing was run.
+
+  - *Network.*
+    - The default is loopback only: no egress, no inbound
+      (=specs/Local-Sandboxing-on-Linux.md=, § network).
+    - Opt-in egress goes through slirp4netns with
+      =--disable-host-loopback=. An nftables rule drops packets to
+      =10.0.2.2= except on the launch's named host-loopback ports.
+    - The spec's "necessary services" are the upstream LLM and the daemon's
+      token-only session listener, reached only through the slirp uplink.
+      That section is marked =approval: pending=.
+  - *IPC.*
+    - The host's =daemon.sock= and =acp.sock= are hidden in every posture.
+    - Agent Harbor's own endpoint directories (task manager, command trace,
+      recorder, notifications) are carried in read-only, so the agent can
+      connect but not bind (=fs_policy.rs= =ipc_endpoint_dirs=;
+      =start.rs= around =AH_TASK_MANAGER_SOCKET=).
+    - =sandbox_daemon_session_access= (=start.rs=) always passes
+      =AH_SESSION_TOKEN=. It passes =AH_DAEMON_SESSION_URL= (rewritten to
+      =10.0.2.2=) only when the sandbox has an uplink.
+    - When armed, the sudo broker adds =AH_SUDO_SOCKET=, a 0600 socket
+      checked with =SO_PEERCRED= (=specs/Egress-Broker.md=;
+      =ah-sudo-broker= =RequestKind=).
+  - *Session token scope.* The session listener's gate (=data_auth.rs=
+    =session_listener_gate=, =session_token_route=) admits a session token
+    only on:
+    - the data endpoints;
+    - the session's own =prompt= and =messages=;
+    - chat tools and browser routes;
+    - the session queue and snapshot intents;
+    - telemetry ingest;
+    - the Manager routes.
+
+    The token's claims are =sid=, =scope="session"=, =sources=,
+    =limit_accounts= and a connection-bound =jti= (=sdk_auth.rs=).
+  - *The nearest question API does not fit.*
+    - The feedback API (=POST /api/v1/tasks/:id/feedback=, polled through
+      =GET .../feedback/:fid=; =specs/Agent-Feedback.md=; answered from the
+      inbox) refuses the session token: its path is not in
+      =session_token_route=.
+    - A task-scoped SDK token can use it. But that token also opens
+      sub-sessions, the graph, operations, memory and context files, so it
+      can act, not only ask. =AH_SDK_TOKEN= does not cross into the sandbox
+      yet.
+    - The multi-tenant hub refuses session tokens on its sender routes.
+  - =ah agent ask-user= hands a backgrounded command to a person through
+    the background control socket. It is not a question channel.
+
+* Suggested direction
+
+  - Add an ask-only route on the daemon's session listener, the sandbox's
+    one existing way out. For example
+    =POST /api/v1/session-questions= and
+    =GET /api/v1/session-questions/{id}=, given their own arm in
+    =session_token_route=.
+    - The handler takes the session from the token's =sid=, never from the
+      body, as the manager and sender routes do.
+    - It records the question and forwards it to the hub's question or
+      feedback API with the *daemon's* credential. That is the pattern
+      telemetry ingest uses to relay to the collector.
+    - The hub never sees the sandbox's token.
+  - *Auth.*
+    - A per-session claim minted by the daemon, e.g. =questions: true=,
+      beside =limit_accounts=. Without it, the gate refuses the route.
+    - Only the two question routes accept that grant.
+    - So ask-only is enforced at the daemon. If the hub should enforce it
+      too, it needs its own narrow =questions:create= scope for the daemon's
+      relay.
+  - *A sandbox without an uplink* carries the same request over the broker
+    socket as a new =RequestKind::Question=: =SO_PEERCRED=, no file
+    descriptors passed, the same one-socket-many-kinds precedent as the
+    broker's other kinds.
+  - *Client.* An =ah agent ask= command (fleet-ask compatible: question in,
+    answer out, with a timeout). It posts with =AH_SESSION_TOKEN= and polls
+    for the answer. =fleet-ask= calls it when it finds itself inside a
+    sandbox.
+  - An allow-listed egress path to the hub is weaker. It opens the whole
+    host:port, since there is no per-path filtering, and it needs a
+    credential the hub accepts from inside the sandbox.
+
+* Related
+
+  - [[file:../specs/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]] (network, IPC, necessary services).
+  - [[file:../specs/Egress-Broker.md][Egress-Broker.md]] (the broker socket and its request kinds).
+  - [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]] (the feedback/inbox question flow).
+
+* Proposed red test
+
+  =crates/ah-cli/tests/sandbox_necessary_services.rs=, a new case beside
+  =a_sandboxed_session_reaches_its_upstream_llm_and_rest_server_and_nothing_else=
+  (a real sandbox: user, mount, pid and network namespaces, slirp, and the
+  real session listener):
+  =a_sandboxed_session_can_ask_the_operator_and_nothing_more=.
+
+  1. Inside the sandbox, =ah agent ask "question"= gets 201. Its answer,
+     posted through the inbox's respond route outside the sandbox, comes
+     back to the command.
+  2. With the same token, =POST /api/v1/tasks/{id}/feedback=,
+     =/sub-sessions= and the daemon's main port are refused (403, or
+     unreachable).
+  3. A session token minted without the question claim gets 403 on the ask
+     route (the negative control).
+  4. A second case runs with no uplink and asks through the broker socket.
+
+  Red on f09b086c37, which has no ask route: step 1 fails, while steps 2
+  and 3 already hold.
