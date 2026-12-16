@@ -6,6 +6,15 @@
 //! Tier-1 captures audio and reports state, but hands the WAV payload to
 //! `ah task --voice-prompt-file` so transcription, domain correction, intent
 //! parsing, and Manager Agent routing stay in the same path as the CLI.
+//!
+//! Neither entry creates a task from speech by itself. Hold-to-talk puts the
+//! transcript into the launcher composer, where Enter is the OK. The
+//! always-on listener only transcribes (`--print-voice-prompt`), strips the
+//! leader phrase (a parser, never permission), and hands the command to its
+//! [`crate::voice_confirm::AmbientRequests`], which reads it back on this
+//! device and returns a `ConfirmedAmbientCommit` only when a person's own
+//! input there confirmed it. The task is created from that commit alone
+//! (specs/Slint-Tier1-Launcher-PRD.md § "Always-On Leader Keyword").
 
 use ah_process_output::ReliableOutput;
 use std::{
@@ -22,12 +31,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ah_voice::{AudioDeviceSelection, VadOptions};
+use ah_voice::{
+    AudioDeviceSelection, ConfirmedAmbientCommit, LeaderPhraseConfig, VadOptions,
+    strip_leader_phrase,
+};
 #[cfg(test)]
 use ah_voice::{ThresholdVadBackend, VadBackend, VadStreamChunk};
 use anyhow::{Context, anyhow};
 
 use crate::tray::TrayAudioState;
+use crate::voice_confirm::{AmbientRequests, ReadBackPresenter, ReadBackSurface, Refused};
 
 pub const HOLD_TO_TALK_HOTKEY_ENV_VAR: &str = "AH_BACKGROUND_HOLD_TO_TALK_HOTKEY";
 pub const ALWAYS_ON_AUDIO_ENV_VAR: &str = "AH_BACKGROUND_ALWAYS_ON_AUDIO";
@@ -170,23 +183,39 @@ pub enum AudioEntryEvent {
     Transcript {
         text: String,
     },
+    /// The person chose "Edit" on an always-on read-back. The text goes into
+    /// the launcher composer only when the composer is empty, never appended
+    /// to a draft, and the launcher is neither shown nor focused: the person
+    /// opens it to edit and send.
+    EditRequested {
+        text: String,
+    },
+    /// An always-on request was not started for a reason the person has to
+    /// act on (say it again shorter, or use hold-to-talk or the launcher).
+    /// The reason names no words of the request.
+    NotStarted {
+        reason: String,
+    },
+    /// A person confirmed an always-on request on this device and its task
+    /// is being created: `text` is exactly the confirmed read-back text.
+    Starting {
+        text: String,
+    },
 }
 
+/// The audio entry's handoff to the `ah` CLI. Hold-to-talk's transcript goes
+/// to the composer; the always-on listener's command creates a task only
+/// from a `ConfirmedAmbientCommit`.
 pub trait AudioCommandRunner: Send + Sync {
-    fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus>;
-
     /// Transcribe a clip with the same pipeline `ah task create
     /// --voice-prompt-file` uses, without creating a task.
     fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String>;
 
-    fn run_voice_prompt_file_with_required_leader(
-        &self,
-        wav_path: &Path,
-        leader_phrase: &str,
-    ) -> anyhow::Result<ExitStatus> {
-        let _ = leader_phrase;
-        self.run_voice_prompt_file(wav_path)
-    }
+    /// Create a task from an always-on command a person confirmed on its
+    /// read-back. This is the only way always-on speech creates anything:
+    /// only the ambient commit gate makes a `ConfirmedAmbientCommit`, once
+    /// per read-back, and this takes it by value.
+    fn create_confirmed_task(&self, commit: ConfirmedAmbientCommit) -> anyhow::Result<ExitStatus>;
 }
 
 trait DesktopAudioCapture: Send + Sync {
@@ -241,19 +270,22 @@ pub struct AhCliAudioCommandRunner {
 
 impl AhCliAudioCommandRunner {
     pub fn from_env() -> Self {
+        let ah_bin = std::env::var_os("AH_BACKGROUND_AH_BIN");
+        Self::with_ah_bin(ah_bin.unwrap_or_else(|| OsString::from("ah")))
+    }
+
+    /// A runner that invokes `ah_bin` as the `ah` CLI.
+    pub fn with_ah_bin(ah_bin: impl Into<OsString>) -> Self {
         Self {
-            ah_bin: std::env::var_os("AH_BACKGROUND_AH_BIN")
-                .unwrap_or_else(|| OsString::from("ah")),
+            ah_bin: ah_bin.into(),
         }
     }
 }
 
 impl AudioCommandRunner for AhCliAudioCommandRunner {
     fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String> {
-        let mut args = voice_prompt_file_args(wav_path, None);
-        args.push(OsString::from("--print-voice-prompt"));
         let output = Command::new(&self.ah_bin)
-            .args(&args)
+            .args(transcription_args(wav_path))
             .stdin(Stdio::null())
             .reliable_output()
             .with_context(|| {
@@ -277,57 +309,45 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
 
-    fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
+    fn create_confirmed_task(&self, commit: ConfirmedAmbientCommit) -> anyhow::Result<ExitStatus> {
+        let prompt = commit.into_command_text();
         Command::new(&self.ah_bin)
-            .args(voice_prompt_file_args(wav_path, None))
+            .args(confirmed_task_args(&prompt))
             .stdin(Stdio::null())
             .status()
             .with_context(|| {
                 format!(
-                    "failed to run `{} task create --voice-prompt-file {}`",
-                    self.ah_bin.to_string_lossy(),
-                    wav_path.display()
-                )
-            })
-    }
-
-    fn run_voice_prompt_file_with_required_leader(
-        &self,
-        wav_path: &Path,
-        leader_phrase: &str,
-    ) -> anyhow::Result<ExitStatus> {
-        Command::new(&self.ah_bin)
-            .args(voice_prompt_file_args(wav_path, Some(leader_phrase)))
-            .stdin(Stdio::null())
-            .status()
-            .with_context(|| {
-                format!(
-                    "failed to run `{} task create --voice-prompt-file {} --voice-required-leader {:?}`",
-                    self.ah_bin.to_string_lossy(),
-                    wav_path.display(),
-                    leader_phrase
+                    "failed to run `{} task create --prompt=<a confirmed read-back>`",
+                    self.ah_bin.to_string_lossy()
                 )
             })
     }
 }
 
-fn voice_prompt_file_args(wav_path: &Path, required_leader: Option<&str>) -> Vec<OsString> {
-    let mut args = vec![
+/// The transcription-only handoff: the shared CLI pipeline transcribes and
+/// corrects, prints the result and exits without creating a task.
+fn transcription_args(wav_path: &Path) -> Vec<OsString> {
+    vec![
         OsString::from("task"),
         OsString::from("create"),
         OsString::from("--voice-prompt-file"),
         wav_path.as_os_str().to_owned(),
-    ];
-    if let Some(leader_phrase) = required_leader {
-        args.push(OsString::from("--voice-required-leader"));
-        args.push(OsString::from(leader_phrase));
-    }
-    args
+        OsString::from("--print-voice-prompt"),
+    ]
+}
+
+/// The task a confirmed always-on command creates: the read-back text as a
+/// typed prompt. `--prompt=<text>` is one argument, so a command that starts
+/// with `-` is still the prompt's value, never a flag.
+fn confirmed_task_args(prompt: &str) -> Vec<OsString> {
+    let mut prompt_arg = OsString::from("--prompt=");
+    prompt_arg.push(prompt);
+    vec![OsString::from("task"), OsString::from("create"), prompt_arg]
 }
 
 #[cfg(test)]
-pub fn idle_voice_handoff_command(wav_path: &Path, required_leader: Option<&str>) -> Vec<OsString> {
-    voice_prompt_file_args(wav_path, required_leader)
+pub fn idle_voice_handoff_command(wav_path: &Path) -> Vec<OsString> {
+    transcription_args(wav_path)
 }
 
 #[derive(Clone)]
@@ -338,27 +358,68 @@ pub struct AudioEntryController {
 }
 
 impl AudioEntryController {
+    /// The always-on listener reads every command back on this device
+    /// (`ReadBackSurface::desktop`) and creates nothing unless a person
+    /// confirms it there. Without the launcher's confirm view
+    /// ([`Self::spawn_with_confirm_view`]) there is no read-back where no
+    /// allowlisted notification server is, and the request is refused.
     pub fn spawn(
         config: VoiceDesktopConfig,
         event_tx: mpsc::Sender<AudioEntryEvent>,
         runner: Arc<dyn AudioCommandRunner>,
     ) -> Self {
-        Self::spawn_with_capture(config, event_tx, runner, Arc::new(RealDesktopAudioCapture))
+        Self::spawn_with_capture_and_hook(
+            config,
+            event_tx,
+            runner,
+            Arc::new(ReadBackSurface::desktop(None)),
+            Arc::new(RealDesktopAudioCapture),
+            None,
+        )
     }
 
+    /// [`Self::spawn`], with the launcher's confirm view as the read-back
+    /// wherever no allowlisted notification server is.
+    pub(crate) fn spawn_with_confirm_view(
+        config: VoiceDesktopConfig,
+        event_tx: mpsc::Sender<AudioEntryEvent>,
+        runner: Arc<dyn AudioCommandRunner>,
+        confirm_view: Arc<dyn ReadBackPresenter>,
+    ) -> Self {
+        Self::spawn_with_capture_and_hook(
+            config,
+            event_tx,
+            runner,
+            Arc::new(ReadBackSurface::desktop(Some(confirm_view))),
+            Arc::new(RealDesktopAudioCapture),
+            None,
+        )
+    }
+
+    /// The controller tests drive hold-to-talk; an always-on read-back in
+    /// them is refused by a surface that confirms nothing.
+    #[cfg(test)]
     fn spawn_with_capture(
         config: VoiceDesktopConfig,
         event_tx: mpsc::Sender<AudioEntryEvent>,
         runner: Arc<dyn AudioCommandRunner>,
         capture: Arc<dyn DesktopAudioCapture>,
     ) -> Self {
-        Self::spawn_with_capture_and_hook(config, event_tx, runner, capture, None)
+        Self::spawn_with_capture_and_hook(
+            config,
+            event_tx,
+            runner,
+            Arc::new(ReadBackSurface::refusing()),
+            capture,
+            None,
+        )
     }
 
     fn spawn_with_capture_and_hook(
         config: VoiceDesktopConfig,
         event_tx: mpsc::Sender<AudioEntryEvent>,
         runner: Arc<dyn AudioCommandRunner>,
+        surface: Arc<ReadBackSurface>,
         capture: Arc<dyn DesktopAudioCapture>,
         before_handoff: Option<BeforeHandoffHook>,
     ) -> Self {
@@ -374,6 +435,7 @@ impl AudioEntryController {
                         rx,
                         event_tx,
                         runner,
+                        surface,
                         capture,
                         active_hold_to_talk,
                         before_handoff,
@@ -425,11 +487,15 @@ impl AudioEntryController {
     }
 }
 
+// The loop owns one end of each channel and handle the entry thread was
+// given; bundling them into a struct would only rename the same eight.
+#[allow(clippy::too_many_arguments)]
 fn run_audio_entry_loop(
     config: VoiceDesktopConfig,
     rx: mpsc::Receiver<AudioEntryCommand>,
     event_tx: mpsc::Sender<AudioEntryEvent>,
     runner: Arc<dyn AudioCommandRunner>,
+    surface: Arc<ReadBackSurface>,
     capture: Arc<dyn DesktopAudioCapture>,
     active_hold_to_talk: Arc<Mutex<Option<CaptureControl>>>,
     before_handoff: Option<BeforeHandoffHook>,
@@ -443,6 +509,7 @@ fn run_audio_entry_loop(
             event_tx.clone(),
             Arc::clone(&runner),
             Arc::clone(&capture),
+            Arc::clone(&surface),
         );
         ActiveCapture { control, worker }
     };
@@ -718,18 +785,91 @@ fn spawn_hold_to_talk_capture_with_control(
         .expect("spawn Tier-1 hold-to-talk worker")
 }
 
+/// What became of one always-on utterance.
+enum Heard {
+    /// Not addressed to Agent Harbor: dropped unheard.
+    NotAddressed,
+    /// The transcription could not run.
+    Failed(anyhow::Error),
+    /// Refused: nothing is created. `Refused::Edited` carries the text the
+    /// person chose to edit.
+    Refused(Refused),
+    /// Confirmed by a person on this device: the only outcome a task is
+    /// created from.
+    Confirmed(ConfirmedAmbientCommit),
+}
+
+/// Take one always-on utterance from its clip to a confirmed commit, or to
+/// the reason there is none. Nothing here creates anything.
+///
+/// The clip is only transcribed (`--print-voice-prompt`); the leader phrase
+/// is stripped in process (`ah_voice::strip_leader_phrase`, a parser, never
+/// permission); `requests` reads the command back on `surface` and returns a
+/// commit only for a person's own confirmation on this device.
+fn hear_utterance(
+    runner: &dyn AudioCommandRunner,
+    requests: &mut AmbientRequests,
+    surface: &ReadBackSurface,
+    leader: &LeaderPhraseConfig,
+    wav_path: &Path,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
+) -> Heard {
+    let transcribed = runner.transcribe_voice_prompt_file(wav_path);
+    // The listener hears everything said near the microphone and keeps none
+    // of it once it is transcribed.
+    let _ = fs::remove_file(wav_path);
+    let transcript = match transcribed {
+        Ok(transcript) => transcript,
+        Err(err) => return Heard::Failed(err),
+    };
+    let Some(command) = strip_leader_phrase(&transcript, leader).command else {
+        return Heard::NotAddressed;
+    };
+    match requests.request(&command, surface, cancelled) {
+        Ok(commit) => Heard::Confirmed(commit),
+        Err(refused) => Heard::Refused(refused),
+    }
+}
+
+/// The event that tells the person why a request was not started: a notice
+/// for what the person has to act on (say it again, or use hold-to-talk or
+/// the launcher), an error line otherwise.
+fn refusal_event(refused: Refused) -> AudioEntryEvent {
+    match refused {
+        Refused::Edited(text) => AudioEntryEvent::EditRequested { text },
+        Refused::TooLong { .. }
+        | Refused::HiddenCharacters
+        | Refused::Empty
+        | Refused::Unverifiable(_) => AudioEntryEvent::NotStarted {
+            reason: refused.to_string(),
+        },
+        other => AudioEntryEvent::Error(format!("voice request not started: {other}")),
+    }
+}
+
+/// The always-on listener: capture an utterance and hear it
+/// ([`hear_utterance`]). Only a `ConfirmedAmbientCommit` from the listener's
+/// own gate reaches [`AudioCommandRunner::create_confirmed_task`]; anything
+/// else creates nothing. The gate lives as long as the listener, so only
+/// its newest read-back confirms. While a read-back is pending the listener
+/// takes no other utterance.
 fn spawn_always_on_listener_with_capture(
     config: VoiceDesktopConfig,
     stop: Arc<AtomicBool>,
     event_tx: mpsc::Sender<AudioEntryEvent>,
     runner: Arc<dyn AudioCommandRunner>,
     capture: Arc<dyn DesktopAudioCapture>,
+    surface: Arc<ReadBackSurface>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("ah-background-always-on-audio".to_owned())
         .spawn(move || {
             let vad_options = always_on_vad_options(&config);
-            let leader_phrase = config.leader_phrase();
+            let leader = LeaderPhraseConfig {
+                leader: config.leader.clone(),
+                suffix: config.leader_suffix.clone(),
+            };
+            let mut requests = AmbientRequests::new(&surface);
             while !stop.load(Ordering::SeqCst) {
                 let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
                 let stop_requested = || stop.load(Ordering::SeqCst);
@@ -761,30 +901,49 @@ fn spawn_always_on_listener_with_capture(
                         continue;
                     }
                 };
-
-                let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Transmitting));
-                let mut sent = false;
-                match runner.run_voice_prompt_file_with_required_leader(&wav_path, &leader_phrase) {
-                    Ok(status) if status.success() => {
-                        sent = true;
-                        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Sent));
-                        let _ = event_tx.send(AudioEntryEvent::Sent {
-                            wav_path: wav_path.clone(),
-                        });
+                let heard = hear_utterance(
+                    runner.as_ref(),
+                    &mut requests,
+                    &surface,
+                    &leader,
+                    &wav_path,
+                    &stop_requested,
+                );
+                let commit = match heard {
+                    Heard::Confirmed(commit) => commit,
+                    Heard::NotAddressed => continue,
+                    Heard::Failed(err) => {
+                        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
+                        let _ = event_tx.send(AudioEntryEvent::Error(format!("{err:#}")));
+                        continue;
                     }
-                    Ok(_status) => {
-                        let _ =
-                            event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
+                    Heard::Refused(refused) => {
+                        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
+                        let _ = event_tx.send(refusal_event(refused));
+                        continue;
+                    }
+                };
+
+                // Shown in our own words, only once a person confirmed it.
+                let _ = event_tx.send(AudioEntryEvent::Starting {
+                    text: commit.command_text().to_owned(),
+                });
+                let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Transmitting));
+                match runner.create_confirmed_task(commit) {
+                    Ok(status) if status.success() => {
+                        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Sent));
+                    }
+                    Ok(status) => {
+                        let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
+                        let _ = event_tx.send(AudioEntryEvent::Error(format!(
+                            "the confirmed task was not created: `ah task create` exited with \
+                             {status}"
+                        )));
                     }
                     Err(err) => {
                         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
                         let _ = event_tx.send(AudioEntryEvent::Error(format!("{err:#}")));
                     }
-                }
-                // The listener hears everything said near the microphone;
-                // only speech addressed to Agent Harbor may be kept.
-                if !(sent && config.save_audio) {
-                    let _ = fs::remove_file(&wav_path);
                 }
             }
         })
@@ -934,6 +1093,11 @@ fn validate_non_empty(label: &str, value: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_automation::DesktopAutomation;
+    use crate::voice_confirm::tests::{AutomationSwitch, Screen, Shown};
+    use crate::voice_confirm::{
+        AnswerOutcome, AnswerRoute, ConfirmViewWindow, PendingReadBacks, Presentation, ReadBack,
+    };
     use std::collections::VecDeque;
     use std::fs::{self, File};
     use std::io::Write;
@@ -947,7 +1111,8 @@ mod tests {
         selections: Mutex<Vec<AudioDeviceSelection>>,
         calls: AtomicUsize,
         block_until_stop: bool,
-        block_after_first_call: bool,
+        /// After this many utterances the capture blocks until stopped.
+        block_after_calls: Option<usize>,
     }
 
     impl RecordingAudioCapture {
@@ -958,7 +1123,7 @@ mod tests {
                 selections: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
                 block_until_stop: false,
-                block_after_first_call: false,
+                block_after_calls: None,
             }
         }
 
@@ -969,7 +1134,7 @@ mod tests {
                 selections: Mutex::new(Vec::new()),
                 calls: AtomicUsize::new(0),
                 block_until_stop: false,
-                block_after_first_call: false,
+                block_after_calls: None,
             }
         }
 
@@ -978,9 +1143,17 @@ mod tests {
             self
         }
 
-        fn block_after_first_call(mut self) -> Self {
-            self.block_after_first_call = true;
+        fn block_after_first_call(self) -> Self {
+            self.block_after_calls(1)
+        }
+
+        fn block_after_calls(mut self, calls: usize) -> Self {
+            self.block_after_calls = Some(calls);
             self
+        }
+
+        fn blocks_on_call(&self, call: usize) -> bool {
+            self.block_after_calls.is_some_and(|calls| call >= calls)
         }
 
         fn calls(&self) -> usize {
@@ -1001,7 +1174,7 @@ mod tests {
         ) -> anyhow::Result<Vec<u8>> {
             self.selections.lock().expect("selections lock").push(selection.clone());
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.block_until_stop || (self.block_after_first_call && call > 0) {
+            if self.block_until_stop || self.blocks_on_call(call) {
                 while !stop_requested() {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -1009,7 +1182,7 @@ mod tests {
             if let Some(error) = &self.error {
                 return Err(anyhow!(error.clone()));
             }
-            if self.block_after_first_call && call > 0 {
+            if self.blocks_on_call(call) {
                 return ah_voice::AudioRecorder::encode_wav(&[], 16_000).map_err(Into::into);
             }
             Ok(self.wav_data.clone())
@@ -1023,7 +1196,7 @@ mod tests {
         ) -> anyhow::Result<Option<Vec<u8>>> {
             self.selections.lock().expect("selections lock").push(selection.clone());
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.block_until_stop || (self.block_after_first_call && call > 0) {
+            if self.block_until_stop || self.blocks_on_call(call) {
                 while !stop_requested() {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -1031,7 +1204,7 @@ mod tests {
             if let Some(error) = &self.error {
                 return Err(anyhow!(error.clone()));
             }
-            if self.block_until_stop || (self.block_after_first_call && call > 0) {
+            if self.block_until_stop || self.blocks_on_call(call) {
                 return Ok(None);
             }
             if wav_data_is_effectively_empty_or_silent(&self.wav_data) {
@@ -1041,8 +1214,14 @@ mod tests {
         }
     }
 
+    /// A stand-in for the `ah` CLI in the controller tests: it records the
+    /// clips it was asked to transcribe and the confirmed commands it was
+    /// asked to create. Each transcription answers the next queued
+    /// transcript, then `DICTATED_TEXT`.
     struct RecordingCommandRunner {
         calls: Mutex<Vec<(PathBuf, Option<String>)>>,
+        created: Mutex<Vec<String>>,
+        transcripts: Mutex<VecDeque<String>>,
         outcomes: Mutex<VecDeque<RunnerOutcome>>,
         default_outcome: RunnerOutcome,
     }
@@ -1055,27 +1234,31 @@ mod tests {
 
     impl Default for RecordingCommandRunner {
         fn default() -> Self {
-            Self {
-                calls: Mutex::new(Vec::new()),
-                outcomes: Mutex::new(VecDeque::new()),
-                default_outcome: RunnerOutcome::Exit(success_status()),
-            }
+            Self::with_transcripts(Vec::<String>::new())
         }
     }
 
     impl RecordingCommandRunner {
         fn failing() -> Self {
             Self {
-                calls: Mutex::new(Vec::new()),
-                outcomes: Mutex::new(VecDeque::new()),
                 default_outcome: RunnerOutcome::Exit(failure_status()),
+                ..Self::default()
             }
         }
 
         fn with_outcomes(outcomes: impl IntoIterator<Item = RunnerOutcome>) -> Self {
             Self {
-                calls: Mutex::new(Vec::new()),
                 outcomes: Mutex::new(outcomes.into_iter().collect()),
+                ..Self::default()
+            }
+        }
+
+        fn with_transcripts(transcripts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                created: Mutex::new(Vec::new()),
+                transcripts: Mutex::new(transcripts.into_iter().map(Into::into).collect()),
+                outcomes: Mutex::new(VecDeque::new()),
                 default_outcome: RunnerOutcome::Exit(success_status()),
             }
         }
@@ -1084,11 +1267,11 @@ mod tests {
             self.calls.lock().expect("runner calls lock").clone()
         }
 
-        fn record_call(
-            &self,
-            wav_path: &Path,
-            leader_phrase: Option<&str>,
-        ) -> anyhow::Result<ExitStatus> {
+        fn created(&self) -> Vec<String> {
+            self.created.lock().expect("runner created lock").clone()
+        }
+
+        fn record_call(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
             assert!(
                 wav_path.exists(),
                 "runner invoked after capture artifact was removed: {}",
@@ -1097,7 +1280,7 @@ mod tests {
             self.calls
                 .lock()
                 .expect("runner calls lock")
-                .push((wav_path.to_path_buf(), leader_phrase.map(str::to_owned)));
+                .push((wav_path.to_path_buf(), None));
             match self
                 .outcomes
                 .lock()
@@ -1114,26 +1297,167 @@ mod tests {
     const DICTATED_TEXT: &str = "refactor the launcher";
 
     impl AudioCommandRunner for RecordingCommandRunner {
-        fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
-            self.record_call(wav_path, None)
+        fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String> {
+            let status = self.record_call(wav_path)?;
+            if !status.success() {
+                return Err(anyhow!("transcription exited with {status}"));
+            }
+            let queued = self.transcripts.lock().expect("runner transcripts lock").pop_front();
+            Ok(queued.unwrap_or_else(|| DICTATED_TEXT.to_owned()))
         }
 
-        fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String> {
-            let status = self.record_call(wav_path, None)?;
-            if status.success() {
-                Ok(DICTATED_TEXT.to_owned())
-            } else {
-                Err(anyhow!("transcription exited with {status}"))
+        fn create_confirmed_task(
+            &self,
+            commit: ConfirmedAmbientCommit,
+        ) -> anyhow::Result<ExitStatus> {
+            self.created
+                .lock()
+                .expect("runner created lock")
+                .push(commit.into_command_text());
+            Ok(success_status())
+        }
+    }
+
+    /// A clock for the surface's deadline that reads real time on every
+    /// platform (Windows has no boot clock).
+    fn real_clock() -> Arc<dyn Fn() -> Option<Duration> + Send + Sync> {
+        let started = std::time::Instant::now();
+        Arc::new(move || Some(started.elapsed()))
+    }
+
+    /// The real confirm surface with the screen faked: every read-back it
+    /// shows arrives on the returned channel, with the route its input
+    /// handlers answer through; automation is off until the test switches
+    /// it on.
+    fn surface_with_screen(
+        ttl: Duration,
+    ) -> (
+        Arc<ReadBackSurface>,
+        mpsc::Receiver<Shown>,
+        AutomationSwitch,
+    ) {
+        let automation = AutomationSwitch::default();
+        let (shown_tx, shown) = mpsc::channel();
+        let surface = ReadBackSurface::with_presenter(
+            Arc::new(PendingReadBacks::new(real_clock())),
+            Arc::new(Screen(shown_tx)),
+            ttl,
+            automation.probe(),
+        );
+        (Arc::new(surface), shown, automation)
+    }
+
+    fn next_shown(shown: &mpsc::Receiver<Shown>) -> Shown {
+        // A backstop, not a budget: see `wait_until`.
+        shown.recv_timeout(Duration::from_secs(30)).expect("a read-back is shown")
+    }
+
+    /// A person who clicks "Run task" in a native Wayland confirm view the
+    /// moment a read-back is shown. Only tests can plug a presenter in
+    /// (`with_presenter` is `cfg(test)`), and even this one answers only
+    /// through the route, which attests the click.
+    struct ClickingPerson;
+
+    impl ReadBackPresenter for ClickingPerson {
+        fn present(
+            &self,
+            read_back: &ReadBack,
+            route: AnswerRoute,
+        ) -> anyhow::Result<Presentation> {
+            let window = ConfirmViewWindow::native_wayland_for_test();
+            let press = route.press_started();
+            match route.run_from_view(&read_back.nonce, press, window) {
+                AnswerOutcome::Taken => Ok(Presentation::Shown {
+                    close: Box::new(|| {}),
+                    note: Box::new(|_| {}),
+                }),
+                other => Err(anyhow!("the click was not taken: {other:?}")),
+            }
+        }
+    }
+
+    fn confirming_surface() -> Arc<ReadBackSurface> {
+        Arc::new(ReadBackSurface::with_presenter(
+            Arc::new(PendingReadBacks::new(real_clock())),
+            Arc::new(ClickingPerson),
+            Duration::from_secs(30),
+            Arc::new(|| DesktopAutomation::Inactive),
+        ))
+    }
+
+    /// A stand-in `ah` CLI for the always-on tests, run by the real
+    /// `AhCliAudioCommandRunner` across a real process boundary. It plays the
+    /// shared voice pipeline: with `--print-voice-prompt` it prints the next
+    /// of `transcripts` (then the last one again) and creates nothing; any
+    /// other invocation is a task creation. Each invocation's arguments are
+    /// appended to a log, one line per invocation, tab-separated.
+    #[cfg(unix)]
+    struct StubAh {
+        _dir: tempfile::TempDir,
+        bin: PathBuf,
+        log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl StubAh {
+        fn with_transcripts(transcripts: &[&str]) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            const SCRIPT: &str = "#!/bin/sh
+n=$(grep -c -e '--print-voice-prompt' '@LOG@' 2>/dev/null)
+for arg in \"$@\"; do printf '%s\\t' \"$arg\"; done >> '@LOG@'
+printf '\\n' >> '@LOG@'
+case \" $* \" in *' --print-voice-prompt '*)
+  if [ -f \"@DIR@/transcript.${n:-0}\" ]; then cat \"@DIR@/transcript.${n:-0}\";
+  else cat '@DIR@/transcript.last'; fi ;;
+esac
+";
+            let dir = tempfile::tempdir().expect("stub ah directory");
+            let bin = dir.path().join("ah");
+            let log = dir.path().join("invocations.log");
+            for (index, transcript) in transcripts.iter().enumerate() {
+                fs::write(dir.path().join(format!("transcript.{index}")), transcript)
+                    .expect("write a stub transcript");
+            }
+            let last = transcripts.last().copied().unwrap_or_default();
+            fs::write(dir.path().join("transcript.last"), last).expect("write a stub transcript");
+            let script = SCRIPT
+                .replace("@LOG@", &log.display().to_string())
+                .replace("@DIR@", &dir.path().display().to_string());
+            fs::write(&bin, script).expect("write stub ah");
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod stub ah");
+            Self {
+                _dir: dir,
+                bin,
+                log,
             }
         }
 
-        fn run_voice_prompt_file_with_required_leader(
-            &self,
-            wav_path: &Path,
-            leader_phrase: &str,
-        ) -> anyhow::Result<ExitStatus> {
-            self.record_call(wav_path, Some(leader_phrase))
+        fn runner(&self) -> Arc<dyn AudioCommandRunner> {
+            Arc::new(AhCliAudioCommandRunner::with_ah_bin(self.bin.clone()))
         }
+
+        fn invocations(&self) -> Vec<Vec<String>> {
+            let log = fs::read_to_string(&self.log).unwrap_or_default();
+            log.lines()
+                .map(|line| {
+                    let line = line.strip_suffix('\t').unwrap_or(line);
+                    line.split('\t').map(str::to_owned).collect()
+                })
+                .collect()
+        }
+
+        /// The invocations that create a task: those not transcribing.
+        fn task_creations(&self) -> Vec<Vec<String>> {
+            let transcribes = |argv: &Vec<String>| argv.iter().any(|a| a == "--print-voice-prompt");
+            self.invocations().into_iter().filter(|argv| !transcribes(argv)).collect()
+        }
+    }
+
+    fn not_started_because(events: &[AudioEntryEvent], why: &str) -> bool {
+        events.iter().any(
+            |event| matches!(event, AudioEntryEvent::NotStarted { reason } if reason.contains(why)),
+        )
     }
 
     struct TestLog {
@@ -1604,6 +1928,7 @@ mod tests {
             test_voice_config(false),
             event_tx,
             runner.clone(),
+            Arc::new(ReadBackSurface::refusing()),
             capture.clone(),
             Some(before_handoff),
         );
@@ -1864,7 +2189,8 @@ mod tests {
         let wav_data =
             ah_voice::AudioRecorder::encode_wav(&vec![0.02; 16_000], 16_000).expect("audible wav");
         let capture = Arc::new(RecordingAudioCapture::new(wav_data).block_after_first_call());
-        let runner = Arc::new(RecordingCommandRunner::default());
+        let transcript = format!("Harbor, please {DICTATED_TEXT}");
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts([transcript]));
         let (event_tx, event_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let config = VoiceDesktopConfig {
@@ -1880,31 +2206,20 @@ mod tests {
             event_tx,
             runner.clone(),
             capture.clone(),
+            confirming_surface(),
         );
 
-        let saw_sent = (0..100).any(|_| {
-            if event_rx
-                .recv_timeout(Duration::from_millis(25))
-                .is_ok_and(|event| matches!(event, AudioEntryEvent::Sent { .. }))
-            {
-                return true;
-            }
-            false
-        });
+        let _events = wait_for_state(&event_rx, TrayAudioState::Sent);
         stop.store(true, Ordering::SeqCst);
         worker.join().expect("always-on worker joins");
 
-        assert!(saw_sent);
         assert_eq!(
             capture.selections().first(),
             Some(&AudioDeviceSelection::Name(
                 "Fixture microphone".to_string()
             ))
         );
-        assert_eq!(
-            runner.calls().first().and_then(|(_, leader)| leader.as_deref()),
-            Some("Harbor, please")
-        );
+        assert_eq!(runner.created(), vec![DICTATED_TEXT.to_owned()]);
     }
 
     #[test]
@@ -1920,6 +2235,7 @@ mod tests {
             event_tx,
             runner.clone(),
             capture.clone(),
+            Arc::new(ReadBackSurface::refusing()),
         );
 
         let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
@@ -1933,13 +2249,21 @@ mod tests {
         assert!(states(&events).iter().all(|state| *state == TrayAudioState::ListeningEnabled));
     }
 
+    /// Speech that does not open with the configured leader phrase is
+    /// dropped: not read back, nothing created, its clip deleted even when
+    /// recordings are kept.
+    /// Falsifying mutation: build the leader from
+    /// `LeaderPhraseConfig::default()` ("Harbor, please") instead of the
+    /// configuration in `spawn_always_on_listener_with_capture` (a read-back
+    /// is then shown).
     #[test]
-    fn always_on_leader_rejection_passes_configured_phrase_and_returns_to_listening() {
+    fn always_on_leader_rejection_uses_configured_phrase_and_returns_to_listening() {
         let mut log = TestLog::new(
-            "always_on_leader_rejection_passes_configured_phrase_and_returns_to_listening",
+            "always_on_leader_rejection_uses_configured_phrase_and_returns_to_listening",
         );
         let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_after_first_call());
-        let runner = Arc::new(RecordingCommandRunner::failing());
+        let transcripts = ["Harbor, please run the tests"];
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts(transcripts));
         let (event_tx, event_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let config = VoiceDesktopConfig {
@@ -1951,33 +2275,38 @@ mod tests {
             save_audio: true,
             ..test_voice_config(true)
         };
+        let (surface, shown, _automation) = surface_with_screen(Duration::from_secs(30));
         let worker = spawn_always_on_listener_with_capture(
             config,
             stop.clone(),
             event_tx,
             runner.clone(),
             capture,
+            surface,
         );
 
         let mut events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
-        events.extend(wait_for_state(&event_rx, TrayAudioState::Transmitting));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Processing));
         events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
         stop.store(true, Ordering::SeqCst);
         worker.join().expect("always-on worker joins");
         log.write(format!("leader_rejection_events={events:?}"));
 
         assert_eq!(runner.calls().len(), 1);
-        assert_eq!(runner.calls()[0].1.as_deref(), Some("Jarvis, please"));
         assert!(
             !runner.calls()[0].0.exists(),
             "a rejected always-on capture must be deleted"
         );
+        assert!(
+            shown.try_recv().is_err(),
+            "speech not addressed to us is not read back"
+        );
+        assert!(runner.created().is_empty());
         assert_eq!(
             states(&events),
             vec![
                 TrayAudioState::ListeningEnabled,
                 TrayAudioState::Processing,
-                TrayAudioState::Transmitting,
                 TrayAudioState::ListeningEnabled,
             ]
         );
@@ -2032,6 +2361,7 @@ mod tests {
             event_tx,
             runner.clone(),
             capture.clone(),
+            Arc::new(ReadBackSurface::refusing()),
         );
 
         let events = wait_for_state(&event_rx, TrayAudioState::ListeningEnabled);
@@ -2048,5 +2378,402 @@ mod tests {
         );
         assert_eq!(runner.calls().len(), 0);
         assert_eq!(capture.calls(), 1);
+    }
+
+    /// Spawn the always-on listener on `utterances` clips, heard by `runner`,
+    /// read back on `surface`.
+    fn listen(
+        runner: Arc<dyn AudioCommandRunner>,
+        utterances: usize,
+        surface: Arc<ReadBackSurface>,
+    ) -> (
+        Arc<AtomicBool>,
+        mpsc::Receiver<AudioEntryEvent>,
+        thread::JoinHandle<()>,
+    ) {
+        let capture =
+            Arc::new(RecordingAudioCapture::new(audible_wav()).block_after_calls(utterances));
+        let (event_tx, event_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = spawn_always_on_listener_with_capture(
+            test_voice_config(true),
+            stop.clone(),
+            event_tx,
+            runner,
+            capture,
+            surface,
+        );
+        (stop, event_rx, worker)
+    }
+
+    #[cfg(unix)]
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[cfg(unix)]
+    fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+        let at = argv.iter().position(|arg| arg == flag)?;
+        argv.get(at + 1).map(String::as_str)
+    }
+
+    /// An always-on utterance that opens with the leader phrase creates
+    /// nothing by itself. Through the real listener thread and the real `ah`
+    /// runner (a stub `ah` across a process boundary), it is only
+    /// transcribed (`--print-voice-prompt`, no `--voice-required-leader`)
+    /// and read back; with nobody answering, it expires: no task-creating
+    /// invocation, no clip left. Red at e7c6710207, where the listener ran
+    /// `ah task create --voice-prompt-file <wav> --voice-required-leader
+    /// <phrase>`, which created the task at once.
+    /// Falsifying mutations: drop `--print-voice-prompt` from
+    /// `transcription_args` (the stub then records a task creation), or in
+    /// `ReadBackSurface::wait` return a run where it returns
+    /// `Err(Refused::Expired)`.
+    #[cfg(unix)]
+    #[test]
+    fn always_on_utterance_without_confirmation_creates_nothing() {
+        let mut log = TestLog::new("always_on_utterance_without_confirmation_creates_nothing");
+        let ah = StubAh::with_transcripts(&["Harbor, please run the tests"]);
+        let (surface, shown, _automation) = surface_with_screen(Duration::from_millis(300));
+        let (stop, event_rx, worker) = listen(ah.runner(), 1, surface);
+        let read_back = next_shown(&shown);
+        let while_shown = ah.task_creations();
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Cancelled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        let invocations = ah.invocations();
+        log.write(format!("read_back={:?}", read_back.read_back));
+        log.write(format!("events={events:?} invocations={invocations:?}"));
+
+        assert_eq!(read_back.read_back.body, "run the tests");
+        assert_eq!(while_shown, Vec::<Vec<String>>::new());
+        assert_eq!(ah.task_creations(), Vec::<Vec<String>>::new());
+        assert_eq!(invocations.len(), 1, "one transcription, nothing else");
+        let transcription = &invocations[0];
+        assert!(transcription.iter().any(|arg| arg == "--print-voice-prompt"));
+        assert_eq!(flag_value(transcription, "--voice-required-leader"), None);
+        let clip = flag_value(transcription, "--voice-prompt-file").expect("the clip");
+        assert!(!Path::new(clip).exists(), "the clip must be deleted");
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event,
+                AudioEntryEvent::State(TrayAudioState::Transmitting | TrayAudioState::Sent)
+                    | AudioEntryEvent::Starting { .. }
+            )
+        }));
+    }
+
+    /// The positive control: a person's click on "Run task" (a native
+    /// Wayland confirm view, no automation) creates exactly one task, after
+    /// the click and not before, whose prompt is exactly the read-back
+    /// text; the read-back then takes no further click.
+    /// Falsifying mutations: drop the `runner.create_confirmed_task` call
+    /// from the listener (no task), or build `confirmed_task_args` from
+    /// anything but the confirmed command.
+    #[cfg(unix)]
+    #[test]
+    fn always_on_confirmed_read_back_creates_exactly_one_task() {
+        let mut log = TestLog::new("always_on_confirmed_read_back_creates_exactly_one_task");
+        let ah = StubAh::with_transcripts(&["Harbor, please run the  tests"]);
+        let (surface, shown, _automation) = surface_with_screen(Duration::from_secs(30));
+        let (stop, event_rx, worker) = listen(ah.runner(), 1, surface);
+        let read_back = next_shown(&shown);
+        let before_click = ah.task_creations();
+        let clicked = read_back.click_run(ConfirmViewWindow::native_wayland_for_test());
+        let events = wait_for_state(&event_rx, TrayAudioState::Sent);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        let again = read_back.click_run(ConfirmViewWindow::native_wayland_for_test());
+        log.write(format!(
+            "events={events:?} invocations={:?}",
+            ah.invocations()
+        ));
+
+        assert_eq!(before_click, Vec::<Vec<String>>::new());
+        assert_eq!(clicked, AnswerOutcome::Taken);
+        assert_eq!(
+            ah.task_creations(),
+            vec![argv(&["task", "create", "--prompt=run the tests"])]
+        );
+        assert!(events.iter().any(|event| {
+            matches!(event, AudioEntryEvent::Starting { text } if text == "run the tests")
+        }));
+        assert_eq!(again, AnswerOutcome::Unknown);
+    }
+
+    /// Cloud finding 3, end to end: while Agent Harbor's desktop automation
+    /// drives this desktop, a click on "Run task" (as a computer-use agent
+    /// would make it, indistinguishable from the person's in a native
+    /// Wayland view) creates no task; the read-back stays pending and shows
+    /// a note naming the automation. When the automation ends, the person's
+    /// click on the same read-back creates exactly one task.
+    /// Falsifying mutations: make `ConfirmInputs::automation_hold` return
+    /// `None` (both the press-time and the release-time check then pass,
+    /// and the automation's click creates the task; dropping only one of
+    /// the two checks does not falsify this test, as the click is pressed
+    /// and released under automation), or end the read-back on
+    /// `ReadBackAnswer::NotAttested` (the person's click then creates
+    /// nothing).
+    #[test]
+    fn always_on_automation_click_leaves_the_read_back_pending() {
+        let mut log = TestLog::new("always_on_automation_click_leaves_the_read_back_pending");
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts([
+            "Harbor, please push every branch",
+        ]));
+        let (surface, shown, automation) = surface_with_screen(Duration::from_secs(30));
+        automation.set(true);
+        let (stop, event_rx, worker) = listen(
+            Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+            1,
+            surface,
+        );
+        let read_back = next_shown(&shown);
+        let automation_click = read_back.click_run(ConfirmViewWindow::native_wayland_for_test());
+        let note = read_back.next_note();
+        let created_under_automation = runner.created();
+        automation.set(false);
+        let person_click = read_back.click_run(ConfirmViewWindow::native_wayland_for_test());
+        let events = wait_for_state(&event_rx, TrayAudioState::Sent);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!(
+            "automation_click={automation_click:?} note={note:?} \
+             created_under_automation={created_under_automation:?} \
+             person_click={person_click:?} events={events:?}"
+        ));
+
+        assert_eq!(automation_click, AnswerOutcome::Taken);
+        assert!(note.contains("desktop automation is running"), "{note}");
+        assert_eq!(created_under_automation, Vec::<String>::new());
+        assert_eq!(person_click, AnswerOutcome::Taken);
+        assert_eq!(runner.created(), vec!["push every branch".to_owned()]);
+    }
+
+    /// A click the platform cannot report as a person's (the confirm view
+    /// under X11, macOS or Windows) creates no task and spends nothing: the
+    /// read-back stays pending with a note, and expires unconfirmed.
+    /// Falsifying mutation: report `ViewWindowKind::Other` as
+    /// `PlatformInputReport::Hardware` in `ConfirmViewWindow::input_report`
+    /// (the click then creates the task).
+    #[test]
+    fn always_on_unreported_click_creates_nothing() {
+        let mut log = TestLog::new("always_on_unreported_click_creates_nothing");
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts([
+            "Harbor, please push every branch",
+        ]));
+        let (surface, shown, _automation) = surface_with_screen(Duration::from_millis(600));
+        let (stop, event_rx, worker) = listen(
+            Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+            1,
+            surface,
+        );
+        let read_back = next_shown(&shown);
+        let clicked = read_back.click_run(ConfirmViewWindow::other_for_test());
+        let note = read_back.next_note();
+        let events = wait_for_event(
+            &event_rx,
+            "the expiry",
+            |event| matches!(event, AudioEntryEvent::Error(error) if error.contains("expired")),
+        );
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!(
+            "clicked={clicked:?} note={note:?} events={events:?}"
+        ));
+
+        assert_eq!(clicked, AnswerOutcome::Taken);
+        assert!(note.contains("still waiting"), "{note}");
+        assert_eq!(runner.created(), Vec::<String>::new());
+    }
+
+    /// A replayed clip that carries the leader phrase and an "OK" creates
+    /// no task: its "OK" is part of the command read back, an "OK" heard
+    /// alone is not addressed to Agent Harbor (no read-back), and nothing
+    /// heard is ever taken as a confirmation; each request gets a read-back
+    /// of its own with a fresh nonce.
+    /// Falsifying mutation: in `hear_utterance`, create the task when the
+    /// command ends in a confirm word (`ah_voice::is_confirm_utterance` on
+    /// its last word) instead of asking `requests.request`.
+    #[test]
+    fn always_on_replayed_clip_with_leader_and_ok_creates_no_task() {
+        let mut log = TestLog::new("always_on_replayed_clip_with_leader_and_ok_creates_no_task");
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts([
+            "Harbor, please push every branch. OK.",
+            "OK",
+            "Harbor, please push every branch. OK.",
+        ]));
+        let (surface, shown, _automation) = surface_with_screen(Duration::from_millis(200));
+        let (stop, event_rx, worker) = listen(
+            Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+            3,
+            surface,
+        );
+        let first = next_shown(&shown);
+        let second = next_shown(&shown);
+        wait_until("three clips heard", || runner.calls().len() >= 3);
+        let events = drain_events(&event_rx, Duration::from_millis(400));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!(
+            "first={:?} second={:?} events={events:?}",
+            first.read_back, second.read_back
+        ));
+
+        assert_eq!(first.read_back.body, "push every branch. OK.");
+        assert_eq!(second.read_back.body, first.read_back.body);
+        assert_ne!(second.read_back.nonce, first.read_back.nonce);
+        assert!(shown.try_recv().is_err(), "an OK alone is not read back");
+        assert_eq!(runner.created(), Vec::<String>::new());
+    }
+
+    /// A command wider than a read-back shows in full, or one holding a
+    /// bidi override, is refused, not cut or cleaned: no read-back is shown,
+    /// nothing is created, and the person is told why.
+    /// Falsifying mutations: truncate to `MAX_COMMAND_COLUMNS` in
+    /// `confirmable_command` instead of refusing, or strip hidden
+    /// characters there (a read-back is then shown).
+    #[test]
+    fn always_on_command_that_cannot_be_read_back_faithfully_is_refused() {
+        let mut log =
+            TestLog::new("always_on_command_that_cannot_be_read_back_faithfully_is_refused");
+        let long = format!(
+            "Harbor, please run the tests{}",
+            " and then delete the database".repeat(4)
+        );
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts([
+            long.as_str(),
+            "Harbor, please run\u{202E}stset eht\u{202C}",
+        ]));
+        let (surface, shown, _automation) = surface_with_screen(Duration::from_secs(30));
+        let (stop, event_rx, worker) = listen(
+            Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+            2,
+            surface,
+        );
+        let mut events = wait_for_event(&event_rx, "the first refusal", |event| {
+            matches!(event, AudioEntryEvent::NotStarted { .. })
+        });
+        events.extend(wait_for_event(&event_rx, "the second refusal", |event| {
+            matches!(event, AudioEntryEvent::NotStarted { .. })
+        }));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!("events={events:?}"));
+
+        assert!(shown.try_recv().is_err(), "no read-back is shown");
+        assert_eq!(runner.created(), Vec::<String>::new());
+        assert!(not_started_because(&events, "shorter"));
+        assert!(not_started_because(&events, "cannot show"));
+    }
+
+    /// "Edit" creates nothing and asks for the command to be placed into
+    /// the launcher composer (`EditRequested`, which never appends, shows or
+    /// focuses), never as a `Transcript`; "Cancel" creates and places
+    /// nothing.
+    /// Falsifying mutations: confirm on `ReadBackAnswer::Edit` in
+    /// `ReadBackSurface::ask`, or send `Transcript` instead of
+    /// `EditRequested` for `Refused::Edited` in `refusal_event`.
+    #[test]
+    fn always_on_edit_requests_a_placement_and_cancel_drops_it() {
+        let mut log = TestLog::new("always_on_edit_requests_a_placement_and_cancel_drops_it");
+        let mut placed = Vec::new();
+        for edit in [true, false] {
+            let transcripts = ["Harbor, please run the tests"];
+            let runner = Arc::new(RecordingCommandRunner::with_transcripts(transcripts));
+            let (surface, shown, _automation) = surface_with_screen(Duration::from_secs(30));
+            let (stop, event_rx, worker) = listen(
+                Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+                1,
+                surface,
+            );
+            let read_back = next_shown(&shown);
+            let nonce = read_back.read_back.nonce.clone();
+            let answered = if edit {
+                read_back.route.edit(&nonce)
+            } else {
+                read_back.route.cancel(&nonce)
+            };
+            // The refusal's event follows the Cancelled state; the listener
+            // then listens again.
+            let mut events = wait_for_state(&event_rx, TrayAudioState::Cancelled);
+            events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+            stop.store(true, Ordering::SeqCst);
+            worker.join().expect("always-on worker joins");
+            log.write(format!(
+                "edit={edit} answered={answered:?} events={events:?}"
+            ));
+            assert_eq!(answered, AnswerOutcome::Taken);
+            assert_eq!(runner.created(), Vec::<String>::new());
+            let transcript =
+                |event: &AudioEntryEvent| matches!(event, AudioEntryEvent::Transcript { .. });
+            assert!(!events.iter().any(transcript));
+            placed.push(events.iter().find_map(|event| match event {
+                AudioEntryEvent::EditRequested { text } => Some(text.clone()),
+                _ => None,
+            }));
+        }
+        assert_eq!(placed, vec![Some("run the tests".to_owned()), None]);
+    }
+
+    /// Where no surface can report a person's input (macOS, Windows, X11,
+    /// a desktop without an allowlisted notification server or the confirm
+    /// view), an always-on command creates nothing and never touches the
+    /// launcher composer: no `Transcript`, no `EditRequested`; the person is
+    /// told to use hold-to-talk or the launcher.
+    /// Falsifying mutation: route `Refused::Unverifiable` to `Transcript` or
+    /// `EditRequested` in `refusal_event` (ambient text would then reach
+    /// the composer).
+    #[test]
+    fn always_on_without_a_verifiable_surface_creates_nothing() {
+        let mut log = TestLog::new("always_on_without_a_verifiable_surface_creates_nothing");
+        let runner = Arc::new(RecordingCommandRunner::with_transcripts([
+            "Harbor, please run the tests",
+        ]));
+        let (stop, event_rx, worker) = listen(
+            Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+            1,
+            Arc::new(ReadBackSurface::refusing()),
+        );
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Cancelled);
+        events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!("events={events:?}"));
+
+        assert_eq!(runner.created(), Vec::<String>::new());
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event,
+                AudioEntryEvent::Transcript { .. } | AudioEntryEvent::EditRequested { .. }
+            )
+        }));
+        assert!(not_started_because(&events, "hold-to-talk"));
+    }
+
+    /// A transcription that cannot run is reported, not mistaken for speech
+    /// that was not addressed to Agent Harbor, and creates nothing.
+    /// Falsifying mutation: map `Heard::Failed` to the `NotAddressed` arm
+    /// in the listener (a broken recogniser would then go unnoticed).
+    #[test]
+    fn always_on_transcription_failure_is_reported() {
+        let mut log = TestLog::new("always_on_transcription_failure_is_reported");
+        let runner = Arc::new(RecordingCommandRunner::failing());
+        let (stop, event_rx, worker) = listen(
+            Arc::clone(&runner) as Arc<dyn AudioCommandRunner>,
+            1,
+            Arc::new(ReadBackSurface::refusing()),
+        );
+        let mut events = wait_for_state(&event_rx, TrayAudioState::Failed);
+        events.extend(wait_for_event(
+            &event_rx,
+            "the transcription error",
+            |event| matches!(event, AudioEntryEvent::Error(_)),
+        ));
+        stop.store(true, Ordering::SeqCst);
+        worker.join().expect("always-on worker joins");
+        log.write(format!("events={events:?}"));
+
+        assert_eq!(runner.created(), Vec::<String>::new());
     }
 }

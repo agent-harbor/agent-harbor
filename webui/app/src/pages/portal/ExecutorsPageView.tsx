@@ -10,6 +10,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { ExecutorsPage } from '@agent-harbor/platform-contract/executors';
 
 import { UpgradeCTA } from '../../components/platform/UpgradeCTA';
@@ -18,8 +19,8 @@ import { NoOrganization } from './NoOrganization';
 
 export function ExecutorsPageView(props: { vm: ExecutorsPageVM }): JSX.Element {
   return (
-    <Show when={props.vm.offered()} fallback={<UpgradeCTA featureLabel="Executors" />}>
-      <Show when={props.vm.orgId()} fallback={<NoOrganization title="Managed Executors" />}>
+    <Show when={props.vm.offered()} fallback={<UpgradeCTA featureLabel={format(t`Executors`)} />}>
+      <Show when={props.vm.orgId()} fallback={<NoOrganization title={t`Managed Executors`} />}>
         {orgId => (
           <ExecutorsPage
             api={props.vm.api}

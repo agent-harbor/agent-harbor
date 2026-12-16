@@ -29,6 +29,11 @@ tracing = { workspace = true }
 ureq = { workspace = true }
 url = { workspace = true }
 
+# The index inside a repository's state directory is reached through
+# descriptor-relative calls that never follow a link (`src/index_db.rs`).
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [features]
 default = ["fastembed"]
 fastembed = ["dep:fastembed", "dep:libloading", "dep:ort"]

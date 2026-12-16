@@ -11,7 +11,7 @@ The design addresses four orthogonal concerns:
 3. **Mutagen Sync + Remote Build** — continuous sync via Mutagen and building from source on VMs.
 4. **Fleet Orchestrator** — end-to-end coordination of setup, sync, build, and test across a fleet.
 
-Milestones tracking implementation progress are in [Multi-OS-Testing.status.md](../milestones/Multi-OS-Testing.status.md) (M5A–M5H).
+The [Fleet Connect plan](../milestones/Fleet-Connect.milestones.org) tracks remaining fleet execution and observability work. The [Multi-OS Testing archive](../docs/archive/milestone-status/Multi-OS-Testing.md) preserves M5A–M5H results.
 
 ## Context and Motivation
 

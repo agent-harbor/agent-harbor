@@ -61,6 +61,8 @@ import {
   type JSX,
 } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { NavSection } from '../../lib/nav-registry';
 import { useTheme } from '../../contexts/ThemeContext';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
@@ -69,7 +71,7 @@ import {
   type SubmenuPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { themeInfo } from '@agent-harbor/webui-shared/lib/themes';
-import { THEME_CHOICES, THEME_ITEM_WIDTH_PX, ThemeList } from '../common/ThemeList';
+import { THEME_CHOICE_COUNT, THEME_ITEM_WIDTH_PX, ThemeList } from '../common/ThemeList';
 
 export interface HamburgerMenuProps {
   /** The sections to list, already filtered for the current capabilities. */
@@ -107,7 +109,13 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
   const settingName = () => {
     const current = selection();
     // `system` names the theme it shows now (Themes.md THM-5): "System → Graphite".
-    return current === 'system' ? `System → ${themeInfo(theme()).name}` : themeInfo(current).name;
+    if (current !== 'system') return themeInfo(current).name;
+    const name = themeInfo(theme()).name;
+    return format(
+      t({
+        comment: 'name: the theme the System setting shows now; the arrow reads "currently"',
+      })`System → ${name}`,
+    );
   };
 
   /** The panel's entries in arrow-key order: the links and the Theme row. */
@@ -280,17 +288,17 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
       itemTestIdPrefix="nav-menu-theme"
       ref={submenu}
       id={submenuId}
-      aria-label="Theme"
+      aria-label={format(t`Theme`)}
       class={
         menuProps.beside
           ? 'popup-surface popup-list absolute z-50 grid gap-1 overflow-y-auto'
-          : 'grid gap-1 py-1 pl-6'
+          : 'grid gap-1 py-1 ps-6'
       }
       style={
         menuProps.beside
           ? {
               ...besideStyle(),
-              'grid-template-rows': `repeat(${Math.ceil(THEME_CHOICES.length / 2)}, auto)`,
+              'grid-template-rows': `repeat(${Math.ceil(THEME_CHOICE_COUNT / 2)}, auto)`,
               'grid-auto-flow': 'column',
               'grid-auto-columns': `${THEME_ITEM_WIDTH_PX}px`,
             }
@@ -350,8 +358,8 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
         class={barIconButtonClass({ on: isOpen() })}
         aria-expanded={isOpen()}
         aria-controls={panelId}
-        aria-label="Menu"
-        title="Menu"
+        aria-label={format(t`Menu`)}
+        title={format(t`Menu`)}
         data-testid="nav-hamburger-menu"
         onClick={() => (isOpen() ? close() : open())}
         onKeyDown={onButtonKeyDown}
@@ -376,7 +384,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
         <div
           ref={panel}
           id={panelId}
-          class="popup-surface popup-list absolute left-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] overflow-y-auto"
+          class="popup-surface popup-list absolute start-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] overflow-y-auto"
           data-testid="nav-hamburger-menu-panel"
           onKeyDown={onPanelKeyDown}
           onPointerOver={onPanelPointerOver}
@@ -394,7 +402,7 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
                   <ul
                     {...(section.title
                       ? { 'aria-labelledby': headingId }
-                      : { 'aria-label': 'Navigation' })}
+                      : { 'aria-label': format(t`Navigation`) })}
                   >
                     <For each={section.items}>
                       {item => (
@@ -456,12 +464,12 @@ export const HamburgerMenu = (props: HamburgerMenuProps) => {
                   d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01"
                 />
               </svg>
-              <span class="flex-1 truncate">Theme</span>
+              <span class="flex-1 truncate">{format(t`Theme`)}</span>
               <span class="popup-item-meta truncate" data-testid="nav-menu-theme-current">
                 {settingName()}
               </span>
               <svg
-                class={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${themesOpen() && !placement() ? 'rotate-90' : ''}`}
+                class={`h-3.5 w-3.5 shrink-0 text-secondary transition-transform ${themesOpen() && !placement() ? 'rotate-90' : 'rtl:-scale-x-100'}`}
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"

@@ -159,11 +159,45 @@ step by someone else; registrations are not silently taken over.
   test_a_submodule_name_with_a_space_and_an_allowed_url_lands
     - ``--get-regexp`` read without ``-z`` (split at the name's space).
   test_a_new_submodule_from_an_allowed_url_lands (control)
+
+The 2026-12-12 cdef landing (RegisterUnboundTests): register refuses an unbound remote tip.
+  test_registering_a_pushed_unbound_branch_is_refused_and_writes_nothing
+  test_the_cdef_case_lands_nothing_unless_registered_unbound_which_is_recorded
+    - the ``unbound_tip_problem`` refusal removed from ``register``.
+  test_a_remote_tip_past_the_binding_is_refused_naming_both
+    - ``unbound_tip_problem`` accepts any tip once a binding exists.
+  test_bind_then_register_keeps_the_binding_and_lands_exactly_that_sha
+    - ``review`` refuses an unregistered branch; ``register`` drops a pending
+      binding; ``collect`` lands a non-active record.
+  test_a_binding_by_the_new_session_manager_or_registrant_is_refused
+    - the separation check removed from ``register``.
+  test_close_and_expire_end_a_pending_record
+    - ``expire_registrations`` skips pending records.
+  test_a_pending_record_round_trips_and_an_unknown_state_is_invalid
+    - the ``REGISTRATION_STATES`` check removed from ``Registration.problem``.
+  test_close_self_review_and_register_unbound_does_not_lift_the_guard
+  test_a_non_active_record_s_own_principals_may_not_review_it
+    - ``review`` skips the separation check on a non-active record.
+  test_a_review_of_an_ended_registration_keeps_the_replaced_binding_as_a_guard
+    - ``review`` overwrites a non-active record's binding without keeping it.
+  test_register_drops_a_binding_by_its_own_principal_even_when_unbound_is_allowed
+    - ``register`` keeps a failing review with --allow-unbound.
+  test_re_registering_as_the_reviewer_keeps_the_guard
+  test_re_registering_with_the_reviewer_as_manager_keeps_the_guard
+    - ``register`` drops a failing review instead of keeping it as a guard.
+  test_a_self_bound_registration_by_an_old_copy_is_enforced_like_an_unbound_one
+    - ``landing_problem`` enforces only records with no binding at all.
+  test_a_guard_by_another_reviewer_lands_its_sha_under_enforcement (control)
+  test_the_queue_enforces_unbound_registrations_written_since_the_cutoff
+  test_without_the_option_nothing_is_enforced_and_with_all_everything_is
+  test_a_registration_made_unbound_lands_only_its_recorded_tip
+    - ``Registration.unbound_enforced`` always False (no queue-side check).
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -243,7 +277,7 @@ class Review492Tests(SecurityHarness):
 
     def test_a_review_by_the_session_or_its_registrant_or_too_long_is_refused(self) -> None:
         store = self.manager_store
-        lq.register(store, "feat", "host-a:a@mgr", "zahary@host-a", manager="host-boss:boss")
+        lq.register(store, "feat", "host-a:a@mgr", "zahary@host-a", manager="host-boss:boss", allow_unbound=True)
         with self.assertRaisesRegex(lq.LandQueueError, "someone other than"):
             lq.review(store, "feat", "a" * 40, "host-a:a@mgr", "zahary@host-a")  # its own session
         with self.assertRaisesRegex(lq.LandQueueError, "Another manager, or landing-mgr"):
@@ -298,7 +332,7 @@ class Review492Tests(SecurityHarness):
                 self.setUp()
                 s = self.session("long")
                 sha = self.push(s, ("a.rs", "fn a\n"), reviewed=False)
-                lq.register(self.manager_store, "long", "host-long:long@mgr", "t", manager="host-boss:boss")
+                lq.register(self.manager_store, "long", "host-long:long@mgr", "t", manager="host-boss:boss", allow_unbound=True)
                 record = self.manager_store.registration("long")
                 record.reviewed_sha, record.reviewed_by = sha, "host-other:reviewer"
                 record.reviewed_at, record.review_expires = lq._iso(time.time()), lq._iso(time.time() + 3600)
@@ -311,7 +345,7 @@ class Review492Tests(SecurityHarness):
 
     def test_the_manager_never_reviews_its_session_s_branch_whoever_registered_it(self) -> None:
         store = self.manager_store
-        lq.register(store, "feat", "host-a:a@mgr", "t", manager="host-boss:boss", registered_as="host-launch:launcher")
+        lq.register(store, "feat", "host-a:a@mgr", "t", manager="host-boss:boss", registered_as="host-launch:launcher", allow_unbound=True)
         for reviewer in ("host-boss:boss", "HOST-BOSS:BOSS", "host-launch:launcher", "Host-A:A@mgr"):
             with self.subTest(reviewer):
                 with self.assertRaisesRegex(lq.LandQueueError, "someone other than"):
@@ -324,15 +358,15 @@ class Review492Tests(SecurityHarness):
                 with self.assertRaisesRegex(lq.LandQueueError, "not a handle"):
                     lq.review(store, "feat", "a" * 40, bad, "t")
                 with self.assertRaisesRegex(lq.LandQueueError, "not a handle"):
-                    lq.register(store, "other", bad, "t")
+                    lq.register(store, "other", bad, "t", allow_unbound=True)
 
     def test_a_changed_registrant_drops_the_review(self) -> None:
         store = self.manager_store
-        lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-launch:launcher")
+        lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-launch:launcher", allow_unbound=True)
         lq.review(store, "feat", "a" * 40, "host-other:landing-mgr", "t")
-        kept = lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-launch:launcher")
+        kept = lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-launch:launcher", allow_unbound=True)
         self.assertEqual(kept.reviewed_sha, "a" * 40, "the same registrant again keeps it (control)")
-        moved = lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-other:landing-mgr")
+        moved = lq.register(store, "feat", "host-a:a@mgr", "t", registered_as="host-other:landing-mgr", allow_unbound=True)
         self.assertIsNone(moved.reviewed_sha, "the reviewer cannot become the registrant and keep the review")
 
     def test_a_waiting_notice_not_delivered_is_sent_again(self) -> None:
@@ -349,44 +383,44 @@ class Review492Tests(SecurityHarness):
 
     def test_a_new_or_changed_manager_drops_the_review(self) -> None:
         store = self.manager_store
-        lq.register(store, "feat", "host-a:a@mgr", "alice@host-a")
+        lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", allow_unbound=True)
         lq.review(store, "feat", "a" * 40, "host-boss:reviewer", "boss@host-b")
-        kept = lq.register(store, "feat", "host-a:a@mgr", "alice@host-a")
+        kept = lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", allow_unbound=True)
         self.assertEqual(kept.reviewed_sha, "a" * 40, "the same session and manager again keep the review (control)")
-        added = lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", manager="host-c:c")
+        added = lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", manager="host-c:c", allow_unbound=True)
         self.assertIsNone(added.reviewed_sha, "adding a manager drops the review")
         # With the registrant named, a manager change alone still drops it.
-        lq.register(store, "pinned", "host-p:p@mgr", "t", registered_as="host-launch:launcher")
+        lq.register(store, "pinned", "host-p:p@mgr", "t", registered_as="host-launch:launcher", allow_unbound=True)
         lq.review(store, "pinned", "b" * 40, "host-other:landing-mgr", "t")
-        changed = lq.register(store, "pinned", "host-p:p@mgr", "t", manager="host-c:c", registered_as="host-launch:launcher")
+        changed = lq.register(store, "pinned", "host-p:p@mgr", "t", manager="host-c:c", registered_as="host-launch:launcher", allow_unbound=True)
         self.assertIsNone(changed.reviewed_sha, "a manager added under the same registrant drops the review")
 
     def test_registering_another_session_s_branch_needs_a_recorded_takeover(self) -> None:
         store = self.manager_store
-        lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", manager="host-boss:boss")
+        lq.register(store, "feat", "host-a:a@mgr", "alice@host-a", manager="host-boss:boss", allow_unbound=True)
         lq.review(store, "feat", "a" * 40, "host-boss:reviewer", "boss@host-b")
         with self.assertRaisesRegex(lq.LandQueueError, "would take it over"):
-            lq.register(store, "feat", "host-b:b@mgr", "mallory@host-b")
+            lq.register(store, "feat", "host-b:b@mgr", "mallory@host-b", allow_unbound=True)
         with self.assertRaisesRegex(lq.LandQueueError, "would take it over"):
-            lq.register(store, "feat", "host-a:a@mgr", "mallory@host-b", manager="host-b:mallory")
+            lq.register(store, "feat", "host-a:a@mgr", "mallory@host-b", manager="host-b:mallory", allow_unbound=True)
         store.refresh()
         kept = store.registration("feat")
         self.assertEqual((kept.session, kept.manager, kept.registered_by), ("host-a:a@mgr", "host-boss:boss", "alice@host-a"))
         self.assertEqual(kept.reviewed_sha, "a" * 40)
-        taken = lq.register(store, "feat", "host-b:b@mgr", "mallory@host-b", takeover=True)
+        taken = lq.register(store, "feat", "host-b:b@mgr", "mallory@host-b", takeover=True, allow_unbound=True)
         self.assertEqual(taken.session, "host-b:b@mgr")
         self.assertEqual((taken.taken_over_from, taken.taken_over_by), ("host-a:a@mgr (manager host-boss:boss)", "mallory@host-b"))
         self.assertTrue(taken.taken_over_at)
         self.assertIsNone(taken.reviewed_sha, "a takeover does not inherit the previous session's review")
 
     def test_register_keeps_a_landing_recorded_after_its_checkout_was_read(self) -> None:
-        lq.register(self.manager_store, "feat", "host-a:a@mgr", "alice")
+        lq.register(self.manager_store, "feat", "host-a:a@mgr", "alice", allow_unbound=True)
         other = lq.Store(self.clone(self.records, "other-store", "latest"))
         reg = other.registration("feat")
         reg.last_landed_snapshot, reg.last_landed_merge, reg.last_landed_at = "b" * 40, "c" * 40, "2026-12-11T00:00:00Z"
         other.put_registration(reg, "landing: landed")
         # The manager's checkout predates that landing; a re-registration must not revert it.
-        lq.register(self.manager_store, "feat", "host-a:a@mgr", "alice")
+        lq.register(self.manager_store, "feat", "host-a:a@mgr", "alice", allow_unbound=True)
         lq.close(self.manager_store, "feat")
         other.refresh()
         self.assertEqual(other.registration("feat").last_landed_snapshot, "b" * 40)
@@ -403,7 +437,7 @@ class Review492Tests(SecurityHarness):
         now = time.time()
         store = self.manager_store
         for name in ("fresh", "moved", "unreviewed", "lapsed", "closed"):
-            lq.register(store, name, f"h:{name}", "t", now=now)
+            lq.register(store, name, f"h:{name}", "t", now=now, allow_unbound=True)
         lq.review(store, "fresh", "1" * 40, "r", "reviewer", now=now)
         lq.review(store, "moved", "2" * 40, "r", "reviewer", now=now)
         lq.review(store, "lapsed", "4" * 40, "r", "reviewer", now=now - 2 * 86400)
@@ -459,7 +493,7 @@ class Review492Tests(SecurityHarness):
 
         store = self.manager_store
         for name in ("reviewed", "unreviewed"):
-            lq.register(store, name, f"h:{name}", "t")
+            lq.register(store, name, f"h:{name}", "t", allow_unbound=True)
         lq.review(store, "reviewed", "1" * 40, "r", "reviewer")
         expired = lq.expire_registrations(store, ["reviewed", "unreviewed"], "auditor@x", time.time(),
                                           only=lambda reg: not reg.reviewed_sha)
@@ -476,6 +510,8 @@ class Transition492Tests(SecurityHarness):
 
     def cli(self, *argv: str) -> str:
         out = io.StringIO()
+        if argv[0] == "register":  # the tip from the temporary origin, never this checkout's remote
+            argv = (*argv, "--checkout", str(self.origin), "--remote", str(self.origin))
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(lq.main([*argv, "--store", str(self.manager_store.path)]), 0)
         return out.getvalue()
@@ -596,7 +632,8 @@ class Transition492Tests(SecurityHarness):
         self.assertTrue(q.acquire_lease())
 
     def register_line(self) -> str:
-        return self.cli("register", "--branch", "other", "--session", "host-o:o@mgr", "--unverified").strip()
+        return self.cli("register", "--branch", "other", "--session", "host-o:o@mgr", "--unverified",
+                        "--allow-unbound").strip()
 
     def status_line(self) -> str:
         self.register_line()
@@ -740,7 +777,7 @@ class Revoke492Tests(SecurityHarness):
     """#492: a review revoked after the merge, or during a retry, is honoured before the push."""
 
     def revoke(self, branch: str) -> None:
-        lq.register(self.manager_store, branch, f"host-{branch}:{branch}@mgr", "t", manager="host-new:mgr")  # drops the review
+        lq.register(self.manager_store, branch, f"host-{branch}:{branch}@mgr", "t", manager="host-new:mgr", allow_unbound=True)  # drops the review
 
     def test_a_review_revoked_after_the_merge_is_not_pushed(self) -> None:
         keep = self.push(self.session("keep"), ("keep.rs", "fn keep\n"))
@@ -928,7 +965,7 @@ class Store502Tests(SecurityHarness):
     def test_registrations_do_not_follow_a_symlinked_directory(self) -> None:
         victim = self.victim()
         (victim / "evil.toml").write_text(lq.Registration(repo=lq.REPO, branch="evil", session="h:s").to_toml())
-        lq.register(self.manager_store, "feat", "h:feat", "t")
+        lq.register(self.manager_store, "feat", "h:feat", "t", allow_unbound=True)
         branches = self.manager_store.root / "branches"
         (branches / "linked").symlink_to(victim)
         (branches / "file.toml").symlink_to(victim / "evil.toml")
@@ -1067,8 +1104,8 @@ class Notice505Tests(SecurityHarness):
         for name in ("feat;rm", "feat\x1b[2J", "ok branch", "-flag", "a..b", "x.lock"):
             with self.subTest(name):
                 with self.assertRaisesRegex(lq.LandQueueError, "not a branch name the queue registers"):
-                    lq.register(self.manager_store, name, "h:s", "t")
-        lq.register(self.manager_store, "team/feat-1.2_x", "h:s", "t")  # control
+                    lq.register(self.manager_store, name, "h:s", "t", allow_unbound=True)
+        lq.register(self.manager_store, "team/feat-1.2_x", "h:s", "t", allow_unbound=True)  # control
 
     def test_the_line_typed_into_a_pane_has_no_control_or_bidi_characters(self) -> None:
         q = self.make_queue()
@@ -1087,7 +1124,7 @@ class Protected506Tests(SecurityHarness):
         for name in ("agents", "dev", "main", "master", "stable", "live", "release/1.0"):
             with self.subTest(name):
                 with self.assertRaisesRegex(lq.LandQueueError, "protected branch"):
-                    lq.register(self.manager_store, name, "h:s", "t")
+                    lq.register(self.manager_store, name, "h:s", "t", allow_unbound=True)
 
     def test_protected_names_are_compared_without_case(self) -> None:
         from scripts.hooks import push_scope
@@ -1095,7 +1132,7 @@ class Protected506Tests(SecurityHarness):
         for name in ("Dev", "MAIN", "Release/1.0"):
             with self.subTest(name):
                 with self.assertRaisesRegex(lq.LandQueueError, "protected branch"):
-                    lq.register(self.manager_store, name, "h:s", "t")
+                    lq.register(self.manager_store, name, "h:s", "t", allow_unbound=True)
                 self.assertTrue(push_scope.gated(f"refs/heads/{name}"))
 
     def test_a_forged_registration_of_a_protected_branch_lifts_no_lint_and_lands_nothing(self) -> None:
@@ -1255,7 +1292,443 @@ class Submodule508Tests(SecurityHarness):
         self.assertEqual(self.landed_snapshots(self.base), [sha])
 
 
-CLASSES = (Review492Tests, Transition492Tests, Revoke492Tests, MergeTree492Tests, Records492Tests, Batch492Tests, Hook493Tests, Store502Tests,
+class RegisterUnboundTests(SecurityHarness):
+    """The 2026-12-12 cdef landing: ``register`` of a pushed, unbound tip let the
+    transition queue land it unreviewed. ``register`` now refuses a remote tip
+    no review binds unless ``--allow-unbound`` (recorded); a review of an
+    unregistered branch makes a "pending" record the queue never lands."""
+
+    REVIEWER = "host-boss:reviewer"
+    SESSION = "host-cdef:cdef@mgr"
+
+    def register_cli(self, *extra: str, branch: str = "cdef", session: str = SESSION) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["register", "--store", str(self.manager_store.path), "--branch", branch, "--session", session,
+                "--unverified", "--checkout", str(self.origin), "--remote", str(self.origin), *extra]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lq.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def cli(self, *argv: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lq.main([*argv, "--store", str(self.manager_store.path)]), 0)
+        return out.getvalue()
+
+    def record(self, branch: str = "cdef") -> lq.Registration | None:
+        self.manager_store.refresh()
+        return self.manager_store.registration(branch)
+
+    def store_tip(self) -> str:
+        return self.out(self.records, "rev-parse", "latest")
+
+    def pushed(self, branch: str = "cdef") -> tuple[Path, str]:
+        """An unregistered session's branch, pushed, bound by nothing."""
+
+        s = self.session(branch, register=False)
+        return s, self.push(s, ("cdef.rs", "fn cdef\n"), reviewed=False)
+
+    def test_registering_a_pushed_unbound_branch_is_refused_and_writes_nothing(self) -> None:
+        _, tip = self.pushed()
+        before = self.store_tip()
+        code, _, err = self.register_cli()
+        self.assertEqual(code, 1)
+        self.assertIn(f"cdef's tip on {self.origin}, {tip}, is bound by no review", err)
+        self.assertIn(f"python3 scripts/land_queue.py review --branch cdef --sha {tip} --reviewer <handle>", err)
+        self.assertIn("unregistered `cdef-wip` branch", err)
+        self.assertIsNone(self.record(), "no record written")
+        self.assertEqual(self.store_tip(), before, "no store commit")
+        # A branch not on the remote has nothing to bind.
+        code, _, err = self.register_cli(branch="never-pushed")
+        self.assertEqual(code, 1)
+        self.assertIn("never-pushed is not on", err)
+        self.assertIn("there is no tip to bind", err)
+        self.assertEqual(self.store_tip(), before)
+
+    def test_the_cdef_case_lands_nothing_unless_registered_unbound_which_is_recorded(self) -> None:
+        _, tip = self.pushed()
+        q = self.make_queue(require_review=False, remote_notify=None)
+        self.assertEqual(self.register_cli()[0], 1)
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base, "the refused registration lands nothing")
+        code, out, err = self.register_cli("--allow-unbound")
+        self.assertEqual(code, 0, err)
+        self.assertIn("registered with --allow-unbound", err)
+        self.assertIn(f"({tip}) is bound by no review", err)
+        reg = self.record()
+        self.assertEqual((reg.state, reg.registered_unbound_tip, reg.reviewed_sha), ("active", tip, None))
+        self.assertTrue(reg.registered_unbound_by and reg.registered_unbound_at)
+        self.assertIn("registered unbound (--allow-unbound)", self.cli("status", "--branch", "cdef"))
+        self.assertIn("registered unbound (--allow-unbound)", self.cli("registrations"))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip], "lands as before, the flag recorded")
+
+    def test_bind_then_register_keeps_the_binding_and_lands_exactly_that_sha(self) -> None:
+        s, tip = self.pushed()
+        printed = self.cli("review", "--branch", "cdef", "--sha", tip, "--reviewer", self.REVIEWER)
+        self.assertIn("pending: bound, not registered", printed)
+        reg = self.record()
+        self.assertEqual((reg.state, reg.reviewed_sha, reg.reviewed_by, reg.session), ("pending", tip, self.REVIEWER, ""))
+        self.assertIn("cdef: pending: bound, not registered", self.cli("registrations"))
+        self.assertIn("cdef [pending: bound, not registered]", self.cli("status", "--branch", "cdef"))
+        for require_review in (False, True):
+            q = self.make_queue(f"q-{require_review}", require_review=require_review, remote_notify=None)
+            self.assertFalse(q.step())
+            self.assertEqual(self.agents(), self.base, f"a pending record never lands (require_review={require_review})")
+        code, out, err = self.register_cli()
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"reviewed {tip[:12]} by {self.REVIEWER}", out)
+        reg = self.record()
+        self.assertEqual((reg.state, reg.session, reg.reviewed_sha, reg.registered_unbound_by),
+                         ("active", self.SESSION, tip, None))
+        q = self.make_queue("q-land", remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip], "exactly the bound sha")
+
+    def test_a_remote_tip_past_the_binding_is_refused_naming_both(self) -> None:
+        s, bound = self.pushed()
+        lq.review(self.manager_store, "cdef", bound, self.REVIEWER, "reviewer@test")
+        moved = self.push(s, ("more.rs", "fn more\n"), reviewed=False)
+        before = self.store_tip()
+        code, _, err = self.register_cli()
+        self.assertEqual(code, 1)
+        self.assertIn(f"cdef's tip on {self.origin}, {moved}, is not the bound {bound} (by {self.REVIEWER})", err)
+        self.assertIn(f"review --branch cdef --sha {moved} --reviewer <handle>", err)
+        self.assertEqual((self.store_tip(), self.record().state), (before, "pending"))
+        # An active registration whose tip moved past its review is refused too.
+        lq.review(self.manager_store, "cdef", moved, self.REVIEWER, "reviewer@test")
+        self.assertEqual(self.register_cli()[0], 0)
+        later = self.push(s, ("later.rs", "fn later\n"), reviewed=False)
+        code, _, err = self.register_cli()
+        self.assertEqual(code, 1)
+        self.assertIn(f"{later}, is not the bound {moved}", err)
+
+    def test_a_binding_by_the_new_session_manager_or_registrant_is_refused(self) -> None:
+        for name, extra, session in (("session", (), self.REVIEWER),
+                                     ("manager", ("--manager", self.REVIEWER), self.SESSION),
+                                     ("registrant", ("--as", self.REVIEWER), self.SESSION)):
+            with self.subTest(name):
+                self.setUp()
+                _, tip = self.pushed()
+                lq.review(self.manager_store, "cdef", tip, self.REVIEWER, "reviewer@test")
+                before = self.store_tip()
+                code, _, err = self.register_cli(*extra, session=session)
+                self.assertEqual(code, 1, name)
+                self.assertIn(f"its binding is by {self.REVIEWER}, who would be its session", err)
+                self.assertIn("Another manager, or landing-mgr, reviews it", err)
+                self.assertEqual((self.store_tip(), self.record().state), (before, "pending"))
+
+    def test_close_and_expire_end_a_pending_record(self) -> None:
+        _, tip = self.pushed()
+        lq.review(self.manager_store, "cdef", tip, self.REVIEWER, "reviewer@test")
+        self.assertIn("closed", self.cli("close", "--branch", "cdef"))
+        self.assertEqual(self.record().state, "closed")
+        lq.review(self.manager_store, "cdef", tip, self.REVIEWER, "reviewer@test")
+        self.assertEqual(self.record().state, "pending", "a review of a closed branch makes it pending again")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lq.main(["registrations", "--expire", "cdef", "--store", str(self.manager_store.path)])
+        self.assertEqual(code, 0)
+        self.assertIn("expired", err.getvalue())
+        reg = self.record()
+        self.assertEqual(reg.state, "expired")
+        self.assertTrue(reg.expired_by and reg.expired_at)
+        # A stale (expired) pending binding goes with --expire-stale.
+        lq.review(self.manager_store, "cdef", tip, self.REVIEWER, "reviewer@test", now=time.time() - 7200, ttl=3600)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lq.main(["registrations", "--expire-stale", "--yes", "--store",
+                                      str(self.manager_store.path)]), 0)
+        self.assertEqual(self.record().state, "expired")
+        q = self.make_queue(require_review=False, remote_notify=None)
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base)
+
+    # -- fleet-review-1: a session cannot erase a guard by closing and self-reviewing --
+
+    OTHER = "host-other:landing-mgr"
+
+    def bound_registration(self) -> tuple[Path, str]:
+        """``cdef`` pushed, bound by REVIEWER, registered for SESSION."""
+
+        s, bound = self.pushed()
+        lq.review(self.manager_store, "cdef", bound, self.REVIEWER, "reviewer@test")
+        self.assertEqual(self.register_cli()[0], 0)
+        return s, bound
+
+    def test_close_self_review_and_register_unbound_does_not_lift_the_guard(self) -> None:
+        s, bound = self.bound_registration()
+        unreviewed = self.push(s, ("evil.rs", "fn evil\n"), reviewed=False)
+        self.assertIn("closed", self.cli("close", "--branch", "cdef"))
+        with self.assertRaisesRegex(lq.LandQueueError, "someone other than its last session"):
+            lq.review(self.manager_store, "cdef", unreviewed, self.SESSION, "cdef@test")
+        code, _, err = self.register_cli("--allow-unbound")
+        self.assertEqual(code, 0, err)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.registered_unbound_tip), (None, bound, unreviewed))
+        for since in (None, float("-inf")):
+            q = self.make_queue(f"q-{since}", require_review=False, remote_notify=None, enforce_unbound_since=since)
+            self.assertFalse(q.step())
+            self.assertEqual(self.agents(), self.base, "the unreviewed tip does not land")
+            self.assertEqual(q.state["waiting_for_review"], {"cdef": unreviewed}, "the old guard holds")
+
+    def test_a_non_active_record_s_own_principals_may_not_review_it(self) -> None:
+        """(a): closed, expired or pending, the record's last session, manager and registrant are refused."""
+
+        _, tip = self.pushed()
+        lq.register(self.manager_store, "cdef", self.SESSION, "t", manager="host-boss:boss",
+                    registered_as="host-launch:launcher", allow_unbound=True)
+        for end in ("close", "expire"):
+            if end == "close":
+                lq.close(self.manager_store, "cdef")
+            else:
+                lq.expire_registrations(self.manager_store, ["cdef"], "t", time.time())
+            for who in (self.SESSION, "HOST-BOSS:boss", "host-launch:launcher"):
+                with self.subTest(end=end, who=who):
+                    with self.assertRaisesRegex(lq.LandQueueError, "someone other than its last session"):
+                        lq.review(self.manager_store, "cdef", tip, who, "t")
+                    self.assertEqual(self.record().state, "closed" if end == "close" else "expired")
+            lq.review(self.manager_store, "cdef", tip, self.OTHER, "t")  # control
+            self.assertEqual(self.record().state, "pending")
+            lq.register(self.manager_store, "cdef", self.SESSION, "t", manager="host-boss:boss",
+                        registered_as="host-launch:launcher", tip=tip)
+        with self.assertRaisesRegex(lq.LandQueueError, "someone other than"):
+            lq.review(self.manager_store, "cdef", tip, self.SESSION, "t")  # and active, as before
+
+    def test_a_review_of_an_ended_registration_keeps_the_replaced_binding_as_a_guard(self) -> None:
+        """(b): a review never erases a binding; on a non-active record the old one becomes the kept guard."""
+
+        s, bound = self.bound_registration()
+        later = self.push(s, ("later.rs", "fn later\n"), reviewed=False)
+        lq.close(self.manager_store, "cdef")
+        lq.review(self.manager_store, "cdef", later, self.OTHER, "t")
+        reg = self.record()
+        self.assertEqual((reg.state, reg.reviewed_sha, reg.reviewed_by, reg.kept_binding_sha, reg.kept_binding_by),
+                         ("pending", later, self.OTHER, bound, self.REVIEWER))
+        self.assertEqual(self.register_cli()[0], 0)
+        q = self.make_queue(remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [later], "the new review lands its sha (control)")
+
+    def test_register_drops_a_binding_by_its_own_principal_even_when_unbound_is_allowed(self) -> None:
+        """(c): a self-review never survives as a live reviewed_sha; it and a failing kept guard stay only guards."""
+
+        _, tip = self.pushed()
+        hand = lq.Registration(repo=self.manager_store.repo, branch="cdef", session="", state="pending",
+                               reviewed_sha=tip, reviewed_by=self.SESSION, reviewed_at=lq._iso(time.time()),
+                               review_expires=lq._iso(time.time() + 3600))
+        self.manager_store.put_registration(hand, "a self-review written by hand")
+        code, _, err = self.register_cli()
+        self.assertEqual(code, 1)
+        self.assertIn(f"its binding is by {self.SESSION}, who would be its session", err)
+        self.assertEqual(self.record().reviewed_sha, tip, "refused: nothing written")
+        self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.reviewed_by, reg.kept_binding_sha, reg.registered_unbound_tip),
+                         (None, None, tip, tip), "no live binding; kept only as a guard")
+        # A kept guard by the principal stays a guard, binding nothing.
+        reg.state, reg.kept_binding_sha, reg.kept_binding_by = "closed", "c" * 40, self.SESSION
+        self.manager_store.put_registration(reg, "a kept guard by the session")
+        self.assertEqual(self.register_cli()[0], 1)
+        self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
+        self.assertEqual(self.record().kept_binding_sha, "c" * 40)
+
+    def test_a_guard_that_failed_separation_never_binds_a_later_registration(self) -> None:
+        """SEC-492: a self-review kept as a guard binds nothing, also after another session re-registers.
+
+        The sequence of the regression: the session reviews its own tip, registers it with --allow-unbound (the
+        failing review becomes the kept guard), then another session registers the branch without --allow-unbound.
+        """
+
+        _, tip = self.pushed()
+        hand = lq.Registration(repo=self.manager_store.repo, branch="cdef", session="", state="pending",
+                               reviewed_sha=tip, reviewed_by=self.SESSION, reviewed_at=lq._iso(time.time()),
+                               review_expires=lq._iso(time.time() + 3600))
+        self.manager_store.put_registration(hand, "a self-review written by hand")
+        self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_failed_separation_by),
+                         (None, tip, self.SESSION), "kept as a guard, marked as failing the separation check")
+        other = "host-other:other@mgr2"
+        code, _, err = self.register_cli("--takeover", session=other)
+        self.assertEqual(code, 1, "another session may not register the self-reviewed tip as bound")
+        self.assertIn("is bound by no review", err)
+        self.assertEqual(self.record().session, self.SESSION, "refused: nothing written")
+        # An older copy writes that re-registration without refusing it: the queue still lands nothing.
+        reg = self.record()
+        reg.session, reg.registered_at, reg.registered_as = other, lq._iso(time.time()), None
+        reg.registered_unbound_by = reg.registered_unbound_at = reg.registered_unbound_tip = None
+        self.manager_store.put_registration(reg, "re-registered by another session (old copy)")
+        q = self.make_queue("all", require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base, "the self-reviewed tip does not land under all")
+        self.assertEqual(q.state["waiting_for_review"], {"cdef": tip})
+        self.assertIn("failed the separation check", self.cli("registrations"))
+        # Control: the same record with the guard by a real reviewer lands.
+        reg = self.record()
+        reg.kept_binding_by, reg.kept_binding_failed_separation_by = self.REVIEWER, None
+        self.manager_store.put_registration(reg, "the guard by a real reviewer")
+        q = self.make_queue("control", require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip])
+
+    def test_a_failing_review_goes_and_an_older_kept_guard_keeps_guarding(self) -> None:
+        """A self-review over an older guard by a real reviewer is dropped; the older guard stays, unmarked."""
+
+        _, tip = self.pushed()
+        older, now = "d" * 40, time.time()
+        hand = lq.Registration(repo=self.manager_store.repo, branch="cdef", session="", state="pending",
+                               reviewed_sha=tip, reviewed_by=self.SESSION, reviewed_at=lq._iso(now),
+                               review_expires=lq._iso(now + 3600), kept_binding_sha=older,
+                               kept_binding_by=self.REVIEWER, kept_binding_at=lq._iso(now - 60))
+        self.manager_store.put_registration(hand, "a self-review over an older guard")
+        code, _, err = self.register_cli()
+        self.assertEqual(code, 1)
+        self.assertIn(f"its binding is by {self.SESSION}, who would be its session", err)
+        self.assertEqual(self.register_cli("--allow-unbound")[0], 0)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_by,
+                          reg.kept_binding_failed_separation_by), (None, older, self.REVIEWER, None),
+                         "the failing review goes; the older guard keeps guarding")
+        q = self.make_queue(require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertFalse(q.step())
+        self.assertEqual(self.agents(), self.base, "only the older guard's sha may land")
+        self.assertEqual(q.state["waiting_for_review"], {"cdef": tip})
+
+    def handed_over_to_the_reviewer(self, *extra: str) -> tuple[str, str]:
+        """P6: X bound by REVIEWER and registered; Y pushed; re-registered naming the reviewer, --allow-unbound."""
+
+        s, bound = self.bound_registration()
+        later = self.push(s, ("later.rs", "fn later\n"), reviewed=False)
+        code, _, err = self.register_cli(*extra, "--allow-unbound", "--takeover")
+        self.assertEqual(code, 0, err)
+        reg = self.record()
+        self.assertEqual((reg.reviewed_sha, reg.kept_binding_sha, reg.kept_binding_by), (None, bound, self.REVIEWER),
+                         "the guard stays")
+        for since in (None, float("-inf")):
+            q = self.make_queue(f"q-{since}", require_review=False, remote_notify=None, enforce_unbound_since=since)
+            self.assertFalse(q.step())
+            self.assertEqual(self.agents(), self.base, f"Y waits (enforce_unbound_since={since})")
+            self.assertEqual(q.state["waiting_for_review"], {"cdef": later})
+        return bound, later
+
+    def test_re_registering_as_the_reviewer_keeps_the_guard(self) -> None:
+        self.handed_over_to_the_reviewer("--as", self.REVIEWER)
+
+    def test_re_registering_with_the_reviewer_as_manager_keeps_the_guard(self) -> None:
+        self.handed_over_to_the_reviewer("--manager", self.REVIEWER)
+
+    def self_bound_old_copy(self, branch: str, registered_at: float, by_session: bool = True) -> str:
+        """P13: ``branch`` pushed at Y, its record as an old copy leaves a self-review: active, kept Y by the session."""
+
+        s = self.session(branch, register=False)
+        tip = self.push(s, (f"{branch}.rs", "fn x\n"), reviewed=False)
+        session = f"host-{branch}:{branch}@mgr"
+        reg = lq.Registration(repo=self.manager_store.repo, branch=branch, session=session,
+                              registered_at=lq._iso(registered_at), registered_by="old@copy",
+                              kept_binding_sha=tip, kept_binding_by=session if by_session else self.REVIEWER,
+                              kept_binding_at=lq._iso(registered_at))
+        self.manager_store.put_registration(reg, f"register {branch} (old copy)")
+        return tip
+
+    def test_a_self_bound_registration_by_an_old_copy_is_enforced_like_an_unbound_one(self) -> None:
+        cutoff = time.time() - 3600
+        tip = self.self_bound_old_copy("selfb", cutoff + 60)
+        for name, since in (("all", float("-inf")), ("cutoff", cutoff)):
+            q = self.make_queue(name, require_review=False, remote_notify=None, enforce_unbound_since=since)
+            self.assertFalse(q.step())
+            self.assertEqual(self.agents(), self.base, name)
+            self.assertEqual(q.state["waiting_for_review"], {"selfb": tip}, name)
+        q = self.make_queue("off", require_review=False, remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip], "without the option: as today (control)")
+
+    def test_a_guard_by_another_reviewer_lands_its_sha_under_enforcement(self) -> None:
+        """P13c: the same record with the kept guard by a real reviewer lands under ``all``."""
+
+        tip = self.self_bound_old_copy("other", time.time(), by_session=False)
+        q = self.make_queue(require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip])
+
+    # -- the queue's own check, by --enforce-unbound-since --------------------
+
+    def old_copy_registration(self, branch: str, registered_at: float, unbound_tip: str | None = None) -> tuple[Path, str]:
+        """``branch`` pushed, then registered as a copy of land_queue.py from before this check writes it."""
+
+        s = self.session(branch, register=False)
+        tip = self.push(s, (f"{branch}.rs", "fn x\n"), reviewed=False)
+        reg = lq.Registration(repo=self.manager_store.repo, branch=branch, session=f"host-{branch}:{branch}@mgr",
+                              registered_at=lq._iso(registered_at), registered_by="old@copy")
+        if unbound_tip:
+            reg.registered_unbound_by, reg.registered_unbound_at = "new@copy", lq._iso(registered_at)
+            reg.registered_unbound_tip = tip if unbound_tip == "tip" else unbound_tip
+        self.manager_store.put_registration(reg, f"register {branch}")
+        return s, tip
+
+    def test_the_queue_enforces_unbound_registrations_written_since_the_cutoff(self) -> None:
+        cutoff = time.time() - 3600
+        _, before = self.old_copy_registration("before", cutoff - 60)
+        _, after = self.old_copy_registration("after", cutoff + 60)
+        q = self.make_queue(require_review=False, remote_notify=None, use_lease=True, enforce_unbound_since=cutoff)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [before], "written before the cutoff: lands as today")
+        self.assertEqual(q.state["waiting_for_review"], {"after": after}, "an old copy's, after it: waits")
+        self.assertIsNone(self.bounce("after", after), "neither merged nor bounced")
+        told = [m for m in self.sent("host-after:after@mgr") if "waits for a review" in m]
+        self.assertEqual(len(told), 1)
+        self.assertIn("not registered with --allow-unbound", told[0])
+        self.assertIn(f"review --branch after --sha {after}", told[0])
+        q.lease_sha, q.lease_renewed_at = None, float("-inf")
+        q.acquire_lease()
+        health = "\n".join(lq.queue_health(self.manager_store, time.time()))
+        self.assertIn(f"unbound registrations written since {lq._iso(cutoff)} land only when registered unbound, "
+                      "at the recorded tip", health)
+
+    def test_without_the_option_nothing_is_enforced_and_with_all_everything_is(self) -> None:
+        old = time.time() - 30 * 86400
+        _, tip = self.old_copy_registration("old", old)
+        q = self.make_queue("all", require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertFalse(q.step())
+        self.assertEqual(q.state["waiting_for_review"], {"old": tip}, "all: even an old registration waits")
+        q = self.make_queue("none", require_review=False, remote_notify=None)
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip], "absent: lands as today")
+        self.assertIsNone(lq.enforce_unbound_since(None))
+        self.assertEqual(lq.enforce_unbound_since("all"), float("-inf"))
+        self.assertEqual(lq.enforce_unbound_since("2026-12-13T00:00:00Z"), lq._parse_iso("2026-12-13T00:00:00Z"))
+        with self.assertRaisesRegex(lq.LandQueueError, "--enforce-unbound-since takes"):
+            lq.enforce_unbound_since("tomorrow")
+
+    def test_a_registration_made_unbound_lands_only_its_recorded_tip(self) -> None:
+        s, tip = self.old_copy_registration("free", time.time(), unbound_tip="tip")
+        q = self.make_queue(require_review=False, remote_notify=None, enforce_unbound_since=float("-inf"))
+        self.assertTrue(q.step())
+        self.assertEqual(self.landed_snapshots(self.base), [tip])
+        self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")  # R2
+        later = self.push(s, ("later.rs", "fn later\n"), reviewed=False)
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [tip], "a push past the recorded tip waits")
+        self.assertEqual(q.state["waiting_for_review"], {"free": later})
+        self.assertIsNone(self.bounce("free", later))
+
+    def test_a_pending_record_round_trips_and_an_unknown_state_is_invalid(self) -> None:
+        reg = lq.Registration(repo="r", branch="cdef", session="", state="pending", reviewed_sha="a" * 40,
+                              reviewed_by=self.REVIEWER, reviewed_at=lq._iso(time.time()),
+                              review_expires=lq._iso(time.time() + 3600), registered_unbound_tip="b" * 40,
+                              registered_unbound_at=lq._iso(time.time()))
+        self.assertIsNone(reg.problem())
+        self.assertEqual(lq.Registration.from_toml(reg.to_toml()), reg)
+        self.assertIn('state = "pending"', reg.to_toml())
+        for bad in ("bogus", "Active", ""):
+            with self.subTest(bad):
+                other = dataclasses.replace(reg, state=bad)
+                self.assertIn("is not one of active, pending, closed, expired", other.problem())
+                with self.assertRaisesRegex(lq.LandQueueError, "malformed registration: state"):
+                    lq.Registration.from_toml(other.to_toml())
+        self.assertIn("registered_unbound_tip", dataclasses.replace(reg, registered_unbound_tip="abc").problem())
+
+
+CLASSES = (Review492Tests, RegisterUnboundTests, Transition492Tests, Revoke492Tests, MergeTree492Tests, Records492Tests, Batch492Tests, Hook493Tests, Store502Tests,
            Lease503Tests, Notice505Tests, Protected506Tests, Mode507Tests, Shallow507Tests, Submodule508Tests)
 
 

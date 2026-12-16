@@ -14,6 +14,7 @@
  * inside an Effect runtime.
  */
 import type { CreateTaskRequest, CreateTaskResponse } from '../api.js';
+import { format, t } from '../l10n';
 
 // =============================================================================
 // Schedule trigger discriminated union (mirrors the Rust `ScheduleTrigger` enum
@@ -170,7 +171,12 @@ export function managedByLabel(task: Pick<ScheduledTaskDto, 'owner'>): string | 
   if (!owner) {
     return undefined;
   }
-  return `practice ${owner.extension_title ?? owner.extension}`;
+  const practice = owner.extension_title ?? owner.extension;
+  return format(
+    t({
+      comment: "practice: the Extension's title (or name) that manages the task",
+    })`practice ${practice}`,
+  );
 }
 
 /** Run-history row. */

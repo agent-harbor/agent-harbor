@@ -11,6 +11,7 @@
 import { For, Show, createSignal } from 'solid-js';
 import type { ContextFileInfo, ContextFilesGrouped } from '../../viewmodel/context-files-vm.js';
 import { formatFileCount } from '../../viewmodel/context-files-vm.js';
+import { format, t } from '../../l10n';
 
 export type ContextFilesPanelProps = {
   /** Grouped context files */
@@ -21,19 +22,46 @@ export type ContextFilesPanelProps = {
   initialExpanded?: boolean;
 };
 
-/** Section label and description for each reason group */
-const REASON_SECTIONS: Array<{
+/**
+ * Section label and description for each reason group. The texts are getters,
+ * formatted in the current locale when read; `testId` stays English.
+ */
+const REASON_SECTIONS: ReadonlyArray<{
   key: keyof ContextFilesGrouped;
-  label: string;
-  description: string;
+  testId: string;
+  readonly label: string;
+  readonly description: string;
 }> = [
-  { key: 'agentsMd', label: 'Agent Instructions', description: 'AGENTS.md / CLAUDE.md files' },
+  {
+    key: 'agentsMd',
+    testId: 'agent-instructions',
+    get label() {
+      return format(t`Agent Instructions`);
+    },
+    get description() {
+      return format(t`AGENTS.md / CLAUDE.md files`);
+    },
+  },
   {
     key: 'referencedGuides',
-    label: 'Referenced Guides',
-    description: 'Documentation referenced by specs',
+    testId: 'referenced-guides',
+    get label() {
+      return format(t`Referenced Guides`);
+    },
+    get description() {
+      return format(t`Documentation referenced by specs`);
+    },
   },
-  { key: 'requested', label: 'Requested Files', description: 'Explicitly selected context files' },
+  {
+    key: 'requested',
+    testId: 'requested-files',
+    get label() {
+      return format(t`Requested Files`);
+    },
+    get description() {
+      return format(t`Explicitly selected context files`);
+    },
+  },
 ];
 
 const FileRow = (props: { file: ContextFileInfo }) => (
@@ -56,16 +84,20 @@ const FileRow = (props: { file: ContextFileInfo }) => (
         />
       </svg>
     </span>
-    <span class="truncate font-mono">{props.file.path}</span>
+    <span class="truncate font-mono" dir="ltr">
+      {props.file.path}
+    </span>
   </div>
 );
 
-const FileSection = (props: { label: string; description: string; files: ContextFileInfo[] }) => (
+const FileSection = (props: {
+  label: string;
+  description: string;
+  testId: string;
+  files: ContextFileInfo[];
+}) => (
   <Show when={props.files.length > 0}>
-    <div
-      class="mt-2"
-      data-testid={`context-files-section-${props.label.toLowerCase().replace(/\s+/g, '-')}`}
-    >
+    <div class="mt-2" data-testid={`context-files-section-${props.testId}`}>
       <div class="mb-1 flex items-center gap-2 px-2">
         <span class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
           {props.label}
@@ -86,18 +118,21 @@ export const ContextFilesPanel = (props: ContextFilesPanelProps) => {
       {/* Header */}
       <button
         type="button"
-        class="flex min-h-9 w-full cursor-pointer items-center justify-between px-4 text-left transition-colors duration-fast hover:bg-surface-hover"
+        class="flex min-h-9 w-full cursor-pointer items-center justify-between px-4 text-start transition-colors duration-fast hover:bg-surface-hover"
         onClick={() => setExpanded(prev => !prev)}
         aria-expanded={expanded()}
       >
         {/* The sidebar's one block heading (11 px uppercase, RSB-12); the count
             once, as "N files" on the right. */}
         <div class="flex items-center gap-2">
-          <span class="text-[11px] text-muted" aria-hidden="true">
+          <span
+            class={`inline-block text-[11px] text-muted ${expanded() ? '' : 'rtl:-scale-x-100'}`}
+            aria-hidden="true"
+          >
             {expanded() ? '\u25BE' : '\u25B8'}
           </span>
           <span class="text-[11px] font-semibold uppercase tracking-wide text-secondary">
-            Context Files
+            {format(t`Context Files`)}
           </span>
         </div>
         <span class="text-xs text-muted">{formatFileCount(props.totalCount)}</span>
@@ -108,13 +143,16 @@ export const ContextFilesPanel = (props: ContextFilesPanelProps) => {
         <div class="px-4 pb-3" data-testid="context-files-body">
           <Show
             when={props.totalCount > 0}
-            fallback={<div class="py-3 text-xs text-muted">No context files loaded</div>}
+            fallback={
+              <div class="py-3 text-xs text-muted">{format(t`No context files loaded`)}</div>
+            }
           >
             <For each={REASON_SECTIONS}>
               {section => (
                 <FileSection
                   label={section.label}
                   description={section.description}
+                  testId={section.testId}
                   files={props.grouped[section.key]}
                 />
               )}

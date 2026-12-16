@@ -23,7 +23,6 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ah_plugin_protocol::messages::{SlotForm, SlotUpsertParams};
@@ -38,7 +37,6 @@ use ah_tui::view::status_bar::{
     Gutter, GutterSetting, StatusBarLayout, StatusView, TEMPLATE_NOTICE_DURATION,
 };
 use ah_tui::view_model::agent_session_model::AgentSessionViewModel;
-use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::context_breakdown::CostSegment;
 use ah_tui::view_model::contributed_widgets::ContributedWidgets;
 use ah_tui::view_model::session_viewer_model::{
@@ -47,6 +45,9 @@ use ah_tui::view_model::session_viewer_model::{
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use unicode_width::UnicodeWidthStr;
+
+#[path = "support/viewer_dependencies.rs"]
+mod viewer_dependencies;
 
 const MIB: u64 = 1024 * 1024;
 const HEIGHT: u16 = 12;
@@ -75,23 +76,7 @@ fn layout(table: &str) -> StatusBarLayout {
 /// MB, `$3.12` at `$4.20/h`, `45% ctx`, a gutter of 1 and `layout`; the
 /// post-record viewer's switch affordance, or the live recorder's caption.
 fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> SessionViewerViewModel {
-    use ah_core::WorkspaceFilesEnumerator;
-    use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
-
-    let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
-        Arc::new(ah_repo::VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
-    let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
-        Arc::new(WorkflowProcessor::new(WorkflowConfig::default()));
-    let settings = ah_tui::settings::Settings::default();
-    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
-        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
-    );
-    let deps = Arc::new(AutocompleteDependencies {
-        workspace_files,
-        workspace_workflows,
-        workspace_terms,
-        settings,
-    });
+    let deps = viewer_dependencies::viewer_dependencies(ah_tui::settings::Settings::default());
     let task_entry = SessionViewerViewModel::build_task_entry_view_model(
         &deps,
         "template",
@@ -377,8 +362,15 @@ fn a_rejected_template_is_said_once() {
 #[test]
 fn the_activity_view_lays_out_its_template() {
     let settings = ah_tui::settings::Settings::default();
-    let mut vm =
-        AgentSessionViewModel::new("template", Vec::new(), 20, settings, None, Theme::default());
+    let deps = viewer_dependencies::viewer_dependencies(settings.clone());
+    let mut vm = AgentSessionViewModel::new(
+        "template",
+        Vec::new(),
+        20,
+        settings,
+        Some(deps),
+        Theme::default(),
+    );
     vm.set_show_switch_affordance(true);
     vm.set_switch_affordance_label(SWITCH);
     vm.set_switch_affordance_short(SWITCH_SHORT);

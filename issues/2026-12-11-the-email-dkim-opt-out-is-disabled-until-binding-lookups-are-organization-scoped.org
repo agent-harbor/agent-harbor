@@ -1,0 +1,65 @@
+#+TITLE: The Email Channel's unsigned-mail DKIM opt-out is disabled until binding lookups and /unbind are scoped by organization
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc (with the email-relay security fix applied)
+  :area: crates/ah-rest-server/src/email_inbound.rs, crates/ah-bot-manager/src/bindings.rs, crates/ah-bot-manager/src/project_bindings.rs
+  :END:
+
+* Observed
+
+  =install_metadata.dkim_unsigned_opt_out= was meant to let an install admit
+  unsigned (=None=) and =Neutral= mail from the bound addresses it lists
+  (=BoundSenderDkimPolicy=). It is configured per install, so per
+  organization, but what it unlocks is not: =ProductionEmailDispatcher=
+  looks the sender up with =ChatBindingStore::get_active= and
+  =ChatProjectBindingStore::get_active=, and =/unbind= revokes with
+  =ChatBindingStore::revoke=, none of which take the install's =org_id=.
+  An organization that lists =alice@example.com= in its own install's
+  opt-out would therefore let unsigned mail — which anyone can send with a
+  forged =From:= — reach the agent acting for alice's binding in another
+  organization, or revoke that binding.
+
+  Until that is fixed the opt-out is disabled (landing-mgr, 2026-12-11):
+  =ProductionEmailDispatcher::bound_sender_decision= still parses the setting
+  (a malformed one is reported; configurations carrying it keep loading) but
+  decides with =BoundSenderDkimPolicy::require_pass()=, and logs once per
+  install, at WARN, that the setting is ignored.
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Bound
+  senders": the opt-out applies only once bindings are organization-scoped;
+  an install's settings may change how mail acts on that install's
+  organization's bindings only.
+
+* What must land before it is re-enabled
+
+  - User bindings: the dispatcher's lookup by sender, and =/unbind='s
+    revocation, scoped by =install.org_id= (=get_active_for_tenant= and
+    =revoke_for_tenant= exist; the dispatcher does not use them).
+  - Project bindings: an organization-scoped =get_active= (and =revoke=, for
+    any command that revokes one) on =ChatProjectBindingStore=, used by the
+    dispatcher.
+  - The tests of review finding M1 (another unit owns it): mail to one
+    organization's install never reads or changes another organization's
+    binding of the same address.
+
+* How to re-enable
+
+  In =bound_sender_decision=, decide with the install's parsed =policy=
+  (=policy.decide(sender, dkim)=) instead of
+  =BoundSenderDkimPolicy::require_pass()=, and drop the once-per-install
+  warning. Flip the opt-out assertions back in =email_m3.rs=
+  (=email_relay_bound_sender_needs_dkim_pass=: "carol unsigned, opted out" is
+  dispatched; =email_relay_binding_commands_need_dkim_pass=: carol's unsigned
+  =/unbind= revokes, her unsigned =/bind= still binds nobody), restore the
+  falsifying mutations "opt-out ignored" and "opt-out applied to =/bind="
+  (review kit patches 15 and 19), and mark the spec paragraph in effect,
+  with the approver.
+
+* Related
+
+  =issues/2026-12-11-an-address-without-aligned-dkim-cannot-be-bound-and-the-tokens-minter-is-not-told.org=.

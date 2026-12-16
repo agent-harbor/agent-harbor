@@ -1,0 +1,112 @@
+#+TITLE: The Email Channel routes thread replies and reads To:/Cc: from header fields its DKIM pass may not cover
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 5067a28bdc
+  :area: crates/ah-rest-server/src/email_agent_threads.rs, crates/ah-rest-server/src/email_inbound.rs, crates/ah-bot-manager/src/adapters/email/mime.rs
+  :END:
+
+* Observed
+
+  A DKIM =Pass= on the Email Channel proves the body's bytes, the =From:=
+  mailbox and whichever header fields the verifying signature lists in its
+  =h= tag (RFC 6376 §5.4). The dispatcher holds three of the things it acts
+  on to that list: the =Message-ID= (its dedup key), the =Subject:=
+  (commands from it count only when it is signed,
+  =DkimVerification::subject_signed=) and the body structure (commands from
+  the body count only when =Content-Type= and =Content-Transfer-Encoding=
+  are signed, =DkimVerification::body_structure_signed=). Every other field
+  it acts on is taken as parsed, signed or not:
+
+  - *Thread routing.* An unbound sender's =Pass= message is dispatched to
+    the owner of an agent thread when its =In-Reply-To:= or =References:=
+    names a message the mailbox sent (=AgentThreads::thread_of_reply=, via
+    =referenced_message_ids= in =email_agent_threads.rs=, called from
+    =ProductionEmailDispatcher::agent_thread_of=). A signature that leaves
+    those fields out lets anyone holding the passing message — a
+    correspondent's signed mail forwarded or captured anywhere — add or
+    change them, so the message reaches the owner of another thread whose
+    =Message-ID= they know, and is recorded on it as that correspondent's
+    reply. Several =In-Reply-To:= or =References:= fields have the same
+    problem as several =Message-ID= fields had: a signature covers the last
+    instance, =mail-parser= may read another.
+  - *Addressing.* =ParsedEmail::to= and =::cc= (and
+    =ParsedEmail::addresses_recipient=, the "addressed" classifier) come
+    from the =To:= and =Cc:= fields as parsed, whether or not the signature
+    covers them; the quarantine record copies =To:= too.
+  - *The recipient is never checked at all.* No path requires a message to
+    be addressed to the bot: the relay webhook, the poll loops and the
+    agent-mailbox handoff dispatch whatever reaches the install, by its
+    =From:= and its signature alone. That absence is itself an access
+    grant. Any message a bound sender's domain signed — sent to anyone:
+    a colleague, a mailing list, a vendor — can be forwarded unchanged to
+    the bot's address (the envelope recipient changes, the signed bytes do
+    not), and it passes DKIM, passes =from_is_sender=, and is dispatched as
+    that bound sender's: its text becomes a task for their agent, and a
+    command in its signed =Subject:= or signed-structure body (an
+    =unbind= someone once mailed to a list, say) acts for them. The
+    =Message-ID= dedup stops only a second replay of the same message to
+    the same install, not the first.
+  - *Unsigned text still reaches the agent.* Only commands are gated on
+    coverage. The =Subject:= of a =Pass= message whose signature leaves
+    =Subject= out of =h= still reaches the agent as part of the sender's
+    mail, so whoever holds the message can put any subject line on it; and
+    a body whose =Content-Type= / =Content-Transfer-Encoding= are unsigned
+    is given to the agent as =mail-parser= reads it, so whoever holds the
+    message can re-split it (a top-level =multipart/mixed= whose boundary
+    matches a line of the signed text) and choose where the text the agent
+    sees begins. Likewise an unsigned top-level
+    =Content-Disposition: attachment= added to a single-part message makes
+    =mail-parser= take its only part for an attachment, so =text_body= is
+    empty: the message's commands and its text are suppressed (low
+    severity: nothing is injected, the signed sender's mail is only
+    silenced).
+
+* Expected
+
+  =specs/Communication-Channels.md= § "Inbound authentication", "Commands
+  from the =Subject:=" and "Commands from the body" (proposed 2026-12-11)
+  record the gap as open: a field the Email Channel acts on for a =Pass=
+  message should count only when a verifying signature of the sender's
+  domain lists it in =h== and the message has one instance of it. The spec
+  holds =Message-ID=, =Subject:= commands and body commands to that rule;
+  EML-AREQ1 (thread replies) does not yet say which fields its routing may
+  trust, and nothing in the spec says a message must be addressed to the
+  bot to act for its sender.
+
+* Evidence
+
+  Inferred from the code: =thread_of_reply= reads =ParsedEmail::in_reply_to=
+  and =::references= (=mail-parser=), and =verify_dkim_detailed_with_resolver=
+  reports coverage for =Message-ID=, =Subject= and the body structure only;
+  no code path compares =ParsedEmail::to= or =::cc= with the install's
+  =bot_email_address= before dispatching.
+
+* Suggested direction
+
+  Generalize what =DkimVerification= reports: the set of header fields a
+  verifying signature lists (=verifying_signature_covers= in =dkim.rs=
+  already answers it per field, verifying the covering signatures again
+  when the domain's signatures disagree), each counted only when the
+  message has one instance of the field. Then route a thread reply only
+  when =In-Reply-To= (or =References=) is covered — falling back to "not a
+  reply" otherwise, which drops an unbound sender's message — and mark
+  =To=/=Cc= as unverified in =ParsedEmail= unless covered. Amend EML-AREQ1
+  with the rule. Most signers list =In-Reply-To=, =References=, =To= and
+  =Cc= (RFC 6376 §5.4.1 recommends them), so legitimate replies keep
+  routing.
+
+  Close the replay-to-bot gap by requiring, before a =Pass= message acts
+  for a bound sender (task or command), that a signed =To:= or =Cc:= —
+  one instance each, listed in a verifying signature's =h== — names the
+  install's bot address. A message the sender's domain signed for someone
+  else then acts for nobody. Gmail and most providers sign =To= and =Cc=.
+  Decide separately whether a message whose =Subject:= or body structure
+  is unsigned may still reach the agent as task text (today it does), or
+  is held to the same coverage as commands.
+
+* Related
+
+  =issues/2026-12-11-the-mailbox-poll-loops-dedup-by-an-unscoped-sender-chosen-message-id.org=.

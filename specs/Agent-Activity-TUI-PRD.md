@@ -105,7 +105,7 @@ question waits):
 (The arrows and their notes are not drawn. The well, the dock and the composer
 are bands of their own surfaces; the composer and the dock read as one unit.)
 
-### Requirements `[status:proposed]`
+### Requirements
 
 Operator, 2026-12-05: "rework the current design and aim for something that
 uses less borders, more background colors as logic separators of
@@ -191,6 +191,8 @@ as obsolete. The ID is not reused.
 <a id="aat-areq4-the-activity-view-shows-what-the-native-client-shows"></a>
 
 #### AAT-AREQ4: The Activity view shows what the native client shows
+
+`[status:proposed]`
 
 Operator, 2026-12-05: "Care should be taken to prove that our design matches
 what the original client puts on screen information-wise."
@@ -291,6 +293,8 @@ what the original client puts on screen information-wise."
 <a id="aat-areq5-what-the-timeline-shows"></a>
 
 #### AAT-AREQ5: What the timeline shows
+
+`[status:proposed]`
 
 Operator review of the TUI stories, 2026-12-07: lifecycle records rendered
 as THOUGHT cards, and harness-internal inputs shown as the user's cards.

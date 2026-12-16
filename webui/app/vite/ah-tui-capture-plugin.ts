@@ -22,7 +22,7 @@
  * falls back to stale or hand-written data.
  */
 
-import { spawn as nodeSpawn, type SpawnOptions } from 'node:child_process';
+import { execFileSync, spawn as nodeSpawn, type SpawnOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -80,6 +80,8 @@ export interface TuiCaptureCacheOptions extends RecordingCacheOptions {
   recordings?: RecordingCache;
   /** Starts the capture tool. */
   spawnCapture?: Spawn;
+  /** `ah agent replay --help` of an `ah` (default: runs it). */
+  replayHelp?: (ahPath: string) => string;
 }
 
 export interface TuiCaptureCache {
@@ -143,6 +145,36 @@ export function createTuiCaptureCache(options: TuiCaptureCacheOptions): TuiCaptu
   const env = options.env ?? process.env;
   const recordings = options.recordings ?? createRecordingCache(options);
   const spawn: Spawn = options.spawnCapture ?? nodeSpawn;
+  const replayHelp =
+    options.replayHelp ??
+    ((ahPath: string) =>
+      execFileSync(ahPath, ['agent', 'replay', '--help'], {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60_000,
+      }));
+  // Per process: whether each `ah` has `agent replay --ui`.
+  const replayUi = new Map<string, boolean>();
+  /** Fails early, by name, when the `ah` in use predates `ah agent replay --ui`. */
+  const requireReplayUi = (ah: { path: string; version: string }, where: string) => {
+    let ok = replayUi.get(ah.path);
+    if (ok === undefined) {
+      try {
+        ok = /--ui\b/.test(replayHelp(ah.path));
+      } catch {
+        ok = false;
+      }
+      replayUi.set(ah.path, ok);
+    }
+    if (!ok) {
+      throw new Error(
+        `${where}: ${ah.path} (${ah.version}) has no \`ah agent replay --ui\`, which the captures need. ` +
+          'Build `ah` from this checkout (its target/debug or target/release build is used before ' +
+          'the one on PATH) or set AH to one that has it.',
+      );
+    }
+  };
   const lockTimeoutMs = options.lockTimeoutMs ?? 15 * 60_000;
 
   const scriptFile = (script: string) => join(repoRoot, SCRIPTS_DIR, `${script}.json`);
@@ -264,6 +296,7 @@ export function createTuiCaptureCache(options: TuiCaptureCacheOptions): TuiCaptu
             const out = join(tmp, CAPTURE_FILE);
             const log = join(captureRoot, `${id}.log`);
             const ah = recordings.tool(scenario, 'ah', 'AH');
+            requireReplayUi(ah, where);
             await run(
               ['--ahr', ahr, '--theme', theme, '--script', scriptFile(script), '--out', out],
               ah.path,

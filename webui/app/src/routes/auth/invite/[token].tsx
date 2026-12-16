@@ -16,6 +16,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useNavigate, useParams } from '@solidjs/router';
 
 import { InviteAcceptPageView } from '../../../pages/auth/InviteAcceptPageView';
@@ -33,7 +34,7 @@ export default function AcceptInviteRoute() {
   );
   return (
     <>
-      <Title>Accept invitation - Agent Harbor</Title>
+      <Title>{format(t`Accept invitation - Agent Harbor`)}</Title>
       <InviteAcceptPageView vm={vm} />
     </>
   );

@@ -20,8 +20,11 @@
 //! the configuration's `agent-config.agents.copilot.model`, a per-agent model
 //! whose report line is checked like the others), and the
 //! test reads what Agent Harbor's own transparent request capture recorded of
-//! the model requests the agent sent (`requests.jsonl` and
-//! `plaintext/*.request.body` in `AH_REQUEST_CAPTURE_OUT_DIR`), the hook's
+//! the model requests the agent sent (the request log `requests.jsonl` in
+//! `AH_REQUEST_CAPTURE_OUT_DIR`, which keeps each request whole because the
+//! launch asks for request fixtures, `AH_REQUEST_FIXTURES=1`, and the
+//! `plaintext/*.request.body` files such a launch keeps, for the requests the
+//! log does not record), the hook's
 //! side-effect file, and the launch report the launch recorded
 //! (`<recordings>/<session>/agent-config-report.json`).
 //!
@@ -95,9 +98,11 @@
 //! the stand-in through its base-URL variables, which `ah` points at the
 //! capture, but a connection it makes to another host is not refused; it
 //! holds only dummy credentials. Muse's (static) has no base-URL variable, so
-//! its row is never launched. An agent that will not start without a genuine
-//! login is reported blocked by name ([`Credential::Blocked`]) with the error
-//! it showed.
+//! its row is never launched; it is reported partial, waiting on SAC-M15,
+//! which brings Muse's login into Agent Harbor's credential vault (operator
+//! decision 2026-12-11, `MUSE_BLOCKED`). A row that is not run for such a
+//! reason is reported blocked by name ([`Credential::Blocked`]) with the
+//! reason.
 //!
 //! # The operator's host is not touched
 //!
@@ -200,30 +205,23 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(240);
 /// How long the stand-in may take to announce its port.
 const STANDIN_START_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Why the Muse row is not run (observed 2026-12-09 on arch with Muse 1.4.15).
-const MUSE_BLOCKED: &str = "Muse 1.4.15 runs as a statically linked binary \
-     (`.muse-wrapped`), which the capture's connect redirect cannot reach (its shim \
-     loads only into dynamically linked processes, and Agent Harbor connect-redirects \
-     Muse only from the Muse campaign's M9: Muse.md § Monitoring transport policy), \
-     and it has no base-URL variable; launched once with a dummy META_API_KEY it \
-     bypassed the capture and the stand-in, sent the dummy key to its real provider \
-     (api.meta.ai), which rejected it (\"failed to fetch model catalog: authentication \
-     failed: your API key from META_API_KEY was rejected\"), nothing captured; so the row \
-     is never started, not even for --version";
-
-/// Why the Antigravity CLI row is not run (observed 2026-12-09 on arch). The
-/// row is not a credential block in the operator's sense (the agent starts);
-/// it is held as BLOCKED, with the observation, until the open issue
-/// `issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org`
-/// is resolved, rather than run to a known failure on every matrix run.
-const AGY_BLOCKED: &str = "Antigravity CLI 1.5.18 starts against the stand-in on a \
-     synthetic Google sign-in (the stand-in answers its token, user-info, loadCodeAssist, \
-     fetchAvailableModels and listExperiments calls), but none of its captured model \
-     requests carries SACM8RULE4K, the rule the launch report lists delivered to \
-     ~/.gemini/config/rules/house-style.md; 1.5.5 against the stand-in leaves it out too, \
-     though 1.5.5 sent it on 2026-12-08 under a Google sign-in. The cause is not \
-     established (open issue: \
-     issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org)";
+/// Why the Muse row is not run. Operator decision of 2026-12-11: Muse's login
+/// is to be imported into Agent Harbor's credential vault by SAC-M15
+/// (`issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org`);
+/// until then the row is not run, is reported partial and waiting on SAC-M15,
+/// and SAC-M8 does not wait for it. The stand-in route stays closed for the
+/// reason observed on 2026-12-09 with Muse 1.4.15 (below).
+const MUSE_BLOCKED: &str = "partial, waiting on SAC-M15 (operator decision 2026-12-11): \
+     Muse has no login on this host that `ah muse` can use (`ah credentials` has no Muse \
+     provider: issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org), and \
+     SAC-M15 imports Muse's login into Agent Harbor's credential vault; SAC-M8 does not wait \
+     for it. Nor can the row run against the stand-in: Muse 1.4.15 runs as a statically \
+     linked binary (`.muse-wrapped`), which the capture's connect redirect cannot reach (its \
+     shim loads only into dynamically linked processes, and Agent Harbor connect-redirects \
+     Muse only from the Muse campaign's M9: Muse.md § Monitoring transport policy), and it \
+     has no base-URL variable; launched once with a dummy META_API_KEY (2026-12-09) it \
+     bypassed the capture and the stand-in and sent the dummy key to its real provider \
+     (api.meta.ai), which rejected it. So the row is never started, not even for --version";
 
 /// The prefix of every dummy credential value a row gives its agent: the
 /// launch-environment test holds every credential variable to it, so a real
@@ -324,9 +322,10 @@ enum Credential {
         env: &'static [(&'static str, &'static str)],
         seed: Seed,
     },
-    /// The agent will not start against the stand-in with dummy credentials;
-    /// the row is reported blocked by name with this reason (the error the
-    /// agent showed, observed).
+    /// The row is not run: the agent will not run against the stand-in with
+    /// dummy credentials (the observed reason), or waits on other work (Muse:
+    /// SAC-M15). It is reported blocked by name with this reason, never as
+    /// passed.
     Blocked(&'static str),
     /// Never run (the reason is the skip's).
     Never(&'static str),
@@ -681,9 +680,14 @@ const MATRIX: &[Case] = &[
         command: COMMAND,
         drive: Drive::Headless,
         // Antigravity CLI takes no API key (AntiGravity.md § Credentials):
-        // it starts on a synthetic Google sign-in (`Seed::AntigravityOauth`),
-        // but against the stand-in it leaves its rule out of its requests.
-        credential: Credential::Blocked(AGY_BLOCKED),
+        // it starts on a synthetic Google sign-in (`Seed::AntigravityOauth`).
+        // It loads its rules only under the experiment flag the stand-in's
+        // `listExperiments` answer turns on (`ANTIGRAVITY_EXPERIMENT_FLAGS`
+        // in llm-api-proxy, measured 2026-12-12).
+        credential: Credential::Dummy {
+            env: &[],
+            seed: Seed::AntigravityOauth,
+        },
         software: AgentSoftware::AntiGravity,
         standin_agent: "agy",
         extra_env: &[],
@@ -956,8 +960,7 @@ enum Outcome {
         version: Option<String>,
         reason: String,
     },
-    /// Installed but not run: the agent will not start against the stand-in
-    /// with dummy credentials ([`Credential::Blocked`], the observed error).
+    /// Installed but not run, for the row's reason ([`Credential::Blocked`]).
     /// Reported by name as `BLOCKED`, never as passed.
     Blocked { version: String, reason: String },
     /// Launched; the evidence is under `root`.
@@ -1020,6 +1023,16 @@ impl LaunchArgv {
             })
             .map(|argv| argv.join(" "))
             .collect()
+    }
+
+    /// Whether the agent itself has started: a recorded command line runs
+    /// its program ([`Self::agent_lines`]) for more than a version probe
+    /// (`ah` and the harness run `<program> --version` before the launch).
+    fn agent_started(&self, program: &str) -> bool {
+        self.agent_lines(program).iter().any(|line| {
+            let args: Vec<&str> = line.split_whitespace().collect();
+            !args.ends_with(&["--version"]) && !args.ends_with(&["-v"])
+        })
     }
 
     /// Add the command lines of this run's live processes: those whose
@@ -1376,6 +1389,12 @@ fn launch_env(
         ("AH_REQUEST_CAPTURE".into(), "required".into()),
         ("AH_REQUEST_CAPTURE_OUT_DIR".into(), path(&dirs.capture)),
         ("AH_REQUEST_CAPTURE_BACKEND".into(), standin.to_string()),
+        // Request fixtures, so the capture's request log keeps each request
+        // whole and the per-request `plaintext/` files are kept after the
+        // recorder has the events ([`request_bodies`]; LLM-Request-Capture.md
+        // LRC-AREQ8): an ordinary session's log holds metadata only, and it
+        // writes no `plaintext/`.
+        ("AH_REQUEST_FIXTURES".into(), "1".into()),
         (
             "AH_REQUEST_CAPTURE_ROUTES".into(),
             standin_routes(case.software, standin),
@@ -1391,6 +1410,12 @@ fn launch_env(
         ("AH_LLM_API_PROXY_BIN".into(), path(&proxy)),
         (case.binary_env.into(), path(program)),
     ];
+    // The capture's connect shim, pinned to the file the preflight found
+    // ([`capture_shim`], checked by [`run_agent`] before any launch), so `ah`
+    // preloads exactly that one.
+    if let Ok(shim) = capture_shim(proxy.parent().unwrap_or(Path::new("."))) {
+        env.push(("AH_CMDTRACE_SHIM_PATH".into(), path(&shim)));
+    }
     if *bus == SessionBus::Unreachable {
         env.push((
             "DBUS_SESSION_BUS_ADDRESS".into(),
@@ -1500,6 +1525,13 @@ fn run_agent(case: &Case, root: &Path, drive: Drive, log: &mut FailureLog) -> Ou
             version: "not probed".to_string(),
             reason: launch_credential(case.credential).err().unwrap_or_default(),
         };
+    }
+    // Fail closed before the agent is started at all: without the
+    // command-trace shim `ah` launches a native agent uncaptured, straight to
+    // its real provider ([`capture_shim`]).
+    let ah_bin = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    if let Err(reason) = capture_shim(ah_bin.parent().unwrap_or(Path::new("."))) {
+        panic!("{}: not launched: {reason}", case.name);
     }
     let Some(version) = probe_version(&program) else {
         return Outcome::NotInstalled {
@@ -1921,8 +1953,70 @@ fn run_headless(dirs: &RunDirs, launch: &Launch, argv: &mut LaunchArgv) -> (Opti
     }
 }
 
-/// Every captured request body so far, in capture order.
+/// The command-trace shim beside `ah` and `llm-api-proxy` in `dir` (the build
+/// directory), or in its `deps/`: the library the capture wrapper preloads
+/// into a native agent to redirect its connections to the stand-in.
+///
+/// `ah` looks for it in the proxy's directory and, when it finds none,
+/// starts no capture wrapper and launches the agent directly, even under
+/// `AH_REQUEST_CAPTURE=required`. On 2026-12-15 a fresh target directory
+/// without it sent Claude Code's, Codex's and MiniMax Code's dummy keys to
+/// their real providers
+/// (`issues/2026-12-15-the-sac-m8-matrix-launches-native-agents-uncaptured-when-the-target-has-no-command-trace-shim.org`).
+/// So no row is launched without it ([`run_agent`]), and the launch pins it
+/// through `AH_CMDTRACE_SHIM_PATH` ([`launch_env`]).
+fn capture_shim(dir: &Path) -> Result<PathBuf, String> {
+    [dir.to_path_buf(), dir.join("deps")]
+        .iter()
+        .find_map(|candidate| ah_command_trace_proto::shim_artifact::find_in_dir(candidate))
+        .ok_or_else(|| {
+            format!(
+                "no command-trace shim (libah_command_trace_shim) in {} or its deps/, so the \
+                 capture could not redirect the agent and it would reach its real provider; \
+                 build it first (`cargo build -p ah-command-trace-shim`; \
+                 `just test-agent-config-e2e` does)",
+                dir.display()
+            )
+        })
+}
+
+/// Every captured request body so far: the `body` of each `request` record
+/// of the capture's request log (`requests.jsonl`), as JSON text, in log
+/// order, then the bodies of the capture's per-request `plaintext/` files
+/// that the log does not hold, in capture order.
+///
+/// The launch asks for request fixtures (`AH_REQUEST_FIXTURES=1`,
+/// [`launch_env`]), under which the request log keeps each inference
+/// request whole (`specs/LLM-Request-Capture.md` LRC-AREQ8, "No request
+/// bodies in `requests.jsonl` unless fixtures are asked for"), decoded from
+/// its `Content-Encoding` (Copilot CLI's interactive session sends `zstd`).
+/// The log records inference endpoints only, so Amp's turns (its thread-actor
+/// WebSocket) and Cursor CLI's (`aiserver.v1.BidiService/BidiAppend`, a
+/// gzip-coded protobuf) are not in it; a launch with request fixtures keeps
+/// its `plaintext/` files after the recorder has the events (LRC-AREQ8,
+/// "Recovery bodies only while a reader may need them"), and those bodies
+/// are read from there ([`body_text`]). A `plaintext/` body that decodes to
+/// the same JSON as a log body is the same request and is left out, so the
+/// log's requests are not counted twice ([`Evidence::turn_models`]).
 fn request_bodies(capture: &Path) -> Vec<String> {
+    let mut bodies = request_log_bodies(
+        &std::fs::read_to_string(capture.join("requests.jsonl")).unwrap_or_default(),
+    );
+    let logged: Vec<Value> =
+        bodies.iter().filter_map(|body| serde_json::from_str(body).ok()).collect();
+    for bytes in plaintext_request_bodies(capture) {
+        let decoded = decoded_body(&bytes);
+        let body = decoded.as_deref().unwrap_or(&bytes);
+        if serde_json::from_slice::<Value>(body).is_ok_and(|request| logged.contains(&request)) {
+            continue;
+        }
+        bodies.push(body_text(&bytes));
+    }
+    bodies
+}
+
+/// The `plaintext/<seq>.request.body` files of a capture, in capture order.
+fn plaintext_request_bodies(capture: &Path) -> Vec<Vec<u8>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(capture.join("plaintext"))
         .map(|entries| {
             entries
@@ -1933,10 +2027,20 @@ fn request_bodies(capture: &Path) -> Vec<String> {
         })
         .unwrap_or_default();
     files.sort();
-    files
-        .iter()
-        .filter_map(|path| std::fs::read(path).ok())
-        .map(|bytes| body_text(&bytes))
+    files.iter().filter_map(|path| std::fs::read(path).ok()).collect()
+}
+
+/// The bodies of the `request` records of a request log's text (see
+/// [`request_bodies`]). The log is a sequence of JSON values, written pretty
+/// or compact (`llm_api_proxy::request_recorder`); reading stops at the first
+/// value that does not parse (a record still being written).
+fn request_log_bodies(log: &str) -> Vec<String> {
+    serde_json::Deserializer::from_str(log)
+        .into_iter::<Value>()
+        .map_while(Result::ok)
+        .filter(|record| record["type"] == "request")
+        .filter(|record| !record["body"].is_null())
+        .map(|record| record["body"].to_string())
         .collect()
 }
 
@@ -1953,18 +2057,13 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// longer than any id or digest a body carries in hex (a SHA-256 is 64).
 const MIN_HEX_PAYLOAD: usize = 256;
 
-/// A captured request body as text, as far as the agent's own encodings can
-/// be read. The capture keeps the HTTP message body as it was sent, content
-/// coding included, and the header files that name the coding are not read
-/// here, so a body is recognised by its frame magic: Copilot CLI's
-/// interactive session sends its model requests `Content-Encoding: zstd`
-/// (measured on 1.0.105, 2026-12-08), and Cursor CLI sends its turn
-/// (`BidiService/BidiAppend`) `Content-Encoding: gzip`, a protobuf whose
-/// payload field holds the agent's message protobuf as a hex string
-/// (measured on 2026.11.10-731fb78, 2026-12-09). So a zstd or gzip body is
-/// decoded, and each run of at least [`MIN_HEX_PAYLOAD`] hex digits in it is
-/// read as bytes and appended. A body that does not decode is read as it is.
-fn body_text(bytes: &[u8]) -> String {
+/// A `plaintext/` body decoded from its content coding, recognised by its
+/// frame magic (the header files that name the coding are not read): zstd
+/// (Copilot CLI's interactive session, measured on 1.0.105, 2026-12-08) or
+/// gzip (Cursor CLI's `BidiAppend`, measured on 2026.11.10-731fb78,
+/// 2026-12-09). `None` for a body in neither coding, or one that does not
+/// decode.
+fn decoded_body(bytes: &[u8]) -> Option<Vec<u8>> {
     use std::io::Read as _;
     let mut decoded = Vec::new();
     let read = if bytes.starts_with(&ZSTD_MAGIC) {
@@ -1979,7 +2078,20 @@ fn body_text(bytes: &[u8]) -> String {
     } else {
         false
     };
-    let body = if read { decoded.as_slice() } else { bytes };
+    read.then_some(decoded)
+}
+
+/// A captured `plaintext/` request body as text, as far as the agent's own
+/// encodings can be read. The capture keeps the HTTP message body as it was
+/// sent, content coding included, so it is decoded first ([`decoded_body`]);
+/// Cursor CLI's turn is a protobuf whose payload field holds the agent's
+/// message protobuf as a hex string (measured on 2026.11.10-731fb78,
+/// 2026-12-09), so each run of at least [`MIN_HEX_PAYLOAD`] hex digits in
+/// the body is read as bytes and appended. A body that does not decode is
+/// read as it is.
+fn body_text(bytes: &[u8]) -> String {
+    let decoded = decoded_body(bytes);
+    let body = decoded.as_deref().unwrap_or(bytes);
     let mut text = String::from_utf8_lossy(body).into_owned();
     for payload in hex_payloads(body) {
         text.push('\n');
@@ -2009,6 +2121,26 @@ fn hex_payloads(body: &[u8]) -> Vec<Vec<u8>> {
     payloads
 }
 
+/// How many exchanges the capture has recorded so far: the lines of its
+/// exchange log (`captures.ndjson`, one per exchange of any kind, written by
+/// every capture) and the records of its request log. It only grows while
+/// the agent is sending, which is all [`run_tui`] needs to see the turn
+/// end.
+fn capture_activity(capture: &Path) -> usize {
+    let exchanges = std::fs::read_to_string(capture.join("captures.ndjson"))
+        .map(|log| log.lines().count())
+        .unwrap_or(0);
+    let requests = std::fs::read_to_string(capture.join("requests.jsonl"))
+        .map(|log| {
+            serde_json::Deserializer::from_str(&log)
+                .into_iter::<Value>()
+                .map_while(Result::ok)
+                .count()
+        })
+        .unwrap_or(0);
+    exchanges + requests
+}
+
 /// The folder-trust questions an agent's TUI asks on its first run in a
 /// folder, and the keys that answer "trust" (measured 2026-12-09): Gemini CLI
 /// 0.68.0 (option 1, "Trust folder", is selected), Cursor CLI 2026.11.10
@@ -2022,14 +2154,23 @@ const TRUST_DIALOGS: &[(&str, &[&str])] = &[
     ("Do you trust the contents of this directory?", &["y"]),
 ];
 
-/// Wait, from `started`, until the agent's TUI has drawn itself
-/// ([`tui_has_drawn`]) and its screen has not changed for three seconds (at
-/// least eight seconds after `started`, at most ninety), or `ah` has exited;
-/// return the last screen.
+/// Wait, from `started`, until the agent's TUI has drawn itself: the
+/// agent's own process has started ([`LaunchArgv::agent_started`]), the
+/// screen shows a TUI ([`tui_has_drawn`]) and it has not changed for three
+/// seconds (at least eight seconds after `started`, at most ninety), or `ah`
+/// has exited; return the last screen.
+///
+/// The process condition is there because `ah` can print several lines into
+/// the pane before it starts the agent: on 2026-12-12 a launch whose local
+/// daemon would not start printed its four-line "could not open the session
+/// database" warning and started Grok Build about five seconds later, and a
+/// harness that took those lines for the TUI typed the command into the
+/// pane before Grok was there to read it.
 fn wait_for_tui(
     tmux: &private_tmux::PrivateTmux,
     dirs: &RunDirs,
     argv: &mut LaunchArgv,
+    program: &str,
     started: Instant,
 ) -> String {
     let mut last = String::new();
@@ -2043,7 +2184,8 @@ fn wait_for_tui(
         if screen != last {
             last = screen;
             stable_since = Instant::now();
-        } else if tui_has_drawn(&last)
+        } else if argv.agent_started(program)
+            && tui_has_drawn(&last)
             && stable_since.elapsed() > Duration::from_secs(3)
             && started.elapsed() > Duration::from_secs(8)
         {
@@ -2090,7 +2232,7 @@ fn run_tui(
     script.push_str("; status=$?; trap '' INT; echo \"AH-EXITED $status\"; sleep 3600\n");
     let tmux = private_tmux::PrivateTmux::start(tmux_dir.path(), case.name, &script, 160, 50);
     let started = Instant::now();
-    let mut settled = wait_for_tui(&tmux, dirs, argv, started);
+    let mut settled = wait_for_tui(&tmux, dirs, argv, case.program, started);
     // A first run in a folder asks whether to trust it; the harness answers
     // as the user would, then waits for the TUI again. Gemini CLI and Cursor
     // CLI and Grok Build have their trust seeded ([`seed_workspace_trust`]),
@@ -2107,7 +2249,7 @@ fn run_tui(
         ));
         tmux.keys(keys);
         std::thread::sleep(Duration::from_secs(1));
-        settled = wait_for_tui(&tmux, dirs, argv, Instant::now());
+        settled = wait_for_tui(&tmux, dirs, argv, case.program, Instant::now());
     }
     log.note(&format!(
         "{}: the TUI before typing:\n{}",
@@ -2124,7 +2266,7 @@ fn run_tui(
     // Done when the requests have stopped for ten seconds after one arrived.
     let quiet = Duration::from_secs(10);
     let typed_at = Instant::now();
-    let mut count = request_bodies(&dirs.capture).len();
+    let mut count = capture_activity(&dirs.capture);
     let mut quiet_since = Instant::now();
     let mut timed_out = true;
     // `ah`'s own exit status when it ended before the test ended the session.
@@ -2137,7 +2279,7 @@ fn run_tui(
             exited_on_its_own = Some(exit_status_on(&screen));
             break;
         }
-        let now = request_bodies(&dirs.capture).len();
+        let now = capture_activity(&dirs.capture);
         if now != count {
             count = now;
             quiet_since = Instant::now();
@@ -2981,6 +3123,38 @@ mod harness_tests {
         }
     }
 
+    /// The request log's `request` records give their bodies in order,
+    /// whether a record is written pretty (over several lines) or compact; a
+    /// metadata line (an ordinary session's), a record without a body (one
+    /// the capture could not decode) and any other record give none; a
+    /// record cut off by a write still in progress ends the read.
+    #[test]
+    fn the_request_log_gives_each_request_body_in_order() {
+        let first = serde_json::json!({"type": "request", "wire": "chat",
+            "body": {"messages": [{"role": "user", "content": EXPANDED}]}});
+        let metadata = serde_json::json!({"type": "request_metadata", "body_len": 10,
+            "body_sha256": "00"});
+        let undecoded = serde_json::json!({"type": "request", "body": null,
+            "content_encoding": "br"});
+        let second = serde_json::json!({"type": "request", "body": {"model": "m",
+            "system": RULE_MARKER}});
+        let log = format!(
+            "{}\n{}\n{}\n{}\n{{\"type\": \"request\", \"body\": {{\"cut",
+            serde_json::to_string_pretty(&first).unwrap(),
+            metadata,
+            undecoded,
+            second,
+        );
+        let bodies = request_log_bodies(&log);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies[0].contains(EXPANDED), "{}", bodies[0]);
+        assert!(bodies[1].contains(RULE_MARKER), "{}", bodies[1]);
+        let parsed: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(parsed["model"], "m");
+        assert!(request_log_bodies("").is_empty());
+        assert!(request_log_bodies(&metadata.to_string()).is_empty());
+    }
+
     /// A zstd-coded captured body (Copilot CLI's interactive requests) is
     /// read decoded; any other body, and one that does not decode, as it is.
     #[test]
@@ -3011,6 +3185,63 @@ mod harness_tests {
         // A short hex run (an id, a digest) is not read as a payload.
         let digest = "ab".repeat(32);
         assert_eq!(body_text(digest.as_bytes()), digest);
+    }
+
+    /// The bodies are the request log's, then the `plaintext/` bodies the log
+    /// does not hold (Amp's socket turn, Cursor CLI's protobuf turn): a
+    /// `plaintext/` body that is the same JSON as a logged request, zstd-coded
+    /// or not, is not read twice.
+    #[test]
+    fn plaintext_bodies_the_log_does_not_hold_follow_the_log() {
+        let capture = tempfile::tempdir().unwrap();
+        let logged = serde_json::json!({"model": "m", "messages": [EXPANDED]});
+        std::fs::write(
+            capture.path().join("requests.jsonl"),
+            serde_json::json!({"type": "request", "body": logged}).to_string(),
+        )
+        .unwrap();
+        let plaintext = capture.path().join("plaintext");
+        std::fs::create_dir(&plaintext).unwrap();
+        // The logged request again, pretty and zstd-coded, as the capture
+        // keeps its bytes.
+        let pretty = serde_json::to_string_pretty(&logged).unwrap();
+        std::fs::write(
+            plaintext.join("0001.request.body"),
+            zstd::stream::encode_all(pretty.as_bytes(), 3).unwrap(),
+        )
+        .unwrap();
+        let socket = format!("{{\"type\":\"user-message\",\"text\":\"{RULE_MARKER}\"}}");
+        std::fs::write(plaintext.join("0002.request.body"), &socket).unwrap();
+        std::fs::write(plaintext.join("0002.request.txt"), "GET / HTTP/1.1\r\n\r\n").unwrap();
+        let bodies = request_bodies(capture.path());
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert_eq!(serde_json::from_str::<Value>(&bodies[0]).unwrap(), logged);
+        assert_eq!(bodies[1], socket);
+    }
+
+    /// The preflight finds the capture's shim in the build directory or its
+    /// `deps/`, and refuses a directory that has neither, naming the
+    /// consequence and the remedy; a file of another name is not the shim.
+    #[test]
+    fn a_launch_needs_the_capture_shim_beside_ah() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("llm-api-proxy"), "").unwrap();
+        std::fs::write(dir.path().join("libah_command_trace_shim.so.tmp"), "").unwrap();
+        let refused = capture_shim(dir.path()).expect_err("no shim");
+        assert!(refused.contains("real provider"), "{refused}");
+        assert!(refused.contains("ah-command-trace-shim"), "{refused}");
+        let deps = dir.path().join("deps");
+        std::fs::create_dir(&deps).unwrap();
+        std::fs::write(deps.join("libah_command_trace_shim.so"), "").unwrap();
+        assert_eq!(
+            capture_shim(dir.path()).unwrap(),
+            deps.join("libah_command_trace_shim.so")
+        );
+        std::fs::write(dir.path().join("libah_command_trace_shim.so"), "").unwrap();
+        assert_eq!(
+            capture_shim(dir.path()).unwrap(),
+            dir.path().join("libah_command_trace_shim.so")
+        );
     }
 
     /// What the fixture's `review` command is typed as.
@@ -3470,6 +3701,7 @@ mod harness_tests {
                     assert_eq!(get(key), Some(*value), "{row}");
                 }
                 assert_eq!(get("AH_REQUEST_CAPTURE"), Some("required"), "{row}");
+                assert_eq!(get("AH_REQUEST_FIXTURES"), Some("1"), "{row}");
                 assert_eq!(get("AH_REQUEST_CAPTURE_BACKEND"), Some(standin), "{row}");
                 assert_eq!(
                     get("AH_REQUEST_CAPTURE_ROUTES"),
@@ -3710,8 +3942,9 @@ mod harness_tests {
 
     /// Every row that runs is given dummy values only, each starting with
     /// [`DUMMY_PREFIX`] and set in a provider-credential variable the
-    /// isolation test knows; ZCode is never run and its reason says so; a
-    /// blocked row is reported as such.
+    /// isolation test knows; ZCode is never run and its reason says so; Muse
+    /// is the one blocked row, reported as waiting on SAC-M15; Antigravity
+    /// CLI runs on its synthetic Google sign-in.
     #[test]
     fn every_row_runs_on_dummy_credentials_only() {
         assert!(is_dummy_credential("dummy-sacm8-anthropic"));
@@ -3752,12 +3985,29 @@ mod harness_tests {
                     assert!(reason.contains("operator rule"), "{reason}");
                 }
                 Credential::Blocked(reason) => {
+                    // Muse is the one row not run: it waits on SAC-M15
+                    // (operator decision 2026-12-11), and its report says so.
+                    assert_eq!(case.name, "muse");
+                    assert!(reason.contains("waiting on SAC-M15"), "{reason}");
                     let reported = launch_credential(case.credential).err().expect("blocked");
                     assert!(reported.starts_with("BLOCKED: "), "{reported}");
                     assert!(reported.contains(reason));
                 }
             }
         }
+        // Antigravity CLI runs on its synthetic sign-in.
+        let agy = MATRIX.iter().find(|case| case.name == "agy").expect("the agy row");
+        assert!(
+            matches!(
+                agy.credential,
+                Credential::Dummy {
+                    seed: Seed::AntigravityOauth,
+                    ..
+                }
+            ),
+            "{:?}",
+            agy.credential
+        );
         let root = tempfile::tempdir().unwrap();
         seed_login(Seed::AntigravityOauth, root.path());
         let login = std::fs::read_to_string(
@@ -3854,5 +4104,27 @@ mod harness_tests {
             ["node /opt/copilot/1.0.105/copilot --model claude-haiku-4.5"]
         );
         assert!(record.agent_lines("claude").is_empty());
+    }
+
+    /// The agent has started once a line runs its program for more than a
+    /// version probe; `ah` alone, or `<program> --version`, is not the
+    /// agent's TUI.
+    #[test]
+    fn the_agent_has_started_only_past_its_version_probe() {
+        let mut record = LaunchArgv {
+            launched: vec!["ah".into(), "grok".into()],
+            processes: vec![
+                vec!["/bin/ah".into(), "grok".into()],
+                vec!["/home/u/.local/bin/grok".into(), "--version".into()],
+            ],
+        };
+        assert!(!record.agent_started("grok"));
+        record.processes.push(vec![
+            "/home/u/.local/bin/grok".into(),
+            "--model".into(),
+            "grok-code".into(),
+        ]);
+        assert!(record.agent_started("grok"));
+        assert!(!record.agent_started("cursor-agent"));
     }
 }

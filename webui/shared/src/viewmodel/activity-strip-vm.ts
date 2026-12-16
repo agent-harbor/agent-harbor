@@ -15,6 +15,8 @@
  * Every function is pure: time is an argument, nothing reads the clock.
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -164,7 +166,7 @@ export function deriveIdleSpans(input: IdleInput): IdleSpan[] {
         startMs: interval.startMs,
         endMs: interval.endMs ?? end,
         reason: 'feedback',
-        label: 'waiting for your answer',
+        label: format(t`waiting for your answer`),
         approximate: true,
       }),
     ),
@@ -173,7 +175,7 @@ export function deriveIdleSpans(input: IdleInput): IdleSpan[] {
         startMs: turn.endedAtMs,
         endMs: turn.nextPromptAtMs ?? end,
         reason: 'turn_end',
-        label: 'waiting for your next prompt',
+        label: format(t`waiting for your next prompt`),
         approximate: true,
       }),
     ),
@@ -223,23 +225,37 @@ export function nearestEvent(
 export function eventLinks(event: ActivityEvent): ActivityLink[] {
   switch (event.kind) {
     case 'commit':
-      return event.commitId ? [{ kind: 'diff', label: 'View diff', commitId: event.commitId }] : [];
+      return event.commitId
+        ? [{ kind: 'diff', label: format(t`View diff`), commitId: event.commitId }]
+        : [];
     case 'moment':
       return event.momentId
-        ? [{ kind: 'seek', label: 'See the agent’s screen then', momentId: event.momentId }]
+        ? [
+            {
+              kind: 'seek',
+              label: format(t`See the agent’s screen then`),
+              momentId: event.momentId,
+            },
+          ]
         : [];
     case 'compaction':
       return event.compactionId
-        ? [{ kind: 'summary', label: 'Read the summary', compactionId: event.compactionId }]
+        ? [
+            {
+              kind: 'summary',
+              label: format(t`Read the summary`),
+              compactionId: event.compactionId,
+            },
+          ]
         : [];
     case 'session_started':
     case 'sub_agent_started':
       return event.sessionId
-        ? [{ kind: 'session', label: 'Open the session', sessionId: event.sessionId }]
+        ? [{ kind: 'session', label: format(t`Open the session`), sessionId: event.sessionId }]
         : [];
     case 'question':
       return event.questionId
-        ? [{ kind: 'question', label: 'Open the question', questionId: event.questionId }]
+        ? [{ kind: 'question', label: format(t`Open the question`), questionId: event.questionId }]
         : [];
     case 'turn_end':
     case 'session_ended':
@@ -264,20 +280,42 @@ export function stateAt(spans: readonly IdleSpan[], tMs: number): StripState {
 
 function formatDuration(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return 'under a minute';
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
+  if (minutes < 1) return format(t`under a minute`);
+  if (minutes < 60) {
+    return format(t({ comment: 'minutes: a number of minutes (12 min)' })`${minutes} min`);
+  }
+  // A string, so 1,000 hours or more keep their English digits ungrouped.
+  const hours = String(Math.floor(minutes / 60));
   const rest = minutes % 60;
-  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
+  return rest === 0
+    ? format(t({ comment: 'hours: a number of hours (3 h)' })`${hours} h`)
+    : format(
+        t({
+          comment: 'hours, rest: a span in hours and minutes (1 h 5 min)',
+        })`${hours} h ${rest} min`,
+      );
 }
 
 /** The popup's line about the state: "Idle for 12 min: waiting for your answer (approximate)". */
 export function describeState(state: StripState): string {
-  if (state.state === 'active') return 'Active';
+  if (state.state === 'active') return format(t({ ctx: 'session state' })`Active`);
   const { span } = state;
   // How long the whole wait lasted, wherever in it the pointer is: "Idle for 12 min: waiting for your answer".
-  const text = `Idle for ${formatDuration(span.endMs - span.startMs)}: ${span.label}`;
-  return span.approximate ? `${text} (approximate)` : text;
+  const duration = formatDuration(span.endMs - span.startMs);
+  const reason = span.label;
+  return span.approximate
+    ? format(
+        t({
+          comment:
+            'duration: how long the session waited (12 min); reason: what it waited for (waiting for your answer); the span is estimated',
+        })`Idle for ${duration}: ${reason} (approximate)`,
+      )
+    : format(
+        t({
+          comment:
+            'duration: how long the session waited (12 min); reason: what it waited for (waiting for your answer)',
+        })`Idle for ${duration}: ${reason}`,
+      );
 }
 
 /**

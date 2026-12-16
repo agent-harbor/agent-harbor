@@ -30,11 +30,14 @@
 
 import { Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { motionEnabled } from '@agent-harbor/webui-shared/lib/motion';
 
 import type { CallVerdict, CallVerdictAction } from '~/lib/voice/calls/call';
 import { isBackKey } from '~/lib/voice/calls/keys';
 import { verdictSections } from '~/lib/voice/calls/verdict-sections';
+
+import { confidenceText } from '../VerdictCard';
 
 /** How long "Done" offers Undo before the answer is sent. */
 export const UNDO_SECS = 10;
@@ -65,11 +68,19 @@ const primary = `${button} border-[0.3vw] border-brand`;
 /** Every other action: the control edge (`--border-interactive`, 3:1 on the page). */
 const secondary = `${button} border-[0.2vw] border-border-interactive`;
 
-const DECIDED: Record<string, string> = {
-  confirmed: 'Confirmed',
-  discarded: 'Discarded',
-  delegated: 'Recorded as decided',
+const DECIDED: Record<string, Msg> = {
+  confirmed: t({ ctx: 'verdict state' })`Confirmed`,
+  discarded: t({ ctx: 'verdict state' })`Discarded`,
+  delegated: t({ ctx: 'verdict state' })`Recorded as decided`,
 };
+
+function stillOpenText(open: string): string {
+  return format(t({ comment: 'open is the verdict items still open' })`Still open: ${open}`);
+}
+
+function countdownText(count: number): string {
+  return format(tn('{$count} s left to undo', '{$count} s left to undo', { count }));
+}
 
 export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
   const [phase, setPhase] = createSignal<Phase>({ kind: 'review' });
@@ -118,26 +129,28 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
     >
       <Show when={props.verdict.state === 'to_confirm' && props.verdict.confidence === 'low'}>
         <p class="font-semibold text-primary" data-testid="large-verdict-confidence">
-          <span aria-hidden="true">⚠ </span>Low confidence
-          {props.verdict.confidenceTurns?.length
-            ? ` · turns ${props.verdict.confidenceTurns.join(', ')}`
-            : ''}
+          <span aria-hidden="true">⚠ </span>
+          {confidenceText('low', props.verdict.confidenceTurns)}
         </p>
       </Show>
-      <p class="text-[2.917vw] font-bold leading-tight" data-testid="large-verdict-decision">
+      <p
+        class="text-[2.917vw] font-bold leading-tight"
+        data-testid="large-verdict-decision"
+        dir="auto"
+      >
         {sections().decision ?? props.verdict.text}
       </p>
       <Show when={sections().conditions}>
         {conditions => (
-          <p class="whitespace-pre-wrap" data-testid="large-verdict-conditions">
+          <p class="whitespace-pre-wrap" data-testid="large-verdict-conditions" dir="auto">
             {conditions()}
           </p>
         )}
       </Show>
       <Show when={sections().open}>
         {open => (
-          <p class="whitespace-pre-wrap" data-testid="large-verdict-open">
-            Still open: {open()}
+          <p class="whitespace-pre-wrap" data-testid="large-verdict-open" dir="auto">
+            {stillOpenText(open())}
           </p>
         )}
       </Show>
@@ -146,7 +159,9 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
         <Match when={props.verdict.state !== 'to_confirm'}>
           <p class="font-semibold" data-testid="large-verdict-status">
             <span aria-hidden="true">✓ </span>
-            {DECIDED[props.verdict.state] ?? props.verdict.state}
+            {DECIDED[props.verdict.state]
+              ? format(DECIDED[props.verdict.state]!)
+              : props.verdict.state}
           </p>
         </Match>
         <Match when={phase().kind === 'done' && phase()}>
@@ -155,8 +170,10 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
             return (
               <div class="space-y-[0.8vw]" data-testid="large-verdict-done">
                 <p class="font-semibold" role="status">
-                  <span aria-hidden="true">✓ </span>Done:{' '}
-                  {current().action === 'confirm' ? 'confirmed' : 'discarded'}
+                  <span aria-hidden="true">✓ </span>
+                  {current().action === 'confirm'
+                    ? format(t`Done: confirmed`)
+                    : format(t`Done: discarded`)}
                 </p>
                 <div class="flex items-center gap-[1vw]">
                   <button
@@ -166,13 +183,13 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
                     onClick={undo}
                     data-testid="large-verdict-undo"
                   >
-                    Undo
+                    {format(t`Undo`)}
                   </button>
                   <Show
                     when={motion()}
                     fallback={
                       <span data-testid="large-verdict-countdown-text">
-                        {current().left} s left to undo
+                        {countdownText(current().left)}
                       </span>
                     }
                   >
@@ -204,7 +221,7 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
             >
               <textarea
                 class="input min-h-[12vw] w-full text-[1.667vw]"
-                aria-label="The verdict's text"
+                aria-label={format(t`The verdict's text`)}
                 value={(changing() as Extract<Phase, { kind: 'changing' }>).draft}
                 onInput={event => setPhase({ kind: 'changing', draft: event.currentTarget.value })}
                 data-testid="large-verdict-editor"
@@ -220,7 +237,8 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
                   }
                   data-testid="large-verdict-confirm"
                 >
-                  <span aria-hidden="true">✓</span>Confirm
+                  <span aria-hidden="true">✓</span>
+                  {format(t({ ctx: 'verdict' })`Confirm`)}
                 </button>
                 <button
                   type="button"
@@ -228,7 +246,7 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
                   onClick={undo}
                   data-testid="large-verdict-cancel-change"
                 >
-                  Cancel
+                  {format(t`Cancel`)}
                 </button>
               </div>
             </div>
@@ -244,7 +262,8 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
               onClick={() => finish('confirm')}
               data-testid="large-verdict-confirm"
             >
-              <span aria-hidden="true">✓</span>Confirm
+              <span aria-hidden="true">✓</span>
+              {format(t({ ctx: 'verdict' })`Confirm`)}
             </button>
             <button
               type="button"
@@ -253,7 +272,7 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
               onClick={() => setPhase({ kind: 'changing', draft: props.verdict.text ?? '' })}
               data-testid="large-verdict-change"
             >
-              Change
+              {format(t({ ctx: 'verdict' })`Change`)}
             </button>
             <button
               type="button"
@@ -262,7 +281,7 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
               onClick={() => finish('discard')}
               data-testid="large-verdict-discard"
             >
-              Discard
+              {format(t({ ctx: 'verdict' })`Discard`)}
             </button>
           </div>
         </Match>

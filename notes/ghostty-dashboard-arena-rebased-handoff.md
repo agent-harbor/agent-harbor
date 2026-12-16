@@ -17,8 +17,8 @@
 - Focused post-fix validation:
   - Section H rerun: `/tmp/ah-dashboard-qa-20260214-132451` → `PASS=20 FAIL=0 SKIP=0`
   - Section G rerun: `/tmp/ah-dashboard-qa-20260214-142857` → `PASS=30 FAIL=0 SKIP=0`
-- Status file updated with full details:
-  - `qa-dashboard-fixes.status.md`
+- Full QA record:
+  - [Dashboard QA](../docs/archive/milestone-status/2026-02-14-qa-dashboard-fixes.md)
 
 ## Goal
 

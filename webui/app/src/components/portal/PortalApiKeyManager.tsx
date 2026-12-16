@@ -12,6 +12,7 @@
  */
 
 import { createSignal, For, Show, onMount } from 'solid-js';
+import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { Modal } from '@agent-harbor/webui-shared/components/common/Modal';
 import type {
   PortalApiKey,
@@ -31,7 +32,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
   const api = usePortalApi();
   const [keys, setKeys] = createSignal<PortalApiKey[]>(props.initialData?.keys ?? []);
   const [loading, setLoading] = createSignal(!props.initialData);
-  const [error, setError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<Msg | null>(null);
 
   // Create key form state
   const [showCreateForm, setShowCreateForm] = createSignal(false);
@@ -59,7 +60,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       setKeys(response.keys);
     } catch (err) {
       console.error('Failed to fetch API keys:', err);
-      setError(err instanceof Error ? err.message : 'Failed to load API keys');
+      setError(err instanceof Error ? verbatim(err.message) : t`Failed to load API keys`);
     } finally {
       setLoading(false);
     }
@@ -109,9 +110,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     } catch (err) {
       console.error('Failed to create API key:', err);
       if (err instanceof PortalApiError) {
-        setError(err.message);
+        setError(verbatim(err.message));
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to create API key');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to create API key`);
       }
     } finally {
       setCreating(false);
@@ -130,7 +131,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       setKeyCopied(true);
     } catch (err) {
       console.error('Failed to copy to clipboard:', err);
-      setError('Failed to copy to clipboard. Please copy manually.');
+      setError(t`Failed to copy to clipboard. Please copy manually.`);
     }
   }
 
@@ -140,7 +141,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
   function dismissNewKey() {
     if (!keyCopied()) {
       const confirmed = window.confirm(
-        'You have not copied the API key. Once you dismiss this dialog, you will not be able to see the key again. Are you sure?',
+        format(
+          t`You have not copied the API key. Once you dismiss this dialog, you will not be able to see the key again. Are you sure?`,
+        ),
       );
       if (!confirmed) return;
     }
@@ -167,9 +170,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
     } catch (err) {
       console.error('Failed to revoke API key:', err);
       if (err instanceof PortalApiError) {
-        setError(err.message);
+        setError(verbatim(err.message));
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to revoke API key');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to revoke API key`);
       }
     } finally {
       setRevoking(false);
@@ -206,14 +209,15 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-xl font-semibold text-heading">Your API keys</h2>
+          <h2 class="text-xl font-semibold text-heading">{format(t`Your API keys`)}</h2>
           <p class="mt-1 text-sm text-secondary">
-            Create and manage API keys for programmatic access. Store keys securely - they are only
-            shown once.
+            {format(
+              t`Create and manage API keys for programmatic access. Store keys securely - they are only shown once.`,
+            )}
           </p>
         </div>
         <button onClick={() => setShowCreateForm(true)} class="btn btn-primary">
-          <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="me-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -221,7 +225,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               d="M12 4v16m8-8H4"
             />
           </svg>
-          Create Key
+          {format(t`Create Key`)}
         </button>
       </div>
 
@@ -231,9 +235,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
           class="rounded-lg border border-status-error/40 bg-status-error/10 p-4 text-sm text-primary"
           role="alert"
         >
-          {error()}
-          <button onClick={() => setError(null)} class="ml-2 text-status-error-text underline">
-            Dismiss
+          {format(error()!)}
+          <button onClick={() => setError(null)} class="ms-2 text-status-error-text underline">
+            {format(t`Dismiss`)}
           </button>
         </div>
       </Show>
@@ -241,7 +245,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Create Key Form Modal */}
       <Show when={showCreateForm()}>
         <Modal
-          title="Create New API Key"
+          title={format(t`Create New API Key`)}
           onClose={() => setShowCreateForm(false)}
           size="sm"
           footer={
@@ -251,7 +255,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 onClick={() => setShowCreateForm(false)}
                 class="btn btn-secondary"
               >
-                Cancel
+                {format(t`Cancel`)}
               </button>
               <button
                 type="submit"
@@ -262,19 +266,21 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 <Show when={creating()}>
                   <div class="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
                 </Show>
-                {creating() ? 'Creating...' : 'Create Key'}
+                {creating() ? format(t`Creating...`) : format(t`Create Key`)}
               </button>
             </>
           }
         >
           <form id="create-api-key-form" onSubmit={handleCreateKey} class="space-y-4">
             <div>
-              <label class="block text-sm font-medium text-primary">Description (optional)</label>
+              <label class="block text-sm font-medium text-primary">
+                {format(t`Description (optional)`)}
+              </label>
               <input
                 type="text"
                 value={description()}
                 onInput={e => setDescription(e.currentTarget.value)}
-                placeholder="e.g., Production API"
+                placeholder={format(t`e.g., Production API`)}
                 maxLength={255}
                 class="input mt-1 block w-full px-3 text-sm"
               />
@@ -282,7 +288,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
             <div>
               <label class="block text-sm font-medium text-primary">
-                Expiration Date (optional)
+                {format(t`Expiration Date (optional)`)}
               </label>
               <input
                 type="datetime-local"
@@ -291,7 +297,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 min={new Date().toISOString().slice(0, 16)}
                 class="input mt-1 block w-full px-3 text-sm"
               />
-              <p class="mt-1 text-xs text-muted">Leave empty for a non-expiring key.</p>
+              <p class="mt-1 text-xs text-muted">
+                {format(t`Leave empty for a non-expiring key.`)}
+              </p>
             </div>
           </form>
         </Modal>
@@ -300,7 +308,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* New Key Display Modal */}
       <Show when={newKey()}>
         <Modal
-          title="API Key Created"
+          title={format(t`API Key Created`)}
           onClose={dismissNewKey}
           closeOnBackdrop={false}
           size="sm"
@@ -310,25 +318,26 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               onClick={dismissNewKey}
               class={keyCopied() ? 'btn btn-primary' : 'btn btn-secondary'}
             >
-              {keyCopied() ? 'Done' : 'Close Anyway'}
+              {keyCopied() ? format(t`Done`) : format(t`Close Anyway`)}
             </button>
           }
         >
           <p class="mb-4 text-sm text-secondary">
-            Copy this key now. You won't be able to see it again!
+            {format(t`Copy this key now. You won't be able to see it again!`)}
           </p>
           <div>
-            <label class="block text-sm font-medium text-primary">Your API Key</label>
+            <label class="block text-sm font-medium text-primary">{format(t`Your API Key`)}</label>
             <div class="mt-1 flex">
               <input
                 type="text"
                 value={newKey()!.key}
                 readonly
-                class="input block w-full rounded-r-none px-3 font-mono text-sm"
+                dir="ltr"
+                class="input block w-full rounded-e-none px-3 font-mono text-sm"
               />
               <button
                 onClick={() => void copyKeyToClipboard()}
-                class={`inline-flex items-center rounded-r-md border border-l-0 px-4 py-2 text-sm font-medium ${
+                class={`inline-flex items-center rounded-e-md border border-s-0 px-4 py-2 text-sm font-medium ${
                   keyCopied()
                     ? 'border-status-success/40 bg-status-success/10 text-primary'
                     : 'border-bdr bg-surface-hover text-primary hover:bg-surface-hover'
@@ -336,7 +345,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               >
                 {keyCopied() ? (
                   <>
-                    <svg class="mr-1 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <svg class="me-1 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"
                         stroke-linejoin="round"
@@ -344,11 +353,11 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                         d="M5 13l4 4L19 7"
                       />
                     </svg>
-                    Copied!
+                    {format(t`Copied!`)}
                   </>
                 ) : (
                   <>
-                    <svg class="mr-1 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <svg class="me-1 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path
                         stroke-linecap="round"
                         stroke-linejoin="round"
@@ -356,7 +365,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                         d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
                       />
                     </svg>
-                    Copy
+                    {format(t({ ctx: 'verb' })`Copy`)}
                   </>
                 )}
               </button>
@@ -378,8 +387,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                   d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
                 />
               </svg>
-              <p class="ml-2 text-sm text-primary">
-                Store this key securely. It provides access to your resources.
+              <p class="ms-2 text-sm text-primary">
+                {format(t`Store this key securely. It provides access to your resources.`)}
               </p>
             </div>
           </div>
@@ -389,7 +398,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       {/* Revoke Confirmation Modal */}
       <Show when={keyToRevoke()}>
         <Modal
-          title="Revoke API Key"
+          title={format(t`Revoke API Key`)}
           onClose={() => setKeyToRevoke(null)}
           dismissible={!revoking()}
           closeOnBackdrop={false}
@@ -397,7 +406,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
           footer={
             <>
               <button type="button" onClick={() => setKeyToRevoke(null)} class="btn btn-secondary">
-                Cancel
+                {format(t`Cancel`)}
               </button>
               <button
                 type="button"
@@ -406,16 +415,17 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 class="btn btn-danger"
               >
                 <Show when={revoking()}>
-                  <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                  <div class="me-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
                 </Show>
-                {revoking() ? 'Revoking...' : 'Revoke Key'}
+                {revoking() ? format(t`Revoking...`) : format(t`Revoke Key`)}
               </button>
             </>
           }
         >
           <p class="text-sm text-secondary">
-            Are you sure you want to revoke this API key? Any applications using this key will
-            immediately lose access.
+            {format(
+              t`Are you sure you want to revoke this API key? Any applications using this key will immediately lose access.`,
+            )}
           </p>
         </Modal>
       </Show>
@@ -424,7 +434,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-8">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-secondary">Loading API keys...</span>
+          <span class="ms-2 text-secondary">{format(t`Loading API keys...`)}</span>
         </div>
       </Show>
 
@@ -436,36 +446,36 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               <tr>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-muted"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-muted"
                 >
-                  Key
+                  {format(t`Key`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-muted"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-muted"
                 >
-                  Description
+                  {format(t`Description`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-muted"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-muted"
                 >
-                  Status
+                  {format(t`Status`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-muted"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-muted"
                 >
-                  Created
+                  {format(t`Created`)}
                 </th>
                 <th
                   scope="col"
-                  class="px-6 py-3 text-left text-xs font-medium uppercase tracking-wider text-muted"
+                  class="px-6 py-3 text-start text-xs font-medium uppercase tracking-wider text-muted"
                 >
-                  Last Used
+                  {format(t`Last Used`)}
                 </th>
                 <th scope="col" class="relative px-6 py-3">
-                  <span class="sr-only">Actions</span>
+                  <span class="sr-only">{format(t`Actions`)}</span>
                 </th>
               </tr>
             </thead>
@@ -474,7 +484,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 {key => (
                   <tr class={!key.is_active ? 'bg-surface-hover/50' : ''}>
                     <td class="whitespace-nowrap px-6 py-4">
-                      <code class="rounded bg-surface-hover px-2 py-1 font-mono text-sm">
+                      <code class="rounded bg-surface-hover px-2 py-1 font-mono text-sm" dir="ltr">
                         {key.key_prefix}
                       </code>
                     </td>
@@ -484,13 +494,13 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                     <td class="whitespace-nowrap px-6 py-4">
                       <Show
                         when={key.is_active}
-                        fallback={<span class="chip chip-error">Revoked</span>}
+                        fallback={<span class="chip chip-error">{format(t`Revoked`)}</span>}
                       >
                         <Show
                           when={!isExpired(key.expires_at)}
-                          fallback={<span class="chip chip-warning">Expired</span>}
+                          fallback={<span class="chip chip-warning">{format(t`Expired`)}</span>}
                         >
-                          <span class="chip chip-success">Active</span>
+                          <span class="chip chip-success">{format(t`Active`)}</span>
                         </Show>
                       </Show>
                     </td>
@@ -498,16 +508,16 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                       {formatDate(key.created_at)}
                     </td>
                     <td class="whitespace-nowrap px-6 py-4 text-sm text-muted">
-                      {key.last_used_at ? formatDate(key.last_used_at) : 'Never'}
+                      {key.last_used_at ? formatDate(key.last_used_at) : format(t`Never`)}
                     </td>
-                    <td class="whitespace-nowrap px-6 py-4 text-right text-sm font-medium">
+                    <td class="whitespace-nowrap px-6 py-4 text-end text-sm font-medium">
                       <Show when={key.is_active}>
                         <button
                           onClick={() => setKeyToRevoke(key.id)}
                           type="button"
                           class="btn btn-danger btn-sm"
                         >
-                          Revoke
+                          {format(t`Revoke`)}
                         </button>
                       </Show>
                     </td>
@@ -535,13 +545,13 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-medium text-heading">No API keys</h3>
+          <h3 class="mt-2 text-sm font-medium text-heading">{format(t`No API keys`)}</h3>
           <p class="mt-1 text-sm text-secondary">
-            Create an API key to enable programmatic access.
+            {format(t`Create an API key to enable programmatic access.`)}
           </p>
           <div class="mt-6">
             <button onClick={() => setShowCreateForm(true)} class="btn btn-primary">
-              <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg class="me-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
                   stroke-linejoin="round"
@@ -549,7 +559,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                   d="M12 4v16m8-8H4"
                 />
               </svg>
-              Create API Key
+              {format(t`Create API Key`)}
             </button>
           </div>
         </div>

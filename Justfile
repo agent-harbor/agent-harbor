@@ -694,6 +694,12 @@ test-nixos-hub-pg-backup-restore:
 test-hub-database-modules-nix:
     system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
 
+# The always-on listener's read-back (finding 138) on GNOME and Plasma 6
+# (Wayland) in NixOS VMs, against the packaged ah-background and its
+# read-back candidate build. Not built by any workflow.
+test-nixos-voice-read-back-desktop:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-voice-read-back-desktop-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -1399,9 +1405,10 @@ l10n-check:
     yarn tsx scripts/l10n-check.ts
     just l10n-extract --check
 
-[doc("Extract the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
+[doc("Extract the WebUI's t`…`/tn literals into webui/l10n/templates/<namespace>.pot, merge every locale's .po (fuzzy carry-forward) and write the msg typings, then the t!/tn! literals of every Rust crate with an l10n/en tree into its l10n/en/<namespace>.literals.ftl (specs/Localization.md § Message API, Extraction); --check fails on a stale file instead of writing")]
 [positional-arguments]
 l10n-extract *args:
+    yarn tsx scripts/l10n-extract-webui.ts "$@"
     cargo run -q -p ah-l10n --features build --bin ah-l10n-extract -- "$@" $(for d in crates/*/l10n/en; do dirname "$(dirname "$d")"; done)
 
 [doc("Run the Semantic Index retrieval evaluation (SI-AREQ5) and print recall@5/@10 per query class; add --misses to list the queries not found, --ranks for every rank")]
@@ -1436,11 +1443,16 @@ test-url-handler-e2e *args: clean-ci-skipped-tests
 # run against the stand-in, with the observed reason) are reported by name
 # (the skip report below lists them); with AH_TEST_REQUIRE_REAL_AGENTS=1 a
 # missing agent fails. The capture wrapper and the stand-in are `llm-api-proxy`
-# beside `ah`, built first.
+# beside `ah`, built first, with the command-trace shim the wrapper preloads
+# into a native agent to redirect its connections: without it `ah` launches a
+# native agent uncaptured, straight to its real provider (gpu-server-002,
+# 2026-12-15, a fresh target directory: Claude Code, Codex and MiniMax Code
+# sent their dummy keys to their real providers).
 [doc("Run the SAC-M8 real-agent matrix: each installed agent launched through ah with the shared configuration and dummy credentials, routed through the capture to a local stand-in provider, and checked against the requests it sent")]
 [positional-arguments]
 test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
@@ -2993,7 +3005,7 @@ browser-real-sites *args:
 # Tests the infrastructure for live integration testing against real third-party websites.
 # Requires authenticated browser profile at ~/.local/share/agent-browser-profiles/default/
 # Skips gracefully if profile doesn't exist or SKIP_LIVE_TESTS=true is set.
-# See milestones/Cloud-Automation.status.md for details.
+# See milestones/2026-11-19-Cloud-Sessions.milestones.org for details.
 test-live-framework:
     cd electron-app && yarn test --project=unit --grep "Live Test Framework"
 
@@ -4921,7 +4933,8 @@ webui-test-storybook *args: webui-build-libs
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
 specs/WebUI-PRD.md
-milestones/WebUI.status.md
+milestones/WebUI-E2E-Testing.plan.org
+docs/archive/milestone-status/WebUI.md
 specs/REST-Service.md
 specs/REST-Service.status.md
 specs/Configuration.md
@@ -4959,7 +4972,8 @@ repomix-agent-questions *args:
 # Create repomix bundle of Multi-OS fleet specs and related status/plans
 REPOMIX_MULTI_OS_FLEET_PATTERNS := replace("""
 specs/Multi-OS-Testing.md
-milestones/Multi-OS-Testing.status.md
+milestones/Fleet-Connect.milestones.org
+docs/archive/milestone-status/Multi-OS-Testing.md
 specs/FS-Snapshots/FS-Snapshots-Overview.md
 specs/Agent-Time-Travel.md
 specs/Lima-VM-Images.md
@@ -5539,6 +5553,19 @@ check-nfpm-packages dist="dist" *options:
 check-tarball-ah-channel channel +tarballs:
     python3 -I "{{root-dir}}/scripts/check_tarball_ah_channel.py" --channel "$1" "${@:2}"
 
+# Refuse each artifact (a built `ah`, or a directory such as the WebUI bundle)
+# that names a machine of the internal fleet; the names are listed once, in
+# scripts/release-fleet-names.txt. release.yml runs it on every `ah` a Linux
+# tarball ships, before upload.
+[positional-arguments]
+check-release-fleet-names +paths:
+    python3 -I "{{root-dir}}/scripts/check-release-fleet-names.py" "$@"
+
+# The check above, and the release.yml steps that run it. No build needed;
+# AH_FLEET_NAMES_BINARY=/path/to/ah also scans a built binary.
+test-release-fleet-names:
+    @python3 "{{root-dir}}/tests/release_fleet_names_test.py"
+
 # The release check above, on real nfpm packages of the real configs, with
 # each defect it exists for put into the directory (IS-M9).
 test-check-nfpm-packages:
@@ -5724,6 +5751,11 @@ test-darwin-devshell-eval:
 # ordinary one passes.
 test-webui-csr-assets-contract:
     @bash "{{root-dir}}/tests/webui-csr-assets-contract"
+
+# The service worker's notes bundle (webui/app/sw-notes.config.ts) compiles its
+# `t` tags: built through Vite with and without the l10n plugin.
+test-webui-sw-notes-bundle:
+    @node "{{root-dir}}/tests/webui-sw-notes-bundle.test.mjs"
 
 # notify must not resolve with macos_kqueue for macOS: ah-agents names
 # notify::FsEventWatcher, which kqueue removes (checked from Linux).
@@ -6702,7 +6734,8 @@ test-fskit-basic-mount:
 REPOMIX_TUI_PATTERNS := replace("""
 specs/AGENTS.md
 specs/TUI-PRD.md
-milestones/TUI.status.md
+milestones/2026-12-09-TUI-Round4-Design.milestones.org
+docs/archive/milestone-status/TUI.md
 specs/TUI-Testing-Architecture.md
 specs/REST-Service.md
 specs/REST-Service.status.md
@@ -6779,7 +6812,8 @@ crates/agentharborfs-e2e-tests/**
 REPOMIX_CLOUD_AUTOMATION_PATTERNS := replace("""
 specs/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Browser-Automation/**
-milestones/Cloud-Automation.status.md
+milestones/2026-11-19-Cloud-Sessions.milestones.org
+docs/archive/milestone-status/Cloud-Automation.md
 """, "\n", ",")
 
 # AgentHarborFS specs-only include patterns as a multiline string
@@ -6842,7 +6876,8 @@ REPOMIX_COMPUTER_USE_PATTERNS := replace("""
 specs/Computer-Use/**
 specs/Browser-Automation/**
 specs/Agent-Browsers/Agent-Browser-Profiles.md
-milestones/Cloud-Automation.status.md
+milestones/2026-11-19-Cloud-Sessions.milestones.org
+docs/archive/milestone-status/Cloud-Automation.md
 specs/Milestone-Files.md
 specs/Executor-Enrollment.md
 specs/Multi-OS-Testing.md
@@ -7281,7 +7316,8 @@ launch-browser-profile profile *args:
 
 # Command Tracing include patterns as a multiline string
 REPOMIX_COMMAND_TRACING_PATTERNS := replace("""
-milestones/R9.status.md
+milestones/Command-Output-Capture.milestones.org
+docs/archive/milestone-status/R9.md
 specs/R9.md
 crates/ah-command-trace-shim/**
 crates/ah-command-trace-client/**
@@ -10156,6 +10192,10 @@ computer-use-wpf-fixture-build:
 # Smoke test: verify the Appium Mac2 driver is Nix-pinned and loads without network access
 computer-use-macos-appium-mac2:
     tests/computer-use/smoke_macos_appium_mac2_driver_is_pinned_and_launches_offline.sh
+
+# Smoke test (SEC-828, runs on Linux): the WebDriverAgentMac Origin/Host patch applies to the pinned Mac2 driver sources
+computer-use-mac2-wda-sec828-patch:
+    tests/computer-use/smoke_mac2_wda_sec828_patch_applies_to_pinned_sources.sh
 
 # Smoke test: verify Xcode tooling works in the dev shell while cargo keeps the Nix-pinned SDK
 computer-use-macos-xcode-toolchain:

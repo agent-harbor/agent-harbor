@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Integrate browser-automated chat services into the CLI via `ah agent ask-expert` command
-  :related_specs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]], [[file:../specs/Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]], [[file:../specs/CLI.md][CLI.md]]
+  :related_specs: [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud-Automation.status.md]], [[file:../specs/Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]], [[file:../specs/CLI.md][CLI.md]]
   :END:
 
   This initiative integrates the existing browser automation infrastructure into Agent Harbor's
@@ -781,7 +781,7 @@
     - [X] Add integration test with actual Chromium binary (test is ignored by default, run with --ignored flag)
 
 * References
-  - [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]] - Browser automation implementation status
+  - [[file:../docs/archive/milestone-status/Cloud-Automation.md][Cloud-Automation.status.md]] - Browser automation implementation status
   - [[file:../specs/Agent-Browsers/Agent-Browser-Profiles.md][Agent-Browser-Profiles.md]] - Browser profile specification
   - [[file:../specs/CLI.md][CLI.md]] - CLI command specification
   - electron-app/src/main/browser-automation/adapters/ - Chat service adapters

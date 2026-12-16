@@ -1291,6 +1291,159 @@ async fn fleet_remedies_use_signed_request_role_transactions() {
     fixture.release().await;
 }
 
+/// FBAL-M4 (Hosted-Tenant-Isolation.md, "a cross-tenant negative test
+/// through the real request login"): the fleet balance history
+/// (`fleet_balance_samples`, `fleet_balance_rollups`, `fleet_balance_waste`)
+/// is under the forced tenant floor, and its store reaches it through the
+/// request login in the organization's signed transaction: organization A
+/// records and reads its samples, rollups and waste, prunes them, organization
+/// B sees and removes none of them, even naming A, and an unsigned request
+/// reads nothing of any of the three tables.
+#[tokio::test]
+async fn fleet_balance_history_uses_signed_request_role_transactions() {
+    use ah_local_db::{BalanceRollupRow, BalanceSampleRow, FleetBalanceHistory, WasteRow};
+
+    let mut log = FailureLog::new("draft-store-request-role-pg", "fleet-balance-history");
+    let fixture = executor_policy_fixture("fleethistory").await;
+    let db = &fixture.request_db;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    const TABLES: [&str; 3] = [
+        "fleet_balance_rollups",
+        "fleet_balance_samples",
+        "fleet_balance_waste",
+    ];
+    for table in TABLES {
+        let (enabled, forced): (bool, bool) = sqlx::query_as(&format!(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+             WHERE oid = 'public.{table}'::regclass"
+        ))
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("inspect the RLS posture");
+        log.record(format_args!("{table}: enabled={enabled} forced={forced}"));
+        assert!(enabled && forced, "{table} must be ENABLE+FORCE RLS");
+    }
+
+    let at = "2026-12-11T10:00:00.000000Z";
+    let sample = BalanceSampleRow {
+        pool: "any".to_string(),
+        at: at.to_string(),
+        document: "{}".to_string(),
+    };
+    let rollup = BalanceRollupRow {
+        pool: "any".to_string(),
+        hour: at.to_string(),
+        samples: 12,
+        document: "{}".to_string(),
+    };
+    let waste = WasteRow {
+        kind: "quota_expired".to_string(),
+        dedupe_key: "claude:a|rolling_5h|1".to_string(),
+        at: at.to_string(),
+        subject: "claude:a".to_string(),
+        amount: 6.0,
+        tag: None,
+    };
+    for org in [&org_a, &org_b] {
+        let mut tx = db.begin_tenant_tx(org).await.expect("signed transaction");
+        assert!(
+            FleetBalanceHistory::insert_sample(tx.as_mut(), org, &sample)
+                .await
+                .expect("insert a sample through the request login")
+        );
+        FleetBalanceHistory::upsert_rollup(tx.as_mut(), org, &rollup)
+            .await
+            .expect("upsert a rollup through the request login");
+        FleetBalanceHistory::upsert_rollup(tx.as_mut(), org, &rollup)
+            .await
+            .expect("replace it (UPDATE through the request login)");
+        assert!(
+            FleetBalanceHistory::record_waste(tx.as_mut(), org, &waste)
+                .await
+                .expect("record waste through the request login")
+        );
+        tx.commit().await.expect("commit");
+    }
+
+    {
+        // B's signed transaction, naming A: nothing of A's is read or removed.
+        let mut tx = db.begin_tenant_tx(&org_b).await.expect("B's signed transaction");
+        let (from, to) = ("0000", "9999");
+        assert!(
+            FleetBalanceHistory::samples(tx.as_mut(), &org_a, "any", from, to)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        assert!(
+            FleetBalanceHistory::rollups(tx.as_mut(), &org_a, "any", "", to)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        assert!(
+            FleetBalanceHistory::waste(tx.as_mut(), &org_a, from, to)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        assert_eq!(
+            FleetBalanceHistory::delete_samples_before(tx.as_mut(), &org_a, to)
+                .await
+                .expect("delete"),
+            0
+        );
+        assert_eq!(
+            FleetBalanceHistory::prune_before(tx.as_mut(), &org_a, to).await.expect("prune"),
+            (0, 0)
+        );
+        tx.commit().await.expect("commit B");
+    }
+    {
+        // A reads its own and prunes it (DELETE through the request login).
+        let mut tx = db.begin_tenant_tx(&org_a).await.expect("A's signed transaction");
+        assert_eq!(
+            FleetBalanceHistory::samples(tx.as_mut(), &org_a, "any", "0000", "9999")
+                .await
+                .expect("read")
+                .len(),
+            1
+        );
+        assert_eq!(
+            FleetBalanceHistory::delete_samples_before(tx.as_mut(), &org_a, "9999")
+                .await
+                .expect("delete own samples"),
+            1
+        );
+        assert_eq!(
+            FleetBalanceHistory::prune_before(tx.as_mut(), &org_a, "9999")
+                .await
+                .expect("prune own"),
+            (1, 1)
+        );
+        tx.commit().await.expect("commit A");
+    }
+
+    for table in TABLES {
+        let unsigned: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(db.pool())
+            .await
+            .expect("unsigned request-login read");
+        log.record(format_args!("unsigned {table}: {unsigned}"));
+        assert_eq!(
+            unsigned, 0,
+            "an unsigned request must read no row of {table}"
+        );
+        let stored: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&fixture.owner)
+            .await
+            .expect("count through the migration identity");
+        assert_eq!(stored, 1, "B's {table} row is untouched");
+    }
+
+    fixture.release().await;
+}
+
 fn decision_for(org_id: &str, actor: &str, allow: bool, decided_at: i64) -> PolicyDecision {
     PolicyDecision {
         org_id: org_id.to_string(),

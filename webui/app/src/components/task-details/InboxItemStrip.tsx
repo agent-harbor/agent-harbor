@@ -21,6 +21,7 @@ import type { SessionCacheWarmth } from '@agent-harbor/rest-client';
 import { WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
 import { StatusBarDivider } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { useInbox } from '../../contexts/InboxContext';
 
 export interface InboxItemStripProps {
@@ -65,7 +66,7 @@ export function InboxItemStrip(props: InboxItemStripProps) {
                 divider, at the bar's 12 px: not loose text after the hints. */}
             <Show when={props.variant === 'inline'}>
               <StatusBarDivider />
-              <span class="flex-none text-muted">Inbox</span>
+              <span class="flex-none text-muted">{format(t`Inbox`)}</span>
             </Show>
             <span
               class="min-w-0 truncate text-secondary"
@@ -81,7 +82,15 @@ export function InboxItemStrip(props: InboxItemStripProps) {
       <Present when={inbox?.arrivedByNavigation() && inbox.position()}>
         {place => (
           <span class="font-mono text-muted" data-testid="inbox-position">
-            {place().index} of {place().total}
+            {(() => {
+              const index = place().index;
+              const total = place().total;
+              return format(
+                t({
+                  comment: "The item's place in the inbox navigation, e.g. 2 of 5",
+                })`${index} of ${total}`,
+              );
+            })()}
           </span>
         )}
       </Present>

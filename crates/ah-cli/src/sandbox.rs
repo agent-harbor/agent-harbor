@@ -13,7 +13,11 @@
 
 use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
-use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
+use ah_config_types::sandbox::SandboxMode;
+// Only the Linux sandbox takes resolved `[sandbox]` settings; the unit tests
+// build them on every platform.
+#[cfg(any(target_os = "linux", test))]
+use ah_config_types::sandbox::SandboxConfig;
 // Only the Linux sandbox resolves its resource defaults against the host;
 // the unit tests lower settings against a fixed host on every platform.
 #[cfg(any(target_os = "linux", test))]
@@ -1618,6 +1622,22 @@ impl SandboxRunArgs {
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
 
+        // A nested sandbox starts by creating a user namespace, which
+        // `containers = false` denies the workload (Local-Sandboxing-on-Linux
+        // §9, §31.1): refused before anything is acquired, with the exit
+        // code and id of a selection refusal, as sandbox-core would refuse
+        // the launch itself.
+        if allow_nested_sandbox && !effective_config.effective_containers() {
+            return Err(crate::sandbox_selection::conflicting_settings(
+                &resolved.spec,
+                "allow-nested-sandbox",
+                "--allow-nested-sandbox yes needs containers = true: a nested sandbox creates \
+                 a user namespace, which --allow-containers no denies the workload"
+                    .to_string(),
+            )
+            .into());
+        }
+
         // Every Linux sandbox has default PID/memory limits, so cgroup
         // enforcement is mandatory even when the caller supplies no explicit
         // limit flags. Delegation happens before preparing a writable
@@ -1789,8 +1809,13 @@ impl SandboxRunArgs {
         #[allow(unused_variables)]
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
+        // Only the Linux sandbox mounts a private `/tmp` and resolves its size
+        // against the host; elsewhere the setting is only logged, as set.
+        #[cfg(target_os = "linux")]
         #[allow(unused_variables)]
         let tmpfs_size = resolved_tmpfs_size(&effective_config)?;
+        #[cfg(not(target_os = "linux"))]
+        let tmpfs_size = effective_config.tmpfs_size.clone().unwrap_or_default();
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -5577,6 +5602,22 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         sandbox = sandbox.with_seccomp(seccomp_config);
     }
 
+    // `containers = false` denies the user namespace a rootless container
+    // runtime starts with (Local-Sandboxing-on-Linux §9), on every launch
+    // path built here. The mechanism is sandbox-core's namespace-creation
+    // seccomp filter: the session sandbox's deny-risky filter's namespace
+    // rules alone, installed on the workload right before its `execve`, so
+    // the sandbox's own setup still creates its namespaces. The whole
+    // deny-risky filter would also deny `ptrace` (which `debug = true`
+    // grants), `mount`, `io_uring`, `keyctl` and socket families that
+    // `containers` does not govern. A `user.max_user_namespaces` of 0 in the
+    // sandbox's user namespace was the alternative; it leaves `unshare` of
+    // the other namespace types to the missing capabilities instead of
+    // denying it, and fails with `ENOSPC` rather than `EPERM`. With
+    // `containers = true` nothing is installed and a rootless runtime
+    // creates its user namespace as on the host (§23).
+    sandbox = sandbox.with_namespace_creation_denied(!args.allow_containers);
+
     if args.allow_containers || args.allow_kvm {
         if args.allow_containers && args.allow_kvm {
             sandbox = sandbox.with_container_and_vm_devices();
@@ -5728,6 +5769,8 @@ fn launch_resources(
 /// # Errors
 ///
 /// The settings were not resolved for this host (no `tmpfs-size`).
+// Its callers, the test among them, are all Linux-only.
+#[cfg(target_os = "linux")]
 pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
     resources
         .tmpfs_size
@@ -5954,6 +5997,22 @@ pub fn configure_macos_launcher(
         // streams, and with them its terminal; without this an interactive
         // agent cannot set raw mode, and its terminal echoes what is typed.
         .allow_inherited_terminal();
+
+    // SEC-498: a desktop session's Appium server, and the WebDriverAgent the Mac2
+    // driver starts, drive the operator's login session. Appium admits only
+    // callers that know its secret base path, but a workload of the same uid
+    // may be able to read that from the session registry, and WebDriverAgent
+    // has no secret at all. With the network allowed, Seatbelt would let the
+    // workload reach every loopback port, so their ports — a fixed range,
+    // denied whole, so a session started after this launch is covered too —
+    // are denied here, for every profile this function builds (`ah sandbox`
+    // and `ah <agent>` alike). With the network denied they were never
+    // reachable.
+    if allow_network {
+        for port in crate::use_cmd::desktop::appium_server::sandbox_denied_loopback_ports() {
+            config = config.deny_loopback_tcp_port(port);
+        }
+    }
 
     if let Some(root) = root {
         let root_string = root.to_string_lossy().to_string();
@@ -10400,9 +10459,14 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
+            // Enforced on Linux `local` (namespace creation denied, SBP-M4):
+            // admitted and lowered as given.
             let mut args = sandbox_run_args_for_test();
             args.overrides.allow_containers = Some(false);
-            assert_refused_naming(&args, "nesting.containers");
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+            assert_eq!(effective.containers, Some(false));
+            effective.validate().expect("explicit containers disable should validate");
             let mut args = sandbox_run_args_for_test();
             args.overrides.allow_vms = Some(false);
             assert_refused_naming(&args, "nesting.vms");
@@ -11437,6 +11501,39 @@ mod tests {
         /// its command: a `SIGHUP` this process receives afterwards no
         /// longer reaches the command.
         ///
+        /// SEC-498: with the network allowed, the profile denies every port a
+        /// desktop session's Appium server can listen on and the Mac2
+        /// WebDriverAgent port; with the network denied nothing is added
+        /// (nothing on loopback is reachable anyway).
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        fn a_network_allowed_profile_denies_the_desktop_automation_ports() {
+            let build = |allow_network: bool| {
+                configure_macos_launcher(
+                    vec!["/usr/bin/true".to_owned()],
+                    allow_network,
+                    None,
+                    None,
+                    &[],
+                    ah_macos_launcher::MmapExecPolicy::Allow,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+            };
+            let allowed = build(true);
+            for port in crate::use_cmd::desktop::appium_server::sandbox_denied_loopback_ports() {
+                assert!(
+                    allowed.deny_loopback_tcp_ports.contains(&port),
+                    "port {port} is reachable from a network-allowed sandbox"
+                );
+            }
+            assert!(build(false).deny_loopback_tcp_ports.is_empty());
+        }
+
         /// Ablation: hold the forwarder without a guard (the thread and
         /// handle closed only after `child.wait()` returns, as before), and
         /// the `SIGHUP` is passed on and ends the command.

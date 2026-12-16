@@ -9,6 +9,9 @@
 
 import { Show, For, createMemo, createResource, createSignal, onCleanup } from 'solid-js';
 
+import { format, t } from '../../../l10n';
+import { cancelLabel } from '../../task-details/cards/card-labels.js';
+import { branchLabel, noRepositoryLabel, repositoryLabel } from './draftCardUtils.js';
 import { FieldRow, INPUT_BASE, SECTION_LABEL, SELECT, TEXT_INPUT } from './FieldRow.js';
 import { SchedulingSubSection } from './SchedulingSubSection.js';
 import type { SchedulingVM } from '../../../viewmodel/scheduling-vm.js';
@@ -76,11 +79,28 @@ export interface LaunchAccountChoice {
 export function accountRowLabels(agents: readonly string[]): string[] {
   return agents.map((agent, index) => {
     const total = agents.filter(other => other === agent).length;
-    if (total <= 1) return `Account (${agent})`;
-    const before = agents.slice(0, index).filter(other => other === agent).length;
-    return `Account (${agent} #${before + 1})`;
+    if (total <= 1) {
+      return format(t({ comment: 'agent: the agent type, e.g. claude' })`Account (${agent})`);
+    }
+    const number = agents.slice(0, index).filter(other => other === agent).length + 1;
+    return format(
+      t({
+        comment:
+          'agent: the agent type, e.g. claude; number: which of the draft’s agents of that type (2, 3, ...)',
+      })`Account (${agent} #${number})`,
+    );
   });
 }
+
+/** The required-features field's placeholder: feature names, which are never translated. */
+const REQUIRED_FEATURES_EXAMPLE = 'os.linux, gpu.cuda';
+/** The branch field's placeholder when the repository names no default branch: a branch name. */
+const DEFAULT_BRANCH_EXAMPLE = 'main';
+
+/** "Apply": the dialog's primary action and its key hint. */
+const applyLabel = (): string => format(t({ ctx: 'verb' })`Apply`);
+/** "Send to": the section and its segmented control. */
+const sendToLabel = (): string => format(t`Send to`);
 
 /**
  * Split the dialog's required-features text (`os.linux, gpu.cuda@>=12`) into
@@ -366,7 +386,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
     props.sendTo?.initialCodingTask?.branch ?? '',
   );
   const codingRepositories = (): LaunchRepositoryChoice[] => [
-    { id: NO_REPOSITORY_ID, name: 'No repository' },
+    { id: NO_REPOSITORY_ID, name: noRepositoryLabel() },
     ...(codingSource()?.repositories ?? []).filter(repo => repo.id !== NO_REPOSITORY_ID),
   ];
   const chosenRepository = () => codingRepositories().find(repo => repo.id === codingRepository());
@@ -558,23 +578,24 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
   return (
     <Show when={props.isOpen}>
       <Modal
-        title="Advanced Launch Options"
+        title={format(t`Advanced Launch Options`)}
         onClose={() => props.onClose()}
         size="md"
         bodyClass="grid grid-cols-1 gap-6 p-5 md:grid-cols-[minmax(0,1fr)_13rem]"
         footerStart={
           <>
-            <kbd class="kbd">Enter</kbd> Apply
+            <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Enter`)}</kbd> {applyLabel()}
             <span class="mx-2">•</span>
-            <kbd class="kbd">Esc</kbd> Cancel
+            <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Esc`)}</kbd> {cancelLabel()}
             <span class="mx-2">•</span>
-            <kbd class="kbd">Space</kbd> Edit Value
+            <kbd class="kbd">{format(t({ ctx: 'keyboard key' })`Space`)}</kbd>{' '}
+            {format(t`Edit Value`)}
           </>
         }
         footer={
           <>
             <button type="button" class="btn btn-secondary" onClick={() => props.onClose()}>
-              Cancel
+              {cancelLabel()}
             </button>
             <button
               type="button"
@@ -584,7 +605,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               aria-busy={scheduleBusy() ? 'true' : undefined}
               onClick={() => handleApply()}
             >
-              {scheduling() ? 'Schedule' : 'Apply'}
+              {scheduling() ? format(t({ ctx: 'verb' })`Schedule`) : applyLabel()}
             </button>
           </>
         }
@@ -594,14 +615,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
         <div class="space-y-6">
           <Show when={props.sendTo}>
             {source => (
-              <OptionSection title="Send to">
+              <OptionSection title={sendToLabel()}>
                 <div class="space-y-3" data-testid="launch-send-to-section">
                   {/* The destinations side by side, the shared segmented
                       control (POP-29), the section's full width. */}
                   <div
                     class="segmented flex w-full"
                     role="radiogroup"
-                    aria-label="Send to"
+                    aria-label={sendToLabel()}
                     data-testid="launch-send-to"
                   >
                     <For each={source().choices}>
@@ -622,10 +643,13 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   </div>
                   <Show when={(source().models ?? []).length > 0}>
                     <SelectOption
-                      label="Model"
+                      label={format(t`Model`)}
                       value={sendToModel()}
                       options={['', ...(source().models ?? [])]}
-                      labels={['Default', ...(source().models ?? [])]}
+                      labels={[
+                        format(t({ ctx: 'model choice' })`Default`),
+                        ...(source().models ?? []),
+                      ]}
                       onChange={setSendToModel}
                       testId="launch-send-to-model"
                     />
@@ -638,8 +662,9 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                           class="text-xs text-secondary"
                           data-testid="launch-coding-task-unavailable"
                         >
-                          A coding task cannot be launched from this page: no agent catalog was
-                          read. Use the dashboard's task card.
+                          {format(
+                            t`A coding task cannot be launched from this page: no agent catalog was read. Use the dashboard's task card.`,
+                          )}
                         </p>
                       }
                     >
@@ -652,13 +677,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                 class="text-xs text-secondary"
                                 data-testid="launch-coding-task-no-agents"
                               >
-                                No agent is configured on this server, so a coding task cannot
-                                start.
+                                {format(
+                                  t`No agent is configured on this server, so a coding task cannot start.`,
+                                )}
                               </p>
                             }
                           >
                             <SelectOption
-                              label="Agent"
+                              label={format(t`Agent`)}
                               value={codingAgent()}
                               options={coding().agents}
                               labels={coding().agents}
@@ -667,7 +693,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                             />
                           </Show>
                           <SelectOption
-                            label="Repository"
+                            label={repositoryLabel()}
                             value={codingRepository()}
                             options={codingRepositories().map(repo => repo.id)}
                             labels={codingRepositories().map(repo => repo.name)}
@@ -675,14 +701,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                             testId="launch-coding-repository"
                           />
                           <Show when={codingRepository() !== NO_REPOSITORY_ID}>
-                            <FieldRow label="Branch">
+                            <FieldRow label={branchLabel()}>
                               <input
                                 type="text"
-                                aria-label="Branch"
+                                aria-label={branchLabel()}
                                 data-testid="launch-coding-branch"
                                 value={codingBranch()}
                                 onInput={e => setCodingBranch(e.currentTarget.value)}
-                                placeholder={chosenRepository()?.defaultBranch ?? 'main'}
+                                placeholder={
+                                  chosenRepository()?.defaultBranch ?? DEFAULT_BRANCH_EXAMPLE
+                                }
                                 class={TEXT_INPUT}
                               />
                             </FieldRow>
@@ -695,55 +723,59 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
               </OptionSection>
             )}
           </Show>
-          <OptionSection title="Sandbox & Environment">
+          <OptionSection title={format(t`Sandbox & Environment`)}>
             <SelectOption
-              label="Sandbox Profile"
+              label={format(t`Sandbox Profile`)}
               value={options().sandboxProfile}
               options={['docker', 'copy-on-write', 'none']}
-              labels={['Docker', 'Copy-on-Write', 'None']}
+              labels={[
+                format(t({ ctx: 'sandbox profile' })`Docker`),
+                format(t({ ctx: 'sandbox profile' })`Copy-on-Write`),
+                format(t({ ctx: 'sandbox profile' })`None`),
+              ]}
               onChange={v => updateOption('sandboxProfile', v)}
             />
             <SelectOption
-              label="Working Copy Mode"
+              label={format(t`Working Copy Mode`)}
               value={options().workingCopyMode}
               options={['copy', 'in-place']}
-              labels={['Isolated Copy', 'In-Place']}
+              labels={[format(t`Isolated Copy`), format(t`In-Place`)]}
               onChange={v => updateOption('workingCopyMode', v)}
             />
             <ToggleOption
-              label="FS Snapshots"
+              label={format(t`FS Snapshots`)}
               checked={options().fsSnapshots}
               onChange={v => updateOption('fsSnapshots', v)}
             />
           </OptionSection>
 
-          <OptionSection title="Agent Configuration">
+          <OptionSection title={format(t`Agent Configuration`)}>
             <ToggleOption
-              label="Interactive Mode"
+              label={format(t`Interactive Mode`)}
               checked={options().interactiveMode}
               onChange={v => updateOption('interactiveMode', v)}
             />
           </OptionSection>
 
-          <OptionSection title="Desktop">
+          <OptionSection title={format(t({ ctx: 'remote desktop' })`Desktop`)}>
             <ToggleOption
-              label="Enable Desktop"
+              label={format(t`Enable Desktop`)}
               checked={options().withDesktop}
               onChange={v => updateOption('withDesktop', v)}
             />
             <Show when={options().withDesktop}>
-              <FieldRow label="Session name">
+              <FieldRow label={format(t`Session name`)}>
                 <input
                   type="text"
-                  aria-label="Session name"
+                  aria-label={format(t`Session name`)}
                   value={options().withDesktopName}
                   onInput={e => updateOption('withDesktopName', e.currentTarget.value)}
-                  placeholder="auto (leave blank)"
+                  placeholder={format(t`auto (leave blank)`)}
                   class={TEXT_INPUT}
                 />
               </FieldRow>
               <ToggleOption
-                label="Allow Shared Session"
+                label={format(t`Allow Shared Session`)}
                 checked={options().allowDesktopSharing}
                 onChange={v => updateOption('allowDesktopSharing', v)}
               />
@@ -752,7 +784,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
           <Show when={appliesToTask() && accountAgents().length > 0}>
             {/* WPAR-AREQ4 / ACCP-AREQ2: one Account row per agent of the draft. */}
-            <OptionSection title="Account">
+            <OptionSection title={format(t({ ctx: 'noun' })`Account`)}>
               <div class="space-y-3" data-testid="launch-account-section">
                 <For each={accountChoices()}>
                   {(entry, index) => (
@@ -764,9 +796,18 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                         }}
                         data-testid={`launch-account-row-${index()}`}
                         aria-haspopup="dialog"
-                        aria-label={`${accountLabels()[index()]}: ${accountChoiceLabel(entry.choice)}`}
+                        aria-label={(() => {
+                          const row = accountLabels()[index()] ?? '';
+                          const choice = accountChoiceLabel(entry.choice);
+                          return format(
+                            t({
+                              comment:
+                                'row: the Account row, e.g. Account (claude); choice: the account or strategy chosen',
+                            })`${row}: ${choice}`,
+                          );
+                        })()}
                         onClick={() => openAccountPicker(index())}
-                        class={`${TEXT_INPUT} truncate text-left hover:border-brand/50`}
+                        class={`${TEXT_INPUT} truncate text-start hover:border-brand/50`}
                       >
                         {accountChoiceLabel(entry.choice)}
                       </button>
@@ -781,24 +822,33 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             {/* Self-Hosted-Fleet M14: launch on a connected server. With none
                 connected (or the list unreadable) the section still says where
                 the task runs (POP-29's designed states). */}
-            <OptionSection title="Fleet">
+            <OptionSection title={format(t({ ctx: 'noun' })`Fleet`)}>
               <div class="space-y-3" data-testid="launch-fleet-section">
-                <FieldRow label="Run on">
+                <FieldRow label={format(t`Run on`)}>
                   <select
                     data-testid="launch-fleet-server"
-                    aria-label="Run on"
+                    aria-label={format(t`Run on`)}
                     value={options().fleetServer}
                     onChange={e => chooseFleetServer(e.currentTarget.value)}
                     disabled={fleetServers().length === 0}
                     class={SELECT}
                   >
-                    <option value="">This machine</option>
+                    <option value="">{format(t`This machine`)}</option>
                     <For each={fleetServers()}>
                       {server => (
                         <option value={server.name}>
                           {server.state === 'online'
                             ? server.name
-                            : `${server.name} (${server.state})`}
+                            : (() => {
+                                const name = server.name;
+                                const state = server.state;
+                                return format(
+                                  t({
+                                    comment:
+                                      'name: a connected fleet server; state: its connection state, e.g. offline',
+                                  })`${name} (${state})`,
+                                );
+                              })()}
                         </option>
                       )}
                     </For>
@@ -811,45 +861,60 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       role="alert"
                       data-testid="launch-fleet-error"
                     >
-                      The connected servers could not be read: {error()}. The task runs on this
-                      machine.
+                      {(() => {
+                        const reason = error();
+                        return format(
+                          t({
+                            comment:
+                              'reason: why the connected servers could not be read (server text)',
+                          })`The connected servers could not be read: ${reason}. The task runs on this machine.`,
+                        );
+                      })()}
                     </p>
                   )}
                 </Show>
                 <Show when={!props.fleet?.error && fleetServers().length === 0}>
                   <p class="text-xs text-secondary" data-testid="launch-fleet-none">
-                    No server is connected to this machine, so the task runs here.
+                    {format(t`No server is connected to this machine, so the task runs here.`)}
                   </p>
                 </Show>
                 <Show when={options().fleetServer}>
-                  <FieldRow label="Executor">
+                  <FieldRow label={format(t`Executor`)}>
                     <select
                       data-testid="launch-fleet-executor"
-                      aria-label="Executor"
+                      aria-label={format(t`Executor`)}
                       value={options().fleetExecutor}
                       onChange={e => updateOption('fleetExecutor', e.currentTarget.value)}
                       class={SELECT}
                     >
-                      <option value="">Server's choice</option>
+                      <option value="">{format(t`Server's choice`)}</option>
                       <For each={fleetExecutors() ?? []}>
                         {executor => (
                           <option value={executor.id}>
-                            {(executor.capabilities?.os ?? executor.os)
-                              ? `${executor.id} (${executor.capabilities?.os ?? executor.os})`
-                              : executor.id}
+                            {(() => {
+                              const os = executor.capabilities?.os ?? executor.os;
+                              if (!os) return executor.id;
+                              const id = executor.id;
+                              return format(
+                                t({
+                                  comment:
+                                    'id: a fleet executor id; os: its operating system, e.g. linux',
+                                })`${id} (${os})`,
+                              );
+                            })()}
                           </option>
                         )}
                       </For>
                     </select>
                   </FieldRow>
-                  <FieldRow label="Required features">
+                  <FieldRow label={format(t`Required features`)}>
                     <input
                       type="text"
                       data-testid="launch-fleet-requires"
-                      aria-label="Required features"
+                      aria-label={format(t`Required features`)}
                       value={requiresText()}
                       onInput={e => setRequiresText(e.currentTarget.value)}
-                      placeholder="os.linux, gpu.cuda"
+                      placeholder={REQUIRED_FEATURES_EXAMPLE}
                       class={TEXT_INPUT}
                     />
                   </FieldRow>
@@ -858,12 +923,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             </OptionSection>
           </Show>
 
-          <OptionSection title="Task Management">
+          <OptionSection title={format(t`Task Management`)}>
             <SelectOption
-              label="Delivery Method"
+              label={format(t`Delivery Method`)}
               value={options().deliveryMethod}
               options={['pr', 'branch', 'patch']}
-              labels={['Pull Request', 'Branch', 'Patch']}
+              labels={[
+                format(t({ ctx: 'delivery method' })`Pull Request`),
+                format(t({ ctx: 'delivery method' })`Branch`),
+                format(t({ ctx: 'delivery method' })`Patch`),
+              ]}
               onChange={v => updateOption('deliveryMethod', v)}
             />
           </OptionSection>
@@ -879,7 +948,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   role="alert"
                   data-testid="launch-schedule-error"
                 >
-                  Not scheduled: {error()}
+                  {(() => {
+                    const reason = error();
+                    return format(
+                      t({
+                        comment: 'reason: why the server did not keep the scheduled task',
+                      })`Not scheduled: ${reason}`,
+                    );
+                  })()}
                 </p>
               )}
             </Show>
@@ -887,7 +963,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
           <Show when={offeredExtensions().length > 0}>
             {/* EX13/EX17: per-task session-affecting Extensions toggles. */}
-            <OptionSection title="Extensions (this task)">
+            <OptionSection title={format(t`Extensions (this task)`)}>
               <div class="space-y-3" data-testid="launch-extensions-section">
                 <For each={offeredExtensions()}>
                   {extra => (
@@ -903,7 +979,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       {/* EX13 schema-driven per-task option overrides, shown
                               only while the Extension is enabled for this task. */}
                       <Show when={extraEnabled(extra) && (extra.optionsSchema?.length ?? 0) > 0}>
-                        <div class="space-y-2 border-l border-bdr pl-3">
+                        <div class="space-y-2 border-s border-bdr ps-3">
                           <For each={buildOptionsForm(extra.optionsSchema ?? [])}>
                             {field => (
                               <div class="flex items-center justify-between gap-2">
@@ -936,7 +1012,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                                     onChange={e =>
                                       setExtensionOption(extra, field.key, e.currentTarget.value)
                                     }
-                                    class="w-36 py-1.5 pl-3 text-sm"
+                                    class="w-36 py-1.5 ps-3 text-sm"
                                   >
                                     <For each={field.choices ?? []}>
                                       {choice => <option value={choice}>{choice}</option>}
@@ -958,14 +1034,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
 
         {/* Right column - Launch shortcuts */}
         <div class="space-y-4">
-          <h3 class={SECTION_LABEL}>Launch Shortcuts</h3>
+          <h3 class={SECTION_LABEL}>{format(t`Launch Shortcuts`)}</h3>
           <div class="space-y-1">
             <For
               each={[
-                { key: 't', label: 'Launch in new tab' },
-                { key: 's', label: 'Launch in split' },
-                { key: 'h', label: 'Horizontal split' },
-                { key: 'v', label: 'Vertical split' },
+                { key: 't', label: format(t`Launch in new tab`) },
+                { key: 's', label: format(t`Launch in split`) },
+                { key: 'h', label: format(t`Horizontal split`) },
+                { key: 'v', label: format(t`Vertical split`) },
               ]}
             >
               {shortcut => (
@@ -977,14 +1053,14 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             </For>
           </div>
           <div class="mt-4 border-t border-bdr pt-4">
-            <h4 class={`${SECTION_LABEL} mb-2`}>Focus variants</h4>
+            <h4 class={`${SECTION_LABEL} mb-2`}>{format(t`Focus variants`)}</h4>
             <div class="space-y-1">
               <For
                 each={[
-                  { key: 'T', label: 'New tab + focus' },
-                  { key: 'S', label: 'Split + focus' },
-                  { key: 'H', label: 'Horizontal + focus' },
-                  { key: 'V', label: 'Vertical + focus' },
+                  { key: 'T', label: format(t`New tab + focus`) },
+                  { key: 'S', label: format(t`Split + focus`) },
+                  { key: 'H', label: format(t`Horizontal + focus`) },
+                  { key: 'V', label: format(t`Vertical + focus`) },
                 ]}
               >
                 {shortcut => (
