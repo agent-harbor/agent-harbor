@@ -8,7 +8,11 @@ last_updated: 2026-12-16
 
 <!-- cspell:words zstd jsonl ahcf CENV -->
 
-> **Status:** ◐ In progress. CFM-AREQ1 to CFM-AREQ3 restate the operator's
+> **Status:** ◐ In progress: the plugin, its CLI and the two host
+> capabilities are implemented (CFM-M1 to CFM-M4, 2026-12-16); passive
+> producers (CFM-M5), the TUI PTY and WebUI end-to-end tests (CFM-M6) and the
+> `ah cloud fit` gate's use of the same records (CFM-M7) are planned.
+> CFM-AREQ1 to CFM-AREQ3 restate the operator's
 > decisions of 2026-12-15 (relayed by agy-cloud-mgr). The two Plugin
 > Framework capabilities this plugin needs are approved by the operator on
 > 2026-12-16 ([Plugin-Framework.md](Plugin-Framework.md) PF-AREQ6 and
@@ -473,20 +477,32 @@ can read the same records and reuse that rule. The gate's tier table and its
 
 ## Implementation
 
-☐ Planned in [the milestones file](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org);
-this section lists the entry points as they land.
+◐ Implemented for CFM-M1 to CFM-M4 ([the milestones file](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org)).
 
-- Plugin: [`js-libs/plugin-host/plugins/cloud-fit-monitor/`](../js-libs/plugin-host/plugins/cloud-fit-monitor/)
-  (`records.mjs`, `fit.mjs`, `freshness.mjs`, `store.mjs`, `panel-state.mjs`,
-  `render-web.mjs`, `render-tui.mjs`, `inbox-items.mjs`, `index.mjs`,
-  `cli.mjs`).
+- Plugin: [`js-libs/plugin-host/plugins/cloud-fit-monitor/`](../js-libs/plugin-host/plugins/cloud-fit-monitor/):
+  `records.mjs` (the formats), `store.mjs` (series and views),
+  `freshness.mjs`, `fit.mjs` (the verdict rule), `panel-state.mjs`,
+  `render-web.mjs`, `render-tui.mjs`, `inbox-items.mjs`, `settings.mjs`,
+  `spool.mjs` (the spool, shared with the CLI), `index.mjs` (the worker)
+  and `cli.mjs` (`ah-cloud-fit`).
 - Host capabilities: [`js-libs/plugin-host/src/timeseries-store.ts`](../js-libs/plugin-host/src/timeseries-store.ts),
   [`js-libs/plugin-host/src/plugin-storage.ts`](../js-libs/plugin-host/src/plugin-storage.ts).
 
 ## Key Integration Tests
 
-- `js-libs/plugin-host/tests/cloud-fit-*.test.ts`
-- `webui/app/src/stories/cloud-fit-monitor/cloud-fit-monitor-stories.test.tsx`
+- `js-libs/plugin-host/tests/cloud-fit-model.test.ts`: the formats,
+  freshness, the verdicts at their boundaries, regressions.
+- `js-libs/plugin-host/tests/cloud-fit-render.test.ts`: the state, the
+  web and TUI frames, the frame-size bound, the inbox items.
+- `js-libs/plugin-host/tests/cloud-fit-live.test.ts`: the real `serve.ts`,
+  from the spool to frames and inbox lines, and across a restart.
+- `js-libs/plugin-host/tests/cloud-fit-cli.test.ts`: the CLI against real
+  Git checkouts and real user systemd scopes.
+- `js-libs/plugin-host/tests/timeseries-capability.test.ts`,
+  `js-libs/plugin-host/tests/plugin-storage.test.ts`: the two host
+  capabilities.
+- `webui/app/src/stories/cloud-fit-monitor/cloud-fit-monitor-stories.test.tsx`:
+  the stories render the plugin's own output.
 
 ## Open questions
 
