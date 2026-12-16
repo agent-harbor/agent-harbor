@@ -4341,8 +4341,8 @@ pub struct AgentStartArgs {
     /// When using the agent-harbor task executor, a Node.js runtime is required
     /// to execute the TypeScript loop driver. This option controls which
     /// interpreter is used:
-    /// - auto: Automatically detect the best available interpreter (default).
-    ///   Prefers Electron when available, falls back to system node.
+    /// - auto: The node on PATH (default). The GUI app's Electron is never
+    ///   chosen automatically: its RunAsNode fuse is off.
     /// - electron: Use the Electron binary bundled with the GUI application.
     ///   Sets ELECTRON_RUN_AS_NODE=1 environment variable.
     /// - <path>: Use a specific Node.js executable at the given path.

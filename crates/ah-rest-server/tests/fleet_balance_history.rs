@@ -783,3 +783,43 @@ async fn test_history_route_defaults_refusals_and_access() {
     let (status, body) = hosted.get("", &bearer(ORG_A, &["admin"])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// The verifier's F7: the raw retention is 7 days. With `now` at half past
+/// an hour, an hour whose samples are just over 7 days old is rolled up, and
+/// one just under 7 days old stays raw.
+#[tokio::test]
+async fn test_samples_stay_raw_for_seven_days() {
+    let state = state().await;
+    let now = t(30) + Duration::days(30);
+    let over = now - Duration::days(7) - Duration::hours(1);
+    let under = now - Duration::days(7) + Duration::hours(1);
+    for at in [over, under] {
+        let mut s = sample(0, BalanceState::Compute, 1.0, None);
+        s.at = at;
+        insert(&state, "any", &s).await;
+    }
+    let report = maintain(
+        &state.db,
+        ORG,
+        Duration::minutes(5),
+        now,
+        Duration::days(400),
+        &BurnPriors::default(),
+    )
+    .await
+    .expect("maintain");
+    assert_eq!(
+        (report.rolled_up_hours, report.removed_samples),
+        (1, 1),
+        "{report:?}"
+    );
+    let mut tx = state.db.begin_tenant_tx(ORG).await.expect("tx");
+    let raw = FleetBalanceHistory::samples(tx.as_mut(), ORG, "any", "", "~")
+        .await
+        .expect("samples");
+    assert_eq!(raw.len(), 1);
+    assert_eq!(
+        raw[0].at,
+        under.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    );
+}

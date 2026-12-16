@@ -1,0 +1,9 @@
+{
+  "id": "store-other",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "panel", "title": "Store probe" }] },
+  "capabilities": { "timeseries": true, "storage": ["dir"] }
+}

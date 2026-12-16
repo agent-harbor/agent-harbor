@@ -59,6 +59,8 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+/// Extension setup plans and their operation records (VA-I4).
+pub mod extension_setup;
 pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fork_sessions;
@@ -664,6 +666,7 @@ pub use safety_action_store::{
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
+pub use extension_setup::{ExtensionSetupStore, SetupPlanRow, SetupPlanState, SetupRecordRow};
 pub use session_connector_records::{
     RecordInsert, SessionConnectorRecordContent, SessionConnectorRecordRow,
     SessionConnectorRecordStore, SessionRegistrationTokenStore, TokenRegistration,

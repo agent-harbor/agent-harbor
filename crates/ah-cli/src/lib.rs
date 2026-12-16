@@ -90,6 +90,7 @@ pub mod extensions;
 pub mod extensions_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
+pub mod fleet_balance_cli;
 pub mod foreign_helper_cmd;
 pub mod gc;
 pub mod grants;
@@ -576,6 +577,10 @@ pub enum Commands {
     /// WebUI dashboard's columns and order (`specs/CLI/account-limits.md`).
     #[command(override_usage = "ah account-limits [ACCOUNT] [OPTIONS]")]
     AccountLimits(account_limits::AccountLimitsArgs),
+    /// The fleet's capacity balance (`specs/CLI/fleet.md`): `ah fleet
+    /// balance` prints each capacity pool's sustainable sessions, binding
+    /// resource and deficit.
+    Fleet(fleet_balance_cli::FleetArgs),
     /// Account-centric repository policy: which repositories an account may
     /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
     Policy(policy::PolicyArgs),
@@ -708,6 +713,11 @@ pub enum Commands {
     /// registry. `specs/3rd-Party-Agents/Claude-Code-Web.md` § Commands is the
     /// reference, including the exit codes.
     Cloud {
+        /// The service: claude (the default), codex, cursor, copilot or
+        /// antigravity (`specs/Cloud-Environments.md` § Commands). Commands a
+        /// service cannot run yet are refused with exit 18.
+        #[arg(long, global = true, value_name = "SERVICE")]
+        service: Option<ah_cloud_sessions::ServiceId>,
         #[command(subcommand)]
         subcommand: cloud::commands::CloudCommands,
     },
@@ -1200,6 +1210,7 @@ impl Cli {
             Some(Commands::Credentials(_)) => {}
             Some(Commands::Accounts(_)) => {}
             Some(Commands::AccountLimits(_)) => {}
+            Some(Commands::Fleet(_)) => {}
             Some(Commands::Policy(_)) => {}
             Some(Commands::Extensions(_)) => {}
             Some(Commands::AgentConfig(_)) => {}

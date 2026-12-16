@@ -1,0 +1,26 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The golden declaration of tests/render_golden.rs: one environment
+# configured on all five services (specs/Cloud-Environments.md § The
+# declaration). Changing a value here changes tests/golden/; regenerate with
+# AH_UPDATE_GOLDEN=1 and review the diff.
+
+[family.devshell-reprobuild]
+create = { shipped = "devshell-bundle", project = "reprobuild", system = "x86_64-linux" }
+upload = { shipped = "github-release", repository = "metacraft-labs/devshell-bundles" }
+access = { shipped = "github-release", app-id = 1234567, installation-id = 76543210 }
+
+[environment.reprobuild]
+bundle = { selector = "reprobuild", family = "devshell-reprobuild" }
+repos = ["metacraft-labs/reprobuild", "metacraft-labs/reprobuild-pm"]
+network = { level = "limited", hosts = ["devshells.example.com"] }
+secrets = ["ARTIFACT_READER"]
+on-start = ["repro hooks ensure --vcs"]
+
+[environment.reprobuild.services]
+claude = { accounts = "all", name = "ah-reprobuild" }
+codex = { accounts = ["pro-1"] }
+cursor = {}
+copilot = { repo = "metacraft-labs/reprobuild", runs-on = "ubuntu-latest" }
+antigravity = { project = "reprobuild" }

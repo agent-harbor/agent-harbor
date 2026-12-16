@@ -37,7 +37,7 @@ msgid "No live session"
 msgstr ""
 
 #. message: the error the server or the network reported
-#: webui/app/src/components/common/InboxNavigation.tsx:92
+#: webui/app/src/components/common/InboxNavigation.tsx:97
 msgid "The inbox could not be read: {$message}"
 msgstr ""
 
@@ -53,6 +53,10 @@ msgstr ""
 msgid "The schedule is disabled"
 msgstr ""
 
+#: webui/app/src/components/common/InboxNavigation.tsx:185
+msgid "Inbox by voice: on"
+msgstr ""
+
 #: webui/app/src/pages/home/HomePageView.tsx:270
 msgid "This conversation no longer exists"
 msgstr ""
@@ -61,7 +65,7 @@ msgstr ""
 msgid "New Workspace"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:243
+#: webui/app/src/components/common/InboxNavigation.tsx:296
 msgid "The inbox lists only the sessions whose wait is known; the server builds the others’ in the background."
 msgstr ""
 
@@ -86,8 +90,8 @@ msgstr ""
 msgid "Sign in required"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:372
-#: webui/app/src/components/common/InboxNavigation.tsx:382
+#: webui/app/src/components/common/InboxNavigation.tsx:428
+#: webui/app/src/components/common/InboxNavigation.tsx:438
 msgid "Waiting for you"
 msgstr ""
 
@@ -117,7 +121,7 @@ msgstr ""
 msgid "Overview"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:422
+#: webui/app/src/components/common/InboxNavigation.tsx:487
 msgid "Nothing waits for you."
 msgstr ""
 
@@ -129,6 +133,10 @@ msgstr ""
 
 #: webui/app/src/routes/(app)/scheduled-tasks/[id].tsx:24
 msgid "Scheduled Task - Agent Harbor"
+msgstr ""
+
+#: webui/app/src/components/common/InboxNavigation.tsx:185
+msgid "Inbox by voice"
 msgstr ""
 
 #: webui/app/src/components/common/AppErrorBoundary.tsx:54
@@ -193,7 +201,7 @@ msgstr ""
 msgid "Run"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:360
+#: webui/app/src/components/common/InboxNavigation.tsx:413
 #: webui/app/src/components/layout/Footer.tsx:382
 msgid "Next in inbox"
 msgstr ""
@@ -345,7 +353,7 @@ msgstr ""
 msgid "The server offers no workspace templates."
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:344
+#: webui/app/src/components/layout/AppShell.tsx:368
 msgid "Toggle the side panel"
 msgstr ""
 
@@ -611,7 +619,7 @@ msgid "It may have been removed, or the link is wrong. Start a new conversation 
 msgstr ""
 
 #. done/total: how many sessions the server has indexed so far, of all
-#: webui/app/src/components/common/InboxNavigation.tsx:135
+#: webui/app/src/components/common/InboxNavigation.tsx:140
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -740,7 +748,7 @@ msgid "Send"
 msgstr ""
 
 #. seconds: how long the read has been running; s is the unit, seconds
-#: webui/app/src/components/common/InboxNavigation.tsx:103
+#: webui/app/src/components/common/InboxNavigation.tsx:108
 msgid "Loading the inbox… {$seconds} s"
 msgstr ""
 
@@ -908,11 +916,11 @@ msgstr ""
 msgid "Total"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:389
+#: webui/app/src/components/common/InboxNavigation.tsx:454
 msgid "Show all"
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:360
+#: webui/app/src/components/layout/AppShell.tsx:384
 msgid "This page has no sidebar"
 msgstr ""
 
@@ -987,7 +995,7 @@ msgid "Close the completion menu"
 msgstr ""
 
 #. server: the name of a hub or daemon
-#: webui/app/src/components/common/InboxNavigation.tsx:405
+#: webui/app/src/components/common/InboxNavigation.tsx:470
 msgid "{$server} could not be read: its items are not shown."
 msgstr ""
 
@@ -1000,7 +1008,7 @@ msgstr ""
 msgid "Not now"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:273
+#: webui/app/src/components/common/InboxNavigation.tsx:326
 #: webui/app/src/pages/home/HomePageView.tsx:134
 msgid "Retry"
 msgstr ""
@@ -1087,7 +1095,7 @@ msgid "Manager conversation"
 msgstr ""
 
 #. explanation: why the item waits for the operator
-#: webui/app/src/components/common/InboxNavigation.tsx:293
+#: webui/app/src/components/common/InboxNavigation.tsx:346
 msgid "Inbox · {$explanation}"
 msgstr ""
 
@@ -1122,7 +1130,7 @@ msgctxt "AREQ status"
 msgid "rejected"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:113
+#: webui/app/src/components/common/InboxNavigation.tsx:118
 msgid "The server is reading every session’s history (after a restart this can take minutes)."
 msgstr ""
 
@@ -1151,12 +1159,12 @@ msgid "Data-source audit - Agent Harbor"
 msgstr ""
 
 #. done/total: how many sessions the server has indexed so far, of all
-#: webui/app/src/components/common/InboxNavigation.tsx:150
+#: webui/app/src/components/common/InboxNavigation.tsx:155
 msgid "Indexing sessions… {$done}/{$total}"
 msgstr ""
 
 #. index of total: the item’s place in the inbox
-#: webui/app/src/components/common/InboxNavigation.tsx:303
+#: webui/app/src/components/common/InboxNavigation.tsx:356
 msgid "{$index} of {$total}"
 msgstr ""
 
@@ -1169,7 +1177,7 @@ msgctxt "verb"
 msgid "Install"
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:236
+#: webui/app/src/components/layout/AppShell.tsx:260
 msgid "Side panel"
 msgstr ""
 
@@ -1179,7 +1187,7 @@ msgid "{$seconds}s"
 msgstr ""
 
 #. panelName: what a page’s side panel holds, lowercase, e.g. inspector
-#: webui/app/src/components/layout/AppShell.tsx:346
+#: webui/app/src/components/layout/AppShell.tsx:370
 msgid "Toggle the {$panelName}"
 msgstr ""
 
@@ -1206,7 +1214,7 @@ msgstr ""
 msgid "The hub refused this request"
 msgstr ""
 
-#: webui/app/src/components/layout/AppShell.tsx:341
+#: webui/app/src/components/layout/AppShell.tsx:365
 #: webui/app/src/pages/home/HomePageView.tsx:412
 msgid "Toggle the conversations and branches sidebar"
 msgstr ""
@@ -1234,7 +1242,7 @@ msgid "Send (with a completion menu open: insert the row)"
 msgstr ""
 
 #. index of total: the item’s place in the inbox; explanation: why it waits
-#: webui/app/src/components/common/InboxNavigation.tsx:298
+#: webui/app/src/components/common/InboxNavigation.tsx:351
 msgid "Inbox item {$index} of {$total}: {$explanation}"
 msgstr ""
 
@@ -1330,7 +1338,7 @@ msgid ""
 "* {{{$count} live issues}}"
 msgstr ""
 
-#: webui/app/src/components/common/InboxNavigation.tsx:145
+#: webui/app/src/components/common/InboxNavigation.tsx:150
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"

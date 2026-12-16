@@ -1469,6 +1469,20 @@ async fn run() -> Result<()> {
             },
             Ok(()) => Ok(()),
         },
+        // Exit statuses 2 to 5 (`specs/CLI/fleet.md`, choices of 2026-12-13),
+        // said on stderr.
+        Some(Commands::Fleet(args)) => match args.run(&config_result).await {
+            Err(error) => match error.downcast_ref::<ah_cli::fleet_balance_cli::FleetBalanceExit>()
+            {
+                Some(exit) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "Error: {}", exit.message);
+                    std::process::exit(exit.code);
+                }
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
+        },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extensions(args)) => args.run(&config_result).await,
         Some(Commands::AgentConfig(args)) => {
@@ -1568,8 +1582,12 @@ async fn run() -> Result<()> {
         Some(Commands::Notify(args)) => {
             ah_cli::notify_cmd::run(&config_result.config, cli.json, args).await
         }
-        Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
+        Some(Commands::Cloud {
             subcommand,
+            service,
+        }) => ah_cli::cloud::commands::handle_cloud_command_on(
+            subcommand,
+            service,
             &config_result.config,
             cli.json,
         )

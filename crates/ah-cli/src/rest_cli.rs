@@ -190,6 +190,23 @@ pub enum TargetEndpoint {
     LocalDaemon,
 }
 
+/// A request of [`RestTarget`] that was not sent, or not sent again, because
+/// renewing its credential failed: before the request, for a credential known
+/// to be expired, or after the server refused it with `401`. It reads as the
+/// renewal's own sentence, as the plain message it replaced did; its type lets
+/// a caller tell a refused credential from a connection that failed (whose
+/// error carries the [`reqwest::Error`]), as `ah fleet balance`'s exit
+/// statuses do (`specs/CLI/fleet.md`).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CredentialRenewalFailed(pub String);
+
+impl CredentialRenewalFailed {
+    fn error(error: &ah_rest_client::RestClientError) -> anyhow::Error {
+        anyhow::Error::new(Self(describe_rest_client_error(error)))
+    }
+}
+
 /// Resolved REST target with both the typed low-level client and raw helpers.
 #[derive(Debug, Clone)]
 pub struct RestTarget {
@@ -452,7 +469,7 @@ impl RestTarget {
         self.client
             .ensure_fresh_credential()
             .await
-            .map_err(|e| anyhow::anyhow!("{}", describe_rest_client_error(&e)))?;
+            .map_err(|e| CredentialRenewalFailed::error(&e))?;
         let response = build(self.auth_headers()?).send().await.context("REST request failed")?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
@@ -461,7 +478,7 @@ impl RestTarget {
             .client
             .renew_after_unauthorized()
             .await
-            .map_err(|e| anyhow::anyhow!("{}", describe_rest_client_error(&e)))?;
+            .map_err(|e| CredentialRenewalFailed::error(&e))?;
         if !renewed {
             return Ok(response);
         }

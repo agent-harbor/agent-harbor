@@ -1,0 +1,16 @@
+{
+  "environment_variables": [
+    "ARTIFACT_READER"
+  ],
+  "network": {
+    "hosts": [
+      "devshells.example.com"
+    ],
+    "level": "limited"
+  },
+  "project": "reprobuild",
+  "repositories": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ]
+}

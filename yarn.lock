@@ -45,6 +45,24 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@agent-harbor/canvas-replay@workspace:webui/canvas-replay":
+  version: 0.0.0-use.local
+  resolution: "@agent-harbor/canvas-replay@workspace:webui/canvas-replay"
+  dependencies:
+    "@types/node": "npm:^24.10.1"
+    solid-js: "npm:^1.9.9"
+    typescript: "npm:5.9.3"
+    vite: "npm:^7.1.9"
+    vite-plugin-solid: "npm:^2.11.9"
+    vitest: "npm:^3.2.4"
+  peerDependencies:
+    solid-js: ^1.9.5
+  peerDependenciesMeta:
+    solid-js:
+      optional: true
+  languageName: unknown
+  linkType: soft
+
 "@agent-harbor/docs.agent-harbor.com@workspace:apps/docs.agent-harbor.com":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/docs.agent-harbor.com@workspace:apps/docs.agent-harbor.com"

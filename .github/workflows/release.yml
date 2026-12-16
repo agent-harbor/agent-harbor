@@ -1356,10 +1356,12 @@ jobs:
           nix develop --accept-flake-config -c python3 scripts/check-macos-background-process.py \
               "electron-app/release/${MAC_VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
-      # The bundled claude-code-acp (K1 (a), specs/Packaging.md "Bundled AI
-      # agents") runs from the signed app without Nix: the app's executable
-      # started as Node.js under the hardened runtime loads the adapter, and
-      # the adapter runs the bundled Claude Code, which must be the pinned
+      # The bundled claude-code-acp (specs/Packaging.md "Bundled AI agents")
+      # runs from the signed app without Nix: until ah-node ships (AHE-M3) its
+      # launcher runs the adapter on the node on PATH (PKG-AREQ11, amended
+      # 2026-12-16; here the dev shell's, which Setup Nix exports), the app's
+      # RunAsNode fuse must read off (the check fails if it is on), and the
+      # adapter runs the bundled Claude Code, which must be the pinned
       # claude-code-default. Every earlier step would let a broken launcher,
       # a missing npm tree or a Claude Code signed without its entitlements
       # through.
@@ -2458,7 +2460,7 @@ jobs:
       - name: Refuse internal fleet host names in every published artifact
         run: |
           scan=()
-          for name in linux-packages linux-repo-packages portable-linux-x86_64 static-linux-x86_64 portable-linux-aarch64 electron-linux-x64 electron-linux-arm64 macos-cli-tarball macos-dmg electron-windows-x64 electron-windows-arm64 install-script; do
+          for name in linux-packages linux-repo-packages portable-linux-x86_64 static-linux-x86_64 portable-linux-aarch64 electron-linux-x64 electron-linux-arm64 macos-cli-tarball macos-dmg electron-windows-x64 electron-windows-arm64 install-script install-script-site; do
             if [[ -d "all-artifacts/$name" ]]; then
               scan+=("all-artifacts/$name")
             else
@@ -2838,10 +2840,18 @@ jobs:
     name: Generate install script
     needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
-    # The bundler (scripts/bundle-install-script.sh) is bash, sed and grep over
-    # install/: it evaluates nothing (IS-M2: no Nix store paths), so this job
-    # needs no Nix, no submodules and no store reclamation.
+    # The bundler (scripts/bundle-install-script.sh) evaluates nothing (IS-M2:
+    # no Nix store paths), so this job needs no dev shell, no submodules and
+    # no store reclamation. It needs python3 for the pinned key fingerprints
+    # (scripts/archive_keyring.py), which the release runners do not carry, so
+    # each step brings its tools with `nix shell --inputs-from .`.
+    #
+    # This job only builds, scans and uploads the script. deploy-install-script
+    # puts it live, after the repositories serve the keys it checks
+    # (specs/Packaging.md, Publishing the install script).
     timeout-minutes: 10
+    outputs:
+      windows-live: ${{ steps.windows-route.outputs.live }}
 
     steps:
       - uses: actions/checkout@v5
@@ -2871,17 +2881,17 @@ jobs:
           mkdir -p dist
           if [[ "$WINDOWS_LIVE" == true ]]; then
             # pwsh checks that install.ps1 parses; the flake's own nixpkgs.
-            AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#powershell -c scripts/bundle-install-script.sh dist
+            AH_BUNDLE_REQUIRE_PWSH=1 nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c scripts/bundle-install-script.sh dist
           else
-            scripts/bundle-install-script.sh --without-windows dist
+            nix shell --inputs-from . nixpkgs#python3 -c scripts/bundle-install-script.sh --without-windows dist
           fi
           # Cloudflare Pages serves index.html at root (https://install.agent-harbor.com)
           # while install.sh serves direct script downloads (https://install.agent-harbor.com/install.sh).
           cp dist/install.sh dist/index.html
           printf '/*\n  Content-Type: text/plain; charset=utf-8\n  X-Content-Type-Options: nosniff\n' > dist/_headers
 
-      # This job deploys the install script itself, before the release-wide
-      # fleet-name gate runs, so it scans what it deploys first.
+      # Scanned here, where it is built; the release-wide fleet-name gate
+      # scans the uploaded artifacts again before deploy-install-script runs.
       - name: Refuse internal fleet host names in the install script
         run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist
 
@@ -2895,13 +2905,52 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # What deploy-install-script puts live, as built and scanned here.
+      - name: Upload the install site
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-script-site
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # --------------------------------------------------------------------------
+  # Put the install script live (specs/Packaging.md, Publishing the install
+  # script): only after every repository it points at serves the keys it
+  # checks, which build-and-upload-repos publishes, and after the release-wide
+  # fleet-name gate. If the release fails before that, the previous install
+  # script stays live. Never on a dry run; a republish does not rebuild it.
+  # _design choice, agent-upgrades 2026-12-16; the operator may overrule_
+  # --------------------------------------------------------------------------
+  deploy-install-script:
+    name: Deploy the install script
+    needs: [generate-install-script, build-and-upload-repos, release-fleet-names-gate]
+    if: >-
+      ${{ always() && !inputs.dry_run && inputs.republish_tag == ''
+      && needs.generate-install-script.result == 'success'
+      && needs.build-and-upload-repos.result == 'success'
+      && needs.release-fleet-names-gate.result == 'success' }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download the install site
+        uses: actions/download-artifact@v4
+        with:
+          name: install-script-site
+          path: dist/
+
       # Wrangler comes from the flake's pinned nixpkgs, as PowerShell does in
       # the bundle step. Cloudflare's Wrangler action ran `yarn` (the repository
       # has a yarn.lock), which this job, with no dev shell since IS-M2, does
       # not have: release run 47553558733 (v0.6.18) failed here with
       # "Unable to locate executable file: yarn".
       - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
-        if: ${{ !inputs.dry_run }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -2910,7 +2959,7 @@ jobs:
           --commit-hash=${{ github.sha }}
 
       - name: Purge Cloudflare cache for install.agent-harbor.com
-        if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}
+        if: ${{ vars.CLOUDFLARE_ZONE_ID != '' }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
@@ -2926,7 +2975,7 @@ jobs:
             --data '{"hosts":["install.agent-harbor.com"]}' || true
 
       - name: Check that /windows serves the PowerShell install script
-        if: ${{ !inputs.dry_run && steps.windows-route.outputs.live == 'true' }}
+        if: ${{ needs.generate-install-script.outputs.windows-live == 'true' }}
         run: |
           nix shell --inputs-from . nixpkgs#python3 nixpkgs#powershell -c \
             python3 -I tests/install_script_windows_served_test.py --base-url https://install.agent-harbor.com --dist dist
@@ -3457,6 +3506,7 @@ jobs:
         build-and-upload-repos,
         stage-homebrew-tap-release-assets,
         generate-install-script,
+        deploy-install-script,
         nixpkgs-package-bump,
         republish-windows,
       ]
