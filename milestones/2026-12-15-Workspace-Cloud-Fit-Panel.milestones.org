@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: CFM-M0 to CFM-M4 are done and CFM-P1's stories are built (2026-12-16, arch:cloud-fit-panel@agy-cloud-mgr). The operator reviews the design sections of the two specs and the stories (CFM-P1 manual step). Then CFM-M5 (passive integrations; waits on reprobuild-pm BLO-M1 for RunQuota attribution and on a reprobuild bundle metrics output), CFM-M6 (TUI PTY and WebUI e2e tests, the Rust install prompt for storage.dir) and CFM-M7 (ah cloud fit reads the same records; waits on CENV's plan).
+  :next_steps: CFM-P1 approved and completed 2026-12-16. CFM-M8 (develop set and dependency overlap, R80) implemented in 09a31e1e54; it waits on the operator's approval of its spec wording and on a real closures export of the workspace from reprobuild-pm (agy-cloud-mgr). Then CFM-M5 (passive integrations; waits on reprobuild-pm BLO-M1 and a reprobuild bundle metrics output), CFM-M6 (TUI PTY and WebUI e2e tests, the Rust install prompt for storage.dir) and CFM-M7 (ah cloud fit reads the same records; waits on CENV's plan).
   :last_updated: 2026-12-16
-  :current_milestone: CFM-P1
-  :executive_summary: Cloud-fit monitor built: timeseries and storage host capabilities, the plugin (web panel, TUI band, inbox), its CLI and stories; verdicts match the real baseline on 1176 of 1176 pairs. Passive producers next.
+  :current_milestone: CFM-M8
+  :executive_summary: Cloud-fit monitor built and its stories approved: timeseries and storage host capabilities, the plugin (web panel, TUI band, inbox), its CLI; the expanded row now prices a develop set over the exact union of dev shell closures. Passive producers next.
   :manager: @agy-cloud-mgr
   :landing_branch: agents
   :END:
@@ -288,7 +288,7 @@
 
 ** CFM-P1: StoryBook stories for the operator's review
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: CFM-M3
    :complexity: small
    :END:
@@ -335,7 +335,7 @@
       status: passing 2026-12-16; cloud-fit-render 23 of 23, the plugin-host suite 297 of 297, the stories 19 of 19
 
 *** Manual steps required
-    - The operator looks at the stories in both themes and gives feedback.
+    - [X] The operator looks at the stories in both themes and gives feedback. Done: the 12:57 and 13:14 requests and the verdict order were taken in above, and the operator approved CFM-P1 on 2026-12-16 at 12:40 UTC (question q-20261216T115144-b8fba2, relayed by agy-cloud-mgr). Every commit the Spec Changes entries list was on origin/agents (2465c1992d, 11:33 UTC) before the question was asked.
 
 *** Implementation Details
     - Commit 0af6e751e2. Stories under =Cloud Fit Monitor/=: Web panel (10), TUI band (5), Inbox items (2). Every state is built by the plugin's own modules from the synthetic fixture files (=fixtures.ts=); the transports (=transport.ts=) push the plugin's own frames and answer events with its own reducer.
@@ -349,17 +349,17 @@
       sections: Panel (Tier hardware; Web; TUI)
       summary: The panel prints the selected tier's hardware directly below the tier selector, and the TUI band prints it under the verdict counts when space permits.
       commits: 0db9a1984e
-      approval: pending
+      approval: approved 2026-12-16 by operator (relayed by agy-cloud-mgr)
     - spec: specs/Workspace-Cloud-Fit-Monitor.md
       sections: Panel (Order)
       summary: The default verdict order is does-not-fit, fits-with-tuning, fits, incomplete, unmeasured, so fitting repositories are not pushed past the first page by incomplete ones; the tabs, counts and summary bar follow it.
       commits: 9ef0df25fc
-      approval: pending
+      approval: approved 2026-12-16 by operator (relayed by agy-cloud-mgr)
     - spec: specs/Workspace-Cloud-Fit-Monitor.md
       sections: Panel (TUI; Tier hardware; LLM billing; Rental cost; Interactions); Options; Implementation
       summary: The tier box prints the provider's billing and limits (a new optional tier field, defaults from Cloud-Coding-Agents-Summary.md) and a live rental calculator over a price catalogue dated 2026-12-16 (Hetzner Cloud EUR, AWS EC2 USD); the TUI band sums the estimate up when space permits.
       commits: e2fdc091a4
-      approval: pending
+      approval: approved 2026-12-16 by operator (relayed by agy-cloud-mgr)
 
 *** Key Source Files
     - webui/app/src/stories/cloud-fit-monitor/fixtures.ts - the synthetic states.
@@ -415,3 +415,76 @@
     - test_name: ah cloud fit and the panel agree on the fixture set
       description: For every fixture record and tier, the gate's verdict equals the panel's.
       status: pending
+
+** CFM-M8: Develop set and dependency overlap in the expanded row
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: CFM-P1
+   :complexity: medium
+   :END:
+
+   Operator decision 2026-12-16, relayed by agy-cloud-mgr (question
+   q-20261216T115144-b8fba2, ledger row R80; CFM-AREQ4), verbatim: "I think
+   the sources without the dev shells are not useful. I wonder if we can come
+   up with some clever way to visualize the overlap between dependencies, so
+   when I expand the details of a particular repo, I can get a reasonable
+   understanding how much the bundle size will increase if I add some
+   dependencies to the develop set (sources and dev shells available)".
+
+*** Deliverables
+    - [X] The closures document =ah.cloud-fit.closures.v1= (one shared store-path table with NAR sizes; per repository =pathIds=, =sourceBytes=, =directDeps=) read from the spool and merged into =closures.jsonl= in the plugin's storage directory (=overlap.mjs=, =spool.mjs=, =index.mjs=).
+    - [X] The set-union arithmetic: shared, pin drift and new bytes per sibling against the develop set without it; the develop set's total over the union of closures; second pins in the union; the three heaviest added paths (=overlap.mjs=).
+    - [X] The expanded row's Develop set & dependency overlap section: a checkbox per sibling (=devset:<row>|<sibling>=), a three-part bar, the +size figure, the parts and heaviest additions, the total, and the selected tier's verdict with the develop set; how to record a closure when none is (=render-web.mjs=, =panel-state.mjs=).
+    - [X] The TUI band's develop-set line when space permits (=render-tui.mjs=).
+    - [X] =ah-cloud-fit closure --checkout <dir> [--dep …]=: =nix develop --profile= then =nix path-info --recursive --json=, or =--from= its output; sources from =git ls-files= (=cli.mjs=).
+    - [X] Stories: the develop set on Codex Plus, a repository with no closure, and the TUI band at 118 x 10.
+    - [ ] The operator approves the spec wording (Spec Changes below).
+    - [ ] A real workspace export of the 196 repositories' closures, from reprobuild-pm (agy-cloud-mgr), dropped into the live preview's spool.
+
+*** Verification
+    - test_name: develop set and dependency overlap
+      file: js-libs/plugin-host/tests/cloud-fit-overlap.test.ts
+      description: Over the synthetic closures fixture (whole MiB): checking beta-lib and gamma-app, which share a 1500 MiB rust, adds 2351 MiB, not 1915 + 1936 MiB, and the union is recomputed by hand from distinct paths; a checked sibling's figure equals what unchecking it removes; beta-lib's webkitgtk-2.44.1 at a second pin is 390 MiB of pin drift while two different unversioned source paths are new; the three heaviest added paths in size order; an out-of-scope dependency resolves and one with no closure is disabled; on Codex Plus the develop-set verdict goes fits, fits-with-tuning, does-not-fit (98.2 MiB over) as the two are checked while the row's own verdict stays fits; the web section's checkbox, bar shares (24 / 15.6 / 60.3 %), texts and total; the fallback when no closure is recorded; the TUI line wide and narrow; malformed documents and entries rejected; merge, round trip and the three nix path-info shapes; the spool's closures file.
+      vacuity_guard: Asserts exact byte figures for every sibling and the total, and that 64 siblings are listed and checked in the frame-size case.
+      negative_control: An unchecked state draws no TUI line; a 118 x 6 box keeps its lines for the repositories; the devset action refuses an unavailable or unknown sibling; a closures document adds nothing to the series.
+      falsifying_mutation: Summing the closures instead of their union turned 6 cases red (with the live test); never flagging pin drift turned 3 red; counting unversioned names as packages turned 3 red; leaving the added paths unsorted turned 1 red; not growing the Nix half turned 1 red; not growing a stated steady need and restore peak turned 3 red; reverted after each.
+      status: passing 2026-12-16; 18 of 18
+    - test_name: a 400-repository workspace with an expanded row of 64 recorded siblings, all checked, stays within the budget
+      file: js-libs/plugin-host/tests/cloud-fit-overlap.test.ts
+      description: 400 rows, every repository a 2000-path closure (a 1500-path shared toolchain), the expanded row with the maximum 64 direct dependencies all checked: the web frame is 231.9 KB, under the live host's 256 KiB budget (168.8 KB without the row expanded).
+      vacuity_guard: Asserts 64 sibling rows and 64 checked boxes in the frame.
+      status: passing 2026-12-16
+    - test_name: closure
+      file: js-libs/plugin-host/tests/cloud-fit-cli.test.ts
+      description: On a real Git checkout, the CLI writes a closures document the worker accepts, with the tracked sources' size (an untracked file not counted) and the --dep names; it runs nix develop --profile and nix path-info --recursive --json on a temporary profile it removes afterwards; a failing nix develop or output that is not store paths writes nothing and says why.
+      vacuity_guard: Asserts the exact document written, and the parsed overlap (3500 B dev shell, 1 B sources).
+      negative_control: A failing nix develop leaves the spool directory uncreated.
+      allowed_mocks: nix is a recorded process runner, and --from passes synthetic nix path-info output, because a real nix develop needs a flake and its nixpkgs input, which a unit test cannot fetch or build.
+      status: passing 2026-12-16; cloud-fit-cli 14 of 14
+    - test_name: cloud-fit monitor in the live host (develop set)
+      file: js-libs/plugin-host/tests/cloud-fit-live.test.ts
+      description: In the real serve.ts, a closures document written into the spool reaches the expanded row; a checkbox event from the browser is answered with the overlap (100 MiB shared, 300 MiB and 1 MiB sources added); after a restart the closures come back from the storage directory.
+      vacuity_guard: Waits for the frame naming the sibling checked, and asserts the exact total.
+      status: passing 2026-12-16; 2 of 2
+    - test_name: cloud-fit stories render the plugin's own output (develop set)
+      file: webui/app/src/stories/cloud-fit-monitor/cloud-fit-monitor-stories.test.tsx
+      description: The two new web panels and the new TUI band hold exactly the plugin's output; clicking gamma-app's checkbox in the production LivePluginPanels re-renders renderWeb(reduced), checks the box and turns the develop-set verdict from fits-with-tuning to does-not-fit.
+      status: passing 2026-12-16; 23 of 23
+
+*** Implementation Details
+    - Commit 09a31e1e54.
+    - The frame carries only the computed figures; the path table stays in the worker. Each sibling's figures are computed against the develop set without it, so they never need adding up: the total is the union, computed once.
+    - The pin-drift rule needs a version token: Nix flake inputs are mostly named =source=, and two such paths with different hashes are different inputs, not one package at two pins.
+    - =nix path-info --json= without =--json-format= is deprecated on Nix 2.34 (it warns on stderr and prints the object keyed by path); the reader takes all three shapes so the CLI keeps working when the default changes.
+    - Deviations from the relayed design: the size is each path's =narSize= (=nix path-info -rS= prints closure sizes, which would count every dependency again); a store path is =path= and =bytes= with its position as its id (name and hash are parsed from the path); the verdicts keep the panel's names (fits, fits-with-tuning, does-not-fit; the TUI's FITS, TIGHT, NO-FIT); the milestone is CFM-M8 because CFM-M5 is the passive producers.
+
+*** Spec Changes
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Status; CFM-AREQ4; Concepts; Record format (format 4, closures document); Panel (Web; Interactions); Develop set and dependency overlap; CLI (closure); Implementation; Key Integration Tests; Open questions 3
+      summary: CFM-AREQ4 restates the operator's decision; the closures document, the develop set arithmetic (union of closures, shared / pin drift / new, second pins, the three heaviest additions), the expanded row's section and TUI line, the develop-set verdict, and the closure command.
+      commits: 09a31e1e54
+      approval: pending
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/overlap.mjs - the closures document and the develop-set arithmetic.
+    - js-libs/plugin-host/tests/fixtures/cloud-fit-monitor/closures-synthetic.json - the synthetic closures.

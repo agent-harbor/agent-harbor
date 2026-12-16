@@ -12,10 +12,11 @@
  * the tests and the WebUI stories share them unchanged.
  */
 
-import { VERDICTS, diskNeed, fitAll, memoryNeed } from './fit.mjs';
+import { DEFAULT_HEADROOM, VERDICTS, diskNeed, fitAll, fitFor, memoryNeed } from './fit.mjs';
 import { FRESHNESS, classifyFreshness, regressions } from './freshness.mjs';
 import { figureValues, memoryStatus } from './store.mjs';
 import { RENT_HOURS, RENT_VMS, clampInput } from './pricing.mjs';
+import { candidates, emptyClosures, figuresWithDevelopSet, overlapFor } from './overlap.mjs';
 
 /**
  * @typedef {import('./fit.mjs').Tier} Tier
@@ -56,11 +57,17 @@ import { RENT_HOURS, RENT_VMS, clampInput } from './pricing.mjs';
  *   limit: number,
  *   rentHours: number,
  *   rentVms: number,
+ *   headroom: number,
+ *   closures: import('./overlap.mjs').ClosureSet,
+ *   devSets: Readonly<Record<string, readonly string[]>>,
  *   refreshedAt: string | null,
  *   nextRefreshAt: string | null,
  *   message: string | null,
  *   ingest: IngestNote | null,
  * }} PanelState
+ *   `closures`: the develop-set closures (`overlap.mjs`), read by the worker
+ *   and never rendered whole; `devSets`: per row key, the sibling keys the
+ *   viewer checked into its develop set.
  */
 
 export const SORT_KEYS = Object.freeze(['verdict', 'repo', 'bundle', 'disk', 'memory', 'freshness']);
@@ -85,7 +92,12 @@ export const ACTIONS = Object.freeze({
   expand: 'expand',
   /** `more:all`: draw {@link PAGE_ROWS} more rows */
   more: 'more',
+  /** `devset:<row key>|<sibling key>`: check or uncheck a sibling in the row's develop set */
+  devset: 'devset',
 });
+
+/** Separates the row key from the sibling key in a `devset` action (in neither key). */
+export const DEVSET_SEP = '|';
 
 /** The `data-ah-model` of the search box. */
 export const SEARCH_MODEL = 'search';
@@ -180,6 +192,9 @@ export function panelState(init) {
     limit: typeof init.limit === 'number' && init.limit >= PAGE_ROWS ? init.limit : PAGE_ROWS,
     rentHours: clampInput(init.rentHours, RENT_HOURS),
     rentVms: clampInput(init.rentVms, RENT_VMS),
+    headroom: typeof init.headroom === 'number' ? init.headroom : DEFAULT_HEADROOM,
+    closures: init.closures ?? emptyClosures(),
+    devSets: init.devSets ?? {},
     refreshedAt: init.refreshedAt ?? null,
     nextRefreshAt: init.nextRefreshAt ?? null,
     message: init.message ?? null,
@@ -404,6 +419,16 @@ export function reduceEvent(state, event) {
     }
     case ACTIONS.more:
       return { ...state, limit: state.limit + PAGE_ROWS };
+    case ACTIONS.devset: {
+      const sep = arg.indexOf(DEVSET_SEP);
+      if (sep < 0) return null;
+      const rowKey = arg.slice(0, sep);
+      const sib = arg.slice(sep + 1);
+      if (!candidates(state.closures, rowKey).some(c => c.available && c.key === sib)) return null;
+      const now = state.devSets[rowKey] ?? [];
+      const next = now.includes(sib) ? now.filter(k => k !== sib) : [...now, sib].sort();
+      return { ...state, devSets: { ...state.devSets, [rowKey]: next } };
+    }
     case ACTIONS.expand:
       return state.rows.some(r => r.key === arg)
         ? { ...state, expanded: state.expanded === arg ? null : arg }
@@ -411,6 +436,31 @@ export function reduceEvent(state, event) {
     default:
       return null;
   }
+}
+
+/**
+ * A row's develop set: the overlap with the viewer's checked siblings, and
+ * the selected tier's verdict for the repository with them (spec § Develop
+ * set and dependency overlap), or null when the repository has no closure.
+ *
+ * @param {PanelState} state
+ * @param {Row} row
+ * @returns {{ overlap: import('./overlap.mjs').Overlap, fit: FitResult | null } | null}
+ */
+export function developSetOf(state, row) {
+  const overlap = overlapFor(state.closures, row.key, state.devSets[row.key] ?? []);
+  if (!overlap) return null;
+  const tier = selectedTier(state);
+  const fit = tier
+    ? fitFor(
+        figuresWithDevelopSet(values(row), overlap),
+        // memoryStatus reads only the figures and the metadata a row carries.
+        memoryStatus(/** @type {RepoView} */ (/** @type {unknown} */ (row))),
+        tier,
+        state.headroom,
+      )
+    : null;
+  return { overlap, fit };
 }
 
 /**
