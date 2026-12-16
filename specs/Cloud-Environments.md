@@ -217,9 +217,14 @@ A bundle a cloud environment restores is created so its build records hold on an
 - **Warmed in the bundle's own shell.** The native half is warmed inside the selection's dev
   shell from the bundle's Nix half, never the creating host's profile, so its records name the
   tools the task will run.
-- **Checked before publishing.** Creation reports how many native records are portable and how
-  many reference store paths outside the Nix half; CENV-M2 refuses to publish a bundle whose
-  native half is not portable, naming the reason.
+- **No dead native half.** When a selection's records would be local-only, or it has no action
+  graph, the bundle is created with `--no-native` and carries the Nix half alone, which already
+  gives a task its toolchain and dev shell (about 44 s on a fresh VM). Creation reports which
+  case applied. A native half is published only when its records are portable.
+
+Today that is every selection measured: nim-libvterm, isonim-gpui and nim-shm-queue default to
+`--tool-provisioning=path`, and switching nim-libvterm to `nix` is refused because two
+contributors offer `bash` and `gcc`, with no project-level way to choose one (U7).
 
 The Nix half itself carries across hosts: on a fresh GitHub-hosted VM the pilot restored 1.1 GB
 in 32 to 41 s and all 132 tests of the selection built and passed.
@@ -330,6 +335,10 @@ Serves: CENV-AREQ2; CPAF-AREQ1.
   half was restored (the pilot's GitHub `runner`; Codex's agent user has no root or `sudo` at
   all). Activation goes to a profile the user can write, and a restore that cannot create `/nix`
   reports that before downloading anything.
+- **U7, project-level contributor selection.** A project can name which contributor provides
+  a tool under `--tool-provisioning=nix` when several qualify, so repositories can adopt `nix`
+  provisioning and ship a portable native half (asked in isonim-pm `52c52488`). Until then
+  bundles are Nix-only (§ Bundles made for cloud environments); U7 gates no milestone.
 
 ### What this replaces
 

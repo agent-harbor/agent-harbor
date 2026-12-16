@@ -111,7 +111,7 @@
 *** Deliverables
     - [ ] The setup fragment verifies the signed `latest.json` and `restore.sh` (U5) before running anything, and fails the setup when the bundle was not restored (`restore.sh` exits 0 after refusing a half).
     - [ ] The artifact-reader GitHub App and its per-service keys, in the operator's credential store.
-    - [ ] Bundles for cloud environments are created and warmed under `--tool-provisioning=nix` with `REPRO_PORTABLE_CACHE=1`, inside the bundle's own dev shell; publishing refuses a bundle whose native half is not portable (Cloud-Environments.md § Bundles made for cloud environments).
+    - [ ] Bundles for cloud environments carry a native half only when its records are portable (`--tool-provisioning=nix`, `REPRO_PORTABLE_CACHE=1`, warmed in the bundle's own dev shell); otherwise they are created with `--no-native` and creation reports why (Cloud-Environments.md § Bundles made for cloud environments). Today every measured selection is Nix-only until U7.
     - [ ] create and upload through `repro bundle create` / `publish --to=github-release:` (U2, CENV-D2); access as the setup fragment of Cloud-Environments.md; a private R2 route for Claude Code if CENV-M0 shows its proxy cannot read releases.
     - [ ] provision for Claude Code (browser route of CLD-M15), Copilot (commit and secret), Cursor (API or commit).
 
@@ -120,7 +120,7 @@
       description: CPAF-AREQ1's observation on each provisioned service; a credential search of committed files, setup logs and transcripts finds nothing.
       status: pending
     - test_name: bundle_cache_hits_across_hosts
-      description: a bundle created on one host and restored on a fresh VM of another serves cache hits for the selection's build there; a bundle created under `--tool-provisioning=path` is refused at publish naming its local-only records.
+      description: a selection whose records are local-only is bundled with `--no-native` and the creation report says so; a selection under `--tool-provisioning=nix` with `REPRO_PORTABLE_CACHE=1` ships a native half that serves cache hits on a fresh VM of another host.
       status: pending
     - test_name: cpaf_revoking_one_service_key
       description: deleting one service's App key makes that service's next restore fail with a named error while another service still restores.
