@@ -4,11 +4,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written, and chose no interim runtime: macOS releases wait for AHE-M3. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). The operator approved the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too) the same day (ZK, BPP AHE). He approved the second 2026-12-07 amendment too (ZK, BPP ah-node shared runtime): ah-node is a small executable under 100 KiB linking the one shared Electron runtime on every platform (the shared-library split on Linux and Windows), specified in specs/Agent-Harbor-Electron.md § The ah-node gate; the Sensitive-Data-Sources owner agreed with its Linux and Windows parts, and its key-custody change landed on agents as 5033771d3a (approved by the operator, 2026-12-07). The unpatched release was proven to build on the Linux build executor (2026-12-07; this plan's .data/linux-proof-build-2026-12-07). AHE-S1 is complete: the approved text landed on agents (b96a4759e52). Next, AHE-M1 test-first: the unpatched build of the pinned Electron 44 release on the darwin-arm64 build executor, which needs the Xcode version that Electron branch requires (installed by the operator), started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk.
-  :last_updated: 2026-12-07
+  :next_steps: AHE-S1: the operator approved the spec and this plan on 2026-12-06 (ZK, BPP AHE), the Browsing part as written. On 2026-12-16 the operator replaced the 2026-12-06 "macOS releases wait for AHE-M3, no interim runtime" with AHE-AREQ4: ah-node is required in the long term but blocks no release (until AHE-M3 the macOS app's Node.js programs run on node on PATH with RunAsNode off, as on Linux and Windows until AHE-M4), and the build starts now as a cached artifact consumed by hash. The Sensitive-Data-Sources owner (subs-mgr) agreed with the macOS gate on 2026-12-06; its custody-refusal test and the NODE_OPTIONS fuse are folded into the spec. The build executors are recorded in the operator's dotfiles (b38d980). The operator approved the 2026-12-07 amendment (AHE-AREQ2 and AHE-M4: ah-node on Linux and Windows too) the same day (ZK, BPP AHE). He approved the second 2026-12-07 amendment too (ZK, BPP ah-node shared runtime): ah-node is a small executable under 100 KiB linking the one shared Electron runtime on every platform (the shared-library split on Linux and Windows), specified in specs/Agent-Harbor-Electron.md § The ah-node gate; the Sensitive-Data-Sources owner agreed with its Linux and Windows parts, and its key-custody change landed on agents as 5033771d3a (approved by the operator, 2026-12-07). The unpatched release was proven to build on the Linux build executor (2026-12-07; this plan's .data/linux-proof-build-2026-12-07). AHE-S1 is complete: the approved text landed on agents (b96a4759e52). Next, AHE-M1 test-first (driver ahe-electron, from 2026-12-16): electron_build_contract red before the workflow exists, then the unpatched build of Electron 44.12.1 on the darwin-arm64 build executor, started from a GUI session's tmux server or launchd through heavy-slot, after checking its free disk; Electron's build tools accept the executor's installed Xcode (> 14) and download the macOS SDK Chromium names, which a preflight confirms.
+  :last_updated: 2026-12-16
   :current_milestone: AHE-M1
-  :manager: @voice-mgr
-  :executive_summary: Agent Harbor builds its own Electron from source (operator, 2026-12-06; spec and plan approved the same day): upstream's pinned release plus a small patch set, built on persistent build executors and consumed by the release through electronDist. It serves three goals: an ah-node gate so only one small executable, which links the one shared Electron runtime and which key custody does not accept, can start the framework's Node.js while RunAsNode stays off; anti-detection fixes for measured binary-level tells; and real browser chrome in sessions handed to the user. Nothing is built yet; macOS releases wait for AHE-M3, with no interim runtime.
+  :manager: @agent-upgrades
+  :executive_summary: Agent Harbor builds its own Electron from source (operator, 2026-12-06; spec and plan approved the same day): upstream's pinned release plus a small patch set, built on persistent build executors and consumed by the release through electronDist. It serves three goals: an ah-node gate so only one small executable, which links the one shared Electron runtime and which key custody does not accept, can start the framework's Node.js while RunAsNode stays off; anti-detection fixes for measured binary-level tells; and real browser chrome in sessions handed to the user. Nothing is built yet. No release waits for ah-node (operator, 2026-12-16, AHE-AREQ4): the build is a cached artifact the release and the Nix app consume by hash, and until AHE-M3 the macOS app's Node.js programs run on node on PATH with RunAsNode off.
   :status: active
   :END:
 
@@ -24,14 +24,21 @@
   and widened it to his two browsing goals: looking like a normal browser to
   sites that detect automation, and real browser chrome in sessions handed to
   the user. The operator approved the spec and this plan on 2026-12-06:
-  _Approved 2026-12-06 by ZK (BPP AHE)._ He chose no interim runtime: the
-  separate Node.js runtime proposed for BPP-M5 is not built, all effort goes
-  to this plan, and macOS releases wait for AHE-M3.
+  _Approved 2026-12-06 by ZK (BPP AHE)._ He then chose no interim runtime,
+  with macOS releases waiting for AHE-M3. On 2026-12-16 he replaced that
+  (AHE-AREQ4, relayed by agent-upgrades): ah-node is required in the long
+  term but does not block releases. Until AHE-M3 the macOS app's Node.js
+  programs run on =node= on =PATH= with =RunAsNode= still off, as on Linux and
+  Windows until AHE-M4 (that runtime is the light-gate lane's work, not this
+  plan's). Work on the build starts at once, and its output is a cached build
+  artifact the release and the Nix app consume by hash, as they consume
+  upstream's prebuilt Electron today.
 
   Reviewers: the operator for the whole plan and directly for the Browsing
   part (the browser automation specs have no active owner); the
   Sensitive-Data-Sources owner (subs-mgr) for the ah-node gate. Driver:
-  bg-packaging@voice-mgr. The build executors are fleet specifics, recorded in
+  bg-packaging@voice-mgr; from 2026-12-16 ahe-electron@agent-upgrades for
+  AHE-M1 and AHE-M2. The build executors are fleet specifics, recorded in
   the operator's dotfiles (docs/home-fleet.md), not in this plan.
 
 * Milestones
@@ -73,7 +80,11 @@
     - test_name: electron_build_contract
       file: tests/electron_build_contract.py
       description: The workflow builds exactly the tag build.toml names, applies every patch or fails, never runs inside release.yml, and records each archive's hash; mutations of each must be rejected
-      status: pending
+      status: passing 2026-12-16; 8 checks, 20 mutations rejected (just test-electron-build-contract, in CI's lint job). Red before electron/build.toml, electron/build.py and the workflow existed.
+      vacuity_guard: The patch check asserts both patches of a clean series were applied (two commits on the upstream commit, the series' result in the file) and that the conflicting fixture really differs; the hash check asserts four files are listed and each recorded hash equals the file's SHA-256; release.yml must exist for the "never builds" scan.
+      negative_control: The unmutated copy of every file passes before any mutation runs; a clean series applies, the commit build.toml names verifies, a zero disk floor passes, and recording the same build twice is idempotent.
+      falsifying_mutation: 20 mutations, each rejected with its own message (tag drift, lowered disk floor, workflow_call trigger, branch-push trigger, ephemeral or shared runner label, skipped disk check, dropped --expect-version, continue-on-error, release.yml calling the workflow; in the driver: ignored expected version, syncing a branch instead of the commit, skipped source check, skipped failed patch, ignored misnamed patch, unchecked patch set, hashing the wrong file, a record overwriting another hash, skipped dist version check, inverted disk check).
+      allowed_mocks: The symbol zipper (Electron's script/zip-symbols.py) is a small script writing the same four files, because the real one needs a finished multi-hour build; git, the patches, the zip files, the filesystem's free space and the driver process are real.
     - test_name: electron_build_matches_upstream
       description: Our unpatched darwin-arm64 build runs the app's Electron smoke tests as upstream's prebuilt does, and two builds of the same build.toml produce matching framework binaries apart from documented nondeterminism
       status: pending
