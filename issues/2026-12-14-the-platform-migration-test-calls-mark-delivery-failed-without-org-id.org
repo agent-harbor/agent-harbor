@@ -7,6 +7,7 @@
   :observed_in: agent-harbor @ origin/agents 7acb241fdb with platform at its pin 863cec96bb (unchanged on platform origin/agents 1a0598b)
   :area: =platform/crates/ah-migrate-hosted/tests/migration_pg.rs= (about line 580), =crates/ah-bot-manager/src/bindings.rs= (=ChatBindingStore::mark_delivery_failed=)
   :spec: =specs/State-Persistence.md= ("Hosted forced-RLS / security-scoped-tables coverage"; =migration_pg= is the platform suite that checks it on every tenant table)
+  :platform_fix: 31826a45e27feae0a710bfe96a400868990dcb24 (2026-12-14, on platform agents; not yet pinned by agents)
   :END:
 
 * Observed
@@ -46,3 +47,23 @@
   =current-binding-org-…= org) as the third argument at
   =migration_pg.rs:580=, then land on platform =agents= and move the
   pin.
+
+* Status (2026-12-16)
+
+  The platform half landed: =31826a45e2= (=test(migrate): adapt
+  migration_pg.rs:580 to mark_delivery_failed's org_id=, 2026-12-14) is on
+  platform =agents=. The pin did not move with it. agents' pin went from
+  =863cec96= to =867cecb= (M33, 2026-12-10, =45373f1af26=), which predates
+  =31826a45e2=, so on agents =2a5610a4bf= =migration_pg= still stops at the
+  same single error:
+
+  #+begin_example
+  error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+     --> crates/ah-migrate-hosted/tests/migration_pg.rs:580:10
+  #+end_example
+
+  What remains is a platform pin bump on agents, to a platform =agents=
+  commit that contains =31826a45e2=, moved in all six places that name the
+  revision. The 0.6.29 release's landing (=pin-0.6.29-land=) does not move
+  the pin: it pins =3413f0c=, a Cargo.lock-only merge onto =867cecb=, so the
+  error is unchanged there.
