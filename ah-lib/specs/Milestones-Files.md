@@ -301,7 +301,8 @@ algorithm:
    `:milestone_order:` for split-only directories. The first executable entry is
    execution position 1, the second is position 2, and so on.
 5. For each entry, build a normalized record:
-   - `id`: milestone ID, such as `M0`, `M17B`, or `IP-M1`.
+   - `id`: milestone ID, such as `M0`, `M17B`, `IP-M1`, or `DEL-9` (see
+     "Milestone ID Format").
    - `title`: optional human-readable milestone title. If omitted, tools MAY
      derive it from the `Page` link label or from the detail page heading.
    - `status`: optional milestone status. If omitted, the detail page status is
@@ -560,11 +561,41 @@ derived from passing verification tests, never from an estimate.
 
 ### Milestone ID Format
 
-Milestone headings and the `:current_milestone:` property use a phase-letter ID:
-one or more uppercase letters, an optional `.`, digits, and an optional lowercase
-suffix — e.g. `M0`, `M0b`, `F.13`, `S.2`, `A.1`, `E.4`. An optional workflow prefix
-such as `IP-` is also accepted (e.g. `IP-M1`). The `:current_milestone:` value may
-carry a trailing annotation after the ID (e.g. `M7 (completed)`).
+Milestone headings and the `:current_milestone:` property use one milestone ID
+grammar. An ID is zero or more **prefixes**, each followed by `-`, and then a
+**core**:
+
+- A **prefix** is an uppercase letter followed by uppercase letters and digits:
+  `IP`, `DEL`, `CXP`, `EVM`, `M`, `S0L`, `P0`.
+- A **phase-letter core** starts with an uppercase letter and contains at least
+  one digit. Typically it is uppercase letters, an optional `.`, digits, and an
+  optional suffix: `M0`, `M0b`, `M17B`, `F.13`, `S.2`, `A.1`. It may follow any
+  number of prefixes: `IP-M1`, `P0-M1`.
+- A **numeric core** is digits and an optional suffix: `9`, `3a`, `12`. It is
+  valid only after at least one prefix: `DEL-9`, `CS-5`, `ID-1`, `CXP-EVM-6`,
+  `YH-3a`, `SB-2b`, `M-S0L-12`.
+
+The suffix is letters, digits, `.` and `_`. An ID contains no other characters.
+These stay invalid: a bare number (`9`), prose or a name with no digit
+(`Base`, `initiative`), and completion words (`COMPLETE`, `CS-Complete`,
+`done`, `none`). A prefix-and-suffix form such as `M4-perf` is invalid too,
+because its last segment is neither core.
+
+The `:current_milestone:` value may carry a trailing annotation after the ID,
+separated by whitespace (e.g. `M7 (completed)`); only the leading token is
+checked. In `ah-lib/specs/milestones-file.schema.toml` the grammar is the
+regular expression
+
+```text
+(([A-Z][A-Z0-9]*-)*[A-Z][A-Za-z0-9_.]*[0-9]|([A-Z][A-Z0-9]*-)+[0-9])[A-Za-z0-9_.]*
+```
+
+which the `document.current-milestone` and `milestone.recommended` rules share.
+Parsers that locate milestone headings for other purposes (`ah milestone`, the
+`js-libs/milestones-file` reader, and the lint rules that check a milestone's
+Spec Changes and `addressed:` lines) accept the same shape with lowercase letters
+also allowed, so that a heading the strict rule only warns about is still read
+as a milestone.
 
 ### Deliverable Rows
 

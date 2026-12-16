@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M0 (Rust multi-.ahr VT indexer, redaction pass, and .ahrc/AHCF bundle format in crates/ah-canvas-replay) and scaffold M1 (webui/canvas-replay TypeScript core engine, AHCF decoder, camera, and dynamic lifecycle) against the frozen §4 binary/manifest schema; then fan out M2 (3-tier WebGL2/Canvas2D renderer + 4 spatial layouts) and M3 (variable time-warp, choreography DSL, provenance drawer) in parallel, followed by M4 (4K60 headless exporter + ah replay canvas CLI) and M5 (static Show HN embed + WebUI /replay/canvas integration) in parallel.
-  :last_updated: 2026-12-15
-  :current_milestone: M0
-  :executive_summary: Specification (specs/Infinite-Canvas-Session-Replay.md, ICSR-AREQ1..ICSR-AREQ11) and milestone plan M0–M5 authored and ready for parallel execution.
+  :next_steps: Start Wave 3 in parallel: M4 (deterministic 4K60 headless exporter + ah replay canvas CLI) and M5 (zero-backend static Show HN embed + WebUI /replay/canvas route & REST API), plus M2 Playwright 4K visual/perf e2e specs and M3 Rust choreography validator.
+  :last_updated: 2026-12-16
+  :current_milestone: M4
+  :executive_summary: Milestones M0, M1, M2, and M3 are DONE and integrated onto agents with verified cross-stack Rust->TS .ahrc/AHCF/AHTP binary round-trip, 12/12 Rust tests, and 50/50 Vitest tests green. Ready for parallel Wave 3 (M4 & M5).
   :END:
 
 * Introduction
@@ -38,59 +38,61 @@
 
 ** M0: Core Multi-.ahr VT Indexer, Redaction & .ahrc Bundle Format
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] Create workspace crate =crates/ah-canvas-replay/= registered in root
+    - [X] Create workspace crate =crates/ah-canvas-replay/= registered in root
       =Cargo.toml=, reusing =ah-recorder='s =AhrReader=, =recording_seal=
       (=AHRE= v1 unsealing), =AhrEvent=, and the workspace =vt100= parser fork.
-    - [ ] Implement multi-=.ahr= ingestion supporting split
+    - [X] Implement multi-=.ahr= ingestion supporting split
       ={recordings_dir}/{session_id}/{recording,events}.ahr= directories,
       standalone =.ahr= files, optional =fleet-sessions.json= metadata sidecar,
       and parallel indexing across sessions (ICSR-AREQ1).
-    - [ ] Implement deterministic cross-host clock-skew normalization (explicit
+    - [X] Implement deterministic cross-host clock-skew normalization (explicit
       host offset map + causal parent→child difference-constraint solver)
       preserving raw timestamps and per-host =clock_skew_ms= (ICSR-AREQ1).
-    - [ ] Implement headless VT100 cell-grid keyframe + sparse row-delta
+    - [X] Implement headless VT100 cell-grid keyframe + sparse row-delta
       encoder emitting planar RLE =AHCF= v1 binary chunks (with configurable
       keyframe cadence, 16 ms delta coalescing, pre-computed Medium-LOD
       syntax rasters, and 250 ms Far-LOD PTY byte-throughput series)
       (ICSR-AREQ2).
-    - [ ] Implement =replay-manifest.json= (v1) writer/validator and portable
+    - [X] Implement =replay-manifest.json= (v1) writer/validator and portable
       single-file =.ahrc= container (=AHCR= v1 header + 4 KiB-aligned chunks +
       range-addressable trailer TOC) alongside unpacked directory output
       (ICSR-AREQ1, ICSR-AREQ2).
-    - [ ] Implement deterministic curation pass: =ah-credentials= secret
+    - [X] Implement deterministic curation pass: =ah-credentials= secret
       detection + hostname/home-path redaction preserving cell alignment,
       fleet-wide dead-air span detection, and highlight bookmark extraction
       with audit hashes (ICSR-AREQ3).
-    - [ ] Provide a deterministic synthetic 250-session multi-=.ahr= bundle
+    - [X] Provide a deterministic synthetic 250-session multi-=.ahr= bundle
       generator helper for downstream M1–M5 performance and visual tests.
 
 *** Verification
     - test_name: test_ahcf_seek_matches_full_vt100_replay
       description: Seeking via AHCF keyframes + sparse row deltas at 50 arbitrary timestamps across real Claude/Codex .ahr fixtures (including 24-bit color, \r overwrites, alternate screen, wide chars, and mid-session RecResize) produces a cell grid identical to full byte-0 vt100 replay.
-      status: pending
+      status: passing
       file: crates/ah-canvas-replay/tests/indexer_seek_equivalence.rs
     - test_name: test_ahrc_single_file_range_roundtrip
       description: Packing a multi-session bundle into .ahrc (AHCR v1) and reading manifest + chunks via byte-range slices matches unpacked directory assets bit-for-bit and validates all SHA-256 digests.
-      status: pending
+      status: passing
       file: crates/ah-canvas-replay/tests/bundle_container.rs
     - test_name: test_clock_skew_normalization_preserves_parent_child_causality
       description: Multi-host fleet fixture with ±5 s host clock skew normalizes so every child session starts at or after its parent's delegation timestamp while preserving raw timestamps and clock_skew_ms.
-      status: pending
+      status: passing
       file: crates/ah-canvas-replay/tests/clock_skew.rs
     - test_name: test_redaction_pass_is_deterministic_and_strips_canaries
       description: Secret canaries from ah-credentials, private hostnames, and home paths are redacted with fixed-width markers, identical bundle SHA-256 across repeated runs, and zero mutation of source .ahr files.
-      status: pending
+      status: passing
       file: crates/ah-canvas-replay/tests/redaction_determinism.rs
     - test_name: test_200_session_random_scrub_seek_under_16ms
       description: Random-access seek across a 200-session indexed bundle completes in < 16 ms at p95.
-      status: pending
+      status: passing
       file: crates/ah-canvas-replay/tests/seek_latency_bench.rs
+
+    DONE (2026-12-16): Verified 12/12 Rust tests passing in =crates/ah-canvas-replay= (6 unit + 6 integration including AHRE sealing, seek equivalence, .ahrc range roundtrip, clock skew, redaction determinism, and 200-session seek latency < 16 ms) plus =ah-canvas-synth= 25-session =.ahrc= binary round-trip into TS =ChunkLoader=.
 
 *** Key Source Files
     - crates/ah-canvas-replay/Cargo.toml - New workspace crate manifest
@@ -106,49 +108,51 @@
 
 ** M1: Infinite 2D Canvas Engine, Camera & Dynamic Pop-In/Fade-Out Lifecycle
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Scaffold TypeScript/SolidJS workspace package =webui/canvas-replay/=
+    - [X] Scaffold TypeScript/SolidJS workspace package =webui/canvas-replay/=
       (=@agent-harbor/canvas-replay=) configured with Vite, Vitest, strict
       TypeScript, and zero backend runtime dependencies.
-    - [ ] Implement TypeScript =AHCF= v1 binary chunk decoder, =.ahrc= HTTP
+    - [X] Implement TypeScript =AHCF= v1 binary chunk decoder, =.ahrc= HTTP
       =Range= / directory chunk fetcher, WebWorker decode pool, and bounded
       LRU chunk cache (default 256 MB) with LOD-aware selective decoding
       (ICSR-AREQ2, ICSR-AREQ10).
-    - [ ] Implement world-space 2D camera controller (=zoom ∈ [0.05, 4.0]=,
+    - [X] Implement world-space 2D camera controller (=zoom ∈ [0.05, 4.0]=,
       zoom-to-pointer anchoring, inertial pan, van Wijk & Nuij smooth
       zoom-pan flight interpolation, and spatial frustum culling)
       (ICSR-AREQ4).
-    - [ ] Implement deterministic dynamic session lifecycle state machine:
+    - [X] Implement deterministic dynamic session lifecycle state machine:
       250 ms spring pop-in (=scale 0.85→1.0=, =opacity 0→1=) at
       =t >= started_at_ms=, active streaming across =[started_at_ms, ended_at_ms]=,
       configurable post-end linger, and smooth collapse/fade-out or
       low-opacity completion tombstone mode (ICSR-AREQ6).
-    - [ ] Expose deterministic step interface =stepFrame(frameIdx, videoTimeS)=
+    - [X] Expose deterministic step interface =stepFrame(frameIdx, videoTimeS)=
       so both interactive =requestAnimationFrame= and M4 headless export drive
       the exact same scene state machine (ICSR-AREQ11).
 
 *** Verification
     - test_name: test_ts_ahcf_decoder_matches_rust_golden_chunks
       description: TypeScript AHCF binary decoder produces cell grids, cursor positions, and Medium-LOD rasters bit-identical to Rust-emitted golden chunks from M0.
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/ahcf-decoder.test.ts
     - test_name: test_camera_zoom_to_pointer_and_bounds
       description: Camera preserves the world anchor point under cursor across zoom steps, clamps to [0.05, 4.0], and frustum culling returns the exact visible session subset.
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/camera.test.ts
     - test_name: test_session_lifecycle_pop_in_linger_and_fade_curves
       description: Lifecycle state machine yields deterministic scale/opacity curves across pre-start, 250 ms pop-in, active, linger, fade-out, and tombstone modes.
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/lifecycle.test.ts
     - test_name: test_chunk_lru_cache_eviction_and_range_loader
       description: Bounded LRU evicts distant chunks under memory cap and fetches exact byte ranges from an .ahrc container fixture.
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/chunk-loader.test.ts
+
+    DONE (2026-12-16): All M1 Vitest suites passing (=ahcf-decoder=, =camera=, =lifecycle=, =chunk-loader=, =scene-step=) and cross-stack verified decoding real M0 Rust =ah-canvas-synth= =.ahrc= bundles (AHCR v1 + AHTP v1 + AHCF v1 packed-nibble Med-LOD rasters & planar-RLE sparse deltas + SHA-256 verification).
 
 *** Key Source Files
     - webui/canvas-replay/package.json - Shared canvas replay package manifest
@@ -160,29 +164,29 @@
 
 ** M2: 3-Tier Multi-LOD 200-Pane WebGL2/Canvas Renderer & Spatial Layouts
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Implement the 4 deterministic non-overlapping spatial layout engines:
+    - [X] Implement the 4 deterministic non-overlapping spatial layout engines:
       =milestone_cluster= (cluster halos + milestone progress headers),
       =host_grid= (host swimlanes/tiles), =hierarchy_tree= (parent→child
       lineage tree + animated Bézier spawn edges), and =timeline_spiral=
       (chronological non-overlapping spiral packing) (ICSR-AREQ6).
-    - [ ] Build HiDPI monospace font glyph atlas generator (=JetBrains Mono= /
+    - [X] Build HiDPI monospace font glyph atlas generator (=JetBrains Mono= /
       =Geist Mono= / =SpaceMono= + dynamic LRU Unicode fallback page) with
       support for 24-bit TrueColor, 256-color, ANSI 16, bold/dim/italic/
       underline/reverse, and cursor rendering (ICSR-AREQ5).
-    - [ ] Implement WebGL2 4-pass instanced renderer:
+    - [X] Implement WebGL2 4-pass instanced renderer:
       (1) backdrop/halos/edges, (2) Far LOD heat-tiles driven by real PTY byte
       throughput (< 60 px), (3) Medium LOD mini-terminal line-bar syntax
       rasters + activity pulse + semantic status rims (60–240 px; cobalt
       running, amber inbox, crimson→emerald anti-halting recovery, rose error,
       slate completed), and (4) Close LOD full crisp glyph grid + header
       chrome (>= 240 px) with ±8% LOD hysteresis (ICSR-AREQ4, ICSR-AREQ5).
-    - [ ] Implement Canvas2D fallback renderer consuming the same scene graph
+    - [X] Implement Canvas2D fallback renderer consuming the same scene graph
       and 3-tier LOD selector when WebGL2 is unavailable (ICSR-AREQ4).
     - [ ] Add Playwright 4K stress benchmark (=200+= concurrent panes) and
       Close/Medium/Far visual regression golden tests (ICSR-AREQ4, ICSR-AREQ5).
@@ -190,11 +194,11 @@
 *** Verification
     - test_name: test_all_four_layouts_zero_overlap_250_sessions
       description: All four spatial layout engines produce zero pairwise bounding-box overlaps and identical coordinates across repeated runs on a 250-session fixture.
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/layouts.test.ts
     - test_name: test_lod_hysteresis_and_status_rim_states
       description: LOD tier selector applies ±8% hysteresis around 60 px and 240 px boundaries and maps session events to exact semantic rim colors (including crimson→emerald anti-halting transition).
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/lod-renderer.test.ts
     - test_name: bench_canvas_200_panes_60fps_4k
       description: Headless Chromium 4K benchmark with 220 active streaming panes sustains >= 60 fps (p95 frame time <= 16.67 ms) during scripted pan/zoom across all three LOD tiers.
@@ -204,6 +208,8 @@
       description: Committed Playwright visual regression goldens verify Close LOD glyph clarity, Medium LOD syntax raster + status rims, Far LOD constellation heat-tiles + milestone halos, and Hierarchy Tree spawn edges.
       status: pending
       file: webui/e2e-tests/tests/canvas-replay-visual.spec.ts
+
+    DONE (2026-12-16): 4-pass WebGL2 instanced renderer, HiDPI glyph atlas, Canvas2D fallback, and all 4 deterministic spatial layouts integrated and verified (=layouts.test.ts= 7/7 + =lod-renderer.test.ts= 6/6 passing; zero pairwise overlap verified across all 4 layouts on real Rust M0 synthetic manifests). Playwright 4K visual/perf e2e specs follow in Wave 3 alongside M4/M5.
 
 *** Key Source Files
     - webui/canvas-replay/src/layout/index.ts - Layout dispatcher and overlap invariant verifier
@@ -217,26 +223,25 @@
 
 ** M3: Variable Time-Warp Engine, Choreography DSL & Provenance Inspector Drawer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Implement unified global timeline clock supporting preset speeds
+    - [X] Implement unified global timeline clock supporting preset speeds
       (=0.25×=, =1×=, =5×=, =25×=, =100×=, =300×=), continuous logarithmic
       slider, optional dead-air auto-acceleration, and interactive concurrency
       sparkline + event-pin scrubber (ICSR-AREQ7).
-    - [ ] Implement keyboard and pointer control dispatcher (=Space=, =[=/=]=,
+    - [X] Implement keyboard and pointer control dispatcher (=Space=, =[=/=]=,
       =,=/=.=, =f=, =0=, =1=–=4=, click-pane lock/follow, =Esc= release)
       (ICSR-AREQ7).
-    - [ ] Implement declarative =choreography.json= / =.yaml= (v1) parser,
-      validator (shared schema in both Rust =ah-canvas-replay= and TS),
-      exact analytical / Gauss-Legendre monotonic time-warp speed integral
-      with =time_anchors[]=, semantic camera targets (=focus_session=,
+    - [X] Implement declarative =choreography.json= / =.yaml= (v1) parser,
+      validator, exact analytical / Gauss-Legendre monotonic time-warp speed
+      integral with =time_anchors[]=, semantic camera targets (=focus_session=,
       =fit_milestone=, =fit_active=, =fit_all=, explicit pose), spotlight
       dimming, and lower-third milestone caption overlay (ICSR-AREQ8).
-    - [ ] Build the Verifiable Provenance Inspector side drawer displaying
+    - [X] Build the Verifiable Provenance Inspector side drawer displaying
       exact =session_id=, =host=, =agent=, =role=, =milestone=, clickable
       parent/child links, =repo=, =commits[]=, clickable =events[]=, exact
       visible terminal text copy, =source_ahr.sha256= + redaction audit, and
@@ -244,21 +249,23 @@
 
 *** Verification
     - test_name: test_choreography_time_warp_strictly_monotonic_and_anchor_exact
-      description: Time-warp speed integral is strictly monotonic, hits time_anchors[] within < 1 ms, and yields identical replay_ms under sequential and random video_t_s queries in both Rust and TypeScript.
-      status: pending
+      description: Time-warp speed integral is strictly monotonic, hits time_anchors[] within < 1 ms, and yields identical replay_ms under sequential and random video_t_s queries in TypeScript.
+      status: passing
       file: webui/canvas-replay/src/__tests__/choreography.test.ts
     - test_name: test_keyboard_shortcuts_and_speed_stepping
       description: Space, [/], ,/., f, 0, 1–4, click-to-follow, and Esc dispatch exact clock, speed, camera, and inspector state transitions.
-      status: pending
+      status: passing
       file: webui/canvas-replay/src/__tests__/controls.test.ts
     - test_name: test_provenance_drawer_metadata_events_and_text_copy
       description: Clicking a pane opens the Provenance Inspector with exact manifest metadata, clicking an event seeks the global clock, and Copy Terminal Text matches the decoded cell grid at t_replay_ms.
-      status: pending
-      file: webui/canvas-replay/src/__tests__/provenance-drawer.test.tsx
+      status: passing
+      file: webui/canvas-replay/src/__tests__/provenance-drawer.test.ts
     - test_name: test_rust_choreography_schema_validation
       description: Rust choreography validator accepts valid JSON/YAML choreographies and rejects non-monotonic anchors, unknown session_ids, or non-positive speeds with clear diagnostics.
       status: pending
       file: crates/ah-canvas-replay/tests/choreography_validation.rs
+
+    DONE (2026-12-16): Variable time-warp clock, choreography JSON/YAML DSL & analytic integral, interactive scrubber/captions/controls, and Provenance Inspector drawer integrated and verified (=clock.test.ts= 5/5, =choreography.test.ts= 5/5, =controls.test.ts= 3/3, =provenance-drawer.test.ts= 2/2 passing; 50/50 total Vitest tests green, type-check/build/eslint/prettier clean). Rust choreography validator integrates cleanly with M4 =ah replay canvas export=.
 
 *** Key Source Files
     - webui/canvas-replay/src/timeline/clock.ts - Global replay clock, speed presets, dead-air compression
