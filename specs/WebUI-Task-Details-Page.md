@@ -1114,7 +1114,13 @@ below, which replaced the three groups of the reference design's footer,
   ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)),
   disabled when nothing waits, as Next in inbox is (proposed: call-surfaces
   question 1, D3 (a), approved 2026-11-27 by Zahary Karadjov; reviewed by
-  ux-home);
+  ux-home). ☐ _Proposed (ux-home, 2026-12-14, relayed by voice-mgr):_ being
+  disabled when nothing waits applies only to turning the mode on; while the
+  mode is on, the toggle stays enabled, so it can always end the mode, even
+  after the last item is answered. While on, it shows as pressed
+  (`aria-pressed="true"`), in the on style of the status bar's other toggles,
+  and its label or tooltip reads "Inbox by voice: on". The toggle in the bell
+  dropdown's header mirrors it: the same state and the same action;
   `⌘N New conversation` (it replaces "New task"); `⌘? All shortcuts` (the existing
   shortcut-help key), which opens the list of every shortcut. Ctrl replaces ⌘
   and Alt replaces ⌥ on Linux and Windows. With no waiting item the bell has

@@ -82,7 +82,7 @@ fn tenant_key(tenant: &TenantContext) -> String {
 /// helpers return it in their `Err`, where a whole `Response` would be large)
 /// and turned into the JSON response only at the handler's boundary.
 #[derive(Debug)]
-struct Refusal {
+pub(crate) struct Refusal {
     status: StatusCode,
     message: String,
 }
@@ -197,7 +197,7 @@ fn origin_checked(
     }
 }
 
-fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
+pub(crate) fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
     let id = required_line("surface.id", Some(surface.id))?;
     let label = required_line("surface.label", Some(surface.label))?;
     Ok(Surface { id, label })

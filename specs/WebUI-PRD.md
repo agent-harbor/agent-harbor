@@ -3827,7 +3827,11 @@ Confirming it twice relays it once.
 **Inbox by voice** is a toggle in the header of the bell's dropdown and in the
 status bar beside the bell
 ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
-It is disabled when nothing waits. Turning it on is the answer: the microphone
+It is disabled when nothing waits, but only for turning the mode on: while the mode is on it stays
+enabled, so it can always end the mode, even after the last item is answered. While on, both
+toggles show as pressed (`aria-pressed="true"`), in the on style of the status bar's other
+toggles, labelled or titled "Inbox by voice: on", and the bell dropdown's toggle mirrors the
+status bar's (☐ proposed by ux-home, 2026-12-14). Turning it on is the answer: the microphone
 is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
 item's title
 ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
