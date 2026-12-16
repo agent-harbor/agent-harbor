@@ -148,6 +148,34 @@ export const RapidFire: Story = {
   },
 };
 
+/**
+ * Rapid fire fleet (WHOME-AREQ10, HOME-48): eight clean tasks sent in rapid
+ * succession with Ctrl+Enter without leaving the page; every row starts
+ * cleanly and links to its conversation.
+ */
+export const RapidFireFleet: Story = {
+  render: () => page(),
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const canvas = within(canvasElement);
+    const prompts = [
+      'Fix TLS cert reload race on SIGHUP',
+      'Add Stripe partial refund integration test',
+      'Benchmark copy-on-write sandbox clone latency',
+      'Fix mobile sidebar safe-area overflow',
+      'Audit webhook signature verification paths',
+      'Tighten SQLite WAL checkpoint backoff',
+      'Update OpenAPI schema for account limits',
+      'Draft the 0.9 release notes',
+    ];
+    for (const text of prompts) {
+      const input = await typeInComposer(canvasElement, text);
+      await userEvent.type(input, '{Control>}{Enter}{/Control}');
+    }
+    await expect((await canvas.findAllByTestId('home-fired-link')).length).toBe(prompts.length);
+    await expect(canvas.queryByTestId('home-fired-error')).toBeNull();
+  },
+};
+
 const openDialog = async (canvasElement: HTMLElement) => {
   await userEvent.click(await within(canvasElement).findByTestId('options-button'));
   return within(canvasElement.ownerDocument.body);

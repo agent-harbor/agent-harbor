@@ -260,7 +260,7 @@ and no workspace lint).
   `--no-require-review` is removed from the unit (due 2027-01-08),
   everything is enforced; `run` warns if it is still given then.
 
-  **Reviewed sha** (☐ Proposed (2026-12-11; audit-mgr #491/#492/#493);
+  **Reviewed sha** (☐ Proposed (2026-12-11; SEC-491, SEC-492, SEC-493);
   [specs/Agents-Branch-Gates.md](specs/Agents-Branch-Gates.md), "The landing
   queue's trust boundary"). The queue lands a registered branch only at the
   commit a reviewer bound, before the review expires (24 h by default, 72 h

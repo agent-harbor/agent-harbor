@@ -19,8 +19,14 @@ use std::net::TcpStream;
 /// Construct with [`VncClient::new`] (any stream) or [`VncClient::connect`]
 /// (TCP from a `vnc://` URL), then call [`VncClient::handshake`] once and
 /// [`VncClient::capture_framebuffer`] as many times as needed.
+///
+/// The client refuses RFB security type None (no authentication) unless the
+/// caller opts in with [`VncClient::allow_unauthenticated`] /
+/// [`VncClient::connect_with`]; the production target (Tart VNC) uses VNC-Auth.
 pub struct VncClient<S: Read + Write> {
     stream: S,
+    /// Accept security type None. Off by default.
+    allow_unauthenticated: bool,
     /// The pixel format we asked the server to encode pixels in (rgba_32).
     pixel_format: PixelFormat,
     /// Populated by [`handshake`](Self::handshake).
@@ -32,9 +38,18 @@ impl<S: Read + Write> VncClient<S> {
     pub fn new(stream: S) -> Self {
         VncClient {
             stream,
+            allow_unauthenticated: false,
             pixel_format: PixelFormat::rgba_32(),
             server_init: None,
         }
+    }
+
+    /// Opt in (or out) of accepting a server that offers only security type
+    /// None. Off by default: an unauthenticated server is refused with
+    /// [`RfbError::UnauthenticatedRefused`].
+    pub fn allow_unauthenticated(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated = allow;
+        self
     }
 
     /// The `ServerInit` learned during the handshake, if it has run.
@@ -47,14 +62,16 @@ impl<S: Read + Write> VncClient<S> {
     /// preferred pixel format and the Raw encoding.
     ///
     /// `password` is required only if the server insists on VNC-Auth; pass
-    /// `None` for unauthenticated servers.
+    /// `None` for unauthenticated servers (which additionally require
+    /// [`allow_unauthenticated`](Self::allow_unauthenticated)).
     pub fn handshake(&mut self, password: Option<&[u8]>) -> Result<&ServerInit> {
         let server_version = rfb::read_protocol_version(&mut self.stream)?;
         let chosen = rfb::choose_protocol_version(server_version)?;
         rfb::write_protocol_version(&mut self.stream, chosen)?;
 
         let offered = rfb::read_security_types(&mut self.stream)?;
-        let security = rfb::select_security_type(&offered, password.is_some())?;
+        let security =
+            rfb::select_security_type(&offered, password.is_some(), self.allow_unauthenticated)?;
         rfb::write_security_type(&mut self.stream, security)?;
 
         if security == SECURITY_VNC_AUTH {
@@ -158,9 +175,16 @@ impl<S: Read + Write> VncClient<S> {
 impl VncClient<TcpStream> {
     /// Connect a TCP socket to the endpoint in `url`, run the handshake (using
     /// the URL's password when present), and return a ready client.
+    /// Unauthenticated (None) servers are refused; see [`Self::connect_with`].
     pub fn connect(url: &VncUrl) -> Result<Self> {
+        Self::connect_with(url, false)
+    }
+
+    /// [`connect`](Self::connect), with an explicit choice whether a server
+    /// offering only security type None is accepted.
+    pub fn connect_with(url: &VncUrl, allow_unauthenticated: bool) -> Result<Self> {
         let stream = TcpStream::connect(url.socket_addr())?;
-        let mut client = VncClient::new(stream);
+        let mut client = VncClient::new(stream).allow_unauthenticated(allow_unauthenticated);
         let password = url.password.as_deref().map(str::as_bytes);
         client.handshake(password)?;
         Ok(client)
@@ -227,7 +251,7 @@ mod tests {
             server_to_client: Cursor::new(server_script_none_auth()),
             client_to_server: Vec::new(),
         };
-        let mut client = VncClient::new(mock);
+        let mut client = VncClient::new(mock).allow_unauthenticated(true);
         let si = client.handshake(None).unwrap().clone();
         assert_eq!((si.width, si.height), (1, 1));
         assert_eq!(si.name, "vm");
@@ -303,6 +327,23 @@ mod tests {
             Err(RfbError::PasswordRequired) => {}
             other => panic!("expected PasswordRequired, got {other:?}"),
         }
+    }
+
+    // Falsifying mutation: initialise `allow_unauthenticated: true` in
+    // `VncClient::new` -> the default client accepts None and this goes red.
+    #[test]
+    fn none_only_server_refused_by_default_client() {
+        let mock = DuplexMock {
+            server_to_client: Cursor::new(server_script_none_auth()),
+            client_to_server: Vec::new(),
+        };
+        let mut client = VncClient::new(mock);
+        match client.handshake(None) {
+            Err(RfbError::UnauthenticatedRefused(_)) => {}
+            other => panic!("expected UnauthenticatedRefused, got {other:?}"),
+        }
+        // Only our ProtocolVersion went out: no security-type selection.
+        assert_eq!(client.into_inner().client_to_server, b"RFB 003.008\n");
     }
 
     #[test]

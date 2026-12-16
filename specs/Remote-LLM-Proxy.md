@@ -316,10 +316,17 @@ only once every OpenAI account is really exhausted.
 
 ### RLP-AREQ9: `agy`'s cloud Remote Agents (`aicode.googleapis.com`) and Remote Control RPCs are served by the remote proxy
 
-☐ Approved 2026-12-14 (operator decision), not yet implemented. Issue:
-[2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org](../issues/2026-12-14-remote-llm-proxy-omits-aicode-googleapis-com-for-agy-remote-agents.org).
-Plan: [2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org](../milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org).
-Design: [Remote-LLM-Proxy-Google-Logins.md § Serving without custody](Remote-LLM-Proxy-Google-Logins.md#serving-without-custody).
+🚧 Implemented and verified hermetically for unary, server-streaming and
+bidirectional gRPC, agy's voice RPCs included (approved 2026-12-14 and
+2026-12-15, operator decisions; M1–M3). The live
+observation below awaits the rotation of the proxy CA on
+the fleet's proxy host, because a CA generated before RLP-AREQ9 does not
+permit `aicode.googleapis.com` (it then refuses that host with
+`remote_proxy_ca_rotation_required` and keeps serving `agy`'s Cloud Code
+hosts). Plan: [2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org](../milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org).
+Design: [Remote-LLM-Proxy-Google-Logins.md § Serving without custody](Remote-LLM-Proxy-Google-Logins.md#serving-without-custody);
+the paths admitted on `aicode.googleapis.com`:
+[LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote), "Path allowlist".
 
 `aicode.googleapis.com` (used by `agy --remote-agent`,
 `/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*`) is included in
@@ -332,13 +339,31 @@ launching and managing Antigravity cloud and Remote Control sessions works
 under remote-proxy / held-login mode without opting `agy` out via
 `llm-proxy.direct-agents` or bypassing `ah`. Credential-minting,
 device-revocation, web-push, and global user-settings-write methods remain
-denied.
+denied, on `aicode.googleapis.com` as on the Cloud Code hosts. gRPC
+responses reach the agent with their trailers (`grpc-status`,
+`grpc-message`), and a gRPC client's `te: trailers` reaches the upstream.
+`aicode.googleapis.com` is an optional CA host, like the auth hosts
+(decision Q26): a CA from before RLP-AREQ9 keeps serving every other host.
+Bidirectional gRPC streaming over HTTP/2 is part of this requirement, so
+`agy`'s voice RPCs on `aicode.googleapis.com` (`StreamVoice`,
+`StreamAudioTranscription`, `PredictionService/BidiGenerateContent`) work
+too (operator, 2026-12-15): the MITM streams a gRPC request's DATA frames
+upstream as they arrive, so the answer to a voice call's first message
+reaches `agy` while its request stream is still open. Credential-minting
+methods and a login without the `aicode` scope are refused on the request
+head, before anything is forwarded, as for every other call.
 
 - _Rationale:_ `agy --remote-agent` and `agy --remote-control` are built-in
   Antigravity CLI workflows; leaving `aicode.googleapis.com` outside the
   proxy's intercepted set tunnels the held-login placeholder Bearer token
   straight to Google (`401 UNAUTHENTICATED`), and denying Remote Control
   RPCs forces the operator off the proxy to manage remote sessions.
+- _Verified:_ `e2e_remote_proxy_aicode_grpc_http2_injection` and
+  `a_ca_from_before_aicode_keeps_serving_cloud_code_and_names_the_rotation`
+  (`crates/llm-api-proxy/tests/remote_google_login.rs`): unary and
+  server-streaming gRPC over HTTP/2 through the real device relay and
+  `serve-remote`, the real access token upstream, trailers intact, the
+  refusals, and the per-host CA rule.
 - _Observed:_ an `agy --remote-agent` launch through the remote proxy
   (without `llm-proxy.direct-agents`) connects to `aicode.googleapis.com`
   through the relay, receives the proxy-injected Google OAuth access token
