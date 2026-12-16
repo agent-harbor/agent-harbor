@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OPERATOR PRIORITY: FBAL-M0 (approved 2026-11-26) and FBAL-M1 (the pure ah-fleet-balance crate) are done. FBAL-M2 is in progress (scope decided 2026-11-27: the existing inputs plus ready work from the daemon's workspace index; host telemetry is a follow-up). Then FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5. The driver runs on nixos-ci-bare-002.
-  :last_updated: 2026-11-27
-  :current_milestone: FBAL-M2
+  :next_steps: FBAL-M0 to FBAL-M4 are done (FBAL-M4 completed 2026-12-16: the remedy record, history, hub metrics and `ah fleet balance`). Next, in this plan's order: FBAL-M5, the remedy actions the popup can run. Open follow-ups of FBAL-M4 (FBAL-M4-CLOCK, -METRICS-CONSISTENCY N4, -CLI-EDGES, -FAULTS, and the lint-spec-paths nits) are listed under FBAL-M4. The driver runs on nixos-ci-bare-002.
+  :last_updated: 2026-12-16
+  :current_milestone: FBAL-M5
   :executive_summary: The daemon side of the Fleet popup: the balance model, its aggregation from the fleet, GET /api/v1/fleet/balance, the balance SSE event, and the remedy record the popup lists. No crate implements any of it today. STL-M14 (the popup's live feed) depends on FBAL-M3.
   :status: in_progress
   :END:
@@ -318,7 +318,7 @@
 
 ** FBAL-M4: Remedy record, history, metrics and the CLI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FBAL-M3
    :complexity: large
    :requires: os.linux
@@ -431,6 +431,16 @@
        =FleetBalanceArgs::target()= (=AH_API_BASE_URL= wins, as in
        =resolve_target_endpoint=) would go unnoticed. One more assertion in
        =test_the_direct_api_base_url_names_the_server= covers it.
+   - Open follow-up (FBAL-M4-LINT-TOOL, 2026-12-16, agent-upgrades): two
+     nits from the landing review of =scripts/lint-spec-paths.sh=
+     (=just lint-spec-paths=).
+     - =just md-links= excludes =specs/Public/= (=--exclude-path=); this
+       script does not, so a caller passing =specs/= gets link failures
+       =md-links= never reports. Mirror the exclusion, or document the
+       difference.
+     - Paths are resolved from the repository root, because =just= runs
+       recipes in the Justfile's directory. Say so in the usage line, or
+       resolve the caller's paths against the directory it ran from.
    - Open follow-up (FBAL-M4-FAULTS, 2026-12-14, agent-upgrades): the hub's
      =quota_expired= scan has no account-health records, so it cannot apply
      Loss-Metrics.md LOSS-INV5: a window that ends while the account is
