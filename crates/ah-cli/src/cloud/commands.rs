@@ -142,6 +142,23 @@ pub enum CloudCommands {
         #[command(subcommand)]
         command: super::aws::AwsCommands,
     },
+    /// Codex Cloud: environment configurations (`env list|show|create|update`)
+    ///
+    /// Reads the Codex CLI's ChatGPT login and never refreshes it.
+    /// `specs/Browser-Automation/Codex.md` § Environment operations is the
+    /// reference.
+    Codex {
+        #[command(subcommand)]
+        command: super::codex::CodexCommands,
+    },
+    /// Cloud environments declared in `.agents/cloud-environments.toml`:
+    /// `render` (one service's artifacts, nothing written remote)
+    ///
+    /// `specs/Cloud-Environments.md` § Commands is the reference.
+    Env {
+        #[command(subcommand)]
+        command: super::env::EnvCommands,
+    },
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -317,7 +334,7 @@ impl CloudCommandFailed {
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
-            "usage" | "invalid_session_id" | "invalid_base_url" => 2,
+            "usage" | "invalid_session_id" | "invalid_base_url" | "invalid_declaration" => 2,
             "login_missing" | "login_expired" => 3,
             "not_found" => 4,
             "device_bound_session" => 6,
@@ -333,6 +350,7 @@ impl CloudCommandFailed {
             "aws_incomplete" => 14,
             "aws_doctor_failed" => 1,
             "approval_pending" => 17,
+            UNSUPPORTED => 18,
             _ => 5,
         }
     }
@@ -348,6 +366,10 @@ pub(super) type CmdResult<T> = Result<T, CloudCommandFailed>;
 /// What every command runs with.
 pub(super) struct Ctx {
     pub(super) json: bool,
+    /// The global `--service` of `ah cloud` (`None`: not given, which is
+    /// Claude Code); only `list --registry` and `env` read it, every other
+    /// command runs only on Claude Code (CENV-M4).
+    pub(super) service: Option<ah_cloud_sessions::ServiceId>,
     pub(super) env: CloudEnv,
     pub(super) access: ServerAccessContext,
 }
@@ -440,14 +462,91 @@ pub(super) fn warn_unshared(sharing: &Sharing) {
     }
 }
 
-/// Run `ah cloud <subcommand>`. `json` is the global `--json`.
+/// Run `ah cloud <subcommand>` on Claude Code. `json` is the global `--json`.
 pub async fn handle_cloud_command(
     command: CloudCommands,
     config: &Config,
     json: bool,
 ) -> Result<(), CloudCommandFailed> {
+    handle_cloud_command_on(command, None, config, json).await
+}
+
+/// The name a refusal gives a subcommand.
+fn command_name(command: &CloudCommands) -> &'static str {
+    match command {
+        CloudCommands::List(_) => "list",
+        CloudCommands::Status(_) => "status",
+        CloudCommands::Log(_) => "log",
+        CloudCommands::Send(_) => "send",
+        CloudCommands::Land(_) => "land",
+        CloudCommands::Watch(_) => "watch",
+        CloudCommands::Approve(_) => "approve",
+        CloudCommands::Preflight(_) => "preflight",
+        CloudCommands::Launch(_) => "launch",
+        CloudCommands::Resets { .. } => "resets",
+        CloudCommands::Aws { .. } => "aws",
+        CloudCommands::Codex { .. } => "codex",
+        CloudCommands::Env { .. } => "env",
+    }
+}
+
+/// Whether `command` runs on `service` (spec Cloud-Environments.md §
+/// Commands: every command takes `--service`, default `claude`). `None`
+/// when it does; otherwise the refusal.
+fn refuse_service(
+    command: &CloudCommands,
+    service: Option<ah_cloud_sessions::ServiceId>,
+    json: bool,
+) -> Option<CloudCommandFailed> {
+    use ah_cloud_sessions::ServiceId;
+    let service = service?;
+    let name = command_name(command);
+    match command {
+        // The registry is service-neutral, and env renders every service.
+        CloudCommands::Env { .. } => None,
+        CloudCommands::List(args) if args.registry => None,
+        // Not a cloud coding service: the flag has no meaning there.
+        CloudCommands::Aws { .. } => Some(CloudCommandFailed::new(
+            "usage",
+            "`--service` does not apply to `ah cloud aws`",
+            json,
+        )),
+        CloudCommands::Codex { .. } if service == ServiceId::Codex => None,
+        CloudCommands::Codex { .. } => Some(CloudCommandFailed::new(
+            "usage",
+            format!("`ah cloud codex` is Codex's; `--service {service}` does not apply"),
+            json,
+        )),
+        _ if service == ServiceId::Claude => None,
+        _ => Some(CloudCommandFailed::new(
+            UNSUPPORTED,
+            format!(
+                "`ah cloud {name}` cannot run on {service} yet: its CloudService is milestone {}",
+                ah_cloud_sessions::cloud_service::implementing_milestone(service)
+            ),
+            json,
+        )),
+    }
+}
+
+/// The stable code of a command a service cannot run (yet): exit 18.
+pub const UNSUPPORTED: &str = "unsupported";
+
+/// Run `ah cloud <subcommand>` with the global `--service` (`None`: not
+/// given). A command a service cannot run is refused before anything is
+/// read ([`UNSUPPORTED`], exit 18).
+pub async fn handle_cloud_command_on(
+    command: CloudCommands,
+    service: Option<ah_cloud_sessions::ServiceId>,
+    config: &Config,
+    json: bool,
+) -> Result<(), CloudCommandFailed> {
+    if let Some(refusal) = refuse_service(&command, service, json) {
+        return Err(refusal);
+    }
     let ctx = Ctx {
         json,
+        service,
         env: CloudEnv::from_process(),
         access: ServerAccessContext::for_config(config),
     };
@@ -463,6 +562,8 @@ pub async fn handle_cloud_command(
         CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
         CloudCommands::Resets { command } => super::resets::run(&ctx, &command).await,
         CloudCommands::Aws { command } => super::aws::run(command, json).await,
+        CloudCommands::Codex { command } => super::codex::run(command, json).await,
+        CloudCommands::Env { command } => super::env::run(command, service, json).await,
     }
 }
 
@@ -679,6 +780,7 @@ async fn list_registry(ctx: &Ctx, args: &ListArgs) -> CmdResult<()> {
         account: args.common.account.clone(),
         batch_id: None,
         state: args.state,
+        service: ctx.service.map(|s| s.as_str().to_owned()),
     };
     let mut listing = registry.list_registry(&filter).await.map_err(|e| ctx.fail_registry(&e))?;
     if args.state.is_none() && !args.all {

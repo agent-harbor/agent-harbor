@@ -39,6 +39,7 @@
 mod aggregator;
 mod gather;
 pub mod history;
+pub mod metrics;
 pub mod providers;
 pub mod ready_work;
 pub mod signal2;

@@ -13093,6 +13093,30 @@ pub struct ExtensionUninstallResponse {
     pub extension: String,
     /// Whether the organization had it installed.
     pub removed: bool,
+    /// The setup operations removal reverted, in the order reverted
+    /// (`specs/Extensions.md` § "The setup plan and its operations").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_reverted: Vec<String>,
+    /// The setup operations left as they were, because their target changed
+    /// since setup applied them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_left: Vec<SetupLeftOperation>,
+}
+
+/// A setup operation a revert left as it was.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SetupLeftOperation {
+    /// What the operation changed (`config org: key`, `state file path`, ...).
+    pub target: String,
+    /// The value setup wrote, as JSON.
+    pub expected: String,
+    /// The value found there now, as JSON; absent when the target is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<String>,
+    /// Why it was left.
+    pub reason: String,
 }
 
 // =============================================================================
@@ -19507,6 +19531,14 @@ pub struct UserPreferences {
     /// Theme preference (e.g. "light", "dark", "system").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// The WebUI's motion setting (`ui.motion`): "system", "on" or "off";
+    /// stored as an opaque token (1-64 characters of `[a-z0-9-]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<String>,
+    /// The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or
+    /// "fast"; stored as an opaque token (1-64 characters of `[a-z0-9-]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_speed: Option<String>,
     /// Preferred IDE for local `agent-harbor://task/...` Open IDE actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_ide_preference: Option<OpenIdePreference>,

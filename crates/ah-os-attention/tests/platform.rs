@@ -35,7 +35,7 @@ async fn macos_and_windows_backends_read_real_os_state() {
     let after = second.idle_secs.expect("the idle time is known");
     assert!(
         after >= before + 2,
-        "the idle time advances without input: {before} s, then {after} s"
+        "the idle time advances without input: {before} s, then {after} s \
+         (session {session:?}: {first:?}, then {second:?})"
     );
-    println!("session {session:?}: {first:?}, then {second:?}");
 }

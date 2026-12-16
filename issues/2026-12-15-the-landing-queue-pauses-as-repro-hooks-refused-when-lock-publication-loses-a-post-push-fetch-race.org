@@ -1,0 +1,82 @@
+#+TITLE: The landing queue pauses as repro_hooks_refused when repro's lock publication loses a post-push fetch race, a failure it misclassifies and does not retry
+
+* Issue
+  :PROPERTIES:
+  :status: open (a fix is in progress); the 2026-12-15 pause cleared on its own at 14:16:24Z
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor landing queue on nixos-ci-bare-004 (user unit =agent-harbor-land-queue.service=, pid 3399382, running since 2026-12-12T11:12:50Z); gate of merged tree 98cd8c77defb on origin/agents 3ee631c79da6
+  :area: =scripts/land_queue.py= (classification of the gate's landing push, retry of a lock-publication failure); reprobuild's lock publication after a push
+  :kind: bug
+  :severity: high (no landing while it lasts; 43 min on 2026-12-15)
+  :recurrence: 2026-11-25 (twice), 2026-11-29, 2026-12-14, 2026-12-15
+  :source: observed during a landing; diagnosis by the queue's maintainers
+  :END:
+
+* Observed
+
+  - =just land-status= from 2026-12-15T13:33:16Z:
+    #+begin_example
+    QUEUE ERROR since 2026-12-15T13:33:16Z: repro_hooks_refused; landing is paused and no candidate is bounced (see the gate host's journal)
+    #+end_example
+    The service stayed up (heartbeat current), with 2 ready candidates. The
+    last landing before it was d71da4ea340b as
+    17daa1cf273b at 10:47:17Z; registered pushes after that waited (for example
+    1462d6ed8fcc, pushed 13:16Z).
+  - The gate's journal (=journalctl --user -u agent-harbor-land-queue.service=
+    on nixos-ci-bare-004), times UTC:
+    #+begin_example
+    13:08:13 land-queue: gating 1 candidate(s) on 3ee631c79da6: <branch>@018a993c23c0
+    13:13:14 ... 13:28:14 the gate of 98cd8c77defb has waited 300 ... 1200 s for a RunQuota lease
+    13:32:04 the gate of 98cd8c77defb got its RunQuota lease after 1431 s
+    13:33:15 land-queue: QUEUE ERROR, not a red: repro_hooks_refused (gate log $XDG_STATE_HOME/agent-harbor-land-queue/logs/20261215T130813Z-98cd8c77defb.log); no candidate is bounced for it:
+    13:33:15 repro hooks: certificates: no stored certificates for the 4 commit(s) this push introduces; nothing to propagate
+    #+end_example
+  - The gate log (97 lines) shows every prek pre-push hook Passed or Skipped,
+    =clippy (whole workspace)= included. =repro check= reports lock coherence
+    ADVISORY ("nothing was blocked or changed") and creates the lock
+    =locks/agent-harbor/agent-harbor/98cd8c77defb277816d4f30d09195267cfbb014e.toml=;
+    the log ends with =error: failed to push some refs to
+    'https://github.com/agent-harbor/agent-harbor'=. No line in it names a
+    refusal.
+
+* Cause
+
+  - The error was a post-push fetch race in reprobuild's lock publication,
+    which reported "push completed but local backend HEAD is not reachable
+    from the fetched upstream tip". The lock record did reach the record
+    store.
+  - =land_queue.py= classified it as =repro_hooks_refused=: it reads the
+    informational =repro hooks: certificates:= line, the only =repro hooks:=
+    line the journal quotes, as a refusal. It does not retry a
+    lock-publication failure, so the queue paused instead of retrying.
+  - The waits for a RunQuota lease (before this gate, and again for the retry
+    at 13:43Z) came from bare-004's memory being CRITICAL under a test suite
+    run with =--no-runquota=. That run was stopped, and =--no-runquota= is now
+    banned on the bare-* and high-mem hosts.
+
+* Recovery
+
+  The next gate went through: the candidate 018a993c23c0
+  landed as af0c8dffdc at 14:16:24Z, the queue error cleared, and the waiting
+  1462d6ed8fcc landed as d4bac01e18 in the
+  same minute. The pause lasted 13:33:16Z-14:16:24Z.
+
+* Also observed (not the cause)
+
+  The gate log's pre-push was "produced by
+  /nix/store/s6hxpki952jf1kjb5bh48p8ayjhbkja3-reprobuild-0.2.38/bin/reprobuild
+  (resolved from installing-build)", not by the fleet's pinned 0.2.38
+  (=/nix/store/sm1c383wgx6ckrpgbm7aa0fa8yz7sx50-reprobuild-0.2.38=), which the
+  landers' own pushes resolve from =REPROBUILD_REPRO=. Whether the gate host
+  should run the pinned build is a separate question.
+
+* Expected
+
+  - A lock-publication failure after a completed push is classified as what
+    it is and retried; it does not pause landing.
+  - The classification reads the refusing line, not an informational one, and
+    the queue error names it.
+
+* Fix
+
+  - A fix is in progress.

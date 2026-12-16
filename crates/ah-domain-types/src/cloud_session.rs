@@ -19,7 +19,7 @@
 //! **The merge** (spec § Registry, "Merge"):
 //!
 //! - Launch facts ([`LAUNCH_FACTS`]: `account`, `batch_id`, `task_key`,
-//!   `launch_host`, `repo`, `revision`) are set once: an empty value takes
+//!   `launch_host`, `repo`, `revision`, `service`) are set once: an empty value takes
 //!   the other side's value, a non-empty value is never replaced by an
 //!   empty one, and two different non-empty values are a conflict
 //!   ([`MergeConflict`]) that names the session and the field. A refused
@@ -69,13 +69,14 @@ pub const MAX_BRANCHES: usize = 100;
 
 /// The launch facts, in the order the merge checks them (spec § Registry,
 /// "Merge"). A conflict names the first one that differs.
-pub const LAUNCH_FACTS: [&str; 6] = [
+pub const LAUNCH_FACTS: [&str; 7] = [
     "account",
     "batch_id",
     "task_key",
     "launch_host",
     "repo",
     "revision",
+    "service",
 ];
 
 /// The `/api/v1` path of one record.
@@ -93,6 +94,24 @@ pub fn is_session_id(id: &str) -> bool {
             !rest.is_empty()
                 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
+}
+
+/// The services a record's `service` may name (`specs/Cloud-Environments.md`
+/// § Overview); [`DEFAULT_CLOUD_SERVICE`] is what an empty one means.
+pub const CLOUD_SERVICES: [&str; 5] = ["claude", "codex", "cursor", "copilot", "antigravity"];
+
+/// The service of a record that names none: Claude Code, the only service
+/// before CENV-M4.
+pub const DEFAULT_CLOUD_SERVICE: &str = "claude";
+
+/// Whether `id` can be another service's session id: 5 to 128 characters of
+/// ASCII letters, digits, `-`, `_`, `.` and `:`, so it is one path segment
+/// and one line.
+pub fn is_service_session_id(id: &str) -> bool {
+    (5..=128).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
 /// A cloud session's state (spec § States (CLD-AREQ2)). The same names as
@@ -187,8 +206,15 @@ impl std::fmt::Display for CloudSessionState {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CloudSessionRecord {
     // Identity.
-    /// The session id (`session_…` or `cse_…`, [`is_session_id`]).
+    /// The session id: `session_…` or `cse_…` ([`is_session_id`]) on Claude
+    /// Code; the service's own id ([`is_service_session_id`]) on another.
     pub session_id: String,
+    /// The service it runs on (`specs/Cloud-Environments.md` CENV-AREQ3), one
+    /// of [`CLOUD_SERVICES`]; empty means not known, which is Claude Code
+    /// (every record written before CENV-M4). A launch fact. Left out of
+    /// the JSON when empty, so a Claude Code record reads as it always did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub service: String,
     /// The session's web URL (an observed fact).
     #[serde(default)]
     pub url: String,
@@ -451,7 +477,7 @@ pub struct InvalidRecord {
 
 impl CloudSessionRecord {
     /// The launch facts as `(name, value)`, in [`LAUNCH_FACTS`] order.
-    fn launch_facts(&self) -> [(&'static str, &str); 6] {
+    fn launch_facts(&self) -> [(&'static str, &str); 7] {
         [
             ("account", &self.account),
             ("batch_id", &self.batch_id),
@@ -459,6 +485,7 @@ impl CloudSessionRecord {
             ("launch_host", &self.launch_host),
             ("repo", &self.repo),
             ("revision", &self.revision),
+            ("service", &self.service),
         ]
     }
 
@@ -479,18 +506,45 @@ impl CloudSessionRecord {
             .then_with(|| self.url.cmp(&other.url))
     }
 
-    /// Check that the record may be stored: a valid session id, every text
+    /// The service the record runs on: `service`, or
+    /// [`DEFAULT_CLOUD_SERVICE`] when it names none.
+    pub fn service_or_default(&self) -> &str {
+        if self.service.is_empty() {
+            DEFAULT_CLOUD_SERVICE
+        } else {
+            &self.service
+        }
+    }
+
+    /// Check that the record may be stored: a known service, a valid session
+    /// id for it, every text
     /// field one line within its bound, no secret-looking free text, sorted
     /// unique branches, and non-negative times and sequence. The error names
     /// the field, never its value.
     pub fn validate(&self) -> Result<(), InvalidRecord> {
-        let session_id = if is_session_id(&self.session_id) {
+        if !self.service.is_empty() && !CLOUD_SERVICES.contains(&self.service.as_str()) {
+            return Err(InvalidRecord {
+                session_id: "(invalid)".to_string(),
+                field: "service",
+                reason: format!("is not one of {}", CLOUD_SERVICES.join(", ")),
+            });
+        }
+        let id_ok = if self.service_or_default() == DEFAULT_CLOUD_SERVICE {
+            is_session_id(&self.session_id)
+        } else {
+            is_service_session_id(&self.session_id)
+        };
+        let session_id = if id_ok {
             self.session_id.clone()
         } else {
             return Err(InvalidRecord {
                 session_id: "(invalid)".to_string(),
                 field: "session_id",
-                reason: "is not a cloud session id (`session_…` or `cse_…`)".to_string(),
+                reason: if self.service_or_default() == DEFAULT_CLOUD_SERVICE {
+                    "is not a cloud session id (`session_…` or `cse_…`)".to_string()
+                } else {
+                    "is not a session id (5 to 128 letters, digits, `-`, `_`, `.`, `:`)".to_string()
+                },
             });
         };
         let refuse = |field: &'static str, reason: String| InvalidRecord {
@@ -670,14 +724,7 @@ pub fn merge_cloud_session(
             field: "session_id",
         });
     }
-    let mut launch = [
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-        String::new(),
-    ];
+    let mut launch: [String; 7] = Default::default();
     for (slot, ((field, left), (_, right))) in
         launch.iter_mut().zip(a.launch_facts().into_iter().zip(b.launch_facts()))
     {
@@ -701,9 +748,18 @@ pub fn merge_cloud_session(
     let mut branches: Vec<String> = a.branches.iter().chain(&b.branches).cloned().collect();
     branches.sort();
     branches.dedup();
-    let [account, batch_id, task_key, launch_host, repo, revision] = launch;
+    let [
+        account,
+        batch_id,
+        task_key,
+        launch_host,
+        repo,
+        revision,
+        service,
+    ] = launch;
     Ok(CloudSessionRecord {
         session_id: a.session_id.clone(),
+        service,
         url: observed.url.clone(),
         account,
         repo,
@@ -759,6 +815,10 @@ pub struct CloudSessionFilter {
     /// Only sessions in this state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<CloudSessionState>,
+    /// Only sessions on this service (`claude` also matches a record that
+    /// names none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 impl CloudSessionFilter {
@@ -767,6 +827,10 @@ impl CloudSessionFilter {
         self.account.as_ref().is_none_or(|account| *account == record.account)
             && self.batch_id.as_ref().is_none_or(|batch| *batch == record.batch_id)
             && self.state.is_none_or(|state| state == record.state)
+            && self
+                .service
+                .as_ref()
+                .is_none_or(|service| service == record.service_or_default())
     }
 }
 
@@ -859,6 +923,51 @@ mod tests {
     }
 
     #[test]
+    fn cloud_session_service_is_validated_and_filtered_with_claude_as_default() {
+        // A record that names no service is Claude Code's: its id keeps the
+        // `session_`/`cse_` form, and a `claude` filter matches it.
+        let legacy = base();
+        assert_eq!(legacy.service_or_default(), "claude");
+        legacy.validate().unwrap();
+        let claude = CloudSessionFilter {
+            service: Some("claude".to_string()),
+            ..CloudSessionFilter::default()
+        };
+        assert!(claude.matches(&legacy));
+
+        // Another service's id has its own form.
+        let mut cursor = base();
+        cursor.service = "cursor".to_string();
+        cursor.session_id = "bc-caeb5905-553e-4dbd".to_string();
+        cursor.validate().unwrap();
+        assert!(!claude.matches(&cursor));
+        assert!(
+            CloudSessionFilter {
+                service: Some("cursor".to_string()),
+                ..CloudSessionFilter::default()
+            }
+            .matches(&cursor)
+        );
+        cursor.session_id = "bad id/with slash".to_string();
+        assert_eq!(cursor.validate().unwrap_err().field, "session_id");
+
+        // A Claude record keeps its strict id form.
+        let mut wrong = base();
+        wrong.session_id = "bc-caeb5905-553e-4dbd".to_string();
+        assert_eq!(wrong.validate().unwrap_err().field, "session_id");
+
+        // An unknown service is refused, naming the field.
+        let mut jules = base();
+        jules.service = "jules".to_string();
+        assert_eq!(jules.validate().unwrap_err().field, "service");
+
+        // `service` is left out of the JSON when empty, so a Claude record
+        // reads as it always did.
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("\"service\""));
+        assert!(serde_json::to_string(&cursor).unwrap().contains("\"service\":\"cursor\""));
+    }
+
+    #[test]
     fn cloud_session_two_values_of_a_launch_fact_conflict() {
         let mut log = TestLog::new("launch-fact-conflict");
         for field in LAUNCH_FACTS {
@@ -871,6 +980,7 @@ mod tests {
                     "launch_host" => &mut record.launch_host,
                     "repo" => &mut record.repo,
                     "revision" => &mut record.revision,
+                    "service" => &mut record.service,
                     _ => unreachable!(),
                 };
                 *slot = value.to_string();

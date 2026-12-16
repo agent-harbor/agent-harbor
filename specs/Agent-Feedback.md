@@ -1,7 +1,7 @@
 ---
 title: Agent Feedback Subsystem
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-12-16
 ---
 
 <!-- cspell:ignore prenents implemneted configurators -->
@@ -38,6 +38,11 @@ covers four orthogonal concerns:
 > bindings within those SDKs — they are part of the SDK delivery, not a
 > thing called "the SDK" on their own.
 
+How an agent writes a question that saves the operator's time (the story,
+the evidence, rich media, the lightest form, asking asynchronously) is the
+guide [ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md);
+this spec defines what it relies on.
+
 The REST endpoints that back this design live in
 [REST-Service/API.md §Feedback](REST-Service/API.md#feedback). The execution
 narrative — where in the long-horizon loop feedback fits — lives in
@@ -63,6 +68,73 @@ durable record — the agent's audit trail must remember what the user was
 shown and what they decided. The feedback subsystem exists to support
 all of that with one shape, so the TaskOrchestrationSDK is small, the WebUI has one
 renderer, and the server has one set of endpoints.
+
+## Authoritative requirements
+
+Stated by the operator on 2026-12-16, relayed by agy-cloud-mgr (operator-requests
+ledger R78 and R79). Namespace `AFB`. Only the operator changes these; the design
+below serves them.
+
+### AFB-AREQ1: A request carries the files it mentions, shown in a sidebar
+
+Every file a feedback request's content mentions is packaged with the request as a
+snapshot, and every surface that shows the request lists those files in a sidebar
+beside the form and opens one when its mention is clicked. Operator, verbatim: "Is it
+possible to create some kind of automation that will package all mentioned files in
+the HTML document with the submitted question, so we can implement some kind of
+sidebar where I will be able to display the mentioned files?" _Why:_ a decision page
+cites code, specs and diffs, and the person deciding must read them without leaving
+the page or finding the files by hand. _Observed:_ a request whose page cites five
+files lists five snapshots in the sidebar, and clicking each mention opens its file at
+the cited lines.
+
+### AFB-AREQ2: Mentions are found by the workspace's file-name recognizer, in plain text too
+
+A mention is any path-shaped token in the page's visible text, plain or quoted prose
+as well as code, recognized by the same whole-workspace file index that makes paths
+clickable in session output ([Clickable-Identifiers.md](Clickable-Identifiers.md)
+CLK-AREQ1, CLK-AREQ5, CLK-AREQ9). Text that names no file of the workspace is not a
+mention. Operator, verbatim: "I think files are quite often just mentioned as plain
+text or quoted. We need some kind of generic file name recognizer to find them. agent
+harbor itself has a similar spec. It looks for filenames within the whole workspace".
+_Why:_ agents cite files the way they write, and one recognizer keeps the feedback
+form and the session viewers from disagreeing about what a path is. _Observed:_ a page
+citing `link_resolver.rs`, `"specs/Agent-Feedback.md"` and `ask/tui.nim:10-20` in
+prose packages all three; English prose and names of missing files package nothing.
+
+### AFB-AREQ3: Requests work across hosts
+
+A request asked from any host of a deployment, whatever executor or machine the
+asking session runs on, reaches the surfaces that serve it with all its content and
+referenced files, and its answer, comments and revisions come back to that session.
+Operator, verbatim: "Please note that the solution we are developing here must work
+across the fleet". _Why:_ the person answering works in one place while the askers
+run everywhere. _Observed:_ a request asked from a remote executor shows its
+snapshots in the WebUI, and its answer reaches the session there.
+
+### AFB-AREQ4: A comment reaches the asker without answering the request
+
+The comment field of every feedback surface can send a message to the session that
+asked, without answering: the request stays pending, and the comment is delivered to
+that session in real time on its notification channel
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7). Operator,
+verbatim: "The 'Comment' strip at the bottom of each question should allow me to send
+a message to the agent that posted the question without answering it." _Why:_ a
+question that lacks something is cheaper to fix by asking the agent than by answering
+it badly. _Observed:_ a comment on a pending request shows on the session's
+`ah agent notifications` within seconds, and the request is still pending.
+
+### AFB-AREQ5: The asker revises a pending request in place, and every surface reloads it
+
+The session that asked can replace a pending request's question, options, content
+and referenced files in place; each replacement is a new revision of the same
+request, and every surface showing it reloads to the new revision at once, keeping
+what the person had typed in fields the revision did not change. Operator, verbatim:
+"The agent should be able to edit in place the question which should result in
+automatic reloading in the UIs". _Why:_ a clarified question keeps its place, its
+comment thread and the person's draft, instead of arriving as a second request.
+_Observed:_ revising an open request reloads it in the WebUI and the terminal client
+within a second, with revision 2 shown and the draft in an unchanged field kept.
 
 ## Feedback types
 
@@ -676,6 +748,119 @@ user's surface without the agent knowing where it runs
 The TaskOrchestrationSDK (and AgentHarborSDK) hides the distinction — callers always pass a local
 path or an inline string; the SDK uploads if needed.
 
+## Referenced files
+
+_Serves: AFB-AREQ1, AFB-AREQ2, AFB-AREQ3._ ☐ Proposed, not built.
+
+A request's content directory holds a snapshot of every file its page mentions, and
+the request lists them, so a surface can show them in a sidebar beside the form:
+
+```
+.ah/feedback/{taskId}/{feedbackId}/
+├── index.html              # mentions rewritten as links into files/
+├── files/                  # one snapshot per referenced file or diff
+│   ├── ah-recorder--src--link_resolver.rs
+│   ├── 3f2a9c1e04b7--specs--Agent-Feedback.md
+│   └── diff-3f2a9c1e04b7.diff
+└── …
+```
+
+**The list.** A request carries `referencedFiles` (on the wire, §1 of the wire
+contract), and the content directory's manifest `request.json` carries the same list
+as `referenced_files`, so a client that reads the directory alone (a terminal client,
+the fleet's file-based question tooling) needs no server call. Each entry:
+
+| Field       | Meaning                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `id`        | the entry's id within the request (`f1`, `f2`, …)                                                                |
+| `label`     | the name to show: the workspace-relative path, or the path as cited                                              |
+| `origin`    | where the snapshot was taken: `<host>:<path>`, `<host>:<repo>@<rev>:<path>`, or `<host>:<repo>@<rev>` for a diff |
+| `rev`       | the revision, for a file read at a commit or a diff (optional)                                                   |
+| `lines`     | `[start, end]`, the cited lines (optional; one line is `[n, n]`)                                                 |
+| `kind`      | `file` or `diff`                                                                                                 |
+| `src`       | the snapshot, `files/<slug>`, relative to the content directory                                                  |
+| `size`      | the size of the original in bytes                                                                                |
+| `truncated` | `true` when the snapshot holds only the first part of a larger file (optional)                                   |
+
+A file cited several times is snapshotted once; each distinct line range is its own
+entry pointing at the same `src`. A snapshot is the file as it was when the request
+was created (or revised), not a live link: the person decides on what the agent saw.
+
+**Recognizing mentions.** The executor that creates the request recognizes mentions
+with the file-index source of the identifier registry
+([Clickable-Identifiers.md § Registry sources](Clickable-Identifiers.md#registry-sources);
+`WorkspaceIndex`, `scan_path_tokens` and `resolve_token` in
+`crates/ah-recorder/src/link_resolver.rs`): the index of the whole workspace,
+`basename -> [workspace-relative paths]`, honoring the VCS and Agent Harbor ignore rules
+(`.git`, `target`, `node_modules`, build caches, dotfiles), already built per
+`(session, snapshot)` for the session viewers. It does not build a second index.
+
+- **Where it looks.** Every visible text node of the page: prose, quoted strings
+  (single, double, backtick), parenthesized paths and `code`/`pre`. It skips text that
+  is already a link (`a`), the document head, `style`, `script` and form controls
+  (`textarea`, `select`/`option`, `button`), and attributes.
+- **What is a token.** Whitespace-separated words (and quoted spans that hold a space)
+  with surrounding quotes, brackets and sentence punctuation trimmed, and a location
+  suffix split off: `:line`, `:line:col`, `:start-end`, `(line)`, `#Lline`,
+  `#Lstart-Lend`. URL schemes, flags (`--foo`) and words with neither a `/` nor an
+  extension holding a letter are never looked up, as in session output.
+- **Resolution.** Filename-first lookup of the token's basename, then the prefix
+  filter (a candidate must end with the cited `…/dir/name`), ranked cwd-first, then
+  paths the session modified, then shortest path, then lexicographic. A full citation
+  (absolute, `./`, `../`, `~/`, or a workspace-relative path under an ignored
+  directory) is checked with one `stat`. Zero candidates leave the text inert; several
+  package the first-ranked and the create call reports the token as ambiguous with the
+  number of candidates.
+- **Other spellings.** `file://<path>`; a path on another host,
+  `sshfs://<host>/<path>[:line]` and `<host>:<path>`, read through that host's
+  executor; `<repo>@<rev>:<path>`, read with `git show <rev>:<path>`, and a bare
+  `<repo>@<rev>` followed in the same block by a path, which reads that path at the
+  revision. A repository is a workspace root or a repository directly inside one.
+- **Explicit attachments.** The create call (and the SDK wrappers) take
+  `attachFiles` (paths, each with an optional range) and `attachDiffs` (revisions,
+  `git show <rev>`), packaged whether or not the page mentions them. An explicit
+  attachment that cannot be packaged fails the create call; a mention that cannot is
+  reported and left inert.
+
+**Safety.** Packaging never reads a file the denylist matches, and checks it before
+any byte is read, on whichever host the file lives:
+
+- names `.env*`, `*.age`, `*secret*`, `*token*`, `*key*`, `*.pem`, `*.p12`,
+  `*credentials*`; directories `*secret*`, `*credentials*`, `.ssh`; anything under the
+  user's `~/.ssh/` or `~/.config/`;
+- a diff omits the denylisted paths it touches (each reported), rather than carrying
+  their changes;
+- a file with a NUL byte in its first 8 KiB is binary and skipped;
+- a snapshot is capped at 512 KiB (the rest cut at a line boundary, `truncated: true`)
+  and a request's snapshots at 5 MiB, inside the content caps of
+  [Security and abuse](#security-and-abuse); a file past the total cap is skipped.
+
+The create call returns what it packaged and, for every mention it did not package,
+why (`blocked`, `binary`, `cap`, `not found`, `ambiguous`), so the agent can fix the
+page before the person sees it.
+
+**Links in the page.** Each packaged mention is wrapped in place as
+`<a class="ah-file-ref" href="files/<slug>">…</a>`, with `#L<start>-L<end>` (or
+`#L<n>`) when lines were cited. The link is inside the portable subset (an `a` with
+`class` and an `href` into the content directory), so rewriting never makes a portable
+form non-portable. A surface opens an `ah-file-ref` link in its sidebar, scrolled to
+and highlighting the cited lines, instead of navigating the form away; the sidebar also
+lists the entries no mention links to (explicit attachments, diffs).
+
+**Across hosts.** When the asking session runs on another executor, the executor
+packages the files where they are, before the content is uploaded
+([Two ways to populate the directory](#two-ways-to-populate-the-directory)), so the
+server never reaches into the executor's workspace for them. The upload publishes
+the request only when the whole directory, `files/` included, is in place: a surface
+never shows a request whose snapshots are partly missing.
+
+_Observed by:_ a request created from a page citing a bare file name, a quoted path, a
+partial suffix with a range, a path on another host and a commit lists each in
+`referencedFiles` with its snapshot; English prose, flags, URLs and missing names
+package nothing; a denylisted file, a binary file and a file over the cap are blocked,
+skipped and truncated as above; the rewritten page validates as portable; clicking a
+mention in the WebUI opens the sidebar at the cited lines.
+
 ## Iframe rendering and the `postMessage` protocol
 
 The WebUI renders every feedback content directory inside a **sandboxed
@@ -887,7 +1072,9 @@ form's own:
     `figcaption`.
   - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
   - Media: `img`, whose source is a file of the content directory or a
-    `data:` URL; `a`, which opens outside the form.
+    `data:` URL; `a`, which opens outside the form, except `a` with class
+    `ah-file-ref` and an `href` into `files/`, which opens the referenced file in
+    the client's sidebar ([Referenced files](#referenced-files)).
   - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
     `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
     `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
@@ -949,8 +1136,9 @@ request), it does not author the content itself:
 
 1. It **forks** itself into a sub-agent. The fork inherits the session's
    context, so it knows what is being asked and why.
-2. The fork receives the kit's reference (`feedback-kit.md`) and the
-   templates.
+2. The fork receives the kit's reference (`feedback-kit.md`), the
+   templates and the authoring guide
+   ([ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
 3. The fork writes the content directory, checks it, and creates the request.
    It targets the portable subset
    ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
@@ -1036,6 +1224,74 @@ Error / timeout branches:
   ([Communication-Channels.md §Withdrawal retracts the delivery](Communication-Channels.md#withdrawal-retracts-the-delivery)).
 - The user can dismiss the iframe (`ah.feedback.cancel`) without
   submitting. The request stays `pending` and can be answered later.
+
+## Comments and in-place revisions
+
+_Serves: AFB-AREQ3, AFB-AREQ4, AFB-AREQ5._ ☐ Proposed, not built.
+
+**A comment does not answer.** Every surface that shows a pending request has a
+comment strip below the form. Sending it records a comment on the request and leaves
+the request `pending`; the response, when it comes, is still given with
+`POST /respond`. A comment is
+
+```json
+{ "id": "c-01JF…", "ts": "2026-12-16T12:30:00Z", "author": "user" | "agent",
+  "by": "alice@acme.dev", "surface": "webui" | "tui" | "editor" | "<channel>",
+  "revision": 1, "text": "Which commit is this measured on?" }
+```
+
+kept in order with the request (`GET /api/v1/tasks/{tid}/feedback/{fid}/comments`;
+`POST` the same path with `{text}` adds one) and mirrored into the content
+directory's `comments.jsonl`, one comment per line, for clients that read the
+directory. A comment's `revision` is the revision the person was looking at.
+
+**Delivery.** A person's comment is delivered to the asking session on its
+notification channel as a class 3 event of kind `feedback.commented`
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md)), with the follow-up
+`ah feedback show <id> --comments`. As with `session.messaged`, the event quotes the
+comment (at most 160 characters) only in a frame that names the commenter the hub
+vouches for and marks the text as that person's words, data rather than instructions;
+otherwise it is a pointer alone. A session with no active channel gets the comment on
+its next turn through the durable inbox, as a response would. `ah feedback show <id>`
+prints the thread whenever there is one, and `--comments` asks for it explicitly; the
+JSON form always has `comments`.
+
+**A revision replaces the request in place.** The asking session (its task's
+credentials) can revise a pending request:
+
+```
+PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}
+{ "revision": 1, "question"?: "…", "options"?: [...], "attachments"?: [...],
+  "contentDir"?: "…", "attachFiles"?: [...], "attachDiffs"?: [...], "note"?: "Measured on 3f2a9c1." }
+
+→ 200 { "id": "fb-…", "revision": 2, "updatedAt": "…", "portable": {...}, "referencedFiles": [...] }
+```
+
+- `revision` is the revision the agent revised from; a stale one is `409` with the
+  current revision. A request that is not `pending` (responded, expired, withdrawn) is
+  `409` and stays as it was.
+- The new content is staged beside the old and swapped in by renames, every entry but
+  `comments.jsonl`, with the request record last, so a reader never sees half of a
+  revision. The referenced files are packaged again from the new page, the portable
+  check runs again, and the comment thread is kept. A `note` is appended to the thread
+  as the agent's comment, so the person sees what changed.
+- The revision is recorded in the audit trail (`* Feedback Log`, a `Revision 2` entry)
+  and announced to every surface showing the request as the SSE event
+  `feedback_updated` with the new revision.
+
+**Surfaces reload without losing the draft.** On `feedback_updated` a surface
+reloads the request at the new revision, the iframe or the native form, and restores
+what the person had entered into each field whose `name` and control type the new
+revision still has; a field the revision removed drops its value, and a field whose
+options changed keeps the value only if it is still an option. A response carries the
+revision it was given on, and a response to a stale revision is `409`, so the person
+sees the new revision before an answer to the old one is recorded.
+
+_Observed by:_ a comment on a pending request appears on the session's
+`ah agent notifications` and in `ah feedback show --comments` while the request stays
+pending; a revision bumps `revision`, keeps the thread and appends the note, re-packages
+the referenced files, and reloads the WebUI and the terminal client with the draft of an
+unchanged field kept; revising a responded or withdrawn request is refused with `409`.
 
 ## Speculative exploration
 
@@ -1152,7 +1408,10 @@ Content-Type: application/json
   "timeout"?: "24h" | "30m" | ISO-8601 duration,
   "sessionId": "01HVZ6...",
   "context"?: { /* arbitrary JSON the WebUI can use for grouping */ },
-  "origin"?: { "channel": "launcher" }   // normally omitted: copied from the task
+  "origin"?: { "channel": "launcher" },  // normally omitted: copied from the task
+  "attachFiles"?: [{ "path": "src/foo.rs", "lines"?: [10, 40] }],
+  "attachDiffs"?: ["3f2a9c1"],
+  "autoAttach"?: true                    // false: package only attachFiles / attachDiffs
 }
 
 → 201 Created
@@ -1170,9 +1429,17 @@ Content-Type: application/json
   "expiresAt": "2026-05-13T10:00:00Z",
   "origin": { "channel": "launcher" },        // the channel recorded on the request
   "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
-  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] }
+  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] },
+  "revision": 1,
+  "referencedFiles"?: [{ "id": "f1", "label": "crates/ah-recorder/src/link_resolver.rs", "origin": "host:/…/link_resolver.rs", "kind": "file", "src": "files/ah-recorder--src--link_resolver.rs", "size": 18211 }],
+  "packaging"?: [{ "mention": "config/.env.local", "outcome": "blocked", "reason": ".env*" }]
 }
 ```
+
+☐ `revision`, `referencedFiles` and `packaging` (proposed, not built): the
+request's revision ([Comments and in-place revisions](#comments-and-in-place-revisions)),
+the snapshots the executor packaged, and every mention or attachment it did not
+package with the reason ([Referenced files](#referenced-files)).
 
 ☐ `portable` (proposed, not built) is present when the request has a content
 directory. It reports whether the content conforms to the portable subset
@@ -1457,6 +1724,22 @@ it as a timeline.
 A request's speculative exploration (see "Speculative exploration") is part of
 the database row and is returned with the request, so it outlives the sessions
 it names.
+
+## Asynchronous questions from the LLM proxy
+
+With [`active-proxy.rewrite-sync-questions`](Active-Proxy.md#asynchronous-question-rewrite)
+on (AP-AREQ1), the LLM proxy rewrites an agent's blocking question tool call
+into a shell call of `<target-cmd> --tool <name>`, with the raw JSON arguments
+in `--payload-file <path> --unlink` (a `0600` file the target reads and
+removes) or on stdin (a here-document). `ah feedback create --from-tool` is the
+native target. It reads the payload, maps the tool's question shape
+(`AskUserQuestion` `questions[]` with `options[]`, `request_user_input`,
+`ask_question`) onto a `question` or `options` request of the session it runs
+in (`AH_SESSION_ID`), packages referenced files as any request does
+(AFB-AREQ1, AFB-AREQ2), and prints the request id, its status and the
+`ah feedback show --task <tid> <fid> --with-request` command to stdout. It
+exits 0 once the request is created. The fleet adapter
+`fleet-ask submit-from-tool` has the same argument and output contract.
 
 ## Cross-references
 

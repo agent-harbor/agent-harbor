@@ -52,6 +52,35 @@
   warning in =ah branch list=, and a rule that a branch held by a live session for more
   than a day is re-cut (a fresh snapshot, the old one released) instead of growing.
 
+* Update (2026-12-16): it happened again, and nothing on the host removed it
+
+  =zfs_root/root/home@ah_snapshot_branch-09ecc8d2-3919-442f-ab73-2f6ba7bd93b9=,
+  created 2026-12-13 08:13 UTC, held 410 GB of the 2.58 TB home dataset three
+  days later. Its clone (374 MB) was still mounted under
+  =/tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-09ecc8d2-…= with no
+  process using it. main-manager destroyed both on the operator's decision on
+  2026-12-16.
+
+  - The branch was a fleet fix workspace: dotfiles =bin/fleet-issues= cut it with
+    =ah branch create= from =~/m= (=fleet_ah_cut_script=) for the session
+    =fix-nim-shm-lease-offers-no-way-to-build-aga=, and the agent ran under
+    =ah branch exec=. No Agent Harbor session row names it; the
+    =branch_workspaces= row was last entered at 08:13:29, one second after creation.
+  - Its =resource_intents= row (=15e1fde1-…=) has kind
+    =persistent-workspace-closure=. By design only =ah branch rm= destroys such a
+    closure (=crates/ah-fs-snapshots/src/zfs.rs=,
+    =promote_workspace_intent_to_persistent=: "destroyed by nothing else";
+    =specs/Task-Resource-Management.md=, "Leases alone never destroy a branch"),
+    and =ah branch resources= flags a branch only after 7 idle days
+    (=DEFAULT_ABANDONED_AFTER_DAYS=). The fleet's close step removes it only
+    when the manager passes =--ah-branch= or runs =ah branch rm= separately
+    (dotfiles issue
+    =issues/2026-12-16-fleet-fix-branches-outlive-their-sessions-because-close-removes-the-ah-branch-only-on-request.md=).
+  - After the manual destroy, the daemon's reconciler logged "reaped intent
+    whose durable on-disk data no longer exists" for the branch (2026-12-16
+    20:09:24 UTC) and marked the intent =terminated=; the =branch_workspaces=
+    row still has no =deleted_at=.
+
 * Expected
 
   A branch's disk cost is bounded and visible: =ah branch list= shows the space each

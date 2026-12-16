@@ -1351,6 +1351,7 @@ async fn account_input(
             account: Some(account.to_owned()),
             batch_id: None,
             state: Some(CloudSessionState::WaitingLimit),
+            service: Some(ah_domain_types::cloud_session::DEFAULT_CLOUD_SERVICE.to_owned()),
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1405,6 +1406,7 @@ pub(super) async fn running_sessions(registry: &Registry, account: &str) -> CmdR
                 account: Some(account.to_owned()),
                 batch_id: None,
                 state: Some(state),
+                service: Some(ah_domain_types::cloud_session::DEFAULT_CLOUD_SERVICE.to_owned()),
             })
             .await
             .map_err(|e| e.to_string())?;

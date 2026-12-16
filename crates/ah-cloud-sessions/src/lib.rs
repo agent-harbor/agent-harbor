@@ -1,0 +1,38 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The service-neutral core of Agent Harbor's cloud environments and
+//! sessions (`specs/Cloud-Environments.md`).
+//!
+//! * [`declaration`]: `.agents/cloud-environments.toml`, the workspace's one
+//!   declaration of its environments and CPAF artifact families (CENV-D5);
+//! * [`access`]: the CPAF access fragment, the credential and restore steps
+//!   every service's setup runs;
+//! * [`render`]: the pure function from a declared environment to one
+//!   service's artifacts, and the rendered digest a binding records;
+//! * [`service`]: the five services and their credential tiers;
+//! * [`cloud_service`]: the [`CloudService`] trait every service implements
+//!   (Claude Code's is `ah_claude_cloud::service::ClaudeService`), and
+//!   [`cloud_service::PlannedService`] for a service whose implementation is
+//!   a later milestone;
+//! * [`binding`]: which rendered digest each service environment carries,
+//!   `apply` (written only when the digest changed) and drift;
+//! * [`state`] and [`watch`]: the fixed task states and the watcher's pure
+//!   half, moved here from `ah-claude-cloud` (CENV-M4), which re-exports
+//!   them.
+
+pub mod access;
+pub mod binding;
+pub mod cloud_service;
+pub mod declaration;
+pub mod render;
+pub mod service;
+pub mod state;
+pub mod watch;
+
+pub use access::{AccessError, AccessFragment, resolve_access};
+pub use binding::{ApplyError, ApplyOutcome, BindingStore, Drift};
+pub use cloud_service::{CloudService, ServiceError};
+pub use declaration::{DECLARATION_PATH, Declaration, DeclarationError, DeclaredEnvironment};
+pub use render::{Destination, RenderedArtifact, RenderedEnvironment, render};
+pub use service::{CredentialTier, ServiceId, UnknownService};

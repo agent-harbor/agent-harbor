@@ -237,6 +237,35 @@ export function readVoiceRings(body: unknown): VoiceRing[] {
   });
 }
 
+/**
+ * The answer to turning the inbox voice mode on
+ * (`POST /api/v1/voice/inbox-mode`; specs/Voice-Channel.md § The Inbox Voice
+ * Mode): the call it opened, or why it opened none. Nothing waiting and the
+ * mode already on are answers (`409`), not failures.
+ */
+export type VoiceInboxModeStart =
+  | { on: true; callId: string }
+  | { on: false; reason: 'nothing_waits' }
+  | { on: false; reason: 'already_on'; callId: string };
+
+/** Reads the `201` of turning the inbox voice mode on. */
+export function readVoiceInboxModeStarted(body: unknown): VoiceInboxModeStart | null {
+  if (!isRecord(body) || typeof body['callId'] !== 'string') return null;
+  return { on: true, callId: body['callId'] };
+}
+
+/**
+ * Reads the `409` of turning the inbox voice mode on: the mode is already on
+ * (the body names its call) or nothing waits (it names none).
+ */
+export function readVoiceInboxModeRefusal(body: unknown): VoiceInboxModeStart | null {
+  if (!isRecord(body)) return null;
+  const callId = body['callId'];
+  return typeof callId === 'string'
+    ? { on: false, reason: 'already_on', callId }
+    : { on: false, reason: 'nothing_waits' };
+}
+
 /** Reads a winning response's body. */
 export function readVoiceRingWon(body: unknown): VoiceRingRespondResult | null {
   if (!isRecord(body) || !isOutcome(body['outcome'])) return null;

@@ -17,9 +17,10 @@ manager =sac-mgr= = =m4:claude:a852a4f9=):
 | nixos-ci-bare-003 | SAC-M0 SAC-M4 SAC-M6         | per-agent spec corrections first (no code dependency), then subagents and permissions                                                                                                         |
 | xps-nixos         | SAC-M5 SAC-M12               | hooks and the =ah agent-hook run= shim; waits for SAC-M2                                                                                                                                      |
 | arch              | SAC-M7 SAC-M11 SAC-M8        | session settings, then the real-agent end-to-end matrix (arch has the most agents installed)                                                                                                  |
-| m4                | SAC-M9                       | macOS-only legs (Cursor and Antigravity GUI launchers); launched by the manager when SAC-M8 is completed                                                                                      |
+| m3                | SAC-M9                       | macOS-only legs (Cursor and Antigravity GUI launchers); launched by the manager when SAC-M8 is completed; moved from m4 to m3 on 2026-12-15 because m4 had 20 GB free                         |
 | eli-pc            | SAC-M13                      | Windows leg; the manager starts this driver by hand in eli-pc's psmux session when SAC-M8 and SAC-M12 are completed                                                                           |
 | nixos-ci-bare-001 | SAC-M14                      | world data in ah-lib, model tiers from it; fresh driver (operator, 2026-12-08)                                                                                                                |
+| xps-nixos         | SAC-M16                      | AGENTS.md normalized across launcher agents (SAC-AREQ6)                                                                                                                                       |
 
 Cross-host ordering: before starting a milestone, pull this file and check
 that every milestone in its =:depends_on:= is =completed=. If not, take the
@@ -1394,14 +1395,14 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M9: macOS legs
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M8
 :requires: os.macos
 :END:
 
 *** Deliverables
 - [ ] The Cursor and Antigravity GUI launchers get commands and rules by
-  delivery rule 3 only, verified on m4; anything else they cannot host is
+  delivery rule 3 only, verified on m3; anything else they cannot host is
   reported.
 
 *** Verification
@@ -2176,3 +2177,28 @@ lets =ah muse= start, logged in, on every fleet host.
 - crates/ah-cli/src/agent/start_home_credential_files.rs - Muse's document in the launch home, credential_shapes_compatible, the META_API_KEY mask
 - crates/ah-agents/src/muse.rs - adapter docs and the copy_credentials message
 - crates/ah-cli/tests/sac_m15_muse_credentials.rs - the four milestone tests
+
+** SAC-M16: Every launched agent loads AGENTS.md (SAC-AREQ6)
+:PROPERTIES:
+:status: in_progress
+:depends_on: SAC-M8
+:END:
+
+Operator decision, 2026-12-13 (recorded as SAC-AREQ6 in specs/Shared-Agent-Configuration/README.md): "Agent harbor should aim to normalize the behavior of all third-party agents by configuring them to load AGENTS.md files, and potentially even by implementing some of the other more advanced rules through clever use of our proxy/shims/etc".
+
+*** Deliverables
+- [ ] Measure, per launcher agent and installed version, whether it loads AGENTS.md natively (the workspace's, nested ones, and a user-level one), and under what conditions (e.g. agy 1.5.18 only with `enable-customization-kind-rule`). Record each as a configuration-facet record in the Agent Capability Model (=supported= / =unsupported= / =unverified=, with the measured version).
+- [ ] For every agent that does not load AGENTS.md natively, Agent Harbor delivers it at launch through that agent's own instruction mechanism (for example its instruction file or setting, by the SAC delivery rules: session-private first, never a tracked file), so the agent's first request carries the AGENTS.md text. Report per agent in the launch report how it was delivered.
+- [ ] Antigravity CLI on a Google sign-in: settle the SAC README open design point 1 (Agent Harbor turns `enable-customization-kind-rule` on through its proxy when agy would otherwise not load rules). Write the design as spec text and bring it for approval before implementing it.
+- [ ] "Other more advanced rules through clever use of our proxy/shims": survey which SAC concepts an agent lacks natively that the proxy or a shim could supply (for example path-scoped rules, rule globs, hook events an agent lacks). List each as an open design point in the SAC README with what it would take; implement none of them without the operator's approval.
+
+*** Verification
+- test_name: sac_m16_agents_md_reaches_every_launcher_agent
+  description: in the real-agent matrix (stand-in, dummy keys), a marker in the workspace AGENTS.md appears in the first request of every installed launcher agent, native or delivered
+  status: pending
+- test_name: sac_m16_delivery_never_touches_tracked_files
+  description: delivering AGENTS.md to an agent that lacks native support writes only session-private or excluded untracked files, removed at teardown
+  status: pending
+- test_name: sac_m16_facet_records_agents_md_support
+  description: the configuration facet records AGENTS.md support per agent and version, and the launch report names the delivery used
+  status: pending

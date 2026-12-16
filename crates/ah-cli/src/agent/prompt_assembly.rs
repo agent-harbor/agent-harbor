@@ -504,14 +504,16 @@ async fn try_record_local_snapshot(
     Ok(())
 }
 
-#[cfg(test)]
+// The module's only test needs the Linux daemon support
+// (`RefusingDaemon`), so the module itself is Linux-only: on any other OS its
+// `use super::*` would be unused and fail `clippy -D warnings`.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
     /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
     /// instance lock, the prompt snapshot (best-effort) is not recorded in the
     /// daemon's database, which a direct open would map.
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn under_refuse_the_prompt_snapshot_does_not_open_a_running_daemons_database() {

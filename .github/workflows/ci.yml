@@ -182,6 +182,9 @@ jobs:
       - name: Verify shared CI source and benchmark workflow
         run: just test-devops-modules-ci-contract
 
+      - name: Verify the Electron build workflow contract
+        run: just test-electron-build-contract
+
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 
@@ -320,6 +323,17 @@ jobs:
 
       - name: Verify the distro test runs nightly and on release dry runs only
         run: just test-install-script-distro-schedule-contract
+
+      # specs/Packaging.md, Publishing the install script: bundled without the
+      # runner's python3, and live only after the repositories serve its keys.
+      - name: Verify the install script is published only after its keys
+        run: python3 tests/install_script_publish_order_contract.py
+
+      # .github/sibling-repos must list every sibling-first package the
+      # reprobuild engine on metacraft-github-actions `dev` compiles against.
+      # Reads GitHub at fixed commits; fails, never skips, when it cannot.
+      - name: Verify CI checks out every sibling the reprobuild engine needs
+        run: python3 tests/release_engine_siblings_contract.py
 
       # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
       # the /windows rewrite of the bundle, and the release's signing gate and

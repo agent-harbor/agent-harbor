@@ -870,6 +870,32 @@ struct PlannedFrame {
     /// producer's number for it, under which it is published to the topic.
     event: Option<(u64, SessionEvent)>,
     indexed: Option<session_index::IndexedFrame>,
+    /// What the frame is counted as once written
+    /// (`ah_hub_recording_appended_events_total`): its kind, and its agent
+    /// event's payload bytes.
+    kind: &'static str,
+    payload_bytes: u64,
+}
+
+/// The kind a written record is counted under
+/// (`ah_hub_recording_appended_events_total`): an agent event's session event
+/// kind, `undecoded` when its payload is not a session event, and the record
+/// type otherwise.
+fn appended_record_kind(record: &Record, decoded: Option<&SessionEvent>) -> &'static str {
+    match (record, decoded) {
+        (Record::AgentEvent(_), Some(event)) => {
+            crate::gateway_event_ingest::session_event_kind(event)
+        }
+        (Record::AgentEvent(_), None) => "undecoded",
+        (Record::Data(_), _) => "pty_data",
+        (Record::Resize(_), _) => "pty_resize",
+        (Record::Input(_), _) => "pty_input",
+        (Record::Mark(_), _) => "mark",
+        (Record::Snapshot(_), _) => "snapshot",
+        (Record::SnapshotManifest(_), _) => "snapshot_manifest",
+        (Record::SnapshotBlob(_), _) => "snapshot_blob",
+        (Record::SnapshotIndex(_), _) => "snapshot_index",
+    }
 }
 
 /// Gap 1 — server-side HWM filter.  Drop any record whose
@@ -949,6 +975,11 @@ async fn persist_frames(
             }),
             _ => None,
         };
+        let kind = appended_record_kind(&record, decoded.as_ref());
+        let payload_bytes = match &record {
+            Record::AgentEvent(event) => event.payload.len() as u64,
+            _ => 0,
+        };
         let event = match (&record, decoded) {
             (Record::AgentEvent(agent_event), Some(event)) => {
                 Some((u64::from(agent_event.event_idx), event))
@@ -959,6 +990,8 @@ async fn persist_frames(
             seq: frame_seq,
             event,
             indexed,
+            kind,
+            payload_bytes,
         });
         records.push(record);
     }
@@ -991,7 +1024,15 @@ async fn persist_frames(
         ));
     };
 
+    let metrics = ah_hub_metrics::hub();
     for frame in planned.into_iter().take(written) {
+        metrics.recording_appended_events_total.with(&[frame.kind]).inc();
+        if frame.payload_bytes > 0 {
+            metrics
+                .recording_appended_event_bytes_total
+                .with(&[frame.kind])
+                .add(frame.payload_bytes);
+        }
         if let Some(seq) = frame.seq {
             persisted.max_written_seq = persisted.max_written_seq.max(seq);
         }
