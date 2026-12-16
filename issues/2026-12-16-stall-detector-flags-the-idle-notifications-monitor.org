@@ -1,0 +1,110 @@
+#+TITLE: The stall detector flags a session's idle shell-wrapped notifications channel on 0.6.26; only a name match exempts it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ 43050df963
+  :area: crates/ah-command-trace-proto/src/command_selection.rs, crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs, crates/ah-command-trace-server/src/anti_halting/monitor.rs, crates/ah-hang-diag/src/engine/linux_backend.rs
+  :reported_by: main-manager, via agent-upgrades; =agent-harbor-cli= 0.6.26
+  :END:
+
+* Observed
+
+  With =agent-harbor-cli= 0.6.26, the anti-halting monitor flags a session's
+  own idle =ah agent notifications= channel as "lock contention or
+  deadlock". The warning comes 5 minutes after each (re)start of the
+  channel, then reminders follow at 6, 8, 12 and 20 minutes: about five
+  false warnings per 30 minutes. The process is idle in futex/epoll, with
+  0 CPU and 0 I/O.
+
+* Expected
+
+  [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] lists the
+  notifications channel among Agent Harbor's own internal shells, which are
+  never monitored as commands. An idle channel draws no stall warning,
+  however its shell wraps it.
+
+* Evidence
+
+  Read on origin/agents 43050df963. Nothing was run.
+
+  - *Why it is flagged.* An idle tokio process has threads parked in a
+    futex. L2 classifies "a futex with a stable stack and no CPU" as
+    =DeadlockOrContention= (=engine/linux_backend.rs=, the
+    =StackClassification::DeadlockOrContention= branch), ahead of threads
+    blocked in epoll. =finish_diagnosis= (=monitor.rs=) extends the deadline
+    only for =Verdict::Progressing=, so any other verdict concludes a stall.
+    That includes =WaitingForEvent=, whose =requires_intervention()= is
+    false (=category.rs=). The 5-minute deadline is
+    =[anti_halting.timeouts] base_timeout=. The reminders come from
+    =[anti_halting.process_timeouts]=: 60 s initial, doubling, so they fall
+    at 6, 8, 12 and 20 minutes.
+  - *What exempts the channel today: a name match.*
+    - f4ce2d3d6e releases a command once an =ah= process joins its tree.
+    - 678c622ba6 adds =notifications= and keeps =monitor= as an alias.
+    - 64ea64f8f8 (2026-12-10, "recognise the notification channel from its
+      shell's command string") also exempts a shell whose command string
+      runs =<ah> agent notifications|monitor=, including the =zsh -c= and
+      =eval= wrappers of Claude Code's Monitor tool, whose child is never
+      reported.
+  - *The gap on 0.6.26.* =git merge-base --is-ancestor= against a8db5052db
+    (0.6.26) shows that f4ce2d3d6e and 678c622ba6 are in 0.6.26, and
+    64ea64f8f8 is not. A channel started through a wrapper whose child is
+    not reported (the Monitor tool's form) is therefore still monitored on
+    0.6.26 and concluded stalled at 5 minutes. That matches evidence bundle
+    6141108e, which 64ea64f8f8 cites. The fix reaches hosts with the next
+    release that contains 64ea64f8f8.
+  - Inferred: the reported session used that wrapped form. The report does
+    not give the command string.
+
+* Suggested direction
+
+  - Ship 64ea64f8f8 (the next release). That closes this report.
+  - Follow-up proposal: a declared-wait state should replace the name match,
+    not sit beside it.
+    - The name match covers one command and the shell shapes it parses
+      (=command_selection.rs=). Any other legitimately idle command (a
+      watcher, a server, a =| jq= pipeline the parser does not read) has no
+      way to say it is waiting on purpose.
+    - Proposed shape: a command declares an event wait at start, through a
+      command-trace message or an environment marker read where
+      =agent_internal_shell= reads the command (=command_placement.rs=). The
+      monitor then treats the declaring command's =WaitingForEvent= or epoll
+      verdict like =Progressing=: re-arm, do not conclude.
+    - The declaration would cover a wait the engine can see. A command that
+      declared a wait but is stuck only in a futex still concludes, so a
+      real deadlock inside it is not hidden.
+    - =ah agent notifications= would then declare its wait like any other
+      command, and the name match could go.
+
+* Related
+
+  - [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]] (internal shells, stall conclusion, reminders).
+  - Commits f4ce2d3d6e, 678c622ba6, 64ea64f8f8.
+
+* Proposed red test
+
+  =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs= tests,
+  modelled on =test_an_untraced_shell_running_the_notification_monitor_is_never_monitored=
+  and =test_live_monitor_resolves_each_commands_delivery_and_reminds=
+  (=MockBackend=, =ManualClock=):
+  =an_idle_command_in_a_declared_wait_is_never_concluded_stalled=.
+
+  1. Start two commands with no child reports.
+     - The first runs =ah agent notifications= through a wrapper the name
+       match does not parse (e.g. =ah agent notifications | jq .=) and
+       declares an event wait.
+     - The second is an ordinary command.
+  2. Script both with the engine's =DeadlockOrContention= verdict.
+  3. Advance 30 simulated minutes.
+  4. Assert no conclusion and no reminder for the first, and one conclusion
+     at the deadline plus reminders at 1, 2, 4 and 8 minutes after it for
+     the second (the negative control).
+
+  The test is red on 43050df963, which has no declared wait, so the piped
+  form is concluded at the deadline. Its first-conclusion half alone is
+  also red on 0.6.26 for the Monitor tool's =zsh -c= string. Caveat: the
+  detection deadline reads =Instant::now()= (=monitor.rs=), not the
+  injected clock, so the test needs a short deadline as the existing tests
+  use, or the deadline moved onto the clock.
