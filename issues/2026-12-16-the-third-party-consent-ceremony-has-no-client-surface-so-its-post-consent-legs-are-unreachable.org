@@ -32,8 +32,8 @@
 
 * Expected
 
-  Some surface should perform the ceremony, or the gap should be recorded as
-  deliberate with the surface that will own it named. The server side being
+  The surface the spec names should perform the ceremony (see the correction
+  below: it is the authorization server's own origin). The server side being
   complete and tested while no client drives it is the state most likely to be
   read as "the flow works", because every row of the contract is served and the
   only failure is a 403 that looks like a missing user gesture.
@@ -73,13 +73,32 @@
     measures the surface with a genuine signature and passes, which is why the
     server side is not in question here.
 
+* The owner is already specified — corrected 2026-12-16
+
+  An earlier revision of this issue said naming the owner was an open product
+  decision. *That was wrong*, and the correction matters because it turns this
+  from a question into scoped work.
+  `platform/specs/Third-Party-Web-Integration.md` names the surface twice:
+
+  - its surface table gives **AH consent surface** as
+    `https://agent-harbor.com` — "popup/redirect, **never framed**", with "WebAuthn
+    user verification ... bound to this origin";
+  - its step 2 has Agent Harbor authenticate the user and "show a consent screen
+    naming the site, the requested scopes, the chosen subscription, and any
+    spend/usage limits", and step 3 has the user confirm "with **WebAuthn user
+    verification** on the `agent-harbor.com` origin", served with
+    `Content-Security-Policy: frame-ancestors 'none'` so it can never be framed.
+
+  So the ceremony belongs to the authorization server's own origin, not to the
+  web UI, and this is a GAP against an existing specification rather than an
+  undecided design. What is missing is the client half of a surface the spec
+  already describes in full.
+
 * Not established
 
-  Which surface *should* own the ceremony. A consent screen inside the web UI
-  and a screen served by the authorization server itself are both plausible and
-  have different origin and session consequences, and nothing measured here
-  settles it. Naming the owner is a product decision, not an implementation
-  detail.
-
-  Also not established: whether an enrolment route exists anywhere for the
-  third-party credential directory, as opposed to the login credential store.
+  Whether an enrolment route exists anywhere for the third-party credential
+  directory, as opposed to the login credential store. The spec's step 2 says
+  the user is authenticated by "existing platform login — passkey / OAuth / SSO
+  / 2FA", which suggests the login credential may be reused rather than a
+  separate third-party credential enrolled; nothing measured here settles which,
+  and it decides whether a new enrolment route is needed at all.
