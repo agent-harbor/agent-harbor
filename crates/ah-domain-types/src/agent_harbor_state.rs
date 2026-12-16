@@ -669,7 +669,10 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
 /// ([`crate::workspace::get_worktree_suffix`]); a sandbox started by one
 /// worktree's build must not see another's. Only entries that exist are added
 /// for these subdirectories, so a root's unrelated subdirectories
-/// (`recordings/` itself, log directories) contribute nothing.
+/// (`recordings/` itself, log directories) contribute nothing. The one
+/// exception is `desktop-sessions/` ([`DESKTOP_SESSIONS_DIR_NAME`], SEC-828)
+/// in a worktree directory, which is added whether or not it exists, as the
+/// base roots' entries are.
 ///
 /// SDS9: the set also holds the local stores of the mail and chat clients
 /// ([`crate::client_stores::communication_client_stores`]), which hold the

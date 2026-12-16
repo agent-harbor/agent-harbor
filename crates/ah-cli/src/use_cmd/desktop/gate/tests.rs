@@ -660,7 +660,7 @@ async fn a_body_over_16_mib_is_refused_with_413() {
     )
     .await;
     let target = format!("{}/session/s1/url", small.base());
-    let mut request = small.request("POST", &target, &[("Transfer-Encoding", "chunked")]);
+    let mut request = small.request("POST", &target, &[JSON, ("Transfer-Encoding", "chunked")]);
     request.extend_from_slice(format!("{:x}\r\n", 1025).as_bytes());
     request.extend_from_slice(&[b'x'; 1025]);
     request.extend_from_slice(b"\r\n0\r\n\r\n");
@@ -673,10 +673,10 @@ async fn a_body_over_16_mib_is_refused_with_413() {
     // The controls: a body at the cap, declared and chunked, is forwarded
     // whole.
     let body = vec![b'y'; 1024];
-    let mut declared = small.request("POST", &target, &[("Content-Length", "1024")]);
+    let mut declared = small.request("POST", &target, &[JSON, ("Content-Length", "1024")]);
     declared.extend_from_slice(&body);
     assert_eq!(small.send(&declared).await.status, Some(200));
-    let mut chunked = small.request("POST", &target, &[("Transfer-Encoding", "chunked")]);
+    let mut chunked = small.request("POST", &target, &[JSON, ("Transfer-Encoding", "chunked")]);
     chunked.extend_from_slice(b"200\r\n");
     chunked.extend_from_slice(&body[..512]);
     chunked.extend_from_slice(b"\r\n200\r\n");
@@ -691,6 +691,9 @@ async fn a_body_over_16_mib_is_refused_with_413() {
         assert!(request.header("transfer-encoding").is_empty());
     }
 }
+
+/// The `Content-Type` Agent Harbor's clients send with a body.
+const JSON: (&str, &str) = ("Content-Type", "application/json");
 
 fn session_body(capabilities: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "capabilities": capabilities })).unwrap()
@@ -814,7 +817,11 @@ async fn new_session_capabilities_that_redirect_or_run_commands_are_refused() {
     ));
     for (what, body) in &bodies {
         let length = body.len().to_string();
-        let mut request = h.request("POST", &session, &[("Content-Length", length.as_str())]);
+        let mut request = h.request(
+            "POST",
+            &session,
+            &[JSON, ("Content-Length", length.as_str())],
+        );
         request.extend_from_slice(body);
         let answer = h.send(&request).await;
         assert_refusal(&answer, 400, what);
@@ -826,7 +833,11 @@ async fn new_session_capabilities_that_redirect_or_run_commands_are_refused() {
     ] {
         let body = session_body(serde_json::json!({ "alwaysMatch": { "appium:systemPort": 1 } }));
         let length = body.len().to_string();
-        let mut request = h.request("POST", &target, &[("Content-Length", length.as_str())]);
+        let mut request = h.request(
+            "POST",
+            &target,
+            &[JSON, ("Content-Length", length.as_str())],
+        );
         request.extend_from_slice(&body);
         assert_refusal(&h.send(&request).await, 400, &target);
     }
@@ -851,7 +862,11 @@ async fn new_session_capabilities_that_redirect_or_run_commands_are_refused() {
     for capabilities in controls {
         let body = session_body(capabilities);
         let length = body.len().to_string();
-        let mut request = h.request("POST", &session, &[("Content-Length", length.as_str())]);
+        let mut request = h.request(
+            "POST",
+            &session,
+            &[JSON, ("Content-Length", length.as_str())],
+        );
         request.extend_from_slice(&body);
         let answer = h.send(&request).await;
         assert_eq!(answer.status, Some(200), "control: {answer:?}");
@@ -923,7 +938,7 @@ async fn script_commands_are_refused() {
     ];
     for (method, target, body) in &cases {
         let length = body.len().to_string();
-        let mut request = h.request(method, target, &[("Content-Length", length.as_str())]);
+        let mut request = h.request(method, target, &[JSON, ("Content-Length", length.as_str())]);
         request.extend_from_slice(body);
         assert_refusal(&h.send(&request).await, 400, &format!("{method} {target}"));
     }
@@ -936,7 +951,7 @@ async fn script_commands_are_refused() {
     let mut request = h.request(
         "POST",
         &format!("{b}/session/s1/element"),
-        &[("Content-Length", length.as_str())],
+        &[JSON, ("Content-Length", length.as_str())],
     );
     request.extend_from_slice(find);
     assert_eq!(h.send(&request).await.status, Some(200));
@@ -949,6 +964,158 @@ async fn script_commands_are_refused() {
     assert!(is_script_command("/session/x/appium/execute_driver"));
     assert!(!is_script_command("/session/x/element/executed"));
     assert!(!is_script_command("/execute/sync"));
+}
+
+/// Rule 9: Mac2's screen-recording commands are answered 400 and not
+/// forwarded, whatever their body and however their route is spelled.
+#[tokio::test]
+async fn screen_recording_commands_are_refused() {
+    let h = Harness::new().await;
+    let b = h.base().to_string();
+    let targets = [
+        format!("{b}/session/s1/appium/start_recording_screen"),
+        format!("{b}/session/s1/appium/stop_recording_screen"),
+        format!("{b}/Session/s1/APPIUM/Start_Recording_Screen"),
+        format!("{b}/session/s1/appium/%73top_recording_screen"),
+    ];
+    for target in &targets {
+        let mut request = h.request("POST", target, &[JSON, ("Content-Length", "2")]);
+        request.extend_from_slice(b"{}");
+        assert_refusal(&h.send(&request).await, 400, target);
+    }
+    assert_eq!(h.appium.connections(), 0);
+    assert_eq!(h.gate.refusals(Rule::Scripts), targets.len() as u64);
+
+    // Control: another `appium/` session route is forwarded.
+    let mut request = h.request(
+        "POST",
+        &format!("{b}/session/s1/appium/device/keys"),
+        &[JSON, ("Content-Length", "2")],
+    );
+    request.extend_from_slice(b"{}");
+    assert_eq!(h.send(&request).await.status, Some(200));
+    assert_eq!(h.appium.connections(), 1);
+    assert!(is_recording_command(
+        "/session/x/appium/start_recording_screen"
+    ));
+    assert!(!is_recording_command("/session/x/start_recording_screen"));
+    assert!(!is_recording_command("/appium/start_recording_screen"));
+}
+
+/// Rule 7: a request that declares a body declares it as JSON in UTF-8,
+/// without a content coding, or is answered 415 from its header block; the
+/// gate forwards every body as `application/json; charset=utf-8`.
+#[tokio::test]
+async fn a_body_is_admitted_only_as_json_in_utf_8() {
+    let h = Harness::new().await;
+    let target = format!("{}/session/s1/url", h.base());
+    let length = ("Content-Length", "11");
+    let refused: [(&str, Vec<(&str, &str)>); 11] = [
+        (
+            "charset utf-7",
+            vec![("Content-Type", "application/json; charset=utf-7"), length],
+        ),
+        (
+            "charset utf-16",
+            vec![("Content-Type", "application/json; charset=utf-16"), length],
+        ),
+        (
+            "a form",
+            vec![
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                length,
+            ],
+        ),
+        ("text", vec![("Content-Type", "text/plain"), length]),
+        ("no Content-Type", vec![length]),
+        (
+            "no Content-Type, chunked",
+            vec![("Transfer-Encoding", "chunked")],
+        ),
+        ("gzip", vec![JSON, ("Content-Encoding", "gzip"), length]),
+        (
+            "identity, then gzip",
+            vec![JSON, ("Content-Encoding", "identity, gzip"), length],
+        ),
+        (
+            "another parameter",
+            vec![
+                ("Content-Type", "application/json; charset=utf-8; x=1"),
+                length,
+            ],
+        ),
+        (
+            "an empty parameter",
+            vec![("Content-Type", "application/json;"), length],
+        ),
+        (
+            "two Content-Types",
+            vec![
+                JSON,
+                ("content-type", "application/json; charset=utf-8"),
+                length,
+            ],
+        ),
+    ];
+    // No byte of a body is sent: the answer can only come from the header
+    // block.
+    for (what, extra) in &refused {
+        let answer = h.send(&h.request("POST", &target, extra)).await;
+        assert_refusal(&answer, 415, what);
+    }
+    assert_eq!(h.appium.connections(), 0);
+    assert_eq!(h.gate.refusals(Rule::Body), refused.len() as u64);
+
+    // Controls: JSON in UTF-8 as spelled in several ways, forwarded with the
+    // gate's own Content-Type and no content coding.
+    let body = br#"{"url":"x"}"#;
+    let controls: [Vec<(&str, &str)>; 4] = [
+        vec![JSON, length],
+        vec![("Content-Type", "application/json; charset=UTF-8"), length],
+        vec![
+            ("Content-Type", "Application/JSON ; charset=\"utf-8\""),
+            length,
+        ],
+        vec![JSON, ("Content-Encoding", "identity"), length],
+    ];
+    for extra in &controls {
+        let mut request = h.request("POST", &target, extra);
+        request.extend_from_slice(body);
+        let answer = h.send(&request).await;
+        assert_eq!(answer.status, Some(200), "control {extra:?}: {answer:?}");
+    }
+    // A request without a body is not checked for either header, and
+    // neither is forwarded with it.
+    let answer = h
+        .send(&h.request(
+            "POST",
+            &target,
+            &[
+                ("Content-Type", "text/plain; charset=utf-7"),
+                ("Content-Encoding", "gzip"),
+                ("Content-Length", "0"),
+            ],
+        ))
+        .await;
+    assert_eq!(answer.status, Some(200), "bodiless control: {answer:?}");
+    let received = h.appium.requests();
+    assert_eq!(received.len(), controls.len() + 1);
+    for up in &received[..controls.len()] {
+        assert_eq!(
+            up.header("content-type"),
+            [FORWARDED_CONTENT_TYPE],
+            "{up:?}"
+        );
+        assert!(up.header("content-encoding").is_empty(), "{up:?}");
+        assert_eq!(up.body, body);
+    }
+    let bodiless = &received[controls.len()];
+    assert!(bodiless.header("content-type").is_empty(), "{bodiless:?}");
+    assert!(
+        bodiless.header("content-encoding").is_empty(),
+        "{bodiless:?}"
+    );
+    assert!(bodiless.body.is_empty());
 }
 
 /// An exchange with Appium is bounded in time (504), and is abandoned (503)
@@ -1000,8 +1167,9 @@ async fn a_slow_or_replaced_appium_does_not_hold_a_request() {
     assert_eq!(next.connections(), 1);
 }
 
-/// Forwarding: the token, credentials and forwarding headers stay behind;
-/// `Host`, the base path and `Accept-Encoding` are Appium's; the answer names
+/// Forwarding: the token, credentials, forwarding and method-override
+/// headers stay behind; `Host`, the base path and `Accept-Encoding` are
+/// Appium's, and the body goes as `application/json; charset=utf-8`; the answer names
 /// the gate base path only and carries no CORS or cookie header.
 #[tokio::test]
 async fn a_forwarded_request_is_rewritten_both_ways() {
@@ -1020,6 +1188,9 @@ async fn a_forwarded_request_is_rewritten_both_ways() {
             ("Forwarded", "for=1.2.3.4"),
             ("X-Forwarded-For", "1.2.3.4"),
             ("X-Forwarded-Host", "evil.example"),
+            ("X-HTTP-Method-Override", "DELETE"),
+            ("X-HTTP-Method", "DELETE"),
+            ("X-Method-Override", "DELETE"),
             ("Accept-Encoding", "gzip"),
             ("Connection", "X-Hop"),
             ("X-Hop", "1"),
@@ -1042,7 +1213,10 @@ async fn a_forwarded_request_is_rewritten_both_ways() {
     );
     assert_eq!(up.header("accept-encoding"), ["identity"]);
     assert_eq!(up.header("x-custom"), ["kept"]);
-    assert_eq!(up.header("content-type"), ["application/json"]);
+    assert_eq!(
+        up.header("content-type"),
+        ["application/json; charset=utf-8"]
+    );
     assert_eq!(up.body, body);
     for name in [
         "x-ah-desktop-token",
@@ -1052,6 +1226,9 @@ async fn a_forwarded_request_is_rewritten_both_ways() {
         "forwarded",
         "x-forwarded-for",
         "x-forwarded-host",
+        "x-http-method-override",
+        "x-http-method",
+        "x-method-override",
         "x-hop",
     ] {
         assert!(up.header(name).is_empty(), "{name} was forwarded: {up:?}");

@@ -19,11 +19,12 @@
 //!    connection without an answer.
 //! 2. **Host**, 3. **browser request headers**, 4. **method and upgrade**,
 //!    5. **client token** (compared in constant time), 6. **path**, and the
-//!    declared length of 7. **the body** are checked on that header block
-//!    alone. A refused request is answered by the gate with a short plain-text
-//!    body and `Connection: close`; nothing is forwarded, and the body is
-//!    never parsed: the gate discards at most [`DRAIN_BYTES`] of it for at
-//!    most [`DRAIN_TIME`], so the client can read the answer, and closes.
+//!    declared length and encoding of 7. **the body** are checked on that
+//!    header block alone. A refused request is answered by the gate with a
+//!    short plain-text body and `Connection: close`; nothing is forwarded,
+//!    and the body is never parsed: the gate discards at most [`DRAIN_BYTES`]
+//!    of it for at most [`DRAIN_TIME`], so the client can read the answer,
+//!    and closes.
 //! 7. A body is read only for an admitted request, up to [`MAX_BODY_BYTES`].
 //! 8. A new-session request whose capabilities would point the driver at
 //!    another server or port, or make it run or launch anything other than
@@ -33,13 +34,17 @@
 //!    answered 400 and not forwarded.
 //! 9. A script command (`.../execute/sync`, `.../execute/async`, the legacy
 //!    `execute` routes, `appium/execute_driver`) is answered 400 unless its
-//!    script is in [`ALLOWED_SCRIPTS`], which is empty.
+//!    script is in [`ALLOWED_SCRIPTS`], which is empty. A screen-recording
+//!    command ([`REFUSED_RECORDING_COMMANDS`]) is answered 400.
 //!
 //! An admitted request is forwarded to Appium with the gate base path
 //! replaced by Appium's own (upstream) base path, `Host` set to Appium's
-//! address, and the token, credentials, forwarding and hop-by-hop headers
-//! removed. In the answer every occurrence of the upstream base path is
-//! replaced by the gate base path, and CORS and cookie headers are removed.
+//! address, and the token, credentials, forwarding, method-override and
+//! hop-by-hop headers removed. A body is forwarded as
+//! `application/json; charset=utf-8` ([`FORWARDED_CONTENT_TYPE`]), the only
+//! encoding rule 7 admits. In the answer every occurrence of the upstream
+//! base path is replaced by the gate base path, and CORS and cookie headers
+//! are removed.
 //! Each connection carries one request. At most [`MAX_CONNECTIONS`]
 //! connections are served at a time, and the last of them serves only the
 //! control route. An exchange with Appium is bounded by
@@ -52,7 +57,6 @@
 //! The gate is a library here; starting it with a session is the lifecycle
 //! host's job.
 
-use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
@@ -155,9 +159,19 @@ pub const AUTOMATION_NAME: &str = "Mac2";
 const MAX_CAPABILITY_DEPTH: usize = 32;
 
 /// Scripts a script command may run. None: Agent Harbor's clients send no
-/// script command, and `mobile:` scripts reach what the refused
+/// script command, and `mobile:` and `macos:` scripts reach what the refused
 /// capabilities do (launching applications, with arguments and environment).
 pub const ALLOWED_SCRIPTS: &[&str] = &[];
+
+/// Mac2's screen-recording commands (`<session>/appium/<command>`), refused
+/// under rule 9 whatever their body (SEC-828): they make the driver run a
+/// recorder process.
+pub const REFUSED_RECORDING_COMMANDS: &[&str] =
+    &["start_recording_screen", "stop_recording_screen"];
+
+/// The `Content-Type` of every body the gate forwards: the gate is the
+/// authority on the body's encoding, and rule 7 admits no other (SEC-828).
+pub const FORWARDED_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
 /// The capability bounded rather than refused, in milliseconds.
 pub const SERVER_STARTUP_TIMEOUT_CAPABILITY: &str = "serverStartupTimeout";
@@ -554,7 +568,13 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<Shared>, control_o
     let service = hyper::service::service_fn(move |request: Request<Incoming>| {
         let shared = Arc::clone(&shared);
         let admitted = Arc::clone(&admitted);
-        async move { Ok::<_, Infallible>(serve_admitted(request, &admitted, &shared).await) }
+        // `None` closes the connection without an answer: hyper writes
+        // nothing for a request whose service fails.
+        async move {
+            serve_admitted(request, &admitted, &shared)
+                .await
+                .ok_or_else(|| io::Error::other("closed without an answer"))
+        }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .keep_alive(false)
@@ -629,6 +649,41 @@ fn declared_length(value: &[u8]) -> Option<u64> {
     std::str::from_utf8(value).ok()?.parse().ok()
 }
 
+/// Rule 7: the declared encoding of a body is JSON in UTF-8, the encoding the
+/// gate parses (rule 8) and forwards ([`FORWARDED_CONTENT_TYPE`]): exactly one
+/// `Content-Type` that [`is_json_utf8`] admits, and no `Content-Encoding`
+/// other than `identity`.
+fn body_encoding_ok(headers: &[httparse::Header<'_>]) -> bool {
+    let identity = values(headers, "content-encoding")
+        .iter()
+        .all(|value| value.trim_ascii().eq_ignore_ascii_case(b"identity"));
+    let types = values(headers, "content-type");
+    identity && types.len() == 1 && is_json_utf8(types[0])
+}
+
+/// `application/json` (media type compared ASCII case-insensitively), with
+/// no parameter or only `charset=utf-8` (the value compared ASCII
+/// case-insensitively, optionally quoted), whitespace allowed around `;`.
+fn is_json_utf8(value: &[u8]) -> bool {
+    let Ok(value) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let mut parts = value.split(';').map(str::trim);
+    let media_ok = parts.next().is_some_and(|media| media.eq_ignore_ascii_case("application/json"));
+    let charset_ok = match (parts.next(), parts.next()) {
+        (None, _) => true,
+        (Some(parameter), None) => parameter.split_once('=').is_some_and(|(name, charset)| {
+            let charset = charset
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.strip_suffix('"'))
+                .unwrap_or(charset);
+            name.eq_ignore_ascii_case("charset") && charset.eq_ignore_ascii_case("utf-8")
+        }),
+        _ => false,
+    };
+    media_ok && charset_ok
+}
+
 /// Rules 1–7 on the header block, in the specification's order.
 fn check_head(
     method: &str,
@@ -697,6 +752,16 @@ fn check_head(
         .is_some_and(|length| length > max_body as u64);
     if too_long {
         return Verdict::Refuse(Rule::Body, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    // 7. A request that declares a body (a nonzero length, or chunked)
+    // declares it as JSON in UTF-8, without a content coding.
+    let declares_body = chunked_only
+        || lengths
+            .first()
+            .and_then(|value| declared_length(value))
+            .is_some_and(|length| length > 0);
+    if declares_body && !body_encoding_ok(headers) {
+        return Verdict::Refuse(Rule::Body, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     Verdict::Admit(Admitted {
@@ -841,6 +906,20 @@ fn is_script_command(rest: &str) -> bool {
     }
 }
 
+/// Whether `rest` names a screen-recording command
+/// ([`REFUSED_RECORDING_COMMANDS`] after `appium`), matched as
+/// [`is_script_command`] matches.
+fn is_recording_command(rest: &str) -> bool {
+    let decoded = urlencoding::decode_binary(rest.as_bytes()).to_ascii_lowercase();
+    let segments: Vec<&[u8]> = decoded.split(|byte| *byte == b'/').skip(1).collect();
+    match segments.as_slice() {
+        [session, _id, appium, command, ..] if *session == b"session" && *appium == b"appium" => {
+            REFUSED_RECORDING_COMMANDS.iter().any(|refused| refused.as_bytes() == *command)
+        }
+        _ => false,
+    }
+}
+
 /// Rule 9: whether a script command's body names an allowed script.
 fn script_allowed(method: &str, body: &[u8]) -> bool {
     let Ok(serde_json::Value::Object(request)) = serde_json::from_slice::<serde_json::Value>(body)
@@ -854,16 +933,21 @@ fn script_allowed(method: &str, body: &[u8]) -> bool {
             .is_some_and(|script| ALLOWED_SCRIPTS.contains(&script))
 }
 
-/// Request headers never forwarded to Appium (`Host` and `Content-Length`
-/// are set by the gate).
+/// Request headers never forwarded to Appium (`Host`, `Content-Length` and
+/// `Content-Type` are set by the gate).
 const STRIPPED_REQUEST_HEADERS: &[&str] = &[
     TOKEN_HEADER,
     "cookie",
     "authorization",
     "proxy-authorization",
     "forwarded",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
     "host",
     "content-length",
+    "content-type",
+    "content-encoding",
     "transfer-encoding",
     "connection",
     "keep-alive",
@@ -966,17 +1050,29 @@ fn plain(status: StatusCode) -> Response<Full<Bytes>> {
     response
 }
 
+/// The answer to an admitted request; `None` closes the connection without
+/// one.
 async fn serve_admitted(
     request: Request<Incoming>,
     admitted: &Admitted,
     shared: &Shared,
-) -> Response<Full<Bytes>> {
-    // The request hyper parsed is the one the header block admitted.
+) -> Option<Response<Full<Bytes>>> {
+    // hyper parses the header block the gate admitted, so the two agree on
+    // the request. Should they differ, the connection is closed without an
+    // answer, as rule 1 closes it.
     if request.method().as_str() != admitted.method || request.uri().to_string() != admitted.target
     {
         shared.count(Rule::Framing);
-        return plain(StatusCode::BAD_REQUEST);
+        return None;
     }
+    Some(answer_admitted(request, admitted, shared).await)
+}
+
+async fn answer_admitted(
+    request: Request<Incoming>,
+    admitted: &Admitted,
+    shared: &Shared,
+) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
     let body = match Limited::new(body, shared.limits.max_body_bytes).collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -1000,6 +1096,10 @@ async fn serve_admitted(
             let new_session = is_new_session(&admitted.method, rest);
             if new_session && !capabilities_allowed(&body) {
                 shared.count(Rule::Capabilities);
+                return plain(StatusCode::BAD_REQUEST);
+            }
+            if is_recording_command(rest) {
+                shared.count(Rule::Scripts);
                 return plain(StatusCode::BAD_REQUEST);
             }
             if is_script_command(rest) && !script_allowed(&admitted.method, &body) {
@@ -1052,6 +1152,11 @@ async fn forward(
         if !strip_request_header(name.as_str(), &hop) {
             builder = builder.header(name, value);
         }
+    }
+    // The body as rule 7 admitted it: JSON in UTF-8, without a content
+    // coding, whatever the client's own header spelled.
+    if !body.is_empty() {
+        builder = builder.header(header::CONTENT_TYPE, FORWARDED_CONTENT_TYPE);
     }
     let upstream_request = builder
         .header(header::HOST, format!("127.0.0.1:{}", upstream.port))
