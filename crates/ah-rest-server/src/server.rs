@@ -1757,6 +1757,20 @@ impl Server {
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
             )
+            // An Extension's setup plan (VA-I4; Extensions.md § "The setup
+            // plan and its operations").
+            .route(
+                handlers::extension_setup::PLANS_ROUTE,
+                post(handlers::extension_setup::submit_plan),
+            )
+            .route(
+                handlers::extension_setup::APPLY_ROUTE,
+                post(handlers::extension_setup::apply_operation),
+            )
+            .route(
+                handlers::extension_setup::SETUP_ROUTE,
+                get(handlers::extension_setup::get_setup),
+            )
             // Extension management (EX5): info, remove, publish.
             .route(
                 "/extensions/:name",
