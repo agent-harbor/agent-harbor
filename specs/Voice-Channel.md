@@ -1161,6 +1161,8 @@ The commands, in any mode:
   "next, but tell Alice first" goes to the conversation.
 - While a verdict read-back is pending, "next" is asked about: "Confirm, change or discard this
   one first?". "Skip" leaves the item waiting, with no verdict.
+- "Back" to an item whose verdict was already confirmed reopens its discussion. Its verdict is
+  reviewed again when the item ends; the confirmed one stands until a new one is confirmed. _Approved 2026-12-16 by ZK (call-demo q21)._
 
 ### Surface capabilities
 
