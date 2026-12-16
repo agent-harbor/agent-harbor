@@ -15,6 +15,7 @@
 import { VERDICTS, diskNeed, fitAll, memoryNeed } from './fit.mjs';
 import { FRESHNESS, classifyFreshness, regressions } from './freshness.mjs';
 import { figureValues, memoryStatus } from './store.mjs';
+import { RENT_HOURS, RENT_VMS, clampInput } from './pricing.mjs';
 
 /**
  * @typedef {import('./fit.mjs').Tier} Tier
@@ -53,6 +54,8 @@ import { figureValues, memoryStatus } from './store.mjs';
  *   sort: { key: SortKey, dir: 'asc' | 'desc' },
  *   expanded: string | null,
  *   limit: number,
+ *   rentHours: number,
+ *   rentVms: number,
  *   refreshedAt: string | null,
  *   nextRefreshAt: string | null,
  *   message: string | null,
@@ -86,6 +89,10 @@ export const ACTIONS = Object.freeze({
 
 /** The `data-ah-model` of the search box. */
 export const SEARCH_MODEL = 'search';
+
+/** The rental calculator's inputs: hours a day and concurrent VMs (`data-ah-model`). */
+export const RENT_HOURS_MODEL = 'rent-hours';
+export const RENT_VMS_MODEL = 'rent-vms';
 
 /** Each verdict's tone (the web maps it to a token, the TUI to an ANSI colour). */
 export const VERDICT_TONE = Object.freeze({
@@ -171,6 +178,8 @@ export function panelState(init) {
     sort,
     expanded: init.expanded ?? null,
     limit: typeof init.limit === 'number' && init.limit >= PAGE_ROWS ? init.limit : PAGE_ROWS,
+    rentHours: clampInput(init.rentHours, RENT_HOURS),
+    rentVms: clampInput(init.rentVms, RENT_VMS),
     refreshedAt: init.refreshedAt ?? null,
     nextRefreshAt: init.nextRefreshAt ?? null,
     message: init.message ?? null,
@@ -355,6 +364,15 @@ export function reduceEvent(state, event) {
   if (e.type === 'input' && e.name === SEARCH_MODEL) {
     const search = typeof e.value === 'string' ? e.value.slice(0, MAX_SEARCH) : '';
     return search === state.search ? null : { ...state, search };
+  }
+  if (e.type === 'input' && (e.name === RENT_HOURS_MODEL || e.name === RENT_VMS_MODEL)) {
+    // An emptied field is left alone while the viewer types; anything else is
+    // rounded and held to the input's bounds.
+    if (typeof e.value !== 'string' || e.value.trim() === '' || !Number.isFinite(Number(e.value)))
+      return null;
+    const field = e.name === RENT_HOURS_MODEL ? 'rentHours' : 'rentVms';
+    const v = clampInput(e.value, e.name === RENT_HOURS_MODEL ? RENT_HOURS : RENT_VMS);
+    return v === state[field] ? null : { ...state, [field]: v };
   }
   if (e.type !== 'action' || typeof e.name !== 'string') return null;
   const at = e.name.indexOf(':');

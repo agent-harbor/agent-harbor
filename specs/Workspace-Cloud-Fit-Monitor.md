@@ -345,10 +345,13 @@ renderers, state reducer and styles follow the promotion monitor's
   selected tier. The third holds the selected tier's hardware when space
   permits: in a box of 60 columns or more only while two lines stay for the
   repositories, in a narrower one when a line is left after the counts; the
-  note is dropped first, then the line is cut. Then come the most
+  note is dropped first, then the line is cut. The next line sums up the
+  rental cost (see **Rental cost**) on the same terms, keeping three lines
+  for the repositories in a wide box; it drops the plan names when narrow,
+  then is cut. Then come the most
   constrained repositories, one per line (verdict, name, freshness, bundle,
   disk, RAM), and a last line naming how many did not fit. Below 60 columns
-  the frame shows the counts and the hardware only.
+  the frame shows the counts, the hardware and the rental summary only.
 - **Tier hardware.** The operator asked on 2026-12-16: "I'd like the UI to
   print the hardware specs of each platform when I select the tier (e.g. it
   can print it below the tier selection UI". The selected tier's envelope is
@@ -360,10 +363,53 @@ renderers, state reducer and styles follow the promotion monitor's
   web panel prints it, after the tier's name, directly below the tier
   selector and re-renders it with every `tier:<id>` action; each tier tab's
   tooltip carries the same line. It is drawn only with the filters, that is
-  once some repository is listed.
+  once some repository is listed. It heads the **tier box**, which also
+  holds the tier's LLM billing and the rental calculator below.
+- **LLM billing.** The operator asked on 2026-12-16: "Please also calculate
+  how much does it cost to rent a similar server from cloud providers and
+  any any relevant notes regarding whether the LLM provider charges
+  anything for their cloud instances (or any relevant limits). Calculator
+  can be live if easy. Otherwise, you can name the date the calculation
+  took place." A tier's optional `billing` text says what the provider
+  charges for its cloud VM and what limits apply; the tier box prints it
+  under the hardware, and nothing when a tier has none. The default tiers
+  carry the billing and limits of
+  [Cloud-Coding-Agents-Summary.md](3rd-Party-Agents/Cloud-Coding-Agents-Summary.md)
+  as verified on 2026-12-14 (Cursor on 2026-12-15). None of the providers
+  charges a separate VM fee. Codex runs within the plan quota, each task
+  bounded to about 1–30 min and by plan concurrency. Claude Code on the Web
+  runs within the plan quota, with a setup-script cap of about 5 min.
+  Antigravity has a daily remote-agent time cap that resets at midnight PT,
+  and BYOK Gemini keys do not apply to cloud sessions. Cursor bills model
+  tokens, allows about 8 concurrent agents on Pro, keeps pre-warm builds
+  free and purges snapshots after 30 days idle; the same VM runs Grok Build.
+  Copilot bills premium requests per session and consumes GitHub Actions
+  minutes, free on public repositories and metered on private ones.
+- **Rental cost.** The tier box prices a similar server at two providers
+  from a catalogue dated in the panel (`pricing.mjs`, read on 2026-12-16),
+  each in its own currency and excluding VAT: Hetzner Cloud cost-optimized
+  x86 plans in the EU (EUR; CX23, CX33, CX43, CX53; billed hourly up to a
+  monthly cap, until the server is deleted; Volumes at €0.052 per GB-month,
+  a rate Hetzner's pages do not state and secondary sources quote; every
+  plan was listed as unavailable that day) and AWS EC2 on-demand Linux in
+  us-east-1 (USD; t3.large, t3.xlarge; gp3 at $0.08 per GB-month). The
+  server is the cheapest listed one with at least the tier's vCPUs and RAM
+  (the plan's RAM figure against the tier's GiB figure, as each is listed).
+  Storage covers the tier's disk in whole decimal GB: on Hetzner the plan's
+  disk plus a Volume of at least 10 GB, on AWS a gp3 volume of that size.
+  A provider with no large enough plan shows that instead of a price. Two
+  inputs drive a live estimate: hours a day (`data-ah-model="rent-hours"`,
+  1–24, default 8) and concurrent VMs (`rent-vms`, 1–100, default 1). A
+  month is 730 h, and a VM is billed for its hours of use (deleted or
+  stopped when idle): Hetzner up to its monthly cap per server, AWS by the
+  hour; storage counts the whole month. Each provider's row shows the
+  monthly total for all VMs and the cost per hour of use per VM. A value
+  out of range is held to the bounds and rounded; an emptied or
+  non-numeric field is ignored while the viewer types.
 - **Interactions.** `data-ah-action` values are `tier:<id>|all`,
   `verdict:<v>|all`, `fresh:<f>|all`, `sort:<key>` and `expand:<key>`. The
-  input `search` filters rows by a substring of the name. All of them run in
+  input `search` filters rows by a substring of the name; the inputs
+  `rent-hours` and `rent-vms` drive the rental calculator. All of them run in
   the worker, which pushes a new frame (the mini-LiveView loop).
 - **Order.** The default order is by the selected tier's verdict, in the
   order `does-not-fit`, `fits-with-tuning`, `fits`, `incomplete`,
@@ -396,16 +442,16 @@ the promotion monitor (`inboxChanges`). With no `target-tiers`, no
 
 Serves: CFM-AREQ1, CFM-AREQ3.
 
-| Key                    | Type                                                                  | Default         | Meaning                                                                                 |
-| ---------------------- | --------------------------------------------------------------------- | --------------- | --------------------------------------------------------------------------------------- |
-| `repos`                | json, array of `https:` URLs (`format: repository-url`)               | `[]`            | Repositories listed even when unmeasured; the fetcher's interest is registered for them |
-| `tiers`                | json, array of `{ id, name, vcpu, ramGiB, swapGiB?, diskGiB, note? }` | the table above | The envelopes verdicts are computed for                                                 |
-| `target-tiers`         | json, array of tier ids                                               | `[]`            | The tiers that raise `over-target` items, and the first one is selected initially       |
-| `headroom`             | int (percent, 0–50)                                                   | 10              | The margin below which a fit is `fits-with-tuning`                                      |
-| `stale-after`          | duration                                                              | `14d`           | Age that makes a measurement stale                                                      |
-| `stale-after-commits`  | int                                                                   | 50              | Commits behind the branch tip that make a measurement stale                             |
-| `regression-threshold` | int (percent)                                                         | 10              | Growth that counts as a regression                                                      |
-| `refresh-interval`     | duration                                                              | `5m`            | How often the spool and the tips are read (at least 1 m)                                |
+| Key                    | Type                                                                            | Default         | Meaning                                                                                                        |
+| ---------------------- | ------------------------------------------------------------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------- |
+| `repos`                | json, array of `https:` URLs (`format: repository-url`)                         | `[]`            | Repositories listed even when unmeasured; the fetcher's interest is registered for them                        |
+| `tiers`                | json, array of `{ id, name, vcpu, ramGiB, swapGiB?, diskGiB, note?, billing? }` | the table above | The envelopes verdicts are computed for; `billing` (up to 512 characters) is the provider's billing and limits |
+| `target-tiers`         | json, array of tier ids                                                         | `[]`            | The tiers that raise `over-target` items, and the first one is selected initially                              |
+| `headroom`             | int (percent, 0–50)                                                             | 10              | The margin below which a fit is `fits-with-tuning`                                                             |
+| `stale-after`          | duration                                                                        | `14d`           | Age that makes a measurement stale                                                                             |
+| `stale-after-commits`  | int                                                                             | 50              | Commits behind the branch tip that make a measurement stale                                                    |
+| `regression-threshold` | int (percent)                                                                   | 10              | Growth that counts as a regression                                                                             |
+| `refresh-interval`     | duration                                                                        | `5m`            | How often the spool and the tips are read (at least 1 m)                                                       |
 
 Capabilities: `timeseries`, `storage: ["dir"]`, `repositories: ["read"]`.
 The plugin holds no secret and no network grant.
@@ -502,7 +548,8 @@ can read the same records and reuse that rule. The gate's tier table and its
 
 - Plugin: [`js-libs/plugin-host/plugins/cloud-fit-monitor/`](../js-libs/plugin-host/plugins/cloud-fit-monitor/):
   `records.mjs` (the formats), `store.mjs` (series and views),
-  `freshness.mjs`, `fit.mjs` (the verdict rule), `panel-state.mjs`,
+  `freshness.mjs`, `fit.mjs` (the verdict rule), `pricing.mjs` (the rental
+  catalogue and estimate), `panel-state.mjs`,
   `render-web.mjs`, `render-tui.mjs`, `inbox-items.mjs`, `settings.mjs`,
   `spool.mjs` (the spool, shared with the CLI), `index.mjs` (the worker)
   and `cli.mjs` (`ah-cloud-fit`).

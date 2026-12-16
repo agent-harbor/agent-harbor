@@ -8,8 +8,8 @@
  *
  * Wide box (at least {@link WIDE_MIN_COLS} columns): a title line (count,
  * selected tier, last refresh), the verdict counts for the selected tier and
- * how many need a measurement, the selected tier's hardware when space
- * permits, then the most constrained repositories one per line, and a last
+ * how many need a measurement, the selected tier's hardware and what renting
+ * a similar server costs when space permits, then the most constrained repositories one per line, and a last
  * line saying how many did not fit. Narrow box: the title, the counts
  * (wrapped) and the tier's hardware when a line is left. specs/Workspace-Cloud-Fit-Monitor.md § Panel.
  *
@@ -23,6 +23,7 @@
  */
 
 import { formatBytes, tierSpecParts } from './fit.mjs';
+import { PRICED_ON, estimate, money, rentalFor } from './pricing.mjs';
 import {
   FRESH_TONE,
   bundleSize,
@@ -146,6 +147,29 @@ function tierSpecLine(state, cols) {
   return forms.find(s => widthOf(s) <= cols) ?? /** @type {Segment[]} */ (forms[0]);
 }
 
+/**
+ * What renting a similar server costs a month, at the viewer's hours a day
+ * and VMs: with the plans when that fits, else without them, else cut.
+ *
+ * @param {PanelState} state @param {number} cols @returns {Segment[] | null}
+ */
+function rentLine(state, cols) {
+  const tier = selectedTier(state);
+  if (!tier) return null;
+  const rental = rentalFor(tier);
+  const est = estimate(rental, state.rentHours, state.rentVms);
+  const use = `${est.hoursPerDay} h/day × ${est.vms}`;
+  const hz = est.hetzner ? money(est.hetzner.monthly, 'EUR') : '—';
+  const aws = est.aws ? money(est.aws.monthly, 'USD') : '—';
+  const hzPlan = rental.hetzner ? ` ${rental.hetzner.plan.name}` : '';
+  const awsPlan = rental.aws ? ` ${rental.aws.instance.name}` : '';
+  const forms = [
+    `rent ${use}: Hetzner${hzPlan} ${hz}/mo · AWS${awsPlan} ${aws}/mo (${PRICED_ON})`,
+    `rent ${use}: Hetzner ${hz}/mo · AWS ${aws}/mo`,
+  ].map(t => [{ text: t, sgr: '90' }]);
+  return forms.find(f => widthOf(f) <= cols) ?? /** @type {Segment[]} */ (forms[1]);
+}
+
 /** @param {PanelState} state @returns {Segment[][]} */
 function bannerLines(state) {
   if (state.status === 'loading') return [[{ text: state.message ?? 'Reading the measurements…', sgr: TONE_SGR.active }]];
@@ -234,14 +258,18 @@ export function renderTui(state, box = DEFAULT_TUI_BOX) {
   const groups = countGroups(state);
   // The tier's hardware goes below the counts when space permits: in a wide
   // box only while two lines stay for the repositories, in a narrow one when
-  // a line is left after the counts.
+  // a line is left after the counts. The rental summary follows it on the
+  // same terms, keeping three lines for the repositories in a wide box.
   const spec = state.rows.length > 0 ? tierSpecLine(state, cols) : null;
+  const rent = spec ? rentLine(state, cols) : null;
   if (cols < WIDE_MIN_COLS) {
     if (left() > 0) lines.push(...packGroups(groups, cols, Math.max(1, left() - (spec ? 1 : 0))));
     if (spec && left() > 0) lines.push(spec);
+    if (rent && left() > 0) lines.push(rent);
   } else {
     if (left() > 0 && groups.length > 0) lines.push(...packGroups(groups, cols, 1));
     if (spec && left() >= 3) lines.push(spec);
+    if (rent && spec && left() >= 4) lines.push(rent);
     const rows = visibleRows(state);
     if (left() > 0 && rows.length > 0) {
       const fits = rows.length <= left() ? rows.length : left() - 1;

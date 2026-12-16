@@ -22,7 +22,9 @@ export const GIB = 2 ** 30;
  *   swapGiB?: number,
  *   diskGiB: number,
  *   note?: string,
+ *   billing?: string,
  * }} Tier
+ *   `billing`: what the LLM provider charges for its cloud VM, and its limits.
  * @typedef {'does-not-fit' | 'fits-with-tuning' | 'fits' | 'incomplete' | 'unmeasured'} Verdict
  * @typedef {{ value: number }} FigureLike
  * @typedef {Readonly<Record<string, number | undefined>>} Figures
@@ -45,20 +47,82 @@ export const GIB = 2 ** 30;
  * }} FitResult
  */
 
+/** Codex Plus and Codex Pro share their billing. */
+const CODEX_BILLING =
+  'No separate VM fee: tasks draw on the ChatGPT/Codex plan quota. Runtime bounded per task (~1–30 min) and by plan concurrency; credits on eligible plans.';
+
 /**
- * The tiers when the `tiers` option sets none: the hardware table of
- * specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md as of 2026-12-15.
+ * The cloud coding agents' VMs as the 2026-12-15 hardware table measured them,
+ * with each provider's billing and limits as specs/3rd-Party-Agents/
+ * Cloud-Coding-Agents-Summary.md verified them on 2026-12-14 (Cursor
+ * remeasured 2026-12-15).
  *
  * @type {readonly Tier[]}
  */
-export const DEFAULT_TIERS = Object.freeze([
-  { id: 'codex-plus', name: 'Codex Plus', vcpu: 2, ramGiB: 8, swapGiB: 0, diskGiB: 8 },
-  { id: 'copilot-default', name: 'Copilot default (private)', vcpu: 2, ramGiB: 8, swapGiB: 0, diskGiB: 14 },
-  { id: 'antigravity-ultra', name: 'Antigravity Ultra', vcpu: 2, ramGiB: 8, swapGiB: 8, diskGiB: 85, note: 'free root overlay' },
-  { id: 'claude-code-web', name: 'Claude Code Web', vcpu: 4, ramGiB: 16, swapGiB: 0, diskGiB: 30 },
-  { id: 'codex-pro', name: 'Codex Pro/Business/Enterprise', vcpu: 4, ramGiB: 16, swapGiB: 0, diskGiB: 32 },
-  { id: 'cursor-cloud', name: 'Cursor Cloud', vcpu: 4, ramGiB: 15.6, swapGiB: 0, diskGiB: 247, note: 'free at the 2026-12-15 probe' },
-].map(t => Object.freeze(t)));
+export const DEFAULT_TIERS = Object.freeze(
+  [
+    {
+      id: 'codex-plus',
+      name: 'Codex Plus',
+      vcpu: 2,
+      ramGiB: 8,
+      swapGiB: 0,
+      diskGiB: 8,
+      billing: CODEX_BILLING,
+    },
+    {
+      id: 'copilot-default',
+      name: 'Copilot default (private)',
+      vcpu: 2,
+      ramGiB: 8,
+      swapGiB: 0,
+      diskGiB: 14,
+      billing:
+        'Billed per session in GitHub AI Credits / premium requests, and the VM consumes GitHub Actions minutes: free on public repositories, metered on private ones (larger runners multiply). Self-hosted or ARC runners avoid hosted minutes.',
+    },
+    {
+      id: 'antigravity-ultra',
+      name: 'Antigravity Ultra',
+      vcpu: 2,
+      ramGiB: 8,
+      swapGiB: 8,
+      diskGiB: 85,
+      note: 'free root overlay',
+      billing:
+        'No VM fee: the shared 5-hour and weekly plan quota. A separate daily remote-agent environment time cap resets at midnight PT (hours undocumented). BYOK Gemini API keys do not apply to cloud sessions.',
+    },
+    {
+      id: 'claude-code-web',
+      name: 'Claude Code Web',
+      vcpu: 4,
+      ramGiB: 16,
+      swapGiB: 0,
+      diskGiB: 30,
+      billing:
+        'No VM fee: the unified plan quota (parallel cloud runs draw it down faster). Subject to concurrency and a ~5 min setup-script cap.',
+    },
+    {
+      id: 'codex-pro',
+      name: 'Codex Pro/Business/Enterprise',
+      vcpu: 4,
+      ramGiB: 16,
+      swapGiB: 0,
+      diskGiB: 32,
+      billing: CODEX_BILLING,
+    },
+    {
+      id: 'cursor-cloud',
+      name: 'Cursor Cloud',
+      vcpu: 4,
+      ramGiB: 15.6,
+      swapGiB: 0,
+      diskGiB: 247,
+      note: 'free at the 2026-12-15 probe',
+      billing:
+        'No VM or build fee: model tokens from the included pool, then on-demand. ~8 concurrent agents on Pro and a required dashboard spend cap; pre-warm builds free; snapshots purged after 30 days idle (2026-12-14). The same VM runs Grok Build cloud agents.',
+    },
+  ].map(t => Object.freeze(t)),
+);
 
 /**
  * The verdicts in the table's default order: the fully measured verdicts

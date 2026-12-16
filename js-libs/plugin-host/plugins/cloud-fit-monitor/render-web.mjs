@@ -26,9 +26,21 @@
 import { GIB, VERDICTS, formatBytes, tierSpecs } from './fit.mjs';
 import { FRESHNESS } from './freshness.mjs';
 import {
+  AWS_GP3_USD_GB_MONTH,
+  HETZNER_VOLUME_EUR_GB_MONTH,
+  PRICED_ON,
+  RENT_HOURS,
+  RENT_VMS,
+  estimate,
+  money,
+  rentalFor,
+} from './pricing.mjs';
+import {
   ACTIONS,
   FRESH_TONE,
   PAGE_ROWS,
+  RENT_HOURS_MODEL,
+  RENT_VMS_MODEL,
   SEARCH_MODEL,
   VERDICT_HINT,
   bundleSize,
@@ -90,7 +102,17 @@ const STYLE = [
   `.ahcf-controls{display:flex;flex-direction:column;gap:${sp(2)}}`,
   `.ahcf-filter{display:flex;flex-wrap:wrap;align-items:center;gap:${sp(1)}}`,
   `.ahcf-filter>span{margin-right:${sp(1)};color:var(--text-muted)}`,
-  `.ahcf-tierspec{margin:calc(-1 * ${sp(1)}) 0 0;font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--text-secondary)}`,
+  `.ahcf-tierbox{display:flex;flex-direction:column;gap:${sp(1)};margin-top:calc(-1 * ${sp(1)});padding:${sp(2)};border:thin solid var(--border-subtle);border-radius:var(--radius-lg)}`,
+  `.ahcf-billing{margin:0;color:var(--text-secondary)}`,
+  `.ahcf-billing>span,.ahcf-rent>span{margin-right:${sp(1)};color:var(--text-muted)}`,
+  `.ahcf-rent{display:flex;flex-wrap:wrap;align-items:center;gap:${sp(1)} ${sp(3)}}`,
+  `.ahcf-rent label{color:var(--text-secondary)}`,
+  `.ahcf-num-in{min-width:0;width:${sp(16)}}`,
+  `.ahcf-renttable{flex-basis:100%;border-collapse:collapse}`,
+  `.ahcf-renttable th,.ahcf-renttable td{padding:${sp(0.5)} ${sp(2)} ${sp(0.5)} 0;text-align:left;font-weight:var(--font-weight-normal)}`,
+  `.ahcf-renttable th{color:var(--text-muted)}`,
+  `.ahcf-renttable .ahcf-num{text-align:right}`,
+  `.ahcf-tierspec{margin:0;font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--text-secondary)}`,
   `.ahcf-tierspec b{margin-right:${sp(1)};font-weight:var(--font-weight-medium);color:var(--text-heading)}`,
   `.ahcf-chip{display:inline-flex;align-items:center;gap:${sp(1.5)};padding:${sp(1)} ${sp(2)};border:thin solid transparent;border-radius:var(--radius-lg);background:transparent;color:var(--text-secondary);font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);cursor:pointer}`,
   `.ahcf-chip:hover{background:${tint('var(--text-primary)', 5)}}`,
@@ -238,17 +260,68 @@ function chip(action, label, on, title = '', n) {
 }
 
 /**
- * The selected tier's hardware envelope, printed directly below the tier
- * selector so the capacity the verdicts are judged against is in view.
+ * One provider's line of the rental calculator.
+ *
+ * @param {string} provider @param {string} server what is rented
+ * @param {import('./pricing.mjs').ProviderEstimate | null} est
+ * @param {'EUR' | 'USD'} cur @param {number} vms
+ */
+function rentRow(provider, server, est, cur, vms) {
+  if (!est)
+    return `<tr data-provider="${provider}"><th scope="row">${provider}</th><td colspan="3" class="ahcf-muted">no listed server is large enough</td></tr>`;
+  return (
+    `<tr data-provider="${provider}"><th scope="row">${provider}</th><td>${escapeHtml(server)}</td>` +
+    `<td class="ahcf-num" data-rent="monthly">${money(est.monthly, cur)}/mo</td>` +
+    `<td class="ahcf-num ahcf-muted" data-rent="hourly">${money(est.hourly, cur)}/h${vms > 1 ? ' per VM' : ''}</td></tr>`
+  );
+}
+
+/**
+ * The selected tier, directly below the tier selector: its hardware, what the
+ * LLM provider charges for the VM and its limits, and what renting a similar
+ * server would cost, live in the viewer's hours a day and number of VMs.
  *
  * @param {PanelState} state
  */
-function tierSpecHtml(state) {
+function tierBoxHtml(state) {
   const tier = selectedTier(state);
   if (!tier) return '';
+  const rental = rentalFor(tier);
+  const est = estimate(rental, state.rentHours, state.rentVms);
+  const hz = rental.hetzner;
+  const aws = rental.aws;
+  const hzServer = hz
+    ? `${hz.plan.name} (${hz.plan.vcpu} vCPU · ${hz.plan.ramGB} GB · ${hz.plan.diskGB} GB)` +
+      (hz.volumeGB ? ` + ${hz.volumeGB} GB volume` : '') +
+      `, ${money(hz.plan.hourly, 'EUR')}/h up to ${money(hz.plan.monthlyCap, 'EUR')}/mo`
+    : '';
+  const awsServer = aws
+    ? `${aws.instance.name} (${aws.instance.vcpu} vCPU · ${aws.instance.ramGiB} GiB) + ${aws.gp3GB} GB gp3, ` +
+      `${money(aws.instance.hourly, 'USD')}/h`
+    : '';
+  const num = (
+    /** @type {string} */ model,
+    /** @type {number} */ value,
+    /** @type {{min:number,max:number}} */ r,
+    /** @type {string} */ label,
+  ) =>
+    `<label>${label} <input type="number" class="ahcf-search ahcf-num-in" data-ah-model="${model}" min="${r.min}" max="${r.max}" step="1" value="${value}" aria-label="${label}"></label>`;
   return (
-    `<p class="ahcf-tierspec" data-tier="${escapeHtml(tier.id)}" aria-live="polite">` +
-    `<b>${escapeHtml(tier.name)}</b> ${escapeHtml(tierSpecs(tier))}</p>`
+    `<section class="ahcf-tierbox" data-tier="${escapeHtml(tier.id)}" aria-label="Selected tier" aria-live="polite">` +
+    `<p class="ahcf-tierspec"><b>${escapeHtml(tier.name)}</b> ${escapeHtml(tierSpecs(tier))}</p>` +
+    (tier.billing
+      ? `<p class="ahcf-billing"><span>LLM provider</span> ${escapeHtml(tier.billing)}</p>`
+      : '') +
+    `<div class="ahcf-rent"><span>Renting a similar server</span>` +
+    num(RENT_HOURS_MODEL, state.rentHours, RENT_HOURS, 'hours a day') +
+    num(RENT_VMS_MODEL, state.rentVms, RENT_VMS, 'concurrent VMs') +
+    `<table class="ahcf-renttable"><tbody>` +
+    rentRow('Hetzner', hzServer, est.hetzner, 'EUR', est.vms) +
+    rentRow('AWS', awsServer, est.aws, 'USD', est.vms) +
+    `</tbody></table>` +
+    `<p class="ahcf-note">Prices of ${PRICED_ON}, excl. VAT: Hetzner Cloud cost-optimized, EU (EUR; servers listed as unavailable that day; volumes ${money(HETZNER_VOLUME_EUR_GB_MONTH, 'EUR')}/GB-mo from secondary sources) and AWS EC2 on-demand Linux, us-east-1 (USD; gp3 ${money(AWS_GP3_USD_GB_MONTH, 'USD')}/GB-mo). ` +
+    `${Math.round(est.hours)} h of use a month per VM: Hetzner bills a server until it is deleted, AWS a stopped instance's volume; storage counts the whole month.</p>` +
+    `</div></section>`
   );
 }
 
@@ -291,7 +364,7 @@ function controlsHtml(state) {
   return (
     `<div class="ahcf-controls">` +
     `<nav class="ahcf-filter" aria-label="Cloud tier"><span>tier</span>${tiers}</nav>` +
-    tierSpecHtml(state) +
+    tierBoxHtml(state) +
     `<nav class="ahcf-filter" aria-label="Filter by verdict"><span>verdict</span>${verdicts}</nav>` +
     `<nav class="ahcf-filter" aria-label="Filter by freshness"><span>data</span>${fresh}` +
     `<input type="search" class="ahcf-search" data-ah-model="${SEARCH_MODEL}" value="${escapeHtml(state.search)}" placeholder="search repositories" aria-label="Search repositories"></nav>` +

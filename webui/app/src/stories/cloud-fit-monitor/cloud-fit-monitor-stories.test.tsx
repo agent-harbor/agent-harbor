@@ -129,7 +129,7 @@ describe("cloud-fit stories render the plugin's own output", () => {
     expect(box.style.gridColumn).toBe(key === 'OneCell' ? '' : '1 / -1');
   });
 
-  it('a tier chip and a sort header re-render through the plugin', () => {
+  it('a tier chip, the rental calculator and a sort header re-render through the plugin', async () => {
     const { args, container } = mountStory(panelStories.default, panelStories.Workspace);
     const box = boxOf(container);
     expect(box.querySelectorAll('tbody tr[data-repo]').length).toBeGreaterThan(0);
@@ -141,12 +141,24 @@ describe("cloud-fit stories render the plugin's own output", () => {
     expect(keys.indexOf('main:alpha-service')).toBeGreaterThanOrEqual(0);
     expect(keys.indexOf('main:alpha-service')).toBeLessThan(keys.indexOf('main:beta-lib'));
     box.querySelector<HTMLElement>('[data-ah-action="tier:cursor-cloud"]')!.click();
-    const cursor = reduceEvent(args.state, { type: 'action', name: 'tier:cursor-cloud' })!;
+    let cursor = reduceEvent(args.state, { type: 'action', name: 'tier:cursor-cloud' })!;
     expect(box.innerHTML).toBe(normalise(renderWeb(cursor)));
     // The hardware line below the tier selector followed the click.
     expect(box.querySelector('.ahcf-tierspec')!.textContent).toBe(
       'Cursor Cloud 4 vCPU · 15.6 GiB RAM, no swap · 247 GiB disk · free at the 2026-12-15 probe',
     );
+    // The rental calculator's inputs re-render through the plugin, as the panel sends them.
+    // Cursor Cloud at 24 h/day: CX43 at its €16.49 cap plus a 106 GB volume (€5.51).
+    const hours = box.querySelector<HTMLInputElement>('[data-ah-model="rent-hours"]')!;
+    hours.value = '24';
+    hours.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor(() =>
+      expect(
+        box.querySelector('[data-provider="Hetzner"] [data-rent="monthly"]')!.textContent,
+      ).toBe('€22.00/mo'),
+    );
+    cursor = reduceEvent(cursor, { type: 'input', name: 'rent-hours', value: '24' })!;
+    expect(box.innerHTML).toBe(normalise(renderWeb(cursor)));
     box.querySelector<HTMLElement>('[data-ah-action="sort:bundle"]')!.click();
     const sorted = reduceEvent(cursor, { type: 'action', name: 'sort:bundle' })!;
     expect(box.innerHTML).toBe(normalise(renderWeb(sorted)));
