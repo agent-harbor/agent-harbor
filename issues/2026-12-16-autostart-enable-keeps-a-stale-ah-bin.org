@@ -1,0 +1,128 @@
+#+TITLE: =ah daemon autostart enable= kept a stale =AH_BIN= beside the bundle program on 0.6.26; current agents writes the bundle's
+
+* Issue
+  :PROPERTIES:
+  :status: open -- fixed on agents by 7526086c00; the deployed 0.6.26 predates it
+  :recorded: 2026-12-16
+  :observed_in: m1-mini, the app bundle's bundled =ah= 0.6.26 (built from a8db5052db, 2026-12-10)
+  :area: =crates/ah-core/src/resident/autostart.rs= (=AutostartEngine::enable=, =keep_app_bundle=, =with_ah_bin_naming=, =render_macos_launchd_plist=); =crates/ah-cli/src/daemon/modes.rs= (=daemon_autostart_spec=); =crates/ah-cli/src/daemon/runtime.rs= (=heal_stale_autostart_registration=, =autostart_self_heal_targets_this_daemon=)
+  :spec: =specs/Live-Upgrades.md= § Daemon identity (LU-M1); =specs/Computer-Use/Computer-Use.md= beside decision D6 ("never displace the bundle")
+  :END:
+
+* Observed
+
+  On m1-mini, =ah daemon autostart enable= was run from the app's bundled
+  =ah= (0.6.26). It printed "rewritten … the LaunchAgent names its daemon
+  binary /Applications/Agent Harbor.app/Contents/Resources/cli/ah".
+
+  The rewritten =~/Library/LaunchAgents/com.agent-harbor.daemon.plist= has:
+  - =ProgramArguments= naming the bundle's binary, as the message said;
+  - =EnvironmentVariables= still holding
+    =AH_BIN=/nix/store/0320p00g…-agent-harbor-cli-0.6.22/bin/ah=.
+
+  The registration therefore disagrees with itself. The launchd daemon runs
+  the bundle's binary but identifies itself, and starts its sessions, by
+  =AH_BIN=, so it names a 0.6.22 Nix build as its identity. The daemon-start
+  self-heal (=AUTOSTART_HEALABLE_ENV=, =autostart.rs= line 320 in 0.6.26) did
+  not correct it.
+
+  Second observation (agent-upgrades, same host):
+  - Running =disable=, then =enable= with =AH_BIN= set to the app's =ah=,
+    wrote the correct =AH_BIN=.
+  - A plain =enable= over the existing plist did not.
+
+  So =enable= takes =AH_BIN= from the environment of the process that runs
+  it. It does not take it from the existing registration, and it does not
+  derive it from the program it registers.
+
+* Analysis (read on origin/agents eed64aabfb)
+
+  - *Where the environment comes from.* =daemon_autostart_spec()=
+    (=modes.rs=) captures =daemon_identity_environment()=. That is the
+    =DAEMON_IDENTITY_ENV= allowlist read from the *calling process*, and
+    =AH_BIN= is on it. Its program is =identity_executable()=, which is
+    =AH_BIN= when set (=rest_cli.rs=, =local_daemon_ensure_options_for=,
+    =Strict=). A shell that exports a Nix =AH_BIN= therefore yields a spec
+    whose program and =AH_BIN= both name that Nix build.
+    =render_macos_launchd_plist= writes =spec.environment= as it is. =enable=
+    renders the whole plist from the spec and never merges the existing
+    plist's environment. The "kept" =AH_BIN= is the caller's, not the old
+    file's, which matches the second observation.
+
+  - *What the bundle rule did.* =keep_app_bundle= ("never displace the
+    bundle") replaced the spec's /program/ with the bundle binary, which is
+    the "names its daemon binary" message. In 0.6.26 it left the /environment/
+    untouched, so the caller's =AH_BIN= stayed beside the bundle program.
+
+  - *Already fixed on agents.* 7526086c00 ("fix(autostart): keep a bundle
+    LaunchAgent's AH_BIN on the bundle binary", 2026-12-12) added
+    =with_ah_bin_naming=. Both =keep_app_bundle= branches (spec program
+    already the bundle, or bundle substituted) now rewrite the spec's =AH_BIN=
+    to name the program. =enable= (the CLI and the daemon self-heal both go
+    through it) and the launchd start path therefore never write a bundle
+    registration whose =AH_BIN= names another program.
+    =git merge-base --is-ancestor 7526086c00 a8db5052db= is false, so 0.6.26
+    lacks the fix.
+
+  - *Why the self-heal did not catch it on 0.6.26.* The self-heal
+    (=heal_stale_autostart_registration=) rewrites only when the
+    registration is stale relative to the /running daemon's/ captured spec.
+    It then goes through the same =enable= and the same =keep_app_bundle=, so
+    on 0.6.26 it reproduced the same mismatch.
+    =autostart_self_heal_targets_this_daemon= compares only
+    =DAEMON_PROFILE_ENV=, which excludes =AH_BIN= by design, so it was not
+    the obstacle.
+
+  - *What stays as designed on agents.* With no bundle installed (Linux, or
+    macOS without the app), the spec's program and =AH_BIN= both come from
+    =identity_executable()=, so they agree. A stale =AH_BIN= exported by the
+    caller still registers that build. That is the caller's choice, and the
+    next daemon start's self-heal replaces it once a newer =AH_BIN= runs.
+
+* Expected
+
+  A bundle LaunchAgent's =AH_BIN= names the binary its =ProgramArguments=
+  starts, whatever =AH_BIN= the process running =enable= exports. This holds
+  on agents. On deployed hosts it needs a build that contains 7526086c00.
+
+* Workaround (until the host runs a build with 7526086c00)
+
+  Either:
+  - =ah daemon autostart disable=, then =AH_BIN="/Applications/Agent
+    Harbor.app/Contents/Resources/cli/ah" ah daemon autostart enable=, run
+    from the bundled =ah=; or
+  - =ah daemon autostart enable= with =AH_BIN= unset, from the bundled
+    =ah=. A spec without =AH_BIN= registers none, and the daemon then
+    identifies by the executable launchd runs.
+
+* Proposed red test
+
+  =crates/ah-core/tests/resident_autostart.rs=,
+  =enable_over_a_plist_whose_ah_bin_differs_from_its_program_writes_the_programs_ah_bin=:
+
+  1. Install a fake app bundle (=install_app_bundle=) in the fixture's
+     =macos_app_bundle_dirs=.
+  2. Plant a plist whose =ProgramArguments[0]= is the bundle binary and whose
+     =AH_BIN= is =/nix/store/old-ah/bin/ah=, the m1-mini state.
+  3. Call =enable= with a spec whose program is =/nix/store/old-ah/bin/ah=
+     and whose environment carries the same =AH_BIN=. That is what a shell
+     exporting the old =AH_BIN= produces through =daemon_autostart_spec=.
+  4. Assert =registered_program == bundle= and
+     =registered_ah_bin == Some(bundle)=.
+  5. Repeat with a spec whose program is the bundle binary but whose
+     =AH_BIN= is the old Nix path: the bundle's own =ah= run from that shell,
+     the exact m1-mini command.
+
+  Expected: red against a8db5052db (0.6.26), whose =AH_BIN= stays
+  =/nix/store/old-ah/bin/ah=; green on agents since 7526086c00. The existing
+  =a_bundle_registration_never_carries_an_ah_bin_naming_another_program=
+  covers a fresh =enable= and a launchd start over a planted foreign
+  =AH_BIN=, but not =enable= over a planted one. This test adds that
+  regression guard. Not run here; it needs a Rust build host.
+
+* To do
+
+  - Deploy a build that contains 7526086c00 to m1-mini (and to any host on
+    0.6.26 with the app bundle installed). The plist there is being corrected
+    separately.
+  - Add the regression test above.

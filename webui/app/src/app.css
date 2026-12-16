@@ -41,6 +41,25 @@
   font-display: swap;
 }
 
+/* JetBrains Mono, the code face of --font-jetbrains-mono: bundled in
+ * public/fonts (variable woff2, weights 100-800, SIL OFL 1.1). Without these
+ * rules every `.font-mono` element fell back to Fira Code or system mono. */
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-VariableFont_wght.woff2') format('woff2');
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Italic-VariableFont_wght.woff2') format('woff2');
+  font-weight: 100 800;
+  font-style: italic;
+  font-display: swap;
+}
+
 /* =============================================================================
  * Motion Tokens (Design-System.md, "Motion")
  * =============================================================================

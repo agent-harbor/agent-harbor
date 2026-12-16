@@ -2,6 +2,9 @@
 
 <!-- cspell:ignore TUIR -->
 
+The [remaining 12 records](remaining.md) outside `milestones/` have a separate
+inventory with current evidence and the disposition of each group.
+
 This index covers the 46 tracked Markdown status files under `milestones/`
 at `661170c62b` (37,585 lines). The archived records retain their original
 headings and line order. Their dated results describe the original scope.

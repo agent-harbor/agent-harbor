@@ -1,7 +1,8 @@
 #+TITLE: The capture's plaintext request heads record Authorization headers verbatim, so every captured session stores its agent's bearer token on disk
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-12
   :recorded: 2026-12-10
   :observed_in: agent-harbor agents 6b7148259ae5 (run on arch: SAC-M8's Antigravity CLI dry run against the stand-in)
   :area: =specs/LLM-Request-Capture.md= (§ "Payload capture must be policy-controlled" and the redaction it asks for; § "The wrapper's own log": the credential-redacting writer); =crates/llm-api-proxy/src/mitm.rs= (=PlaintextRecorder::start=); =crates/ah-cli/src/agent_launchers.rs= (=--plaintext-artifacts= on every launch without a third-party grant)
@@ -52,3 +53,39 @@
     stored the operator's bearer, so it was not made
     (=milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=,
     SAC-M8).
+
+* Resolution (2026-12-12)
+
+  The operator decided on 2026-12-11 to fix it (agent-harbor
+  332cf56b4ab5). The rule is now in [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]]
+  § "Captured Data Model": the per-request =plaintext/= files redact
+  credential headers, credential-named query parameters and the bodies of
+  recognised credential exchanges. A secret anywhere else (an ordinary body,
+  or an exchange the rules do not recognise) is still written as it is; that
+  gap is open as
+  =issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org=.
+
+  - =PlaintextRecorder= / =PlaintextExchange= (=crates/llm-api-proxy/src/mitm.rs=)
+    write every credential header of a request or response head (the names
+    =ah_credentials::traffic_redaction::is_sensitive_header_name= matches:
+    =Authorization=, =Proxy-Authorization=, =x-api-key=, =x-goog-api-key=,
+    =Cookie=, =Set-Cookie=, …) as =[REDACTED:credential-header]=, and a
+    credential-named query parameter of the request line as
+    =[REDACTED:credential-field]=, over HTTP/1.1, HTTP/2 and WebSocket
+    upgrades. Other headers are written as received.
+  - A credential exchange (a token endpoint host from
+    =REMOTE_PROXY_AUTH_HOSTS=, a path ending in =token= / =tokeninfo=, or a
+    request body carrying an OAuth =grant_type=) has both bodies redacted field
+    by field (=TrafficRedactor::redact_credential_exchange_body=); a body
+    whose fields cannot be told apart is written as
+    =[REDACTED:credential-exchange]=. Ordinary model bodies are unchanged.
+  - Regression test: =raw_tls_mitm_plaintext_artifacts_hold_no_credentials=
+    (=crates/llm-api-proxy/tests/raw_tls_mitm.rs=), which scans the whole
+    capture directory for the dummy credentials of an HTTP/1.1 and an HTTP/2
+    model request, a form refresh grant on =oauth2.googleapis.com= and a JSON
+    code grant on another host.
+
+  Since LRC-AREQ8 (after this issue was recorded) the launcher passes
+  =--plaintext-artifacts= only when request fixtures are asked for, so an
+  ordinary session no longer writes these files at all; the redaction applies
+  whenever they are written.

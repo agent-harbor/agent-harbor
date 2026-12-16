@@ -20,6 +20,7 @@
 
 use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
 use ah_process_output::ReliableOutput as _;
+use ah_semantic_index::index_db::IndexDb;
 use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
 use ah_semantic_index::workspace::{
     Repository, WorkspaceIndex, WorkspaceReport, default_index_dir, index_file_name,
@@ -255,7 +256,9 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> 
 
 /// What a documentation search covers.
 pub enum SearchScope {
-    /// One repository, with its index at `db-path` under its root.
+    /// One repository, with its index at `db-path` under its root: inside
+    /// its state directory and reached without following a link, unless a
+    /// trusted scope named the path ([`SearchSettings::index_db`]).
     Repository(PathBuf),
     /// Every repository of a Reprobuild workspace, each with its index in
     /// the user cache.
@@ -373,19 +376,17 @@ fn build_provider(
     (provider, unavailable)
 }
 
-/// The index at `db_path`, opened with `settings`' chunking and fusion and
-/// with `provider`.
+/// The index `db` names, opened (and created, with its directories, when
+/// missing) with `settings`' chunking and fusion and with `provider`.
 async fn open_index(
-    db_path: &Path,
+    db: &IndexDb,
     settings: &SearchSettings,
     provider: Option<&Arc<dyn EmbeddingProvider>>,
 ) -> anyhow::Result<SqliteSemanticIndex> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut index = SqliteSemanticIndex::open(db_path)
+    let mut index = db
+        .open()
         .await
-        .with_context(|| format!("opening the index {}", db_path.display()))?
+        .with_context(|| format!("opening the index {}", db.path().display()))?
         .with_chunking(settings.chunking)?
         .with_fusion_weights(settings.fusion)?;
     if let Some(provider) = provider {
@@ -398,7 +399,7 @@ async fn open_index(
 struct Member {
     /// The repository's name; `None` outside a workspace.
     label: Option<String>,
-    db_path: PathBuf,
+    db: IndexDb,
     /// The scan that fills it; `None` for the docsets' own index.
     scan: Option<ScannerConfig>,
 }
@@ -412,7 +413,7 @@ fn members(scope: &SearchScope, settings: &SearchSettings) -> Vec<Member> {
     match scope {
         SearchScope::Repository(root) => vec![Member {
             label: None,
-            db_path: root.join(&settings.db_path),
+            db: settings.index_db(root),
             scan: Some(ScannerConfig::new(root)),
         }],
         SearchScope::Workspace { root, repositories } => {
@@ -421,12 +422,12 @@ fn members(scope: &SearchScope, settings: &SearchSettings) -> Vec<Member> {
                 .iter()
                 .map(|repository| Member {
                     label: Some(repository.name.clone()),
-                    db_path: dir.join(index_file_name(&repository.name, &repository.root)),
+                    db: IndexDb::at(dir.join(index_file_name(&repository.name, &repository.root))),
                     scan: Some(scanner_config(repository, repositories)),
                 })
                 .chain(std::iter::once(Member {
                     label: Some(DOCSETS_LABEL.into()),
-                    db_path: dir.join(index_file_name(DOCSETS_LABEL, root)),
+                    db: IndexDb::at(dir.join(index_file_name(DOCSETS_LABEL, root))),
                     scan: None,
                 }))
                 .collect()
@@ -454,10 +455,10 @@ async fn run_reindex(
         if is_docsets && docsets_dir.is_none() {
             continue;
         }
-        if rebuild && member.db_path.exists() {
-            std::fs::remove_file(&member.db_path)?;
+        if rebuild {
+            member.db.remove()?;
         }
-        let index = open_index(&member.db_path, settings, provider.as_ref()).await?;
+        let index = open_index(&member.db, settings, provider.as_ref()).await?;
 
         // Re-index what changed (content or chunking), and drop what is gone.
         if let Some(scan) = &member.scan {
@@ -499,7 +500,7 @@ async fn run_reindex(
             let count = index.document_count().await?;
             let vocab = index.vocabulary().await?;
             eprintln!("{prefix}Index statistics:");
-            eprintln!("  Index: {}", member.db_path.display());
+            eprintln!("  Index: {}", member.db.path().display());
             eprintln!("  Documents: {count}");
             eprintln!("  Vocabulary terms: {}", vocab.len());
             if let Some(coverage) = index.vector_coverage()? {
@@ -524,7 +525,11 @@ async fn run_search(
     // Build the indexes that do not exist yet (a reindex is incremental, so
     // the others are only checked).
     let members = members(scope, settings);
-    if members.iter().any(|m| m.scan.is_some() && !m.db_path.exists()) {
+    let mut missing = false;
+    for member in members.iter().filter(|m| m.scan.is_some()) {
+        missing |= !member.db.exists()?;
+    }
+    if missing {
         eprintln!("Index not found. Building index...");
         run_reindex(scope, settings, false, false).await?;
     }
@@ -561,7 +566,7 @@ async fn run_search(
     };
 
     if let SearchScope::Repository(_) = scope {
-        let index = open_index(&members[0].db_path, settings, provider.as_ref()).await?;
+        let index = open_index(&members[0].db, settings, provider.as_ref()).await?;
         let report = index.query_with_report(query, &options).await?;
         if let Some(notice) = keyword_only_notice(&report, unavailable.as_deref(), mode) {
             eprintln!("{notice}");
@@ -579,11 +584,11 @@ async fn run_search(
     let mut indexes = vec![];
     for member in members {
         // The docsets' index exists only once docsets were ingested.
-        if member.db_path.exists() {
+        if member.db.exists()? {
             let label = member.label.unwrap_or_default();
             indexes.push((
                 label,
-                open_index(&member.db_path, settings, provider.as_ref()).await?,
+                open_index(&member.db, settings, provider.as_ref()).await?,
             ));
         }
     }

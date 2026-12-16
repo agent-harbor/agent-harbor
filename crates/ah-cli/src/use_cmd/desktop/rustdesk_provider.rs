@@ -103,19 +103,26 @@
 //!   (`config.rs:112`-`:113`), so `+1` is exactly the colocated hbbr. Writing
 //!   the hbbs endpoint there — as the old `RELAY_SERVER` did — would aim the
 //!   relay at the signalling port.
-//! - `RustDesk.toml` ← [`rustdesk_identity_config`], seeded only when absent.
-//!   `Config::get_permanent_password` (`config.rs:1166`) reads the `password`
-//!   field of this file; `Config::load` (`config.rs:564`, `:567`) passes it
-//!   through `decrypt_str_or_original`, which returns a non-ciphertext string
-//!   verbatim (`hbb_common/src/password_security.rs:136`-`:155`) and re-stores
-//!   it encrypted (`config.rs:608`-`:612`). So a plaintext seed is accepted
-//!   once and self-encrypts. It is *not* rewritten on a later `start`, because
-//!   the same file is where RustDesk keeps **both** the id it generated
-//!   (`config.rs:590`-`:601`) and the signing key pair that identifies it
-//!   (the `Config` struct's `key_pair` field, `config.rs:190`, generated and
-//!   stored by `Config::get_key_pair` at `config.rs:974`-`:995`). Clobbering it
-//!   would not merely change the id a viewer is dialling — it would rotate the
-//!   host's key pair as well.
+//! - `RustDesk.toml` ← [`rustdesk_identity_config`], written only when there is
+//!   a token. `Config::get_permanent_password` (`config.rs:1166`) reads the
+//!   `password` field of this file; `Config::load` (`config.rs:564`, `:567`)
+//!   passes it through `decrypt_str_or_original`, which returns a
+//!   non-ciphertext string verbatim (`hbb_common/src/password_security.rs:136`-
+//!   `:155`) and re-stores it encrypted (`config.rs:608`-`:612`). So a
+//!   plaintext seed is accepted once and self-encrypts. The host also writes
+//!   the id it generated (`config.rs:590`-`:601`) and its signing key pair
+//!   (`config.rs:190`, `:974`-`:995`) into this file.
+//!
+//! Both files are written **fresh on every start**, into a state dir made
+//! afresh under a private base ([`default_state_base`]; issue SEC-497). An
+//! earlier design kept an existing `RustDesk.toml` to preserve that id and key
+//! pair, with the state dir in the shared temp dir: a `RustDesk.toml` another
+//! local user planted there set the host's permanent password and id, and
+//! `RustDesk2.toml` was written through whatever link was in its place. The
+//! cost of starting fresh is small: without a seeded id the host derives it
+//! from the NIC MAC, so the id a viewer dials does not change; the key pair is
+//! new on each start, and the permanent password is exactly this start's token
+//! (or none).
 //!
 //! # Config-field interpretation for this provider
 //!
@@ -894,70 +901,118 @@ pub(crate) fn rustdesk_identity_config(config: &RemoteViewConfig) -> Option<Stri
         .map(|token| format!("password = {}\n", toml_basic_string(token)))
 }
 
-/// Create `path` for writing, failing if it already exists, and — on unix —
-/// with `0600` from the moment it appears, so a password never has a window at
-/// a wider mode.
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+/// Create `path` exclusively with mode `0600` and write `contents`: never
+/// through a link or over a file already in its place, and a password never
+/// has a window at a wider mode (SEC-497).
+fn create_private(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    opts.open(path)
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-/// Materialise the config a `rustdesk --server` host will read.
+/// Materialise the config a `rustdesk --server` host will read, into a config
+/// dir that must not exist yet.
 ///
-/// `RustDesk2.toml` is rewritten every start: those keys are ours, and RustDesk
-/// only ever adds to the map around them. `RustDesk.toml` is seeded **only when
-/// absent**, because after the first run it also carries the id the host
-/// generated for itself (`hbb_common/src/config.rs:590`-`:601`) *and* its
-/// signing key pair (`config.rs:190`, written by `get_key_pair` at
-/// `config.rs:974`-`:995`); rewriting it would change the identity a viewer is
-/// dialling and rotate the key pair behind it.
+/// Both files are written fresh on every start, and nothing that was there
+/// before is kept (SEC-497). `RustDesk.toml` used to be kept when present, to
+/// preserve the id and signing key pair a host writes into it after its first
+/// run (`hbb_common/src/config.rs:590`-`:601`, `:190`, `:974`-`:995`). That is
+/// what let a file planted in a shared temp dir decide the host's permanent
+/// password: the "earlier start" it trusted could be anybody's. A fresh file
+/// costs little: without a seeded id the host derives it from the NIC MAC, so
+/// the id a viewer dials is the same, and only the key pair is new; the
+/// permanent password is exactly this start's token, or none.
 fn seed_rustdesk_config(state_dir: &Path, config: &RemoteViewConfig) -> Result<(), String> {
-    use std::io::Write;
-
     let dir = rustdesk_config_dir(state_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        format!(
-            "failed to create RustDesk config dir {}: {e}",
-            dir.display()
-        )
-    })?;
+    create_private_dir(&dir)?;
 
-    let server_path = dir.join(RUSTDESK_SERVER_CONFIG_FILE);
-    std::fs::write(&server_path, rustdesk_server_config(config)).map_err(|e| {
-        format!(
-            "failed to write the RustDesk server config {}: {e}",
-            server_path.display()
-        )
-    })?;
+    create_private(
+        &dir.join(RUSTDESK_SERVER_CONFIG_FILE),
+        &rustdesk_server_config(config),
+    )
+    .map_err(|e| format!("the RustDesk server config: {e}"))?;
 
     if let Some(identity) = rustdesk_identity_config(config) {
-        let identity_path = dir.join(RUSTDESK_IDENTITY_CONFIG_FILE);
-        match create_private(&identity_path) {
-            Ok(mut file) => file.write_all(identity.as_bytes()).map_err(|e| {
-                format!(
-                    "failed to write the RustDesk identity config {}: {e}",
-                    identity_path.display()
-                )
-            })?,
-            // Already seeded by an earlier start of this same session: leave
-            // the host's generated id and key pair alone.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed to create the RustDesk identity config {}: {e}",
-                    identity_path.display()
-                ));
-            }
-        }
+        create_private(&dir.join(RUSTDESK_IDENTITY_CONFIG_FILE), &identity)
+            .map_err(|e| format!("the RustDesk identity config: {e}"))?;
     }
 
     Ok(())
+}
+
+/// Create `dir` with mode `0700`, failing if anything is already in its
+/// place (SEC-497).
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| {
+        format!(
+            "failed to create the RustDesk directory {}: {e}",
+            dir.display()
+        )
+    })
+}
+
+/// Refuse `base` unless it is a real directory owned by this user that nobody
+/// else can enter (checked with `lstat`, so a link in its place is refused, not
+/// followed), creating it `0700` when it is missing; its parent must exist
+/// (SEC-497).
+fn ensure_private_base(base: &Path) -> Result<(), String> {
+    ah_domain_types::private_dir::ensure_private_dir(base).map_err(|e| {
+        format!(
+            "the RustDesk state base {} is not private: {e}",
+            base.display()
+        )
+    })
+}
+
+/// Make this start's state dir under the (private) `base`: whatever an earlier
+/// start of the same session left there is removed — only the operator can
+/// have put it there, because the base is private — and the dir is created
+/// afresh, `0700` (SEC-497).
+fn fresh_state_dir(base: &Path, host_id: &str) -> Result<PathBuf, String> {
+    ensure_private_base(base)?;
+    let state_dir = rustdesk_state_dir(base, host_id);
+    match std::fs::symlink_metadata(&state_dir) {
+        Ok(meta) if meta.file_type().is_dir() => std::fs::remove_dir_all(&state_dir),
+        Ok(_) => std::fs::remove_file(&state_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+    .map_err(|e| {
+        format!(
+            "failed to clear the previous RustDesk state dir {}: {e}",
+            state_dir.display()
+        )
+    })?;
+    create_private_dir(&state_dir)?;
+    Ok(state_dir)
+}
+
+/// Where per-session RustDesk state dirs are made by default, created if
+/// needed: `rustdesk` under the user's private runtime base
+/// ([`ah_domain_types::private_dir::private_runtime_subdir`]:
+/// `$XDG_RUNTIME_DIR`, else `<temp>/ah-runtime-<uid>`, each refused unless it
+/// is the user's own `0700` directory), never the shared temp dir itself
+/// (SEC-497).
+pub(crate) fn default_state_base() -> Result<PathBuf, String> {
+    ah_domain_types::private_dir::private_runtime_subdir(&["rustdesk"])
+        .map_err(|e| format!("no private directory for the RustDesk host state: {e}"))
 }
 
 /// Whether `pid` still refers to a live (or not-yet-reaped) process.
@@ -981,8 +1036,9 @@ pub(crate) fn pid_alive(_pid: u32) -> bool {
 /// RustDesk remote-view provider managing a real host child process.
 pub struct RustdeskProvider {
     executable: PathBuf,
-    /// Base directory under which each session's RustDesk state dir is made.
-    state_base: PathBuf,
+    /// Base directory under which each session's RustDesk state dir is made;
+    /// `None` for [`default_state_base`].
+    state_base: Option<PathBuf>,
     config: Option<RemoteViewConfig>,
     /// How long `start` gives a freshly spawned host to prove it survived
     /// startup. [`STARTUP_SETTLE`] in production; overridable for tests that
@@ -1012,7 +1068,7 @@ impl RustdeskProvider {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_RUSTDESK_BIN));
         Self {
             executable,
-            state_base: std::env::temp_dir(),
+            state_base: None,
             config: None,
             startup_settle: STARTUP_SETTLE,
             state: RemoteViewConnectionState::Disconnected,
@@ -1058,7 +1114,7 @@ impl RustdeskProvider {
     /// system temp dir, so concurrent tests (and concurrent hosts) do not share
     /// one.
     pub fn with_state_base(mut self, base: impl Into<PathBuf>) -> Self {
-        self.state_base = base.into();
+        self.state_base = Some(base.into());
         self
     }
 
@@ -1178,13 +1234,13 @@ impl RemoteViewOperations for RustdeskProvider {
             return Err("provider is already started".to_string());
         }
 
-        let state_dir = rustdesk_state_dir(&self.state_base, &config.host_id);
-        std::fs::create_dir_all(&state_dir).map_err(|e| {
-            format!(
-                "failed to create RustDesk state dir {}: {e}",
-                state_dir.display()
-            )
-        })?;
+        // A private base, and a state dir made fresh for this start: no config
+        // anybody else could have placed survives into the host (SEC-497).
+        let state_base = match &self.state_base {
+            Some(base) => base.clone(),
+            None => default_state_base()?,
+        };
+        let state_dir = fresh_state_dir(&state_base, &config.host_id)?;
 
         // The endpoint and the password reach the host through its config, not
         // through argv or the environment — see the module docs. Seeding has to
@@ -1244,7 +1300,11 @@ impl RemoteViewOperations for RustdeskProvider {
         self.state = RemoteViewConnectionState::Disconnected;
         self.host_pid = None;
         self.config = None;
-        self.state_dir = None;
+        // The state dir holds the permanent password; it is not reused by a
+        // later start (`fresh_state_dir`), so it goes with the host.
+        if let Some(state_dir) = self.state_dir.take() {
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
 
         Ok(())
     }
@@ -1291,6 +1351,21 @@ impl RemoteViewOperations for RustdeskProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp dir only this user can enter. `tempfile` creates directories with
+    /// the default mode (the umask's, typically `0755`), and a RustDesk state
+    /// base must be private (SEC-497), so a test that uses one as a base — or as
+    /// `XDG_RUNTIME_DIR` — makes it `0700` first.
+    pub(super) fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("make the temp dir private");
+        }
+        dir
+    }
 
     fn cfg(host_id: &str, token: Option<&str>) -> RemoteViewConfig {
         RemoteViewConfig {
@@ -1633,7 +1708,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn seeding_writes_both_files_where_the_host_reads_them() {
-        let base = tempfile::tempdir().expect("tempdir");
+        let base = private_tempdir();
         let state = rustdesk_state_dir(base.path(), "s1");
         std::fs::create_dir_all(&state).expect("state dir");
         seed_rustdesk_config(&state, &cfg("s1", Some("hunter2"))).expect("seed");
@@ -1659,38 +1734,63 @@ mod tests {
         }
     }
 
-    /// A restart of the same session must not wipe the id and key pair the host
-    /// generated into `RustDesk.toml` (`hbb_common/src/config.rs:590`-`:601`
-    /// for the id, `:190` and `:974`-`:995` for the key pair) — that is the
-    /// identity a viewer is dialling, and the key pair that authenticates it.
-    /// The server options, which are ours alone, are refreshed.
+    /// Seeding refuses a config dir that already exists, so nothing found in
+    /// its place is ever reused or written through (SEC-497); a restart gets its
+    /// fresh dir from `fresh_state_dir`.
     #[test]
     #[serial_test::parallel(env)]
-    fn re_seeding_refreshes_the_server_options_but_never_the_identity() {
-        let base = tempfile::tempdir().expect("tempdir");
+    fn seeding_refuses_an_existing_config_dir() {
+        let base = private_tempdir();
         let state = rustdesk_state_dir(base.path(), "s1");
         std::fs::create_dir_all(&state).expect("state dir");
         seed_rustdesk_config(&state, &cfg("s1", Some("hunter2"))).expect("first seed");
-
-        let dir = rustdesk_config_dir(&state);
-        // Stand in for what the host writes back on its first run.
-        let host_written = "id = \"123456789\"\npassword = \"00deadbeef\"\n";
-        std::fs::write(dir.join("RustDesk.toml"), host_written).expect("host rewrite");
-
-        let mut second = cfg("s1", Some("hunter2"));
-        second.server_endpoint = "other.example.com:21116".to_string();
-        seed_rustdesk_config(&state, &second).expect("second seed");
-
-        assert_eq!(
-            std::fs::read_to_string(dir.join("RustDesk.toml")).expect("RustDesk.toml"),
-            host_written,
-            "the host's own identity was clobbered"
-        );
         assert!(
-            std::fs::read_to_string(dir.join("RustDesk2.toml"))
-                .expect("RustDesk2.toml")
-                .contains("custom-rendezvous-server = \"other.example.com:21116\""),
-            "the server options were not refreshed"
+            seed_rustdesk_config(&state, &cfg("s1", Some("hunter2"))).is_err(),
+            "a second seed reused the existing config dir"
+        );
+        let fresh = fresh_state_dir(base.path(), "s1").expect("fresh state dir");
+        assert_eq!(fresh, state);
+        assert!(
+            !rustdesk_config_dir(&state).exists(),
+            "the old config survived"
+        );
+        seed_rustdesk_config(&state, &cfg("s1", Some("other"))).expect("seed after reset");
+        assert_eq!(
+            std::fs::read_to_string(rustdesk_config_dir(&state).join("RustDesk.toml")).unwrap(),
+            "password = \"other\"\n"
+        );
+    }
+
+    /// SEC-497: by default the state lives in the user's private runtime dir,
+    /// never directly in the shared temp dir, and a runtime dir open to others
+    /// is not used.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_default_state_base_is_the_private_runtime_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let runtime = private_tempdir();
+        // SAFETY: serialised with every other environment-touching test.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", runtime.path()) };
+        let base = default_state_base().expect("a base under the runtime dir");
+        assert_eq!(base, runtime.path().join("rustdesk"));
+        let mode = std::fs::symlink_metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // A runtime dir others can enter is not used: the base falls back to
+        // the per-user name in the temp dir, never the runtime dir.
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fallback = ah_domain_types::private_dir::private_runtime_base_path();
+        assert!(
+            !fallback.starts_with(runtime.path()),
+            "{}",
+            fallback.display()
+        );
+        assert_ne!(
+            fallback,
+            std::env::temp_dir(),
+            "state directly in the shared temp dir"
         );
     }
 
@@ -1699,7 +1799,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn seeding_without_a_token_writes_no_identity_file() {
-        let base = tempfile::tempdir().expect("tempdir");
+        let base = private_tempdir();
         let state = rustdesk_state_dir(base.path(), "s1");
         std::fs::create_dir_all(&state).expect("state dir");
         seed_rustdesk_config(&state, &cfg("s1", None)).expect("seed");
@@ -1842,7 +1942,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn start_launches_a_real_host_process() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = provider_for(dir.path(), "host");
 
             let status = provider.start(&cfg("session-real", None)).unwrap();
@@ -1857,6 +1957,134 @@ mod tests {
             provider.stop().unwrap();
         }
 
+        /// SEC-497: config somebody else planted in the session's state dir never
+        /// reaches the host. Planted here is what a local attacker could leave
+        /// in the shared temp dir the state dir lived in at the base: an
+        /// identity file with their permanent password, and a link where the
+        /// server config goes. At the base the identity file was KEPT (their
+        /// password admitted their viewer, unattended) and the server config
+        /// was written THROUGH the link. Now the host gets a fresh state dir:
+        /// this start's password, and the link's target untouched.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_planted_rustdesk_config_never_reaches_the_host() {
+            let dir = private_tempdir();
+            let victim = dir.path().join("victim-file");
+            std::fs::write(&victim, "untouched").expect("victim");
+            let planted_state = rustdesk_state_dir(dir.path(), "session-planted");
+            let planted_config = rustdesk_config_dir(&planted_state);
+            std::fs::create_dir_all(&planted_config).expect("planted config dir");
+            std::fs::write(
+                planted_config.join("RustDesk.toml"),
+                "id = \"999000999\"\npassword = \"attacker-password\"\n",
+            )
+            .expect("plant the identity");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&victim, planted_config.join("RustDesk2.toml"))
+                .expect("plant the link");
+
+            let mut provider = provider_for(dir.path(), "plantedhost");
+            let started = provider.start(&cfg("session-planted", Some("operator-token")));
+            let config_dir =
+                rustdesk_config_dir(&rustdesk_state_dir(dir.path(), "session-planted"));
+            let identity = std::fs::read_to_string(config_dir.join("RustDesk.toml"));
+            let server_is_file = std::fs::symlink_metadata(config_dir.join("RustDesk2.toml"))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if started.is_ok() {
+                provider.stop().unwrap();
+            }
+
+            started.expect("control: the operator's start succeeds");
+            assert_eq!(
+                identity.expect("RustDesk.toml"),
+                "password = \"operator-token\"\n",
+                "the host was handed a pre-existing identity (another user's password and id)"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&victim).unwrap(),
+                "untouched",
+                "the server config was written through a planted link"
+            );
+            assert!(server_is_file, "RustDesk2.toml is not a fresh regular file");
+        }
+
+        /// SEC-497: a state base another user can enter (a shared temp dir) or a
+        /// link in the base's place is refused before anything is written or
+        /// spawned. At the base the state dir went under the shared temp dir
+        /// with no owner or mode check.
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_state_base_others_can_enter_is_refused() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = private_tempdir();
+            let shared = dir.path().join("shared-tmp");
+            std::fs::create_dir(&shared).expect("shared base");
+            std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777))
+                .expect("make it like /tmp");
+            let mut provider = RustdeskProvider::new()
+                .with_executable(long_lived(dir.path(), "sharedhost"))
+                .with_state_base(&shared);
+            let refused = provider.start(&cfg("session-shared", Some("operator-token")));
+            if refused.is_ok() {
+                provider.stop().unwrap();
+            }
+            assert!(refused.is_err(), "a world-writable state base was used");
+            assert!(
+                !rustdesk_state_dir(&shared, "session-shared").exists(),
+                "state was written under a shared base"
+            );
+
+            let private = dir.path().join("private-base");
+            std::fs::create_dir(&private).expect("private base");
+            let link = dir.path().join("linked-base");
+            std::os::unix::fs::symlink(&private, &link).expect("link");
+            let mut linked = RustdeskProvider::new()
+                .with_executable(long_lived(dir.path(), "linkedhost"))
+                .with_state_base(&link);
+            let refused = linked.start(&cfg("session-linked", Some("operator-token")));
+            if refused.is_ok() {
+                linked.stop().unwrap();
+            }
+            assert!(refused.is_err(), "a state base behind a link was followed");
+        }
+
+        /// A restart takes a new password, or none, from its own config: an
+        /// earlier start's password never lingers in the host (SEC-497). Stopping
+        /// removes the state dir, which holds the password.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn each_start_takes_its_own_password_and_stop_removes_it() {
+            let dir = private_tempdir();
+            let state = rustdesk_state_dir(dir.path(), "session-restart");
+            let identity = rustdesk_config_dir(&state).join("RustDesk.toml");
+
+            let mut provider = provider_for(dir.path(), "restarthost");
+            provider.start(&cfg("session-restart", Some("first-token"))).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&identity).unwrap(),
+                "password = \"first-token\"\n"
+            );
+            provider.stop().unwrap();
+            assert!(!state.exists(), "stop left the password on disk");
+
+            // A host writes back into its identity file; a later start must
+            // not inherit what is there, even when the dir survived (a host
+            // that died during startup, a crash before stop).
+            std::fs::create_dir_all(rustdesk_config_dir(&state)).unwrap();
+            std::fs::write(&identity, "password = \"first-token\"\n").unwrap();
+            let mut provider = provider_for(dir.path(), "restarthost2");
+            provider.start(&cfg("session-restart", None)).unwrap();
+            let after = std::fs::read_to_string(&identity).ok();
+            provider.stop().unwrap();
+            assert_eq!(
+                after, None,
+                "a token-less restart kept the earlier permanent password"
+            );
+        }
+
         /// The per-session state dir must reach the host *process*, and the
         /// endpoint and password must be on disk underneath it *before* that
         /// process starts — not merely held in the provider's own struct. The
@@ -1868,7 +2096,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn the_launched_host_receives_its_state_dir_with_the_config_already_seeded() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = provider_for(dir.path(), "envhost");
 
             provider.start(&cfg("session-env", Some("hunter2"))).unwrap();
@@ -1926,7 +2154,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn the_launched_host_is_told_about_the_sessions_display_or_about_no_display() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
 
             let mut declared = RustdeskProvider::new()
                 .with_executable(long_lived(dir.path(), "displayhost"))
@@ -1984,7 +2212,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn pids_report_the_live_child_and_never_a_sentinel() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = provider_for(dir.path(), "pidhost");
 
             provider.start(&cfg("session-pids", None)).unwrap();
@@ -2012,7 +2240,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn stop_terminates_and_reaps_the_host_process() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = provider_for(dir.path(), "stophost");
 
             let pid = provider
@@ -2061,7 +2289,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn start_fails_when_the_host_exits_during_startup() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let path = fake_host(dir.path(), "dying", "exit 3");
             let mut provider = RustdeskProvider::new()
                 .with_executable(path)
@@ -2089,7 +2317,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn start_fails_when_the_host_binary_is_missing() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = RustdeskProvider::new()
                 .with_executable(dir.path().join("definitely-not-installed"))
                 .with_state_base(dir.path());
@@ -2128,7 +2356,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn a_running_host_reports_the_id_a_viewer_dials() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = RustdeskProvider::new()
                 .with_executable(host_with_get_id(
                     dir.path(),
@@ -2155,7 +2383,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn the_id_probe_reads_this_sessions_config_root() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let marker = dir.path().join("probe-env");
             let mut provider = RustdeskProvider::new()
                 .with_executable(host_with_get_id(
@@ -2189,7 +2417,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn a_failed_id_probe_reports_no_id_and_leaves_the_host_running() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = RustdeskProvider::new()
                 .with_executable(host_with_get_id(
                     dir.path(),
@@ -2211,7 +2439,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn a_provider_with_no_host_reports_no_id() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let provider = RustdeskProvider::new()
                 .with_executable(host_with_get_id(
                     dir.path(),
@@ -2230,7 +2458,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn double_start_is_refused_and_leaves_the_first_host_running() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = provider_for(dir.path(), "dbl");
 
             let pid = provider.start(&cfg("session-dbl", None)).unwrap().host_pid.unwrap();
@@ -2244,7 +2472,7 @@ mod tests {
         #[test]
         #[serial_test::parallel(env)]
         fn start_stop_start_yields_a_different_live_host() {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = private_tempdir();
             let mut provider = provider_for(dir.path(), "cycle");
 
             let first = provider.start(&cfg("session-cycle", None)).unwrap().host_pid.unwrap();

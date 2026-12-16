@@ -1,6 +1,6 @@
 <!-- Copyright 2025 Schelling Point Labs Inc -->
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-
+> Historical evidence through 2026-03-11. See the [current disposition](remaining.md#macos-sandbox).
 ## Context
 
 - Platform: macOS (AgentHarborFS interpose provider, no FUSE mount). Runtime paths:
@@ -71,7 +71,7 @@ This section enumerates the viable approaches for implementing the macOS sandbox
 **Key characteristics:**
 
 - No chroot; sandboxed process runs in the normal filesystem namespace
-- **Reads allowed by default** (per [Agent-Harbor-Sandboxing-Strategies.md](specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) - "Read-only baseline of the host/system image")
+- **Reads allowed by default** (per [Agent-Harbor-Sandboxing-Strategies.md](../../../specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) - "Read-only baseline of the host/system image")
 - **Sensitive directories blacklisted** (credentials, SSH keys, etc.) - reads denied
 - **Writes forbidden** to host filesystem, except to:
   - AgentHarborFS daemon's backstore directory (single directory for overlay data)
@@ -111,7 +111,7 @@ This section enumerates the viable approaches for implementing the macOS sandbox
 
 - Upper layer mirrors the host filesystem structure
 - Writes are captured and stored in an AgentHarborFS branch/overlay
-- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](specs/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
+- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](../../../specs/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
   - **Lazy mode** (default): Reads pass through to host for unmodified files
   - **Eager/CloneEager modes**: All files materialized at branch creation for point-in-time snapshot semantics
 - Chroot is natural since the entire view is controlled by the FsKit provider
@@ -145,7 +145,7 @@ This section enumerates the viable approaches for implementing the macOS sandbox
 
 - Mount a FUSE filesystem that overlays the AgentHarborFS branch over the host
 - Writes are captured in the overlay
-- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](specs/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
+- Read behavior depends on **materialization mode** (see [AgentHarborFS.md](../../../specs/AgentHarborFS/AgentHarborFS.md#overlay-materialization-modes)):
   - **Lazy mode** (default): Reads pass through to host for unmodified files
   - **Eager/CloneEager modes**: All files materialized at branch creation for point-in-time snapshot semantics
 - Sandboxed process sees a unified view via the mount point

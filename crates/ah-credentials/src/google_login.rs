@@ -230,6 +230,17 @@ pub const NEEDS_LOGIN: &str = "remote_proxy_google_login_needs_login";
 /// unreachable, answered `5xx` or an unparseable answer). Retried later.
 pub const REFRESH_UNAVAILABLE: &str = "remote_proxy_google_login_refresh_unavailable";
 
+/// The OAuth scope agy's cloud Remote Agents (`aicode.googleapis.com`) need
+/// (agy 1.5.18 asks for it at sign-in; a login from before it was added
+/// lacks it, and Google refuses its calls there; RLP-AREQ9).
+pub const AGY_AICODE_SCOPE: &str = "https://www.googleapis.com/auth/aicode";
+
+/// Error code: a Google login whose granted scopes, as Google's last refresh
+/// answer named them, lack a scope the requested host needs
+/// ([`AGY_AICODE_SCOPE`]). Nothing is forwarded: Google would refuse the
+/// call, and agy answers that refusal by signing its placeholder login out.
+pub const SCOPE_MISSING: &str = "remote_proxy_google_login_scope_missing";
+
 /// The proxy refreshes an access token that expires within this margin. agy
 /// itself (a Go `oauth2.TokenSource`) refreshes ten seconds before `expiry`,
 /// Gemini CLI (`google-auth-library`'s `eagerRefreshThresholdMillis`) five
@@ -396,12 +407,28 @@ pub struct GoogleAccess {
     pub access_token: String,
     /// The generation it belongs to.
     pub generation: u64,
+    /// The scopes Google granted the login, space-separated, as its last
+    /// refresh answer named them; `None` until a refresh answered with them
+    /// (a stored access token carries none).
+    pub granted_scopes: Option<String>,
+}
+
+impl GoogleAccess {
+    /// Whether the login is known to lack `scope`: a refresh named the
+    /// granted scopes and `scope` is not among them. Unknown scopes lack
+    /// nothing.
+    pub fn lacks_scope(&self, scope: &str) -> bool {
+        self.granted_scopes
+            .as_deref()
+            .is_some_and(|granted| !granted.split_whitespace().any(|g| g == scope))
+    }
 }
 
 impl std::fmt::Debug for GoogleAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GoogleAccess")
             .field("generation", &self.generation)
+            .field("granted_scopes", &self.granted_scopes)
             .finish_non_exhaustive()
     }
 }
@@ -460,6 +487,15 @@ impl GoogleFailure {
     }
 }
 
+/// The message of [`SCOPE_MISSING`] for `account`, a Google login of `agent`
+/// that lacks `scope`: the account, the scope, what it blocks and the fix.
+pub fn scope_missing_message(agent: AgentSoftware, account: &str, scope: &str) -> String {
+    let name = agent.cli_arg();
+    format!(
+        "the proxy host's {name} account {account:?} was not granted the OAuth scope {scope},          which {name}'s cloud Remote Agents (`{name} --remote-agent`, aicode.googleapis.com)          need; its other requests are served. Sign in with a current {name} again and          re-import the login on the proxy host (`ah credentials import {name} {account}` or          `ah credentials reauth {account}`)"
+    )
+}
+
 /// The Google-specific failure of an exchange: a rejection is permanent for
 /// the presented refresh token; anything else is transient (a Google refresh
 /// is idempotent, so retrying after an ambiguous failure is safe and needs
@@ -503,6 +539,8 @@ struct SlotState {
     /// The client-secret candidate the provider accepted, tried first next
     /// time so the proxy does not keep presenting rejected secrets.
     working_secret: Option<String>,
+    /// The scopes the last refresh answer named ([`GoogleAccess::granted_scopes`]).
+    granted_scopes: Option<String>,
 }
 
 #[derive(Default)]
@@ -584,6 +622,7 @@ impl GoogleLogins {
                 |(access_token, _)| GoogleAccess {
                     access_token: access_token.clone(),
                     generation: state.generation,
+                    granted_scopes: state.granted_scopes.clone(),
                 },
             ),
         )
@@ -726,16 +765,35 @@ impl GoogleLogins {
                 state.access = Some((access_token.clone(), expiry));
                 state.generation += 1;
                 state.unavailable_until = None;
+                // Google names the granted scopes in a refresh answer
+                // (<https://developers.google.com/identity/protocols/oauth2/native-app#offline>);
+                // an answer without them keeps what is known.
+                if let Some(scope) = response.scope.filter(|scope| !scope.trim().is_empty()) {
+                    state.granted_scopes = Some(scope);
+                }
+                let access = GoogleAccess {
+                    access_token,
+                    generation: state.generation,
+                    granted_scopes: state.granted_scopes.clone(),
+                };
                 tracing::info!(
                     account,
                     outcome = "refreshed",
                     duration_ms = elapsed_ms,
                     "Google login refresh"
                 );
-                Ok(GoogleAccess {
-                    access_token,
-                    generation: state.generation,
-                })
+                if login.agent() == AgentSoftware::AntiGravity
+                    && access.lacks_scope(AGY_AICODE_SCOPE)
+                {
+                    tracing::warn!(
+                        account,
+                        code = SCOPE_MISSING,
+                        scope = AGY_AICODE_SCOPE,
+                        "{}",
+                        scope_missing_message(login.agent(), account, AGY_AICODE_SCOPE)
+                    );
+                }
+                Ok(access)
             }
             Err(error) => {
                 let failure = failure_of(error, self.retry_interval);
@@ -1008,6 +1066,49 @@ mod tests {
         assert_eq!(
             GoogleLogins::usable(&slot, &login, now).expect_err("failure").code(),
             NEEDS_LOGIN
+        );
+    }
+
+    /// RLP-AREQ9: the scopes a refresh answer named are carried with the
+    /// access token, and only a known list without `auth/aicode` lacks it.
+    #[test]
+    fn granted_scopes_tell_a_missing_aicode_scope() {
+        let now = Utc::now();
+        let slot = Slot::default();
+        let fresh_expiry = (now + chrono::Duration::minutes(30)).to_rfc3339();
+        let login = GoogleLogin::of(
+            AgentSoftware::AntiGravity,
+            &agy_login("consumer", &fresh_expiry),
+        )
+        .expect("login")
+        .expect("served");
+        let access = GoogleLogins::usable(&slot, &login, now).expect("ok").expect("usable");
+        assert_eq!(
+            access.granted_scopes, None,
+            "a stored token names no scopes"
+        );
+        assert!(
+            !access.lacks_scope(AGY_AICODE_SCOPE),
+            "unknown scopes lack nothing"
+        );
+        slot.state().granted_scopes =
+            Some("https://www.googleapis.com/auth/cloud-platform openid".into());
+        let access = GoogleLogins::usable(&slot, &login, now).expect("ok").expect("usable");
+        assert!(access.lacks_scope(AGY_AICODE_SCOPE));
+        slot.state().granted_scopes = Some(format!("openid  {AGY_AICODE_SCOPE}"));
+        let access = GoogleLogins::usable(&slot, &login, now).expect("ok").expect("usable");
+        assert!(!access.lacks_scope(AGY_AICODE_SCOPE));
+        // A prefix of the scope is not the scope.
+        slot.state().granted_scopes = Some(format!("{AGY_AICODE_SCOPE}.readonly"));
+        let access = GoogleLogins::usable(&slot, &login, now).expect("ok").expect("usable");
+        assert!(access.lacks_scope(AGY_AICODE_SCOPE));
+        let message =
+            scope_missing_message(AgentSoftware::AntiGravity, "agy-work", AGY_AICODE_SCOPE);
+        assert!(
+            message.contains(AGY_AICODE_SCOPE)
+                && message.contains("ah credentials import agy agy-work")
+                && message.contains("aicode.googleapis.com"),
+            "{message}"
         );
     }
 

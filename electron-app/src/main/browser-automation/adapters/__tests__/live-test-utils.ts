@@ -11,7 +11,8 @@
  * - Graceful test skipping when profiles are missing or in CI environments
  *
  * @see docs/Browser-Automation-Development-Guide.md for development workflow
- * @see milestones/Cloud-Automation.status.md for milestone details (M-Live-*)
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) for milestone details (M-Live-*)
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  */
 
 import { chromium, type BrowserContext, type Page } from 'playwright';

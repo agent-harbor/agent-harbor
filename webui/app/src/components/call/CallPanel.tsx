@@ -56,6 +56,8 @@ export interface CallPanelProps {
   timings: CallPanelTiming[];
   decisions: { turn: number; text: string }[];
   brief: string;
+  /** Show the prototype-talker disclaimer banner (default: true). */
+  prototype?: boolean;
   onHangup: () => void;
 }
 
@@ -184,11 +186,13 @@ export function CallPanel(props: CallPanelProps) {
           </button>
         </Show>
       </header>
-      <p class="text-xs text-muted">
-        {format(
-          t`Prototype talker: it may state details the brief does not back. Check its answers against the brief.`,
-        )}
-      </p>
+      <Show when={props.prototype ?? true}>
+        <p class="text-xs text-muted" data-testid="call-prototype-disclaimer">
+          {format(
+            t`Prototype talker: it may state details the brief does not back. Check its answers against the brief.`,
+          )}
+        </p>
+      </Show>
       <Show when={ended()}>
         <p class="text-sm font-medium text-primary" data-testid="call-ended">
           {endedText(props.endedReason)}

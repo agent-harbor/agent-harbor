@@ -46,7 +46,7 @@ Claude's extended thinking is a distinct feature that:
   Extra, Max. `set_extended_thinking` maps `Instant` to Low, `Think` to High,
   `XThink` to Extra and `DeepThink` to Max, leaving the model as chosen. The
   web UI has no token budget. The observed controls are in
-  `electron-app/src/main/browser-automation/adapters/docs/Claude.status.md`,
+  `electron-app/src/main/browser-automation/adapters/docs/Claude.design.md`,
   "Live UI state"
 - Claude 4 models return summarized thinking by default
 - Claude 3.7 Sonnet returns full thinking output

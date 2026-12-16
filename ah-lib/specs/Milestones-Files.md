@@ -45,6 +45,10 @@ Active Agent Harbor milestone work has a canonical Org plan. Open work from a le
 
 The Agent Harbor repository check rejects tracked `*.status.md` files at any depth under `milestones/`. This prevents a second tracker from appearing in the active milestone directory. A staged legacy tracker fails the check with its path and the Org format to use. Org plans and historical Markdown outside the milestone directory pass the check.
 
+#### MILEORG-AREQ3 Verify claims when migrating status records
+
+The remaining legacy status files have canonical Org plans for unresolved milestone work. Preserve the intent and acceptance criteria of each carried item. Retain dated verification results and design evidence in reference documents. A migrated plan claims a current implementation or passing result only when supported by current code, verification, or evidence cited by the governing Org plan. This keeps past observations available while making current claims auditable. The migration inventory accounts for every source and records the evidence or remaining uncertainty for its disposition.
+
 ## Property Syntax
 
 **IMPORTANT:** All properties MUST use the `:PROPERTIES:` drawer block syntax, not the single-line `#+PROPERTY:` syntax. This ensures consistent, machine-parseable structure and improves readability.

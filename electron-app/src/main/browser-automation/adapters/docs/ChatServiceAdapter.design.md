@@ -1,10 +1,10 @@
 # Chat Service Adapter Design Document
 
-## Status: MUST IMPLEMENT
+## Historical scope
 
-This document specifies the TypeScript architecture for chat-based AI service automation.
-All implementers MUST follow this design. Deviations require explicit approval and
-documentation updates.
+> Design snapshot at `61cf092f1f`. The [migration inventory](../../../../../../docs/archive/milestone-status/adapters.md#chatserviceadapter) links to the active plan.
+> Treat the code, UI observations and acceptance checklists below as historical evidence.
+> The interface sketches and command examples describe the proposed architecture.
 
 ## Overview
 
@@ -1369,7 +1369,7 @@ electron-app/src/main/browser-automation/
     ├── cli/
     │   └── index.ts               # CLI entry point
     └── docs/
-        ├── ChatServiceAdapter-Design.md  # This document
+        ├── ChatServiceAdapter.design.md  # This document
         ├── ChatGPT-Adapter.md            # ChatGPT implementation spec
         ├── Claude-Adapter.md             # Claude implementation spec
         ├── Gemini-Adapter.md             # Gemini implementation spec
@@ -1386,9 +1386,9 @@ electron-app/tests/
 
 ## References
 
-- [Cloud-Automation.status.md](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Overall status tracking
-- [ChatGPT.status.md](../../../../../../specs/Cloud-Providers/ChatGPT.status.md) - ChatGPT milestones
-- [Claude-Code-Web.status.md](../../../../../../docs/archive/milestone-status/Cloud-Providers/Claude-Code-Web.md) - Claude milestones
-- [Gemini.status.md](../../../../../../specs/Cloud-Providers/Gemini.status.md) - Gemini milestones
-- [Grok.status.md](../../../../../../specs/Cloud-Providers/Grok.status.md) - Grok milestones
-- [PlaywrightManager](../playwright-manager.ts) - Existing Playwright orchestration
+- [Cloud Automation](../../../../../../docs/archive/milestone-status/Cloud-Automation.md) - Historical scope
+- [ChatGPT design](./ChatGPT.design.md) - Original acceptance criteria
+- [Claude design](./Claude.design.md) - Original acceptance criteria
+- [Gemini design](./Gemini.design.md) - Original acceptance criteria
+- [Grok design](./Grok.design.md) - Original acceptance criteria
+- [PlaywrightManager](../../playwright-manager.ts) - Existing Playwright orchestration

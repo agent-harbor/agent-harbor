@@ -23,9 +23,30 @@ pub enum RfbError {
     SecurityHandshakeFailed(String),
 
     /// None of the server's offered security types is supported by this client
-    /// (we implement None(1) and VNC-Auth(2)).
+    /// (we implement None(1), opt-in only, and VNC-Auth(2)).
     #[error("no mutually-supported security type; server offered {0:?}")]
     UnsupportedSecurity(Vec<u8>),
+
+    /// The server offered only security type None (no authentication) and the
+    /// caller did not opt in to unauthenticated sessions. An impostor listening
+    /// on the expected port must not get a session the client trusts.
+    #[error(
+        "server offered only unauthenticated security type None; refusing \
+         (opt in with allow_unauthenticated); server offered {0:?}"
+    )]
+    UnauthenticatedRefused(Vec<u8>),
+
+    /// A server-supplied length or size exceeded this client's fixed cap; the
+    /// client refuses before allocating or reading the payload.
+    #[error("server-supplied {what} of {len} exceeds the limit of {max}")]
+    LengthLimit {
+        /// Which field carried the oversized value.
+        what: &'static str,
+        /// The value the server sent.
+        len: u64,
+        /// The cap it exceeded.
+        max: u64,
+    },
 
     /// The server asked for VNC authentication but no password was supplied.
     #[error("server requires VNC authentication but no password was provided")]
