@@ -297,6 +297,7 @@
     - [X] Stories under =webui/app/src/stories/cloud-fit-monitor/=: the web panel in the production =LivePluginPanels= with =span: "row"= (synthetic workspace, filtered by tier, sorted, expanded row, empty, every repository stale), the TUI band at 118 x 6 and 58 x 6, and the inbox cards; both themes by the toolbar.
     - [X] A stories test that renders each story and compares its DOM with the plugin's own renderers' output.
     - [X] Operator feedback 2026-12-16 12:57: the selected tier's hardware (vCPU, RAM with swap, usable disk, note) printed directly below the tier selector, and in the TUI band when space permits.
+    - [X] Operator feedback 2026-12-16: the default order lists fits before incomplete (does-not-fit, fits-with-tuning, fits, incomplete, unmeasured), so the first page shows every fitting repository.
 
 *** Verification
     - test_name: cloud-fit stories render the plugin's own output
@@ -316,6 +317,14 @@
       falsifying_mutation: Dropping the line from the web frame, printing swap only above 99 GiB, and never placing the TUI line each turned 2 cases red; reverted after each.
       status: passing 2026-12-16; cloud-fit-render 16 of 16, the plugin-host suite 290 of 290, the stories 19 of 19 (the click round-trip now also checks the hardware line)
 
+    - test_name: the first page shows every fitting repository even when more than a page is incomplete
+      file: js-libs/plugin-host/tests/cloud-fit-render.test.ts
+      description: 150 incomplete rows plus the synthetic workspace; the rendered first page (PAGE_ROWS rows) holds both fitting repositories, and the verdict tabs read all, does-not-fit, fits, incomplete, unmeasured. The default-order case and the stories test's Workspace story check fits ahead of incomplete.
+      vacuity_guard: Asserts the page has exactly PAGE_ROWS rows and that the fitting set is the two expected repositories.
+      negative_control: The does-not-fit repository stays first.
+      falsifying_mutation: Restoring the old order (incomplete before fits) turned 3 cases red; reverted.
+      status: passing 2026-12-16; cloud-fit-render 17 of 17, the plugin-host suite 291 of 291, the stories 19 of 19
+
 *** Manual steps required
     - The operator looks at the stories in both themes and gives feedback.
 
@@ -331,6 +340,11 @@
       sections: Panel (Tier hardware; Web; TUI)
       summary: The panel prints the selected tier's hardware directly below the tier selector, and the TUI band prints it under the verdict counts when space permits.
       commits: 0db9a1984e
+      approval: pending
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Panel (Order)
+      summary: The default verdict order is does-not-fit, fits-with-tuning, fits, incomplete, unmeasured, so fitting repositories are not pushed past the first page by incomplete ones; the tabs, counts and summary bar follow it.
+      commits: 9ef0df25fc
       approval: pending
 
 *** Key Source Files
