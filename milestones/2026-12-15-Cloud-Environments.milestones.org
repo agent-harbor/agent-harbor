@@ -5,14 +5,14 @@
   :last_updated: 2026-12-16
   :current_milestone: CENV-M0
   :manager: @agy-cloud-mgr
-  :next_steps: The operator decides CENV-D1 to CENV-D7 and approves or amends CENV-AREQ1 to CENV-AREQ6. CENV-M0 (live probes) and CENV-M1 (reprobuild U1) can start before that, because CPAF-AREQ1 to CPAF-AREQ3, already approved, need them whatever is decided.
+  :next_steps: CENV-AREQ1..6 and CENV-D1..D7 were approved on 2026-12-16. Fan out the separable milestones: CENV-M0 (remaining probes), CENV-M1 (reprobuild U1, U4, U5), CENV-M3 (declaration and renderers), CENV-M4 (core extraction, with @cloud-mgr), CENV-M9 (fit gating) and CENV-M10 (legacy removal); CENV-M5..M8 follow M3 and M4.
   :executive_summary: One declaration per cloud environment, rendered into five services' own settings; the software comes from a Reprobuild bundle fetched as CPAF specifies; one registry, state model, attention list and lander for tasks on every service; launches refused where the selection does not fit the service's hardware.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Configure environments, launch and monitor cloud tasks on Claude Code, Codex, Cursor/Grok Build, Copilot and Antigravity through Reprobuild bundles (operator request R74).
-  :related_specs: [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-AREQ1..6, proposed), [[file:../specs/Cloud-Private-Artifact-Fetch.md][Cloud-Private-Artifact-Fetch.md]] (CPAF-AREQ1..3, approved), [[file:../specs/Browser-Automation/Codex.md][Codex.md]] (CODEX-AREQ1..2, approved), [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD)
+  :related_specs: [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-AREQ1..6, approved 2026-12-16), [[file:../specs/Cloud-Private-Artifact-Fetch.md][Cloud-Private-Artifact-Fetch.md]] (CPAF-AREQ1..3, approved), [[file:../specs/Browser-Automation/Codex.md][Codex.md]] (CODEX-AREQ1..2, approved), [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD)
   :END:
 
   Requirements live in the specs; this file only plans and verifies them.
@@ -26,17 +26,17 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CENV-M0 live probes | needs a host holding the five services' logins (m1-mini for Claude Code, through @cloud-mgr) | | none |
-   | CENV-M1 reprobuild authenticated restore (U1) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
-   | CENV-M2 CPAF GitHub-release route | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | M1; CENV-D2 |
-   | CENV-M3 declaration and renderers | unassigned | | CENV approval |
-   | CENV-M4 service-neutral core | with @cloud-mgr | | CENV-D4 |
+   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
+   | CENV-M2 CPAF GitHub-release route | unassigned | | M1, CENV-M0 (Claude Code proxy probe) |
+   | CENV-M3 declaration and renderers | unassigned | | none |
+   | CENV-M4 service-neutral core | with @cloud-mgr | | none |
    | CENV-M5 Cursor | unassigned | | M3, M4 |
    | CENV-M6 Copilot | unassigned | | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
    | CENV-M7 Codex | unassigned | | M3, M4, CODEX-M1 |
    | CENV-M8 Antigravity | unassigned | | M3, M4, RLP-AREQ9 (Track D) |
    | CENV-M9 fit gating | unassigned | | M3, Track B baseline |
-   | CENV-M10 retire the legacy cloud paths | unassigned | | M4, CENV-D6 |
+   | CENV-M10 retire the legacy cloud paths | unassigned | | M4 |
 
 * Milestones
 
@@ -52,12 +52,13 @@
 
 *** Deliverables
     - [ ] Claude Code: from the setup script of a fresh environment, with the artifact repository attached, read a private release asset and a private contents-API file (a) with no token, (b) with a token minted from an App key; and reach a non-GitHub host on the environment's allowlist.
+    - [ ] Codex: how a bundle's Nix half reaches a task. An API-published install script never runs and the agent user has no root or `sudo` (Track G and CODEX-M1, 2026-12-16), so measure: whether the web app's onboarding thread runs privileged and its snapshot keeps `/nix`; whether rootless Nix in a user namespace works in the sandbox; whether a relocated store restores.
     - [ ] Codex: a Secret is readable from the setup script and absent in the agent phase.
       2026-12-16: the Codex CLI login on m1-mini works for environment writes and launches (CODEX-M1 notes); the browser profiles are signed out. An API-published install_script never runs (five threads, with and without a repository); setup runs only in the web app's onboarding thread. Secrets not yet probed.
     - [ ] Cursor: whether `install` sees dashboard secrets; whether `/v1/environments` writes secrets from a user key.
       From Cursor's public OpenAPI (read 2026-12-15): environment CRUD, builds and build logs, and =PUT /v1/environments/{id}/secrets/{name}= exist; API secret types are =runtime_secret= and =environment_variable=; Build Secrets cannot be set by API. No Cursor API key on this host.
     - [ ] Copilot: whether the REST API writes Agents secrets; whether `gh agent-task create` runs in a private repository of the organization.
-      Answered read-only on 2026-12-15 (gh 2.95.0, account zah): =GET /repos/agent-harbor/ah-cloud-canary/agents/secrets= and =GET /orgs/agent-harbor/agents/secrets= answer 200, the repository's =agents/secrets/public-key= is readable, and =gh secret set --app agents= exists. A write and =gh agent-task create= are still to run.
+      Answered read-only on 2026-12-15 (gh 2.95.0, account zah): =GET /repos/agent-harbor/ah-cloud-canary/agents/secrets= and =GET /orgs/agent-harbor/agents/secrets= answer 200, the repository's =agents/secrets/public-key= is readable, and =gh secret set --app agents= exists. The write and =gh agent-task create= on a dedicated canary repository were approved on 2026-12-16 (A9) and are still to run.
     - [ ] Antigravity: whether `env-setup.sh` sees environment variables and network secrets.
 
 *** Verification
@@ -65,18 +66,21 @@
       description: each probe answer in the service notes names the date, the service session or task id and the observed status code or output.
       status: pending
 
-** CENV-M1: Reprobuild restores a bundle from a private source (U1)
+** CENV-M1: Reprobuild restore prerequisites: private source (U1), optimised stores (U4), signed pointer (U5)
    :PROPERTIES:
    :status: planned
    :depends_on:
    :END:
 
    Upstream in reprobuild, specified in reprobuild-pm `spec/Workspace-Bundles.md`
-   (amendment to §6.1 and §7, approved there before code). Serves CPAF-AREQ1.
+   (amendments approved there before code). Serves CPAF-AREQ1 and CENV-AREQ2. U1, U4 and U5
+   are independent of each other and can be driven in parallel.
 
 *** Deliverables
     - [ ] Spec amendment in reprobuild-pm, approved by a named human.
     - [ ] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect.
+    - [ ] U4: a Nix half created on a store with `auto-optimise-store` restores (reprobuild-pm issue of 2026-12-16, =6a6768b1=); today every such restore is refused.
+    - [ ] U5: `latest.json` and `restore.sh` are signed, and the restore verifies them before running anything (Workspace-Bundles §11; CENV-D3).
 
 *** Verification
     - test_name: restore_from_a_private_source_with_a_token
@@ -84,6 +88,12 @@
       status: pending
     - test_name: restore_never_writes_the_token
       description: after a restore, grep of the logs, the restored store, the activation file and the process command lines finds no token.
+      status: pending
+    - test_name: restore_of_an_optimised_store_nix_half
+      description: a bundle created from a store whose identical symlinks are hard-linked restores on a fresh host, and its paths match the source.
+      status: pending
+    - test_name: restore_refuses_an_unsigned_or_altered_pointer
+      description: an altered `latest.json` or `restore.sh`, or one without a valid signature, is refused before any part is fetched or run.
       status: pending
 
 ** CENV-M2: CPAF's shipped GitHub-release route, end to end
@@ -95,9 +105,9 @@
    CPAF-AREQ1..3 for the services whose credential slot CENV-M0 confirmed.
 
 *** Deliverables
-    - [ ] If CENV-D3 is B: signed `latest.json` and `restore.sh` in reprobuild (Workspace-Bundles §11), verified by the setup fragment before it runs anything.
+    - [ ] The setup fragment verifies the signed `latest.json` and `restore.sh` (U5) before running anything, and fails the setup when the bundle was not restored (`restore.sh` exits 0 after refusing a half).
     - [ ] The artifact-reader GitHub App and its per-service keys, in the operator's credential store.
-    - [ ] create and upload through `repro bundle create` / `publish` (U2 when CENV-D2 is B); access as the setup fragment of Cloud-Environments.md.
+    - [ ] create and upload through `repro bundle create` / `publish --to=github-release:` (U2, CENV-D2); access as the setup fragment of Cloud-Environments.md; a private R2 route for Claude Code if CENV-M0 shows its proxy cannot read releases.
     - [ ] provision for Claude Code (browser route of CLD-M15), Copilot (commit and secret), Cursor (API or commit).
 
 *** Verification
@@ -228,7 +238,7 @@
 
 *** Deliverables
     - [ ] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
-    - [ ] Remove Jules and Devin (CENV-AREQ6).
+    - [ ] Remove Jules and Devin code (CENV-AREQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
 
 *** Verification
     - test_name: no_jules_or_devin_left

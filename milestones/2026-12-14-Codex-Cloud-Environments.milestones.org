@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Build ah-cli where disk allows, run the command's unit tests and both verification scenarios through `ah cloud codex env` with a `codex exec --cloud` thread; map the onboarding-thread flow that runs an install script; install the Codex connector on agent-harbor (operator) to use the canary.
+  :next_steps: Automate the two verification scenarios as a gated test on a host holding both the built ah and the Codex CLI login; map the onboarding-thread flow that runs an install script; install the Codex connector on the agent-harbor org (operator) to use the canary.
   :last_updated: 2026-12-16
   :current_milestone: CODEX-M1
   :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
@@ -48,12 +48,18 @@
     - Access: the web profiles on this host and m1-mini were signed out (the =lim-codex-*= session JWTs get "Could not parse your authentication token"); copying cookies into a new profile over ssh hit issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org. The Codex CLI login needed one =codex exec= turn to refresh its access token.
     - Test environment kept: =ah-codex-m1-probe= (=2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_6f4cd7f3c4ac8191a694acbf49f60def=, private, revision 5 with =zah/pprb=, an unpublished draft at revision 5).
 
+*** Verification runs (2026-12-16, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
+    =ah= built on arch from =0102212bf1=; the Codex login of m1-mini (access token and account id only, deleted after use); threads started on m1-mini with codex-cli 0.177.4.
+    - Create and use: =ah cloud codex env create --name ah-codex-m1-verify --cwd /workspace/scratch --network disabled= answered =2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_9be7712bd74c8191a0e966fb8cb5ca2d= at revision 2, =ready=, and =ah cloud codex env list= listed it. Thread =6b228234-6c14-83ed-94cb-f46c9d472045= (=codex exec --cloud --env <id>=) printed =PWD=/workspace/scratch=, network policy ={type: restricted, egress_rules: []}= and =example.com http=000=.
+    - Republish: =ah cloud codex env update <id> --network restricted --allow-host example.com= answered revision 3, =ready=; =show --json= kept =cwd= =/workspace/scratch=. Thread =6b228263-c494-83ed-9565-c8ab43544077= printed =PWD=/workspace/scratch= (the setting outside the edit), egress rules =example.com= and =www.example.com= (Codex adds the =www.= host), =https://example.com http=200= and =https://openai.com http=000=.
+    - Both scenarios were run by hand, so their entries stay =pending=: =passing= needs a test file. Automating them needs one host holding both the built =ah= and the Codex CLI login.
+
 *** Deliverables
-    - [ ] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
+    - [X] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
       Operations identified and run on 2026-12-16 (notes above). An API-published install_script never runs; running it needs the onboarding-thread flow, not yet mapped.
-    - [ ] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
-      2026-12-16: =crates/ah-codex-cloud= (client, typed errors, login read and never refreshed; specs/Browser-Automation/Codex.md § Environment operations) and =ah cloud codex env list|show|create|update= (=crates/ah-cli/src/cloud/codex.rs=). Fixture-server tests pass (23); two falsifying mutations (no pending-draft check, a draft that rewrites =cwd=) each fail their test. The gated live test (=tests/live.rs=, =AH_TEST_REQUIRE_REAL_CODEX_CLOUD=1=) passed against Codex Cloud: create, publish to revision 2, list, edit the network policy, republish, other settings kept, delete. Open: the =ah-cli= unit tests of the command and a run of the built command; both need a full =ah-cli= build, not made on this host (98 % disk).
-    - [ ] Run both verification scenarios against Codex Cloud using a test environment.
+    - [X] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
+      2026-12-16: =crates/ah-codex-cloud= (client, typed errors, login read and never refreshed; specs/Browser-Automation/Codex.md § Environment operations) and =ah cloud codex env list|show|create|update= (=crates/ah-cli/src/cloud/codex.rs=). Fixture-server tests pass (23); two falsifying mutations (no pending-draft check, a draft that rewrites =cwd=) each fail their test. The gated live test (=tests/live.rs=, =AH_TEST_REQUIRE_REAL_CODEX_CLOUD=1=) passed against Codex Cloud: create, publish to revision 2, list, edit the network policy, republish, other settings kept, delete. On arch (2026-12-16, =0102212bf1=): =ah-codex-cloud= 23 passed, 1 skipped (the gated live test); =ah-cli= =cloud::codex= unit tests 4 passed; the built =ah= ran both verification scenarios (below).
+    - [X] Run both verification scenarios against Codex Cloud using a test environment. (Run by hand on 2026-12-16, see Verification runs; the entries below stay pending until a test file drives them.)
 
 *** Verification
     - test_name: codex_cloud_creates_and_uses_a_published_environment

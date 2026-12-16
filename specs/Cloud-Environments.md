@@ -1,9 +1,10 @@
 # Cloud Environments, Tasks and Monitoring Across Services
 
-<!-- cspell:words CENV CPAF environmens devshell Antigravity agy Grok -->
+<!-- cspell:words CENV CPAF environmens devshell Antigravity agy Grok optimised optimise -->
 
-**Status:** ☐ Proposed 2026-12-15, **not approved**. Every requirement below waits for the
-operator's approval; nothing is implemented. Drafted by
+**Status:** ✓ Approved 2026-12-16 by Zahary Karadjov (operator), with decisions CENV-D1 to
+CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `@agy-cloud-mgr`.
+Nothing is implemented yet except the Codex environment writes of CODEX-M1. Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -32,7 +33,7 @@ CPAF-AREQ3); this spec uses it and does not restate it.
 
 ## Authoritative Requirements
 
-### CENV-AREQ1: Environments are configured on every service from one declaration `[status:proposed]`
+### CENV-AREQ1: Environments are configured on every service from one declaration `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74):_ "Agent Harbor needs to gain the ability to configure
 environments, launch and monitor cloud tasks as specified in its specs."
@@ -49,7 +50,7 @@ which reports the declared setting from inside the VM; after one declared value 
 applied again, a new task reports the new value and every other value unchanged; `ah cloud env
 status` reports no drift for either.
 
-### CENV-AREQ2: The environment's software comes from a Reprobuild bundle `[status:proposed]`
+### CENV-AREQ2: The environment's software comes from a Reprobuild bundle `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74):_ "Our intended model of setting up cloud environmens is
 through the developed bundle mechanism of reprobuild." A **non-negotiable constraint**: the
@@ -66,7 +67,7 @@ _Why:_ the bundle is the measured route that fits a setup step's few minutes (re
 _Observed by:_ on each service, a fresh task in the environment runs a command from the
 selection's primary dev shell and a `repro build` of a selected project that runs no producer.
 
-### CENV-AREQ3: One surface launches, follows and lands a task on any service `[status:proposed]`
+### CENV-AREQ3: One surface launches, follows and lands a task on any service `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74)._
 
@@ -82,7 +83,7 @@ _Observed by:_ the same `ah cloud launch` invocation, differing only in `--servi
 in the canary repository on each service; `ah cloud list --json` lists all of them; `ah cloud
 land` lands each one's result.
 
-### CENV-AREQ4: One state model and one attention list across services `[status:proposed]`
+### CENV-AREQ4: One state model and one attention list across services `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74), "monitor cloud tasks"; extends CLD-AREQ2, CLD-AREQ4 and
 CLD-AREQ21 to every service._
@@ -96,7 +97,7 @@ _Why:_ level-triggered attention works only if no service's sessions are invisib
 _Observed by:_ a fixture of each service's status answers maps to the expected states; a task
 waiting for input on any service is listed by `ah cloud attention --json` until answered.
 
-### CENV-AREQ5: A launch is refused where the selection does not fit `[status:proposed]`
+### CENV-AREQ5: A launch is refused where the selection does not fit `[status:approved]`
 
 _Source: operator, 2026-12-15 (R74):_ "We also need to know which of our repos/projects actually
 fit in the limited hardware specs of the cloud environments."
@@ -104,8 +105,8 @@ fit in the limited hardware specs of the cloud environments."
 Before an environment is applied or a task launched, Agent Harbor compares the selection's
 measured needs (bundle size unpacked, and peak disk and memory of a clean build, an incremental
 build and the tests) with the hardware of the service and plan tier. A selection that does not fit
-is refused naming the resource and both figures; one with no measurement is allowed with a
-warning.
+is refused naming the resource and both figures, unless `--allow-unfit` is given (CENV-D7); one
+with no measurement is allowed with a warning.
 
 _Why:_ a 21 GiB Nix half on a 14 GB Copilot runner or an 8 GiB Codex Plus VM fails late and
 silently (Workspace-Bundles §11).
@@ -114,7 +115,7 @@ _Observed by:_ with the fit baseline of Track B (reprobuild-pm
 `Measurements/2026-12-15-Workspace-Cloud-Fit-Baseline.json`), applying a selection the baseline
 marks too large for a service refuses with the figures; one that fits is applied.
 
-### CENV-AREQ6: Non-goal: Jules and Devin `[status:proposed]`
+### CENV-AREQ6: Non-goal: Jules and Devin `[status:approved]`
 
 Google Jules (read-only since 2026-11-11, shut down on 2026-12-31) and Devin (no subscription in
 use) are not supported. Their adapters, setup scripts and agent types are removed.
@@ -177,8 +178,8 @@ antigravity = { project = "reprobuild" }
 ```
 
 CPAF's artifact families (create, upload, access) are declared in the same file, under
-`[family.<name>]` exactly as CPAF's `.agents/cloud-artifacts.toml` shows (decision CENV-D5). The
-file never holds a credential.
+`[family.<name>]` tables CPAF's § Declaring the operations in a workspace defines (CENV-D5). The file never
+holds a credential.
 
 ### One setup fragment for every service
 
@@ -188,14 +189,19 @@ Every service runs the same three steps; only where they are written differs:
 
 1. **credential**: CPAF's access fragment for the service's tier (mint an installation token from
    the App key, or read the token the service holds). Tracing is off around it.
-2. **restore**: `restore.sh` of the family's current bundle, piped to `bash` with `--activate`;
-   the token reaches it through the environment or a file descriptor, never a command line
-   (reprobuild-pm change U1 below).
+2. **restore**: the family's signed `latest` pointer is read and verified, then its
+   `restore.sh` runs with `--activate` (CENV-D3); the token reaches it through the environment or
+   a file descriptor, never a command line (U1 below). The fragment then checks that the bundle
+   was restored and fails the setup when it was not: `restore.sh` exits 0 by design after
+   refusing a half, so a service would otherwise start a task without its software (reprobuild-pm
+   `Measurements/2026-12-16-Cloud-E2E-Bundle-Pilot.md` §2.4).
 3. **on-start**: the declared per-session commands, from the service's per-session hook where one
    exists (Claude Code's SessionStart hook, Antigravity's `terminals`, a Copilot setup step).
 
 Steps 1 and 2 run in the cached setup phase where the service has one, so a cached environment
-starts with the bundle in place.
+starts with the bundle in place. The fragment cannot assume root: on Codex the agent user has no
+root and no `sudo`, and its API-published configurations run no setup at all, so how a bundle's
+Nix half reaches a Codex task is settled by CENV-M0 before CENV-M7.
 
 ### Per-service routes
 
@@ -204,15 +210,15 @@ Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
 What each service offers for each layer, as documented or measured on 2026-12-15. A cell marked
 **probe** is checked live by CENV-M0 before any code depends on it.
 
-| Layer             | Claude Code cloud                                                                         | Codex cloud                                                                                                                                                                                                                        | Cursor / Grok Build                                                                                                                                                                       | Copilot cloud agent                                                                                                                                | Antigravity remote                                                                      |
-| ----------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Environment write | browser (CLD-M15 page route); no documented API; list via `GET /v1/environment_providers` | `POST /v1/environment-configs`, `PATCH …/{id}/draft`, `POST …/draft/approve` on `codex-cloud-backend.chatgpt.com` with the Codex login (verified 2026-12-16, CODEX-M1)                                                             | Environments API (public OpenAPI, read 2026-12-15): `POST`/`PATCH /v1/environments` with `environmentJson`, `POST …/builds` and build logs; or committed `.cursor/environment.json`       | committed `copilot-setup-steps.yml`                                                                                                                | committed `.agents/environment.json` + project setup script via `agy` `/projects` (pty) |
-| Setup phase       | setup script, cached ~2 days, ~5 min budget                                               | none for an API-published config: its `install_script` did not run in five threads, with or without a repository (2026-12-16); the web app runs setup in an onboarding thread whose snapshot it promotes. Restore route: **probe** | `install`, snapshot (30 days)                                                                                                                                                             | the workflow job, every task                                                                                                                       | `environment.json` `install`, then `env-setup.sh`, every conversation                   |
-| Credential slot   | embedded in setup text (CPAF); GitHub proxy serves only attached repositories             | `secrets` (`environment_variable` or `http_header` targets) with values through `/v1/environment-values`: **probe**                                                                                                                | `PUT /v1/environments/{id}/secrets/{name}` (`runtime_secret` or `environment_variable`, ≤ 4096 bytes); Build Secrets not settable by API; whether `install` sees the API types: **probe** | Agents secret, written by `PUT /repos/{o}/{r}/agents/secrets/{name}` or the org endpoint (both answered on 2026-12-15); env var in setup and agent | env var or network secret; which reaches setup: **probe**                               |
-| Launch            | `claude --cloud` in a pty (CLD-AREQ7)                                                     | `codex exec --cloud --env` (the `codex cloud` subcommands were removed on 2026-12-02), or ThreadService `Prewarm` + `AddUserMessage`                                                                                               | Cloud Agents API `POST /v1/agents` or `grok cloud send`                                                                                                                                   | `gh agent-task create` (gh ≥ 2.80, preview) or issue assignment                                                                                    | `agy --remote-agent` in a pty                                                           |
-| Follow            | `/v1/code/sessions` events (CLD-M4)                                                       | ThreadService `ReadThread` / `ListTurns` / `ListItems`                                                                                                                                                                             | Agents API status and conversation (poll)                                                                                                                                                 | `gh agent-task view --log --follow`, PR timeline                                                                                                   | pty transcript; the RPCs once RLP-AREQ9 lands                                           |
-| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                             | the thread's branch (`GitInfo`); route to GitHub: **probe**                                                                                                                                                                        | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
-| Hardware          | ~4 vCPU, ~16 GB, ~30 GB                                                                   | 2/8/8 GiB (Plus), 4/16/32 GiB (Pro+)                                                                                                                                                                                               | 4 vCPU, 15.6 GiB, 254 GB                                                                                                                                                                  | 2/8/14 GB private, 4/16/14 GB public, larger runners                                                                                               | 2 vCPU, 8 GiB + 8 swap, 98 GB                                                           |
+| Layer             | Claude Code cloud                                                                         | Codex cloud                                                                                                                                                                                                                                                                                                                                                                              | Cursor / Grok Build                                                                                                                                                                       | Copilot cloud agent                                                                                                                                | Antigravity remote                                                                      |
+| ----------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Environment write | browser (CLD-M15 page route); no documented API; list via `GET /v1/environment_providers` | `POST /v1/environment-configs`, `PATCH …/{id}/draft`, `POST …/draft/approve` on `codex-cloud-backend.chatgpt.com` with the Codex login (verified 2026-12-16, CODEX-M1)                                                                                                                                                                                                                   | Environments API (public OpenAPI, read 2026-12-15): `POST`/`PATCH /v1/environments` with `environmentJson`, `POST …/builds` and build logs; or committed `.cursor/environment.json`       | committed `copilot-setup-steps.yml`                                                                                                                | committed `.agents/environment.json` + project setup script via `agy` `/projects` (pty) |
+| Setup phase       | setup script, cached ~2 days, ~5 min budget                                               | none for an API-published config: its `install_script` ran in none of six threads on two configurations (CODEX-M1; Track G); the web app runs setup in an onboarding thread whose snapshot it promotes. The agent user has no root or `sudo`, so it cannot create `/nix`. Restore route (privileged onboarding phase, rootless Nix in a user namespace, or a relocated store): **probe** | `install`, snapshot (30 days)                                                                                                                                                             | the workflow job, every task                                                                                                                       | `environment.json` `install`, then `env-setup.sh`, every conversation                   |
+| Credential slot   | embedded in setup text (CPAF); GitHub proxy serves only attached repositories             | `secrets` (`environment_variable` or `http_header` targets) with values through `/v1/environment-values`: **probe**                                                                                                                                                                                                                                                                      | `PUT /v1/environments/{id}/secrets/{name}` (`runtime_secret` or `environment_variable`, ≤ 4096 bytes); Build Secrets not settable by API; whether `install` sees the API types: **probe** | Agents secret, written by `PUT /repos/{o}/{r}/agents/secrets/{name}` or the org endpoint (both answered on 2026-12-15); env var in setup and agent | env var or network secret; which reaches setup: **probe**                               |
+| Launch            | `claude --cloud` in a pty (CLD-AREQ7)                                                     | `codex exec --cloud --env` (the `codex cloud` subcommands were removed on 2026-12-02), or ThreadService `Prewarm` + `AddUserMessage`                                                                                                                                                                                                                                                     | Cloud Agents API `POST /v1/agents` or `grok cloud send`                                                                                                                                   | `gh agent-task create` (gh ≥ 2.80, preview) or issue assignment                                                                                    | `agy --remote-agent` in a pty                                                           |
+| Follow            | `/v1/code/sessions` events (CLD-M4)                                                       | ThreadService `ReadThread` / `ListTurns` / `ListItems`; a thread blocked by Codex's safety filter cannot be read back and is shown as such                                                                                                                                                                                                                                               | Agents API status and conversation (poll)                                                                                                                                                 | `gh agent-task view --log --follow`, PR timeline                                                                                                   | pty transcript; the RPCs once RLP-AREQ9 lands                                           |
+| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                             | the thread's branch (`GitInfo`); route to GitHub: **probe**                                                                                                                                                                                                                                                                                                                              | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
+| Hardware          | ~4 vCPU, ~16 GB, ~30 GB                                                                   | 2/8/8 GiB (Plus), 4/16/32 GiB (Pro+)                                                                                                                                                                                                                                                                                                                                                     | 4 vCPU, 15.6 GiB, 254 GB                                                                                                                                                                  | 2/8/14 GB private, 4/16/14 GB public, larger runners                                                                                               | 2 vCPU, 8 GiB + 8 swap, 98 GB                                                           |
 
 ### The `CloudService` trait and the registry
 
@@ -259,7 +265,7 @@ Existing `ah cloud` commands gain `--service <claude|codex|cursor|copilot|antigr
 
 ```
 ah cloud env render <env> --service <s> [--out DIR]   # golden-testable, writes nothing remote
-ah cloud env apply  <env> [--service <s>] [--account <a>] [--dry-run]
+ah cloud env apply  <env> [--service <s>] [--account <a>] [--dry-run] [--allow-unfit]
 ah cloud env status [<env>] [--json]                  # binding, digest drift, fit verdict
 ah cloud fit <env|selector> [--service <s>] [--json]  # CENV-AREQ5 verdict and figures
 ```
@@ -287,10 +293,17 @@ Serves: CENV-AREQ2; CPAF-AREQ1.
   issued for and never across a redirect to the asset host. Today neither reads anything but a
   public source (Workspace-Bundles §6.1: "only a public repository can be restored from at setup
   time").
-- **U2, the GitHub-release layout** if CENV-D2 keeps release assets: `repro bundle publish
+- **U2, the GitHub-release layout** (CENV-D2): `repro bundle publish
 --to=github-release:OWNER/REPO`, the counterpart of `--to=github:`.
 - **U3, a selection per service tier** (Workspace-Bundles §11, "a bundle whose Nix half exceeds
   the session's disk"), informed by Track B.
+- **U4, restore of a Nix half from an optimised store.** Nix store optimisation hard-links
+  identical symlinks; `tar` archives the second name as a hard link, and `restore.sh` accepts hard
+  links only to regular files, so every restore of such a half is refused (reprobuild-pm
+  `issues/2026-12-16-bundle-restore-refuses-a-nix-half-created-on-an-optimised-store-because-symlinks-are-hard-linked.md`,
+  `6a6768b1`). Every bundle made on a host with `auto-optimise-store` is affected, so U4 gates
+  CENV-M2 on every service.
+- **U5, signed `latest.json` and `restore.sh`** (Workspace-Bundles §11), required by CENV-D3.
 
 ### What this replaces
 
@@ -303,39 +316,32 @@ Serves: CENV-AREQ6.
   CLD-M15 and CODEX-M1 already do.
 - The `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, and every Devin reference.
 
-## Decisions awaiting the operator
+## Decisions
 
-Each lists the options and the recommendation; none is decided.
+Decided by the operator on 2026-12-16 (see the status line). Each states what the design does.
 
-- **CENV-D1, where the bundle transport lives.** (A) Reprobuild: U1 above, and Agent Harbor
-  only renders the one-line restore and the credential step. (B) Agent Harbor fetches the parts
-  itself. _Recommended: A._ B duplicates `restore.sh`'s verification, which reprobuild hardened
-  over a dozen landings.
-- **CENV-D2, the GitHub layout of the shipped upload.** (A) Reprobuild's existing `github:` orphan
-  branches, read through the contents API with the token: no new uploader, but git history grows
-  and every push is capped at 2 GB. (B) Release assets as CPAF-D1 says, via U2: assets up to 2 GiB,
-  pruning by deleting a release. (C) A private R2 bucket with a read-only token: no GitHub proxy
-  in the way on Claude Code. _Recommended: B_ as the shipped default (the operator's stated
-  shape), C as the second shipped access implementation if CENV-M0 shows that Claude Code's setup
-  phase cannot read the release through its GitHub proxy.
-- **CENV-D3, which bundle a cached environment restores.** CPAF's design pins the manifest digest
-  in the setup text. (A) Keep the pin: integrity anchored in the service's configuration, but every
-  publish rewrites every environment's setup text (on Claude Code through the operator's browser)
-  and rebuilds its cache. (B) The setup reads the family's `latest` pointer, verified part by
-  part as `restore.sh` does, and the per-session step tops up halves that changed since the cache
-  was built. The cost of B: until `latest.json` and `restore.sh` are signed, whoever can write the
-  artifact repository can run code in every environment's setup, which the pin prevents.
-  _Recommended: B,_ with signing (Workspace-Bundles §11) moved up to a prerequisite of CENV-M2.
-- **CENV-D4, one service-neutral core.** (A) Extract `ah-cloud-sessions` from `ah-claude-cloud`
-  and add services behind `CloudService`. (B) A crate per service beside `ah-claude-cloud`.
-  _Recommended: A,_ coordinated with `@cloud-mgr`, whose CLD milestones keep their code paths.
-- **CENV-D5, one workspace file.** (A) Fold CPAF's `.agents/cloud-artifacts.toml` into
-  `.agents/cloud-environments.toml`. (B) Keep two files. _Recommended: A;_ CPAF is unimplemented,
-  so no user has the old file.
-- **CENV-D6, drop Jules and Devin now** (CENV-AREQ6). _Recommended: yes;_ CPAF's tables lose
-  their two rows and gain Antigravity.
-- **CENV-D7, fit refusal.** (A) Refuse a selection that does not fit (CENV-AREQ5). (B) Warn only.
-  _Recommended: A,_ with `--allow-unfit` for a deliberate experiment.
+- **CENV-D1, the bundle transport lives in Reprobuild.** Reprobuild restores from a private
+  source (U1); Agent Harbor renders the one-line restore and the credential step and never fetches
+  bundle parts itself, so `restore.sh` stays the one verifier.
+- **CENV-D2, GitHub release assets carry the shipped upload.** Bundles are published as release
+  assets (U2): up to 2 GiB per asset, pruned by deleting a release. When CENV-M0 shows that Claude
+  Code's setup phase cannot read a release through its GitHub proxy, a private R2 bucket with a
+  read-only token is the second shipped access implementation, for Claude Code.
+- **CENV-D3, a cached environment restores the family's signed `latest` pointer.** The setup
+  text names the family, not a manifest digest, so a publish does not rewrite any service's
+  environment or rebuild its cache; the per-session step tops up halves that changed since the
+  cache was built. Because whoever can write the artifact repository would otherwise run code in
+  every environment's setup, `latest.json` and `restore.sh` are signed and verified first (U5), a
+  prerequisite of CENV-M2.
+- **CENV-D4, one service-neutral core.** `ah-cloud-sessions` is extracted from `ah-claude-cloud`
+  and every service implements `CloudService`, coordinated with `@cloud-mgr` so the CLD milestones
+  keep their code paths.
+- **CENV-D5, one workspace file.** CPAF's artifact families are declared in
+  `.agents/cloud-environments.toml`, the only file a workspace writes for cloud environments.
+- **CENV-D6, Jules and Devin are gone** (CENV-AREQ6): the specs no longer describe them, CPAF's
+  tables carry Antigravity instead, and CENV-M10 removes their code.
+- **CENV-D7, an unfit selection is refused** (CENV-AREQ5); `--allow-unfit` applies it anyway for a
+  deliberate experiment and records that it was given.
 
 ## Related documents
 

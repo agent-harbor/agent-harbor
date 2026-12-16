@@ -1,6 +1,6 @@
 # OpenAI Codex Cloud (`chatgpt.com/codex`) — Integration Notes
 
-<!-- cspell:words asenvcfg oaiproto CENV -->
+<!-- cspell:words asenvcfg oaiproto CENV ASan libvterm cebp -->
 
 > **Last verified**: 2026-12-14; the CLI surface re-read from the Codex source on **2026-12-15** (openai/codex `74d685f14c`)
 > **Evidence basis**: Official OpenAI Codex documentation (`developers.openai.com/codex`, `chatgpt.com/codex`), `@openai/codex` CLI command surface, and 2026 published environment specs.
@@ -49,6 +49,20 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
   - When creating an environment in the Web UI (or desktop app), Codex inspects your selected repositories, identifies toolchains/lockfiles, proposes install/setup commands (e.g., `npm ci`, `pip install`, `cargo fetch`), verifies the build, and lets you **publish** the environment.
   - Publishing saves a prepared filesystem snapshot; subsequent tasks clone from that baseline for fast startup.
   - _(Legacy environments separated a `setup` script run on cold build from a `maintenance` script run on cached containers up to 12 h; modern environments use Codex-assisted setup + published snapshots.)_
+- **Measured on 2026-12-16 (CODEX-M1 notes; Track G's live run on `cebp-nim-libvterm`):**
+  - A configuration's `install_script` is stored but does not run in threads started with
+    `codex exec --cloud --env <ENV_ID>`: six threads on two configurations, with and without an
+    attached repository, showed no trace of it. Publishing through `POST
+/v1/environment-configs/{id}/draft/approve` builds no container; `approve/begin` answers
+    "asynchronous approval requires an onboarding environment", so setup runs only in the web
+    app's onboarding thread, whose container snapshot the approval promotes. Whether that thread
+    runs privileged is not yet measured.
+  - The thread's agent user (`agent`, home `/home/agent`) has no root and no `sudo`. It cannot
+    create `/nix` or any other root-owned path, so a Nix store under `/nix/store` exists only if
+    the image or a privileged setup phase made it.
+  - The published network policy and working directory do apply: `disabled` arrives as
+    `/etc/codex/network-policy.json` with no egress rules (requests get 403 from the proxy), a
+    restricted allowlist admits its hosts (Codex adds `www.<host>`), and `cwd` holds.
 - **Network access & private connectivity:**
   - Configurable outbound proxy with toggleable internet access during agent execution (defaulting to restricted execution after setup to reduce prompt-injection / exfiltration risk).
   - Built-in package-registry presets (PyPI, npm, crates.io, Go proxies) plus custom domain allowlists.
@@ -96,8 +110,10 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
 ## Agent Harbor Integration & WebUI Gap-Closing
 
 - **Thread API for task execution:** the CLI's cloud threads run over the ThreadService above, so a launch is `codex exec --cloud --env <ENV_ID>` or, without the CLI, the same RPCs with the ChatGPT login (as `ah-claude-cloud` does for Claude Code). A thread's activation reports the branch, origin and commit it works on (`GitInfo`); how its changes reach GitHub since `apply` was removed is to be measured (CENV-M0).
+- **Environment writes over HTTPS:** create, edit and publish run against `codex-cloud-backend.chatgpt.com` with the Codex CLI login, without the page ([Browser-Automation/Codex.md](../Browser-Automation/Codex.md) § Environment operations; `ah cloud codex env`).
+- **Safety filter on readback:** a thread whose text discussed memory faults (`SIGSEGV`, `ASan`) was blocked by Codex's safety filter, and the CLI could not read back the completed thread or its diff (Track G, 2026-12-16). A follower must report such a block as its own state, not as a missing or failed thread.
 - **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/codex.rs` (`CodexAdapter`), `specs/Browser-Automation/Codex.md`, `ah browser` targeting `https://chatgpt.com/codex`):
-  - **Creating, updating, and publishing Cloud Environments** (discovering `<ENV_ID>`, binding single or multiple repositories, updating setup scripts, triggering fresh snapshot builds).
+  - **Driving the onboarding thread** that runs setup and snapshots its container (not yet mapped).
   - **Configuring network allowlists, Tailscale, and Network Secrets / Personal Vault entries.**
   - **Clicking "Create Pull Request"** directly from the cloud diff view , and inspecting full real-time container setup logs when a snapshot build fails.
 
