@@ -70,13 +70,16 @@ semantics, authentication, subscription/poll capabilities, and checkpoint format
 Package adapters through [Extensions](Extensions.md), reusing credential references,
 capability grants, option validation, and existing installation/activation authority.
 
-| Source          | Behavior                                                                                            |
-| --------------- | --------------------------------------------------------------------------------------------------- |
-| HTTP webhook    | Validate sender/credential, normalize an event, persist acceptance, and acknowledge.                |
-| Internal event  | Subscribe to the durable workspace/server feed with its cursor; includes fleet conditions (below).  |
-| Polling         | Query an external service, emit observations/events, and advance a durable cursor after acceptance. |
-| Schedule        | Reuse Scheduled Tasks recurrence, timezone, misfire, and run identity.                              |
-| Custom workflow | Run a bounded graph/program observation workflow through the shared operation API.                  |
+| Source          | Behavior                                                                                                                                                                                                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| HTTP webhook    | Validate sender/credential, normalize an event, persist acceptance, and acknowledge.                                                                                                                                                                                           |
+| Internal event  | Subscribe to the durable workspace/server feed with its cursor; includes fleet conditions (below).                                                                                                                                                                             |
+| Polling         | Query an external service, emit observations/events, and advance a durable cursor after acceptance.                                                                                                                                                                            |
+| Schedule        | Reuse Scheduled Tasks recurrence, timezone, misfire, and run identity.                                                                                                                                                                                                         |
+| Custom workflow | Run a bounded graph/program observation workflow through the shared operation API.                                                                                                                                                                                             |
+| Voice           | A voice app's triggers ([Voice-Apps.md](Voice-Apps.md#the-trigger-pipeline)): hits from paired voice endpoints, verified before acceptance; the accepted event carries the input mode, the speaker state, the endpoint and the verdict, and its dispatch is the voice session. |
+
+_Approved 2026-12-16 by ZK (VA-S6 voice trigger source)._
 
 First delivery: generic authenticated inbound webhooks and an outbound HTTP
 integration action, demonstrated with IFTTT and n8n. Provider-specific adapters

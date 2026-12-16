@@ -122,9 +122,13 @@ line = ".line"
 
 [[rules]]
 # Only the leading token is significant: "M7 (completed)" is accepted.
+# The ID grammar is Milestones-Files.md "Milestone ID Format": `-`-terminated
+# prefixes ([A-Z][A-Z0-9]*), then a phase-letter core (M0, F.13, IP-M1) or, after
+# at least one prefix, a numeric core (DEL-9, CXP-EVM-6, M-S0L-12, YH-3a). The
+# `milestone.recommended` heading rule uses the same expression.
 id = "document.current-milestone"
 select = '''[.children[] | select(.title | startswith("Document"))][0] | select(. != null and .properties.current_milestone != null) | {value: .properties.current_milestone, line: .property_lines.current_milestone}'''
-assert = '''[.value | splits("\\s+")][0] | test("^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*$")'''
+assert = '''[.value | splits("\\s+")][0] | test("^(([A-Z][A-Z0-9]*-)*[A-Z][A-Za-z0-9_.]*[0-9]|([A-Z][A-Z0-9]*-)+[0-9])[A-Za-z0-9_.]*$")'''
 message = "Invalid :current_milestone: ID"
 message_query = '''"Invalid milestone format '" + .value + "', expected an ID like M0, F.13, S.2, or IP-M1"'''
 line = ".line"
@@ -183,7 +187,7 @@ id = "milestone.recommended"
 select = '''def section($prefix): [.children[] | select(.title | startswith($prefix))][0];
 ["Spec Changes", "Deliverables", "Verification", "Implementation Details", "Implementation Notes", "Key Source Files", "Modules to Study", "Outstanding Tasks", "Goal", "Current Reality", "Out of scope", "References", "Notes", "Follow-up Tasks", "Deferred work", "Deferred", "Deviations", "Manual steps required", "Required Test Roots", "Supplementary verification"] as $allowed
 | (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[] | . as $milestone
-| {ok: (.title | test("^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*:\\s*.+$")), line: .line,
+| {ok: (.title | test("^(([A-Z][A-Z0-9]*-)*[A-Z][A-Za-z0-9_.]*[0-9]|([A-Z][A-Z0-9]*-)+[0-9])[A-Za-z0-9_.]*:\\s*.+$")), line: .line,
    message: ("Milestone title '" + .title + "' should match an ID like 'M0: <Name>' or 'F.13: <Name>'")},
   ( select(.properties | has("milestone_file") | not) | .children[] | .title as $title
     | {ok: any($allowed[]; . as $prefix | $title | startswith($prefix)), line: .line,
@@ -371,7 +375,7 @@ def approval_valid:
            and ([.record | capture("^(?<who>.*) \\(feedback (?<ref>.*)\\)$"), capture("^(?<who>.*) \\(relayed by (?<ref>.*)\\)$")][0]
                 | . != null and (.who | trim) != "" and (.ref | trim) != "")][0] // false);
 (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[]
-| select(.title | test("^\\s*([A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*\\s*:.*\\S"))
+| select(.title | test("^\\s*(([A-Za-z][A-Za-z0-9]*-)*[A-Za-z][A-Za-z0-9_.]*[0-9]|([A-Za-z][A-Za-z0-9]*-)+[0-9])[A-Za-z0-9_.]*\\s*:.*\\S"))
 | (.title | capture("^\\s*(?<id>[^:]*?)\\s*:").id) as $id
 | [ .children[] | select(.title | ascii_downcase | startswith("spec changes")) | . as $h
     | .items[] | . as $item | select(all($h.items[]; .line >= $item.line or item_end($h) <= $item.line))
@@ -459,7 +463,7 @@ def addressed_problem:
         end
     end;
 (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[]
-| select(.title | test("^\\s*([A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*[0-9][A-Za-z0-9_.]*\\s*:.*\\S"))
+| select(.title | test("^\\s*(([A-Za-z][A-Za-z0-9]*-)*[A-Za-z][A-Za-z0-9_.]*[0-9]|([A-Za-z][A-Za-z0-9]*-)+[0-9])[A-Za-z0-9_.]*\\s*:.*\\S"))
 | (.title | capture("^\\s*(?<id>[^:]*?)\\s*:").id) as $id
 | [.children[] | select(.title == "Deliverables")][0] | select(. != null) | . as $h
 | .items[] | select(.checkbox != null) | . as $item

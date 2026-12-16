@@ -1,4 +1,4 @@
-<!-- cSpell:ignore myorg myrepo vimrc -->
+<!-- cSpell:ignore myorg myrepo vimrc CENV -->
 
 # Jules Cloud Adapter
 
@@ -246,7 +246,7 @@ Submit a new coding task to Jules cloud.
 Jules starts N sessions for the same task: `sessionIds` lists every one (one entry when N is
 1), and `sessionId` is the first. Each is an ordinary cloud session; the user picks the best
 one. The rule is in
-[Jules-Cloud.md § Agent Harbor Integration Strategy](../specs/3rd-Party-Agents/Jules-Cloud.md#agent-harbor-integration-strategy).
+[Cloud-Environments.md § CENV-AREQ6](../specs/Cloud-Environments.md#cenv-areq6-non-goal-jules-and-devin-statusapproved).
 
 **Throws**: `CloudCodingAgentError` if submission fails
 
@@ -654,7 +654,7 @@ console.log('stderr:', result.stderr);
 
 - **Jules Documentation**: <https://jules.google/docs/cli/reference/>
 - **Jules Announcement**: <https://developers.googleblog.com/en/meet-jules-tools-a-command-line-companion-for-googles-async-coding-agent/>
-- **Spec Document**: `specs/3rd-Party-Agents/Jules-Cloud.md`
+- **Spec Document**: none. Jules is not supported ([Cloud-Environments.md](../specs/Cloud-Environments.md), CENV-AREQ6); CENV-M10 removes this adapter.
 - **Interface Definition**: `scripts/cloud-coding-interfaces.ts`
 - **Adapter Implementation**: `scripts/cloud-agents/jules-cloud-adapter.ts`
 

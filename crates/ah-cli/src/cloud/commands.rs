@@ -142,6 +142,15 @@ pub enum CloudCommands {
         #[command(subcommand)]
         command: super::aws::AwsCommands,
     },
+    /// Codex Cloud: environment configurations (`env list|show|create|update`)
+    ///
+    /// Reads the Codex CLI's ChatGPT login and never refreshes it.
+    /// `specs/Browser-Automation/Codex.md` § Environment operations is the
+    /// reference.
+    Codex {
+        #[command(subcommand)]
+        command: super::codex::CodexCommands,
+    },
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -463,6 +472,7 @@ pub async fn handle_cloud_command(
         CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
         CloudCommands::Resets { command } => super::resets::run(&ctx, &command).await,
         CloudCommands::Aws { command } => super::aws::run(command, json).await,
+        CloudCommands::Codex { command } => super::codex::run(command, json).await,
     }
 }
 

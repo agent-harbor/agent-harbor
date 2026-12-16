@@ -20,9 +20,16 @@ Every command takes:
 
 ```text
 OPTIONS
-  --server <NAME|URL>     Target server (default: the configured hub)
+  --server <NAME|URL>     Target server (default: the configured hub; for
+                          ah fleet balance, this machine's daemon)
   --json                  Machine-readable output: the REST resource's JSON
 ```
+
+`ah fleet balance` without `--server` or `--api-base-url` asks this
+machine's daemon, whatever hub the configuration, `AH_REMOTE_SERVER`,
+`AH_REST_BASE_URL` or the hub-token variables name (choices of 2026-12-13
+and 2026-12-16, below). `--api-base-url` and `AH_API_BASE_URL` select the
+server, as [Remote-Mode.md §4](../Remote-Mode.md) says for every command.
 
 ## `ah fleet balance`
 
@@ -66,6 +73,82 @@ Sessions are shown rounded to whole numbers. The `OPERATOR` column and the
 [`fleet.backlog_low`](../Fleet-Balance/Backlog-Remedies.md#the-low-backlog-condition-fleetbacklog_low)
 alert holds, is proposed (2026-11-26); its data is
 `GET /api/v1/fleet/backlog-low`.
+
+_Choices made in implementation, 2026-12-13 (decided by agent-upgrades for
+FBAL-M4; ☐ not yet approved by the operator):_
+
+- Without `--server`, `ah fleet balance` asks this machine's daemon, which
+  computes the balance, not the configured hub.
+- Exit status: 0 on success, 1 when the command fails for another reason
+  (2026-12-14, below), 2 for usage errors, 3 when the server does not compute
+  the balance (`501`), 4 when the server cannot be reached, and 5 when it
+  refuses the caller (`401`, `403`).
+- The table shows whole numbers, and `-` for an unknown operator or backlog
+  supply and for a pool with no deficit. `ON YOU` is the pool's work waiting
+  on the operator, all kinds together. The `Operator:` and `Perishable:`
+  lines appear only when the snapshot has an operator block or perishable
+  surplus. `--json` prints the REST body. `--history` and `--watch` are not
+  served yet and are refused as usage errors; the `Backlog low:` line waits
+  for its endpoint.
+
+_Choices made in implementation, 2026-12-14 (decided by agent-upgrades for
+FBAL-M4; ☐ awaiting the operator):_
+
+- `--operator` adds one line under `Operator:`, with the basis, the attention
+  one session-hour needs, the attention available per hour, and `capped` when
+  `O` was capped at `fleet.balance.operator.max-sessions`:
+
+  ```text
+    basis measured · attention 3.0 min per session-hour · 18.5 min available per hour
+  ```
+
+- `--accounts` and `--executors` print one line per account or executor
+  under the table: `Account <id>: <n> sessions`, `Executor <id>: <n> sessions`.
+- Exit status 1 means the command failed for any other reason: a server
+  error, a snapshot that does not read, or anything the statuses above do not
+  cover. Every status but 0 prints its reason on stderr.
+
+_Choices made in implementation, 2026-12-15 (decided by agent-upgrades
+2026-12-15, ☐ awaiting the operator):_
+
+- `--step` is a later option, served with `--history`. Until then it is
+  refused as a usage error (exit 2), as `--history` is.
+- `--json` honours `--pool`: it prints that pool's object from the
+  snapshot's `pools`, not the whole body.
+- `--remote-server` names a server as `--server` does: either one makes the
+  command ask that server instead of this machine's daemon.
+- _Decided by agent-upgrades 2026-12-16, ☐ awaiting the operator; reverses
+  2026-12-15 (2):_ `AH_API_BASE_URL`, whether from the environment or set
+  by `ah` from `--api-base-url`, makes `ah fleet balance` ask that server
+  and never this machine's daemon, exactly as
+  [Remote-Mode.md §4](../Remote-Mode.md) says for every command (and, as
+  there, before `--server`). The local-daemon default of 2026-12-13
+  concerns only a hub set in the configuration (`remote-server`),
+  `AH_REMOTE_SERVER`, `AH_REST_BASE_URL` and the hub-token variables
+  (`AH_API_KEY`, `AH_JWT`, `AH_BEARER`, `AH_REST_TOKEN`, `AH_REST_BEARER`):
+  those do not redirect the command, and the default stays this machine's
+  daemon. `--server` and `--remote-server` still select a server.
+- `--api-key` or `--bearer-token` without a server (`--server`,
+  `--remote-server`, `--api-base-url` or `AH_API_BASE_URL`) is a usage
+  error (exit 2): the daemon is asked with its own GUI token, and the key
+  would be dropped.
+- `--pool` with a name the snapshot does not know is a usage error (exit 2),
+  in table and `--json` mode alike; stderr says `unknown pool <name>` and
+  lists the known pools. A known pool without data yet (`any`, which every
+  server knows, before the server has a row for it) prints the header, or
+  with `--json` an object naming the pool with every other member `null`,
+  and exits 0.
+- The `ah_fleet_balance_sessions` HELP text stays as
+  [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics)
+  gives it; that an unknown supply has no series is stated in
+  [Balance-Model.md → Interfaces](../Fleet-Balance/Balance-Model.md#interfaces).
+
+Known limitations:
+
+- When this machine's daemon refuses to mint the GUI token, the command
+  exits 4, as when the daemon cannot be reached: `webui::cli_ui_credential`
+  does not report which of the two happened
+  (`issues/2026-12-15-ah-fleet-balance-cannot-tell-a-refused-gui-token-from-an-unreachable-daemon.org`).
 
 ## `ah fleet remedy`
 
