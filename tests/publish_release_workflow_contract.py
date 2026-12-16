@@ -288,15 +288,30 @@ mkdir -p "$dir"
 printf '%s\\n' "$name" >"$dir/$file"
 """
 
-# `nix develop [flags] -c <command...>` runs <command...> (the dev shell only
-# puts rclone on PATH, which the fake below already is).
+# `nix develop [flags] -c <command...>` and `nix shell [flags] <packages...>
+# -c <command...>` run <command...>: the dev shell only puts rclone on PATH,
+# and the fleet-name scan's `nix shell` only brings python3, just and archive
+# tools, which the fakes below stand in for.
 FAKE_NIX = """#!/usr/bin/env bash
 set -euo pipefail
-[[ "$1" == "develop" ]] || { echo "fake nix: unexpected command: $*" >&2; exit 97; }
+[[ "$1" == "develop" || "$1" == "shell" ]] || { echo "fake nix: unexpected command: $*" >&2; exit 97; }
 while (($#)) && [[ "$1" != "-c" ]]; do shift; done
 (($#)) || { echo "fake nix: no -c command" >&2; exit 97; }
 shift
 exec "$@"
+"""
+
+# `just check-release-fleet-names <paths...>`: records its arguments and
+# passes. The publish job runs the real checker on real release artifacts;
+# this contract's artifacts are placeholders the checker would rightly refuse
+# (a `.dmg` that is not a disk image cannot be opened), and the checker has
+# its own tests (tests/release_fleet_names_test.py). What this contract checks
+# is that the scan runs, on `dist`, before anything is published.
+FAKE_JUST = """#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == "check-release-fleet-names" ]] || { echo "fake just: unexpected recipe: $*" >&2; exit 97; }
+shift
+printf '%s\\n' "$*" >>"$FAKE_JUST_LOG"
 """
 
 # Records the destination (last argument) of every `rclone copyto`.
@@ -807,7 +822,7 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
         cwd = Path(tmp)
         workspace = cwd / "workspace"
         bin_dir = cwd / "bin"
-        for name, content in (("gh", FAKE_GH), ("nix", FAKE_NIX), ("rclone", FAKE_RCLONE)):
+        for name, content in (("gh", FAKE_GH), ("nix", FAKE_NIX), ("rclone", FAKE_RCLONE), ("just", FAKE_JUST)):
             install_executable(bin_dir / name, content)
         for script in R2_SCRIPTS:
             install_executable(
@@ -831,7 +846,7 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
         (cwd / "runner-temp").mkdir()
         logs = {
             name: cwd / f"{name}.log"
-            for name in ("downloads", "releases", "rclone", "homebrew", "ancestry", "output")
+            for name in ("downloads", "releases", "rclone", "homebrew", "ancestry", "output", "just")
         }
         for log in logs.values():
             log.write_text("", encoding="utf-8")
@@ -845,6 +860,7 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
             "FAKE_GH_FILES": "\n".join(f"{k} {v}" for k, v in ARTIFACT_FILES.items()),
             "FAKE_GH_MISSING": scenario.missing,
             "FAKE_RCLONE_LOG": str(logs["rclone"]),
+            "FAKE_JUST_LOG": str(logs["just"]),
             "FAKE_HOMEBREW_LOG": str(logs["homebrew"]),
             "FAKE_HOMEBREW_STATUS": str(scenario.homebrew_status),
             "FAKE_GH_HEAD_SHA": FAKE_HEAD_SHA,
@@ -1185,8 +1201,8 @@ def mutation_suite(text: str) -> int:
             "      actions: read\n", "      actions: read\n      pull-requests: write\n"
         ),
         "job-level-token-env": mutate(
-            "    timeout-minutes: 120\n",
-            "    timeout-minutes: 120\n"
+            "    timeout-minutes: 360\n",
+            "    timeout-minutes: 360\n"
             "    env:\n      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n",
         ),
         "r2-step-gets-job-token": mutate(
