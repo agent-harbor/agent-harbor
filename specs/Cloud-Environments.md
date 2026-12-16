@@ -203,6 +203,27 @@ starts with the bundle in place. The fragment cannot assume root: on Codex the a
 root and no `sudo`, and its API-published configurations run no setup at all, so how a bundle's
 Nix half reaches a Codex task is settled by CENV-M0 before CENV-M7.
 
+### Bundles made for cloud environments
+
+Serves: CENV-AREQ2.
+
+A bundle a cloud environment restores is created so its build records hold on another host:
+
+- **Portable records.** `repro bundle create` and the runs that warm its native half use
+  `--tool-provisioning=nix` with `REPRO_PORTABLE_CACHE=1`. Under `--tool-provisioning=path`
+  every record is `cachePortability: local-only` and no cache hit crosses hosts, even at identical
+  paths with identical toolchains: the cloud E2E pilot's fresh VM launched 265 actions and hit
+  none (reprobuild-pm `Measurements/2026-12-16-Cloud-E2E-Bundle-Pilot.md`, `f6b2e14a`).
+- **Warmed in the bundle's own shell.** The native half is warmed inside the selection's dev
+  shell from the bundle's Nix half, never the creating host's profile, so its records name the
+  tools the task will run.
+- **Checked before publishing.** Creation reports how many native records are portable and how
+  many reference store paths outside the Nix half; CENV-M2 refuses to publish a bundle whose
+  native half is not portable, naming the reason.
+
+The Nix half itself carries across hosts: on a fresh GitHub-hosted VM the pilot restored 1.1 GB
+in 32 to 41 s and all 132 tests of the selection built and passed.
+
 ### Per-service routes
 
 Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
@@ -304,6 +325,11 @@ Serves: CENV-AREQ2; CPAF-AREQ1.
   `6a6768b1`). Every bundle made on a host with `auto-optimise-store` is affected, so U4 gates
   CENV-M2 on every service.
 - **U5, signed `latest.json` and `restore.sh`** (Workspace-Bundles §11), required by CENV-D3.
+- **U6, restore and activation without root.** `restore.sh --activate` writes
+  `/etc/profile.d/zz-repro-bundle.sh` and fails the whole restore for a non-root user after every
+  half was restored (the pilot's GitHub `runner`; Codex's agent user has no root or `sudo` at
+  all). Activation goes to a profile the user can write, and a restore that cannot create `/nix`
+  reports that before downloading anything.
 
 ### What this replaces
 

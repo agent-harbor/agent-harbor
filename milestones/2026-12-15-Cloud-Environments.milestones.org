@@ -26,7 +26,7 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CENV-M0 live probes | needs a host holding the five services' logins (m1-mini for Claude Code, through @cloud-mgr) | | none |
-   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
+   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5, U6) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
    | CENV-M2 CPAF GitHub-release route | unassigned | | M1, CENV-M0 (Claude Code proxy probe) |
    | CENV-M3 declaration and renderers | unassigned | | none |
    | CENV-M4 service-neutral core | with @cloud-mgr | | none |
@@ -66,7 +66,7 @@
       description: each probe answer in the service notes names the date, the service session or task id and the observed status code or output.
       status: pending
 
-** CENV-M1: Reprobuild restore prerequisites: private source (U1), optimised stores (U4), signed pointer (U5)
+** CENV-M1: Reprobuild restore prerequisites: private source (U1), optimised stores (U4), signed pointer (U5), no root (U6)
    :PROPERTIES:
    :status: planned
    :depends_on:
@@ -74,13 +74,14 @@
 
    Upstream in reprobuild, specified in reprobuild-pm `spec/Workspace-Bundles.md`
    (amendments approved there before code). Serves CPAF-AREQ1 and CENV-AREQ2. U1, U4 and U5
-   are independent of each other and can be driven in parallel.
+   are independent of each other and can be driven in parallel (U6 as well).
 
 *** Deliverables
     - [ ] Spec amendment in reprobuild-pm, approved by a named human.
     - [ ] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect.
     - [ ] U4: a Nix half created on a store with `auto-optimise-store` restores (reprobuild-pm issue of 2026-12-16, =6a6768b1=); today every such restore is refused.
     - [ ] U5: `latest.json` and `restore.sh` are signed, and the restore verifies them before running anything (Workspace-Bundles §11; CENV-D3).
+    - [ ] U6: a non-root user restores and activates (activation into a profile the user can write; a restore that cannot create `/nix` says so before downloading). Not yet filed in reprobuild-pm; the CEBP pilot record marks it "to file".
 
 *** Verification
     - test_name: restore_from_a_private_source_with_a_token
@@ -91,6 +92,9 @@
       status: pending
     - test_name: restore_of_an_optimised_store_nix_half
       description: a bundle created from a store whose identical symlinks are hard-linked restores on a fresh host, and its paths match the source.
+      status: pending
+    - test_name: restore_and_activate_as_a_non_root_user
+      description: as a user who cannot write `/etc/profile.d`, `restore.sh --activate` restores every half and activates; a new login shell of that user has the bundle's dev shell.
       status: pending
     - test_name: restore_refuses_an_unsigned_or_altered_pointer
       description: an altered `latest.json` or `restore.sh`, or one without a valid signature, is refused before any part is fetched or run.
@@ -107,12 +111,16 @@
 *** Deliverables
     - [ ] The setup fragment verifies the signed `latest.json` and `restore.sh` (U5) before running anything, and fails the setup when the bundle was not restored (`restore.sh` exits 0 after refusing a half).
     - [ ] The artifact-reader GitHub App and its per-service keys, in the operator's credential store.
+    - [ ] Bundles for cloud environments are created and warmed under `--tool-provisioning=nix` with `REPRO_PORTABLE_CACHE=1`, inside the bundle's own dev shell; publishing refuses a bundle whose native half is not portable (Cloud-Environments.md § Bundles made for cloud environments).
     - [ ] create and upload through `repro bundle create` / `publish --to=github-release:` (U2, CENV-D2); access as the setup fragment of Cloud-Environments.md; a private R2 route for Claude Code if CENV-M0 shows its proxy cannot read releases.
     - [ ] provision for Claude Code (browser route of CLD-M15), Copilot (commit and secret), Cursor (API or commit).
 
 *** Verification
     - test_name: cpaf_restore_on_each_service
       description: CPAF-AREQ1's observation on each provisioned service; a credential search of committed files, setup logs and transcripts finds nothing.
+      status: pending
+    - test_name: bundle_cache_hits_across_hosts
+      description: a bundle created on one host and restored on a fresh VM of another serves cache hits for the selection's build there; a bundle created under `--tool-provisioning=path` is refused at publish naming its local-only records.
       status: pending
     - test_name: cpaf_revoking_one_service_key
       description: deleting one service's App key makes that service's next restore fail with a named error while another service still restores.
