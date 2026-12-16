@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Generalize task starting point management across all execution contexts (local, REST server, devcontainer, VM)
-  :related_specs: [[file:../specs/Session-Starting-Points.md][Session-Starting-Points.md]], [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:Cloud-VM-Adapters.status.md][Cloud-VM-Adapters.status.md]], [[file:../specs/SSH-Remote-Sessions.md][SSH-Remote-Sessions.md]], [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:../specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Sandboxing-Strategies.md]], [[file:../specs/VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]], [[file:../specs/Nix-Devcontainer/Devcontainer-Design.md][Devcontainer-Design.md]]
+  :related_specs: [[file:../specs/Session-Starting-Points.md][Session-Starting-Points.md]], [[file:../specs/Project-VM-Recipes.md][Project-VM-Recipes.md]], [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]], [[file:../docs/archive/milestone-status/Cloud-VM-Adapters.md][Cloud-VM-Adapters.status.md]], [[file:../specs/SSH-Remote-Sessions.md][SSH-Remote-Sessions.md]], [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:../specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Sandboxing-Strategies.md]], [[file:../specs/VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]], [[file:../specs/Nix-Devcontainer/Devcontainer-Design.md][Devcontainer-Design.md]]
   :END:
 
   This initiative generalizes the snapshot-based workspace provisioning currently

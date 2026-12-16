@@ -1,0 +1,80 @@
+#+TITLE: The platform migration test calls mark_delivery_failed without org_id, so migration_pg no longer compiles
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-14
+  :observed_in: agent-harbor @ origin/agents 7acb241fdb with platform at its pin 863cec96bb (unchanged on platform origin/agents 1a0598b)
+  :area: =platform/crates/ah-migrate-hosted/tests/migration_pg.rs= (about line 580), =crates/ah-bot-manager/src/bindings.rs= (=ChatBindingStore::mark_delivery_failed=)
+  :spec: =specs/State-Persistence.md= ("Hosted forced-RLS / security-scoped-tables coverage"; =migration_pg= is the platform suite that checks it on every tenant table)
+  :platform_fix: 31826a45e27feae0a710bfe96a400868990dcb24 (2026-12-14, on platform agents; not yet pinned by agents)
+  :END:
+
+* Observed
+
+  =068801b40e= ("fix(ah-rest-server): authenticate inbound email before it
+  acts") gave =ChatBindingStore::mark_delivery_failed= a third parameter,
+  =org_id=, so that the update runs in a tenant transaction. The platform
+  test that exercises the current =ChatBindingStore= still calls it with
+  two arguments:
+
+  #+begin_src rust
+  store
+      .mark_delivery_failed("email", &platform_user)
+  #+end_src
+
+  so =cargo nextest run --manifest-path platform/Cargo.toml -p
+  ah-migrate-hosted --test migration_pg= stops at compile time:
+
+  #+begin_example
+  error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+     --> crates/ah-migrate-hosted/tests/migration_pg.rs:580:10
+  #+end_example
+
+  Every test in =migration_pg= is lost with it, including each table's
+  forced-tenant-isolation check. Found by the FBAL-M4 batch 3 post-merge
+  run (=fbal-feed= evidence =m4c-postmerge.log=, 2026-12-14).
+
+* Expected
+
+  =migration_pg= builds and runs against the agent-harbor tree that pins
+  it: the platform test passes the binding's =org_id= (the =org_id= it
+  created the binding under) to =mark_delivery_failed=.
+
+* Fix
+
+  Platform-side, one line: pass =&org_id= (the test's
+  =current-binding-org-…= org) as the third argument at
+  =migration_pg.rs:580=, then land on platform =agents= and move the
+  pin.
+
+* Status (2026-12-16)
+
+  The platform half landed: =31826a45e2= (=test(migrate): adapt
+  migration_pg.rs:580 to mark_delivery_failed's org_id=, 2026-12-14) is on
+  platform =agents=. The pin did not move with it. agents' pin went from
+  =863cec96= to =867cecb= (M33, 2026-12-10, =45373f1af26=), which predates
+  =31826a45e2=, so on agents =2a5610a4bf= =migration_pg= still stops at the
+  same single error:
+
+  #+begin_example
+  error[E0061]: this method takes 3 arguments but 2 arguments were supplied
+     --> crates/ah-migrate-hosted/tests/migration_pg.rs:580:10
+  #+end_example
+
+  What remains is a platform pin bump on agents, moved in all six places
+  that name the revision, to a platform =agents= commit that contains
+  =4b4710dbbe= (2026-12-14, =test(migrate): force tenant isolation on the
+  fleet balance history tables=, FBAL batch 3's test), not only
+  =31826a45e2=: =4b4710d= builds on =31826a45e2= and is missing from
+  =867cecb= too, so a pin at =31826a45e2= would still leave batch 3's
+  tenant-isolation test out of agents. The 0.6.29 release's landing (=pin-0.6.29-land=) does not move
+  the pin: it pins =3413f0c=, a Cargo.lock-only merge onto =867cecb=, so the
+  error is unchanged there.
+
+  =3413f0c= lives only on platform branch =release-0.6.29-lock-m33=: its
+  merge into platform =agents= is refused for now, because platform
+  =agents='s lock (since =870e0f9=) carries Hub-Synced-Session-Search
+  edges agent-harbor =agents= does not have yet. Never delete that branch
+  while agents pins =3413f0c=; the pin bump above, to a platform =agents=
+  commit, retires the need for it.

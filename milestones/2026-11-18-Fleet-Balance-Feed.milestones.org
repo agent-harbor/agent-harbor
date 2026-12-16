@@ -347,15 +347,76 @@
      capacity has no configuration or model. Until one exists every open
      remedy counts, which errs towards =remedies-left=
      (=near_limit.rs=, =reasonable_remedies_exhausted=).
+   - Open follow-up (FBAL-M4-CLOCK, 2026-12-14, agent-upgrades): the balance
+     history's hourly maintenance cadence is not pinned by a test. The
+     verifier's batch 3 mutant M5 survives: in
+     =crates/ah-rest-server/src/fleet_balance/aggregator.rs= (=record_history=),
+     maintenance due at =snapshot.at - *last >= chrono::Duration::zero()=
+     instead of =>= history::MAINTENANCE_INTERVAL=, so it would run on every
+     sample. Pinning the cadence needs a controllable clock in the aggregator
+     (its =now= comes from =Utc::now()= in =sample_one=); until then only
+     =test_the_aggregator_records_the_history_of_its_samples= drives the
+     aggregator into the history.
+   - Open follow-up (FBAL-M4-METRICS-CONSISTENCY, 2026-12-15, agent-upgrades):
+     two consistency gaps of the balance metrics that the batch 4 verifier
+     found (=crates/ah-rest-server/src/fleet_balance/metrics.rs=).
+     - N3: a scrape between the reset and the writes sees every pool at 0.
+       The three =reset()= calls in =export_snapshot= and the =set()= calls
+       after them are not atomic with respect to =render()=. A scrape that
+       lands in that window (microseconds, once per sample) reads every
+       pool's supplies and binding flags as 0: rare, but a false "all
+       capacity gone" sample. Fix: write the new values first, then zero only
+       the series this snapshot did not write.
+     - N4: the quota counter goes flat after retention pruning. The counter
+       is =raise_to= the stored total over all time; when retention prunes
+       old =quota_expired= rows the stored total drops, and the counter stays
+       flat until new waste exceeds the pruned amount, so the waste is
+       undercounted for that long (with the default of 400 days, only a
+       long-lived process sees it). Its export also re-reads all the waste,
+       of every kind, every hour (=waste(.., "", "~")=), filtered in Rust.
+       Filtering by kind, or keeping a running delta from =maintain='s newly
+       recorded events, would fix both.
+   - Open follow-up (FBAL-M4-CLI-EDGES, 2026-12-16, agent-upgrades): three
+     edges the batch 4 verifier's re-check found (N9 to N11 of
+     =fixes/fbal-feed/evidence/verify-m4d-report.md=, "Re-check, 2026-12-16").
+     - N9: a renewal that fails on the network exits 5, not 4. Every renewal
+       error is wrapped as =CredentialRenewalFailed=
+       (=crates/ah-cli/src/rest_cli.rs=, =send_authorized=), so a renewal
+       that fails only because the network to the hub dropped reads as
+       refused. Telling them apart needs the renewal to report a transport
+       failure separately from a refusal.
+     - N10: the aggregator's quota-counter wiring is untested. Deleting the
+       =metrics::export_quota_expired(..)= call in =record_history=
+       (=crates/ah-rest-server/src/fleet_balance/aggregator.rs=, after a
+       successful =maintain=) fails no test or mutant, unlike the gauge
+       wiring. It belongs with FBAL-M4-CLOCK's aggregator-clock test, which
+       can drive the hourly maintenance.
+     - N11: an unreadable stored login or catalog entry exits 2, not 1.
+       =server_target= (=crates/ah-cli/src/fleet_balance_cli.rs=) maps every
+       =for_server_in= error to a usage error, including reading a stored
+       =ah login= session or a catalog entry that exists but does not read
+       (a locked credential store). Those are failures, exit 1.
+     - N12 (verifier's confirmation, 2026-12-16): no test sets both
+       =AH_API_BASE_URL= and =--server=, so swapping their precedence in
+       =FleetBalanceArgs::target()= (=AH_API_BASE_URL= wins, as in
+       =resolve_target_endpoint=) would go unnoticed. One more assertion in
+       =test_the_direct_api_base_url_names_the_server= covers it.
+   - Open follow-up (FBAL-M4-FAULTS, 2026-12-14, agent-upgrades): the hub's
+     =quota_expired= scan has no account-health records, so it cannot apply
+     Loss-Metrics.md LOSS-INV5: a window that ends while the account is
+     suspended counts as =quota_expired= here but as unreachable in the
+     proxy's =ah_ull_*= metrics. Until the proxy's health episodes reach the
+     hub as fault spans, =quota_expired= is an upper bound on that loss
+     (Balance-Model.md, 2026-12-14 choice; =fleet_balance/history.rs=).
 
 *** Deliverables
     - [X] Tests first for the remedy record and its lifecycle (Remedies.md), without any remedy kind, including ranking out (=offered= back to =proposed= under the same id), dismissal from =in_progress= and =waiting_on_person=, and =waiting_on_person= failing on a cancelled or expired request.
     - [X] =near_limit= computed for the fleet: condition 4 of Remedies.md § Near the practical limit counts the remedies of every pool.
     - Moved to the rental plan (agent-upgrades, 2026-12-09): a remedy policy's admission reserves one unit and the option's highest cost to month end against its caps in one transaction per enabling scope (Remedies.md § Spend authority, Admission reserves), for the rental policy's =monthly-cap= and =max-executors=.
     - [X] =GET= of the remedies for the popup, in the shape Fleet-Popup.md uses.
-    - [ ] =GET /api/v1/fleet/balance/history= with samples and waste events.
-    - [ ] The metrics listed in Balance-Model.md Interfaces.
-    - [ ] =ah fleet balance= against the endpoint.
+    - [X] =GET /api/v1/fleet/balance/history= with samples and waste events.
+    - [X] The metrics listed in Balance-Model.md Interfaces.
+    - [X] =ah fleet balance= against the endpoint.
 
 *** Verification
     - test_name: test_remedy_lifecycle_transitions_follow_the_spec
@@ -380,11 +441,13 @@
 
     - test_name: test_window_rollover_records_a_quota_expired_event
       description: A rollover with known unused quota records one event of the expected size.
-      status: pending
+      status: passing
+      note: crates/ah-rest-server/tests/fleet_balance_history.rs; RED evidence/m4c-red-4.log, GREEN evidence/m4c-green-2.log (2026-12-12/13). =quota_expired= is an upper bound until FBAL-M4-FAULTS.
 
     - test_name: e2e_ah_fleet_balance_prints_the_snapshot
       description: The CLI output shows the same binding resource as the REST snapshot.
-      status: pending
+      status: passing
+      note: crates/ah-cli/tests/daemon_rest.rs; RED evidence/m4c-m4d-redb.log (2026-12-15), GREEN evidence/m4c-m4d-green1b.log (2026-12-16). Mutation: 28 mutants, all RED (m4c-m4d-red*-*.log).
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Remedies.md=, =specs/CLI/fleet.md=, =specs/Fleet-Observability.md= section 5.

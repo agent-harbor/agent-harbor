@@ -48,6 +48,35 @@ command that fixes it.
 
 The checked-in runtime config is `configs/voice/local-models.toml`.
 
+## Kokoro Voices
+
+A Kokoro model selects its voice by speaker ID, and each Kokoro release
+numbers its speakers differently. A voice name or `speaker_id` therefore
+names a speaker only within the release of the configured `model`:
+
+| Release | Model directories                                       | Speakers | English voices (speaker ID)                                | Default voice  |
+| ------- | ------------------------------------------------------- | -------- | ---------------------------------------------------------- | -------------- |
+| v1.1    | `kokoro-multi-lang-v1_1`, `kokoro-int8-multi-lang-v1_1` | 103      | `af_maple` (0), `af_sol` (1), `bf_vale` (2)                | `af_maple` (0) |
+| v1.0    | `kokoro-multi-lang-v1_0`, `kokoro-int8-multi-lang-v1_0` | 54       | 0-27 (`af_*`, `am_*`, `bf_*`, `bm_*`), e.g. `af_heart` (3) | `af_heart` (3) |
+
+The shipped profile uses the v1.1 int8 model with `af_maple` (speaker 0).
+v1.1 has no `af_heart`: its speaker 3 is the Chinese voice `zf_001`. The
+names come from each model's own `speaker_names` ONNX metadata; the full
+tables are in `crates/ah-voice/src/kokoro_speakers.rs` and on the sherpa-onnx
+[v1.1](https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese-English/kokoro-multi-lang-v1_1.html)
+and
+[v1.0](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/kokoro.html#map-between-speaker-id-and-speaker-name)
+pages.
+
+To change the voice, set `voice` and `speaker_id` to the same speaker of the
+model's release, or set only `voice` and let the backend look up its speaker
+ID. A model directory with another name resolves voice names against the
+v1.0 table. When the shipped model moves to a new release, add that release's
+table to `kokoro_speakers.rs` first. The test
+`cargo test -p ah-voice --test kokoro_speaker_map` fails while the shipped
+config names a model that no table claims, or a voice and speaker ID that
+disagree with its table.
+
 ## Samples and Playback
 
 Synthesize and play a sentence with the default fixture backend:

@@ -207,16 +207,17 @@ NODESCRIPT
 echo "📝 Generating sw.js..."
 # The worker uploads queued notes with the page's own queue module
 # (src/lib/notes/note-queue.ts), bundled as the global AHNotes rather than
-# written twice.
-# Through esbuild's API under `node`, not `npx esbuild`: the package's bin
-# launcher starts with `#!/usr/bin/env node`, which does not exist in the Nix
-# build sandbox (ah-webui-csr failed there with "bad interpreter"); the API
-# runs esbuild's native binary directly.
-node -e "require('esbuild').buildSync({
-  entryPoints: ['src/lib/notes/note-queue.ts'], bundle: true, format: 'iife',
-  globalName: 'AHNotes', target: 'es2020', logLevel: 'warning',
-  outfile: 'dist/sw-notes.js',
-})"
+# written twice. It is built by Vite with sw-notes.config.ts: the app's source
+# aliases and its l10n plugin, which compiles the module's `t` tags; a bare
+# esbuild bundle could not resolve @agent-harbor/webui-shared/l10n, and no
+# plugin would have rewritten its tags (specs/Localization.md § Message API).
+# Through Vite's API under `node`, not `npx vite`: a package's bin launcher
+# starts with `#!/usr/bin/env node`, which does not exist in the Nix build
+# sandbox (ah-webui-csr failed there with "bad interpreter").
+node --input-type=module -e "
+import { build } from 'vite';
+await build({ configFile: 'sw-notes.config.ts', logLevel: 'warn' });
+"
 node <<'NODESCRIPT'
 const crypto = require('crypto');
 const fs = require('fs');
@@ -238,6 +239,18 @@ for (const asset of assets) {
 }
 const shell = { version: hash.digest('hex').slice(0, 16), assets };
 const notes = fs.readFileSync('dist/sw-notes.js', 'utf-8');
+// The notes bundle must define the worker's AHNotes global and hold no
+// `t` tag the plugin did not rewrite: the l10n runtime's own `t` throws with this text
+// at run time, and is tree-shaken out only when the plugin rewrote every tag
+// (specs/Localization.md § Message API).
+if (!/^var AHNotes\b/m.test(notes)) {
+  console.error('ERROR: dist/sw-notes.js does not define AHNotes');
+  process.exit(1);
+}
+if (notes.includes('the l10n Vite plugin did not rewrite this call')) {
+  console.error('ERROR: dist/sw-notes.js carries a t tag the l10n plugin did not rewrite: build it with the l10n plugin (sw-notes.config.ts)');
+  process.exit(1);
+}
 const source = fs.readFileSync('pwa/sw.js', 'utf-8');
 fs.writeFileSync(
   path.join(root, 'sw.js'),

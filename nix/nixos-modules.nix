@@ -26,6 +26,9 @@
 # - checks.ah-fleet-hub-volume-test: NixOS VM test of the hub's appliance mode (separate data volume)
 # - checks.ah-oss-hub-appliance-boot-test: NixOS VM test that boots the OSS Hub appliance
 #   configuration on a launcher's cloud-init document and a blank data volume
+# - checks.ah-voice-read-back-desktop-test: NixOS VM test (GNOME and Plasma 6 on
+#   Wayland) of the always-on listener's read-back (finding 138). Opt-in: no workflow
+#   builds it; run it with `just test-nixos-voice-read-back-desktop`.
 
 { inputs, self, ... }:
 {
@@ -136,6 +139,22 @@
           ah-hub-pg-backup-restore-test = import ./nixos-modules/tests/ah-hub-pg-backup-restore-test.nix {
             inherit pkgs system;
             ahPackage = self'.packages.ah;
+          };
+        }
+        // pkgs.lib.optionalAttrs (self'.packages ? ah-background) {
+          # Finding 138: the always-on listener's read-back on GNOME and
+          # Plasma 6, both on Wayland. The shipped build (empty notification
+          # allowlist) shows the launcher's confirm view everywhere; the
+          # read-back candidate build (GNOME on the allowlist, never shipped)
+          # is checked for server identity, forged/replaced ActionInvoked and
+          # the automation hold; plus arming and a fake GNOME Shell refused.
+          # This run gates any non-empty allowlist. Opt-in (no workflow
+          # builds it); `just test-nixos-voice-read-back-desktop`.
+          # WRITTEN, NOT RUN (see the test's header).
+          ah-voice-read-back-desktop-test = import ./nixos-modules/tests/ah-voice-read-back-desktop-test.nix {
+            inherit pkgs;
+            ahBackgroundPackage = self'.packages.ah-background;
+            ahBackgroundCandidatePackage = self'.packages.ah-background.readBackCandidate;
           };
         }
         // {

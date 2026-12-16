@@ -1,0 +1,68 @@
+#+TITLE: A Sherpa ONNX TTS model directory resolves to =model.onnx=, which the shipped int8 Kokoro and Kitten archives do not contain
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor @ 63d971ac23
+  :area: crates/ah-voice/src/sherpa_onnx_tts.rs, configs/voice/local-models.toml
+  :END:
+
+* Observed
+
+  Both TTS profiles of the =competing-tts= provisioning profile set =model=
+  to the extracted archive directory:
+  =resources/voice-models/sherpa/tts/kokoro-int8-multi-lang-v1_1= and
+  =resources/voice-models/sherpa/tts/kitten-nano-en-v0_8-int8=. For a
+  =model= with no extension, =SherpaOnnxTtsOptions::from_backend_definition=
+  takes the model file to be =<dir>/model.onnx=. Both archives ship
+  =model.int8.onnx= and no =model.onnx=:
+
+  : kokoro-int8-multi-lang-v1_1/model.int8.onnx   114203914 bytes
+  : kitten-nano-en-v0_8-int8/model.int8.onnx       24370878 bytes
+
+  A probe built the options for both directories, extracted from the
+  release archives:
+
+  : PROBE kokoro: resolved model=.../kokoro-int8-multi-lang-v1_1/model.onnx is_file=false ; .../kokoro-int8-multi-lang-v1_1/model.int8.onnx is_file=true
+  : PROBE kitten: resolved model=.../kitten-nano-en-v0_8-int8/model.onnx is_file=false ; .../kitten-nano-en-v0_8-int8/model.int8.onnx is_file=true
+
+  With the =sherpa-onnx-runtime= feature, =availability()= requires the
+  model path to be a file. Both profiles would therefore report
+  =Sherpa ONNX TTS model not found: .../model.onnx= even when provisioned.
+  That is inferred from the code: the runtime feature was not built.
+  =just voice-samples= marks unavailable backends as skipped, which may be
+  why nothing failed.
+
+* Expected
+
+  =docs/Voice-Local-Models.md= § Sources presents the Kokoro and Kitten
+  exports as the higher-quality local TTS comparison profiles, provisioned
+  by =scripts/provision-voice-local-models.py --profile competing-tts=. A
+  provisioned profile loads the model that its archive ships.
+
+* Evidence
+
+  - =tar -tjf kokoro-int8-multi-lang-v1_1.tar.bz2= and
+    =tar -tjf kitten-nano-en-v0_8-int8.tar.bz2=, from
+    https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models, list
+    no =model.onnx=.
+  - The probe was a throwaway integration test in =crates/ah-voice/tests/=,
+    run at 63d971ac23 and not committed. For each extracted directory it
+    printed =SherpaOnnxTtsOptions::from_backend_definition(..).model= and
+    =is_file()=. 63d971ac23 does not change the model-path code.
+
+* Suggested direction
+
+  Either name the model files in =configs/voice/local-models.toml= (for
+  example =.../kokoro-int8-multi-lang-v1_1/model.int8.onnx=; the Kokoro
+  release is still told from the parent directory), or probe =model.onnx=
+  and then =model.int8.onnx= in a model directory, as the lexicon lookup
+  probes its candidates. The probe keeps directory configs working for
+  both fp32 and int8 archives.
+
+* Related
+
+  - =issues/2026-12-13-the-provisioning-pin-for-the-kokoro-v1-1-archive-no-longer-matches-the-upstream-asset.org=:
+    the Kokoro profile cannot currently be provisioned either.
+  - =issues/2026-12-13-the-shipped-kitten-tts-profile-speaks-speaker-0-expr-voice-2-m-while-it-reports-expr-voice-2-f.org=.

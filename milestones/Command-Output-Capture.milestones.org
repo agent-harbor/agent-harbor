@@ -1,0 +1,30 @@
+#+TITLE: Command output capture Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review the retained gaps against the current implementation and verify the remaining acceptance cases.
+  :last_updated: 2026-12-14
+  :current_milestone: LEGACY-M33
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Carry forward the unresolved command output capture work from the historical tracker.
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone file requirements]]
+  :END:
+
+* Milestones
+
+** LEGACY-M33: Command output capture legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/R9.md][Command output capture historical record]].
+
+*** Deliverables
+    - [ ] Retain unresolved command-output M3–M9 coverage (cross-platform tracing, AHR ingestion/correlation, persistence, API/UI and reliability), especially macOS variadic fcntl compatibility. LLM request capture and AHR event fusion own their overlapping evidence.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

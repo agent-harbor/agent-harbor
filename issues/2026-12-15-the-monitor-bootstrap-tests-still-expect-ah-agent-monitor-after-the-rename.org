@@ -1,0 +1,37 @@
+#+TITLE: Four monitor-bootstrap tests still expect the bootstrap command to say `agent monitor` after the rename to `ah agent notifications`
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor agy-proxy-bidi-grpc (=origin/agents= =3ee631c79d= plus RLP-AREQ9 M3, which changes neither file), =just test-rust-package llm-api-proxy= on nixos-ci-bare-002, exit 100
+  :area: crates/llm-api-proxy/tests/monitor_bootstrap.rs (line 866)
+  :END:
+
+* Observed
+
+  =test_deferred_monitor_is_bootstrapped=,
+  =test_managed_proxy_session_is_bootstrapped=,
+  =test_proxy_first_response_bootstraps_ah_agent_monitor= and
+  =test_side_requests_are_not_hijacked= fail at
+  =tests/monitor_bootstrap.rs:866=:
+
+  #+begin_example
+  the call runs ah agent notifications bound to the session: AH_SESSION_ID=ses-monitor-bootstrap /opt/agent-harbor/bin/ah agent notifications '--session=ses-monitor-bootstrap' ...
+  #+end_example
+
+  The assertion requires =spec.command.contains("agent monitor")=. Commit
+  =678c622ba6= ("feat(anc): name the notification channel =ah agent
+  notifications=", ANC-AREQ7, approved 2026-12-08) made the proxy's
+  first-response bootstrap launch =ah agent notifications=, and left this
+  assertion on the old name. Neither file differs from =origin/agents=.
+
+* Expected
+
+  ANC-AREQ7 (=specs/Agent-Notification-Channel.md=): the bootstrap launches
+  =ah agent notifications=, so the test asserts that name (its message
+  already does).
+
+* Related
+
+  - =678c622ba6=

@@ -1,0 +1,30 @@
+#+TITLE: Terminal multiplexer integration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review the retained gaps against the current implementation and verify the remaining acceptance cases.
+  :last_updated: 2026-12-14
+  :current_milestone: LEGACY-M40
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Carry forward the unresolved terminal multiplexer integration work from the historical tracker.
+  :related_specs: [[file:../ah-lib/specs/Milestones-Files.md][Milestone file requirements]]
+  :END:
+
+* Milestones
+
+** LEGACY-M40: Terminal multiplexer integration legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Terminal-Multiplexers/MUX.md][Terminal multiplexer integration historical record]].
+
+*** Deliverables
+    - [ ] Retain R1 and per-backend M1–M12 integration, detection, terminal behavior and validation gaps across supported backends. Historical checked items and evidence remain in the archive; current backend support governs whether optional milestone probes still apply.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

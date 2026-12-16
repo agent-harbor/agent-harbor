@@ -142,6 +142,12 @@ pub enum Style {
 /// The e-mail of the simulated Google account: an address at the reserved
 /// `example.com` domain (RFC 2606), assembled from parts so that the
 /// repository's personal-identifier scan of added lines does not flag it.
+/// The scopes a Google refresh answer names by default: those agy 1.5.18
+/// asks for that the tests care about, `auth/aicode` (its cloud Remote
+/// Agents, RLP-AREQ9) among them.
+pub const GOOGLE_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform \
+     https://www.googleapis.com/auth/aicode openid";
+
 pub const GOOGLE_EMAIL: &str = concat!("agy-test-user", "@", "example.com");
 
 /// A failure injected into the next refresh grant of a style.
@@ -267,7 +273,7 @@ impl IssuedLogin {
                 "access_token": self.access_token,
                 "expires_in": self.expires_in,
                 "token_type": "Bearer",
-                "scope": "https://www.googleapis.com/auth/cloud-platform openid",
+                "scope": GOOGLE_SCOPES,
             }),
             Style::Codex => serde_json::json!({
                 "id_token": self.id_token,
@@ -365,6 +371,9 @@ struct State {
     /// extracted from the agent under test. Any other client is
     /// `invalid_client` (so the proxy's candidate-trying is exercised).
     google_clients: HashMap<String, HashSet<String>>,
+    /// The `scope` a Google refresh answer names instead of
+    /// [`GOOGLE_SCOPES`] ([`RotatingProviderSim::set_google_scopes`]).
+    google_scopes: Option<String>,
     /// The static keys the Gemini API (`/v1beta/...`) accepts.
     gemini_keys: HashSet<String>,
     /// Every Gemini API request received so far.
@@ -584,7 +593,11 @@ impl State {
         if style == Style::Google {
             // No rotation: the presented token stays the family's.
             let issued = self.issue(index);
-            return (200, issued.token_answer(style), "refreshed");
+            let mut answer = issued.token_answer(style);
+            if let Some(scopes) = &self.google_scopes {
+                answer["scope"] = scopes.clone().into();
+            }
+            return (200, answer, "refreshed");
         }
         if entry.current_refresh != presented {
             // Reuse: the whole family is revoked.
@@ -746,6 +759,12 @@ impl RotatingProviderSim {
     /// `llm-api-proxy test-server`).
     pub fn set_cloud_code_backend(&self, base_url: &str) {
         State::lock(&self.state).cloud_code_backend = Some(base_url.trim_end_matches('/').into());
+    }
+
+    /// Name `scopes` as the granted scopes of every later Google refresh
+    /// answer (a login from before a scope was added).
+    pub fn set_google_scopes(&self, scopes: &str) {
+        State::lock(&self.state).google_scopes = Some(scopes.to_string());
     }
 
     /// Accept `secrets` (with `client_id`) at the Google token endpoint; any

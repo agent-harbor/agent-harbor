@@ -1785,7 +1785,7 @@ scope** for executor enrollment work.
 References:
 
 - Enrollment identity spec: [Executor-Enrollment.md §3.5](Executor-Enrollment.md)
-- LLM agent credentials: [milestones/MVP.status.md](../milestones/MVP.status.md),
+- LLM agent credentials: [docs/archive/milestone-status/MVP.md](../docs/archive/milestone-status/MVP.md),
   [specs/3rd-Party-Agents/Codex.md](3rd-Party-Agents/Codex.md),
   [specs/3rd-Party-Agents/Claude-Code.md](3rd-Party-Agents/Claude-Code.md)
 - Key source files: `crates/ah-identity-provider/src/lib.rs`,

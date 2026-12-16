@@ -43,7 +43,7 @@ session lives, and published to them
 
 - This spec does not define the source subsystems or their events — those live in their own
   specs ([`Agent-Anti-Halting.md`](Agent-Anti-Halting.md),
-  [`LLM-API-Proxy-MITM.status.md`](../milestones/LLM-API-Proxy-MITM.status.md),
+  [`LLM-API-Proxy-MITM.status.md`](../docs/archive/milestone-status/LLM-API-Proxy-MITM.md),
   [`Credentials-Management.md`](Credentials-Management.md),
   [`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md),
   [`Manager-Agent.md`](Manager-Agent.md), [`Session-Lifecycle.md`](Session-Lifecycle.md)). It
@@ -473,7 +473,7 @@ their keep independently. Storage/rollup is the (greenfield) analytics substrate
 
 - [`Agent-Anti-Halting.md`](Agent-Anti-Halting.md) — the detection/mitigation mechanisms whose
   resume-confirmed interventions are counted.
-- [`LLM-API-Proxy-MITM.status.md`](../milestones/LLM-API-Proxy-MITM.status.md) and
+- [`LLM-API-Proxy-MITM.status.md`](../docs/archive/milestone-status/LLM-API-Proxy-MITM.md) and
   [`Credentials-Management.md`](Credentials-Management.md) — the proxy/credential events
   (rotation, rate-limit absorb).
 - [`Long-Horizon-Task-Execution.md`](Long-Horizon-Task-Execution.md) — the dispatcher restart.
