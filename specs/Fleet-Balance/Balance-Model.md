@@ -547,7 +547,8 @@ FBAL-M4; ☐ not yet approved by the operator):_
     `ah_fleet_quota_expired_session_hours_total`. `ah_executor_idle_seconds_total`
     waits for its source (FBAL-M9).
   - The gauges are reset on every snapshot, so a pool that disappears reads
-    0 rather than its last value.
+    0 rather than its last value. _Superseded 2026-12-16, see below: a pool
+    that disappears has no series._
   - They are exported only by a single-user hub, on its `--metrics-listen`,
     until the metrics carry an organization label: on a multi-tenant hub two
     organizations' pools would share series.
@@ -560,8 +561,17 @@ FBAL-M4; ☐ not yet approved by the operator):_
     backlog or operator supply) has no `ah_fleet_balance_sessions` series,
     never 0. A supply known in one snapshot and unknown in the next loses its
     series, rather than reading 0 sustainable sessions, which would look like
-    a starved backlog or an operator with no capacity. The reset of the
-    2026-12-13 choice still sets a pool that disappears to 0.
+    a starved backlog or an operator with no capacity.
+
+  _Design choice, agent-upgrades 2026-12-16, reversing 2026-12-13; the
+  operator may overrule (☐):_
+  - A pool that disappears has no series. When a pool that one snapshot
+    reported is absent from the next, its `ah_fleet_balance_sessions`,
+    `ah_fleet_balance_binding` and `ah_fleet_balance_waiting_on_operator`
+    series are removed, as an unknown supply's already are, instead of
+    reading 0. A 0 says the pool has no capacity, which is false and stays
+    on dashboards for as long as the hub runs; no series says there is no
+    such pool, or it is not known, which is true.
 
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
 - **The fleet event stream** (proposed 2026-11-25, approved 2026-11-26). The stream

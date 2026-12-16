@@ -82,12 +82,26 @@
 *** Verification
     - test_name: ah lint milestones/2026-11-18-Fleet-Balance-Feed.milestones.org
       description: This plan stays lint-clean as it is updated.
-      status: pending
+      status: passing 2026-12-16
+      note: Exit 0; fixes/fbal-feed/evidence/m4-m0-lints-20261216.log (run on fbal-feed after agents 0e93796f2a, agent-upgrades 2026-12-16).
 
-    - test_name: just lint-specs
+    - test_name: just lint-spec-paths specs/Fleet-Balance specs/Schemas/fleet-balance-snapshot.v1.schema.json specs/Schemas/fleet-balance-history.v1.schema.json
       file: Justfile
-      description: The spec edits and the schema pass the repository's spec checks.
-      status: pending
+      description: The spec edits and the schema pass the repository's spec checks (lint-specs' markdownlint, cspell and lychee), run on this plan's specs and schemas only, with every check fatal.
+      status: passing 2026-12-16
+      vacuity_guard: A scratch copy of Remedies.md beside the specs, with a planted misspelling, fails through cspell; with a planted broken relative link, it fails through lychee.
+      negative_control: The same scratch copy unchanged passes all three checks.
+      note: Narrowed from =just lint-specs= (agent-upgrades 2026-12-16), whose whole-repo run fails on other lanes' files (see Notes). Evidence in fixes/fbal-feed/evidence: m0-lint-vacuity.sh, m0-lint-narrowed-20261216.log (guard red, control and real run green). Links are checked in Markdown only, as =just md-links= does; a schema's =$id= is an identifier, not a link (run 1 failed on the two =$id= URLs: m0-lint-narrowed-20261216-run1.log).
+
+*** Notes
+    Whole-repo =just lint-specs=, 2026-12-16: failing, not because of FBAL's
+    files. md-spell found 39 unknown words, all in
+    specs/Infinite-Canvas-Session-Replay.md. md-links found 39 errors in 28
+    other specs: stale relative links, links that are gone, and sites
+    unreachable from bare-002. The markdown lint passes. Log:
+    fixes/fbal-feed/evidence/m4-m0-lints-20261216.log. Filed as
+    =issues/2026-12-16-just-lint-specs-fails-on-agents-spelling-in-one-spec-stale-relative-links-and-unreachable-sites.org=
+    for routing to the owners (agent-upgrades 2026-12-16).
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Balance-Model.md= Interfaces and Snapshot shape.
@@ -365,8 +379,10 @@
        after them are not atomic with respect to =render()=. A scrape that
        lands in that window (microseconds, once per sample) reads every
        pool's supplies and binding flags as 0: rare, but a false "all
-       capacity gone" sample. Fix: write the new values first, then zero only
-       the series this snapshot did not write.
+       capacity gone" sample. Closed with N5 (2026-12-16): =export_snapshot=
+       no longer resets; it writes the current pools, then removes the series
+       of pools that are gone. A scrape mid-export can mix old and new values
+       for an instant, but never reads a false 0.
      - N4: the quota counter goes flat after retention pruning. The counter
        is =raise_to= the stored total over all time; when retention prunes
        old =quota_expired= rows the stored total drops, and the counter stays
@@ -376,6 +392,20 @@
        of every kind, every hour (=waste(.., "", "~")=), filtered in Rust.
        Filtering by kind, or keeping a running delta from =maintain='s newly
        recorded events, would fix both.
+     - N5 (batch 4 landing review, 2026-12-16): a pool that leaves the
+       snapshot keeps exporting 0 instead of disappearing. =Family::reset()=
+       zeroes a gauge family's series but never drops them, so a pool that
+       was removed reads as a pool with no capacity for the rest of the
+       process. That is the 2026-12-13 choice in Balance-Model.md
+       ("Interfaces", metrics), which sets a vanished pool to 0. Dropping its
+       series instead (=Family::remove=, as an unknown supply already does)
+       would change that choice, so it needs agent-upgrades' decision first.
+       The same review re-found N3.
+       Decided (agent-upgrades, 2026-12-16): drop the series. Balance-Model.md
+       records the reversal. Test-first: a pool that appears in one snapshot
+       and is absent from the next has no balance series in the next scrape.
+       The falsifying mutation sets the vanished pool's series to 0
+       instead of removing them, and must fail the test.
    - Open follow-up (FBAL-M4-CLI-EDGES, 2026-12-16, agent-upgrades): three
      edges the batch 4 verifier's re-check found (N9 to N11 of
      =fixes/fbal-feed/evidence/verify-m4d-report.md=, "Re-check, 2026-12-16").
@@ -434,11 +464,6 @@
       status: passing
       note: crates/ah-fleet-balance/tests/remedies.rs; evidence/m4b-fix-green-1.log (2026-12-11).
 
-    - test_name: test_concurrent_rental_admissions_never_pass_the_caps
-      description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
-      status: pending
-      note: Moved with admission reserves to the rental plan, which is not written yet (agent-upgrades, 2026-12-09).
-
     - test_name: test_window_rollover_records_a_quota_expired_event
       description: A rollover with known unused quota records one event of the expected size.
       status: passing
@@ -447,7 +472,18 @@
     - test_name: e2e_ah_fleet_balance_prints_the_snapshot
       description: The CLI output shows the same binding resource as the REST snapshot.
       status: passing
-      note: crates/ah-cli/tests/daemon_rest.rs; RED evidence/m4c-m4d-redb.log (2026-12-15), GREEN evidence/m4c-m4d-green1b.log (2026-12-16). Mutation: 28 mutants, all RED (m4c-m4d-red*-*.log).
+      note: crates/ah-cli/tests/daemon_rest.rs; RED evidence/m4c-m4d-redb.log (2026-12-15), GREEN evidence/m4c-m4d-green1b.log (2026-12-16). Mutation: 28 mutants in batch 4, all RED (m4c-m4d-red*-*.log); N5 added a 29th (m4c-m4d-red3-*.log).
+
+*** Deferred work
+    This entry is not part of FBAL-M4's verification. Moved to the rental plan
+    (agent-upgrades 2026-12-09), which is not written yet; carry this entry
+    into it when it is (agent-upgrades 2026-12-16). Remedies.md's admission
+    reserves bullet names the test, so whoever writes the rental plan finds it.
+
+    - test_name: test_concurrent_rental_admissions_never_pass_the_caps
+      description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
+      status: pending
+      note: Moved with admission reserves to the rental plan, which is not written yet (agent-upgrades, 2026-12-09).
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Remedies.md=, =specs/CLI/fleet.md=, =specs/Fleet-Observability.md= section 5.
