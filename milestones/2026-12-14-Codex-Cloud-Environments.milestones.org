@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Find when a published install_script runs (attach a repository through the account's GitHub link and launch again), then implement the operations of the 2026-12-16 notes in Agent Harbor (CODEX-M1 deliverable 2).
+  :next_steps: Build ah-cli where disk allows, run the command's unit tests and both verification scenarios through `ah cloud codex env` with a `codex exec --cloud` thread; map the onboarding-thread flow that runs an install script; install the Codex connector on agent-harbor (operator) to use the canary.
   :last_updated: 2026-12-16
   :current_milestone: CODEX-M1
   :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
@@ -43,14 +43,16 @@
     - Also present, not exercised: =DELETE /{id}=, =/{id}/drafts= (named drafts), =/{id}/vpn=, =/{id}/outbound-identity-connections=, =/v1/environment-values=, =/v1/personal-secrets=, and the gRPC =applyConfigSettings= / =discardConfigDraft= the in-thread onboarding uses. =update_container: true= on a plain draft is refused ("applying saved settings requires an editable draft").
     - Selection: the CLI's picker (=GET /v2/environment-configs=, =omitDraft=true=) lists a config only from =versionRevision= 2, so a created config is selectable after its first approve. =codex exec --cloud --env <id>= (codex-cli 0.177.4) started threads on it.
     - Observed in those threads: the published =network_policy= =disabled= arrives as =/etc/codex/network-policy.json= ={type: restricted, egress_rules: []}= and egress gets 403 from the proxy; =cwd= =/workspace= holds. The published =install_script= left no trace in three threads (revisions 2 and 3, writing to =/tmp=, =$HOME= and =/workspace=). Whether it runs only with a repository attached, or only through the onboarding thread, is open.
+    - Install script, with a repository (2026-12-16, operator request): =agent-harbor/ah-cloud-canary= (=github-1490519412=) was accepted into the config (revision 4), but the thread failed with =repository_access_denied=: the account's Codex GitHub connector is installed only on =zah= and reaches =zah=, =metacraft-labs= and =nim-lang=, not =agent-harbor=. With the reachable =zah/pprb= instead (revision 5) the repository was checked out at =/workspace/pprb= and the =install_script= still did not run. A config published by =draft/approve= stores its =install_script= without running it. =approve/begin= (with =idempotency_key=) answers "asynchronous approval requires an onboarding environment": the web app runs setup in an onboarding thread and promotes that thread's container snapshot, through the gRPC =applyConfigSettings=. Driving that flow is not yet mapped.
     - The legacy store, =chatgpt.com/backend-api/wham/environments= (=POST= create, =PATCH /{id}=, =GET /{id}/with-creator-and-machine=; =setup=, =env_vars=, =secrets=, =etag=), still answers and holds the account's 11 older environments. They do not appear in =/v1= or =/v2/environment-configs=, so =--env= cannot select them.
     - Access: the web profiles on this host and m1-mini were signed out (the =lim-codex-*= session JWTs get "Could not parse your authentication token"); copying cookies into a new profile over ssh hit issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org. The Codex CLI login needed one =codex exec= turn to refresh its access token.
-    - Test environment kept for the next probe: =ah-codex-m1-probe= (=2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_6f4cd7f3c4ac8191a694acbf49f60def=, private, revision 3).
+    - Test environment kept: =ah-codex-m1-probe= (=2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_6f4cd7f3c4ac8191a694acbf49f60def=, private, revision 5 with =zah/pprb=, an unpublished draft at revision 5).
 
 *** Deliverables
     - [ ] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
-      Operations identified and run on 2026-12-16 (notes above); open: when a published install_script runs.
+      Operations identified and run on 2026-12-16 (notes above). An API-published install_script never runs; running it needs the onboarding-thread flow, not yet mapped.
     - [ ] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
+      2026-12-16: =crates/ah-codex-cloud= (client, typed errors, login read and never refreshed; specs/Browser-Automation/Codex.md § Environment operations) and =ah cloud codex env list|show|create|update= (=crates/ah-cli/src/cloud/codex.rs=). Fixture-server tests pass (23); two falsifying mutations (no pending-draft check, a draft that rewrites =cwd=) each fail their test. The gated live test (=tests/live.rs=, =AH_TEST_REQUIRE_REAL_CODEX_CLOUD=1=) passed against Codex Cloud: create, publish to revision 2, list, edit the network policy, republish, other settings kept, delete. Open: the =ah-cli= unit tests of the command and a run of the built command; both need a full =ah-cli= build, not made on this host (98 % disk).
     - [ ] Run both verification scenarios against Codex Cloud using a test environment.
 
 *** Verification
