@@ -1152,11 +1152,11 @@ request is shown, the notification included:
 
 - on macOS, the code signature's team id;
 - on Windows, the Authenticode signer;
-- on Linux, the signer of a signed build, and for an unsigned build its Nix
-  store path.
+- on Linux, which has no standard code signing, the build's Nix store path.
 
 The app credential issued on approval is tied to that signer, or on Linux to
-that store path when the build is unsigned. A later connection presenting
+that store path. An app with neither is covered by APR-AREQ19. A later
+connection presenting
 the credential is accepted only from a process with the same signer (or
 store path), so an update the same signer signed keeps its approval. A
 different executable presenting the credential is refused, and no request
@@ -1172,6 +1172,44 @@ anything else.
 it, the verified signer (a team id on macOS, the Authenticode signer on
 Windows, the Nix store path of an unsigned Linux build). After approval, a
 different executable presenting the approved app's credential is refused.
+
+### APR-AREQ19: An app with nothing verified is tied to its executable's hash, or approved as unverified with a standing warning `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-16, relayed by the manager in Note 1493), asked
+> "What happens to a local app that has no signature (macOS or Windows), or a
+> Linux build outside the Nix store, so nothing verified can be tied to it?
+> And on Linux, which code signing counts as a 'signer', since Linux has no
+> standard?": "Fallback to hash and allow the user to opt-into unverified app
+> which always shows a visual warning"
+
+**Outcome.** When the server can verify neither a signer nor a Nix store
+path for the connecting process (APR-AREQ18), as for an unsigned macOS or
+Windows app or a Linux build outside the Nix store:
+
+- The connection request shows the hash of the app's executable as its
+  evidence, and the credential issued on approval is tied to that hash. A
+  later connection presenting the credential is accepted only from an
+  executable with the same hash, so any update of the app needs a new
+  approval.
+- The person may instead approve the app as **unverified**. Its credential
+  is not tied to any evidence. The approval is a separate, explicit choice,
+  never the default.
+- Wherever an unverified app is shown, a visual warning says that it is
+  unverified: its connection request and notification, the list of approved
+  apps, and the record of every decision it makes. The warning cannot be
+  dismissed while the app stays approved.
+
+**Rationale.** Without a signer or a store path, the executable's hash is
+the one thing the server can verify, at the cost of approving every update
+again. A person who accepts the risk can approve the app anyway, but it is
+never shown as if it had been verified.
+
+**Observed:** an unsigned app's connection request shows its executable's
+hash. Approved that way, the same app keeps connecting until its executable
+changes, and is then asked to connect again. Approved as unverified instead,
+it connects after an update with no new request, and its request, its entry
+in the approved apps, its notifications and its decision records all show
+the unverified warning.
 
 ## Cross-References
 
