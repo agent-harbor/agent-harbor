@@ -296,6 +296,7 @@
 *** Deliverables
     - [X] Stories under =webui/app/src/stories/cloud-fit-monitor/=: the web panel in the production =LivePluginPanels= with =span: "row"= (synthetic workspace, filtered by tier, sorted, expanded row, empty, every repository stale), the TUI band at 118 x 6 and 58 x 6, and the inbox cards; both themes by the toolbar.
     - [X] A stories test that renders each story and compares its DOM with the plugin's own renderers' output.
+    - [X] Operator feedback 2026-12-16 12:57: the selected tier's hardware (vCPU, RAM with swap, usable disk, note) printed directly below the tier selector, and in the TUI band when space permits.
 
 *** Verification
     - test_name: cloud-fit stories render the plugin's own output
@@ -307,12 +308,30 @@
       allowed_mocks: xterm.js is replaced by a recorder of what the story writes, since jsdom has no canvas (as the promotion monitor's stories test does).
       status: passing 2026-12-16; 19 of 19 (10 web panels, 5 TUI bands, 2 inbox stories, the click round-trip); webui type-check passed in the pre-commit hook
 
+    - test_name: tier hardware
+      file: js-libs/plugin-host/tests/cloud-fit-render.test.ts
+      description: The web frame's element right after the tier selector is the selected tier's hardware line; Antigravity Ultra reads "2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay", Codex Plus "2 vCPU · 8 GiB RAM, no swap · 8 GiB disk"; the line follows tier:<id> actions and equals each tab's tooltip; a custom tier without swap or note omits both; no line before any repository is listed. The TUI case checks the third line at 118 x 6, the note dropped and the line cut in narrow boxes, no line when the box has no room, and the line following a tier switch.
+      vacuity_guard: Asserts the exact text of the line for three tiers, and its position as the selector's next sibling.
+      negative_control: An empty workspace draws no line; a 118 x 4 box and a 40 x 2 box draw none.
+      falsifying_mutation: Dropping the line from the web frame, printing swap only above 99 GiB, and never placing the TUI line each turned 2 cases red; reverted after each.
+      status: passing 2026-12-16; cloud-fit-render 16 of 16, the plugin-host suite 290 of 290, the stories 19 of 19 (the click round-trip now also checks the hardware line)
+
 *** Manual steps required
     - The operator looks at the stories in both themes and gives feedback.
 
 *** Implementation Details
     - Commit 0af6e751e2. Stories under =Cloud Fit Monitor/=: Web panel (10), TUI band (5), Inbox items (2). Every state is built by the plugin's own modules from the synthetic fixture files (=fixtures.ts=); the transports (=transport.ts=) push the plugin's own frames and answer events with its own reducer.
     - The promotion monitor's stories test could not run in this checkout (its in-context stories need WebUI recordings that =scripts/record-webui-fixtures.sh= makes with a Rust build); nothing it covers changed.
+
+    - Commit 0db9a1984e: the tier hardware line. One formatter (=fit.mjs= =tierSpecs=) serves the web line, the tab tooltips and the TUI line; it adds about 200 bytes to a frame. The live-host test's TUI frame now has five lines (title, counts, hardware, two repositories).
+    - Commit e825fee1c9 regenerated =webui/l10n/templates/calls.pot=: it was stale on agents (CallPanel.tsx line references), which made the l10n hook refuse every WebUI commit.
+
+*** Spec Changes
+    - spec: specs/Workspace-Cloud-Fit-Monitor.md
+      sections: Panel (Tier hardware; Web; TUI)
+      summary: The panel prints the selected tier's hardware directly below the tier selector, and the TUI band prints it under the verdict counts when space permits.
+      commits: 0db9a1984e
+      approval: pending
 
 *** Key Source Files
     - webui/app/src/stories/cloud-fit-monitor/fixtures.ts - the synthetic states.
