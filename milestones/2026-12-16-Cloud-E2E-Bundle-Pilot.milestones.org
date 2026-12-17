@@ -5,8 +5,8 @@
   :last_updated: 2026-12-16
   :current_milestone: CEBP-M1
   :manager: @agy-cloud-mgr
-  :next_steps: Pilot 4 (runquota) waits for bare-002 disk; Copilot needs the coding agent enabled for zah; Claude Code needs a cleared account (cloud-mgr launches); Codex waits on Track A (install_script not run, no root); cross-host action-cache reuse needs nix tool provisioning (isonim-pm 52c52488).
-  :executive_summary: Pilots 1-3 fixed and independently verified on Cursor and Antigravity (setup 26-290 s from public bundles); action cache local-only across hosts; Copilot, Claude Code and Codex blocked.
+  :next_steps: Pilot 4 done on Cursor and Antigravity (verified); Copilot needs the coding agent enabled for zah; Claude Code needs a cleared account (cloud-mgr launches); Codex waits on Track A (install_script not run, no root); cross-host action-cache reuse needs nix tool provisioning (isonim-pm 52c52488).
+  :executive_summary: Pilots 1-4 fixed and independently verified on Cursor and Antigravity (setup 26-290 s from public bundles; runquota's 22 GiB repo-set bundle 112-288 s); action cache local-only across hosts; Copilot, Claude Code and Codex blocked.
   :END:
 
 * Introduction
@@ -157,6 +157,7 @@
 
 *** Deliverables
     - [ ] A repo-set bundle carrying nim-shm-lease, nim-shm-queue and reprobuild; sessions on the four services whose disk holds it; Copilot's 14 GB runner is reported as not fitting, or as fitting on a larger runner.
+      Progress 2026-12-17: bundle `runquota` published (created on nixos-ci-bare-002: Nix half 22.3 GiB unpacked / 5.5 GiB compressed; publish 314 s at 136 MB). Fresh GitHub `ubuntu-latest` VM: setup 216-288 s, 60 GiB left on its 145 GiB disk, so Copilot's standard runner holds it. Sessions: Cursor [[https://github.com/metacraft-labs/runquota/pull/61][PR #61]] and Antigravity agent-harbor/runquota `a8307fe`, both verified on fresh VMs. Not yet run: Claude Code, Codex and Copilot (blocked as for M3). Scorecard: reprobuild-pm Measurements §2.7 and §3.
 
 *** Verification
     - test_name: cebp_m6_scorecard_rows_for_runquota
