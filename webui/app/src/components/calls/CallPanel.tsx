@@ -27,6 +27,7 @@ import { format, t, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { formatDecimal } from '~/lib/voice/number-format';
 
 import {
+  callItemLabel,
   callStateLabel,
   endedReasonText,
   formatElapsed,
@@ -443,6 +444,14 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
           <h2 class="truncate text-sm font-semibold text-primary" dir="auto">
             {props.vm.title}
           </h2>
+          {/* An inbox voice mode call names the item it is on (WCALL-AREQ6). */}
+          <Show when={props.vm.item()}>
+            {item => (
+              <p class="truncate text-xs text-primary" dir="auto" data-testid="call-item">
+                {callItemLabel(item())}
+              </p>
+            )}
+          </Show>
           <p class="text-xs text-secondary" aria-live="polite" data-testid="call-state">
             {callStateLabel(props.vm.state())} · {formatElapsed(props.vm.elapsedSecs())}
           </p>
@@ -642,6 +651,13 @@ export function CallBar(props: CallBarProps): JSX.Element {
     >
       <span class="min-w-0 flex-1 truncate font-medium text-primary" dir="auto" data-call-bar-full>
         {props.vm.title}
+        <Show when={props.vm.item()}>
+          {item => (
+            <span class="ms-2 font-normal text-secondary" data-testid="call-bar-item">
+              {callItemLabel(item())}
+            </span>
+          )}
+        </Show>
       </span>
       <span class="text-xs text-secondary" data-testid="call-bar-state">
         {callStateLabel(props.vm.state())}

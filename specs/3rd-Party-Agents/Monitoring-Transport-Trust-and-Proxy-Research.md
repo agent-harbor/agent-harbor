@@ -565,7 +565,7 @@ Each target agent needs a small recorded network probe before enabling monitored
 - [OpenCode network configuration](https://dev.opencode.ai/docs/network/)
 - [Goose environment variables](https://goose-docs.ai/docs/guides/environment-variables/)
 - [Gemini CLI enterprise configuration](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/enterprise.md)
-- [Codex CLI configuration reference](https://www.mintlify.com/openai/codex/configuration/reference)
+- [Codex CLI configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 - [Cursor CLI overview](https://docs.cursor.com/en/cli/overview)
 - [Sourcegraph Cody CLI installation/authentication](https://sourcegraph.com/docs/cody/clients/install-cli)
 - [Sourcegraph Cody proxy setup](https://sourcegraph.com/docs/cody/capabilities/proxy-setup)

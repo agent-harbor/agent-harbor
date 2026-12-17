@@ -34,7 +34,7 @@
    | CENV-M6 Copilot | unassigned | | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
    | CENV-M7 Codex | nixos-ci-bare-002:cenv-m7-codex@agy-cloud-mgr | ~/campaigns/cenv-m7-codex | M3, M4, CODEX-M1 |
-   | CENV-M8 Antigravity | unassigned | | M3, M4, RLP-AREQ9 (Track D) |
+   | CENV-M8 Antigravity | nixos-ci-bare-002:cenv-m8-antigravity@agy-cloud-mgr | ~/campaigns/cenv-m8-antigravity | M3, M4, RLP-AREQ9 (Track D) |
    | CENV-M9 fit gating | unassigned | | M3, Track B baseline |
    | CENV-M10 retire the legacy cloud paths | unassigned | | M4 |
 
@@ -238,17 +238,34 @@
 
 ** CENV-M8: Antigravity remote agents
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M3 CENV-M4
    :END:
 
 *** Deliverables
-    - [ ] =env-setup.sh= rendered; launch through =agy --remote-agent=, follow and land the pushed branch.
+    - [X] =env-setup.sh= rendered; launch through =agy --remote-agent=, follow and land the pushed branch.
+      2026-12-17: =ah_cloud_sessions::antigravity= (=AntigravityService=; spec § Antigravity's =CloudService=): =screen= holds every agy screen and key, observed (Track G, agy 1.5.30-1.5.32) or marked assumed; =pty=, =driver= (apply through =/projects= and an =$EDITOR= stand-in, launch, follow, send, =git ls-remote= of the pushed branch), =lock= (the host-wide current-project =flock= and the footer guard). =ah cloud env apply|status --service antigravity= use it (=crates/ah-cli/src/cloud/env.rs=; =AH_ANTIGRAVITY_AGY=, =AH_ANTIGRAVITY_GIT_BASE=). =ah cloud launch|status|land --service antigravity= still exit 18: wiring the session commands to a =CloudService= is shared with CENV-M5..M7; the canary lands through the same lander (=ah_cli::cloud::land::land=). Assumed screens (the conversation id, the form's name field) are confirmed by the canary run live (=AH_ANTIGRAVITY_LIVE=1=).
 
 *** Verification
     - test_name: antigravity_launch_follow_land_canary
-      description: as for Cursor, through agy --remote-agent in a pty and the branch the VM pushes.
-      status: pending
+      file: crates/ah-cli/tests/cloud_antigravity.rs
+      description: as for Cursor, through agy --remote-agent in a pty and the branch the VM pushes. Mock-backed by default (the mock agy of crates/ah-cloud-sessions/tests/support/mock_agy.py, bare git remotes): =ah cloud env apply --service antigravity= writes the rendered env-setup.sh into the project, =env status= reports in-sync, a launched task is followed running → finished, its branch is the result and lands on =agents= through the lander; =AH_ANTIGRAVITY_LIVE=1= runs the same on the real agy and GitHub.
+      status: passing
+      vacuity_guard: the landed =agents= tip carries the VM's ANTIGRAVITY_TASK.md naming the launched conversation and the SHA-256 of the applied setup script; the follow asserts the exact state sequence; the land report must be =Landed= with recorded steps.
+      negative_control: cloud_env_apply_on_antigravity_names_the_owner_missing_the_github_app (same file): a declared repository whose owner lacks the antigravity-for-github App fails =github_app_missing= naming the owner and the install page, and saves nothing.
+      falsifying_mutation: applying an empty script instead of the rendered settings/env-setup.sh (AntigravityService::apply_environment) failed the canary and antigravity_env_apply_writes_the_rendered_setup_script (run 2026-12-17).
+    - test_name: antigravity_project_switches_are_serialized
+      file: crates/ah-cloud-sessions/tests/antigravity.rs
+      description: four concurrent launches into four projects and an apply of a fifth, against a mock whose instances share one current project (Track G), each reach their own project; the mock's event log shows each agy run's events contiguous.
+      status: passing
+      vacuity_guard: every launch must succeed and its conversation's project is read back from the mock's state; a 0.6 s window between the prompt and the mock reading the current project makes an unserialized switch land inside it.
+      negative_control: antigravity_launch_follow_result_send and antigravity_env_apply_writes_the_rendered_setup_script (same file) run single calls through the same lock.
+      falsifying_mutation: taking the current-project lock without flock (lock.rs: try_lock_exclusive replaced by Ok) failed it red with project_switched ("agy's current project is \"p-two\", not \"p-one\"") (run 2026-12-17); before the stand-in's temporary file was made unique, the same mutation also exposed a race in writing the editor stand-in, now fixed.
+    - test_name: antigravity_env_apply_names_the_owner_when_the_github_app_is_missing
+      file: crates/ah-cloud-sessions/tests/antigravity.rs
+      description: apply refuses a repository agy does not list (antigravity-for-github App not installed on its owner) with github_app_missing naming the repository, the owner and the install page, saves nothing and records no binding; GitHub not connected fails github_not_connected.
+      status: passing
+      vacuity_guard: the mock's project table and the binding store are read back empty.
 
 ** CENV-M9: Fit gating
    :PROPERTIES:

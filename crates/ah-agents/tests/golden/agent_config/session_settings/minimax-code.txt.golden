@@ -5,6 +5,7 @@ default model: (none)
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   effort | unsupported | unverified: `defaultModelThinking.effort` is checked only after login
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | unsupported | MiniMax Code has no ignore file and no path-scoped deny rule

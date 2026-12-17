@@ -1319,7 +1319,7 @@ fn one_line(text: &str) -> String {
 /// | --- | --- |
 /// | `tls-internal-ca`, `tls-acme` or `tls-custom` | empty marker; exactly one |
 /// | `db-sqlite` or `db-postgresql` | empty marker; exactly one |
-/// | `hub.env` | the hub's `EnvironmentFile=`: `AH_HUB_POSTGRES_URL=<url>` for postgresql, empty otherwise |
+/// | `hub.env` | the hub's `EnvironmentFile=`: `AH_HUB_POSTGRES_URL=<url>` for postgresql, and `AH_DAEMON_ALLOWED_HOSTS=<domain>` when a domain is selected (the hub answers the host it is reached under; specs/REST-Service/API.md § Security and Tenancy); empty when neither |
 /// | `selection.env` | `AH_SELECTED_TLS_MODE`, `AH_SELECTED_DATABASE`, `AH_SELECTED_DOMAIN`, `AH_SELECTED_ACME_EMAIL`, `AH_SELECTED_CUSTOM_CERT_FILE`, `AH_SELECTED_CUSTOM_KEY_FILE` (empty when not used; values are restricted to safe characters by § 1) |
 /// | `domain` | the domain, one line (empty line when none) |
 /// | `drift` | only when the env file differs from the record: `changed KEY...` or `invalid <message>` |
@@ -1347,6 +1347,13 @@ pub fn write_runtime_outputs(
             };
             format!("AH_HUB_POSTGRES_URL={url}\n")
         }
+    };
+    // The hub answers the public domain browsers and clients reach it under:
+    // its listeners refuse any other name (SEC-858; specs/REST-Service/API.md
+    // § Security and Tenancy, Host).
+    let hub_env = match record.domain.as_deref().filter(|domain| !domain.is_empty()) {
+        Some(domain) => format!("{hub_env}AH_DAEMON_ALLOWED_HOSTS={domain}\n"),
+        None => hub_env,
     };
     let text = |value: &Option<String>| value.clone().unwrap_or_default();
     let selection_env = format!(
