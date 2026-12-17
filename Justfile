@@ -7495,8 +7495,12 @@ VENV_COMMIT0 := EVALS_VENV_DIR / "commit0"
 VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
-# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
+# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded.
+# `just` evaluates every top-level assignment before it runs ANY recipe, so this
+# backtick must not fail where there is no C++ compiler: it is empty there. A CI
+# runner without c++ (gpu-server-001) otherwise failed every recipe, the release
+# fleet-name scan included (dry run 49976735281; tests/runner_tool_fallbacks_contract.py).
+EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `if command -v c++ >/dev/null 2>&1; then dirname "$(c++ --print-file-name=libstdc++.so.6)"; fi` }
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]
