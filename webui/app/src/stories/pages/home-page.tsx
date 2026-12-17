@@ -16,7 +16,8 @@ import { createFixtureHomeApi } from '../../stand-ins/home';
 import { createStandInSessionSearch } from '../../stand-ins/session-search';
 import { createHomePageVM } from '../../pages/home/home-page-vm';
 import { HomePageView } from '../../pages/home/HomePageView';
-import type { HomeApi, HomeLaunchServices } from '../../pages/home/services';
+import type { HomeApi, HomeFleetServices, HomeLaunchServices } from '../../pages/home/services';
+import { createStandInHomeFleetServices } from '../../stand-ins/home-fleet';
 import { createFixtureLaunch } from '../../stand-ins/home-launch';
 import { getAppMenuSections } from '../../lib/nav-registry';
 import type { WorkspaceSwitcherServices } from '../../viewmodel/workspace-switcher-services';
@@ -46,6 +47,8 @@ export interface HomePageOptions {
   autocomplete?: StandInComposerAutocompleteOptions;
   /** A coding task's launch (POP-29); `null`: not offered; absent: `createFixtureLaunch()`. */
   launch?: HomeLaunchServices | null;
+  /** Fleet sidebar services; `null`: pulse-only fallback; absent: `createStandInHomeFleetServices()`. */
+  fleet?: HomeFleetServices | null;
 }
 
 /** The page over the fixture; following a conversation link stays in the story. */
@@ -78,10 +81,12 @@ export function page(opts: HomePageOptions = {}) {
       // The same menu the app's top bar shows, over the task page stories' capabilities.
       menuSections: () => getAppMenuSections(LOCAL_CAPABILITIES),
       ...(opts.notice ? { notice: opts.notice } : {}),
-      // The right sidebar's stand-in: the Manager's branches, the ledger, their milestones.
+      // The right sidebar's stand-in: live fleet dashboard on new conversation,
+      // changes sidebar inside an existing conversation.
       ...(opts.changes === null
         ? {}
         : { changes: opts.changes ?? createMockChangesApi({ latencyMs: 120 }) }),
+      ...(opts.fleet === null ? {} : { fleet: opts.fleet ?? createStandInHomeFleetServices() }),
       workspaceSwitcher: opts.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
       // The top bar search box: the stand-in session index (HSS4).
       search: createStandInSessionSearch(),
