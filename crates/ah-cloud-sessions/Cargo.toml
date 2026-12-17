@@ -24,18 +24,37 @@ ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }
 # The `CloudService` trait's async methods (object-safe, `dyn CloudService`).
 async-trait = { workspace = true }
+# The Copilot service: file contents for GitHub's contents API (CENV-M6).
+base64 = { workspace = true }
+# RFC 3339 times of Cursor's runs (CENV-M5) and Copilot's tasks (CENV-M6).
+chrono = { workspace = true }
+# The current-project lock of Antigravity's agy calls (`flock`).
+fs2 = { workspace = true }
 # The rendered digest.
 hex = { workspace = true }
+# Antigravity's agy runs in a pty: its remote agents have no headless mode.
+portable-pty = "0.8"
+# The Cursor Cloud Agents API client (rustls, as every other API client
+# here; CENV-M5).
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# The scratch directory of one agy call (the setup script the editor
+# stand-in copies).
+tempfile = { workspace = true }
 thiserror = { workspace = true }
+# `gh` (Copilot, CENV-M6), `grok cloud send` (CENV-M5) and Antigravity's
+# blocking agy calls (CENV-M8) run on tokio's blocking pool.
+tokio = { workspace = true }
 # The declaration file.
 toml = { workspace = true }
+# The Cursor client's base URL and its override check.
+url = { workspace = true }
 
 [dev-dependencies]
+# The Cursor API mock of tests/cursor_service.rs: a real HTTP server on
+# 127.0.0.1 (the axum line ah-claude-cloud's fixture server uses).
+axum = { version = "0.7", features = ["tokio"] }
 # The rendered Copilot workflow is checked to be YAML with the required job.
 serde_yaml = { workspace = true }
-tempfile = { workspace = true }
-# The async `CloudService` calls of the apply tests.
-tokio = { workspace = true }

@@ -20,7 +20,9 @@ use clap::{Args, Subcommand};
 use serde_json::json;
 
 use super::commands::CloudCommandFailed;
+use super::fit::{FitSourceArgs, UNFIT, assessment_json, check_tier_service, warn};
 use crate::rest_cli::write_stdout_line;
+use ah_cloud_sessions::fit::{self as fit_rule, Assessment};
 
 /// `ah cloud env` subcommands.
 #[derive(Subcommand, Clone, Debug)]
@@ -42,6 +44,12 @@ pub enum EnvCommands {
     /// cannot write environments yet is refused naming its milestone (exit
     /// 18); its other services still run. The bindings are kept on this
     /// device (`cloud-env-bindings.json` in Agent Harbor's state directory).
+    ///
+    /// Before anything is written, the bundle selection is checked against
+    /// each service's plan tier with the fit baseline (CENV-AREQ5): one that
+    /// does not fit with 10% headroom is refused naming the resource and both
+    /// figures (code `unfit`, exit 19) unless `--allow-unfit` is given; an
+    /// unmeasured or partly measured one is applied with a warning.
     Apply(ApplyArgs),
     /// Each binding of a declared environment against a fresh rendering:
     /// in-sync, drifted or not-applied (no service is contacted)
@@ -60,9 +68,11 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Apply a selection that does not fit the service's hardware, and record
-    /// that this was given (CENV-D7; the fit check itself is CENV-M9)
+    /// that this was given on the binding (CENV-D7)
     #[arg(long)]
     pub allow_unfit: bool,
+    #[command(flatten)]
+    pub fit: FitSourceArgs,
     #[command(flatten)]
     pub declaration: DeclarationArgs,
 }
@@ -72,6 +82,8 @@ pub struct ApplyArgs {
 pub struct StatusArgs {
     /// The environment (default: every declared environment)
     pub environment: Option<String>,
+    #[command(flatten)]
+    pub fit: FitSourceArgs,
     #[command(flatten)]
     pub declaration: DeclarationArgs,
 }
@@ -148,7 +160,7 @@ fn load_declaration(
 
 /// `<root>/.agents/cloud-environments.toml` → `<root>`; any other file's
 /// own directory.
-fn workspace_root(declaration: &Path) -> PathBuf {
+pub(crate) fn workspace_root(declaration: &Path) -> PathBuf {
     let dir = declaration.parent().unwrap_or(Path::new("."));
     if dir.file_name().is_some_and(|n| n == ".agents") {
         dir.parent().unwrap_or(Path::new(".")).to_path_buf()
@@ -265,15 +277,50 @@ fn describe(destination: &ah_cloud_sessions::Destination) -> String {
 }
 
 /// The device's binding store (`<state dir>/cloud-env-bindings.json`).
-fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
-    let dir = ah_local_db::Database::default_base_dir().map_err(|e| {
+pub(super) fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
+    Ok(BindingStore::at(state_dir(json)?.join(BINDINGS_FILE)))
+}
+
+/// Agent Harbor's state directory (`AH_HOME`, else the platform default).
+fn state_dir(json: bool) -> Result<PathBuf, CloudCommandFailed> {
+    ah_local_db::Database::default_base_dir().map_err(|e| {
         CloudCommandFailed::new(
             "registry",
             format!("Agent Harbor's state directory: {e}"),
             json,
         )
+    })
+}
+
+/// The agy program Antigravity's calls run (else `agy` on `PATH`).
+pub const ANTIGRAVITY_AGY_ENV: &str = "AH_ANTIGRAVITY_AGY";
+
+/// Where Antigravity's pushed branches are read (else GitHub): a base URL
+/// that `<owner>/<name>.git` is appended to.
+pub const ANTIGRAVITY_GIT_BASE_ENV: &str = "AH_ANTIGRAVITY_GIT_BASE";
+
+/// Antigravity's `CloudService` over this device's agy login (`$HOME`'s
+/// `.gemini`), with its state in Agent Harbor's state directory.
+pub fn antigravity_service(
+    json: bool,
+) -> Result<ah_cloud_sessions::antigravity::AntigravityService, CloudCommandFailed> {
+    use ah_cloud_sessions::antigravity::{AgyConfig, AntigravityService, GITHUB_BASE, Timeouts};
+    let nonempty = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or_else(|| {
+        CloudCommandFailed::new(
+            "usage",
+            "HOME is not set: agy's login is found under it",
+            json,
+        )
     })?;
-    Ok(BindingStore::at(dir.join(BINDINGS_FILE)))
+    Ok(AntigravityService::new(AgyConfig {
+        program: PathBuf::from(nonempty(ANTIGRAVITY_AGY_ENV).unwrap_or_else(|| "agy".into())),
+        env: Vec::new(),
+        agy_home: PathBuf::from(home),
+        state_dir: state_dir(json)?,
+        git_base: nonempty(ANTIGRAVITY_GIT_BASE_ENV).unwrap_or_else(|| GITHUB_BASE.into()),
+        timeouts: Timeouts::default(),
+    }))
 }
 
 /// The services `env` is applied to: `--service`, else every service it
@@ -326,7 +373,9 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// needs its login; the others are later milestones.
+/// needs its login, Codex's its Codex login (CENV-M7), Cursor's its API key
+/// (`CURSOR_API_KEY`, CENV-M5), Copilot's runs `gh` (CENV-M6), Antigravity's
+/// drives agy (CENV-M8).
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -340,7 +389,15 @@ fn cloud_service(
             .map_err(|e| CloudCommandFailed::new(e.code(), e.to_string(), json))?;
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
-        other => Ok(Box::new(PlannedService(other))),
+        ServiceId::Codex => Ok(Box::new(super::codex::codex_service(None, json)?)),
+        // `gh` on PATH; secret values from `AH_CLOUD_SECRET_<NAME>`
+        // (spec § The Copilot cloud agent route).
+        ServiceId::Copilot => Ok(Box::new(ah_cloud_sessions::copilot::CopilotService::new(
+            Box::new(ah_cloud_sessions::copilot::gh::GhCli::default()),
+            Box::new(ah_cloud_sessions::copilot::EnvSecretSource),
+        ))),
+        ServiceId::Cursor => Ok(Box::new(super::cursor::service(None))),
+        ServiceId::Antigravity => Ok(Box::new(antigravity_service(json)?)),
     }
 }
 
@@ -355,6 +412,9 @@ async fn apply(
         .environment(&args.environment)
         .map_err(|e| fail_declaration(&e, json))?;
     let services = services_of(env, service, json)?;
+    let explicit_tier = args.fit.tier(json)?;
+    check_tier_service(explicit_tier, &services, json)?;
+    let baseline = args.fit.load(&root, json)?;
     let store = binding_store(json)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -362,7 +422,42 @@ async fn apply(
     let mut rows = Vec::new();
     let mut first_failure: Option<CloudCommandFailed> = None;
     for id in services {
+        // The fit gate (CENV-AREQ5) runs before anything is rendered or
+        // written: a refused selection contacts no service and binds nothing.
+        let assessment = Assessment::new(
+            &env.bundle.selector,
+            fit_rule::tier_for(id, explicit_tier),
+            baseline.as_ref(),
+        );
+        let fit = assessment_json(&assessment);
+        if let Some(refusal) = assessment.refusal() {
+            if !args.allow_unfit {
+                for account in accounts_of(env, id, args.account.as_deref()) {
+                    rows.push(json!({
+                        "service": id, "account": account, "environment": env.name,
+                        "fit": fit,
+                        "result": {"outcome": "failed", "code": UNFIT, "message": refusal},
+                    }));
+                }
+                if first_failure.is_none() {
+                    first_failure = Some(CloudCommandFailed::new(UNFIT, refusal, json));
+                }
+                continue;
+            }
+            warn(
+                &format!("{id}: applying with --allow-unfit: {refusal}"),
+                json,
+            )?;
+        } else if let Some(warning) = assessment.warning() {
+            warn(&format!("{id}: {warning}"), json)?;
+        }
         let rendered = render_environment(&declaration, &root, &env.name, id, json)?;
+        // What the service will not do with the rendering, said before it is
+        // applied (Codex: the install script never runs, CENV-M7).
+        for caveat in ah_codex_cloud::apply_caveats(&rendered) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "note: {caveat}");
+        }
         for account in accounts_of(env, id, args.account.as_deref()) {
             let acct = Account(account.clone());
             let current = store
@@ -403,12 +498,12 @@ async fn apply(
             match outcome {
                 Ok(outcome) => rows.push(json!({
                     "service": id, "account": account, "environment": env.name,
-                    "digest": rendered.digest(), "result": outcome,
+                    "digest": rendered.digest(), "fit": fit, "result": outcome,
                 })),
                 Err((code, message)) => {
                     rows.push(json!({
                         "service": id, "account": account, "environment": env.name,
-                        "digest": rendered.digest(),
+                        "digest": rendered.digest(), "fit": fit,
                         "result": {"outcome": "failed", "code": code, "message": message},
                     }));
                     if first_failure.is_none() {
@@ -473,6 +568,8 @@ fn status(
         }
         None => declaration.environments.keys().cloned().collect(),
     };
+    let explicit_tier = args.fit.tier(json)?;
+    let baseline = args.fit.load(&root, json)?;
     let store = binding_store(json)?;
     let bindings = store
         .load()
@@ -488,6 +585,11 @@ fn status(
         for id in services {
             let rendered = render_environment(&declaration, &root, &name, id, json)?;
             let digest = rendered.digest();
+            let fit = assessment_json(&Assessment::new(
+                &env.bundle.selector,
+                fit_rule::tier_for(id, explicit_tier),
+                baseline.as_ref(),
+            ));
             let mut accounts = accounts_of(env, id, None);
             for b in bindings.iter().filter(|b| b.service == id && b.environment == name) {
                 if !accounts.contains(&b.account) {
@@ -502,6 +604,7 @@ fn status(
                     "environment": name, "service": id, "account": account,
                     "drift": binding::drift(&rendered, bound),
                     "rendered_digest": digest,
+                    "fit": fit,
                     "binding": bound,
                 }));
             }
@@ -517,11 +620,13 @@ fn status(
     for row in &rows {
         print(
             format!(
-                "{} {} {}: {}",
+                "{} {} {}: {}, fit {} on {}",
                 row["environment"].as_str().unwrap_or(""),
                 row["service"].as_str().unwrap_or(""),
                 row["account"].as_str().unwrap_or(""),
                 row["drift"].as_str().unwrap_or(""),
+                row["fit"]["verdict"].as_str().unwrap_or(""),
+                row["fit"]["tier"].as_str().unwrap_or(""),
             ),
             json,
         )?;

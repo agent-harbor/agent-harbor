@@ -15,16 +15,27 @@
 //!   (Claude Code's is `ah_claude_cloud::service::ClaudeService`), and
 //!   [`cloud_service::PlannedService`] for a service whose implementation is
 //!   a later milestone;
+//! * [`copilot`]: GitHub Copilot cloud agent's [`CloudService`], over `gh`
+//!   (CENV-M6);
+//! * [`cursor_cloud`]: Cursor cloud agents and Grok Build as a
+//!   [`CloudService`] over Cursor's Cloud Agents API, with `grok cloud send`
+//!   as the launch route without an API key (CENV-M5);
 //! * [`binding`]: which rendered digest each service environment carries,
 //!   `apply` (written only when the digest changed) and drift;
+//! * [`antigravity`]: Antigravity remote agents' [`CloudService`], over
+//!   `agy --remote-agent` in a pty (CENV-M8);
 //! * [`state`] and [`watch`]: the fixed task states and the watcher's pure
 //!   half, moved here from `ah-claude-cloud` (CENV-M4), which re-exports
 //!   them.
 
 pub mod access;
+pub mod antigravity;
 pub mod binding;
 pub mod cloud_service;
+pub mod copilot;
+pub mod cursor_cloud;
 pub mod declaration;
+pub mod fit;
 pub mod render;
 pub mod service;
 pub mod state;
@@ -34,5 +45,6 @@ pub use access::{AccessError, AccessFragment, resolve_access};
 pub use binding::{ApplyError, ApplyOutcome, BindingStore, Drift};
 pub use cloud_service::{CloudService, ServiceError};
 pub use declaration::{DECLARATION_PATH, Declaration, DeclarationError, DeclaredEnvironment};
+pub use fit::{Assessment, Baseline, BaselineError, Tier, Verdict};
 pub use render::{Destination, RenderedArtifact, RenderedEnvironment, render};
 pub use service::{CredentialTier, ServiceId, UnknownService};

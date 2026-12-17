@@ -44,6 +44,35 @@
   - The companion issue =2026-11-18-a-driver-branch-is-reclaimed-in-the-registry-while-its-zfs-clone-and-snapshot-survive.org=
     (the daemon marked both branches' intents terminated while the datasets existed).
 
+* Update (2026-12-16): dropping the origin snapshot after the clone is not possible on ZFS
+
+  The operator asked whether the origin snapshot could go as soon as the
+  branch exists. On ZFS it cannot: a clone depends on its origin snapshot
+  for its whole life, and =zfs destroy= of that snapshot is refused while the
+  clone exists (with =-R= it destroys the clone too; zfs-destroy(8)).
+
+  - =zfs promote= of the branch clone frees nothing. It reverses the
+    dependency: =zfs_root/root/home= becomes a clone of the branch, and the
+    origin snapshot (and every older snapshot of home) moves to the branch
+    clone with its space (zfs-promote(8): "No new space is consumed by this
+    operation, but the space accounting is adjusted"). Home's later
+    deletions stay pinned, now charged to the branch. Removing the branch
+    afterwards needs a second promote of home first; a =zfs destroy -R= of
+    the branch would take the live home dataset with it. Later branches
+    would snapshot a home dataset that is itself a clone. It is not an option.
+  - =zfs destroy -d= (deferred destroy) of the origin right after the clone
+    frees nothing either: the snapshot goes when its last clone goes, which
+    =ah branch rm= already does.
+  - What does bound the cost is a smaller origin. The provider snapshots the
+    mounted dataset with the longest mount point that contains the working
+    directory (=get_dataset_and_mountpoint_for_path= in
+    =crates/ah-fs-snapshots/src/zfs.rs=), so a dataset of its own for the
+    fleet's base (=~/m=, =~/ah=) is picked up with no code change, and the
+    branch then pins only that dataset's churn. A fleet-issues cut that
+    branches a base dataset still pins the base's builds.
+  - A full copy (=zfs send | zfs recv=) leaves no origin to pin, but copies
+    the whole dataset; only workable for a small workspace dataset.
+
 * Suggested direction
 
   Make the base workspace directories datasets (the fleet's =~/ah= and =~/m= layouts), or make

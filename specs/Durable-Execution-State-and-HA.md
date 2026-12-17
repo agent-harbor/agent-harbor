@@ -465,7 +465,7 @@ a lease for it, in any state**, decided afresh each pass: a lease a launch
 writes after startup brings it in on the next pass, and it stays in from then
 on. Until then the reconciler skips it quietly instead of polling an endpoint
 nobody configured and warning every pass on a host that runs no Nomad (issue
-[2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
+`2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled`, closed by c99775cef9 after the fix 7eaaf1a4f7).
 Terminal leases count because a terminal lease does not prove its resource is
 gone: a provider can bring a job up after its create was settled `failed`,
 and only the inventory finds it. What the gate

@@ -187,7 +187,7 @@ jobs:
     # this job landed on one and failed after 5.5 h, building fpm from source
     # (run 39236373898, attempt 2). The job's heaviest derivation builds in
     # 22 minutes on gpu-server-001.
-    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
+    runs-on: [self-hosted, linux, x64, nixos, bare-metal, gpu]
     # After a version bump nothing is cached and the job builds every package
     # format (and, until BPP-M2m, the Electron app): the 0.6.2 dry run
     # (37703648951) ran out of its 240 minutes on the last Nix-bundled .deb,
@@ -746,7 +746,7 @@ jobs:
     # Pinned to the GPU servers for the same reason as build-linux. v0.6.12's
     # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
     # gpu-server-001-agent-harbor-002 passed in 1h12m.
-    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
+    runs-on: [self-hosted, linux, x64, nixos, bare-metal, gpu]
     # Same reasoning as build-linux: this job compiles the static-musl
     # portable CLI it bundles, and after a version bump it is in no cache.
     # Until BPP-M2m it also compiled a glibc CLI first, which the portable
@@ -1404,7 +1404,16 @@ jobs:
         run: |
           AH_BIN="ah-macos-arm64/ah"
           [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
-          ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
+          # Test this build, never an Agent Harbor app installed on the runner:
+          # a daemon started outside an installed bundle re-execs into it
+          # (crates/ah-server/src/exec_handover.rs, redirect_to_installed_bundle),
+          # which in dry run 49976735281 ran m3's older app CLI instead. An
+          # empty directory of the step's own is the only bundle location
+          # looked in (the variable is read by that redirect alone), and the
+          # server must report this checkout's version, so a redirect fails.
+          AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS="$(mktemp -d)" \
+          AH_WEBUI_EXPECT_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)" \
+            ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
 
       # Kept also when the check fails: a slow or failed first launch is the
       # case the capture explains.
@@ -2318,7 +2327,7 @@ jobs:
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     # 90, not 60: the agent-harbor app checks (BPP-M2p) install the package
     # with its Electron libraries and sway in two more containers.
     timeout-minutes: 90
@@ -2433,7 +2442,7 @@ jobs:
     # also requires its own build jobs. A republish publishes files a gated
     # release already published, so it skips this job.
     if: ${{ always() && !cancelled() && inputs.republish_tag == '' }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     # Every package, installer and archive is opened: 11 of the 0.6.17
     # assets (2.5 GB) took 53 minutes on a loaded runner-class host, and a
     # release publishes about three times as much.
@@ -2493,7 +2502,7 @@ jobs:
       && needs.build-electron-linux-arm64.result == 'success'
       && needs.verify-electron-linux.result == 'success'
       && needs.release-fleet-names-gate.result == 'success')) }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     # Read-only: the job only downloads artifacts or, on a republish, the
     # release's package files. It never writes to this repository.
     permissions:
@@ -2839,7 +2848,7 @@ jobs:
   generate-install-script:
     name: Generate install script
     needs: release-ref-check
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     # The bundler (scripts/bundle-install-script.sh) evaluates nothing (IS-M2:
     # no Nix store paths), so this job needs no dev shell, no submodules and
     # no store reclamation. It needs python3 for the pinned key fingerprints
@@ -2930,7 +2939,7 @@ jobs:
       && needs.generate-install-script.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.release-fleet-names-gate.result == 'success' }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 15
     permissions:
       contents: read
@@ -3036,7 +3045,7 @@ jobs:
       && needs.stage-homebrew-tap-release-assets.result == 'success'
       && needs.build-windows-x64.result == 'success'
       && needs.release-fleet-names-gate.result == 'success'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 120
     permissions:
       contents: write
@@ -3305,7 +3314,7 @@ jobs:
   republish-windows:
     name: Republish the Windows MSIs on channel 3
     if: ${{ !inputs.dry_run && inputs.republish_tag != '' }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -3395,7 +3404,7 @@ jobs:
     if: >-
       ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success'
       && needs.release-fleet-names-gate.result == 'success' }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 30
     permissions:
       contents: read
@@ -3561,7 +3570,7 @@ jobs:
       always()
       && inputs.dry_run
       && needs.build-linux.result == 'success'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

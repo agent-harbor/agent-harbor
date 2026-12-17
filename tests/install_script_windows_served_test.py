@@ -138,6 +138,9 @@ def offline() -> None:
         fake = Path(tmp) / "fake"
         shutil.copytree(ROOT / "install", fake / "install")
         shutil.copytree(ROOT / "scripts", fake / "scripts", ignore=shutil.ignore_patterns("windows-devenv", "appium-windows"))
+        # The bundler pins the trusted keys before it reads install.ps1, so the
+        # tree needs them for the ASCII check to be reached.
+        shutil.copytree(ROOT / "packaging" / "keys", fake / "packaging" / "keys")
         p = fake / "install" / "install.ps1"
         p.write_text(p.read_text() + "# é\n")
         r = subprocess.run(

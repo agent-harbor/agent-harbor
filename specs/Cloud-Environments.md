@@ -1,12 +1,14 @@
 # Cloud Environments, Tasks and Monitoring Across Services
 
-<!-- cspell:words CENV CPAF environmens devshell Antigravity agy Grok optimised optimise byoc -->
+<!-- cspell:words CENV CPAF environmens devshell Antigravity agy Grok optimised optimise byoc flock -->
 
 **Status:** ✓ Approved 2026-12-16 by Zahary Karadjov (operator), with decisions CENV-D1 to
 CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `@agy-cloud-mgr`.
 Implemented: the Codex environment writes of CODEX-M1; the declaration, the renderers and
 `ah cloud env render` (CENV-M3); the `CloudService` core, `--service`, the registry's `service`
-and `ah cloud env apply|status` with device bindings (CENV-M4). Drafted by
+and `ah cloud env apply|status` with device bindings (CENV-M4); the Copilot cloud agent's
+`CloudService`, apply, launch, follow and land (CENV-M6); the Codex `CloudService` (CENV-M7);
+Antigravity's `CloudService` over `agy --remote-agent` in a pty (CENV-M8). Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -253,7 +255,8 @@ Every service runs the same three steps; only where they are written differs:
 Steps 1 and 2 run in the cached setup phase where the service has one, so a cached environment
 starts with the bundle in place. The fragment cannot assume root: on Codex the agent user has no
 root and no `sudo`, and its API-published configurations run no setup at all, so how a bundle's
-Nix half reaches a Codex task is settled by CENV-M0 before CENV-M7.
+Nix half reaches a Codex task is settled by CENV-M0. Until then a Codex task starts without the
+bundle, and `ah cloud env apply` and `ah cloud codex launch` say so, naming both causes.
 
 ### Bundles made for cloud environments
 
@@ -295,7 +298,7 @@ What each service offers for each layer, as documented or measured on 2026-12-15
 | Credential slot   | embedded in setup text (CPAF); GitHub proxy serves only attached repositories                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `secrets` (`environment_variable` or `http_header` targets) with values through `/v1/environment-values`: **probe**                                                                                                                                                                                                                                                                      | `PUT /v1/environments/{id}/secrets/{name}` (`runtime_secret` or `environment_variable`, ≤ 4096 bytes); Build Secrets not settable by API; whether `install` sees the API types: **probe** | Agents secret, written by `PUT /repos/{o}/{r}/agents/secrets/{name}` or the org endpoint (both answered on 2026-12-15); env var in setup and agent | env var or network secret; which reaches setup: **probe**                               |
 | Launch            | `claude --cloud` in a pty (CLD-AREQ7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `codex exec --cloud --env` (the `codex cloud` subcommands were removed on 2026-12-02), or ThreadService `Prewarm` + `AddUserMessage`                                                                                                                                                                                                                                                     | Cloud Agents API `POST /v1/agents` or `grok cloud send`                                                                                                                                   | `gh agent-task create` (gh ≥ 2.80, preview) or issue assignment                                                                                    | `agy --remote-agent` in a pty                                                           |
 | Follow            | `/v1/code/sessions` events (CLD-M4)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | ThreadService `ReadThread` / `ListTurns` / `ListItems`; a thread blocked by Codex's safety filter cannot be read back and is shown as such                                                                                                                                                                                                                                               | Agents API status and conversation (poll)                                                                                                                                                 | `gh agent-task view --log --follow`, PR timeline                                                                                                   | pty transcript; the RPCs once RLP-AREQ9 lands                                           |
-| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the thread's branch (`GitInfo`); route to GitHub: **probe**                                                                                                                                                                                                                                                                                                                              | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
+| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the thread's completed file changes (`ListItems`) as a patch bundle; a branch on GitHub: **probe**                                                                                                                                                                                                                                                                                       | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
 | Hardware          | ~4 vCPU, ~16 GB, ~30 GB                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 2/8/8 GiB (Plus), 4/16/32 GiB (Pro+)                                                                                                                                                                                                                                                                                                                                                     | 4 vCPU, 15.6 GiB, 254 GB                                                                                                                                                                  | 2/8/14 GB private, 4/16/14 GB public, larger runners                                                                                               | 2 vCPU, 8 GiB + 8 swap, 98 GB                                                           |
 
 ### The `CloudService` trait and the registry
@@ -333,18 +336,152 @@ is `ah_claude_cloud::ClaudeService`, over the CLD client: it follows (`poll` map
 its events with CLD's `derive_state`), sends, answers approvals and reads the pushed branch; it
 answers `unsupported` for `apply_environment` (whether the environment API takes a setup script is
 a CENV-M0 probe, and editing is CLD-M15's browser route) and for `launch` (`claude --cloud` runs
-in a pty through `ah cloud launch`). The four other services are `PlannedService` until their
-milestones: they render, and every call answers `unsupported` naming the milestone. The task
+in a pty through `ah cloud launch`). Codex's is `ah_codex_cloud::CodexService` (CENV-M7):
+
+- **apply** writes the rendered configuration through the CODEX-M1 environment API: the first apply
+  creates and publishes it (or adopts the one configuration of that name the account owns, so a
+  binding lost on this device does not create a duplicate), a later one updates and republishes
+  the bound one, and one deleted on the service is created again. The rendered `owner/name`
+  repositories resolve to `github-<id>` at their default branch through the operator's `gh`
+  login, before anything is written. Every apply says that Codex will not run the rendered install
+  script and that its agent user cannot create `/nix` (§ One setup fragment for every service).
+- **launch** runs `codex exec --cloud --json --env <id> -- <prompt>` detached (its own process
+  group, output to a log under the state directory) and answers once the CLI reports the turn
+  admitted (`turn.started` after `thread.started`), not when the turn ends. A CLI that ends
+  first, or reports `turn.failed` or `error`, fails the launch naming the thread it created;
+  so does a 150-second wait without admission. **send** is `codex exec --cloud --json resume --
+<thread> <message>`, the same way.
+- **poll** reads the thread through the ThreadService (`ReadThread`, then every page of
+  `ListTurns`) over native gRPC with the Codex login, the envelopes hand-written from the Codex
+  CLI's own client (`codex-rs/cloud-client`). An active thread is `running`, or
+  `waiting-approval` while it waits on an approval, or `idle` while it waits on the user's
+  answer; at rest, the last turn decides: completed is `finished`, failed `failed`, interrupted
+  `idle`. A thread the safety filter blocked (a refused read, or a turn failed with the
+  `cyber_policy` error) is `unknown` with the detail `safety-blocked: …`, never missing or failed.
+- **result** is the thread's completed file changes as one `git format-patch` message with the
+  thread's base commit (`GitInfo.sha`) as `base-commit:`, named `codex-<thread>.<repo>.patch` for
+  the repository of `GitInfo.origin_url`. `ah cloud land` applies it with `git am --3way` like any
+  patch bundle. A changed path outside the repository refuses the patch.
+- **answer** is `unsupported`: approvals are answered in the Codex app.
+
+Cursor's (and Grok Build's) is `ah_cloud_sessions::cursor_cloud::CursorService`, over
+Cursor's Cloud Agents API v1 (§ Cursor below), and Antigravity's is
+`ah_cloud_sessions::antigravity::AntigravityService` (§ Antigravity's `CloudService` below).
+Copilot's is described next. The task
 states (`CloudState`, `DerivedState`, `PendingAction`) and the watcher's pure half (`watch`:
 events, attention routing, batch completion, the limit follow-up) moved to `ah-cloud-sessions`;
 `ah-claude-cloud` re-exports them under their old paths. Its usage windows and depletion policy
 stay with it: they are Claude's own limits.
+
+GitHub Copilot's implementation is `ah_cloud_sessions::copilot::CopilotService` (CENV-M6). It
+drives the `gh` CLI (2.80 or newer; every call through one `GhRunner`, so tests substitute a
+scripted runner or a mock `gh` on `PATH`) and is described in § The Copilot cloud agent route.
+
+### The Copilot cloud agent route
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4; CPAF-AREQ3.
+
+A Copilot environment is a repository (`services.copilot.repo`); its binding's environment id is
+`owner/name` and its account is `default`.
+
+- **apply** (only when the rendered digest changed, as for every service) first reads every
+  value the rendering's secrets need from the operator's environment, `AH_CLOUD_SECRET_<NAME>`
+  for the secret `<NAME>`, and refuses with `secret_missing`, naming the variable and writing
+  nothing, when one is unset. It then writes, in this order, so the workflow never runs without its
+  secret:
+  1. each secret as an **Agents** secret, `gh secret set <NAME> --app agents --repo owner/name`,
+     the value on standard input (never an argument, an environment variable of `gh`, a log line
+     or an error message: any echo of it in `gh`'s output is replaced by `[secret]`);
+  2. the repository variable `COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` with `gh variable
+set`, or its deletion with `gh variable delete` when the rendering has no hosts (a variable
+     already absent is not an error);
+  3. each _commit_ artifact (`.github/workflows/copilot-setup-steps.yml`) through the contents
+     API on the default branch, `PUT /repos/{o}/{r}/contents/{path}` with the current blob's
+     `sha`, and no write when the file already holds the rendered text. The commit message is
+     `chore(copilot): apply cloud environment <env> (<digest prefix>)`. A refusal names the
+     scopes the `gh` login needs (`repo` and `workflow`).
+- **launch** runs `gh agent-task create -F - --repo owner/name [--base <revision>]`, the prompt
+  on standard input; the revision rides on the task's one repository, `owner/name@<branch>`, as
+  `TaskSpec::repos` carries it. The session id is the agent session's id (a UUID), read from the
+  `…/pull/<n>/agent-sessions/<id>` URL `gh` prints, else from the first UUID in its output; output
+  with neither is `launch_refused`. A task has one repository.
+- **Errors.** HTTP 403 on launch is `copilot_agent_disabled` (exit 13), saying that the Copilot
+  coding agent is off for the account or the repository and where it is enabled (the personal
+  Copilot settings, or the organization's Copilot policies and its repository access); Track G
+  measured 403 from `copilot-swe-agent` with that policy off. HTTP 403 on apply is `forbidden`,
+  naming the scopes. HTTP 401 or no `gh` login is `login_missing` (exit 3); HTTP 404 is
+  `not_found` (exit 4); any other failure is `gh_failed` with the last lines of `gh`'s error
+  output, credential-shaped text blanked.
+- **follow** reads `gh agent-task view <id> --json …`. Its `state` maps: `queued` and
+  `in_progress` to `running`; `completed` to `finished`; `idle` and `waiting_for_user` to `idle`;
+  `failed`, `timed_out` and `cancelled` to `failed`; anything else to `unknown`, with the
+  service's word kept as the detail. The poll cursor is the task's `updatedAt`; an unchanged task
+  yields no event.
+- **send** comments `@copilot <message>` on the task's pull request (`gh pr comment
+--body-file -`). **answer** is `unsupported`: Copilot asks for no approvals.
+- **result** is the task's pull request; **land** reads its head branch and head repository
+  (`gh pr view`, `gh repo view … --json url`) and runs CLD-AREQ9's lander on that branch, with the
+  same refusals: a session that is not finished, idle or archived is not landed.
+- **Commands.** `ah cloud --service copilot` runs `launch` (one `--repo`; `--revision` is the
+  base branch), `status <id>` and `land <id>`; each writes the registry record with `service =
+copilot`. Every other command answers `unsupported` (exit 18).
 
 `ServiceEvent` maps onto CLD-AREQ2's states by one shared function per service, tested with
 fixtures. A capability a service lacks (`answer` on Codex) returns a named
 `unsupported` error, which the attention list shows as "needs the service's UI".
 `ah-provider-acp` (CLD-M13) wraps any `CloudService` as an ACP agent:
 `ah acp agent cloud --service <id>`; `ah acp agent claude-web` stays as its alias.
+
+### Antigravity's `CloudService`
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+
+agy has no headless mode for remote agents and no public API, so every call drives
+`agy --remote-agent` in a pty (200 × 50). Every fact about agy's screens and keys is in one module,
+`ah_cloud_sessions::antigravity::screen`, each marked _observed_ (with the agy version, host and
+date: Track G's pilots on 1.5.30 to 1.5.32) or _assumed_; the canary run live
+(`AH_ANTIGRAVITY_LIVE=1`) confirms or corrects the assumed ones. A start screen is dismissed with
+Enter, then Escape; Escape is followed by a pause, so the next key is not read as an alt chord.
+
+- **One call at a time per login.** agy CLIs of one login share one _current project_: switching it
+  in one instance moves every other instance's view (Track G, 2026-12-16). Every call holds an
+  exclusive `flock` on `~/.gemini/ah-agy-current-project.lock`, holding a line naming the holder, from
+  agy's start until it has exited; a call that waits longer than its limit fails `project_busy`,
+  naming the holder. Because an agy started by hand does not take the lock, a launch reads agy's footer
+  (`remote · <project> · …`) after the switch and again after the prompt: another project there
+  fails `project_switched`, naming both projects.
+- **apply** writes the remote project named `services.antigravity.project`, through `/projects`. It
+  creates the project when the list lacks it (`+ New project...`, name typed over the prefilled one),
+  else opens it through _Edit_. On the Connections tab it ticks every declared repository. agy lists
+  only repositories of owners where the `antigravity-for-github` GitHub App is installed, so a declared
+  repository it does not list fails `github_app_missing`. The error names the repositories, their
+  owners and the App's install page; nothing is saved and no binding is recorded. GitHub not connected
+  fails `github_not_connected`. On the Setup Script tab, agy runs `$EDITOR` on the setup script. The
+  editor is a stand-in Agent Harbor writes into its state directory: it copies the rendered
+  `settings/env-setup.sh` over the file and records that it ran. The text is never typed (typing into
+  vim through a pty corrupted it, Track G). ctrl+s saves. The binding's environment id is the
+  project's name. `settings/project.json`'s variable names and network are not written: agy's
+  `/credentials` takes values, which the declaration never holds.
+- **launch** switches to the bound project (_Switch to project_, `y`), sends the prompt as one
+  bracketed paste and Enter. The prompt ends by naming the branch to push, `ah/antigravity/<task key>`,
+  in the task's first repository. The conversation id comes from the screen (a `--conversation=<id>`
+  hint or a `/conversations/<id>` link, _assumed_), else from the one `<id>.pb` agy's
+  `conversations/` directory gained during the launch (_assumed_). Leaving agy (ctrl+c twice) does
+  not stop the remote run. The launch is recorded in `antigravity-sessions.json` in Agent Harbor's
+  state directory (project, repository, branch, batch and task keys).
+- **poll** opens `--conversation=<id>`, waits until the screen is still, and maps it: sign-in screen:
+  an error `login_required`; "today's allowance of remote agent environment time": `waiting-limit`;
+  a GitHub connection prompt (an `AccountChooser` URL with `connect=github`): `waiting-github`;
+  `esc to cancel` or a background task in the footer (`N task(s)`, N > 0): `running`; the idle composer
+  (`? for shortcuts`): `finished` when `git ls-remote` finds the branch, else `idle`; anything else
+  `unknown`. An event is reported only when the state or its detail changed since the cursor.
+- **result** is the pushed branch (`TaskResult::Branch`), or nothing yet; `ah cloud land`'s lander
+  lands it like any session branch. **send** pastes the message into the conversation and, when agy
+  queues it behind a running turn ("alt+m to send immediately"), sends it at once. **answer** and
+  **list_environments** are `unsupported`: remote agents run "always proceed", and agy lists projects
+  only in its view.
+- The CLI's Antigravity service uses `AH_ANTIGRAVITY_AGY` (default `agy` on `PATH`), the login under
+  `$HOME`, and `AH_ANTIGRAVITY_GIT_BASE` (default `https://github.com/`) for reading pushed branches.
 
 ### Commands
 
@@ -356,16 +493,20 @@ Existing `ah cloud` commands gain `--service <claude|codex|cursor|copilot|antigr
 ```
 ah cloud env render <env> --service <s> [--out DIR]   # golden-testable, writes nothing remote
 ah cloud env apply  <env> [--service <s>] [--account <a>] [--dry-run] [--allow-unfit]
-ah cloud env status [<env>] [--json]                  # binding, digest drift, fit verdict
-ah cloud fit <env|selector> [--service <s>] [--json]  # CENV-AREQ5 verdict and figures
+                    [--baseline <file>] [--tier <id>]
+ah cloud env status [<env>] [--baseline <file>] [--tier <id>] [--json]   # binding, digest drift, fit verdict
+ah cloud fit <env|selector> [--service <s>] [--baseline <file>] [--tier <id>] [--json]  # CENV-AREQ5 verdict and figures
 ```
 
 `--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
 anything is read, with code `unsupported` (exit 18), naming the milestone that implements that
-service's `CloudService` (Cursor CENV-M5, Copilot CENV-M6, Codex CENV-M7, Antigravity CENV-M8).
-Today every session command runs on Claude Code only; `list --registry` filters the
-service-neutral registry by service; `env` takes any service; `aws` refuses the flag, and `codex`
-accepts only `--service codex`.
+service's `CloudService`. The session commands run on Claude Code and Cursor, `launch`,
+`status` and `land` also on Copilot (§ The Copilot cloud agent route), and `status`, `send`
+and `land` also on Codex (`--service codex <thread>`); a Codex task is started by `ah cloud
+codex launch <env> --prompt <text> [--account <a>]` in the environment's Codex binding on this
+device, and `launch`, `log`, `watch` and `approve` with `--service codex` are refused (exit 18) naming what to use instead. Each Codex command records the thread in the registry with
+service `codex`. `list --registry` filters the service-neutral registry by service; `env`
+takes any service; `aws` refuses the flag, and `codex` accepts only `--service codex`.
 
 - **`env apply`** renders each named service (all declared ones without `--service`) and, for
   each account, calls the service's write path only when the rendered digest differs from the
@@ -373,7 +514,10 @@ accepts only `--service codex`.
   `--account`, else the declared labels; `"all"`, and the services whose environment belongs to a
   repository or project (Copilot, Antigravity), use the account `default` until each service
   lists its accounts. A failed service does not stop the others; the command exits with the
-  first failure's code. `--allow-unfit` is recorded on the binding (CENV-D7).
+  first failure's code. Before a service is rendered or contacted, its selection passes the
+  fit gate (§ Fit): a refused one fails with code `unfit` (exit 19) naming the resource and both
+  figures, and binds nothing, `--dry-run` included. `--allow-unfit` applies it with a warning and
+  is recorded on the binding (CENV-D7).
 - **Bindings** (service, account, environment, the service's environment id, the rendered
   digest, when, whether `--allow-unfit` was given) are kept on the device in
   `cloud-env-bindings.json` in Agent Harbor's state directory, written atomically; sharing them
@@ -388,15 +532,77 @@ accepts only `--service codex`.
 instead of the browser-automation stubs of `ah-cli/src/cloud_coding.rs`
 ([specs/CLI/task.md](CLI/task.md) § Cloud Agent Support is replaced by a pointer here).
 
+### Cursor
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+
+`CursorService` uses Cursor's Cloud Agents API v1 (public OpenAPI,
+`https://cursor.com/docs-static/cloud-agents-openapi.yaml`, read 2026-12-17) with a dashboard API
+key (`CURSOR_API_KEY`, sent as `Authorization: Bearer`; `AH_CURSOR_API_BASE_URL` overrides the
+host, `https` or loopback `http` only, and no redirect is followed). Grok Build cloud agents are
+Cursor agents: `AH_CURSOR_MODEL` (for example `grok-4.7`) is the model of every launch, Cursor's
+configured default when unset.
+
+- **`env apply --service cursor`**: the rendered `.cursor/environment.json` is the environment's
+  `environmentJson`. Apply replaces it on the bound environment (`PATCH /v1/environments/{id}`);
+  without a binding, or when the bound environment is gone (404), it adopts the account's
+  environment of the same name, else creates one (`POST /v1/environments`, owner
+  `AH_CURSOR_ENV_OWNER`, default `personal`, with the declared repositories); a name taken meanwhile
+  (`409 environment_name_conflict`) adopts the id Cursor answers. It then starts a build
+  (`POST /v1/environments/{id}/builds`), so agents start from an image whose `install` (the
+  committed `.cursor/ah-setup.sh`, which restores the bundle) already ran. A failed write or build
+  records no binding. Secrets are not written (CENV-M0 probe).
+- **`launch --service cursor`**: `POST /v1/agents` with `autoCreatePR`, in the environment
+  `--environment <env>` names (by its bound environment's name; an environment not applied to the
+  account is refused, code `not_applied`), else on `--repo` (`--revision` is the first
+  repository's `startingRef`). The agent id (`bc-<uuid>`) is the session id; the launch facts are
+  recorded under service `cursor`. Without an API key, `grok cloud send --model <model> -m
+<prompt>` launches from the current checkout (unified `grok` 2.0.21 or newer; an older `grok`
+  answers `unsupported`, naming that version); following still needs the key.
+- **Follow** (`status`, `log [--follow]`, `watch [--batch]`): the agent's newest run. Its status
+  maps onto the fixed states: `CREATING`, `RUNNING`, `WAITING_FOR_BACKGROUND_WORK` are `running`;
+  `FINISHED` `finished`; `CANCELLED` `idle` (the agent takes follow-ups); `ERROR` and `EXPIRED`
+  `failed`; an `ARCHIVED` agent is `archived`; any other status, or no run, `unknown`.
+- **`send`**: a follow-up run; while a run is active (`409 agent_busy`) the prompt is steered into
+  it (`delivery: steer`).
+- **`land`**: the branch the agent pushed (`git.branches`, the pull request's head) in the
+  repository it pushed to, landed by `ah cloud land`'s git route once the agent stopped.
+- `approve` (Cursor's API has no approvals), `preflight` and `resets` (Claude Code's) answer
+  `unsupported`. Errors keep the stable codes: no key `login_missing` and a refused key
+  `login_expired` (exit 3), `not_found` (4), `session_archived` (7), a malformed id
+  `invalid_session_id` (2).
+
 ### Fit
 
 Serves: CENV-AREQ5.
 
 The verdict reads Track B's baseline (reprobuild-pm `Measurements/*-Workspace-Cloud-Fit-Baseline.json`)
-and the hardware column above, kept as data in `ah-cloud-sessions`, not prose. A selection fits a
-service tier when, with 10% headroom: unpacked bundle plus the clean build's peak disk is at most
-the free disk, and the peak RSS of the clean build, incremental build and tests is at most the RAM
-(swap not counted). The JSON fields the verdict reads are agreed with Track B before CENV-M9.
+and the hardware column above, kept as data in `ah-cloud-sessions` (module `fit`), not prose. A
+selection fits a service tier when, with 10% headroom: unpacked bundle plus the clean build's peak
+disk is at most the free disk, and the peak RSS of the clean build, incremental build and tests is
+at most the RAM (swap not counted).
+
+The gate and the cloud-fit monitor share one rule and one tier table (CFM-M7): the baseline's
+fields map to figures as [Workspace-Cloud-Fit-Monitor.md](Workspace-Cloud-Fit-Monitor.md) §
+Record format (item 3) maps them, and the verdict is that spec's § Fit verdicts, whose `fit.mjs`
+the Rust module ports; a test compares both on the same fixtures. The tiers are that spec's
+default tiers, each belonging to one service; a service is checked against its smallest plan
+(Codex Plus for Codex) unless `--tier` names another of its tiers (`codex-pro`).
+
+- **Baseline:** `--baseline`, else `$AH_CLOUD_FIT_BASELINE`, else the newest
+  `*-Workspace-Cloud-Fit-Baseline.json` of `Measurements/` in the workspace root, in
+  `<root>/reprobuild-pm`, or in a `reprobuild-pm` beside the root. A named or found file that is
+  not a `reprobuild-pm.cloud-fit-baseline.v1` document fails with `invalid_baseline` (exit 2).
+- **Selection:** `bundle.selector` names the baseline's repositories of that name, else those
+  listed under a project of that name; the worst of their verdicts decides.
+- **Gate:** `does-not-fit` (a need over the capacity) and `fits-with-tuning` (within it, but inside
+  the 10% headroom) are refused, naming each short resource (`disk`, `RAM`), the measured need and
+  the tier's figure (the capacity, or the capacity less the headroom). `incomplete` (a need not
+  measured yet) and `unmeasured` (no baseline, or no repository matched) are applied with a warning
+  on stderr. Every `apply` and `status` row carries the verdict and figures under `fit`.
+- **`ah cloud fit`** prints the verdict and figures of an environment's selection on its declared
+  services, or of a bare selector on every service (one with `--service`, the tier's with
+  `--tier`); it exits 0 whatever the verdict.
 
 ### Reprobuild changes this needs (upstream, reprobuild-pm)
 

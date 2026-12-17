@@ -9,20 +9,41 @@
 //! types, call the library and print its answer. The library owns the
 //! protocol, the login rules (read, never refreshed) and the publication
 //! sequence.
+//!
+//! Codex Cloud's tasks (milestone CENV-M7, `specs/Cloud-Environments.md` §
+//! Commands) go through [`ah_codex_cloud::CodexService`]:
+//! `ah cloud codex launch <env>` starts a thread in the environment `ah
+//! cloud env apply` bound, and `ah cloud status|send|land --service codex
+//! <thread>` follow it, message it and land its patch. Each records the
+//! thread in the service-neutral registry (service `codex`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ah_codex_cloud::client::resolve_base_url;
-use ah_codex_cloud::login::now_unix;
-use ah_codex_cloud::{
-    CodexCloudError, CodexEnv, CodexLogin, EgressRule, EnvironmentClient, EnvironmentConfig,
-    EnvironmentSettings, EnvironmentUpdate, ListScope, MetadataChange, NetworkPolicy, Repository,
-    SettingsChange, ShareSettings,
+use ah_cloud_sessions::ServiceId;
+use ah_cloud_sessions::cloud_service::{
+    Account, CloudService as _, Cursor, ServiceError, SessionRef, TaskResult, TaskSpec, UserMessage,
 };
+use ah_cloud_sessions::state::CloudState;
+use ah_codex_cloud::client::resolve_base_url;
+use ah_codex_cloud::exec::{DEFAULT_PROGRAM, ExecLauncher, PROGRAM_ENV};
+use ah_codex_cloud::login::now_unix;
+use ah_codex_cloud::repos::GhRepoResolver;
+use ah_codex_cloud::service::is_thread_id;
+use ah_codex_cloud::threads::{GRPC_ORIGIN_ENV, ThreadClient, resolve_grpc_origin};
+use ah_codex_cloud::{
+    CodexCloudError, CodexEnv, CodexLogin, CodexService, EgressRule, EnvironmentClient,
+    EnvironmentConfig, EnvironmentSettings, EnvironmentUpdate, LAUNCH_CAVEAT, ListScope,
+    MetadataChange, NetworkPolicy, Repository, SettingsChange, ShareSettings,
+};
+use ah_domain_types::cloud_session::{CloudSessionRecord, CloudSessionState};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
-use super::commands::CloudCommandFailed;
+use super::commands::{
+    CloudCommandFailed, CmdResult, Ctx, LandArgs, SendArgs, StatusArgs, warn_unshared,
+};
+use super::registry::Sharing;
 use crate::rest_cli::write_stdout_line;
 
 /// The caveat printed when a command writes an install script (spec §
@@ -38,6 +59,32 @@ pub enum CodexCommands {
         #[command(subcommand)]
         command: EnvCommands,
     },
+    /// Start a Codex Cloud task in an environment `ah cloud env apply`
+    /// bound (`codex exec --cloud --env`); prints the thread id, which
+    /// `ah cloud status|send|land --service codex` take
+    Launch(LaunchArgs),
+}
+
+/// `ah cloud codex launch`.
+#[derive(Args, Clone, Debug)]
+pub struct LaunchArgs {
+    /// The declared environment (`.agents/cloud-environments.toml`)
+    pub environment: String,
+    /// The task's prompt
+    #[arg(long, value_name = "TEXT")]
+    pub prompt: String,
+    /// The account label the environment was applied for (default: the
+    /// environment's one Codex binding)
+    #[arg(long, value_name = "LABEL")]
+    pub account: Option<String>,
+    /// The batch id recorded on the thread's registry record
+    #[arg(long, value_name = "ID", default_value = "")]
+    pub batch: String,
+    /// The task key recorded on the thread's registry record
+    #[arg(long, value_name = "KEY", default_value = "")]
+    pub task_key: String,
+    #[command(flatten)]
+    pub login: LoginArgs,
 }
 
 /// `ah cloud codex env` subcommands.
@@ -311,10 +358,14 @@ fn caveat_if_script(settings_written: bool) {
     }
 }
 
-/// Runs `ah cloud codex …`. `json` is the global `--json`.
-pub async fn run(command: CodexCommands, json: bool) -> Result<(), CloudCommandFailed> {
+/// Runs `ah cloud codex …`.
+pub(super) async fn run(ctx: &Ctx, command: CodexCommands) -> Result<(), CloudCommandFailed> {
+    let json = ctx.json;
     let usage = |m: String| CloudCommandFailed::new("usage", m, json);
-    let CodexCommands::Env { command } = command;
+    let command = match command {
+        CodexCommands::Env { command } => command,
+        CodexCommands::Launch(args) => return launch(ctx, &args).await,
+    };
     match command {
         EnvCommands::List(login) => {
             let c = client(&login, json)?;
@@ -374,6 +425,350 @@ pub async fn run(command: CodexCommands, json: bool) -> Result<(), CloudCommandF
             print(render_config(&config, json), json)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tasks (CENV-M7)
+
+/// Why `ah cloud <name> --service codex` has no Codex route.
+pub fn unsupported_command(name: &str) -> String {
+    let why = match name {
+        "launch" => "a Codex task starts in a bound environment: use `ah cloud codex launch <env>`",
+        "approve" => "Codex Cloud approvals are answered in the Codex app",
+        "log" | "watch" => "follow a Codex thread with `ah cloud status --service codex <thread>`",
+        _ => "Codex Cloud has no route for it",
+    };
+    format!("`ah cloud {name}` does not run on codex: {why}")
+}
+
+/// The Codex [`CloudService`](ah_cloud_sessions::CloudService) of this
+/// host's Codex login (`--codex-home`, else `CODEX_HOME`, else `~/.codex`).
+/// `AH_CODEX_CLOUD_BASE_URL` and `AH_CODEX_CLOUD_GRPC_URL` override the API
+/// origins (tests), `AH_CODEX_BIN` the Codex CLI. Exec logs and patches are
+/// kept under Agent Harbor's state directory, in `cloud-codex/`.
+pub fn codex_service(codex_home: Option<&Path>, json: bool) -> CmdResult<CodexService> {
+    let env = CodexEnv::from_process();
+    let base = resolve_base_url(&env).map_err(|e| fail(&e, json))?;
+    let path = env.auth_file(codex_home).ok_or_else(|| {
+        fail(
+            &CodexCloudError::LoginMissing {
+                detail: "no --codex-home, CODEX_HOME or home directory".into(),
+            },
+            json,
+        )
+    })?;
+    let login = CodexLogin::read(&path, now_unix()).map_err(|e| fail(&e, json))?;
+    let environments = EnvironmentClient::new(base, login.clone()).map_err(|e| fail(&e, json))?;
+    let grpc = std::env::var(GRPC_ORIGIN_ENV).ok().filter(|v| !v.is_empty());
+    let thread_error = |e: ah_codex_cloud::threads::ThreadError| {
+        CloudCommandFailed::new(e.code(), e.to_string(), json)
+    };
+    let origin = resolve_grpc_origin(grpc.as_deref()).map_err(thread_error)?;
+    let threads = ThreadClient::new(&origin, login).map_err(thread_error)?;
+    let state = ah_local_db::Database::default_base_dir()
+        .map_err(|e| {
+            CloudCommandFailed::new(
+                "registry",
+                format!("Agent Harbor's state directory: {e}"),
+                json,
+            )
+        })?
+        .join("cloud-codex");
+    let program = std::env::var_os(PROGRAM_ENV)
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(DEFAULT_PROGRAM), PathBuf::from);
+    let home = codex_home.map(Path::to_path_buf).or(env.codex_home);
+    let launcher = ExecLauncher::new(program, home, state.join("exec-logs"));
+    Ok(CodexService::new(
+        environments,
+        Arc::new(threads),
+        launcher,
+        Arc::new(GhRepoResolver::default()),
+        state.join("patches"),
+    ))
+}
+
+fn fail_service(error: &ServiceError, json: bool) -> CloudCommandFailed {
+    CloudCommandFailed::new(error.code(), error.to_string(), json)
+}
+
+fn validate_thread(ctx: &Ctx, id: &str) -> CmdResult<()> {
+    if is_thread_id(id) {
+        Ok(())
+    } else {
+        Err(CloudCommandFailed::new(
+            "invalid_session_id",
+            format!("{id:?} is not a Codex thread id"),
+            ctx.json,
+        ))
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Records what is known of a Codex thread (service `codex`).
+async fn record(ctx: &Ctx, record: CloudSessionRecord) -> CmdResult<Sharing> {
+    let registry = ctx.registry().await?;
+    let written = registry
+        .record(&record)
+        .await
+        .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), ctx.json))?;
+    warn_unshared(&written.sharing);
+    Ok(written.sharing)
+}
+
+fn thread_record(account: &str, thread_id: &str) -> CloudSessionRecord {
+    CloudSessionRecord {
+        session_id: thread_id.to_owned(),
+        service: ServiceId::Codex.as_str().to_owned(),
+        account: account.to_owned(),
+        observed_at_ms: now_ms(),
+        ..CloudSessionRecord::default()
+    }
+}
+
+fn registry_state(state: CloudState) -> CloudSessionState {
+    CloudSessionState::parse(state.as_str()).unwrap_or(CloudSessionState::Unknown)
+}
+
+fn caveat(text: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// `ah cloud codex launch`.
+async fn launch(ctx: &Ctx, args: &LaunchArgs) -> CmdResult<()> {
+    let json = ctx.json;
+    let store = super::env::binding_store(json)?;
+    let bindings: Vec<_> = store
+        .load()
+        .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), json))?
+        .into_iter()
+        .filter(|b| {
+            b.service == ServiceId::Codex
+                && b.environment == args.environment
+                && args.account.as_ref().is_none_or(|a| &b.account == a)
+        })
+        .collect();
+    let binding = match bindings.as_slice() {
+        [one] => one.clone(),
+        [] => {
+            return Err(CloudCommandFailed::new(
+                "not_applied",
+                format!(
+                    "environment {} has no Codex binding{} on this device; run `ah cloud env \
+                     apply {} --service codex` first",
+                    args.environment,
+                    args.account.as_deref().map(|a| format!(" for {a}")).unwrap_or_default(),
+                    args.environment
+                ),
+                json,
+            ));
+        }
+        many => {
+            return Err(CloudCommandFailed::new(
+                "usage",
+                format!(
+                    "environment {} is bound for several Codex accounts ({}); name one with \
+                     --account",
+                    args.environment,
+                    many.iter().map(|b| b.account.as_str()).collect::<Vec<_>>().join(", ")
+                ),
+                json,
+            ));
+        }
+    };
+    let service = codex_service(args.login.codex_home.as_deref(), json)?;
+    caveat(LAUNCH_CAVEAT);
+    let task = TaskSpec {
+        prompt: args.prompt.clone(),
+        repos: Vec::new(),
+        batch_id: args.batch.clone(),
+        task_key: args.task_key.clone(),
+    };
+    let account = Account(binding.account.clone());
+    let session = service
+        .launch(&account, &binding, &task)
+        .await
+        .map_err(|e| fail_service(&e, json))?;
+    let sharing = record(
+        ctx,
+        CloudSessionRecord {
+            batch_id: args.batch.clone(),
+            task_key: args.task_key.clone(),
+            launch_host: gethostname::gethostname().to_string_lossy().trim().to_owned(),
+            state: CloudSessionState::Running,
+            state_detail: "launched".into(),
+            ..thread_record(&binding.account, &session.session_id)
+        },
+    )
+    .await?;
+    if json {
+        ctx.print_json(&json!({
+            "service": "codex",
+            "account": binding.account,
+            "session_id": session.session_id,
+            "environment": binding.environment,
+            "environment_id": binding.environment_id,
+            "registry": sharing,
+        }))
+    } else {
+        ctx.print_line(&session.session_id)
+    }
+}
+
+/// The thread as a session: the account is `--account`, else the label
+/// already recorded for the thread in the local registry (its launch), else
+/// [`super::env::DEFAULT_ACCOUNT`], as for Claude Code's session commands.
+async fn session_of(ctx: &Ctx, args_account: Option<&String>, id: &str) -> CmdResult<SessionRef> {
+    let account = match args_account {
+        Some(a) => a.clone(),
+        None => ctx
+            .registry()
+            .await?
+            .get_local(id)
+            .await
+            .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), ctx.json))?
+            .map(|r| r.account)
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| super::env::DEFAULT_ACCOUNT.to_owned()),
+    };
+    Ok(SessionRef {
+        service: ServiceId::Codex,
+        account,
+        session_id: id.to_owned(),
+    })
+}
+
+/// The thread's current state: one poll from the start.
+async fn current_state(
+    service: &CodexService,
+    session: &SessionRef,
+    json: bool,
+) -> CmdResult<(CloudState, String)> {
+    let (events, _) = service
+        .poll(session, Cursor::default())
+        .await
+        .map_err(|e| fail_service(&e, json))?;
+    let event = events.into_iter().last().ok_or_else(|| {
+        CloudCommandFailed::new("decode_error", "the thread answered no state", json)
+    })?;
+    Ok((event.state, event.detail))
+}
+
+/// `ah cloud status --service codex <thread>`.
+pub(super) async fn status(ctx: &Ctx, args: &StatusArgs) -> CmdResult<()> {
+    validate_thread(ctx, &args.id)?;
+    let service = codex_service(None, ctx.json)?;
+    let session = session_of(ctx, args.common.account.as_ref(), &args.id).await?;
+    let (state, detail) = current_state(&service, &session, ctx.json).await?;
+    let sharing = record(
+        ctx,
+        CloudSessionRecord {
+            state: registry_state(state),
+            state_detail: super::commands::fit_text(
+                &detail,
+                ah_domain_types::cloud_session::MAX_STATE_DETAIL_CHARS,
+            ),
+            ..thread_record(&session.account, &args.id)
+        },
+    )
+    .await?;
+    if ctx.json {
+        ctx.print_json(&json!({
+            "service": "codex", "session_id": args.id, "state": state,
+            "state_detail": detail, "registry": sharing,
+        }))
+    } else {
+        ctx.print_line(format!("{}  {state}  {detail}", args.id))
+    }
+}
+
+/// `ah cloud send --service codex <thread> <text>`.
+pub(super) async fn send(ctx: &Ctx, args: &SendArgs) -> CmdResult<()> {
+    validate_thread(ctx, &args.id)?;
+    let service = codex_service(None, ctx.json)?;
+    let session = session_of(ctx, args.common.account.as_ref(), &args.id).await?;
+    service
+        .send(&session, &UserMessage(args.text.clone()))
+        .await
+        .map_err(|e| fail_service(&e, ctx.json))?;
+    if ctx.json {
+        ctx.print_json(&json!({"service": "codex", "session_id": args.id, "sent": true}))
+    } else {
+        ctx.print_line(format!("sent to {}", args.id))
+    }
+}
+
+/// The states a Codex thread is landed from.
+const LANDABLE: [CloudState; 3] = [CloudState::Finished, CloudState::Idle, CloudState::Archived];
+
+/// `ah cloud land --service codex <thread> --checkout DIR`: the thread's
+/// completed file changes, as a patch bundle, through the one lander
+/// (`git am --3way`, the checkout's pre-push gates, never forced).
+pub(super) async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
+    use super::land::{LandRequest, LandSource};
+    let json = ctx.json;
+    validate_thread(ctx, &args.id)?;
+    if args.bundle.is_some() || args.bundle_from_session.is_some() || args.branch.is_some() {
+        return Err(CloudCommandFailed::new(
+            "usage",
+            "a Codex thread is landed from its own changes; --bundle, --bundle-from-session and \
+             --branch do not apply",
+            json,
+        ));
+    }
+    let service = codex_service(None, json)?;
+    let session = session_of(ctx, args.common.account.as_ref(), &args.id).await?;
+    let (state, detail) = current_state(&service, &session, json).await?;
+    if !LANDABLE.contains(&state) {
+        return Err(CloudCommandFailed::new(
+            "land_refused",
+            format!(
+                "session_not_stopped: Codex thread {} is {state} ({detail}); only a finished or \
+                 idle thread is landed",
+                args.id
+            ),
+            json,
+        ));
+    }
+    let path = match service.result(&session).await.map_err(|e| fail_service(&e, json))? {
+        TaskResult::Patch { path } => PathBuf::from(path),
+        _ => {
+            return Err(CloudCommandFailed::new(
+                "land_refused",
+                format!("no_changes: Codex thread {} changed no file", args.id),
+                json,
+            ));
+        }
+    };
+    let request = LandRequest {
+        session_id: args.id.clone(),
+        checkout: args.checkout.clone(),
+        remote: args.remote.clone(),
+        to: args.to.clone(),
+        source: LandSource::BundleFile(path),
+        session_repo: None,
+        session_branches: Vec::new(),
+        host: gethostname::gethostname().to_string_lossy().trim().to_owned(),
+        echo_push_output: !json,
+    };
+    super::land::validate_request(&request)
+        .map_err(|e| CloudCommandFailed::new("usage", e.to_string(), json))?;
+    let registry = ctx.registry().await?;
+    // The thread's record must exist before a land entry merges into it.
+    registry
+        .record(&CloudSessionRecord {
+            state: registry_state(state),
+            ..thread_record(&session.account, &args.id)
+        })
+        .await
+        .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), json))?;
+    super::commands::run_land(ctx, &request, &registry, ServiceId::Codex.as_str()).await
 }
 
 #[cfg(test)]

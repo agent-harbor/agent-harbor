@@ -47,8 +47,8 @@ use ah_domain_types::AgentSoftware as A;
 use super::capabilities::VersionScope;
 use super::config_facet::ConfigSupport::{Partial, Supported, Unsupported, Unverified};
 use super::config_facet::{
-    Basis, ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS, NativeForm,
-    RuleFile, ValueMapping, Via,
+    AgentsMdStep, Basis, ConfigFacetEntry, ConfigSupport, HookDialect, HookRegistration, NO_PATHS,
+    NativeForm, RuleFile, ValueMapping, Via,
 };
 
 /// The facet keys, relative to `agent-config.` (the `<agent>` keys are
@@ -56,6 +56,20 @@ use super::config_facet::{
 pub const INSTRUCTIONS: &str = "instructions";
 /// `agent-config.instructions.agents-md`.
 pub const INSTRUCTIONS_AGENTS_MD: &str = "instructions.agents-md";
+/// The `instructions.agents-md` feature: the agent reads the workspace-root
+/// `AGENTS.md` at startup by itself (`Partial` names the condition).
+pub const AGENTS_MD_NATIVE: &str = "native";
+/// The `instructions.agents-md` feature: a nested `AGENTS.md` is read.
+pub const AGENTS_MD_NESTED: &str = "nested";
+/// The `instructions.agents-md` feature: a user-level `AGENTS.md` is read.
+pub const AGENTS_MD_USER_LEVEL: &str = "user-level";
+/// The agent's read tool as the LLM API proxy injects it
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § The tool map).
+/// No record holds it yet: every agent's read reads `unverified` (no
+/// record), so the `agents-md` chain takes its last resort wherever it
+/// would reach the proxy read. The records, and the key's entry in
+/// `CONFIG_KEYS`, come with the proxy read injection (SAC-M16).
+pub const PROXY_READ: &str = "proxy-read";
 /// `agent-config.rules.<name>`.
 pub const RULES: &str = "rules";
 /// `agent-config.skills.<name>` and an Extension's `[[skills]]`.
@@ -150,11 +164,11 @@ const fn documented(source: &'static str) -> Basis {
 
 const INSTRUCTIONS_TABLE: Basis =
     documented("specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Native forms");
-/// The `agents-md` translations of Instructions-and-Rules.md § Delivery, as
-/// SAC-M3 amended them.
+/// The `agents-md` records of the agents SAC-M16 could not measure
+/// (Instructions-and-Rules.md § `agents-md`, the measured table).
 const AGENTS_MD_DELIVERY: Basis = Basis::Documented {
-    source: "specs/Shared-Agent-Configuration/Instructions-and-Rules.md § Delivery (agents-md)",
-    date: "2026-12-06",
+    source: "specs/Shared-Agent-Configuration/Instructions-and-Rules.md § agents-md",
+    date: "2026-12-16",
 };
 /// SAC-M3's measurements (2026-12-06, nixos-ci-bare-002): each agent ran
 /// with a scratch home, its model endpoint pointed at a local capture server
@@ -304,14 +318,52 @@ const CODEX_INSTRUCTION_FALLBACKS: &[(&str, ConfigSupport)] = &[
     ),
     ("first-turn", Supported),
 ];
+/// SAC-M16's measurement of `agents-md` (xps-nixos, 2026-12-15): each
+/// installed agent launched through `ah` against the stand-in provider, its
+/// requests searched for markers in the workspace's root and nested
+/// `AGENTS.md` and a user-level one.
+const fn sac_m16_measured(version: &'static str) -> Basis {
+    Basis::Measured {
+        version,
+        record: "specs/Shared-Agent-Configuration/Instructions-and-Rules.md § agents-md \
+                 (SAC-M16, xps-nixos, 2026-12-15, run b330210d-5faf-4138-98e1-65e184b47256; \
+                 crates/ah-cli/tests/agent_config_sac_m16.rs)",
+    }
+}
+// The `agents-md` conditions and losses of the measured table
+// (Instructions-and-Rules.md § `agents-md`). The launcher checks a
+// `native` condition at launch where it can
+// (`ah_agents::agent_config::agents_md`).
+const CLAUDE_AGENTS_MD_CONDITION: &str =
+    "only with no CLAUDE.md, .claude/CLAUDE.md or CLAUDE.local.md in the start directory or above";
+/// What MiniMax Code loses: its copy has no session-private location, so
+/// the chain goes on to the last resort.
+const MINIMAX_AGENTS_MD_LOSS: &str = "started below the workspace root, the root AGENTS.md \
+                                      arrives only in the first user turn";
+const MINIMAX_AGENTS_MD_CONDITION: &str =
+    "only the start directory's AGENTS.md, not its ancestors'";
+const AGY_AGENTS_MD_CONDITION: &str = "only when listExperiments turns \
+                                       enable-customization-kind-rule on; with it off, no \
+                                       AGENTS.md at all";
+const AGY_RULE_FLAG_LOSS: &str = "loaded only if Google's listExperiments answer turns \
+                                  enable-customization-kind-rule on";
+const GEMINI_FOLDER_TRUST: &str = "Gemini CLI reads workspace settings only in a folder it \
+                                   trusts (a non-interactive launch trusts it, an interactive \
+                                   one asks)";
+const START_DIRECTORY_NOT_ON_TOUCH: &str = "start directory; not on touch";
+const START_DIRECTORY_TOUCH_NOT_EXERCISED: &str = "start directory; on touch not exercised";
+const NOT_INSTALLED_SAC_M16: &str = "not installed on the measuring host (SAC-M16, 2026-12-15)";
+const ZCODE_NEVER_RUN: &str = "never run: a ZCode probe may open its GUI";
+const MUSE_AGENTS_MD_UNVERIFIED: &str =
+    "not run: blocked by SAC-M15, and its static binary is outside the capture";
 // Qwen Code reads `AGENTS.md` only when its `context.fileName` setting lists
-// it, and no settings document is the session's own to write: the launcher
-// owns the managed home's `settings.json`, and no other layer is verified
-// (Instructions-and-Rules.md § Delivery).
-const QWEN_NO_SESSION_SETTINGS: &str = "Qwen Code reads AGENTS.md only when its context.fileName \
-                                        setting lists it, and no settings document of the \
-                                        session's own is verified for it (its launcher owns the \
-                                        home's settings.json)";
+// it. Its launcher owns the managed home's `settings.json`, so the setting is
+// delivered there only once that document is verified to be the session's
+// own (Instructions-and-Rules.md § `agents-md`, step 1).
+const QWEN_AGENTS_MD_UNVERIFIED: &str = "Qwen Code is not installed on the measuring host \
+                                         (SAC-M16, 2026-12-15), and no settings document of the \
+                                         session's own is verified for its context.fileName \
+                                         setting (its launcher owns the home's settings.json)";
 const FIRST_TURN_ONLY_CURSOR: &str = "the Cursor CLI reads user-level instructions only from its \
                                       settings UI, so they travel in the first user turn, outside \
                                       the cached system prefix";
@@ -376,17 +428,8 @@ const fn rule(file: RuleFile) -> NativeForm {
     NativeForm::Rule { file }
 }
 
-impl NativeForm {
-    const fn converted(self, conversion: &'static str) -> Self {
-        self.mapped(ValueMapping::Converted(conversion))
-    }
-
-    const fn mapped(self, mapping: ValueMapping) -> Self {
-        match self {
-            NativeForm::Native { via, at, .. } => NativeForm::Native { via, at, mapping },
-            command => command,
-        }
-    }
+const fn agents_md(step: AgentsMdStep, at: &'static str) -> NativeForm {
+    NativeForm::AgentsMd { step, at }
 }
 
 /// The records (`CONFIG_FACETS` reads them after the `commands` records).
@@ -535,13 +578,16 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     r(A::Zcode, ZCODE, INSTRUCTIONS, Supported, INSTRUCTIONS_TABLE)
         .form(file("~/.zcode/AGENTS.md in the session home"))
         .features(INSTRUCTION_FALLBACKS),
+    // MiniMax Code 0.7.6 reads `~/.minimax/AGENTS.md` at startup (SAC-M16's
+    // user-level probe, measured 2026-12-15).
     r(
         A::MinimaxCode,
         MINIMAX,
         INSTRUCTIONS,
-        Partial(FIRST_TURN_ONLY_UNVERIFIED_FILE),
-        INSTRUCTIONS_TABLE,
+        Supported,
+        sac_m16_measured("0.7.6"),
     )
+    .form(file("AGENTS.md in the session's ~/.minimax/"))
     .features(INSTRUCTION_FALLBACKS),
     r(
         A::AntiGravity,
@@ -561,58 +607,105 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
     ),
     // ---- instructions.agents-md
     //
-    // A `supported` record with no form: the agent reads `AGENTS.md` itself.
+    // SAC-M16's measurement (Instructions-and-Rules.md § `agents-md`, the
+    // measured table): `native`, `nested` and `user-level` are what the agent
+    // does by itself; the form is the configuring step Agent Harbor takes
+    // when the native loading does not hold. A record with no form needs
+    // none, or (Antigravity CLI) has only the proxy step.
     r(
         A::Claude,
         CLAUDE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        sac_m3_measured("2.1.322"),
+        sac_m16_measured("2.1.322"),
     )
-    .form(file(
-        "an @-import of the workspace's AGENTS.md (by absolute path) in the delivered \
-         user-level CLAUDE.md, when the workspace has both CLAUDE.md and AGENTS.md",
-    )),
+    .form(agents_md(
+        AgentsMdStep::Import,
+        "an @-import of each AGENTS.md, by absolute path, in a CLAUDE.md of a session \
+         directory named with --add-dir (CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1)",
+    ))
+    .features(&[
+        (AGENTS_MD_NATIVE, Partial(CLAUDE_AGENTS_MD_CONDITION)),
+        (
+            AGENTS_MD_NESTED,
+            Partial("on touch; never beside a CLAUDE.md"),
+        ),
+        (
+            AGENTS_MD_USER_LEVEL,
+            Unsupported("~/.claude/AGENTS.md is not read"),
+        ),
+    ]),
     r(
         A::Codex,
         CODEX,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        sac_m16_measured("0.167.1"),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Supported),
+        (AGENTS_MD_NESTED, Partial(START_DIRECTORY_NOT_ON_TOUCH)),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     r(
         A::Gemini,
         GEMINI,
         INSTRUCTIONS_AGENTS_MD,
-        Supported,
-        sac_m3_measured("0.68.0"),
+        Partial(GEMINI_FOLDER_TRUST),
+        sac_m16_measured("0.68.0"),
     )
-    .form(
-        setting("context.fileName in the workspace's .gemini/settings.json")
-            .converted("the user's context file names (or GEMINI.md) and AGENTS.md"),
-    ),
+    .form(agents_md(
+        AgentsMdStep::Setting,
+        "context.fileName in the workspace's .gemini/settings.json",
+    ))
+    .features(&[
+        (
+            AGENTS_MD_NATIVE,
+            Partial("only when context.fileName lists AGENTS.md; never by default"),
+        ),
+        (AGENTS_MD_NESTED, Partial("on touch, with the setting")),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     r(
         A::Qwen,
         QWEN,
         INSTRUCTIONS_AGENTS_MD,
-        Unsupported(QWEN_NO_SESSION_SETTINGS),
+        Unverified(QWEN_AGENTS_MD_UNVERIFIED),
         AGENTS_MD_DELIVERY,
     )
-    .form(setting("context.fileName").converted("the agent's QWEN.md and AGENTS.md")),
+    .form(agents_md(AgentsMdStep::Setting, "context.fileName"))
+    .features(&[
+        (AGENTS_MD_NATIVE, Unverified(NOT_INSTALLED_SAC_M16)),
+        (AGENTS_MD_NESTED, Unverified(NOT_INSTALLED_SAC_M16)),
+        (AGENTS_MD_USER_LEVEL, Unverified(NOT_INSTALLED_SAC_M16)),
+    ]),
     r(
         A::Copilot,
         COPILOT,
         INSTRUCTIONS_AGENTS_MD,
-        Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        Unverified(NOT_INSTALLED_SAC_M16),
+        AGENTS_MD_DELIVERY,
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Unverified(NOT_INSTALLED_SAC_M16)),
+        (AGENTS_MD_NESTED, Unverified(NOT_INSTALLED_SAC_M16)),
+        (AGENTS_MD_USER_LEVEL, Unverified(NOT_INSTALLED_SAC_M16)),
+    ]),
     r(
         A::CursorCli,
         CURSOR_CLI,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        sac_m16_measured("2026.11.10-731fb78"),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Supported),
+        (AGENTS_MD_NESTED, Supported),
+        (
+            AGENTS_MD_USER_LEVEL,
+            Unsupported("~/.cursor/AGENTS.md is not read"),
+        ),
+    ]),
     r(
         A::Cursor,
         CURSOR_GUI,
@@ -625,59 +718,114 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         OPENCODE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        sac_m16_measured("1.19.5"),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Supported),
+        (
+            AGENTS_MD_NESTED,
+            Partial(START_DIRECTORY_TOUCH_NOT_EXERCISED),
+        ),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     // Goose reads `AGENTS.md` by default since v1.14.0: `CONTEXT_FILE_NAMES`
-    // defaults to `.goosehints` and `AGENTS.md`.
+    // defaults to `.goosehints` and `AGENTS.md`. Not installed on the
+    // measuring host, so only `native` rests on the source.
     r(
         A::Goose,
         GOOSE,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
         GOOSE_CONTEXT_FILE_NAMES,
-    ),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Supported),
+        (AGENTS_MD_NESTED, Unverified(NOT_INSTALLED_SAC_M16)),
+        (AGENTS_MD_USER_LEVEL, Unverified(NOT_INSTALLED_SAC_M16)),
+    ]),
     r(
         A::Grok,
         GROK,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        sac_m16_measured("1.0.77"),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Supported),
+        (AGENTS_MD_NESTED, Partial(START_DIRECTORY_NOT_ON_TOUCH)),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     r(
         A::Amp,
         AMP,
         INSTRUCTIONS_AGENTS_MD,
         Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        sac_m16_measured("0.0.1794369644-gb4be3c"),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Supported),
+        (AGENTS_MD_NESTED, Partial("on touch")),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     r(
         A::Muse,
         MUSE,
         INSTRUCTIONS_AGENTS_MD,
-        Unverified("the table marks Muse's instructions unverified"),
-        INSTRUCTIONS_TABLE,
-    ),
+        Unverified(MUSE_AGENTS_MD_UNVERIFIED),
+        AGENTS_MD_DELIVERY,
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Unverified(MUSE_AGENTS_MD_UNVERIFIED)),
+        (AGENTS_MD_NESTED, Unverified(MUSE_AGENTS_MD_UNVERIFIED)),
+        (AGENTS_MD_USER_LEVEL, Unverified(MUSE_AGENTS_MD_UNVERIFIED)),
+    ]),
     r(
         A::Zcode,
         ZCODE,
         INSTRUCTIONS_AGENTS_MD,
-        Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        Unverified(ZCODE_NEVER_RUN),
+        AGENTS_MD_DELIVERY,
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Unverified(ZCODE_NEVER_RUN)),
+        (AGENTS_MD_NESTED, Unverified(ZCODE_NEVER_RUN)),
+        (AGENTS_MD_USER_LEVEL, Unverified(ZCODE_NEVER_RUN)),
+    ]),
     r(
         A::MinimaxCode,
         MINIMAX,
         INSTRUCTIONS_AGENTS_MD,
-        Unverified("the table marks MiniMax Code's instructions unverified"),
-        INSTRUCTIONS_TABLE,
-    ),
+        Partial(MINIMAX_AGENTS_MD_LOSS),
+        sac_m16_measured("0.7.6"),
+    )
+    .form(agents_md(
+        AgentsMdStep::Copy,
+        "the start directory's ancestors' AGENTS.md copied into ~/.minimax/AGENTS.md, the \
+         agent's home, which is not private to a session: Agent Harbor does not write it",
+    ))
+    .features(&[
+        (AGENTS_MD_NATIVE, Partial(MINIMAX_AGENTS_MD_CONDITION)),
+        (
+            AGENTS_MD_NESTED,
+            Partial("start directory only; not on touch"),
+        ),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     r(
         A::AntiGravity,
         AGY,
         INSTRUCTIONS_AGENTS_MD,
-        Supported,
-        INSTRUCTIONS_TABLE,
-    ),
+        Partial(AGY_RULE_FLAG_LOSS),
+        sac_m16_measured("1.5.18"),
+    )
+    .features(&[
+        (AGENTS_MD_NATIVE, Partial(AGY_AGENTS_MD_CONDITION)),
+        (
+            AGENTS_MD_NESTED,
+            Partial(START_DIRECTORY_TOUCH_NOT_EXERCISED),
+        ),
+        (AGENTS_MD_USER_LEVEL, Supported),
+    ]),
     r(
         A::Antigravity,
         ANTIGRAVITY_GUI,

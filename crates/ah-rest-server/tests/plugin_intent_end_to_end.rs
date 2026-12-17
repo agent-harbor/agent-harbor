@@ -146,7 +146,8 @@ async fn spawn_server() -> RunningServer {
 async fn open_sse(base_url: &str, path: &str) -> TcpStream {
     let addr = base_url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let request = format!("GET {path} HTTP/1.1\r\nHost: t\r\nAccept: text/event-stream\r\n\r\n");
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut headers = String::new();
     let seen = read_until_count(

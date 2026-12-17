@@ -1411,7 +1411,9 @@ Content-Type: application/json
   "origin"?: { "channel": "launcher" },  // normally omitted: copied from the task
   "attachFiles"?: [{ "path": "src/foo.rs", "lines"?: [10, 40] }],
   "attachDiffs"?: ["3f2a9c1"],
-  "autoAttach"?: true                    // false: package only attachFiles / attachDiffs
+  "autoAttach"?: true,                   // false: package only attachFiles / attachDiffs
+  "priorityBoost"?: false,               // the asker asks for one level sooner (never urgent)
+  "boostReason"?: "string"               // why, at most 160 characters; implies priorityBoost
 }
 
 → 201 Created
@@ -1455,6 +1457,21 @@ names the session that asks it, so an async request is an inbox item of that ses
 a request without it is refused with `400`. The TypeScript and Python wrappers send the
 session they are given, else `AH_SESSION_ID`, and with neither refuse before calling the
 server.
+
+☐ `priorityBoost` and `boostReason` (operator, 2026-12-17, ledger R83; proposed, not
+built): the asking agent may ask the user to take this request one level sooner. The
+CLI form is `ah feedback create ... --priority-boost [--boost-reason "<why>"]`;
+`--boost-reason` implies the boost, and `--from-tool` also reads `priority_boost` and
+`boost_reason` from the tool call's payload. The reason is trimmed, its whitespace
+collapsed, and cut to 160 characters. The server records both on the request and
+returns them, and the inbox raises the request's item one level: `low` to `normal`,
+`normal` to `high`, a `high` item stays `high` and is marked boosted
+([Inbox-Prioritization.md → Next-Item Selector](Inbox-Prioritization.md#next-item-selector),
+"Agent asked"). A boost never reaches `urgent`: only the user sets that, on the
+session ([Session Priority](Inbox-Prioritization.md#session-priority)). The boost
+belongs to the one request; the session's own level is unchanged. A manager agent
+triaging the request before the user may clear it. Agents boost sparingly
+([Authoring Questions for Operators](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
 
 ☐ Two requests are raised by the server itself rather than sent to this endpoint
 (ah-manager-questions q6):
@@ -1738,8 +1755,9 @@ native target. It reads the payload, maps the tool's question shape
 in (`AH_SESSION_ID`), packages referenced files as any request does
 (AFB-AREQ1, AFB-AREQ2), and prints the request id, its status and the
 `ah feedback show --task <tid> <fid> --with-request` command to stdout. It
-exits 0 once the request is created. The fleet adapter
-`fleet-ask submit-from-tool` has the same argument and output contract.
+exits 0 once the request is created. A payload's optional `priority_boost` and
+`boost_reason` become the request's `priorityBoost` and `boostReason`. The fleet
+adapter `fleet-ask submit-from-tool` has the same argument and output contract.
 
 ## Cross-references
 

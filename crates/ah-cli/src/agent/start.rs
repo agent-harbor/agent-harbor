@@ -4491,6 +4491,12 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The agent's version as Shared Agent Configuration probed it for this
+    /// launch (`crate::agent_config_launch`), so request capture reuses it
+    /// instead of running the agent's `--version` a second time. Not a flag.
+    #[arg(skip)]
+    pub agent_config_probed_version: std::sync::OnceLock<Option<String>>,
+
     /// The recorder that holds this launch's prompt, to type after the
     /// agent's first turn ([`hand_launch_prompt_to_recorder`]): its IPC
     /// socket and the token it handed this launch. Set by `run` when the
@@ -5831,6 +5837,17 @@ impl AgentStartArgs {
         LlmTrafficRoute::ShieldingProxy
     }
 
+    /// Whether an LLM API proxy of this host relays the agent's model
+    /// traffic: a managed proxy (`--llm-api-proxy-url`) or transparent request
+    /// capture, and no remote-mode proxy (which has no local MITM). The
+    /// monitor bootstrap, the proxy note and Shared Agent Configuration's
+    /// `agents-md` chain (`crate::agent_config_launch`) all decide from it.
+    pub(crate) fn launch_is_proxied(&self, agent_software: AgentSoftware) -> bool {
+        self.remote_llm_proxy.is_none()
+            && (self.llm_api_proxy_url.is_some()
+                || self.request_capture_should_wrap_agent(agent_software))
+    }
+
     /// Whether this launch wraps the agent with transparent request capture.
     ///
     /// Capture is on by default; the decision, its opt-outs and the launches
@@ -6461,7 +6478,8 @@ impl AgentStartArgs {
             .map(|hook| hook.agent_version.clone())
             .or_else(|| {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
-            });
+            })
+            .or_else(|| self.agent_config_probed_version.get().cloned());
         let mut prepared = agent.prepare_launch(config).await?;
         // The adapter has carried a seeded session into the agent's home: its
         // seed directory leaves the working directory before the agent runs.
@@ -10588,9 +10606,7 @@ impl AgentStartArgs {
         // alone or with further arguments such as the re-arm's `--since`
         // (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
         // launch (decided above) has no local MITM to start it.
-        let proxied = self.remote_llm_proxy.is_none()
-            && (self.llm_api_proxy_url.is_some()
-                || self.request_capture_should_wrap_agent(agent_software));
+        let proxied = self.launch_is_proxied(agent_software);
         // A one-shot launch (`claude -p`, `codex exec`, `--non-interactive`,
         // ...) takes one turn and exits, and its output is its caller's
         // result. Nothing may give it another turn or add Agent Harbor text to

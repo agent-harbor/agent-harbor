@@ -1,0 +1,272 @@
+[
+ {
+  "repo": "small-svc",
+  "scope": "ws",
+  "tier": "codex-plus",
+  "verdict": "fits",
+  "diskNeed": 2684354560,
+  "diskLowerBound": 2684354560,
+  "memoryNeed": 1610612736
+ },
+ {
+  "repo": "small-svc",
+  "scope": "ws",
+  "tier": "copilot-default",
+  "verdict": "fits",
+  "diskNeed": 2684354560,
+  "diskLowerBound": 2684354560,
+  "memoryNeed": 1610612736
+ },
+ {
+  "repo": "small-svc",
+  "scope": "ws",
+  "tier": "antigravity-ultra",
+  "verdict": "fits",
+  "diskNeed": 2684354560,
+  "diskLowerBound": 2684354560,
+  "memoryNeed": 1610612736
+ },
+ {
+  "repo": "small-svc",
+  "scope": "ws",
+  "tier": "claude-code-web",
+  "verdict": "fits",
+  "diskNeed": 2684354560,
+  "diskLowerBound": 2684354560,
+  "memoryNeed": 1610612736
+ },
+ {
+  "repo": "small-svc",
+  "scope": "ws",
+  "tier": "codex-pro",
+  "verdict": "fits",
+  "diskNeed": 2684354560,
+  "diskLowerBound": 2684354560,
+  "memoryNeed": 1610612736
+ },
+ {
+  "repo": "small-svc",
+  "scope": "ws",
+  "tier": "cursor-cloud",
+  "verdict": "fits",
+  "diskNeed": 2684354560,
+  "diskLowerBound": 2684354560,
+  "memoryNeed": 1610612736
+ },
+ {
+  "repo": "huge-mono",
+  "scope": "ws",
+  "tier": "codex-plus",
+  "verdict": "does-not-fit",
+  "diskNeed": 25769803776,
+  "diskLowerBound": 25769803776,
+  "memoryNeed": 3221225472
+ },
+ {
+  "repo": "huge-mono",
+  "scope": "ws",
+  "tier": "copilot-default",
+  "verdict": "does-not-fit",
+  "diskNeed": 25769803776,
+  "diskLowerBound": 25769803776,
+  "memoryNeed": 3221225472
+ },
+ {
+  "repo": "huge-mono",
+  "scope": "ws",
+  "tier": "antigravity-ultra",
+  "verdict": "fits",
+  "diskNeed": 25769803776,
+  "diskLowerBound": 25769803776,
+  "memoryNeed": 3221225472
+ },
+ {
+  "repo": "huge-mono",
+  "scope": "ws",
+  "tier": "claude-code-web",
+  "verdict": "fits",
+  "diskNeed": 25769803776,
+  "diskLowerBound": 25769803776,
+  "memoryNeed": 3221225472
+ },
+ {
+  "repo": "huge-mono",
+  "scope": "ws",
+  "tier": "codex-pro",
+  "verdict": "fits",
+  "diskNeed": 25769803776,
+  "diskLowerBound": 25769803776,
+  "memoryNeed": 3221225472
+ },
+ {
+  "repo": "huge-mono",
+  "scope": "ws",
+  "tier": "cursor-cloud",
+  "verdict": "fits",
+  "diskNeed": 25769803776,
+  "diskLowerBound": 25769803776,
+  "memoryNeed": 3221225472
+ },
+ {
+  "repo": "tight-lib",
+  "scope": "ws",
+  "tier": "codex-plus",
+  "verdict": "fits-with-tuning",
+  "diskNeed": 8053063680,
+  "diskLowerBound": 8053063680,
+  "memoryNeed": 1073741824
+ },
+ {
+  "repo": "tight-lib",
+  "scope": "ws",
+  "tier": "copilot-default",
+  "verdict": "fits",
+  "diskNeed": 8053063680,
+  "diskLowerBound": 8053063680,
+  "memoryNeed": 1073741824
+ },
+ {
+  "repo": "tight-lib",
+  "scope": "ws",
+  "tier": "antigravity-ultra",
+  "verdict": "fits",
+  "diskNeed": 8053063680,
+  "diskLowerBound": 8053063680,
+  "memoryNeed": 1073741824
+ },
+ {
+  "repo": "tight-lib",
+  "scope": "ws",
+  "tier": "claude-code-web",
+  "verdict": "fits",
+  "diskNeed": 8053063680,
+  "diskLowerBound": 8053063680,
+  "memoryNeed": 1073741824
+ },
+ {
+  "repo": "tight-lib",
+  "scope": "ws",
+  "tier": "codex-pro",
+  "verdict": "fits",
+  "diskNeed": 8053063680,
+  "diskLowerBound": 8053063680,
+  "memoryNeed": 1073741824
+ },
+ {
+  "repo": "tight-lib",
+  "scope": "ws",
+  "tier": "cursor-cloud",
+  "verdict": "fits",
+  "diskNeed": 8053063680,
+  "diskLowerBound": 8053063680,
+  "memoryNeed": 1073741824
+ },
+ {
+  "repo": "hungry-app",
+  "scope": "ws",
+  "tier": "codex-plus",
+  "verdict": "does-not-fit",
+  "diskNeed": 3221225472,
+  "diskLowerBound": 3221225472,
+  "memoryNeed": 12884901888
+ },
+ {
+  "repo": "hungry-app",
+  "scope": "ws",
+  "tier": "copilot-default",
+  "verdict": "does-not-fit",
+  "diskNeed": 3221225472,
+  "diskLowerBound": 3221225472,
+  "memoryNeed": 12884901888
+ },
+ {
+  "repo": "hungry-app",
+  "scope": "ws",
+  "tier": "antigravity-ultra",
+  "verdict": "does-not-fit",
+  "diskNeed": 3221225472,
+  "diskLowerBound": 3221225472,
+  "memoryNeed": 12884901888
+ },
+ {
+  "repo": "hungry-app",
+  "scope": "ws",
+  "tier": "claude-code-web",
+  "verdict": "fits",
+  "diskNeed": 3221225472,
+  "diskLowerBound": 3221225472,
+  "memoryNeed": 12884901888
+ },
+ {
+  "repo": "hungry-app",
+  "scope": "ws",
+  "tier": "codex-pro",
+  "verdict": "fits",
+  "diskNeed": 3221225472,
+  "diskLowerBound": 3221225472,
+  "memoryNeed": 12884901888
+ },
+ {
+  "repo": "hungry-app",
+  "scope": "ws",
+  "tier": "cursor-cloud",
+  "verdict": "fits",
+  "diskNeed": 3221225472,
+  "diskLowerBound": 3221225472,
+  "memoryNeed": 12884901888
+ },
+ {
+  "repo": "partial-bundle",
+  "scope": "ws",
+  "tier": "codex-plus",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 3006477107,
+  "memoryNeed": null
+ },
+ {
+  "repo": "partial-bundle",
+  "scope": "ws",
+  "tier": "copilot-default",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 3006477107,
+  "memoryNeed": null
+ },
+ {
+  "repo": "partial-bundle",
+  "scope": "ws",
+  "tier": "antigravity-ultra",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 3006477107,
+  "memoryNeed": null
+ },
+ {
+  "repo": "partial-bundle",
+  "scope": "ws",
+  "tier": "claude-code-web",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 3006477107,
+  "memoryNeed": null
+ },
+ {
+  "repo": "partial-bundle",
+  "scope": "ws",
+  "tier": "codex-pro",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 3006477107,
+  "memoryNeed": null
+ },
+ {
+  "repo": "partial-bundle",
+  "scope": "ws",
+  "tier": "cursor-cloud",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 3006477107,
+  "memoryNeed": null
+ }
+]
