@@ -19,6 +19,8 @@
 //! * [`env`]: `ah cloud env`, environments declared in
 //!   `.agents/cloud-environments.toml` and rendered per service
 //!   (CENV-AREQ1, `specs/Cloud-Environments.md`).
+//! * [`cursor`]: the session commands on Cursor cloud agents and Grok
+//!   Build (`--service cursor`, CENV-M5).
 //! * [`codex`]: `ah cloud codex env`, Codex Cloud environment configurations
 //!   (CODEX-AREQ1, CODEX-AREQ2, `specs/Browser-Automation/Codex.md`).
 
@@ -26,6 +28,7 @@ pub mod acp_agent;
 pub mod aws;
 pub mod codex;
 pub mod commands;
+pub mod cursor;
 pub mod env;
 pub mod land;
 pub mod launch;

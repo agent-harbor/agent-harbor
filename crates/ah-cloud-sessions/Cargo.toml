@@ -24,18 +24,28 @@ ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }
 # The `CloudService` trait's async methods (object-safe, `dyn CloudService`).
 async-trait = { workspace = true }
+# The Cursor client's RFC 3339 run times (CENV-M5).
+chrono = { workspace = true }
 # The rendered digest.
 hex = { workspace = true }
+# The Cursor Cloud Agents API client (rustls, as every other API client
+# here; CENV-M5).
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+# `grok cloud send` runs on a blocking thread (CENV-M5).
+tokio = { workspace = true }
 # The declaration file.
 toml = { workspace = true }
+# The Cursor client's base URL and its override check.
+url = { workspace = true }
 
 [dev-dependencies]
+# The Cursor API mock of tests/cursor_service.rs: a real HTTP server on
+# 127.0.0.1 (the axum line ah-claude-cloud's fixture server uses).
+axum = { version = "0.7", features = ["tokio"] }
 # The rendered Copilot workflow is checked to be YAML with the required job.
 serde_yaml = { workspace = true }
 tempfile = { workspace = true }
-# The async `CloudService` calls of the apply tests.
-tokio = { workspace = true }

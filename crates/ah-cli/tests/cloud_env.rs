@@ -354,7 +354,7 @@ fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
             "status",
             "session_0123456789abcdef",
             "--service",
-            "cursor",
+            "antigravity",
             "--json",
         ],
     );
@@ -362,7 +362,7 @@ fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
     let value: Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(value["error"]["code"], "unsupported");
     assert!(
-        value["error"]["message"].as_str().unwrap().contains("CENV-M5"),
+        value["error"]["message"].as_str().unwrap().contains("CENV-M8"),
         "{value}"
     );
 

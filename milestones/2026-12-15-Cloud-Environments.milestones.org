@@ -30,7 +30,7 @@
    | CENV-M2 CPAF GitHub-release route | unassigned | | M1, CENV-M0 (Claude Code proxy probe) |
    | CENV-M3 declaration and renderers | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr | ~/campaigns/cenv-m3-m4-core | none |
    | CENV-M4 service-neutral core | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr (with @cloud-mgr) | ~/campaigns/cenv-m3-m4-core | none |
-   | CENV-M5 Cursor | unassigned | | M3, M4 |
+   | CENV-M5 Cursor | nixos-ci-bare-002:cenv-m5-cursor@agy-cloud-mgr | ~/campaigns/cenv-m5-cursor | M3, M4 |
    | CENV-M6 Copilot | unassigned | | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
    | CENV-M7 Codex | unassigned | | M3, M4, CODEX-M1 |
@@ -189,17 +189,29 @@
 
 ** CENV-M5: Cursor and Grok Build cloud
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M3 CENV-M4
    :END:
 
 *** Deliverables
-    - [ ] Cursor renderer output applied through =/v1/environments=; launch, follow and land through =/v1/agents=.
+    - [X] Cursor renderer output applied through =/v1/environments=; launch, follow and land through =/v1/agents=.
+      2026-12-17: =ah_cloud_sessions::cursor_cloud= (Cursor's public OpenAPI v1, read 2026-12-17): =CursorClient= (bearer key from =CURSOR_API_KEY=, https or loopback base only, no redirects, key scrubbed from errors) and =CursorService=. Apply PATCHes the bound environment's =environmentJson= (the rendered =.cursor/environment.json=), else adopts the account's environment of that name, else creates one, then starts a build; launch =POST /v1/agents= in the bound environment (=ah cloud launch --service cursor --environment=) or on =--repo=, =autoCreatePR=; follow maps the newest run's status (Cloud-Environments.md § Cursor); send follows up or steers an active run; land lands the pushed branch through =ah cloud land='s git route; =grok cloud send= launches without an API key (grok >= 2.0.21; the 1.0.77 on this host answers =unsupported=). =ah cloud status|log|watch|send|land|list|launch --service cursor= in =ah-cli/src/cloud/cursor.rs=; =approve=, =preflight=, =resets= answer =unsupported=. The land recorder now records the session's service (a Cursor id was refused as a Claude id). Secrets are not written (CENV-M0 probe).
 
 *** Verification
     - test_name: cursor_launch_follow_land_canary
+      file: crates/ah-cli/tests/cloud_cursor.rs
       description: a task launched with --service cursor in the canary repository restores the bundle, reaches a terminal state in the registry and its pull request lands through ah cloud land.
-      status: pending
+      status: passing
+      vacuity_guard: the mock Cursor API records every request; the test asserts one environment created with exactly the rendered environment.json (whose install runs the setup that restores the bundle and fails when it did not), one build, no write on the unchanged second apply, one agent in the bound environment with autoCreatePR, the registry record's launch facts, the watch's states ending in finished and the record finished with the pushed branch, and after land the agent's commit on agents of the bare canary repository, the pre-push gate run and a landed entry on the record. The live variant (cursor_launch_follow_land_canary_live) runs the same flow against api.cursor.com when CURSOR_API_KEY, AH_CURSOR_CANARY_REPO and AH_CURSOR_CANARY_CHECKOUT are set, and skips saying so otherwise.
+      negative_control: land while the agent runs is refused (exit 10, session_not_stopped) and pushes nothing; cursor_commands_report_auth_errors_and_refuse_claude_only_routes: no key exit 3 login_missing with no request sent, a revoked key exit 3 login_expired, unknown agent exit 4, malformed id exit 2 with no request, launch in an unapplied environment not_applied, approve exit 18, send to an archived agent exit 7.
+      falsifying_mutation: mapping run status FINISHED to running in cursor_cloud::run_state failed the canary and the library's state and launch tests (run 2026-12-17); recording land steps without the session's service (the code before this milestone) failed the canary with the registry's "not a cloud session id" refusal.
+    - test_name: cursor_env_apply_creates_once_then_patches_only_on_drift
+      file: crates/ah-cloud-sessions/tests/cursor_service.rs
+      description: CursorService against the mock Cursor API: apply creates once, an unchanged digest sends no request, drift PATCHes the bound environment in place and rebuilds; adoption by name across pages, recreation of a deleted environment, a name conflict's id, failures recording no binding; launch, follow, steer, result, archived, auth and error codes, key scrubbing, and the grok cloud send route.
+      status: passing
+      vacuity_guard: request counts and bodies are asserted at every step, and every logged request carried the key only in Authorization.
+      negative_control: a rendering of another service and an empty prompt are refused before any request.
+      falsifying_mutation: see cursor_launch_follow_land_canary (the FINISHED mapping mutation also failed every_run_status_maps_to_one_fixed_state and cursor_launch_in_the_bound_environment_then_follow_and_read_the_pull_request).
 
 ** CENV-M6: GitHub Copilot cloud agent
    :PROPERTIES:

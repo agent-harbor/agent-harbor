@@ -333,8 +333,10 @@ is `ah_claude_cloud::ClaudeService`, over the CLD client: it follows (`poll` map
 its events with CLD's `derive_state`), sends, answers approvals and reads the pushed branch; it
 answers `unsupported` for `apply_environment` (whether the environment API takes a setup script is
 a CENV-M0 probe, and editing is CLD-M15's browser route) and for `launch` (`claude --cloud` runs
-in a pty through `ah cloud launch`). The four other services are `PlannedService` until their
-milestones: they render, and every call answers `unsupported` naming the milestone. The task
+in a pty through `ah cloud launch`). Cursor's (and Grok Build's) is
+`ah_cloud_sessions::cursor_cloud::CursorService`, over Cursor's Cloud Agents API v1 (§ Cursor
+below). The three other services are `PlannedService` until their milestones: they render, and
+every call answers `unsupported` naming the milestone. The task
 states (`CloudState`, `DerivedState`, `PendingAction`) and the watcher's pure half (`watch`:
 events, attention routing, batch completion, the limit follow-up) moved to `ah-cloud-sessions`;
 `ah-claude-cloud` re-exports them under their old paths. Its usage windows and depletion policy
@@ -363,7 +365,7 @@ ah cloud fit <env|selector> [--service <s>] [--json]  # CENV-AREQ5 verdict and f
 `--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
 anything is read, with code `unsupported` (exit 18), naming the milestone that implements that
 service's `CloudService` (Cursor CENV-M5, Copilot CENV-M6, Codex CENV-M7, Antigravity CENV-M8).
-Today every session command runs on Claude Code only; `list --registry` filters the
+The session commands run on Claude Code and Cursor; `list --registry` filters the
 service-neutral registry by service; `env` takes any service; `aws` refuses the flag, and `codex`
 accepts only `--service codex`.
 
@@ -387,6 +389,46 @@ accepts only `--service codex`.
 `ah agent start --cloud` and `ah task`'s `cloud-*` agent types route into `ah cloud launch`
 instead of the browser-automation stubs of `ah-cli/src/cloud_coding.rs`
 ([specs/CLI/task.md](CLI/task.md) § Cloud Agent Support is replaced by a pointer here).
+
+### Cursor
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+
+`CursorService` uses Cursor's Cloud Agents API v1 (public OpenAPI,
+`https://cursor.com/docs-static/cloud-agents-openapi.yaml`, read 2026-12-17) with a dashboard API
+key (`CURSOR_API_KEY`, sent as `Authorization: Bearer`; `AH_CURSOR_API_BASE_URL` overrides the
+host, `https` or loopback `http` only, and no redirect is followed). Grok Build cloud agents are
+Cursor agents: `AH_CURSOR_MODEL` (for example `grok-4.7`) is the model of every launch, Cursor's
+configured default when unset.
+
+- **`env apply --service cursor`**: the rendered `.cursor/environment.json` is the environment's
+  `environmentJson`. Apply replaces it on the bound environment (`PATCH /v1/environments/{id}`);
+  without a binding, or when the bound environment is gone (404), it adopts the account's
+  environment of the same name, else creates one (`POST /v1/environments`, owner
+  `AH_CURSOR_ENV_OWNER`, default `personal`, with the declared repositories); a name taken meanwhile
+  (`409 environment_name_conflict`) adopts the id Cursor answers. It then starts a build
+  (`POST /v1/environments/{id}/builds`), so agents start from an image whose `install` (the
+  committed `.cursor/ah-setup.sh`, which restores the bundle) already ran. A failed write or build
+  records no binding. Secrets are not written (CENV-M0 probe).
+- **`launch --service cursor`**: `POST /v1/agents` with `autoCreatePR`, in the environment
+  `--environment <env>` names (by its bound environment's name; an environment not applied to the
+  account is refused, code `not_applied`), else on `--repo` (`--revision` is the first
+  repository's `startingRef`). The agent id (`bc-<uuid>`) is the session id; the launch facts are
+  recorded under service `cursor`. Without an API key, `grok cloud send --model <model> -m
+<prompt>` launches from the current checkout (unified `grok` 2.0.21 or newer; an older `grok`
+  answers `unsupported`, naming that version); following still needs the key.
+- **Follow** (`status`, `log [--follow]`, `watch [--batch]`): the agent's newest run. Its status
+  maps onto the fixed states: `CREATING`, `RUNNING`, `WAITING_FOR_BACKGROUND_WORK` are `running`;
+  `FINISHED` `finished`; `CANCELLED` `idle` (the agent takes follow-ups); `ERROR` and `EXPIRED`
+  `failed`; an `ARCHIVED` agent is `archived`; any other status, or no run, `unknown`.
+- **`send`**: a follow-up run; while a run is active (`409 agent_busy`) the prompt is steered into
+  it (`delivery: steer`).
+- **`land`**: the branch the agent pushed (`git.branches`, the pull request's head) in the
+  repository it pushed to, landed by `ah cloud land`'s git route once the agent stopped.
+- `approve` (Cursor's API has no approvals), `preflight` and `resets` (Claude Code's) answer
+  `unsupported`. Errors keep the stable codes: no key `login_missing` and a refused key
+  `login_expired` (exit 3), `not_found` (4), `session_archived` (7), a malformed id
+  `invalid_session_id` (2).
 
 ### Fit
 

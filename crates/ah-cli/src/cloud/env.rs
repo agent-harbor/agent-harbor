@@ -265,7 +265,7 @@ fn describe(destination: &ah_cloud_sessions::Destination) -> String {
 }
 
 /// The device's binding store (`<state dir>/cloud-env-bindings.json`).
-fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
+pub(super) fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
     let dir = ah_local_db::Database::default_base_dir().map_err(|e| {
         CloudCommandFailed::new(
             "registry",
@@ -326,7 +326,8 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// needs its login; the others are later milestones.
+/// needs its login, Cursor's its API key (`CURSOR_API_KEY`, CENV-M5); the
+/// others are later milestones.
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -340,6 +341,7 @@ fn cloud_service(
             .map_err(|e| CloudCommandFailed::new(e.code(), e.to_string(), json))?;
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
+        ServiceId::Cursor => Ok(Box::new(super::cursor::service(None))),
         other => Ok(Box::new(PlannedService(other))),
     }
 }
