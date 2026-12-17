@@ -1115,8 +1115,10 @@ credential is asked to connect this way.
 
 **Provisional (SEC-864): the guards ship with the feature.** APR-AREQ16 and
 APR-AREQ17 hold only together with APR-AREQ20 (no agent connects as an
-approved app) and APR-AREQ21 (no self-approval): no build offers app
-approval without both. The setting stays on by default, as the operator
+approved app) and APR-AREQ21 (no self-approval): both guards are
+implemented and tested in the same release that turns app approval on, and
+no build offers app approval without them (audit-mgr's standing condition,
+Note 1516). The setting stays on by default, as the operator
 decided on 2026-12-16. Where APR-AREQ20's check is unavailable, approving
 apps is unavailable on that platform (APR-AREQ20).
 
