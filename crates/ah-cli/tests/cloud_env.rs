@@ -354,10 +354,33 @@ fn cloud_env_status_reports_every_declared_service_not_applied() {
 }
 
 #[test]
-fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
+fn cloud_commands_take_service_and_refuse_what_a_service_cannot_run() {
     let mut log = TestLog::new("service-flag");
     let ws = fixture_workspace();
-    // Refused before any login is read: no Claude config exists here.
+    // Refused before any login is read: no Claude config exists here, and
+    // Antigravity has no `log` route (only launch, status and land).
+    let run = ah(
+        &mut log,
+        ws.path(),
+        &[
+            "cloud",
+            "log",
+            "session_0123456789abcdef",
+            "--service",
+            "antigravity",
+            "--json",
+        ],
+    );
+    assert_eq!(run.status, 18, "{}", run.stdout);
+    let value: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "unsupported");
+    assert!(
+        value["error"]["message"].as_str().unwrap().contains("launch, status and land"),
+        "{value}"
+    );
+
+    // `status` runs on Antigravity: a conversation this device never
+    // launched is not found, answered from the local record before agy runs.
     let run = ah(
         &mut log,
         ws.path(),
@@ -370,13 +393,9 @@ fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
             "--json",
         ],
     );
-    assert_eq!(run.status, 18, "{}", run.stdout);
+    assert_eq!(run.status, 4, "{}", run.stdout);
     let value: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(value["error"]["code"], "unsupported");
-    assert!(
-        value["error"]["message"].as_str().unwrap().contains("CENV-M8"),
-        "{value}"
-    );
+    assert_eq!(value["error"]["code"], "not_found", "{value}");
 
     // The registry is service-neutral: listing it by service works.
     let run = ah(

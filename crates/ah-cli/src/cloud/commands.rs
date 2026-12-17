@@ -488,7 +488,7 @@ pub async fn handle_cloud_command(
 }
 
 /// The name a refusal gives a subcommand.
-fn command_name(command: &CloudCommands) -> &'static str {
+pub(super) fn command_name(command: &CloudCommands) -> &'static str {
     match command {
         CloudCommands::List(_) => "list",
         CloudCommands::Status(_) => "status",
@@ -565,6 +565,8 @@ fn refuse_service(
             ),
             json,
         )),
+        // Antigravity's own routes (`super::antigravity`, CENV-M8).
+        _ if service == ServiceId::Antigravity => super::antigravity::refusal(command, json),
         _ => Some(CloudCommandFailed::new(
             UNSUPPORTED,
             format!(
@@ -618,6 +620,11 @@ pub async fn handle_cloud_command_on(
         )
     {
         return super::copilot::run(&ctx, command).await;
+    }
+    if service == Some(ah_cloud_sessions::ServiceId::Antigravity)
+        && super::antigravity::routes(&command)
+    {
+        return super::antigravity::run(&ctx, command).await;
     }
     match command {
         CloudCommands::List(args) => list(&ctx, &args).await,

@@ -96,6 +96,13 @@ impl AntigravityService {
         }
     }
 
+    /// The clone URL of `repo` (`owner/name`) under [`AgyConfig::git_base`]:
+    /// the URL [`Agy::branch_pushed`] reads, so a landing fetches the branch
+    /// from where it was seen.
+    pub fn repo_url(&self, repo: &str) -> String {
+        driver::repo_url(&self.agy.config().git_base, repo)
+    }
+
     fn sessions_path(&self) -> PathBuf {
         self.agy.config().state_dir.join(SESSIONS_FILE)
     }

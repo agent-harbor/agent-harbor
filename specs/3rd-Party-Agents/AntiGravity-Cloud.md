@@ -31,6 +31,12 @@ Google does **not** publish fixed VM specs and does **not** offer user-selectabl
 | **Uploaded file limits**        | `8 MiB` per file, `50` files / `100 MiB` per project, `2 GiB` account-wide (mounted at `/home/antigravity/upload`)                                                                                                    |
 | **Lifecycle**                   | Fresh VM environment per new conversation; continues running while the user's machine is asleep or offline                                                                                                            |
 
+**Remeasured 2026-12-16** (bundle pilot, same Ultra account, conversations on `agent-harbor/GuiAssert`
+and `agent-harbor/isonim-gpui`): **4 vCPUs, 15 GiB RAM + 7 GiB swap**, the same 98 GB root overlay
+(8.0 GiB used at start, so about 90 GiB free). The 2 vCPU / 8 GiB + 8 GiB swap figures above are
+out of date; the fit tier `antigravity-ultra` (`ah cloud fit`, the Cloud-Fit Monitor) is 4 vCPU,
+15 GiB RAM + 7 GiB swap and 90 GiB of free disk.
+
 > Note the `julesfs` virtiofs mount — Antigravity Remote Agents run on the same evolved Google cloud sandbox infrastructure that previously powered Jules.
 
 ---
