@@ -3500,6 +3500,16 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   the consent boundary or the held rule did not carry out, records none.
   The record goes with the item: a session's next wait is a new item, with
   none.
+- `secretary` (☐ Proposed 2026-12-17, approval pending;
+  [Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate)):
+  the Secretary's work on the item, present once a fork under the Secretary's,
+  the drafting or the auto-answering mandate studied it, with the fields
+  `state` (`studying`, `refining` or `ready`), `bundle` (a `DecisionBundle` or
+  `null`), `forkSessionId`, `rounds`, `since` and `updatedAt`. `studying` is set when the
+  awakening claims the item, `refining` and `ready` by the bundle's verdict, and
+  `rounds` counts the `refine` verdicts. An item whose notification the
+  Secretary holds (`manager.secretary-hold`) is listed all the same. The
+  record goes with the item, as `managerDisposition` does.
 - `lastMessage` (2026-12-04, the inbox page's ended-turn card in
   WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
   agent's last message of the turn (its thinking left out), kept to 2000
@@ -3819,6 +3829,29 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
   session, over the daemon's fleet connection, and that server's answer or
   refusal is relayed. In both cases the relaying server cancels its own
   scheduler's evaluation of the item after the owner answered.
+
+#### Attach the Secretary's bundle to an item
+
+☐ Proposed (2026-12-17), approval pending
+([Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate);
+`ah agent secretary bundle`).
+
+- `PUT /api/v1/inbox/items/{itemId}/secretary`, body
+  `{"bundle": DecisionBundle}` (§ Manager Conversations, `Turn`).
+- `200 OK` with the item's `secretary` record. The bundle replaces any earlier
+  one; `verdict: ready` sets `ready` and releases the held notification,
+  `refine` sets `refining`. `400` for a malformed bundle, and for `refine` on an
+  item with no revisable feedback request (a held question). `404` when the
+  item is not waiting. `409` when the operator holds the item (the user's send
+  or `stop-manager`): the operator's answer ends the Secretary's work.
+- Who may call: a Manager's token, while the item's claim is held for that
+  Manager's awakening (§ Claim an inbox item); the route is on the Manager
+  token's allowlist and needs no consent from the item's session. Every other
+  credential is `403`.
+- The `refine` comment to the asker is a separate call,
+  `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments`
+  ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
+  which the server records with author `secretary` for a Manager's token.
 
 <a id="deliver-a-manager-decision"></a>
 
@@ -8141,6 +8174,9 @@ router is refused until it is listed. The allowlist
   the Manager session's id and only on an item whose session consented to its act
   (_Approved 2026-12-06 by ZK (Manager session's own claim)._;
   [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
+- ☐ Proposed (2026-12-17), approval pending: the Secretary's bundle,
+  `PUT /inbox/items/{itemId}/secretary`, with no consent check (§ Attach the Secretary's
+  bundle to an item).
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
 `[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
@@ -8198,8 +8234,10 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 {
   "id": "conv_01JD2X...",
   "title": "AREQ ledger in the TUI",
-  "origin": "operator" | "event" | "schedule" | "split",
+  "origin": "operator" | "event" | "schedule" | "split" | "agent",
   "originReason": null,                 // free text from the Manager for event/schedule
+  "askedBy": null,                      // origin = agent: { "sessionId"?, "label"? }, the asking session or a relayed label
+  "mandate": "answer",                  // "answer" | "secretary", fixed at creation
   "originEvent": null,                  // { kind, title, url?, at? } of an event origin (HOME-22)
   "splitFrom": null,                    // conversation id when origin = split
   "state": "active" | "settled" | "hidden",
@@ -8219,22 +8257,49 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 }
 ```
 
+☐ Proposed (2026-12-17), approval pending: `origin: "agent"`, `askedBy` and `mandate`
+([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)).
+An `agent` conversation is the asking agent's
+(_Approved 2026-12-17 by ZK (mgr-ask ruling 1: an agent's thread is the asking agent's conversation)._):
+it is never announced in the main conversation and makes no inbox item for being started.
+Its Manager turns wait on the asker, so their ending makes none either.
+
 ###### `Turn`
 
 ```text
 {
   "seq": 3,                              // 1-based, dense per conversation
-  "author": "operator" | "manager" | "system",
+  "author": "operator" | "manager" | "system" | "agent",
   "text": "Markdown",
   "at": "...",
-  "forkSessionId": null                  // the event fork that served a manager turn
+  "forkSessionId": null,                 // the event fork that served a manager turn
+  "bundle": null                         // a manager turn of a secretary conversation: its DecisionBundle
 }
 ```
+
+☐ Proposed (2026-12-17), approval pending: `author: "agent"` is the asker's turn in an
+`agent` conversation. It starts no distillation session (FM-AREQ28 reads the operator's
+turns only). `bundle` is a `DecisionBundle`
+([Manager-Agent.md → The decision bundle](../Manager-Agent.md#the-decision-bundle)):
+
+```text
+{
+  "verdict": "ready" | "refine",
+  "links": [ { "target": "specs/Inbox-Prioritization.md#next-item-selector", "label": "Next-item selector", "why": "owns the order" } ],
+  "situation": "≤ 600 characters: who and what the decision affects, what each option does",
+  "gaps": [ "string" ],
+  "requests": [ "string" ]               // verdict = refine: what the asker must add or change
+}
+```
+
+A bundle with any other field, or a `situation` over 600 characters, is `400`.
 
 ###### `GET /api/v1/manager/conversations`
 
 Query: `state=active|settled|hidden|all` (default: what the tree shows =
-active + settled that are not yet hidden). `200`:
+active + settled that are not yet hidden). ☐ Proposed (2026-12-17), approval pending:
+`origin=agent` lists `agent` conversations, which are left out otherwise, and
+`askedBy=<sessionId>` lists the conversations that session asked. `200`:
 
 ```text
 {
@@ -8252,6 +8317,20 @@ chars). The Manager (`ah agent conversation start`) sends `origin` and its
 first message becomes a `manager` turn. `201` `Conversation` (=
 `ConversationSummary` + `"turns": [Turn]`). `400` when `origin = split` without
 `splitFrom`, or `splitFrom` unknown.
+
+☐ Proposed (2026-12-17), approval pending (`ah manager ask`, FM-AREQ56). The body also
+takes `"mandate"?: "answer"|"secretary"` (default `answer`) and `"asker"?: string`.
+
+- **A session asks.** A session capability token (`AhSessionToken`) may create a
+  conversation. The server sets `origin: "agent"` and `askedBy.sessionId` to the
+  token's session, whatever the body says, and the message is an `agent` turn. With
+  that token the session may read the conversations it asked (`GET` the conversation,
+  `turns` and `events`) and add `agent` turns to them; every other conversation is
+  `404` to it, and the other conversation routes are `403`.
+- **A user relays an agent's question.** With a user credential, `asker` sets
+  `origin: "agent"` and `askedBy.label`, and the message is an `agent` turn.
+  `asker` with a session token is `400`.
+- A Manager's token may not create an `agent` conversation (`403`, `asker` or not).
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
 
@@ -8325,7 +8404,12 @@ delivered, and none twice. The same stream is served at
 ###### `POST /api/v1/manager/conversations/{id}/turns`
 
 Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: string }`.
-The WebUI sends only `text` (an operator turn). The Manager's
+The WebUI sends only `text` (an operator turn). ☐ Proposed (2026-12-17), approval
+pending: in an `agent` conversation a turn without `author: "manager"` is an `agent`
+turn, and a session token adds only `agent` turns to the conversations it asked
+(`403` for `author: "manager"`).
+`"bundle"?: DecisionBundle` comes with a `manager` turn of a `secretary` conversation,
+which requires it (`400` without it, and `400` for a bundle elsewhere). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation
 makes it `active` again (FM-AREQ46). The turn router decides where an
 operator turn goes

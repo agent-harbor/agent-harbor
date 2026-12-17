@@ -2590,6 +2590,8 @@ the operator asked for the hide delay and the summary knob and accepted
 auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
 time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
+secretary = ["none"]               # ☐ proposed 2026-12-17: categories a Secretary studies (Manager-Agent.md § The Secretary)
+secretary-hold = "15m"             # ☐ proposed 2026-12-17: the longest the Secretary holds the notification
 ```
 
 ### `[voice.desktop]` Section: the Manager's name

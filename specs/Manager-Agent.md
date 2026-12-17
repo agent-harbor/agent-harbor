@@ -1398,6 +1398,12 @@ takes one action:
 | Both                                                                    | the draft step, then the answer step                                                                   | the draft step writes the proposal and may reframe or pass on; the answer step follows, and a pass-on at the draft step does not end it                 |
 | Neither                                                                 | —                                                                                                      | the Manager is not spawned; the item is the sub-agent's own                                                                                             |
 
+☐ Proposed (2026-12-17), approval pending (FM-AREQ58): at its first step the fork first
+does the Secretary's work and attaches a [decision bundle](#the-decision-bundle), and it
+may ask the asker to refine the question instead of acting; under "Neither", an item in
+`manager.secretary` gets a Secretary awakening
+([Roles by mandate](#the-secretary-and-the-auto-answering-manager-roles-by-mandate)).
+
 - **Reframe.** The specs leave a gap only the operator can close, and the question as
   asked does not put that gap plainly. The Manager asks a reframed question
   ([A sub-agent's question](#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55))
@@ -1423,6 +1429,54 @@ different thing that's relevant when auto-answer is not enabled. I think in auto
 mode, the manager comes up with a proposal instead of automatic answer while re-framing is
 still valid and can be presented through it's standard UI (where I can see both what manager
 is asking and what the original agent is aksing)."
+
+### FM-AREQ56: One-shot questions to the Manager from the command line, continued by thread id `[status:proposed]`
+
+Origin: operator, 2026-12-17, the mgr-ask request.
+
+`ah manager ask` asks the Manager one question and prints its answer with a thread
+id. The thread id continues the thread, under the rules of a follow-up in a Manager
+conversation through the UI. The operator's words: "one way to make the manager
+session quite useful is to expose it as a CLI API I think that would allow one-shot
+questions to be asked and answered. Each response can include a thread ID that would
+allow the user to follow up (if desired). All the rules for how the follow up is
+handled are still the same rules as following up in a regular manager conversation
+through the UI." Design:
+[Questions from the command line](#questions-from-the-command-line-ah-manager-ask);
+syntax: [CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
+
+### FM-AREQ57: The Secretary makes each question well-formed and gathers what the operator needs to decide it `[status:proposed]`
+
+Origin: operator, 2026-12-17, the mgr-ask request.
+
+A Secretary studies each question before the operator sees it, until it understands
+the question fully: it reads the specs and the asking session's state, and negotiates
+with the asker until the question is refined (for example, it asks for screenshots
+when the question asks the operator to choose between UI designs). It then attaches a
+**decision bundle**: links to the relevant specs, docs and files, and a few lines of
+situation. It never writes long prose and never answers. It is seeded from the same
+Workspace Index as the Manager and learns of spec changes the same way. The
+operator's words: "The goal of the secretary is to ensure that each question is
+well-formed with a complete bundle of linked files, so the operator can have
+everything necessary to make an informed decision. [...] The goal of one secretary
+awakening is to fully understand the question. [...] it is not producing blocks of
+text the operator has to read through, but rather links to relevant specs and docs
+(which the operator may already be familiar with, so it can selectively choose what
+to read)." Design: [The Secretary](#the-secretary-and-the-auto-answering-manager-roles-by-mandate).
+
+### FM-AREQ58: The Secretary and the auto-answering Manager are mandates; the auto-answering Manager also performs the Secretary's duties `[status:proposed]`
+
+Origin: operator, 2026-12-17, the mgr-ask request.
+
+The Secretary and the auto-answering Manager are defined by their responsibilities
+and mandates, not as separate agents. A user may choose a Secretary alone. When the
+user has chosen an auto-answering Manager, the Manager performs every duty of the
+Secretary itself. The operator's words: "A user may choose to use only a secretary,
+but when the user has chosen to use an auto-answering manager, the manager itself
+performs all the duties of the secretary (because it already has the same starting
+index plus more and already has to study the presented question in order to provide
+a potential automatic answer)." Design:
+[Roles by mandate](#the-secretary-and-the-auto-answering-manager-roles-by-mandate).
 
 ## Manager Roles
 
@@ -3045,7 +3099,7 @@ from.
 
 ### Manager Conversations
 
-_Serves: `FM-AREQ27`, `FM-AREQ45`..`FM-AREQ49`_
+_Serves: `FM-AREQ27`, `FM-AREQ45`..`FM-AREQ49`, `FM-AREQ56`_
 
 Decided (operator, 2026-11-18; details decided 2026-11-19). A **Manager conversation** is a named,
 durable thread between the operator and the workspace's Manager: an id, a
@@ -3175,6 +3229,63 @@ fresh journal seed state, but when I continue an existing conversation the kick
 off prompt gives the manager instructions regarding which conversation this is
 and how its history can be accessed (we can perhaps summarize conversations as
 well when they are about to expire - could be a knob)."
+
+<a id="questions-from-the-command-line-ah-manager-ask"></a>
+
+#### Questions from the command line (`ah manager ask`)
+
+_Serves: `FM-AREQ56`._ ☐ Proposed (2026-12-17), approval pending except where a note
+says otherwise; not built. Syntax:
+[CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
+
+- **A question is a conversation turn.** `ah manager ask` starts a conversation whose
+  first turn is the question or, with `--thread`, adds a turn to one. It then waits for
+  the next Manager turn on the fused stream. The thread id is the conversation id. Every
+  rule of a conversation applies unchanged: the turn router, the kick-off of a fresh
+  fork (FM-AREQ47), settling and hiding (FM-AREQ46). The kick-off also names the asker
+  and the mandate.
+- **The operator asks** with a user credential: the conversation is an ordinary
+  operator conversation, in the sidebar, and its turns start distillation (FM-AREQ28).
+- **An agent asks** from inside a session, with the session's capability token. The
+  conversation has origin `agent`, names the asking session (`askedBy`) and is the
+  asking agent's conversation: it is not announced in the
+  [main conversation](#the-main-conversation), it gets no inbox item for being started,
+  and it is opened from the asking session
+  (_Approved 2026-12-17 by ZK (mgr-ask ruling 1: an agent's thread is the asking agent's conversation)._).
+  - Its Manager turns wait on the asker, not on the operator, so the ended-turn rule
+    never puts it in the inbox either.
+  - It is not in the sidebar's conversations group. It is listed with the asking
+    session, and every surface that shows that session opens it.
+- **A script relays an agent's question** with `--asker <LABEL>` and a user credential:
+  origin `agent`, `askedBy` holding the label, and the same rules. It is found with
+  `GET /api/v1/manager/conversations?origin=agent` and in the history search.
+- **An agent's turn is not the operator's.** Its author is `agent`. It starts no
+  distillation session, and the Manager reads it as `Trust::External` data
+  (§ What a Manager may assert). The turn router routes it as any turn.
+- **The Manager's answer is its own.** It answers from the specs and what it can
+  establish (FM-AREQ26), citing artifacts. In an agent's thread it takes no
+  consent-guarded act and makes no product decision. When the answer turns on a gap only
+  the operator can close, it names the gap in the specs' vocabulary and tells the asker
+  to raise a feedback request ([Agent-Feedback.md](Agent-Feedback.md)), which then
+  follows the answering timeline.
+- **Mandate.** A conversation is created with the mandate `answer` (default) or
+  `secretary`, fixed for its life. In a `secretary` thread each Manager turn carries a
+  [decision bundle](#the-decision-bundle) and no answer
+  ([The Secretary](#the-secretary-and-the-auto-answering-manager-roles-by-mandate)). The
+  client that asked presents the question with the bundle; the thread puts nothing in
+  the inbox.
+- **Blocking.** _Approved 2026-12-17 by ZK (mgr-ask ruling 2: blocking with `--timeout`)._
+  The command blocks until the answer, at most `--timeout`. On timeout it prints only
+  the thread id. The fork goes on, its answer arrives as a turn, and
+  `ah manager ask --thread <id> --wait` prints it.
+- **Which Manager.** Inside a session, the Manager of the server whose session listener
+  the session has; outside a session, the local daemon's Manager, or the Manager of the
+  hub `--hub` names. A server that runs no Manager answers with a `system` turn, as for
+  any turn.
+
+The operator's words (2026-12-17): "Once we have this, I think it would be possible to
+gradually start introducing the agent harbor manager as a helpful oracle in the old
+school fleet development workflow."
 
 <a id="executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind"></a>
 
@@ -3743,6 +3854,140 @@ reason, the spec references, the sources and, for `reframed`, the reframed reque
 [REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The Manager may also record it in
 the journal, as the journal's guidelines say; the flow requires no entry. Progress and stalls
 stay with `ah agent notifications`.
+
+<a id="the-secretary-and-the-auto-answering-manager-roles-by-mandate"></a>
+
+### The Secretary and the auto-answering Manager: roles by mandate
+
+_Serves: `FM-AREQ57`, `FM-AREQ58`._ ☐ Proposed (2026-12-17), approval pending; not built.
+
+**A mandate, not an agent.** A mandate is what a Manager fork is responsible for on one
+question and what it may do there. Every mandate runs on the configured Manager's
+machinery, the journal context-management strategy
+([The conversation model is a context-management strategy](#the-conversation-model-is-a-context-management-strategy)):
+its seed, its event forks and its conversations. So a Secretary is seeded from the
+same Workspace Index, Behavior Files and journal as the Manager (FM-AREQ22), and
+learns of spec changes as every spawn does: an Index edit or a journal entry reaches
+the next fork's seed (FM-AREQ23), and the specs themselves are read on demand
+(FM-AREQ26). There is no separate Secretary agent, seed or index.
+
+| Mandate                | Responsible for                                                           | May                                                                                                | Never                            |
+| ---------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Secretary              | understanding the question fully; getting it refined; the decision bundle | read specs, docs, files and the asker's session; ask the asker to refine; attach a bundle; forward | answer, draft, reframe or decide |
+| Drafting Manager       | the Secretary's duties, then a proposal                                   | the above, and the draft step's actions (FM-AREQ55)                                                | deliver an answer                |
+| Auto-answering Manager | the Secretary's duties, then the answer                                   | the above, and the answer step's actions (FM-AREQ55)                                               | act outside the consent boundary |
+
+The operator ruled that the auto-answering Manager performs the Secretary's duties
+because it studies the question anyway (FM-AREQ58). That the drafting Manager does too
+is this spec's inference from the same reason.
+
+**Choosing the mandate.** `manager.secretary` is a category set like `auto-draft`
+(values `questions`, `feedback`, `all` for both, and `none`; default `none`), resolved and carried
+per task as the timeline's keys are
+([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)).
+An item's mandate is the first that applies:
+
+1. its category is in `auto-answer`: the auto-answering Manager;
+2. in `auto-draft`: the drafting Manager;
+3. in `secretary`: the Secretary;
+4. none of them: no mandate; the item reaches the operator as it arrived.
+
+A user who wants a Secretary alone sets `secretary = ["all"]`, `auto-draft = ["none"]`
+and `auto-answer = ["none"]`. The Secretary takes no consent-guarded act: a request to
+refine is a message the asking session may ignore, like a briefing (FM-AREQ54, B33).
+
+**What wakes it.**
+
+- **An inbox item** (`blocked_question` or `async_feedback`) under the Secretary's
+  mandate, when it enters the inbox, and again at each revision of its feedback request
+  ([Agent-Feedback.md → AFB-AREQ5](Agent-Feedback.md#afb-areq5-the-asker-revises-a-pending-request-in-place-and-every-surface-reloads-it))
+  while it is `refining`. The [evaluation scheduler](#the-evaluation-scheduler) starts
+  the awakening as an event fork (FM-AREQ25) under the item's claim (§ Its claim),
+  released when the awakening ends. Items of other servers follow "Sessions on other
+  servers" there.
+- **A question in a `secretary` thread** (`ah manager ask --mandate secretary`,
+  [Questions from the command line](#questions-from-the-command-line-ah-manager-ask)):
+  its first turn and each follow-up, through the [turn router](#the-turn-router).
+- The drafting and auto-answering Managers get no separate awakening: their FM-AREQ55
+  evaluation does the Secretary's work first, at its step, and may ask for refinement
+  instead of acting; a revision then starts a new evaluation at once.
+
+**One awakening.** Its goal is to understand the question fully. It reads the governing
+specs (FM-AREQ26), the docs, milestones, issues and files the question names or
+implies, and the asking session's state (`ah session status`, `transcript` and `diff`;
+§ Reading structured status). It judges the question against
+[Authoring Questions for Operators](../ah-lib/guides/Authoring-Questions-For-Operators.md),
+and ends in one of two states:
+
+- **`ready`**: the question is well-formed. The bundle is attached and the question is
+  forwarded to the operator.
+- **`refining`**: the operator would lack something to decide. The requests go to the
+  asker, and the bundle so far is attached.
+
+**Negotiating with the asker** goes back by the way the question came:
+
+- **A feedback request:** a comment on it
+  ([Agent-Feedback.md → Comments and in-place revisions](Agent-Feedback.md#comments-and-in-place-revisions)),
+  author `secretary`, delivered to the asking session as `feedback.commented`. The asker
+  revises in place, and the revision wakes the Secretary again.
+- **A held question:** it cannot be revised. The Secretary names what it lacks in the
+  bundle's `gaps` and forwards it `ready`.
+- **A `secretary` thread:** the Manager turn's bundle has `verdict: refine` and the
+  requests. The asker follows up on the thread.
+
+Each request names what to add and why the operator needs it: "a screenshot of each of
+the three layouts at one width: the question asks the operator to choose between them".
+
+**Forwarding an inbox item.** The item is listed from the moment it enters, marked
+"With the Secretary" while it is studied or refined. The operator may open and answer it
+at any time, and that answer ends the Secretary's work as it ends a Manager's
+([The user's send wins](#the-users-send-wins)). The operator's notification
+([Notification-Routing.md](Notification-Routing.md)) waits until the item is `ready`, or
+until `manager.secretary-hold` (default `15m`) after it entered, whichever is first; at
+the hold's end the item is forwarded as it is, with the bundle so far. The answering
+timeline's times still count from entry. ☐ Open: whether a drafting or auto-answering
+Manager also holds the notification until its first step.
+
+<a id="the-decision-bundle"></a>
+
+**The decision bundle** is links plus a few lines, never prose to read through and never
+an answer:
+
+| Field       | Content                                                                                                                                                                                                                                                           |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `verdict`   | `ready` or `refine`                                                                                                                                                                                                                                               |
+| `links`     | most relevant first; each `{target, label, why?}`. `target` is `path#heading`, `path:line`, a URL or a session id. `why` is at most 80 characters. A path opens read-only in the files sidebar ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)) |
+| `situation` | at most 600 characters: the personas and components the decision affects, and what each option does                                                                                                                                                               |
+| `gaps`      | the points the specs leave open, named in their vocabulary (as a reframed question's item 1)                                                                                                                                                                      |
+| `requests`  | with `refine`: what the asker must add or change                                                                                                                                                                                                                  |
+
+The bundle has no answer and no recommendation field, and a `situation` over its limit
+is refused. The operator already knows many of the linked specs, so the links let them
+choose what to read. A Manager that drafts or answers writes the bundle before it acts,
+and the bundle stays on the item: a passed-on or proposed item shows it to the operator,
+and an answered one keeps it for the audit.
+
+**Tools** (FM-AREQ49): `ah agent secretary bundle <ITEM> --file <BUNDLE>` attaches the
+bundle to an item and, with `refine`, comments the requests on its feedback request;
+`ah agent conversation reply --bundle-file <BUNDLE>` answers a turn of a `secretary`
+thread ([CLI/manager.md → ah agent secretary](CLI/manager.md#ah-agent-secretary)). The
+instructions are the template `manager/Secretary.md`
+([Manager-Agent-Invocations.md](Manager-Agent-Invocations.md)). The item records the
+Secretary's work as `secretary` (state, bundle, fork session, rounds, times;
+[REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The journal's guidelines
+decide whether a journal entry is written; the flow requires none.
+
+The operator's words (2026-12-17): "I'll have a manager-like agent (CLI-driven
+fork-to-answer session) that acts as my secretary. The secretary is seeded from the
+same spec index the manager uses and it learns about spec changes just like the
+manager. [...] The secretary should be able to negotiate with the agent asking the
+question, so the question gets refined if necessary (for example, if the question asks
+for alternative UI designs to be chosen, the secretary may ask for screenshots or other
+media that will facilitate the operator's decision). The goal of one secretary
+awakening is to fully understand the question. It will read specs, it will consult the
+state of the remote session asking the question, etc. In the process of fully
+understanding the question it will collect what's relevant for the operator when the
+question is presented."
 
 ### Autonomy bias
 

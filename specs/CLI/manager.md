@@ -293,6 +293,119 @@ DESCRIPTION
   newest entry. The seeded start's journal step runs it.
 ```
 
+<a id="ah-manager-ask"></a>
+
+### ah manager ask
+
+☐ Proposed (2026-12-17), approval pending except where a note says otherwise; not
+built. Behaviour:
+[Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
+(FM-AREQ56).
+
+```text
+ah manager ask [<TEXT> | - | --file <FILE>] [--thread <ID>] [--wait]
+               [--timeout <DURATION>] [--mandate answer|secretary]
+               [--title <TITLE>] [--asker <LABEL>] [--hub <NAME>] [--json]
+
+DESCRIPTION
+  Ask the Manager one question and print its answer and the thread id. With
+  --thread, ask a follow-up in that thread. Blocks until the answer.
+
+OPTIONS
+  <TEXT>                 The question, Markdown. `-` reads it from stdin.
+  --file <FILE>          Read the question from FILE.
+  --thread <ID>          Follow up in this thread (a conversation id).
+  --wait                 With --thread and no question: print the answer to
+                         the thread's latest question, waiting for it if it
+                         has none yet.
+  --timeout <DURATION>   The longest wait (default 10m). 0 sends the question
+                         and returns at once, as on a timeout.
+  --mandate <MANDATE>    A new thread's mandate: `answer` (default) or
+                         `secretary`, whose replies are decision bundles.
+                         Refused with --thread.
+  --title <TITLE>        A new thread's title (default: the question's first
+                         line, at most 80 characters).
+  --asker <LABEL>        Outside a session: relay another agent's question,
+                         giving the thread origin `agent` and this label.
+  --hub <NAME>           Ask the Manager of this hub instead of the local
+                         daemon's. Outside a session only.
+  --json                 Print one JSON object (below).
+```
+
+**A thin client.** The command adds no server behaviour. It calls the conversation
+routes of
+[REST-Service/API.md → Manager Conversations](../REST-Service/API.md#manager-conversations):
+`POST /manager/conversations` for a new thread, `POST /manager/conversations/{id}/turns`
+for a follow-up, then reads `GET /manager/conversations/{id}/events` from that turn
+until the first `manager` or `system` turn after it. A follow-up is routed exactly as a
+follow-up typed in the WebUI ([the turn router](../Manager-Agent.md#the-turn-router)).
+
+**Output.** The answer is the Manager turn's text on stdout, then an empty line and
+`thread: <ID>`. In a `secretary` thread the answer is the bundle: its verdict, its
+links one per line (`<target>  <label>`), its situation, its gaps and its requests.
+With `--json`:
+
+```json
+{
+  "thread": "conv_01JF…",
+  "status": "answered",
+  "turn": 2,
+  "author": "manager",
+  "answer": "Markdown",
+  "servedBy": "s_01JF…",
+  "bundle": null
+}
+```
+
+`bundle` is the turn's [decision bundle](../Manager-Agent.md#the-decision-bundle) in a
+`secretary` thread, else `null`.
+
+**Timeout.** The command blocks until the answer, at most `--timeout`. When the
+timeout passes first, it prints only the thread id; the Manager goes on, its answer
+becomes a turn of the thread, and `ah manager ask --thread <ID> --wait` prints it
+(_Approved 2026-12-17 by ZK (mgr-ask ruling 2: blocking with `--timeout`)._). The
+command then exits 3, and with `--json` prints `{"thread": "<ID>", "status": "timed_out"}`.
+
+**Who asks.**
+
+- **Inside a session** (`AH_SESSION_TOKEN` set), the command presents the session's
+  capability token on its session listener (`AH_DAEMON_SESSION_URL`), as `ah history`
+  does ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md)); a token without the
+  listener is an error. The server records the session as the asker; `AH_SESSION_ID`
+  alone names no asker. The thread is the asking agent's conversation
+  (_Approved 2026-12-17 by ZK (mgr-ask ruling 1: an agent's thread is the asking agent's conversation)._):
+  origin `agent`, not announced in the main conversation, no inbox item for being
+  started, opened from the asking session. `--hub` and `--asker` are refused. In a Manager session the command is
+  refused: the Manager uses `ah agent conversation`.
+- **Outside a session**, the asker is the user. The local daemon (auto-spawned) is
+  reached over its control socket with a connection-bound GUI token; `--hub <NAME>` is
+  resolved and authenticated as `ah session` resolves `--hub`
+  ([session.md](session.md#ah-session-list)). Without `--asker` the thread is an
+  ordinary operator conversation.
+
+**Exit status.** 0: a Manager turn answered. 1: a `system` turn answered (the server
+runs no Manager, or the fork failed; its text goes to stderr), or another failure.
+2: a usage error (`--wait` without `--thread`, no question, `--mandate` with
+`--thread`, an option refused inside a session, any use inside a Manager session).
+3: timed out. 4: refused by the server
+(unauthenticated, or a thread the caller may not see). 5: the daemon or hub is
+unreachable.
+
+```text
+$ ah manager ask "Which spec owns the inbox order?"
+specs/Inbox-Prioritization.md § Next-Item Selector owns it; ...
+
+thread: conv_01JF8M2Q
+$ ah manager ask --thread conv_01JF8M2Q "Does it cover boosted items?" --timeout 30s
+conv_01JF8M2Q
+$ echo $?
+3
+$ ah manager ask --thread conv_01JF8M2Q --wait
+Yes: § The agent-requested question boost ...
+
+thread: conv_01JF8M2Q
+```
+
 ## The Manager's conversation and AREQ tools (`ah agent conversation`, `ah agent areq`)
 
 Decided (operator, 2026-11-18: "When I say that the manager is given tools to
@@ -311,7 +424,7 @@ Every command takes `--json`.
 ```text
 ah agent conversation start --title <TITLE> [--reason event|schedule|split] [--why <TEXT>]
                             [--split-from <CONVERSATION>] [--message <TEXT>|--message-file <FILE>]
-ah agent conversation reply <CONVERSATION> (--message <TEXT>|--message-file <FILE>)
+ah agent conversation reply <CONVERSATION> (--message <TEXT>|--message-file <FILE>|--bundle-file <FILE>)
 ah agent conversation settle <CONVERSATION> [--note <TEXT>]
 ah agent conversation reopen <CONVERSATION>
 ah agent conversation list [--state active|settled|hidden|all]
@@ -326,7 +439,10 @@ ah agent conversation current
   split off), shown with the conversation's origin.
 - `reply` posts the Manager's answer as a Manager turn of the conversation; the
   turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
-  so `history` and `ah session transcript` can find it.
+  so `history` and `ah session transcript` can find it. ☐ Proposed (2026-12-17),
+  approval pending: in a `secretary` thread the reply is `--bundle-file`, a
+  [decision bundle](../Manager-Agent.md#the-decision-bundle) as JSON, and
+  `--message` is refused; elsewhere `--bundle-file` is refused.
 - `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
   `settle` is refused, naming them, while a proposed AREQ or an open feedback
   request belongs to the conversation).
@@ -337,6 +453,32 @@ ah agent conversation current
 - `current` prints the conversation the calling fork is serving, if any.
 - Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
   subcommand except `list` and `show`.
+
+<a id="ah-agent-secretary"></a>
+
+### ah agent secretary
+
+☐ Proposed (2026-12-17), approval pending; not built. The Secretary's tool
+([Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate),
+FM-AREQ57, FM-AREQ58). Manager-only.
+
+```text
+ah agent secretary bundle <ITEM> --file <BUNDLE>
+```
+
+- Attaches the [decision bundle](../Manager-Agent.md#the-decision-bundle) in `<BUNDLE>`
+  (JSON) to the inbox item, replacing an earlier one:
+  `PUT /api/v1/inbox/items/{itemId}/secretary`. Its `verdict` sets the item's
+  Secretary state: `ready` forwards the item to the operator, `refine` keeps it
+  `refining`.
+- With `refine`, the command also posts the bundle's `requests` as one comment on the
+  item's feedback request
+  ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
+  which the server records with author `secretary`. An item without a feedback request
+  it can revise (a held question) refuses `refine` with exit 2.
+- A bundle that breaks the bundle's limits (an answer or recommendation field, a
+  `situation` over 600 characters) is refused with exit 2 before anything is
+  sent.
 
 ### ah agent areq
 

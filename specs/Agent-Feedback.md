@@ -1235,7 +1235,7 @@ the request `pending`; the response, when it comes, is still given with
 `POST /respond`. A comment is
 
 ```json
-{ "id": "c-01JF…", "ts": "2026-12-16T12:30:00Z", "author": "user" | "agent",
+{ "id": "c-01JF…", "ts": "2026-12-16T12:30:00Z", "author": "user" | "agent" | "secretary",
   "by": "alice@acme.dev", "surface": "webui" | "tui" | "editor" | "<channel>",
   "revision": 1, "text": "Which commit is this measured on?" }
 ```
@@ -1244,6 +1244,12 @@ kept in order with the request (`GET /api/v1/tasks/{tid}/feedback/{fid}/comments
 `POST` the same path with `{text}` adds one) and mirrored into the content
 directory's `comments.jsonl`, one comment per line, for clients that read the
 directory. A comment's `revision` is the revision the person was looking at.
+
+☐ Proposed (2026-12-17), approval pending. A comment posted with a Manager's token is
+recorded with author `secretary`: the Secretary asking the asker to refine the request
+([Manager-Agent.md → The Secretary](Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate)).
+It is delivered as a person's comment is, framed as the Secretary's words, not the
+operator's.
 
 **Delivery.** A person's comment is delivered to the asking session on its
 notification channel as a class 3 event of kind `feedback.commented`

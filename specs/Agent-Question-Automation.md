@@ -553,15 +553,24 @@ timeline, measured from the moment it entered the inbox:
   `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
   `time-to-answer` to 10 minutes.
 
-| Key                             | CLI / env                                                         | Type                           | Default        |
-| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------- |
-| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
-| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
-| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`     | `10m`          |
+| Key                             | CLI / env                                                         | Type                                   | Default        |
+| ------------------------------- | ----------------------------------------------------------------- | -------------------------------------- | -------------- |
+| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer`         | engine-derived |
+| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`                      | `1m`           |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`             | `10m`          |
+| `manager.secretary`             | `--secretary <comma-set>` / `AH_SECRETARY`                        | `questions`, `feedback`, `all`, `none` | `none`         |
+| `manager.secretary-hold`        | `--secretary-hold <DURATION>` / `AH_SECRETARY_HOLD`               | duration                               | `15m`          |
 
-All three are precedence-participating, with defaults applied after the layers merge,
+All five are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
-(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m" } }`).
+(`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m",
+"secretary": [...], "secretaryHold": "15m" } }`).
+
+☐ Proposed (2026-12-17), approval pending: the two `secretary` keys.
+`manager.secretary` chooses the categories a Secretary studies when neither `auto-draft`
+nor `auto-answer` covers them, and `manager.secretary-hold` how long it may hold the
+operator's notification
+([Manager-Agent.md → The Secretary](Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate)).
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved
