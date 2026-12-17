@@ -625,7 +625,7 @@ If `fetch-installassistant.py` fails to find version:
   - OpenCore bootloader for QEMU
   - `fetch-macOS-v2.py` for BaseSystem downloads
 
-- **NixThePlanet**: <https://github.com/tpwrules/nixos-apple-silicon>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>
+- **NixThePlanet**: <https://github.com/MatthewCroughan/NixThePlanet>
   - Inspiration for Nix-based macOS VM builds
   - Similar YAML automation approach
 

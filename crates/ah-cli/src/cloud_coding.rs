@@ -167,13 +167,13 @@ impl StreamFormatter {
 ///
 /// NOTE: These commands were previously exposed as `ah task cloud submit/status/list/pull`
 /// but that interface is deprecated. The user-facing commands are now:
-/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor|cloud-jules`
+/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor`
 /// - `ah agent follow-cloud-task <TASK_ID>`
 /// - `ah agent ask-expert`
 ///
-/// This enum is kept for backward compatibility with TypeScript adapters
-/// (jules-cloud-adapter.ts, cursor-cloud-adapter.ts) which still use these
-/// internal operations via the CLI wrapper.
+/// This enum is kept for backward compatibility with the TypeScript adapter
+/// (cursor-cloud-adapter.ts) which still uses these internal operations via
+/// the CLI wrapper.
 #[derive(Subcommand, Clone)]
 pub enum CloudCodingCommands {
     /// Submit a new task to a cloud coding agent
@@ -189,7 +189,7 @@ pub enum CloudCodingCommands {
 /// Arguments for submitting a cloud coding task
 #[derive(Args, Clone)]
 pub struct CloudTaskSubmitArgs {
-    /// Cloud coding agent to use (jules-cloud, cursor-cloud)
+    /// Cloud coding agent to use (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -212,16 +212,12 @@ pub struct CloudTaskSubmitArgs {
     /// For cursor-cloud: show browser window (opposite of headless)
     #[arg(long, conflicts_with = "headless")]
     pub show: bool,
-
-    /// For jules-cloud: number of parallel attempts
-    #[arg(long, value_name = "N")]
-    pub parallel: Option<u32>,
 }
 
 /// Arguments for getting cloud task status
 #[derive(Args, Clone)]
 pub struct CloudTaskStatusArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -233,7 +229,7 @@ pub struct CloudTaskStatusArgs {
 /// Arguments for listing cloud tasks
 #[derive(Args, Clone)]
 pub struct CloudTaskListArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 }
@@ -241,7 +237,7 @@ pub struct CloudTaskListArgs {
 /// Arguments for pulling cloud task results
 #[derive(Args, Clone)]
 pub struct CloudTaskPullArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -257,7 +253,7 @@ pub struct FollowCloudTaskArgs {
     #[arg(value_name = "SESSION_ID")]
     pub session_id: String,
 
-    /// Cloud coding agent (optional, will try to detect)
+    /// Cloud coding agent (optional; defaults to cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
 
@@ -4498,11 +4494,6 @@ impl CloudTaskSubmitArgs {
             args.push(branch.clone());
         }
 
-        if let Some(parallel) = self.parallel {
-            args.push("--parallel".to_string());
-            args.push(parallel.to_string());
-        }
-
         // For cursor-cloud, add headless flag
         if self.agent.to_lowercase().contains("cursor") {
             if self.show {
@@ -4669,15 +4660,9 @@ impl FollowCloudTaskArgs {
             validate_agent_name(&agent)?;
             agent
         } else {
-            // Try to detect agent from session ID format
-            // Jules uses "ses_" prefix, Cursor uses other formats
-            if self.session_id.starts_with("ses_") {
-                "jules-cloud".to_string()
-            } else {
-                // Default to asking user or use cursor-cloud
-                println!("⚠️  Agent not specified, defaulting to cursor-cloud");
-                "cursor-cloud".to_string()
-            }
+            // Cursor is the only agent these internal commands drive.
+            println!("⚠️  Agent not specified, defaulting to cursor-cloud");
+            "cursor-cloud".to_string()
         };
 
         println!();
@@ -4757,15 +4742,13 @@ impl FollowCloudTaskArgs {
 // Helper Functions
 // =============================================================================
 
-/// Validate agent name
-fn validate_agent_name(agent: &str) -> Result<()> {
+/// Validate the agent name of the internal cloud coding commands
+/// (case-insensitive `cursor-cloud` or `cursor`).
+pub fn validate_agent_name(agent: &str) -> Result<()> {
     let normalized = agent.to_lowercase();
-    if !matches!(
-        normalized.as_str(),
-        "jules-cloud" | "jules" | "cursor-cloud" | "cursor"
-    ) {
+    if !matches!(normalized.as_str(), "cursor-cloud" | "cursor") {
         anyhow::bail!(
-            "Invalid agent name: {}. Supported agents: jules-cloud, cursor-cloud",
+            "Invalid agent name: {}. Supported agents: cursor-cloud",
             agent
         );
     }

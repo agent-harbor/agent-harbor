@@ -410,6 +410,8 @@ import {
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
   readVoiceCallVerdict,
+  readVoiceInboxModeRefusal,
+  readVoiceInboxModeStarted,
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
@@ -417,6 +419,7 @@ import {
   voiceRingResponseRequest,
   type VoiceCallVerdict,
   type VoiceCallVerdictAction,
+  type VoiceInboxModeStart,
   type VoiceKnownSurface,
   type VoiceRing,
   type VoiceRingRespondResult,
@@ -5298,6 +5301,52 @@ export class ApiClient {
         const lost = readVoiceRingLost(error.apiError);
         if (lost) return lost;
       }
+      throw error;
+    }
+  }
+
+  /**
+   * Turns the inbox voice mode on for `surface`
+   * (`POST /api/v1/voice/inbox-mode`; specs/WebUI-PRD.md WCALL-AREQ6): the hub
+   * opens one call over the waiting items, bound to `surface`, whose media
+   * socket then carries its audio. Nothing waiting, or the mode already on,
+   * comes back as `{on: false, reason}`; every other refusal throws
+   * `ApiClientError`.
+   */
+  async startInboxVoiceMode(surface: VoiceSurface): Promise<VoiceInboxModeStart> {
+    try {
+      const started = readVoiceInboxModeStarted(
+        await this.request<unknown>('/voice/inbox-mode', {
+          method: 'POST',
+          body: JSON.stringify({ surface }),
+        }),
+      );
+      if (!started) throw new Error("the hub's answer to /voice/inbox-mode names no call");
+      return started;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 409) {
+        const refused = readVoiceInboxModeRefusal(error.apiError);
+        if (refused) return refused;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Turns the inbox voice mode off (`DELETE /api/v1/voice/inbox-mode`): its
+   * call is hung up at once. Resolves to that call's id, or `undefined` when
+   * the mode was not on (`404`).
+   */
+  async stopInboxVoiceMode(): Promise<string | undefined> {
+    try {
+      const body = await this.request<unknown>('/voice/inbox-mode', { method: 'DELETE' });
+      const callId =
+        typeof body === 'object' && body !== null
+          ? (body as Record<string, unknown>)['callId']
+          : undefined;
+      return typeof callId === 'string' ? callId : undefined;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 404) return undefined;
       throw error;
     }
   }

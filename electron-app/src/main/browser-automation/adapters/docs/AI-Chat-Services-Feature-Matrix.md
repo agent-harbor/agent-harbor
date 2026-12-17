@@ -8,7 +8,7 @@
 
 **Last Updated**: 2026-12-02 (section 0; sections 1 onward date from 2026-01-25)
 
-Which features an adapter supports is declared by the adapter itself: its supported-feature list in the Electron code, and the Supported Features table of each adapter design in `crates/cloud-providers/docs/`. This matrix describes how each service exposes a feature; where it and an adapter's declaration disagree, the declaration governs and this matrix is corrected.
+Which features an adapter supports is declared by the adapter itself: its supported-feature list in the Electron code, and the Supported Features table of each adapter design in this directory (`*-Adapter.md`). This matrix describes how each service exposes a feature; where it and an adapter's declaration disagree, the declaration governs and this matrix is corrected.
 
 ---
 

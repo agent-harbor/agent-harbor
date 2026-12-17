@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (cause found 2026-12-16, see Resolution; verification on Linux pending)
   :recorded: 2026-12-04
   :observed_in: agent-harbor call-surfaces at 2584d919f9 and f282325af7, on a high-memory build host, toolchain rust-minimal-1.94.1 (rustc and clippy 0.1.94, e408947bf 2026-03-25), reprobuild 0.2.38's cargo shim (dev-bin/cargo)
   :area: the =clippy= pre-commit hook (.pre-commit-config.yaml), the dev shell's Rust toolchain
@@ -74,3 +74,20 @@
   Isolate the variable or flag that separates the hook's units from a hand run's (dump both
   environments and rustc command lines for one unit, then bisect). Then fix it where it lives:
   the hook, the reprobuild cargo shim, or the toolchain's clippy-driver.
+
+* Resolution (2026-12-16): cause found; the hook's workaround covers it
+
+  The names are not symbols rustc predefines. Under =--no-deps=,
+  =clippy-driver= compiles a crate that is not the primary package with
+  plain rustc callbacks, which record =CLIPPY_ARGS= by clippy's symbol index
+  =PREDEFINED_SYMBOLS_COUNT + 5= without registering clippy's extra symbols,
+  so the index resolves to the sixth string that compilation interned: a
+  target cfg value (=linux=, =64=, =32=, =16=) or a feature name. Where the
+  crate is the primary package, or without =--no-deps=, clippy's own
+  callbacks record =CLIPPY_ARGS= by name; that may be what the hand run in
+  "What it is not" saw, but its units were not compared again. The =clippy=
+  hook now sets every name its target directory records
+  (=clippy_depinfo_workaround_env= in
+  =scripts/hooks/clippy-lint-args.sh=); see
+  [[file:2026-12-15-clippy-records-clippy-args-under-names-other-than-linux-so-the-depinfo-workaround-misses-some-crates.org][the 2026-12-15 issue]],
+  which stays open until the same is verified on Linux.

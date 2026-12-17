@@ -30,7 +30,7 @@ export interface SessionInfo {
   /** Unique session identifier */
   sessionId: string;
 
-  /** Service name (Jules, Cursor, etc.) */
+  /** Service name (e.g. Cursor) */
   service: string;
 
   /** Session start time */

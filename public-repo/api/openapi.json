@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.19"
+    "version": "0.6.29"
   },
   "servers": [
     {
@@ -4986,8 +4986,7 @@
           "Acp",
           "CloudCodex",
           "CloudCopilot",
-          "CloudCursor",
-          "CloudJules"
+          "CloudCursor"
         ]
       },
       "AgentSoftwareBuild": {
@@ -6216,7 +6215,8 @@
           "captcha",
           "site_pack",
           "site_pack_promotion",
-          "site_pack_publication"
+          "site_pack_publication",
+          "setup_plan"
         ]
       },
       "ApprovalSurface": {
@@ -36829,6 +36829,20 @@
               "type": "string"
             },
             "description": "The user's **default auto-answer set** (`specs/REST-Service/API.md`\n§ User Preferences, q7): the auto-answer categories a Manager may act\nunder on the user's requests that name no session, such as a\nhuman-response wait's feedback request. It never applies to a request\nthat names a session, whose own consent decides it. Unset means\n`questions`, `permissions`, `feedback` and `continue`."
+          },
+          "motion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The WebUI's motion setting (`ui.motion`): \"system\", \"on\" or \"off\";\nstored as an opaque token (1-64 characters of `[a-z0-9-]`)."
+          },
+          "motion_speed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The WebUI's motion speed (`ui.motionSpeed`): \"slow\", \"normal\" or\n\"fast\"; stored as an opaque token (1-64 characters of `[a-z0-9-]`)."
           },
           "open_ide_preference": {
             "oneOf": [

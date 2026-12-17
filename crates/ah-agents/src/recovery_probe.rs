@@ -498,10 +498,10 @@ mod tests {
         fails(&mismatch, "launch resolves `claude`");
         // A software with no local executable, and an undeclared probe.
         let cloud = probe(
-            AgentSoftware::CloudJules,
+            AgentSoftware::CloudCursor,
             Backend::Cloud,
             &registry()
-                .classification(AgentSoftware::CloudJules, Backend::Cloud)
+                .classification(AgentSoftware::CloudCursor, Backend::Cloud)
                 .expect("cloud entry")
                 .probe,
             &LaunchEnvironment::default(),

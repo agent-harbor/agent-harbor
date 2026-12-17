@@ -1,0 +1,104 @@
+#+TITLE: The third-party consent ceremony has no client surface, so TPWI's post-consent legs are unreachable by any caller
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ 9a96576dd3fc
+  :area: `platform/crates/ah-platform-dev-serve` consent surfaces; `webui/app/src` routes; `platform/crates/ah-platform-api/src/third_party`
+  :END:
+
+* Observed
+
+  `POST /tp/{client_id}/consent/{tx}/assert` is implemented and tested against a
+  real signed WebAuthn assertion, but *nothing in the product performs the
+  ceremony that produces one*. Searched across the dev lane, the production
+  crate and the web UI:
+
+  - `ah-platform-dev-serve` serves the consent screen as a static
+    `HtmlDocument` with *no* `<script>` anywhere in its surfaces, so the page
+    never calls `navigator.credentials.get()`;
+  - `ah-platform-api` renders no consent HTML at all — it carries
+    `third_party/consent_copy.rs` (the text) and no page;
+  - the web UI's only `navigator.credentials.get` is
+    `app/src/lib/passkey-sign-in.ts`, which is SIGN-IN.
+    `components/platform/GrantManager.tsx` lists and revokes grants — its own
+    doc says it "lets the user stop consenting" — and there is no
+    consent/authorize route under `app/src/routes/`.
+
+  So an external client can reach a *rendered* consent screen and can go no
+  further: `consent/assert` answers 403 for want of an assertion no surface
+  produces.
+
+* Expected
+
+  The surface the spec names should perform the ceremony (see the correction
+  below: it is the authorization server's own origin). The server side being
+  complete and tested while no client drives it is the state most likely to be
+  read as "the flow works", because every row of the contract is served and the
+  only failure is a 403 that looks like a missing user gesture.
+
+* Evidence
+
+  The dev lane states the constraint itself, at its `ConsentAssertState`
+  construction in `bin/tpwi-local-lane.rs`:
+
+  #+begin_quote
+  The passkey directories stay empty: a Transport-B assertion is a WebAuthn
+  ceremony, and a credential this process minted would be a credential no
+  authenticator holds. =TestAuthenticator= is behind =transport_b/test-support=,
+  and the lane is not a test.
+  #+end_quote
+
+  So `UserHandleDirectory::new()` and `CredentialDirectory::new()` are both
+  empty by intent, and an assertion cannot verify against an empty directory
+  whatever signs it. That is correct for the lane and leaves the ceremony with
+  no home.
+
+  The apparatus for the browser half already exists and is NOT the gap:
+  `webui/e2e-tests/cred-harness/e2e_ah_managed_login_passkey_unattended_login.spec.ts`
+  drives `WebAuthn.addVirtualAuthenticator` (`ctap2` / `internal` /
+  `hasUserVerification` / `isUserVerified` / `automaticPresenceSimulation`)
+  unattended, and it works — for login. What is missing is a consent page for
+  it to act on, and an enrolment route on the authorization server so the
+  credential it creates is in the directory.
+
+  Measured from an external client (isonim-platform's agent boundary): embed-key
+  registration, transaction mint and the rendered consent screen all succeed
+  against the lane over TLS, 6/6, and the walk stops at `consent/assert`.
+
+* Related
+
+  - `platform/crates/ah-platform-dev-serve/tests/consent_assert_surface.rs`
+    measures the surface with a genuine signature and passes, which is why the
+    server side is not in question here.
+
+* The owner is already specified — corrected 2026-12-16
+
+  An earlier revision of this issue said naming the owner was an open product
+  decision. *That was wrong*, and the correction matters because it turns this
+  from a question into scoped work.
+  `platform/specs/Third-Party-Web-Integration.md` names the surface twice:
+
+  - its surface table gives **AH consent surface** as
+    `https://agent-harbor.com` — "popup/redirect, **never framed**", with "WebAuthn
+    user verification ... bound to this origin";
+  - its step 2 has Agent Harbor authenticate the user and "show a consent screen
+    naming the site, the requested scopes, the chosen subscription, and any
+    spend/usage limits", and step 3 has the user confirm "with **WebAuthn user
+    verification** on the `agent-harbor.com` origin", served with
+    `Content-Security-Policy: frame-ancestors 'none'` so it can never be framed.
+
+  So the ceremony belongs to the authorization server's own origin, not to the
+  web UI, and this is a GAP against an existing specification rather than an
+  undecided design. What is missing is the client half of a surface the spec
+  already describes in full.
+
+* Not established
+
+  Whether an enrolment route exists anywhere for the third-party credential
+  directory, as opposed to the login credential store. The spec's step 2 says
+  the user is authenticated by "existing platform login — passkey / OAuth / SSO
+  / 2FA", which suggests the login credential may be reused rather than a
+  separate third-party credential enrolled; nothing measured here settles which,
+  and it decides whether a new enrolment route is needed at all.

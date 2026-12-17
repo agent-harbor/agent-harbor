@@ -927,6 +927,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `voice_endpoints`: each paired endpoint's pinned key, name, surface and
 ///   room.
 ///
+/// Extension setup (Extensions.md § "The setup plan and its operations";
+/// migration `20261216130000_extension_setup`), a single-operator hub's: a
+/// multi-tenant server answers `404` on every setup route:
+///
+/// * `extension_setup_plans`: each submitted plan, its hash, approval and state;
+/// * `extension_setup_records`: each applied operation's before- and
+///   after-values, and its revert or why it was left.
+///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
 /// `20261114000100_email_correspondence`), kept by the same server and no
@@ -1007,7 +1015,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 65] = [
+const UNSERVED_TENANT_TABLES: [&str; 67] = [
     "agents",
     "runtimes",
     "operations",
@@ -1060,6 +1068,8 @@ const UNSERVED_TENANT_TABLES: [&str; 65] = [
     "session_connector_records",
     "session_registration_tokens",
     "voice_endpoints",
+    "extension_setup_plans",
+    "extension_setup_records",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",

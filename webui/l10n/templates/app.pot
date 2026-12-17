@@ -149,7 +149,7 @@ msgid "The bottleneck: machines"
 msgstr ""
 
 #. reason is the error the server or the browser reported
-#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:711
+#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:770
 msgid "Cancel failed: {$reason}"
 msgstr ""
 
@@ -3514,7 +3514,7 @@ msgid "finalize failed"
 msgstr ""
 
 #. reason is the error the server or the browser reported
-#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:698
+#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:757
 msgid "Stop failed: {$reason}"
 msgstr ""
 

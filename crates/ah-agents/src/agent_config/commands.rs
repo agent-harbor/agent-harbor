@@ -571,12 +571,18 @@ const NO_SITES: NativeSites = NativeSites {
     workspace: None,
 };
 
+/// The session directory Claude Code is given with `--add-dir`. Every
+/// concept that delivers into it (the commands here, `agents-md`'s
+/// `CLAUDE.md` in [`super::agents_md`]) names it by this constant, so the
+/// launch passes one `--add-dir` for it however many concepts use it.
+pub(super) const CLAUDE_ADD_DIR_NAME: &str = "claude-add-dir";
+
 /// Claude Code's rule-1 site: a session directory named with `--add-dir`,
 /// whose `.claude/commands/` Claude Code reads with bare `/<name>` names
 /// (measured 2026-12-04, 2.1.322; a `--plugin-dir` plugin's commands are
 /// namespaced `/<plugin>:<name>` instead).
 const CLAUDE_ADD_DIR: LaunchSite = LaunchSite {
-    dir: "claude-add-dir",
+    dir: CLAUDE_ADD_DIR_NAME,
     inner: ".claude/commands",
     args: |dir| vec!["--add-dir".to_string(), dir.display().to_string()],
 };

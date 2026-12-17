@@ -1,9 +1,7 @@
 # Google Antigravity Remote Agents (Cloud) — Integration Notes
 
-> **Last verified**: 2026-12-14
+> **Last verified**: 2026-12-17 (pty observations); 2026-12-14 (hardware)
 > **Evidence basis**: Live hardware probe on `agy 1.5.30` (Google AI Ultra, `m4`, 2026-12-14), official Antigravity docs (`antigravity.google/docs/remote-agents.md`, `plans.md`, `models.md`), and Agent Harbor source audit (`crates/ah-domain-types`, `crates/llm-api-proxy`).
->
-> This document describes Google Antigravity's **cloud-hosted Remote Agents** (`antigravity.google.com` / `agy --remote-agent`), included with personal **Google AI Pro** and **Google AI Ultra** subscriptions. For the local Antigravity GUI/CLI integration, see [AntiGravity.md](AntiGravity.md). For Google's legacy cloud agent superseded by Antigravity Remote Agents, see [Jules-Cloud.md](Jules-Cloud.md).
 
 ## Overview
 
@@ -32,6 +30,12 @@ Google does **not** publish fixed VM specs and does **not** offer user-selectabl
 | **Built-in browser**            | Cloud browser agent runs inside the VM (live view on desktop web/App)                                                                                                                                                 |
 | **Uploaded file limits**        | `8 MiB` per file, `50` files / `100 MiB` per project, `2 GiB` account-wide (mounted at `/home/antigravity/upload`)                                                                                                    |
 | **Lifecycle**                   | Fresh VM environment per new conversation; continues running while the user's machine is asleep or offline                                                                                                            |
+
+**Remeasured 2026-12-16** (bundle pilot, same Ultra account, conversations on `agent-harbor/GuiAssert`
+and `agent-harbor/isonim-gpui`): **4 vCPUs, 15 GiB RAM + 7 GiB swap**, the same 98 GB root overlay
+(8.0 GiB used at start, so about 90 GiB free). The 2 vCPU / 8 GiB + 8 GiB swap figures above are
+out of date; the fit tier `antigravity-ultra` (`ah cloud fit`, the Cloud-Fit Monitor) is 4 vCPU,
+15 GiB RAM + 7 GiB swap and 90 GiB of free disk.
 
 > Note the `julesfs` virtiofs mount — Antigravity Remote Agents run on the same evolved Google cloud sandbox infrastructure that previously powered Jules.
 
@@ -120,10 +124,39 @@ Each new remote conversation starts in a fresh Linux environment (`/home/antigra
 5. **Scope.** A login Google never granted `https://www.googleapis.com/auth/aicode` (signed in with an agy older than the Remote Agents feature) is refused on `aicode.googleapis.com` with `remote_proxy_google_login_scope_missing`; sign in again with a current agy and re-import it on the proxy host ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), "Scopes").
 6. **Voice.** agy's bidirectional voice and live-input RPCs (`StreamVoice`, `StreamAudioTranscription`, `PredictionService/BidiGenerateContent`) are served full duplex: the proxy streams a gRPC request's HTTP/2 DATA frames upstream as they arrive, so each answer reaches agy while it is still sending (M3 of [2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org](../../milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org)). Until a proxy's CA is rotated, `"agy"` in `[llm-proxy] direct-agents`, or `ai --no-ah agy --remote-agent`, still bypasses the proxy.
 
+<!-- cspell:words CENV -->
+
+### `agy --remote-agent` as a pty (CENV-M8)
+
+Agent Harbor applies environments, launches, follows and lands Antigravity tasks by driving the
+interactive CLI in a pty ([Cloud-Environments.md § Antigravity's `CloudService`](../Cloud-Environments.md#antigravitys-cloudservice)).
+What Track G (`arch:cloud-e2e-pilot`, agy 1.5.30 to 1.5.32 on m4, 2026-12-16) observed and the
+driver relies on:
+
+- The footer reads `? for shortcuts … remote · <project> · <model> · <effort> · N task(s) · /tasks`;
+  `esc to cancel` shows while a turn runs, but disappears while a background task runs.
+- `/projects` lists `+ New project...` and each project (`● <name>`, the current one tagged
+  `current`). Enter on a project offers _Switch to project_ and _Edit_; a switch asks
+  `y Switch  n Cancel`. The project form has the tabs Name (prefilled from the working
+  directory), Connections (`[ ]`/`[x] owner/repo` rows, only for owners with the
+  `antigravity-for-github` App installed) and Setup Script (`Open in editor...`, which runs
+  `$EDITOR`); ctrl+s saves.
+- **Two agy CLIs of one login share one current project**: switching in one moves the other's
+  view; the remote run continues and pushes.
+- Without the App on a repository's owner, agy prompts with an `AccountChooser` URL carrying
+  `connect=github` and cannot attach that owner's repositories.
+- A message typed during a running turn is queued (`▸ <text>... (alt+m to send immediately)`).
+- On agy 1.5.18 without a login (bare-002, 2026-12-17), `--remote-agent` opens "Welcome to the
+  Antigravity CLI. You are currently not signed in." and a login-method menu.
+
+Not yet captured, and assumed by the driver until a live canary run: how the CLI shows a remote
+conversation's id, whether a remote conversation leaves a local `conversations/<id>.pb`, the
+Escape/backspace handling of the project form's name field, and that ctrl+c twice leaves the CLI.
+
 ### Closing CLI Gaps via Agent Harbor WebUI Automation
 
 - **What CLI covers today:** Interactive session launch (`--remote-agent -i`), project creation/editing (`/projects`), credentials (`/credentials`), cloud plugins (`/plugin`), permissions (`/permissions`), remote bash (`!`), and conversation resume (`--conversation`). Because `--print` is unsupported, CLI orchestration requires PTY/tmux driving.
-- **Gaps best closed via Agent Harbor's browser-automation modules** (`crates/cloud-automation-core`, `crates/cloud-providers`, `specs/Browser-Automation/`, `ah browser` targeting `https://antigravity.google.com`):
+- **Gaps best closed via Agent Harbor's browser-automation modules** (the Electron automation host (`electron-app/src/main/browser-automation/`), `specs/Browser-Automation/`, `ah browser` targeting `https://antigravity.google.com`):
   - **GitHub OAuth / Marketplace OAuth plugin linking** (browser OAuth flow)
   - **Scheduled cloud automations** management and authorization
   - **Git Review Changes UI** (inspecting/staging/pushing diffs without pulling locally) and **live app / browser previews**
@@ -139,4 +172,3 @@ Each new remote conversation starts in a fresh Linux environment (`/home/antigra
 - [Antigravity Plans & Quotas](https://antigravity.google/docs/plans)
 - [Antigravity Models & BYOK](https://antigravity.google/docs/models)
 - [AntiGravity.md](AntiGravity.md) — local GUI/CLI integration notes
-- [Jules-Cloud.md](Jules-Cloud.md) — retired Google Jules predecessor

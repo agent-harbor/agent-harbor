@@ -178,8 +178,9 @@ pub struct LlmProxyConfig {
     /// Agents that launch directly, with the device's own login and the
     /// local capture proxy, even when remote mode is on (decision Q31). The
     /// names are those `--agent` takes (`agy`, `cursor-cli`, …), stored in
-    /// their canonical form; an unknown name is refused. Setting the key
-    /// alone does not turn remote mode on.
+    /// their canonical form; an unknown name is refused, a retired one
+    /// ([`RETIRED_AGENT_NAMES`]) is dropped. Setting the key alone does not
+    /// turn remote mode on.
     ///
     /// Key: `llm-proxy.direct-agents`
     #[serde(
@@ -241,12 +242,27 @@ pub fn parse_direct_agent(value: &str) -> Result<String, LlmProxyConfigError> {
         })
 }
 
+/// Agent names `--agent` no longer takes because their service was retired
+/// (specs/Cloud-Environments.md § What this replaces, CENV-AREQ6). A
+/// `direct-agents` entry naming one is dropped rather than refused: the
+/// fleet's generated configurations list every agent name, and refusing one
+/// would stop every `ah` command on a host until its configuration is
+/// regenerated. The entry already had no effect, since no launch can select
+/// a retired agent.
+pub const RETIRED_AGENT_NAMES: &[&str] = &["cloud-jules"];
+
 fn deserialize_direct_agents<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<String>, D::Error> {
     let names = Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default();
     let mut agents: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
+        if RETIRED_AGENT_NAMES
+            .iter()
+            .any(|retired| retired.eq_ignore_ascii_case(name.trim()))
+        {
+            continue;
+        }
         let agent = parse_direct_agent(&name).map_err(serde::de::Error::custom)?;
         if !agents.contains(&agent) {
             agents.push(agent);
@@ -861,6 +877,19 @@ mod tests {
         let unknown = "[llm-proxy]\ndirect-agents = [\"not-an-agent\"]\n";
         let error = section(unknown).expect_err("an unknown agent is refused");
         assert!(error.contains("not-an-agent"), "{error}");
+        // A retired agent name is dropped, not refused, so a generated
+        // configuration that still lists it keeps loading.
+        for retired in RETIRED_AGENT_NAMES {
+            let text = format!("[llm-proxy]\ndirect-agents = [\"agy\", \"{retired}\"]\n");
+            let parsed = section(&text)
+                .expect("a retired agent name is not refused")
+                .expect("the section is present");
+            assert_eq!(parsed.direct_agents, vec!["agy"], "{retired} is dropped");
+            assert!(
+                retired.parse::<ah_domain_types::AgentSoftware>().is_err(),
+                "{retired} is still an agent name; it is not retired"
+            );
+        }
         let bad_policy = "[llm-proxy]\nunserved-agents = \"fallback\"\n";
         assert!(section(bad_policy).is_err());
         assert!(!schema_accepts(bad_policy), "and refused by the schema");

@@ -1,0 +1,218 @@
+[
+ {
+  "repo": "alpha-service",
+  "scope": "main",
+  "tier": "codex-plus",
+  "verdict": "fits",
+  "diskNeed": 6227702579,
+  "diskLowerBound": 6227702579,
+  "memoryNeed": 1503238553
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "main",
+  "tier": "copilot-default",
+  "verdict": "fits",
+  "diskNeed": 6227702579,
+  "diskLowerBound": 6227702579,
+  "memoryNeed": 1503238553
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "main",
+  "tier": "antigravity-ultra",
+  "verdict": "fits",
+  "diskNeed": 6227702579,
+  "diskLowerBound": 6227702579,
+  "memoryNeed": 1503238553
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "main",
+  "tier": "claude-code-web",
+  "verdict": "fits",
+  "diskNeed": 6227702579,
+  "diskLowerBound": 6227702579,
+  "memoryNeed": 1503238553
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "main",
+  "tier": "codex-pro",
+  "verdict": "fits",
+  "diskNeed": 6227702579,
+  "diskLowerBound": 6227702579,
+  "memoryNeed": 1503238553
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "main",
+  "tier": "cursor-cloud",
+  "verdict": "fits",
+  "diskNeed": 6227702579,
+  "diskLowerBound": 6227702579,
+  "memoryNeed": 1503238553
+ },
+ {
+  "repo": "beta-lib",
+  "scope": "main",
+  "tier": "codex-plus",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 4402341478,
+  "memoryNeed": null
+ },
+ {
+  "repo": "beta-lib",
+  "scope": "main",
+  "tier": "copilot-default",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 4402341478,
+  "memoryNeed": null
+ },
+ {
+  "repo": "beta-lib",
+  "scope": "main",
+  "tier": "antigravity-ultra",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 4402341478,
+  "memoryNeed": null
+ },
+ {
+  "repo": "beta-lib",
+  "scope": "main",
+  "tier": "claude-code-web",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 4402341478,
+  "memoryNeed": null
+ },
+ {
+  "repo": "beta-lib",
+  "scope": "main",
+  "tier": "codex-pro",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 4402341478,
+  "memoryNeed": null
+ },
+ {
+  "repo": "beta-lib",
+  "scope": "main",
+  "tier": "cursor-cloud",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 4402341478,
+  "memoryNeed": null
+ },
+ {
+  "repo": "gamma-app",
+  "scope": "main",
+  "tier": "codex-plus",
+  "verdict": "does-not-fit",
+  "diskNeed": 38654705664,
+  "diskLowerBound": 38654705664,
+  "memoryNeed": null
+ },
+ {
+  "repo": "gamma-app",
+  "scope": "main",
+  "tier": "copilot-default",
+  "verdict": "does-not-fit",
+  "diskNeed": 38654705664,
+  "diskLowerBound": 38654705664,
+  "memoryNeed": null
+ },
+ {
+  "repo": "gamma-app",
+  "scope": "main",
+  "tier": "antigravity-ultra",
+  "verdict": "incomplete",
+  "diskNeed": 38654705664,
+  "diskLowerBound": 38654705664,
+  "memoryNeed": null
+ },
+ {
+  "repo": "gamma-app",
+  "scope": "main",
+  "tier": "claude-code-web",
+  "verdict": "does-not-fit",
+  "diskNeed": 38654705664,
+  "diskLowerBound": 38654705664,
+  "memoryNeed": null
+ },
+ {
+  "repo": "gamma-app",
+  "scope": "main",
+  "tier": "codex-pro",
+  "verdict": "does-not-fit",
+  "diskNeed": 38654705664,
+  "diskLowerBound": 38654705664,
+  "memoryNeed": null
+ },
+ {
+  "repo": "gamma-app",
+  "scope": "main",
+  "tier": "cursor-cloud",
+  "verdict": "incomplete",
+  "diskNeed": 38654705664,
+  "diskLowerBound": 38654705664,
+  "memoryNeed": null
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "other",
+  "tier": "codex-plus",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 6120328396,
+  "memoryNeed": null
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "other",
+  "tier": "copilot-default",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 6120328396,
+  "memoryNeed": null
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "other",
+  "tier": "antigravity-ultra",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 6120328396,
+  "memoryNeed": null
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "other",
+  "tier": "claude-code-web",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 6120328396,
+  "memoryNeed": null
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "other",
+  "tier": "codex-pro",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 6120328396,
+  "memoryNeed": null
+ },
+ {
+  "repo": "alpha-service",
+  "scope": "other",
+  "tier": "cursor-cloud",
+  "verdict": "incomplete",
+  "diskNeed": null,
+  "diskLowerBound": 6120328396,
+  "memoryNeed": null
+ }
+]

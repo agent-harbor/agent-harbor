@@ -16,8 +16,8 @@
 //! agent-native skill / MCP artifacts). The bundle then rides into the executor
 //! as a base64 env value ([`EXTRAS_BUNDLE_ENV`]): the devcontainer / VM launcher
 //! relays it through `runtime_env` → `docker run --env`, and the in-container
-//! bootstrap (or, for hosted cloud-agent providers, the `<agent>-setup` shell
-//! seam via `common-materialize-extensions`) unpacks it into the agent HOME.
+//! bootstrap (or, for a hosted cloud service's setup script, the
+//! `common-materialize-extensions` shell seam) unpacks it into the agent HOME.
 //!
 //! **Credentials are NOT in the bundle.** The secret material rides the existing
 //! cross-executor vault sync; only the non-secret skill / MCP payload travels

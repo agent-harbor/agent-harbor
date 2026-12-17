@@ -887,6 +887,9 @@ enum Commands {
 
         #[command(flatten)]
         overload: OverloadArgs,
+
+        #[command(flatten)]
+        question_rewrite: QuestionRewriteCliArgs,
     },
     /// Run the remote LLM proxy service (specs/Remote-LLM-Proxy.md): a TLS-first
     /// listener with a persistent name-constrained CA that authenticates every
@@ -1308,6 +1311,20 @@ enum Commands {
         #[arg(long = "proxy-note", value_name = "JSON")]
         proxy_note: Option<String>,
 
+        /// The session's Shared Agent Configuration proxy delivery
+        /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`, SAC-M16),
+        /// as the JSON of a `ProxyDeliverySpec` the launcher resolved from
+        /// the agent-config plan: Antigravity CLI's `listExperiments` answers
+        /// are then relayed with `enable-customization-kind-rule` turned on,
+        /// each edit recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse
+        /// or validate is logged and ignored: no response is edited.
+        #[arg(long = "agent-config-delivery", value_name = "JSON")]
+        agent_config_delivery: Option<String>,
+
+        #[command(flatten)]
+        question_rewrite: QuestionRewriteCliArgs,
+
         /// Device relay mode (specs/Remote-LLM-Proxy.md, decision Q6): instead
         /// of a local MITM with its own CA, bind a loopback relay the agent
         /// reaches through `HTTPS_PROXY`, forward provider-host `CONNECT`s to
@@ -1332,8 +1349,8 @@ enum Commands {
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
                 "account_limits_ingest", "monitor_bootstrap", "manager_feed",
-                "prefix_normalization", "proxy_note",
-                "collection_mode",
+                "prefix_normalization", "proxy_note", "agent_config_delivery",
+                "rewrite_sync_questions", "collection_mode",
             ]
         )]
         remote_proxy: Option<String>,
@@ -1646,6 +1663,21 @@ enum Commands {
         #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
         catalog_models: Vec<String>,
 
+        /// An experiment flag of the `listExperiments` answer the server
+        /// gives Antigravity CLI (`--agent-type agy`), as `NAME=true` or
+        /// `NAME=false`. Each one replaces the flag of that name in the
+        /// default answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]) or is added to
+        /// it, so `enable-customization-kind-rule=false` answers the rule
+        /// flag off (Scenario-Format.md "Antigravity CLI's experiment
+        /// flags"). Repeatable.
+        #[arg(
+            long = "antigravity-experiment-flag",
+            value_name = "NAME=BOOL",
+            value_parser = parse_antigravity_experiment_flag,
+            action = clap::ArgAction::Append
+        )]
+        antigravity_experiment_flags: Vec<(String, bool)>,
+
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
         /// and broadcasts them to connected clients (e.g., the recorder).
@@ -1813,6 +1845,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             disable_http2,
             notification_socket,
             overload,
+            question_rewrite,
         } => {
             run_raw_tls_mitm(RawTlsMitmRunConfig {
                 port,
@@ -1824,6 +1857,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 enable_http2: !disable_http2,
                 notification_socket,
                 overload: overload.policy(),
+                question_rewrite,
             })
             .await?;
         }
@@ -1888,6 +1922,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             manager_feed,
             prefix_normalization,
             proxy_note,
+            agent_config_delivery,
+            question_rewrite,
             remote_proxy,
             remote_proxy_ca,
             remote_proxy_ca_sha256,
@@ -2010,6 +2046,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 manager_feed,
                 prefix_normalization,
                 proxy_note,
+                agent_config_delivery,
+                question_rewrite,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
                     key_fifo: device_ca_key_fifo,
@@ -2070,6 +2108,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             scenario_defines,
             scenario_vars,
             catalog_models,
+            antigravity_experiment_flags,
             notification_socket,
         } => {
             run_test_server(
@@ -2088,6 +2127,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 scenario_defines,
                 scenario_vars,
                 catalog_models,
+                antigravity_experiment_flags,
                 notification_socket,
             )
             .await?;
@@ -3582,6 +3622,45 @@ fn build_note_injector(
     }
 }
 
+/// The session's Shared Agent Configuration proxy delivery from
+/// `--agent-config-delivery` (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`),
+/// its ledger defaulting into the capture directory `out_dir`. `None` —
+/// logged — when the spec does not parse, does not validate, asks for
+/// nothing, or its ledger cannot be opened: the session then runs with its
+/// responses unedited rather than failing to launch, and the launch report
+/// it was planned with says what the edit delivers.
+fn build_agent_config_delivery(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::agent_config_delivery::AgentConfigDelivery>> {
+    let spec: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+        match serde_json::from_str(json) {
+            Ok(spec) => spec,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "agent_config_delivery",
+                    "ignoring an --agent-config-delivery spec that does not parse: {error}"
+                );
+                return None;
+            }
+        };
+    if spec.is_empty() {
+        return None;
+    }
+    match llm_api_proxy::agent_config_delivery::AgentConfigDelivery::new(spec, out_dir) {
+        Ok(stage) => Some(std::sync::Arc::new(stage)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "agent_config_delivery",
+                "no agent-config proxy delivery for this session: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 /// The `--device-ca-*` options of `raw-tls-mitm-launch`.
 struct DeviceCaCliArgs {
     dir: Option<PathBuf>,
@@ -3859,6 +3938,8 @@ async fn run_raw_tls_mitm_launch(
     manager_feed_json: Option<String>,
     prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
+    agent_config_delivery_json: Option<String>,
+    question_rewrite: QuestionRewriteCliArgs,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
@@ -4528,6 +4609,9 @@ async fn run_raw_tls_mitm_launch(
         .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
+    let agent_config_delivery = agent_config_delivery_json
+        .as_deref()
+        .and_then(|json| build_agent_config_delivery(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
     // the same session may have: its notes are recorded in the session's
     // ledger, in this capture directory, and only those are folded out of a
@@ -4575,6 +4659,10 @@ async fn run_raw_tls_mitm_launch(
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
     };
+    let proxy = match question_rewrite.rewriter(Some(out_dir.as_path()), true)? {
+        Some(rewriter) => proxy.with_question_rewriter(rewriter),
+        None => proxy,
+    };
     let proxy = proxy
         .with_overload_policy(overload_policy)
         .with_agent_overload_timing(
@@ -4587,6 +4675,10 @@ async fn run_raw_tls_mitm_launch(
     };
     let proxy = match prefix_normalization {
         Some(stage) => proxy.with_prefix_normalization(stage),
+        None => proxy,
+    };
+    let proxy = match agent_config_delivery {
+        Some(stage) => proxy.with_agent_config_delivery(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -5532,6 +5624,75 @@ fn prepend_node_require(path: &std::path::Path) -> std::ffi::OsString {
     value
 }
 
+/// The asynchronous question rewrite flags (`specs/Active-Proxy.md`
+/// § "Asynchronous question rewrite", AP-AREQ1). They override the
+/// `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment key by key.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct QuestionRewriteCliArgs {
+    /// Rewrite blocking question tool calls into a shell call of the
+    /// asynchronous question command. Off by default.
+    #[arg(long = "rewrite-sync-questions")]
+    rewrite_sync_questions: bool,
+    /// A question tool to rewrite; repeat. Replaces the default list
+    /// (AskUserQuestion, ask_question, request_user_input).
+    #[arg(long = "rewrite-sync-questions-tool", value_name = "NAME", action = clap::ArgAction::Append)]
+    rewrite_sync_questions_tool: Vec<String>,
+    /// The command the rewritten call runs (default `fleet-ask submit-from-tool`).
+    #[arg(long = "rewrite-sync-questions-target-cmd", value_name = "CMD")]
+    rewrite_sync_questions_target_cmd: Option<String>,
+    /// An extra argument given to the target command before `--tool`; repeat.
+    #[arg(
+        long = "rewrite-sync-questions-extra-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    rewrite_sync_questions_extra_arg: Vec<String>,
+    /// How the question reaches the target command: `auto` (a payload file
+    /// when this proxy launched the agent on its host, else a here-document),
+    /// `file` or `heredoc`.
+    #[arg(long = "rewrite-sync-questions-payload", value_name = "MODE")]
+    rewrite_sync_questions_payload: Option<String>,
+    /// Absolute directory for payload files (default `/tmp`).
+    #[arg(long = "rewrite-sync-questions-payload-dir", value_name = "DIR")]
+    rewrite_sync_questions_payload_dir: Option<String>,
+    /// Where decisions are recorded (default
+    /// `<out-dir>/question-rewrite-ledger.jsonl`).
+    #[arg(long = "rewrite-sync-questions-ledger", value_name = "PATH")]
+    rewrite_sync_questions_ledger: Option<PathBuf>,
+}
+
+impl QuestionRewriteCliArgs {
+    /// The session's question rewriter, or `None` when it is off.
+    /// `agent_host`: this proxy launched the agent on its own host.
+    fn rewriter(
+        &self,
+        default_dir: Option<&std::path::Path>,
+        agent_host: bool,
+    ) -> Result<
+        Option<std::sync::Arc<llm_api_proxy::question_rewrite::QuestionRewriter>>,
+        Box<dyn std::error::Error>,
+    > {
+        let cli = ah_config_types::active_proxy::RewriteSyncQuestionsConfig {
+            enabled: self.rewrite_sync_questions.then_some(true),
+            tools: (!self.rewrite_sync_questions_tool.is_empty())
+                .then(|| self.rewrite_sync_questions_tool.clone()),
+            target_cmd: self.rewrite_sync_questions_target_cmd.clone(),
+            extra_args: (!self.rewrite_sync_questions_extra_arg.is_empty())
+                .then(|| self.rewrite_sync_questions_extra_arg.clone()),
+            payload: self.rewrite_sync_questions_payload.as_deref().map(str::parse).transpose()?,
+            payload_dir: self.rewrite_sync_questions_payload_dir.clone(),
+        };
+        Ok(llm_api_proxy::question_rewrite::rewriter_from_launch(
+            cli,
+            |key| std::env::var(key).ok(),
+            self.rewrite_sync_questions_ledger.clone(),
+            default_dir,
+            agent_host,
+        )?)
+    }
+}
+
 struct RawTlsMitmRunConfig {
     port: u16,
     host: String,
@@ -5542,6 +5703,7 @@ struct RawTlsMitmRunConfig {
     enable_http2: bool,
     notification_socket: Option<PathBuf>,
     overload: llm_api_proxy::overload::OverloadPolicy,
+    question_rewrite: QuestionRewriteCliArgs,
 }
 
 async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -5555,7 +5717,9 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         enable_http2,
         notification_socket,
         overload,
+        question_rewrite,
     } = config;
+    let question_rewriter = question_rewrite.rewriter(None, false)?;
 
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -5620,6 +5784,10 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
     })
     .await?;
     let proxy = proxy.with_overload_policy(overload).with_overload_sequences(overload_sequences);
+    let proxy = match question_rewriter {
+        Some(rewriter) => proxy.with_question_rewriter(rewriter),
+        None => proxy,
+    };
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
     // The MITM forwards the agent's own credentials; it holds no provider key.
@@ -6258,7 +6426,12 @@ async fn run_proxy_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&[]),
+    );
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -6392,6 +6565,7 @@ async fn run_test_server(
     scenario_defines: Vec<String>,
     scenario_vars: Option<PathBuf>,
     catalog_models: Vec<String>,
+    antigravity_experiment_flags: Vec<(String, bool)>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6660,7 +6834,12 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&antigravity_experiment_flags),
+    );
     let app = add_muse_routes(app, proxy.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
@@ -7545,19 +7724,43 @@ async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
 /// every other test that drives it against the stand-in.
 const ANTIGRAVITY_EXPERIMENT_FLAGS: &[(&str, bool)] = &[("enable-customization-kind-rule", true)];
 
-/// The stand-in's `listExperiments` answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]),
-/// in the shape Google's answer has: `experimentIds` and `flags`, each flag a
-/// `name` with a `boolValue`.
-fn antigravity_experiments_payload() -> serde_json::Value {
-    let flags: Vec<serde_json::Value> = ANTIGRAVITY_EXPERIMENT_FLAGS
+/// The stand-in's `listExperiments` answer, in the shape Google's answer
+/// has: `experimentIds` and `flags`, each flag a `name` with a `boolValue`.
+/// The flags are [`ANTIGRAVITY_EXPERIMENT_FLAGS`], each replaced by the
+/// `overrides` entry of the same name, then the `overrides` no default
+/// names, in their order (test-server `--antigravity-experiment-flag`).
+fn antigravity_experiments_payload(overrides: &[(String, bool)]) -> serde_json::Value {
+    let mut flags: Vec<(String, bool)> = ANTIGRAVITY_EXPERIMENT_FLAGS
+        .iter()
+        .map(|(name, value)| (name.to_string(), *value))
+        .collect();
+    for (name, value) in overrides {
+        match flags.iter_mut().find(|(known, _)| known == name) {
+            Some(flag) => flag.1 = *value,
+            None => flags.push((name.clone(), *value)),
+        }
+    }
+    let flags: Vec<serde_json::Value> = flags
         .iter()
         .map(|(name, value)| serde_json::json!({ "name": name, "boolValue": value }))
         .collect();
     serde_json::json!({ "experimentIds": [], "flags": flags })
 }
 
-async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
-    axum::Json(antigravity_experiments_payload())
+/// One `--antigravity-experiment-flag` value: `NAME=true` or `NAME=false`.
+fn parse_antigravity_experiment_flag(value: &str) -> Result<(String, bool), String> {
+    let (name, flag) =
+        value.split_once('=').ok_or_else(|| format!("{value:?} is not NAME=BOOL"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("{value:?} names no flag"));
+    }
+    let flag = match flag.trim() {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("{other:?} is not true or false")),
+    };
+    Ok((name.to_string(), flag))
 }
 
 async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
@@ -7595,10 +7798,13 @@ async fn handle_antigravity_unleash_ack() -> axum::http::StatusCode {
     axum::http::StatusCode::ACCEPTED
 }
 
+/// Antigravity CLI's Google endpoints. `experiments` is the
+/// `listExperiments` answer ([`antigravity_experiments_payload`]).
 fn add_antigravity_routes(
     app: Router,
     proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
     event_tx: EventSender,
+    experiments: serde_json::Value,
 ) -> Router {
     app.route(
         "/v1internal:loadCodeAssist",
@@ -7623,7 +7829,10 @@ fn add_antigravity_routes(
     )
     .route(
         "/v1internal:listExperiments",
-        post(handle_antigravity_experiments),
+        post(move || {
+            let experiments = experiments.clone();
+            async move { axum::Json(experiments) }
+        }),
     )
     .route(
         "/v1internal:writeTrajectoryAcls",
@@ -15198,6 +15407,68 @@ timeline:
         }
     }
 
+    /// SAC-M16 (Proxy-Delivery.md § "Start and lifecycle"):
+    /// `--agent-config-delivery` carries the launcher's spec; a spec without
+    /// a ledger records into the capture directory, and a spec that does not
+    /// parse, does not validate or asks for nothing edits nothing instead of
+    /// failing the launch.
+    #[test]
+    fn raw_mitm_launch_builds_the_agent_config_delivery_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = serde_json::json!({
+            "session_id": "ses-flag",
+            "experiment_flag": {"values": ["agent-config.instructions.agents-md"]}
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--agent-config-delivery",
+            &spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --agent-config-delivery");
+        let Commands::RawTlsMitmLaunch {
+            agent_config_delivery,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(agent_config_delivery.as_deref(), Some(spec.as_str()));
+
+        let stage = build_agent_config_delivery(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.ledger_path(),
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+        );
+        assert!(stage.edits(
+            "daily-cloudcode-pa.googleapis.com",
+            "POST",
+            "/v1internal:listExperiments"
+        ));
+        assert!(build_agent_config_delivery("{not json", out_dir.path()).is_none());
+        assert!(
+            build_agent_config_delivery(r#"{"session_id":"s"}"#, out_dir.path()).is_none(),
+            "a spec that asks for nothing builds no stage"
+        );
+        assert!(
+            build_agent_config_delivery(
+                r#"{"session_id":"s","experiment_flag":{"values":[]}}"#,
+                out_dir.path()
+            )
+            .is_none(),
+            "a spec that does not validate builds no stage"
+        );
+    }
+
     /// Agent Notification Channel M9: `--monitor-bootstrap` carries the
     /// launcher's spec; a spec without a ledger records into the capture
     /// directory, and a spec that does not parse or validate leaves the
@@ -17112,7 +17383,7 @@ timeline:
     /// nor `AGENTS.md` (measured 2026-12-12).
     #[test]
     fn antigravity_experiments_turn_on_rule_customizations_only() {
-        let payload = antigravity_experiments_payload();
+        let payload = antigravity_experiments_payload(&[]);
         let log = write_unit_test_log(
             "antigravity-experiments",
             &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
@@ -17131,6 +17402,40 @@ timeline:
             "log={}",
             log.display()
         );
+    }
+
+    /// `--antigravity-experiment-flag` replaces a default flag of the same
+    /// name (SAC-M16 answers `enable-customization-kind-rule=false`, the
+    /// answer under which agy 1.5.18 loads neither rules nor `AGENTS.md`)
+    /// and adds any other, after the defaults; a value that is not
+    /// `NAME=true` or `NAME=false` is refused.
+    #[test]
+    fn antigravity_experiment_flag_overrides_replace_or_extend_the_defaults() {
+        let off = parse_antigravity_experiment_flag("enable-customization-kind-rule=false")
+            .expect("a valid override");
+        let extra =
+            parse_antigravity_experiment_flag("enable-customization-kind-skill=true").unwrap();
+        let payload = antigravity_experiments_payload(&[off, extra]);
+        let log = write_unit_test_log(
+            "antigravity-experiment-overrides",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": false },
+                { "name": "enable-customization-kind-skill", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
+        );
+        for bad in ["enable-customization-kind-rule", "=true", "x=yes", "x="] {
+            assert!(
+                parse_antigravity_experiment_flag(bad).is_err(),
+                "{bad:?} must be refused; log={}",
+                log.display()
+            );
+        }
     }
 
     #[test]

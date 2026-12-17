@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use agentharborfs_core::FsConfig;
 use agentharborfs_core::config::BackstoreMode;
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -24,7 +24,7 @@ use crate::containment::{self, ContainedPath, UserRoot};
 use crate::helper_bin::{FUSE_HOST, is_terminal_spawn_error};
 use crate::supervisor_process::{
     OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
-    terminate_and_reap,
+    daemon_command, terminate_and_reap,
 };
 #[cfg(test)]
 use crate::types::AgentHarborFsMaterializationMode;
@@ -88,7 +88,7 @@ impl TmpfsMount {
         fs::create_dir_all(path)?;
 
         let size_opt = format!("size={size_mb}m,mode=0700,uid={uid},gid={gid}");
-        let output = std::process::Command::new("mount")
+        let output = crate::supervisor_process::daemon_std_command("mount")
             .args(["-t", "tmpfs", "-o", &size_opt, "tmpfs"])
             .arg(path)
             .reliable_output()
@@ -1461,7 +1461,7 @@ async fn spawn_agentharborfs_host(
     runtime: &FuseRuntimePaths,
     log_level: &str,
 ) -> Result<(Child, ProcessGroupGuard), FuseError> {
-    let mut cmd = Command::new(binary);
+    let mut cmd = daemon_command(binary);
     configure_owned_process(&mut cmd);
     // Propagate the daemon's log level so the FUSE host emits debug-level tracing
     // entries into its log file (agentharborfs-fuse-host.log in the runtime directory).
@@ -1817,7 +1817,7 @@ async fn run_umount_with_timeout(
     mount_point: &Path,
     command_timeout: Duration,
 ) -> Result<(), FuseError> {
-    let mut cmd = Command::new(binary);
+    let mut cmd = daemon_command(binary);
     cmd.args(base_args).arg(mount_point);
     cmd.kill_on_drop(true);
     match timeout(command_timeout, cmd.output()).await {

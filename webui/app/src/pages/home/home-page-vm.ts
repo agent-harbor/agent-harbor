@@ -40,13 +40,16 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
+import { flattenSessions, initiativeSessions } from '../../components/sidebar/workspace-tree';
 import { treeSearchBoxSources } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
+import { createHomeFleetSidebarVM } from './home-fleet-sidebar-vm';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
 import type { Conversation, SendTo, Turn } from './types';
 import type { ConversationTurnLike } from '../../lib/conversation-events';
+import { sessionStatusLabel } from '../../lib/session-status-label';
 
 /**
  * The Send to choices. The labels are getters that format in the current
@@ -125,6 +128,10 @@ export interface FiredMessage {
   /** What it started: a Manager conversation, or a coding task (scheduled or not). */
   kind: 'conversation' | 'coding-task' | 'scheduled-task';
   state: 'sending' | 'started' | 'failed';
+  /** The started conversation id, when `kind === 'conversation'`. */
+  conversationId?: string;
+  /** The started session id, when `kind === 'coding-task'`. */
+  sessionId?: string;
   /** The page of what it started, once it started. */
   href?: string;
   error?: string | undefined;
@@ -211,6 +218,17 @@ export function createHomePageVM(
       return id ? { kind: 'conversation', id } : { kind: 'new' };
     },
     fullWidth: () => fullWidth() === 'left',
+  });
+
+  // The right sidebar on the new-conversation page: live Fleet State Dashboard,
+  // reusing `sidebar.fleet` (single SSE stream and poll) alongside connected
+  // fleet servers and account-pool headroom.
+  const fleetSidebar = createHomeFleetSidebarVM({
+    pulse: sidebar.fleet,
+    services: services.fleet,
+    tree: sidebar.tree,
+    active: () => !params.conversationId() && changesVisible(),
+    navigate: path => services.navigate(path),
   });
 
   /** The Send to choice made in the dialog; `undefined` until one is made. */
@@ -372,6 +390,7 @@ export function createHomePageVM(
       setDetail(undefined);
       setMissing(false);
       setPending([]);
+      setDraft({ text: '' });
       setConversationError(undefined);
       setActionError(undefined);
       setQuestions([]);
@@ -485,20 +504,25 @@ export function createHomePageVM(
         const started = await api.startConversation({ message: text });
         patchFired(key, {
           state: 'started',
+          conversationId: started.id,
           href: conversationPath(started.id),
           title: started.title || text,
           error: undefined,
         });
+        sidebar.upsertConversation(started);
         void sidebar.refresh();
+        followUp();
       } else {
         // The dialog's choices stay for the next message: rapid fire repeats them.
-        const { path, scheduled } = await createCodingTask(text);
+        const { path, sessionId, scheduled } = await createCodingTask(text);
         patchFired(key, {
           state: 'started',
+          ...(sessionId ? { sessionId } : {}),
           ...(path ? { href: path } : {}),
           kind: scheduled ? 'scheduled-task' : 'coding-task',
           error: undefined,
         });
+        if (!scheduled) followUp();
       }
     } catch (e) {
       patchFired(key, {
@@ -548,7 +572,9 @@ export function createHomePageVM(
    * /api/v1/scheduled-tasks` (POP-29). Answers where its page is; throws
    * the refusal, or when no agent is configured.
    */
-  const createCodingTask = async (text: string): Promise<{ path?: string; scheduled: boolean }> => {
+  const createCodingTask = async (
+    text: string,
+  ): Promise<{ path?: string; sessionId?: string; scheduled: boolean }> => {
     const chosen = codingTask();
     const catalog = launch!.catalog();
     const agent = chosen?.agent || catalog?.source.agents[0];
@@ -561,6 +587,7 @@ export function createHomePageVM(
     }
     const repositoryId = chosen?.repository ?? NO_REPOSITORY_ID;
     const repo = catalog?.source.repositories.find(r => r.id === repositoryId);
+    const branch = chosen?.branch || repo?.defaultBranch || 'main';
     const options = launchOptions();
     const request = buildDraftTaskRequest({
       prompt: text,
@@ -568,7 +595,7 @@ export function createHomePageVM(
         repositoryId === NO_REPOSITORY_ID || !repo
           ? { id: NO_REPOSITORY_ID, name: 'No repository', mode: 'none' }
           : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
-      branch: chosen?.branch || repo?.defaultBranch || 'main',
+      branch,
       agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
       ...(options?.extensions ? { extensions: options.extensions } : {}),
       accountChoices: options?.accountChoices ?? [],
@@ -597,8 +624,23 @@ export function createHomePageVM(
     }
     const created = await launch!.createTask(request);
     const first = created.session_ids[0];
+    if (first) {
+      sidebar.upsertSession({
+        id: first,
+        title: text,
+        status: 'starting',
+        inbox: 0,
+        agent,
+        ...(repositoryId !== NO_REPOSITORY_ID && repo ? { branch } : {}),
+        ...(repositoryId !== NO_REPOSITORY_ID && repo?.url ? { repo: repo.url } : {}),
+        lastActivityAt: new Date().toISOString(),
+      });
+    }
     void sidebar.refresh();
-    return { ...(first ? { path: `/tasks/${encodeURIComponent(first)}` } : {}), scheduled: false };
+    return {
+      ...(first ? { path: `/tasks/${encodeURIComponent(first)}`, sessionId: first } : {}),
+      scheduled: false,
+    };
   };
 
   /**
@@ -683,6 +725,39 @@ export function createHomePageVM(
    */
   const searchSources = treeSearchBoxSources(services.api, services.search);
 
+  /**
+   * Live status label for a backgrounded fired row: reads the live session or
+   * conversation from the workspace sidebar tree so each row updates as work
+   * progresses rather than freezing on its initial started state.
+   */
+  const firedStatusLabel = (item: FiredMessage): string => {
+    if (item.state === 'sending') return format(t`Starting…`);
+    if (item.state === 'failed') return format(t`Not sent`);
+    if (item.kind === 'scheduled-task') return format(t`Task scheduled`);
+    const currentTree = sidebar.tree();
+    if (item.kind === 'coding-task' && item.sessionId) {
+      const live = flattenSessions([
+        ...currentTree.initiatives.flatMap(initiativeSessions),
+        ...currentTree.history,
+      ]).find(entry => entry.node.id === item.sessionId)?.node;
+      if (live && live.status !== 'starting') {
+        return sessionStatusLabel(live.status);
+      }
+      return format(t`Task started`);
+    }
+    if (item.kind === 'conversation' && item.conversationId) {
+      const conv = [...currentTree.conversations.active, ...currentTree.conversations.settled].find(
+        c => c.id === item.conversationId,
+      );
+      if (conv) {
+        if (conv.badge > 0) return format(t`Waiting on you`);
+        if (conv.state === 'settled') return format(t({ ctx: 'conversation state' })`Settled`);
+      }
+      return format(t`Conversation started`);
+    }
+    return format(t`Task started`);
+  };
+
   return {
     /** The top bar search box's kinds of item, its values and opening a hit (its page). */
     searchSources,
@@ -692,6 +767,8 @@ export function createHomePageVM(
     autocomplete,
     /** The left sidebar, the same as the task page's. */
     sidebar,
+    /** The right sidebar on the new-conversation page: live Fleet State Dashboard. */
+    fleetSidebar,
     error: () => actionError() ?? conversationError(),
     notice,
     /** The deployment's note, shown above the chat. */
@@ -720,6 +797,8 @@ export function createHomePageVM(
     sendAndStay,
     /** What Ctrl+Enter fired from this page, newest first (WHOME-AREQ10). */
     fired,
+    /** Live status text for a fired row, reflecting live sidebar tree state. */
+    firedStatusLabel,
     /** Sends a failed fired message again, in its row. */
     retryFired: (key: string) => {
       const item = fired().find(f => f.key === key);

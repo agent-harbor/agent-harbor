@@ -1,6 +1,8 @@
 # OpenAI Codex Cloud (`chatgpt.com/codex`) — Integration Notes
 
-> **Last verified**: 2026-12-14
+<!-- cspell:words asenvcfg oaiproto CENV ASan libvterm cebp -->
+
+> **Last verified**: 2026-12-14; the CLI surface re-read from the Codex source on **2026-12-15** (openai/codex `74d685f14c`)
 > **Evidence basis**: Official OpenAI Codex documentation (`developers.openai.com/codex`, `chatgpt.com/codex`), `@openai/codex` CLI command surface, and 2026 published environment specs.
 >
 > This document describes OpenAI's **cloud-hosted asynchronous coding agent** (**Codex Cloud**), accessible at <https://chatgpt.com/codex>, the Codex desktop app, GitHub PR comments (`@codex`), and the `codex cloud` CLI subcommands. For the local CLI tool, see [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) and [Codex.md](Codex.md).
@@ -9,7 +11,7 @@
 
 - **Web UI**: <https://chatgpt.com/codex>
 - **Documentation**: <https://developers.openai.com/codex/>
-- **CLI**: `codex cloud` (`@openai/codex`: `exec`, `list`, `status`, `diff`, `apply`)
+- **CLI**: `codex --cloud [--env <ENV_ID>]` and `codex exec --cloud [--env <ENV_ID>] "<prompt>"`. The `codex cloud` subcommands (`exec`, `list`, `status`, `diff`) and `codex apply` were **removed on 2026-12-02** (openai/codex `21e643d32e`, PR #65173); the CLI now refuses `cloud` and `apply` as root commands.
 - **Eligible subscriptions**: **ChatGPT Plus** ($20/mo), **Pro** ($200/mo), **Business / Team**, **Enterprise**, **Edu**, and **Healthcare** (subject to workspace admin enablement). **Not included** on Free or Go plans.
 
 ---
@@ -47,6 +49,20 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
   - When creating an environment in the Web UI (or desktop app), Codex inspects your selected repositories, identifies toolchains/lockfiles, proposes install/setup commands (e.g., `npm ci`, `pip install`, `cargo fetch`), verifies the build, and lets you **publish** the environment.
   - Publishing saves a prepared filesystem snapshot; subsequent tasks clone from that baseline for fast startup.
   - _(Legacy environments separated a `setup` script run on cold build from a `maintenance` script run on cached containers up to 12 h; modern environments use Codex-assisted setup + published snapshots.)_
+- **Measured on 2026-12-16 (CODEX-M1 notes; Track G's live run on `cebp-nim-libvterm`):**
+  - A configuration's `install_script` is stored but does not run in threads started with
+    `codex exec --cloud --env <ENV_ID>`: six threads on two configurations, with and without an
+    attached repository, showed no trace of it. Publishing through `POST
+/v1/environment-configs/{id}/draft/approve` builds no container; `approve/begin` answers
+    "asynchronous approval requires an onboarding environment", so setup runs only in the web
+    app's onboarding thread, whose container snapshot the approval promotes. Whether that thread
+    runs privileged is not yet measured.
+  - The thread's agent user (`agent`, home `/home/agent`) has no root and no `sudo`. It cannot
+    create `/nix` or any other root-owned path, so a Nix store under `/nix/store` exists only if
+    the image or a privileged setup phase made it.
+  - The published network policy and working directory do apply: `disabled` arrives as
+    `/etc/codex/network-policy.json` with no egress rules (requests get 403 from the proxy), a
+    restricted allowlist admits its hosts (Codex adds `www.<host>`), and `cwd` holds.
 - **Network access & private connectivity:**
   - Configurable outbound proxy with toggleable internet access during agent execution (defaulting to restricted execution after setup to reduce prompt-injection / exfiltration risk).
   - Built-in package-registry presets (PyPI, npm, crates.io, Go proxies) plus custom domain allowlists.
@@ -68,12 +84,12 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
 
 ## Launch & Management Surfaces
 
-| Surface                           | Capabilities                                                                                                                                                                                                                                      | Gaps / Limitations                                                                                                                                                                               |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Codex CLI (`codex cloud`)**     | Dispatch tasks (`codex cloud exec --env <ENV_ID> "<prompt>"`), list tasks (`codex cloud list`), poll status (`codex cloud status <TASK_ID>`), inspect diff (`codex cloud diff <TASK_ID>`), apply changes locally (`codex cloud apply <TASK_ID>`). | **Cannot create, edit, or publish Cloud Environments** (repo links, setup scripts, network allowlists, Tailscale, secrets/vaults) from CLI; requires pre-existing `<ENV_ID>` created in Web/App. |
-| **Web UI (`chatgpt.com/codex`)**  | Full management: create/publish/edit Cloud Environments, link GitHub/GitLab repos, configure network proxy/allowlists/Tailscale/secrets, submit `Code` or `Ask` tasks, stream live logs, review diffs, click **Create Pull Request**.             | No public REST API for environment CRUD or task submission.                                                                                                                                      |
-| **GitHub PR comments (`@codex`)** | Mention `@codex <instruction>` in a GitHub PR thread to trigger follow-up analysis or commits.                                                                                                                                                    | GitHub PR context only; not suitable for greenfield tasks or environment management.                                                                                                             |
-| **Codex Desktop App**             | Create/manage cloud environments and dispatch/monitor cloud tasks alongside local threads.                                                                                                                                                        | GUI only.                                                                                                                                                                                        |
+| Surface                                               | Capabilities                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Gaps / Limitations                                                                                                           |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| **Codex CLI (`codex --cloud`, `codex exec --cloud`)** | Starts a thread on Codex Cloud (interactive, `exec`, resume) in a saved environment (`--env <ENV_ID>`) or in the base environment `asenvcfg_base` with the working directory's repositories as overrides. Talks to `https://codex-cloud-backend.chatgpt.com` (`oaiproto.codex_app_server_backend.ThreadService`: `Prewarm`, `AddUserMessage`, `ListThreads`, `ReadThread`, `ListTurns`, `ListItems`, `InterruptTurn`, `ArchiveThread`, `Attach`) with the ChatGPT login. Lists saved environments through `GET /v2/environment-configs?scope=user | workspace&omitDraft=true`(versioned configs:`versionRevision`, `latestReadyVersionId`, `status` `ready`/`pending`/`failed`). | No environment create, edit or publish; no diff or apply (removed 2026-12-02). |
+| **Web UI (`chatgpt.com/codex`)**                      | Full management: create/publish/edit Cloud Environments, link GitHub/GitLab repos, configure network proxy/allowlists/Tailscale/secrets, submit `Code` or `Ask` tasks, stream live logs, review diffs, click **Create Pull Request**.                                                                                                                                                                                                                                                                                                             | No public REST API for environment CRUD or task submission.                                                                  |
+| **GitHub PR comments (`@codex`)**                     | Mention `@codex <instruction>` in a GitHub PR thread to trigger follow-up analysis or commits.                                                                                                                                                                                                                                                                                                                                                                                                                                                    | GitHub PR context only; not suitable for greenfield tasks or environment management.                                         |
+| **Codex Desktop App**                                 | Create/manage cloud environments and dispatch/monitor cloud tasks alongside local threads.                                                                                                                                                                                                                                                                                                                                                                                                                                                        | GUI only.                                                                                                                    |
 
 ---
 
@@ -93,12 +109,14 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
 
 ## Agent Harbor Integration & WebUI Gap-Closing
 
-- **CLI-first for task execution (`codex cloud`):**
-  - Compared to early 2026 (when Codex Web was browser-only), Agent Harbor can now use `codex cloud exec --env <ENV_ID>`, `list`, `status`, `diff`, and `apply` directly for task submission, status polling, and patch retrieval once an `<ENV_ID>` exists.
-- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/codex.rs` (`CodexAdapter`), `specs/Browser-Automation/Codex.md`, `ah browser` targeting `https://chatgpt.com/codex`):
-  - **Creating, updating, and publishing Cloud Environments** (discovering `<ENV_ID>`, binding single or multiple repositories, updating setup scripts, triggering fresh snapshot builds).
+- **Thread API for task execution:** the CLI's cloud threads run over the ThreadService above, so a launch is `codex exec --cloud --env <ENV_ID>` or, without the CLI, the same RPCs with the ChatGPT login (as `ah-claude-cloud` does for Claude Code). A thread's activation reports the branch, origin and commit it works on (`GitInfo`); how its changes reach GitHub since `apply` was removed is to be measured (CENV-M0).
+- **Tasks through Agent Harbor (CENV-M7):** `ah cloud codex launch <env>` runs `codex exec --cloud --json --env <ENV_ID>` and returns once the turn is admitted; `ah cloud status|send|land --service codex <thread>` read the thread through the ThreadService's native gRPC (`ReadThread`, `ListTurns`, `ListItems` on `codex-cloud-backend.chatgpt.com`, envelopes as in `codex-rs/cloud-client`, read at openai/codex `f7105da`), resume it through the CLI, and land its completed file changes as a patch bundle ([Cloud-Environments.md](../Cloud-Environments.md) § The `CloudService` trait and the registry). `codex exec --json` prints `thread.started` before it submits the prompt and `turn.started` once the turn is admitted, so a launcher waits for the latter.
+- **Environment writes over HTTPS:** create, edit and publish run against `codex-cloud-backend.chatgpt.com` with the Codex CLI login, without the page ([Browser-Automation/Codex.md](../Browser-Automation/Codex.md) § Environment operations; `ah cloud codex env`).
+- **Safety filter on readback:** a thread whose text discussed memory faults (`SIGSEGV`, `ASan`) was blocked by Codex's safety filter, and the CLI could not read back the completed thread or its diff (Track G, 2026-12-16). A follower must report such a block as its own state, not as a missing or failed thread. The status of such a refused read was not captured; Agent Harbor classifies a `permission_denied` or `failed_precondition` read, or a turn failed with Codex's `cyber_policy` error, as blocked by its safety wording until CENV-M0 records it.
+- **WebUI automation layer for remaining gaps** (the Electron automation host (`electron-app/src/main/browser-automation/`), `specs/Browser-Automation/Codex.md`, `ah browser` targeting `https://chatgpt.com/codex`):
+  - **Driving the onboarding thread** that runs setup and snapshots its container (not yet mapped).
   - **Configuring network allowlists, Tailscale, and Network Secrets / Personal Vault entries.**
-  - **Clicking "Create Pull Request"** directly from the cloud diff view (when not pulling via `codex cloud apply` + `gh pr create`), and inspecting full real-time container setup logs when a snapshot build fails.
+  - **Clicking "Create Pull Request"** directly from the cloud diff view , and inspecting full real-time container setup logs when a snapshot build fails.
 
 ---
 
@@ -108,4 +126,3 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
 - [Codex Cloud Web UI](https://chatgpt.com/codex)
 - [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) — local CLI integration notes
 - [specs/Browser-Automation/Codex.md](../Browser-Automation/Codex.md) — Agent Harbor browser automation spec
-- [crates/cloud-providers/src/codex.rs](../../crates/cloud-providers/src/codex.rs) — `CodexAdapter`
