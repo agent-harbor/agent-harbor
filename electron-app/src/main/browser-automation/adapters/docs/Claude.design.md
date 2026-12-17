@@ -952,7 +952,7 @@ test.skip('Claude MCP status (requires Pro/Max)', async () => {
 ## Claude-Specific Service Interface
 
 Each operation does what
-[Claude-Adapter.md § Claude-Specific Interface](../../../../../../crates/cloud-providers/docs/Claude-Adapter.md#claude-specific-interface)
+[Claude-Adapter.md § Claude-Specific Interface](./Claude-Adapter.md#claude-specific-interface)
 specifies for its Rust counterpart, and fails with the `ChatError` code of the
 same name: no operation resolves without having acted, and an empty list means
 the page shows none.

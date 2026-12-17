@@ -9,11 +9,10 @@
 # config. Credentials are NOT in the bundle — the secret material rides the
 # cross-executor vault sync.
 #
-# Sourced by the per-agent `<agent>-setup` bootstrap (via common-post-setup) on
-# hosted cloud-agent providers (Codex Cloud, Copilot, Jules, Goose, OpenHands).
-# Devcontainer / VM executors materialize the same bundle via the in-container
-# Rust hook (`install_remote_extras_bundle`); this shell path is the seam for
-# providers that run the setup scripts.
+# The shell seam for an executor whose setup phase runs a shell step (a hosted
+# cloud service's setup script, specs/Cloud-Environments.md). Devcontainer / VM
+# executors materialize the same bundle via the in-container Rust hook
+# (`install_remote_extras_bundle`).
 #
 # No-op when AH_EXTRAS_BUNDLE_BASE64 is unset (local launches materialize at the
 # start.rs seam instead). Fail-closed: a malformed/truncated bundle aborts.

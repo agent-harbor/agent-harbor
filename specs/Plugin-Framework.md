@@ -76,8 +76,10 @@ mechanism, one composition mechanism, and a short catalog of extension points.
   also route an item to other channels via Notification Routing, but that
   plumbing is not redefined here.
 - **Not** the environment-setup component installer (the `EXTRAS="nix,direnv"`
-  mechanism, now documented as [Cloud Setup Mixins](Cloud-Setup-Mixins.md)).
-  That is an unrelated build/provisioning subsystem that formerly held the
+  mechanism, later called Cloud Setup Mixins and since retired: a cloud
+  environment's tools come from a Reprobuild bundle,
+  [Cloud-Environments.md](Cloud-Environments.md) § What this replaces).
+  That was an unrelated build/provisioning subsystem that formerly held the
   "Extras" name; see [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
 ## Authoritative requirements
@@ -1242,7 +1244,6 @@ enforced at the boundary.
   hands the consumer a **registry handle** (`forges.detect(repo) → [provider…]`)
   — the same "registry of typed provider adapters with runtime detection"
   idiom the Rust core already uses in
-  [`cloud-providers`](../crates/cloud-providers) (`ProviderRegistry`) and
   [`ah-agents`](../crates/ah-agents) (`AgentExecutor`), lifted into the
   plugin layer.
 - **Brokering + credential ownership.** Cross-plugin calls route through the
@@ -2218,11 +2219,11 @@ The goal is thorough golden coverage **without ballooning the git repo**.
 (see [Packaging](#packaging-plugins-and-extensions)). The **Plugin Framework** (this
 spec) is the technical contract for the plugin part of an extension. The former
 "Extras Framework" document — the `EXTRAS="nix,direnv"` environment installer —
-has been renamed to [Cloud Setup Mixins](Cloud-Setup-Mixins.md) to free the name,
-and the stale [Notification Routing](Notification-Routing.md) reference to it as
-"the AH plugin loader" now points here. (The `EXTRAS` environment variable is
-retained in that subsystem for backward compatibility and is unrelated to the
-marketplace.)
+was renamed to Cloud Setup Mixins to free the name, and the stale
+[Notification Routing](Notification-Routing.md) reference to it as "the AH plugin
+loader" now points here. That installer and its `EXTRAS` environment variable are
+retired ([Cloud-Environments.md](Cloud-Environments.md) § What this replaces); neither
+was related to the marketplace.
 
 ## Open Questions
 
@@ -2260,7 +2261,7 @@ item is called out at the end.
    **OSS dashboard Input-Required inbox** as _actionable_ items alongside agent
    tasks.
 7. **Naming.** _Resolved:_ "Extensions" is the marketplace; the old installer doc is
-   now [Cloud Setup Mixins](Cloud-Setup-Mixins.md); this spec is the Plugin
+   became Cloud Setup Mixins, since retired; this spec is the Plugin
    Framework. See [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
 **Resolved in X3 (was the last open item — the `inbox-item` UX design).**

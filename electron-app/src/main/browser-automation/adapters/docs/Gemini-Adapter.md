@@ -428,5 +428,5 @@ M-Gemini-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [Gemini milestones](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
+- [Gemini milestones](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
 - [Gemini Deep Research](https://ai.google.dev/gemini-api/docs/deep-research) - Deep Research API docs

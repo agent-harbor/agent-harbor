@@ -488,7 +488,6 @@ pub const AGENT_RECOVERY_INVENTORY: &[AgentRecoveryInventoryEntry] = &[
     unproven!(CloudCodex),
     unproven!(CloudCopilot),
     unproven!(CloudCursor),
-    unproven!(CloudJules),
 ];
 
 /// Validate AgentSoftware variants, parser aliases, and explicit recovery

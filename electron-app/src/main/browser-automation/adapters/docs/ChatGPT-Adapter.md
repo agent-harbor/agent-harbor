@@ -832,5 +832,5 @@ M-ChatGPT-0 (Login Verification)
 ## References
 
 - [ChatInterface-Design.md](./ChatInterface-Design.md) - Shared trait design
-- [ChatGPT milestones](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
+- [ChatGPT milestones](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) (LEGACY-M10)
 - [OpenAI Platform](https://platform.openai.com/docs) - API documentation (for reference)

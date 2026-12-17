@@ -1631,9 +1631,6 @@ jobs:
           cd electron-app
           npx playwright install chromium --with-deps
 
-      - name: Run cloud automation mock tests
-        run: just test-cloud-automation-mock
-
       - name: Run Playwright mock-site test
         run: just test-cloud-automation-playwright-mock
 

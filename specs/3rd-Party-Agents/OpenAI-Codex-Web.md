@@ -112,7 +112,7 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
 - **Thread API for task execution:** the CLI's cloud threads run over the ThreadService above, so a launch is `codex exec --cloud --env <ENV_ID>` or, without the CLI, the same RPCs with the ChatGPT login (as `ah-claude-cloud` does for Claude Code). A thread's activation reports the branch, origin and commit it works on (`GitInfo`); how its changes reach GitHub since `apply` was removed is to be measured (CENV-M0).
 - **Environment writes over HTTPS:** create, edit and publish run against `codex-cloud-backend.chatgpt.com` with the Codex CLI login, without the page ([Browser-Automation/Codex.md](../Browser-Automation/Codex.md) § Environment operations; `ah cloud codex env`).
 - **Safety filter on readback:** a thread whose text discussed memory faults (`SIGSEGV`, `ASan`) was blocked by Codex's safety filter, and the CLI could not read back the completed thread or its diff (Track G, 2026-12-16). A follower must report such a block as its own state, not as a missing or failed thread.
-- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/codex.rs` (`CodexAdapter`), `specs/Browser-Automation/Codex.md`, `ah browser` targeting `https://chatgpt.com/codex`):
+- **WebUI automation layer for remaining gaps** (the Electron automation host (`electron-app/src/main/browser-automation/`), `specs/Browser-Automation/Codex.md`, `ah browser` targeting `https://chatgpt.com/codex`):
   - **Driving the onboarding thread** that runs setup and snapshots its container (not yet mapped).
   - **Configuring network allowlists, Tailscale, and Network Secrets / Personal Vault entries.**
   - **Clicking "Create Pull Request"** directly from the cloud diff view , and inspecting full real-time container setup logs when a snapshot build fails.
@@ -125,4 +125,3 @@ Codex Cloud organizes setup around **published Cloud Environments** rather than 
 - [Codex Cloud Web UI](https://chatgpt.com/codex)
 - [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) — local CLI integration notes
 - [specs/Browser-Automation/Codex.md](../Browser-Automation/Codex.md) — Agent Harbor browser automation spec
-- [crates/cloud-providers/src/codex.rs](../../crates/cloud-providers/src/codex.rs) — `CodexAdapter`

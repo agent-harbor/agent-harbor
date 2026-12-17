@@ -182,10 +182,9 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
         AgentSoftware::MinimaxCode => Box::new(ah_agents::minimax_code()),
-        AgentSoftware::CloudCodex
-        | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => return None,
+        AgentSoftware::CloudCodex | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor => {
+            return None;
+        }
         AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
         AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
         AgentSoftware::Goose => Box::new(ah_agents::goose()),
@@ -9237,10 +9236,7 @@ impl AgentStartArgs {
         // dispatch (mirrors the `ah task` policy and the local `run()` guard).
         if matches!(
             self.agent,
-            AgentSoftware::CloudCodex
-                | AgentSoftware::CloudCopilot
-                | AgentSoftware::CloudCursor
-                | AgentSoftware::CloudJules
+            AgentSoftware::CloudCodex | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor
         ) {
             anyhow::bail!(
                 "Cloud agent {} cannot be dispatched via --api-base-url; use `ah task --agent {}` \
@@ -16208,7 +16204,6 @@ impl AgentStartArgs {
                         | AgentSoftware::CloudCodex
                         | AgentSoftware::CloudCopilot
                         | AgentSoftware::CloudCursor
-                        | AgentSoftware::CloudJules
                 )
         })
     }
@@ -16823,7 +16818,6 @@ impl AgentStartArgs {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 

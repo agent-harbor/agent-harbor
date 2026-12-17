@@ -617,18 +617,6 @@ manualTest();
 - **Browser State**: Can get into bad state
   - Solution: Call cleanup() and recreate adapter
 
-## Comparison with Jules Adapter
-
-| Feature            | Cursor Cloud              | Jules Cloud         |
-| ------------------ | ------------------------- | ------------------- |
-| **Method**         | Browser automation        | CLI commands        |
-| **Reliability**    | Moderate (UI dependent)   | High (stable CLI)   |
-| **Speed**          | Slower (browser overhead) | Faster (direct CLI) |
-| **Maintenance**    | Requires selector updates | Minimal maintenance |
-| **Authentication** | Manual + persistent       | CLI auth flow       |
-| **Setup**          | Browser + manual login    | CLI installation    |
-| **Parallel Tasks** | Not supported             | Supported           |
-
 ## Contributing
 
 ### Updating Selectors

@@ -3,7 +3,6 @@
 
 [workspace]
 members = [
-  "bins/cloud-worker",
   "crates/agent-browser-profiles",
   "crates/agent-browser-profiles-utils",
   # AgentHarborFS crates
@@ -475,8 +474,6 @@ members = [
   # Testing tools
   "crates/cargo-test-catalog",
   "crates/ci-skip-tracker",
-  "crates/cloud-automation-core",
-  "crates/cloud-providers",
   "crates/config-core",
   "crates/exec-image-compat",
   # LLM API proxy
@@ -865,8 +862,6 @@ ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
 cipher = "0.4"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4"
-cloud-automation-core = { path = "./crates/cloud-automation-core" }
-cloud-providers = { path = "./crates/cloud-providers" }
 config-core = { path = "./crates/config-core" }
 container-enforcement = { path = "./tests/container-enforcement" }
 

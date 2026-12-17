@@ -52,7 +52,7 @@ type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcError
 // Provider URLs (mirrored from automation-rpc.ts for testing)
 // ============================================================================
 
-type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor' | 'jules';
+type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor';
 
 const PROVIDER_URLS: Record<ProviderType, string> = {
   chatgpt: 'https://chatgpt.com',
@@ -61,7 +61,6 @@ const PROVIDER_URLS: Record<ProviderType, string> = {
   grok: 'https://x.com/i/grok',
   copilot: 'https://copilot.microsoft.com',
   cursor: 'https://cursor.com',
-  jules: 'https://jules.ai',
 };
 
 // ============================================================================
@@ -5389,7 +5388,7 @@ test.describe('modern browser automation path', () => {
         expect(response.error).toMatchObject({
           code: JsonRpcErrorCode.InvalidParams,
           message:
-            'Invalid provider: __proto__. Valid providers: chatgpt, claude, gemini, grok, copilot, cursor, jules',
+            'Invalid provider: __proto__. Valid providers: chatgpt, claude, gemini, grok, copilot, cursor',
         });
       } finally {
         await shutdownServer(server);
@@ -5954,7 +5953,6 @@ test.describe('Provider configuration', () => {
       'grok',
       'copilot',
       'cursor',
-      'jules',
     ];
 
     for (const provider of expectedProviders) {
@@ -5971,7 +5969,6 @@ test.describe('Provider configuration', () => {
     expect(PROVIDER_URLS.grok).toBe('https://x.com/i/grok');
     expect(PROVIDER_URLS.copilot).toBe('https://copilot.microsoft.com');
     expect(PROVIDER_URLS.cursor).toBe('https://cursor.com');
-    expect(PROVIDER_URLS.jules).toBe('https://jules.ai');
   });
 });
 
@@ -6456,7 +6453,7 @@ test.describe('Parameter validation patterns', () => {
       }
 
       // Validate provider is a known type
-      const validProviders = ['chatgpt', 'claude', 'gemini', 'grok', 'copilot', 'cursor', 'jules'];
+      const validProviders = ['chatgpt', 'claude', 'gemini', 'grok', 'copilot', 'cursor'];
       if (!validProviders.includes(obj.provider)) {
         return null;
       }
@@ -6749,7 +6746,7 @@ test.describe('SubmitResearchBriefRequest parameter validation', () => {
   });
 
   test('should reject unsupported providers for research brief', () => {
-    // copilot, cursor, and jules don't have adapters implemented
+    // copilot and cursor don't have adapters implemented
     expect(
       validateSubmitResearchBriefRequest({
         provider: 'copilot',

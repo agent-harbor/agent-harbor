@@ -99,7 +99,7 @@ Cursor has the **strongest version-controlled environment configuration** among 
 
 - **API + CLI primary path:**
   - Unlike early 2026 (when Cursor Cloud was browser-only), Agent Harbor can now use the **Cloud Agents API (`api.cursor.com/v0/agents`)**, **Environments API**, and CLI `--cloud` / `&` flags for most launch, follow-up, status polling, and environment CRUD workflows.
-- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/cursor.rs` (`CursorClaudeAdapter`), `specs/Browser-Automation/`, `ah browser` targeting `https://cursor.com/agents` and `https://cursor.com/dashboard/cloud-agents`):
+- **WebUI automation layer for remaining gaps** (the Electron automation host (`electron-app/src/main/browser-automation/`), `specs/Browser-Automation/`, `ah browser` targeting `https://cursor.com/agents` and `https://cursor.com/dashboard/cloud-agents`):
   - **Initial Cursor API key generation** (`cursor.com/settings`) and **GitHub/GitLab App OAuth authorization**.
   - **Billing / hard spend-limit configuration** (required before Cloud Agents can run).
   - **Forcing fresh environment rebuilds / clearing stale snapshots** when `.cursor/environment.json` or Dockerfile changes are shadowed by cached dashboard snapshots.
@@ -113,4 +113,3 @@ Cursor has the **strongest version-controlled environment configuration** among 
 - [Cursor Cloud Agents Web UI](https://cursor.com/agents)
 - [Cursor-CLI.md](Cursor-CLI.md) — local CLI integration notes
 - [Grok-Build.md](Grok-Build.md) — local Grok Build CLI; cloud agents share the VM measured above
-- [crates/cloud-providers/src/cursor.rs](../../crates/cloud-providers/src/cursor.rs) — `CursorClaudeAdapter`

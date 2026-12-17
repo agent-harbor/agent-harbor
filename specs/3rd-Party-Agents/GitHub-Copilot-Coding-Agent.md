@@ -102,9 +102,9 @@ GitHub offers the most CI-native, version-controlled adaptation pipeline:
 
 ## Agent Harbor Integration & WebUI Gap-Closing
 
-- **GitHub API / `gh` CLI primary path** (`crates/cloud-providers/src/copilot.rs`, `CopilotAdapter`):
+- **GitHub API / `gh` CLI primary path**:
   - Full task lifecycle works cleanly without browser automation: create/assign issues to `@copilot`, poll issue comments and Actions workflow runs, manage `COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` and secrets via `gh` / GitHub API, and manage `.github/workflows/copilot-setup-steps.yml` directly in git.
-- **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `specs/Browser-Automation/`, `ah browser` targeting `https://github.com`):
+- **WebUI automation layer for remaining gaps** (the Electron automation host (`electron-app/src/main/browser-automation/`), `specs/Browser-Automation/`, `ah browser` targeting `https://github.com`):
   - Configuring **Repository Copilot Settings** that lack stable REST endpoints (editing repo-level **MCP server JSON**, toggling the **Internet access / firewall** controls, or flipping **Org-level default runner / Copilot cloud agent enablement** policies).
   - Driving interactive GitHub Copilot web chat task delegation when issue creation is not desired.
 
@@ -116,4 +116,3 @@ GitHub offers the most CI-native, version-controlled adaptation pipeline:
 - [Customizing the development environment (`copilot-setup-steps.yml`)](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/customize-the-agent-environment)
 - [GitHub-hosted runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 - [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md) — local CLI integration notes
-- [crates/cloud-providers/src/copilot.rs](../../crates/cloud-providers/src/copilot.rs) — `CopilotAdapter`

@@ -121,7 +121,7 @@ Each new remote conversation starts in a fresh Linux environment (`/home/antigra
 ### Closing CLI Gaps via Agent Harbor WebUI Automation
 
 - **What CLI covers today:** Interactive session launch (`--remote-agent -i`), project creation/editing (`/projects`), credentials (`/credentials`), cloud plugins (`/plugin`), permissions (`/permissions`), remote bash (`!`), and conversation resume (`--conversation`). Because `--print` is unsupported, CLI orchestration requires PTY/tmux driving.
-- **Gaps best closed via Agent Harbor's browser-automation modules** (`crates/cloud-automation-core`, `crates/cloud-providers`, `specs/Browser-Automation/`, `ah browser` targeting `https://antigravity.google.com`):
+- **Gaps best closed via Agent Harbor's browser-automation modules** (the Electron automation host (`electron-app/src/main/browser-automation/`), `specs/Browser-Automation/`, `ah browser` targeting `https://antigravity.google.com`):
   - **GitHub OAuth / Marketplace OAuth plugin linking** (browser OAuth flow)
   - **Scheduled cloud automations** management and authorization
   - **Git Review Changes UI** (inspecting/staging/pushing diffs without pulling locally) and **live app / browser previews**

@@ -2799,11 +2799,6 @@ test-windows-sandbox-integration:
 test-windows-sandbox-stress:
     "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
 
-# Cloud automation mock pipeline (headless, provider streaming)
-test-cloud-automation-mock:
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-automation-core -- driver_mock_provider_streams_events --nocapture
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode --nocapture
-
 test-cloud-automation-playwright-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     cd electron-app && node ../tests/tools/mock-cloud-agent-service/dist/playwright-mock.js
@@ -3343,14 +3338,6 @@ build-sbx-helper-release:
 
 legacy-test:
     export RUBYLIB=legacy/ruby/lib && ruby -Ilegacy/ruby/test legacy/ruby/test/run_tests_shell.rb
-
-# Run codex-setup integration tests (Docker-based)
-legacy-test-codex-setup-integration:
-    ./setup-tests/test-runner.sh
-
-# Run the Claude Code cloud setup tests (claude-code-setup + SessionStart hook; no Docker)
-legacy-test-claude-code-setup:
-    ./setup-tests/claude-code-setup-test.sh
 
 # Run only snapshot-related tests (ZFS, Btrfs, and Git providers)
 legacy-test-snapshot:
@@ -7376,7 +7363,6 @@ specs/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Glossary.md
 specs/Long-Horizon-Loop-Driver.milestones.org
 specs/ACP.md
-specs/Cloud-Setup-Mixins.md
 specs/Local-Mode.md
 """, "\n", ",")
 

@@ -509,7 +509,7 @@ pub struct ChatSummary {
 /// Before every operation the session checks that the page still shows its
 /// conversation (the page URL resolves to `id` on `service_id`, and the
 /// signed-in account is `account`, the account identifier `verifyLogin`
-/// reports; see [Agent-Browser-Profiles.md § Login Acquisition Workflow, "The expected account"](../../../specs/Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)),
+/// reports; see [Agent-Browser-Profiles.md § Login Acquisition Workflow, "The expected account"](../../../../../../specs/Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)),
 /// and fails with `ChatError::ConversationMismatch` otherwise; it
 /// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
 /// submission is acknowledged; the session then adopts the conversation ID the
@@ -1229,50 +1229,15 @@ streaming contract suite.
 
 ## File Organization
 
-```
-crates/cloud-providers/
-├── src/
-│   ├── lib.rs
-│   ├── chat/
-│   │   ├── mod.rs              # Re-exports
-│   │   ├── traits.rs           # ChatInterface, ChatHistoryProvider, ChatCapabilities
-│   │   ├── types.rs            # ChatMessage, ChatStreamEvent, etc.
-│   │   ├── selector.rs         # Selector type with fallbacks
-│   │   ├── error.rs            # ChatError
-│   │   ├── stream.rs           # Stream utilities
-│   │   ├── chatgpt/
-│   │   │   ├── mod.rs
-│   │   │   ├── adapter.rs      # ChatGptAdapter
-│   │   │   ├── selectors.rs    # ChatGPT-specific selectors
-│   │   │   └── service.rs      # ChatGptService impl
-│   │   ├── claude/
-│   │   │   ├── mod.rs
-│   │   │   ├── adapter.rs      # ClaudeAdapter
-│   │   │   ├── selectors.rs    # Claude-specific selectors
-│   │   │   └── service.rs      # ClaudeService impl
-│   │   ├── gemini/
-│   │   │   └── ...
-│   │   └── grok/
-│   │       └── ...
-│   └── coding_agents/          # Existing CloudProviderAdapter implementations
-│       ├── codex.rs
-│       ├── copilot.rs
-│       └── ...
-├── docs/
-│   ├── ChatInterface-Design.md  # This document
-│   ├── ChatGPT-Adapter.md       # ChatGPT implementation spec
-│   ├── Claude-Adapter.md        # Claude implementation spec
-│   ├── Gemini-Adapter.md        # Gemini implementation spec
-│   └── Grok-Adapter.md          # Grok implementation spec
-└── tests/
-    ├── chat_interface_tests.rs
-    ├── mock_chat_service.rs
-    └── ...
-```
+The adapters live in the Electron automation host, one directory per service under
+[`electron-app/src/main/browser-automation/adapters/`](..), with the shared types,
+selectors and errors beside them. The Rust crate that first held this design
+(`crates/cloud-providers`) was removed with the legacy cloud paths
+([Cloud-Environments.md § What this replaces](../../../../../../specs/Cloud-Environments.md#what-this-replaces)).
 
 ## References
 
-- [Cloud Sessions](../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) LEGACY-M10 tracks current chat adapter work.
-- [Adapter inventory](../../../docs/archive/milestone-status/adapters.md) links to the historical designs and verification evidence.
-- [Cloud Automation archive](../../../docs/archive/milestone-status/Cloud-Automation.md)
-- [Claude Code for Web archive](../../../docs/archive/milestone-status/Cloud-Providers/Claude-Code-Web.md)
+- [Cloud Sessions](../../../../../../milestones/2026-11-19-Cloud-Sessions.milestones.org) LEGACY-M10 tracks current chat adapter work.
+- [Adapter inventory](../../../../../../docs/archive/milestone-status/adapters.md) links to the historical designs and verification evidence.
+- [Cloud Automation archive](../../../../../../docs/archive/milestone-status/Cloud-Automation.md)
+- [Claude Code for Web archive](../../../../../../docs/archive/milestone-status/Cloud-Providers/Claude-Code-Web.md)

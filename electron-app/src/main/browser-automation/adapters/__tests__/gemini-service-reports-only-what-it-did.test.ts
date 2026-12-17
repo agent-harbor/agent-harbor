@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * GeminiService operations report only what they observed or did
- * (crates/cloud-providers/docs/Gemini-Adapter.md § Gemini-Specific Interface,
+ * (electron-app/src/main/browser-automation/adapters/docs/Gemini-Adapter.md § Gemini-Specific Interface,
  * ChatInterface-Design.md § Error Handling): an operation whose element the page
  * does not show fails instead of resolving empty or as done.
  *

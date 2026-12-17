@@ -561,8 +561,7 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => LimitProvider::Unknown,
+        | AgentSoftware::CloudCursor => LimitProvider::Unknown,
     }
 }
 
@@ -935,7 +934,7 @@ mod tests {
         }
         assert_eq!(limit_provider_for(A::Amp, None), LimitProvider::Unknown);
         assert_eq!(
-            limit_provider_for(A::CloudJules, None),
+            limit_provider_for(A::CloudCursor, None),
             LimitProvider::Unknown
         );
     }
