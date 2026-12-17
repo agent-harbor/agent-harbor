@@ -1,0 +1,65 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: The pre-commit clippy hook lints 50 packages for a 4-file change to the snapshots daemon, so the change cannot be committed on a loaded host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: agent-harbor @ bb01e07b94
+  :area: scripts/hooks/clippy-scope.py (pre-commit clippy hook scope)
+  :END:
+
+* Observed
+  A security fix (SEC-720) changes four files in one crate and one spec:
+  =crates/ah-fs-snapshots-daemon/src/server.rs=, =src/supervisor_process.rs=,
+  =tests/elevation_authority.rs=, =tests/run_elevated.rs= and
+  =specs/Sandboxing/Privileged-Daemon.md=. Its own checks take minutes:
+  =cargo clippy -p ah-fs-snapshots-daemon -p ah-fs-snapshots --all-targets -- -D warnings=
+  is clean, and the crate's tests pass.
+
+  The pre-commit clippy hook selects the daemon and every workspace package
+  that depends on it: 50 of the workspace's 320 members, including
+  =ah-cli=, =ah-rest-server=, =ah-server=, =ah-agents=, =ah-tui= and a long
+  tail of test and e2e crates:
+
+  acp-client-runs-scenario agent-activity-integration agent-matrix-
+  stuck-commands agentharborfs agentharborfs-concurrency-stress-tests
+  agentharborfs-daemon agentharborfs-daemon-backstore-integration
+  agentharborfs-e2e-tests agentharborfs-fuse-host ah-account-limits-hub
+  ah-agents ah-analytics ah-background ah-cli ah-command-trace-e2e-tests
+  ah-egress-broker ah-fs-snapshots ah-fs-snapshots-daemon ah-git-
+  materializer ah-m0-hosted-cell-check ah-m16-redteam-check
+  ah-m8-faults-check ah-mcp-connector ah-rest-server ah-sandbox ah-
+  server ah-session-subset ah-snapshot-service ah-starting-point ah-
+  sudo-broker ah-tui ah-workspace-delta anti-halting-v1-acceptance ask-
+  expert-integration fleet-e2e fs-snapshots-test-harness ide-e2e-emacs
+  ide-e2e-harness ide-e2e-vim launcher-commands-e2e llm-api-proxy loop-
+  driver-poc loop-modes-e2e mock-tui-dashboard review-conformance
+  review-harness sandbox-core sandbox-integration task-executor-
+  integration unified-e2e
+
+  On a shared 32-core build host at load 130-240 (shared CPU, nice 10,
+  =CARGO_BUILD_JOBS=4=), clippy over this set did not finish in three
+  attempts, with every other hook passed each time:
+  - 2026-12-15 19:21: 85 min commit timeout, cold target;
+  - 2026-12-16 00:00: 85 min, warm target, fresh base (in-tree crates re-linted);
+  - 2026-12-16 11:57: 115 min, warm target, fresh base.
+  =ah_cli= and =ah_rest_server= alone took over 30 min each in clippy mode.
+  Each fresh =agents= base invalidates the in-tree crates again, so warming
+  the target helps only while the base stays the same.
+
+* Expected
+  A small change to a leaf-ish crate can be committed within a normal turn on
+  the fleet's build hosts, while the reverse-dependency lint stays where it
+  catches breakage (the pre-push workspace lint, or the landing queue's gate,
+  already lints the whole merged tree).
+
+* Possible directions (for the hook's owner)
+  - Lint only the changed packages at pre-commit and leave the reverse
+    dependencies to pre-push and the landing gate, which lint the workspace.
+  - Or bound the reverse-dependency set (for example direct dependents only,
+    or skip test/e2e-only crates at pre-commit).
+  - Or let the selection fall back to the changed package when the set is
+    large, with a note that the push gate covers the rest.
