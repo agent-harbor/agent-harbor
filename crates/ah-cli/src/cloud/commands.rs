@@ -159,6 +159,14 @@ pub enum CloudCommands {
         #[command(subcommand)]
         command: super::env::EnvCommands,
     },
+    /// Whether an environment's bundle selection (or a selector) fits each
+    /// service's plan tier: the verdict and the measured and tier figures
+    ///
+    /// Reads Track B's fit baseline (`--baseline`, `$AH_CLOUD_FIT_BASELINE`,
+    /// or reprobuild-pm's `Measurements/` beside the workspace). With
+    /// `--service`, that service only; with `--tier`, that tier's service.
+    /// `specs/Cloud-Environments.md` § Fit (CENV-AREQ5).
+    Fit(super::fit::FitArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -331,11 +339,16 @@ impl CloudCommandFailed {
     /// 15 `reset_not_claimed` and 16 `reset_claim_unknown` (`ah cloud resets`,
     /// CLD-M11), 17 `approval_pending` (`send` to a session waiting on an
     /// approval), 14 `aws_incomplete` and 1 `aws_doctor_failed` (`ah cloud aws`,
-    /// `specs/CLI/cloud-aws.md`), and 5
+    /// `specs/CLI/cloud-aws.md`), 18 `unsupported`, 19 `unfit` (a selection
+    /// the fit gate refuses, CENV-AREQ5), 2 `invalid_baseline`, and 5
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
-            "usage" | "invalid_session_id" | "invalid_base_url" | "invalid_declaration" => 2,
+            "usage"
+            | "invalid_session_id"
+            | "invalid_base_url"
+            | "invalid_declaration"
+            | super::fit::INVALID_BASELINE => 2,
             "login_missing" | "login_expired" => 3,
             "not_found" => 4,
             "device_bound_session" => 6,
@@ -352,6 +365,7 @@ impl CloudCommandFailed {
             "aws_doctor_failed" => 1,
             "approval_pending" => 17,
             UNSUPPORTED => 18,
+            super::fit::UNFIT => 19,
             _ => 5,
         }
     }
@@ -489,6 +503,7 @@ fn command_name(command: &CloudCommands) -> &'static str {
         CloudCommands::Aws { .. } => "aws",
         CloudCommands::Codex { .. } => "codex",
         CloudCommands::Env { .. } => "env",
+        CloudCommands::Fit(_) => "fit",
     }
 }
 
@@ -505,7 +520,7 @@ fn refuse_service(
     let name = command_name(command);
     match command {
         // The registry is service-neutral, and env renders every service.
-        CloudCommands::Env { .. } => None,
+        CloudCommands::Env { .. } | CloudCommands::Fit(_) => None,
         CloudCommands::List(args) if args.registry => None,
         // Not a cloud coding service: the flag has no meaning there.
         CloudCommands::Aws { .. } => Some(CloudCommandFailed::new(
@@ -618,6 +633,7 @@ pub async fn handle_cloud_command_on(
         CloudCommands::Aws { command } => super::aws::run(command, json).await,
         CloudCommands::Codex { command } => super::codex::run(&ctx, command).await,
         CloudCommands::Env { command } => super::env::run(command, service, json).await,
+        CloudCommands::Fit(args) => super::fit::run(&args, service, json),
     }
 }
 
@@ -1565,6 +1581,8 @@ mod tests {
         assert_eq!(status("aws_incomplete"), 14);
         assert_eq!(status("aws_doctor_failed"), 1);
         assert_eq!(status("aws"), 5);
+        assert_eq!(status("unfit"), 19);
+        assert_eq!(status("invalid_baseline"), 2);
     }
 
     #[test]

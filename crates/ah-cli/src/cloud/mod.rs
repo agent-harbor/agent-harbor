@@ -33,6 +33,7 @@ pub mod commands;
 pub mod copilot;
 pub mod cursor;
 pub mod env;
+pub mod fit;
 pub mod land;
 pub mod launch;
 pub mod policy;

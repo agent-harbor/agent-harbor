@@ -35,7 +35,7 @@
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
    | CENV-M7 Codex | nixos-ci-bare-002:cenv-m7-codex@agy-cloud-mgr | ~/campaigns/cenv-m7-codex | M3, M4, CODEX-M1 |
    | CENV-M8 Antigravity | nixos-ci-bare-002:cenv-m8-antigravity@agy-cloud-mgr | ~/campaigns/cenv-m8-antigravity | M3, M4, RLP-AREQ9 (Track D) |
-   | CENV-M9 fit gating | unassigned | | M3, Track B baseline |
+   | CENV-M9 fit gating | home-pc:cenv-m9-fit-gating@agy-cloud-mgr | ~/campaigns/cenv-m9-fit-gating | M3, Track B baseline |
    | CENV-M10 retire the legacy cloud paths | unassigned | | M4 |
 
 * Milestones
@@ -286,17 +286,27 @@
 
 ** CENV-M9: Fit gating
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M3
    :END:
 
 *** Deliverables
-    - [ ] =ah cloud fit= and the refusal in =ah cloud env apply= (CENV-AREQ5), reading Track B's baseline.
+    - [X] =ah cloud fit= and the refusal in =ah cloud env apply= (CENV-AREQ5), reading Track B's baseline (2026-12-17: =ah_cloud_sessions::fit= ports the cloud-fit monitor's rule and tiers; =ah cloud env apply= refuses with code =unfit= (exit 19), =--allow-unfit= overrides; =ah cloud fit= and =env status= report the verdict).
 
 *** Verification
     - test_name: fit_refuses_an_oversized_selection
+      file: crates/ah-cli/tests/cloud_env.rs
       description: with a baseline fixture, applying a selection larger than a service tier's disk is refused naming disk and both figures; a fitting one is applied; an unmeasured one is applied with a warning.
-      status: pending
+      status: passing 2026-12-17 (ah-cli cloud_env 11/11; the crate-level test of the same name in crates/ah-cloud-sessions/tests/fit.rs, ah-cloud-sessions 40/40)
+      vacuity_guard: asserts the refused row's code, both byte figures in the message, the does-not-fit verdict and the measured disk need; that no bindings file was written; and that a fitting selection yields would-apply with verdict fits
+      negative_control: the fitting selection (small-svc) and the same oversized one on codex-pro are applied with exit 0 and no fit warning; without --dry-run the fitting one reaches the service write path (unsupported, CENV-M7), never unfit
+      falsifying_mutation: making the disk lower bound no longer trip does-not-fit (disk_cap * 4.0 in fit_for) turned 7 of 40 ah-cloud-sessions tests red, fit_refuses_an_oversized_selection and both fit.mjs parity tests among them
+    - test_name: fit_verdicts_equal_the_panel_on_the_gate_fixture
+      file: crates/ah-cloud-sessions/tests/fit.rs
+      description: for every repository of the gate fixture and of the panel's baseline fixture, and every tier, the Rust verdict and needs equal what the cloud-fit monitor's fit.mjs computes (CFM-M7).
+      status: passing 2026-12-17
+      vacuity_guard: asserts the expected rows number repositories times tiers (30 and 24), so a repository dropped by the mapping fails
+      falsifying_mutation: the disk_cap * 4.0 mutation above turned both parity tests red
 
 ** CENV-M10: Retire the legacy cloud paths
    :PROPERTIES:
