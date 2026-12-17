@@ -265,7 +265,7 @@ fn describe(destination: &ah_cloud_sessions::Destination) -> String {
 }
 
 /// The device's binding store (`<state dir>/cloud-env-bindings.json`).
-fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
+pub(super) fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
     let dir = ah_local_db::Database::default_base_dir().map_err(|e| {
         CloudCommandFailed::new(
             "registry",
@@ -326,7 +326,7 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// needs its login; the others are later milestones.
+/// and Codex's need their logins; the others are later milestones.
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -340,6 +340,7 @@ fn cloud_service(
             .map_err(|e| CloudCommandFailed::new(e.code(), e.to_string(), json))?;
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
+        ServiceId::Codex => Ok(Box::new(super::codex::codex_service(None, json)?)),
         other => Ok(Box::new(PlannedService(other))),
     }
 }
@@ -363,6 +364,12 @@ async fn apply(
     let mut first_failure: Option<CloudCommandFailed> = None;
     for id in services {
         let rendered = render_environment(&declaration, &root, &env.name, id, json)?;
+        // What the service will not do with the rendering, said before it is
+        // applied (Codex: the install script never runs, CENV-M7).
+        for caveat in ah_codex_cloud::apply_caveats(&rendered) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "note: {caveat}");
+        }
         for account in accounts_of(env, id, args.account.as_deref()) {
             let acct = Account(account.clone());
             let current = store

@@ -33,7 +33,7 @@
    | CENV-M5 Cursor | unassigned | | M3, M4 |
    | CENV-M6 Copilot | unassigned | | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
-   | CENV-M7 Codex | unassigned | | M3, M4, CODEX-M1 |
+   | CENV-M7 Codex | nixos-ci-bare-002:cenv-m7-codex@agy-cloud-mgr | ~/campaigns/cenv-m7-codex | M3, M4, CODEX-M1 |
    | CENV-M8 Antigravity | unassigned | | M3, M4, RLP-AREQ9 (Track D) |
    | CENV-M9 fit gating | unassigned | | M3, Track B baseline |
    | CENV-M10 retire the legacy cloud paths | unassigned | | M4 |
@@ -224,12 +224,17 @@
    Environment writes are CODEX-M1's; this adds launch, follow and land.
 
 *** Deliverables
-    - [ ] Launch through =codex exec --cloud --env=, follow through the ThreadService, land the thread's changes.
+    - [X] Launch through =codex exec --cloud --env=, follow through the ThreadService, land the thread's changes.
+      2026-12-17: =ah_codex_cloud::CodexService= (=crates/ah-codex-cloud=: =service=, =exec=, =threads=, =patch=, =repos=; Cloud-Environments.md § The `CloudService` trait and the registry). Apply writes the rendered configuration through CODEX-M1's client (create and publish, adopt by name, update, recreate when deleted; slugs resolved through =gh=) and says on every apply and launch that Codex runs no API-published install script and its agent user cannot create =/nix=, so a task starts without the bundle until CENV-M0 settles a route. Launch and send run =codex exec --cloud --json= detached and answer at =turn.started=; follow reads =ReadThread=/=ListTurns= over native gRPC (tonic, envelopes from openai/codex =codex-rs/cloud-client= at =f7105da=); a safety-blocked thread is =unknown= with =safety-blocked:=; the result is the thread's completed file changes as a =git am=-able bundle. CLI: =ah cloud env apply --service codex=, =ah cloud codex launch <env>=, =ah cloud status|send|land --service codex <thread>= (registry service =codex=; the shared land recorder now records the session's service).
 
 *** Verification
     - test_name: codex_launch_follow_land_canary
-      description: as for Cursor, through codex exec --cloud --env and the branch or patch the thread produces (how a cloud thread's changes reach GitHub is a CENV-M0 probe).
-      status: pending
+      file: crates/ah-codex-cloud/tests/cloud_service.rs (codex_launch_follow_land_canary and 13 more); crates/ah-cli/tests/cloud_codex.rs (codex_cli_applies_launches_follows_and_lands, codex_session_commands_refuse_before_reading_a_login)
+      description: mock-backed by default: against the CODEX-M1 environment-config fixture, a real gRPC fixture ThreadService and a fixture Codex CLI, an environment is applied, a task launched through codex exec --cloud --env, followed to a terminal state and its patch landed with git am --3way and pushed to a bare canary remote; through the ah binary the same route ends in `ah cloud land --service codex` with the landing recorded in the registry. The live run needs a host holding the Codex login and a canary repository the account's Codex connector reaches (CENV-M0).
+      status: passing
+      vacuity_guard: the canary asserts the followed states are exactly [running, finished], the pushed parser.c content, the added and deleted files, the commit subject, and that the one CLI call carried the binding's environment id; the CLI test asserts the registry record's service, account, batch, state and land entry after each step.
+      negative_control: an unbound environment never runs the CLI; landing a running thread is refused (exit 10); a plain permission refusal is an api_error, not a safety block; a Cursor rendering carries no Codex caveat. 2026-12-17 counts: ah-codex-cloud 56 passed (33 new), 1 skipped (the gated live test); ah-cli cloud_codex 2, cloud_env and cloud_land 10, all passed.
+      falsifying_mutation: accepting thread.started alone as admission in exec::decide failed a_thread_without_an_admitted_turn_is_not_a_launch, failures_before_admission_are_named_and_safety_is_its_own_code and launch_errors_name_the_case_and_the_thread; emptying the safety wording of threads::is_safety_block failed five tests, a_safety_blocked_thread_is_shown_as_such_not_as_missing_or_failed among them (runs 2026-12-17).
 
 ** CENV-M8: Antigravity remote agents
    :PROPERTIES:

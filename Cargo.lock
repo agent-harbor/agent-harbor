@@ -1946,15 +1946,22 @@ version = "0.6.29"
 name = "ah-codex-cloud"
 version = "0.6.29"
 dependencies = [
+ "ah-cloud-sessions",
+ "ah-process-output",
+ "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
  "dirs 5.0.1",
+ "prost",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
  "url",
 ]
 
