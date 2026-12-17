@@ -142,7 +142,7 @@
     - spec: specs/Design-System/UI-Kit.md
       sections: Tones
       summary: The tint of a badge or tinted callout is the kit constant --ah-tint, 9 %, instead of the WebUI chip's 14 %, because at 14 % some status words fall below 4.5:1 on their tint over the popup and elevated surfaces of five themes.
-      commits: pending
+      commits: 44b0c92694
       approval: pending
 
 *** Implementation Details
