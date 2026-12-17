@@ -2857,6 +2857,12 @@ impl Server {
                 "/sessions/:id/prompt",
                 post(crate::manager_consent::guarded::prompt_session),
             )
+            // An operator's tool appends a pointer to the session's channel,
+            // without a turn (ANC-AREQ8).
+            .route(
+                "/sessions/:id/notifications",
+                post(handlers::session_notifications::notify_session),
+            )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
                 get(handlers::sessions::get_session_delivery),

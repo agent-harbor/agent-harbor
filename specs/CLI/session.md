@@ -189,6 +189,57 @@ session already has records nothing. An unknown level is refused before any
 request is sent. A fork or a child session took its parent's level when it was
 created and is not affected by later changes to the parent.
 
+### ah session notify
+
+```text
+ah session notify <SESSION_ID> --kind <KIND> --summary <TEXT> [OPTIONS]
+
+DESCRIPTION: Append one notification to a session's channel, without a turn
+
+OPTIONS:
+  --kind <KIND>               fleet_ask.answered, fleet_ask.commented or fleet_ask.triage
+  --summary <TEXT>            One line saying what happened (at most 500 characters)
+  --follow-up <CMD>           The command that turns the event into detail
+  --payload <JSON>            A JSON value (at most 4096 bytes); checked, not streamed
+  --source <NAME>             The tool sending it (the event's source is operator_tool:<NAME>)
+  --idempotency-key <KEY>     A retry with the same key appends nothing
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session to notify (an id prefix is accepted)
+```
+
+> "Why is the fleet delivery still not preferring the `ah agent notifications`
+> pathway that I believe most sessions are activating now"
+> — approved 2026-12-17 by ZK ("Yes, we should build this.")
+
+The command lets the operator's own tools, such as the fleet's question tool,
+tell a session something without opening a turn. Sending through
+`ah session prompt` forks the session, snapshots its workspace and waits on its
+delivery lock. One uncertain earlier delivery (`409 delivery_uncertain`) then
+blocked every later message. This command appends to the session's
+notification queue directly, so an attached `ah agent notifications` writes the
+event as one line at once
+([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) ANC-AREQ8).
+
+It sends `POST /api/v1/sessions/{id}/notifications` to the resolved server, the
+same way `ah session priority` does. That server is the local daemon, or the
+one the global `--api-base-url` / `AH_API_BASE_URL` names, so every target
+behaves the same and wakes live readers. The command never writes the daemon
+database itself. It needs no `AH_SESSION_ID`.
+
+It prints the event's id (`notified <session> event <id>`, with
+`(already recorded)` on a replay and `(no reader attached)` when
+`reader_present` is false). With the global `--json` it prints the answer,
+`{event_id, session_id, kind, reader_present, replayed, payload?}`. It exits
+0 on success. It exits non-zero, with the server's reason on stderr, for an
+unknown session, a refused kind, an invalid summary or payload, or an
+unreachable server. A `--payload` that is not JSON is refused before any
+request is sent.
+
 ### ah session rename
 
 ```text

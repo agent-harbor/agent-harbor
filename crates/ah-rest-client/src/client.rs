@@ -2587,6 +2587,18 @@ impl RestClient {
         self.patch(&url, &request).await
     }
 
+    /// Append one notification to a session's channel, without a turn
+    /// (`POST /api/v1/sessions/{id}/notifications`,
+    /// `specs/Agent-Notification-Channel.md` ANC-AREQ8).
+    pub async fn notify_session(
+        &self,
+        session_id: &str,
+        request: &SessionNotificationRequest,
+    ) -> RestClientResult<SessionNotificationResponse> {
+        let url = format!("/api/v1/sessions/{}/notifications", session_id);
+        self.post(&url, request).await
+    }
+
     /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
     /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
     /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
