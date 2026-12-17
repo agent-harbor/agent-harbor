@@ -118,6 +118,7 @@ pub mod handlers;
 pub mod handoff_hosts;
 pub mod handoff_view_proxy;
 pub mod history_sync;
+pub mod host_guard;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod hosted_task_state_sync;
