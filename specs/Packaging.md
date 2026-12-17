@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words abuild LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends noarch preinst autoremoved -->
+<!-- cspell:words abuild LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck gpgkey HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision rpmsign addsign rpmkeys EPEL optdepend optdepends noarch GNUPGHOME preinst autoremoved -->
 
 ## Overview
 
@@ -2826,6 +2826,42 @@ _Approved 2026-12-14 by ZK (Arch and Alpine signing)._
   refuse each unsigned variant, an `.apk` without its signature included.
 - The faked-host unit tests (`tests/install-script-native-routes-test`) check the exact
   commands, their order and every refusal.
+
+##### The signing secrets in the release
+
+_Proposed 2026-12-17; awaiting approval._ These are the conditions of the SEC-787
+exception for the release workflow's signing changes.
+
+The repository signing secrets are `GPG_SIGNING_KEY`, `GPG_PASSPHRASE`, `GPG_KEY_ID`,
+`APK_SIGNING_KEY` and `APK_KEY_NAME`. They are handled as follows:
+
+- **Only one job reads them:** `release.yml`'s `build-and-upload-repos`.
+  - No workflow that a pull request, a fork, `pull_request_target`, `workflow_run` or
+    `workflow_call` starts names them.
+  - The job runs only for a `v*` tag ref: a tag push, or a republish dispatched on a
+    release tag. A dispatch on a branch skips the job, so it republishes no repository.
+- **The job runs in the `release` environment.** infra's GitHub governance creates that
+  environment with a deployment policy that admits only `v*` tags and has no admin
+  bypass. Placing the five secrets as environment secrets instead of repository
+  secrets is infra's follow-up. Once that is done, a workflow on a branch cannot read
+  them either.
+- **The secrets never appear in logs, artifacts or caches:**
+  - they reach a step only through `env:`, never as `${{ secrets.* }}` inside `run:`,
+    which would write them into the step's script file;
+  - no step of the job traces commands (`set -x`), uploads an artifact or uses a
+    cache.
+- **The key material lives only in one temporary directory:**
+  - The directory is `$RUNNER_TEMP/release-signing`, created `0700`. It holds the
+    GnuPG home (`GNUPGHOME`; GnuPG keeps private keys in `0600` files) and the Alpine
+    build's `0600` key file (`TMPDIR` for `build-alpine-repo.sh`).
+  - The runner's own `~/.gnupg` is never written.
+  - The job's last step is `if: always()`. It stops that home's `gpg-agent`, which holds
+    the preset passphrase, and removes the directory.
+- **ci.yml's `just test-apk-keys` receives no secret.** It signs only with throwaway keys
+  that it generates.
+
+`tests/release-linux-repo-packages-test` (section 5) checks each of these against the
+workflows.
 
 ### Linux Hot-Upgrade Requirements
 

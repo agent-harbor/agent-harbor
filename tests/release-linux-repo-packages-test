@@ -602,4 +602,103 @@ for s in verify-apt-repo.sh verify-yum-repo.sh verify-arch-repo.sh verify-alpine
 done
 pass
 
-printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, republish runs only the repository and Homebrew staging jobs, and the release installs from all four repositories and runs ah and oq from the installed package\n' "$checks"
+# --- 5. The signing secrets reach only the release's tag-triggered job --------
+# specs/Packaging.md § "The signing secrets in the release" (SEC-787 exception
+# conditions): GPG_SIGNING_KEY, GPG_PASSPHRASE, GPG_KEY_ID, APK_SIGNING_KEY and
+# APK_KEY_NAME are read by one job, build-and-upload-repos, which runs only for
+# a v* tag ref and in the `release` environment; no workflow that a pull
+# request or a fork starts names them; they are passed through `env:` only
+# (a `${{ secrets.* }}` inside `run:` is written into the step's script file);
+# nothing traces, uploads or caches in that job; the key material lives in one
+# 0700 directory under RUNNER_TEMP, and an `if: always()` step, the job's last,
+# removes it.
+python3 - "${root}/.github/workflows" >"$log_file" 2>&1 <<'PY' || fail "the signing secrets are not confined to the release's tag-triggered job"
+import pathlib
+import re
+import sys
+
+SECRETS = ("GPG_SIGNING_KEY", "GPG_PASSPHRASE", "GPG_KEY_ID", "APK_SIGNING_KEY", "APK_KEY_NAME")
+uses = re.compile(r"secrets\.(" + "|".join(SECRETS) + r")\b")
+workflows = sorted(pathlib.Path(sys.argv[1]).glob("*.y*ml"))
+assert workflows, "no workflows found"
+
+
+def code(t):
+    return "\n".join(l for l in t.splitlines() if not l.lstrip().startswith("#"))
+
+
+def jobs(text):
+    body = text[re.search(r"^jobs:$", text, re.M).end():]
+    starts = list(re.finditer(r"^  ([a-z0-9-]+):$", body, re.M))
+    return {m.group(1): body[m.start(): (starts[i + 1].start() if i + 1 < len(starts) else len(body))]
+            for i, m in enumerate(starts)}
+
+
+users = []
+for wf in workflows:
+    text = wf.read_text(encoding="utf-8")
+    for name, job in jobs(text).items():
+        if uses.search(code(job)):
+            users.append((wf.name, name))
+    if wf.name != "release.yml":
+        continue
+    trigger = code(text[re.search(r"^on:$", text, re.M).end(): re.search(r"^jobs:$", text, re.M).start()])
+    for event in ("pull_request", "pull_request_target", "workflow_run", "workflow_call", "issue_comment"):
+        assert not re.search(r"^  " + event + r":", trigger, re.M), f"release.yml is triggered by {event}"
+assert users == [("release.yml", "build-and-upload-repos")], f"the signing secrets are read by {users}"
+
+text = (pathlib.Path(sys.argv[1]) / "release.yml").read_text(encoding="utf-8")
+job = jobs(text)["build-and-upload-repos"]
+head, steps_text = job.split("\n    steps:\n", 1)
+head_code = code(head)
+assert re.search(r"^    if: >-\n((?:      .*\n)+)", head_code + "\n", re.M), "the job has no if: block"
+job_if = re.search(r"^    if: >-\n((?:      .*\n)+)", head_code + "\n", re.M).group(1)
+assert re.search(r"^      \$\{\{ startsWith\(github\.ref, 'refs/tags/v'\) && ", job_if, re.M), (
+    "the job must run only for a v* tag ref, whatever else its condition says")
+assert re.search(r"^    environment: release$", head_code, re.M), "the job must run in the `release` environment"
+
+steps = re.split(r"^      - (?=name: )", steps_text, flags=re.M)[1:]
+names = [s.splitlines()[0][len("name: "):] for s in steps]
+for s, n in zip(steps, names):
+    c = code(s)
+    run = c.split("\n        run:", 1)[1] if "\n        run:" in c else ""
+    assert "${{ secrets." not in run, f"{n}: a secret is interpolated into its script"
+    for bad in ("set -x", "set -o xtrace", "bash -x", "actions/upload-artifact", "actions/cache"):
+        assert bad not in c, f"{n}: {bad}"
+    assert "~/.gnupg" not in c and "$HOME/.gnupg" not in c, f"{n}: writes the runner's own ~/.gnupg"
+
+secret_steps = [i for i, s in enumerate(steps) if uses.search(code(s))]
+assert secret_steps, "no step reads the signing secrets"
+create = [i for i, s in enumerate(steps) if 'mkdir -m 700 "${RELEASE_SIGNING_DIR}"' in code(s)]
+assert len(create) == 1 and create[0] < secret_steps[0], (
+    f"one step must create the 0700 signing directory before the first secret step ({names})")
+c = code(steps[create[0]])
+for line in ('RELEASE_SIGNING_DIR: ${{ runner.temp }}/release-signing', 'echo "GNUPGHOME=${RELEASE_SIGNING_DIR}/gnupg"',
+             'mkdir -m 700 "${RELEASE_SIGNING_DIR}/gnupg"'):
+    assert line in c, f"{names[create[0]]}: missing {line!r}"
+apk = [i for i in secret_steps if "secrets.APK_SIGNING_KEY" in steps[i]]
+assert len(apk) == 1, f"one step must read APK_SIGNING_KEY ({names})"
+assert "TMPDIR: ${{ runner.temp }}/release-signing" in code(steps[apk[0]]), (
+    "the Alpine build must keep its 0600 key file in the signing directory (TMPDIR)")
+last = steps[-1]
+assert re.search(r"^        if: always\(\)$", code(last), re.M), f"the job's last step must be if: always() ({names[-1]})"
+assert 'rm -rf "${RUNNER_TEMP:?}/release-signing"' in code(last), f"{names[-1]} must remove the signing directory"
+assert "gpgconf --kill gpg-agent" in code(last), f"{names[-1]} must stop the signing directory's gpg-agent"
+print("ok")
+PY
+pass
+
+# ci.yml's Alpine key test runs with no secret: its keys are throwaway keys it
+# generates (tests/apk_keys_test.py).
+python3 - "${root}/.github/workflows/ci.yml" >"$log_file" 2>&1 <<'PY' || fail "ci.yml's test-apk-keys step is given a secret"
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"^      - name: [^\n]*\n((?:        [^\n]*\n)*?)        run: just test-apk-keys\n", text, re.M)
+assert m, "ci.yml has no test-apk-keys step"
+assert "secrets." not in m.group(1) and "env:" not in m.group(1), "the test-apk-keys step has an env or a secret"
+PY
+pass
+
+printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, republish runs only the repository and Homebrew staging jobs, the release installs from all four repositories and runs ah and oq from the installed package, and the signing secrets reach only the tag-triggered repository job\n' "$checks"
