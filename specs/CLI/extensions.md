@@ -135,6 +135,13 @@ OPTIONS
   --force                      Re-download and build even if already present in cache
 ```
 
+☐ On a server whose plugins directory is read-only, or that runs its plugin
+host as a separate service (the fleet hub), `ah extensions install` and an
+update of an Extension that carries `[[ui_plugins]]` are refused with
+`plugins-dir-read-only`, naming the directory, and nothing changes
+([Plugin-Framework § The packaged plugin host](../Plugin-Framework.md#the-packaged-plugin-host)).
+Its plugins change only with a new Agent Harbor package.
+
 ### ah extensions grants
 
 ```text
