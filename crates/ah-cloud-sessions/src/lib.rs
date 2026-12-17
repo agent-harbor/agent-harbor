@@ -15,6 +15,8 @@
 //!   (Claude Code's is `ah_claude_cloud::service::ClaudeService`), and
 //!   [`cloud_service::PlannedService`] for a service whose implementation is
 //!   a later milestone;
+//! * [`copilot`]: GitHub Copilot cloud agent's [`CloudService`], over `gh`
+//!   (CENV-M6);
 //! * [`binding`]: which rendered digest each service environment carries,
 //!   `apply` (written only when the digest changed) and drift;
 //! * [`state`] and [`watch`]: the fixed task states and the watcher's pure
@@ -24,6 +26,7 @@
 pub mod access;
 pub mod binding;
 pub mod cloud_service;
+pub mod copilot;
 pub mod declaration;
 pub mod render;
 pub mod service;

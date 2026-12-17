@@ -31,7 +31,7 @@
    | CENV-M3 declaration and renderers | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr | ~/campaigns/cenv-m3-m4-core | none |
    | CENV-M4 service-neutral core | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr (with @cloud-mgr) | ~/campaigns/cenv-m3-m4-core | none |
    | CENV-M5 Cursor | unassigned | | M3, M4 |
-   | CENV-M6 Copilot | unassigned | | M3, M4 |
+   | CENV-M6 Copilot | nixos-ci-bare-002:cenv-m6-copilot@agy-cloud-mgr | | M3, M4 |
    | CODEX-M1 (adopted) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | | M0 |
    | CENV-M7 Codex | unassigned | | M3, M4, CODEX-M1 |
    | CENV-M8 Antigravity | unassigned | | M3, M4, RLP-AREQ9 (Track D) |
@@ -203,17 +203,22 @@
 
 ** CENV-M6: GitHub Copilot cloud agent
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M3 CENV-M4
    :END:
 
 *** Deliverables
-    - [ ] =copilot-setup-steps.yml= rendered and committed; the Agents secret written; launch through =gh agent-task=, follow and land.
+    - [X] =copilot-setup-steps.yml= rendered and committed; the Agents secret written; launch through =gh agent-task=, follow and land.
+      2026-12-17: =ah_cloud_sessions::copilot::CopilotService= over one =GhRunner= (=GhCli= runs =gh=). =apply_environment= reads every secret value first (=AH_CLOUD_SECRET_<NAME>=; =secret_missing= writes nothing), then writes each Agents secret (=gh secret set --app agents=, the value on stdin only, any echo replaced by =[secret]=), the firewall variable (set, or deleted when no hosts), and commits the workflow through the contents API with the blob's =sha= (no commit when unchanged); =binding::apply= keeps it digest-idempotent. =launch= runs =gh agent-task create -F - --repo= (prompt on stdin, =--base= from =--revision=); a 403 is =copilot_agent_disabled= (exit 13) naming where the coding-agent policy is enabled. =poll= maps the session states (Cloud-Environments.md § The Copilot cloud agent route); =send= comments =@copilot= on the pull request; =result= is the pull request. =ah cloud --service copilot launch|status|land= record =service = copilot=; =land= reads the pull request's head branch and repository and runs CLD-AREQ9's lander (shared =land_and_report=). =ah cloud env apply --service copilot= uses the real service. Live run on the A9 canary repository not yet made (mock-backed by default, below).
 
 *** Verification
     - test_name: copilot_launch_follow_land_canary
-      description: as for Cursor, through the committed copilot-setup-steps.yml and gh agent-task.
-      status: pending
+      file: crates/ah-cli/tests/cloud_copilot.rs (copilot_launch_follow_land_canary; copilot_launch_reports_a_disabled_coding_agent_with_where_to_enable_it; copilot_apply_without_the_secret_value_writes_nothing; copilot_land_refuses_a_running_task_and_other_commands_are_unsupported); crates/ah-cloud-sessions/tests/copilot_service.rs; crates/ah-cloud-sessions/tests/copilot_gh_cli.rs; ah-cloud-sessions --lib copilot::; ah-cli --lib cloud::copilot::
+      description: as for Cursor, through the committed copilot-setup-steps.yml and gh agent-task. Mock-backed by default: the real ah binary against a mock gh (tests/fixtures/mock-gh-copilot.sh) backed by a real bare git repository; env apply commits the golden workflow and writes the Agents secret, launch --service copilot starts a task whose mock agent refuses to start unless the committed workflow reads that secret and it was written, status follows it to finished in the registry, and ah cloud land merges and pushes the pull request's branch onto agents.
+      status: passing
+      vacuity_guard: the canary asserts the committed workflow equals the copilot golden file, the secret file holds the value, the registry record is service copilot, finished, with its batch and task key, the followed states are exactly running, running, finished, and agents moved to a commit holding the agent's file; the service tests assert the exact gh call order (secret, variable, commit) and arguments.
+      negative_control: an unchanged second apply runs no gh at all and env status reads in-sync; a missing secret value writes nothing and env status reads not-applied; a running task is refused landing (exit 10); the secret is found in no argument, output, log, binding or registry file.
+      falsifying_mutation: (1) land handing the lander no head branch (=session_branches= emptied) failed copilot_launch_follow_land_canary (refused =no_branch=, exit 10); (2) passing the secret as =gh secret set --body <value>= instead of stdin failed 6 copilot_service tests; (3) disabling the 403 classification failed both gh unit tests, a_403_on_launch_says_the_coding_agent_policy_is_off_and_where_to_enable_it, a_forbidden_write_names_the_scopes_it_needs and a_403_from_the_real_transport_is_the_disabled_agent (runs 2026-12-17). Counts: ah-cloud-sessions 57 (30 Copilot), ah-cli selection 49 (cloud_copilot 4, cloud_env, cloud_land, cloud_cli, cloud_launch, cloud:: lib).
 
 ** CENV-M7: Codex cloud
    :PROPERTIES:

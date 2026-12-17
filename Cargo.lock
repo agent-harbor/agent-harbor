@@ -1890,6 +1890,8 @@ dependencies = [
  "ah-domain-types",
  "ah-process-output",
  "async-trait",
+ "base64 0.22.1",
+ "chrono",
  "hex",
  "serde",
  "serde_json",

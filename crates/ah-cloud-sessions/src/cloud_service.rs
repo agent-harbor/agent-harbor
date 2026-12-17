@@ -121,6 +121,10 @@ pub struct TaskSpec {
     pub batch_id: String,
     /// The task key.
     pub task_key: String,
+    /// The revision to start from (a branch; `None`: the repository's
+    /// default branch).
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 /// A launched session.

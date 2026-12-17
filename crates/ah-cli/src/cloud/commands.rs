@@ -326,7 +326,8 @@ impl CloudCommandFailed {
     /// `invalid_base_url`), 3 `login_missing` / `login_expired`, 4
     /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
     /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
-    /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`,
+    /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`
+    /// (and Copilot's `copilot_agent_disabled`),
     /// 15 `reset_not_claimed` and 16 `reset_claim_unknown` (`ah cloud resets`,
     /// CLD-M11), 17 `approval_pending` (`send` to a session waiting on an
     /// approval), 14 `aws_incomplete` and 1 `aws_doctor_failed` (`ah cloud aws`,
@@ -344,7 +345,7 @@ impl CloudCommandFailed {
             "land_refused" => 10,
             "trusted_device_required" => 11,
             "preflight_failed" => 12,
-            "launch_refused" | "capacity_refused" => 13,
+            "launch_refused" | "capacity_refused" | "copilot_agent_disabled" => 13,
             "reset_not_claimed" => 15,
             "reset_claim_unknown" => 16,
             "aws_incomplete" => 14,
@@ -512,6 +513,20 @@ fn refuse_service(
             json,
         )),
         CloudCommands::Codex { .. } if service == ServiceId::Codex => None,
+        // Copilot's own routes (`super::copilot`, CENV-M6).
+        CloudCommands::Launch(_) | CloudCommands::Status(_) | CloudCommands::Land(_)
+            if service == ServiceId::Copilot =>
+        {
+            None
+        }
+        _ if service == ServiceId::Copilot => Some(CloudCommandFailed::new(
+            UNSUPPORTED,
+            format!(
+                "`ah cloud {name}` has no Copilot route; on copilot, `ah cloud` runs launch, \
+                 status and land"
+            ),
+            json,
+        )),
         CloudCommands::Codex { .. } => Some(CloudCommandFailed::new(
             "usage",
             format!("`ah cloud codex` is Codex's; `--service {service}` does not apply"),
@@ -550,6 +565,14 @@ pub async fn handle_cloud_command_on(
         env: CloudEnv::from_process(),
         access: ServerAccessContext::for_config(config),
     };
+    if service == Some(ah_cloud_sessions::ServiceId::Copilot)
+        && matches!(
+            command,
+            CloudCommands::Launch(_) | CloudCommands::Status(_) | CloudCommands::Land(_)
+        )
+    {
+        return super::copilot::run(&ctx, command).await;
+    }
     match command {
         CloudCommands::List(args) => list(&ctx, &args).await,
         CloudCommands::Status(args) => status(&ctx, &args).await,
@@ -1301,6 +1324,9 @@ const LANDABLE_STATES: [CloudSessionState; 3] = [
 struct RegistryLandRecorder<'a> {
     registry: &'a Registry,
     session_id: String,
+    /// The session's service (empty: Claude Code), which the record must
+    /// name for another service's session id to be accepted.
+    service: String,
     sharing: Option<Sharing>,
 }
 
@@ -1309,6 +1335,7 @@ impl super::land::LandRecorder for RegistryLandRecorder<'_> {
     async fn record(&mut self, land: &CloudSessionLand) -> Result<(), String> {
         let record = CloudSessionRecord {
             session_id: self.session_id.clone(),
+            service: self.service.clone(),
             lands: vec![land.clone()],
             ..CloudSessionRecord::default()
         };
@@ -1319,7 +1346,7 @@ impl super::land::LandRecorder for RegistryLandRecorder<'_> {
 }
 
 async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
-    use super::land::{LandRequest, LandSource, LandStatus};
+    use super::land::{LandRequest, LandSource};
 
     validate_id(ctx, &args.id)?;
     let source = match (&args.bundle, &args.bundle_from_session) {
@@ -1356,25 +1383,7 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
     let sharing = write_record(ctx, &registry, &session, &derived, &account, newest_seq).await?;
     let state = registry_state(&derived);
     if !LANDABLE_STATES.contains(&state) {
-        let message = format!(
-            "session_not_stopped: session {} is {state}; only a finished, idle or archived \
-             session is landed",
-            args.id
-        );
-        if ctx.json {
-            ctx.print_json(&json!({
-                "session_id": args.id,
-                "status": "refused",
-                "refusal": "session_not_stopped",
-                "state": state,
-                "steps": [],
-                "registry": sharing,
-            }))?;
-        }
-        return Err(CloudCommandFailed {
-            answered: true,
-            ..CloudCommandFailed::new("land_refused", message, ctx.json)
-        });
+        return Err(refuse_not_stopped(ctx, &args.id, state, &sharing)?);
     }
     request.session_repo = repository(&session);
     request.session_branches = session.external_metadata.branches();
@@ -1385,12 +1394,59 @@ async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
         }
     }
 
+    land_and_report(ctx, &registry, &request, "").await
+}
+
+/// The refusal of a session that is not stopped (`land_refused`, exit 10),
+/// printed under `--json`.
+pub(super) fn refuse_not_stopped(
+    ctx: &Ctx,
+    id: &str,
+    state: CloudSessionState,
+    sharing: &Sharing,
+) -> CmdResult<CloudCommandFailed> {
+    let message = format!(
+        "session_not_stopped: session {id} is {state}; only a finished, idle or archived \
+         session is landed"
+    );
+    if ctx.json {
+        ctx.print_json(&json!({
+            "session_id": id,
+            "status": "refused",
+            "refusal": "session_not_stopped",
+            "state": state,
+            "steps": [],
+            "registry": sharing,
+        }))?;
+    }
+    Ok(CloudCommandFailed {
+        answered: true,
+        ..CloudCommandFailed::new("land_refused", message, ctx.json)
+    })
+}
+
+/// Whether a session in `state` may be landed.
+pub(super) fn landable(state: CloudSessionState) -> bool {
+    LANDABLE_STATES.contains(&state)
+}
+
+/// Run `request` (CLD-AREQ9's lander), record each step on the session's
+/// record of `service` (empty: Claude Code), and print the report.
+pub(super) async fn land_and_report(
+    ctx: &Ctx,
+    registry: &Registry,
+    request: &super::land::LandRequest,
+    service: &str,
+) -> CmdResult<()> {
+    use super::land::LandStatus;
+
     let mut recorder = RegistryLandRecorder {
-        registry: &registry,
-        session_id: args.id.clone(),
+        registry,
+        session_id: request.session_id.clone(),
+        service: service.to_owned(),
         sharing: None,
     };
-    let report = super::land::land(&request, &mut recorder)
+    let report = super::land::land(request, &mut recorder)
         .await
         .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), ctx.json))?;
     let sharing = recorder.sharing.clone().unwrap_or(Sharing::LocalOnly);

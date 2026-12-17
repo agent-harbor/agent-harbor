@@ -326,7 +326,7 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// needs its login; the others are later milestones.
+/// needs its login; Copilot's runs `gh`; the others are later milestones.
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -340,6 +340,12 @@ fn cloud_service(
             .map_err(|e| CloudCommandFailed::new(e.code(), e.to_string(), json))?;
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
+        // `gh` on PATH; secret values from `AH_CLOUD_SECRET_<NAME>`
+        // (spec § The Copilot cloud agent route).
+        ServiceId::Copilot => Ok(Box::new(ah_cloud_sessions::copilot::CopilotService::new(
+            Box::new(ah_cloud_sessions::copilot::gh::GhCli::default()),
+            Box::new(ah_cloud_sessions::copilot::EnvSecretSource),
+        ))),
         other => Ok(Box::new(PlannedService(other))),
     }
 }

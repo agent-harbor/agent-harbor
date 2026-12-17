@@ -21,11 +21,14 @@
 //!   (CENV-AREQ1, `specs/Cloud-Environments.md`).
 //! * [`codex`]: `ah cloud codex env`, Codex Cloud environment configurations
 //!   (CODEX-AREQ1, CODEX-AREQ2, `specs/Browser-Automation/Codex.md`).
+//! * [`copilot`]: `ah cloud --service copilot launch|status|land`, the
+//!   GitHub Copilot cloud agent through `gh` (CENV-M6).
 
 pub mod acp_agent;
 pub mod aws;
 pub mod codex;
 pub mod commands;
+pub mod copilot;
 pub mod env;
 pub mod land;
 pub mod launch;
