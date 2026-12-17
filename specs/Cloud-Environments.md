@@ -691,6 +691,7 @@ Decided by the operator on 2026-12-16 (see the status line). Each states what th
 ## Related documents
 
 - [Cloud-Private-Artifact-Fetch.md](Cloud-Private-Artifact-Fetch.md): the four artifact operations.
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md): live structured event capture, attach (`session/load`), and AHR/SSE parity across cloud providers (`CACP-AREQ1..6`).
 - [3rd-Party-Agents/Cloud-Coding-Agents-Summary.md](3rd-Party-Agents/Cloud-Coding-Agents-Summary.md): the services.
 - [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md): CLD, the first service.
 - [Browser-Automation/Codex.md](Browser-Automation/Codex.md): CODEX-AREQ1, CODEX-AREQ2.

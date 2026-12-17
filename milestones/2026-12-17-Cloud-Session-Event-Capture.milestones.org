@@ -1,0 +1,235 @@
+#+TITLE: Cloud Session Event Capture (Live Stream & Attach Across All Providers) Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-12-17
+  :current_milestone: CACP-M0
+  :manager: @agy-cloud-mgr
+  :next_steps: Awaiting operator approval of CACP-AREQ1..6 and CACP-D1..D4 in specs/Cloud-Session-Event-Capture.md (submitted via fleet-ask). Once approved, merge origin/cacp-spec-wip to agents, run CACP-M0 probes, and fan out CACP-M1 (core capture bridge + ah ask session/load) and CACP-M2 (Claude Code Web & Codex native streams) in parallel.
+  :executive_summary: Real-time, structured event capture from all five cloud coding providers (Claude Code Web, Codex, Cursor/Grok Build, Copilot, Antigravity) and ah ask web-chat automations — supporting both starting new sessions and attaching to existing sessions — normalized into canonical ah-rest-api-contract::SessionEvent, persisted in events.ahr, and delivered live over WebUI SSE.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Stream live structured activity events from every cloud coding and web-chat session into AHR events.ahr and WebUI SSE, with both start-new and attach-to-existing support (operator request R90).
+  :related_specs: [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]] (CACP-AREQ1..6, proposed), [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV-AREQ1..6), [[file:../specs/Session-Events.md][Session-Events.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]], [[file:../specs/ACP.md][ACP.md]] (CLD-AREQ20), [[file:../specs/Browser-Automation/README.md][Browser-Automation/README.md]]
+  :END:
+
+  Requirements live in [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]]; this file only plans and verifies them.
+
+** Executor table
+   | Milestone | Executor (host:window@manager) | Workspace | Depends on |
+   |-----------+--------------------------------+-----------+------------|
+   | CACP-M0 Spec approval & provider wire probes | m4:agy-cloud-mgr (approval + probes) | ~/campaigns/cacp-spec-draft | none |
+   | CACP-M1 Core capture pipeline, AHR/SSE bridge & `ah ask` `session/load` attach | unassigned (fresh driver on approval) | | CACP-M0 |
+   | CACP-M2 Claude Code Web & Codex native full-fidelity streams + attach | unassigned (fresh driver on approval) | | CACP-M1 |
+   | CACP-M3 Cursor / Grok Build live capture & attach (API + Electron/CDP fallback) | unassigned (fresh driver on approval) | | CACP-M1 |
+   | CACP-M4 Copilot & Antigravity live capture & attach (API/CLI + Electron/CDP fallback) | unassigned (fresh driver on approval) | | CACP-M1 |
+   | CACP-M5 Cross-provider WebUI SSE parity & degraded-fidelity E2E canary | unassigned (fresh driver on approval) | | CACP-M2, CACP-M3, CACP-M4 |
+
+* Milestones
+
+** CACP-M0: Spec approval & provider capture probes
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+   Operator approves CACP-AREQ1..6 and CACP-D1..D4 in
+   [[file:../specs/Cloud-Session-Event-Capture.md][Cloud-Session-Event-Capture.md]];
+   merge spec and milestones to =origin/agents=; probe live wire endpoints for
+   Cursor/Grok (`api.cursor.com` conversation/steps vs `cursor.com/agents/<id>`
+   network frames), Copilot (`gh agent-task` / Actions job log streaming), and
+   Antigravity remote stream so M3 and M4 build against verified payloads.
+
+*** Deliverables
+    - [ ] Operator approves `CACP-AREQ1..6` and `CACP-D1..D4` via `fleet-ask`; update `[status:proposed]` -> `[status:approved]` and merge `origin/cacp-spec-wip` onto `origin/agents`.
+    - [ ] Probe Cursor/Grok (`bc-*` agent): verify whether `api.cursor.com` exposes a conversation/step endpoint or whether `cursor.com/agents/<id>` streams JSON/SSE/WS frames, and record sanitized redacted fixture schema in `specs/3rd-Party-Agents/Cursor-Cloud.md`.
+    - [ ] Probe Copilot & Antigravity: record exact step/log payload shapes (Actions job log API + `agy --remote-agent` / web session stream) in `GitHub-Copilot-Coding-Agent.md` and `AntiGravity-Cloud.md`.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: cacp_m0_spec_and_milestone_lint
+      description: `ah milestone check milestones/2026-12-17-Cloud-Session-Event-Capture.milestones.org` passes and every CACP-AREQ1..6 in specs/Cloud-Session-Event-Capture.md is marked `[status:approved]` with verbatim operator rationale and recorded approval date.
+      status: pending
+      vacuity_guard: assert all 6 AREQ headings CACP-AREQ1..CACP-AREQ6 exist and contain `[status:approved]`.
+      negative_control: changing any AREQ back to `[status:proposed]` fails the check.
+      falsifying_mutation: omitting CACP-AREQ6 from the spec fails the count assertion.
+    #+end_src
+
+** CACP-M1: Core capture pipeline, AHR/SSE bridge & `ah ask` `session/load` attach
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CACP-M0
+   :END:
+
+   Implements the shared `CloudEventCapture` / `CloudEventNormalizer` /
+   `CloudCaptureRegistry` pipeline (CACP-AREQ1, CACP-AREQ2, CACP-AREQ4,
+   CACP-AREQ5, CACP-AREQ6), persists normalized `SessionEvent` records via
+   `AhrEventWriterRegistry` into `events.ahr` for live `GET /api/v1/sessions/{id}/events`
+   SSE delivery, and adds `attachSession` / `observeSessionEvents` / `detachSession`
+   to `electron-app/src/main/automation-rpc.ts` plus `session/load` and
+   `ah ask --attach` to `ah acp agent chat`.
+
+*** Deliverables
+    - [ ] `crates/ah-cloud-sessions`: define `CapturedCloudEvent`, `CaptureCursor`, `CaptureTransportTier`, `AttachSpec`, and `CloudEventStream` trait; implement `CloudEventNormalizer` mapping to canonical `ah_rest_api_contract::SessionEvent` without modifying existing SSZ union indices.
+    - [ ] `crates/ah-rest-server`: add `CloudCaptureRegistry` enforcing a single observer per `(ServiceId, external_session_id)`, atomic `0600` `cloud-cursor.json` persistence with idempotent `(provider, external_id, provider_event_id)` dedup, `AhrEventWriterRegistry` persistence into `events.ahr`, live SSE fanout, and `POST /api/v1/cloud/sessions/attach` + `ah cloud attach`.
+    - [ ] `electron-app/src/main/automation-rpc.ts` + `crates/ah-cli/src/chat_acp_agent.rs`: add `attachSession`, `observeSessionEvents`, `detachSession`; advertise `loadSession: true` in `ah acp agent chat` and wire `ah ask --attach <url-or-id>` to replay history then stream live events without closing the remote thread on detach.
+    - [ ] Credential/cookie scrubbing filter tested across all captured event payloads before normalization.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: cacp_normalizer_preserves_ssz_union_and_maps_all_variants
+      description: Unit test in `crates/ah-cloud-sessions` verifying every `CapturedCloudEvent` variant maps to canonical `ah_rest_api_contract::SessionEvent` and pre-existing SSZ golden bytes round-trip identically.
+      status: pending
+      vacuity_guard: assert >=12 distinct `SessionEvent` variants are produced and verified against pre-CACP SSZ union golden fixtures.
+      negative_control: an unknown or unmapped synthetic event is rejected or explicitly logged as degraded, never fabricated as `ToolUse`.
+      falsifying_mutation: reordering or removing a variant mapping in `CloudEventNormalizer` turns the SSZ round-trip or variant-coverage assertion red.
+    - test_name: cacp_registry_dedup_cursor_and_single_observer_fanout
+      description: Integration test in `crates/ah-rest-server` attaching two callers and three concurrent SSE subscribers to a mock `CloudEventStream`, restarting mid-stream with overlapping event IDs, and asserting one upstream observer, zero duplicate `events.ahr` entries, and identical ordered SSE delivery across all three clients.
+      status: pending
+      vacuity_guard: assert the mock stream observer counter equals exactly 1 while 3 SSE clients each receive all N unique events in order.
+      negative_control: passing a second distinct external session ID spawns a second observer (counter == 2).
+      falsifying_mutation: disabling dedup in `CloudCaptureRegistry` causes duplicate events after restart and fails the count assertion; removing registry coalescing increments observer count to 2 and fails.
+    - test_name: cacp_degraded_fidelity_emits_explicit_observation
+      description: Integration test injecting auth expiry and selector drift into a mock `browser_cdp` stream, asserting `SessionActivityObservation` (degraded) and `LoginRequired` are emitted on SSE while capture steps down to `coarse_poll` without crashing or emitting synthetic tool calls.
+      status: pending
+      vacuity_guard: assert both the degraded observation and subsequent `coarse_poll` status event arrive on SSE.
+      negative_control: healthy `browser_cdp` stream emits zero degraded observations.
+      falsifying_mutation: swallowing the transport error instead of emitting `FidelityDegraded` fails the SSE assertion.
+    - test_name: cacp_ah_ask_attach_replays_history_and_streams_live
+      description: Integration test for `ah acp agent chat` (`session/load`) and `automation-rpc.ts` `attachSession` against a mock Electron RPC host verifying prior turns replay in order, live `observeSessionEvents` follow without duplication, and `detachSession` leaves the remote thread intact.
+      status: pending
+      vacuity_guard: assert both historical turn 1 and newly streamed live delta for turn 2 arrive as ACP `session/update` notifications in order.
+      negative_control: attaching to an expired login returns structured `login_required` with CDP handoff metadata instead of hanging.
+      falsifying_mutation: dropping history replay before subscribing to live events misses turn 1 and fails the test.
+    #+end_src
+
+** CACP-M2: Claude Code Web & Codex native full-fidelity streams + attach
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CACP-M1
+   :END:
+
+   Replaces coarse-only status extraction in `ah-claude-cloud` and `ah-codex-cloud`
+   with full-fidelity `CloudEventStream` implementations over their native APIs
+   (Claude `events_since` stream-json; Codex gRPC `ThreadService/ReadThread` +
+   `ListTurns` + `ListItems`), wired into `CloudCaptureRegistry` for both
+   `session/new` and `session/load` (`ah cloud attach`), plus bidirectional
+   `send_input` / `answer` routing (CACP-AREQ1, CACP-AREQ2, CACP-AREQ3, CACP-AREQ6).
+
+*** Deliverables
+    - [ ] `crates/ah-claude-cloud`: implement `CloudEventStream` directly over paginated `events_since(id, after)` stream-json, emitting `Thought`, `ToolUse`, `ToolResult`, `FileRead`, `FileEdit`, `Diff`, `Plan`, `ApprovalRequired`, `SessionWaitingForRateLimitReset`, `TurnComplete`, and `SessionPullRequestAttributed` into `CloudCaptureRegistry` with `transport_tier = native_api`.
+    - [ ] `crates/ah-codex-cloud`: implement `CloudEventStream` over `ReadThread` + `ListTurns` + `ListItems`, emitting `UserInput`, `Thought`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `TurnComplete`, and PR attribution with `transport_tier = native_api`, and graceful fallback to `browser_cdp` when auth or deltas require it.
+    - [ ] Bidirectional control: verify follow-up `send_input` and (for Claude) `answer` approval on an attached session appear on the same `events.ahr` / SSE stream.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: cacp_claude_web_native_stream_to_ahr_and_sse
+      description: Integration test replaying multi-page Claude Code Web stream-json fixtures (`events_page1..3.json`) via `ah cloud attach --service claude`, verifying `Thought`, `ToolUse`, `ToolResult`, `ApprovalRequired`, and `TurnComplete` persist to `events.ahr` and stream over `GET /api/v1/sessions/{id}/events` SSE, and answering the approval reaches the mock API.
+      status: pending
+      vacuity_guard: assert >=5 distinct event types arrive on SSE with `transport_tier == native_api` and browser automation is never launched.
+      negative_control: HTTP 401 from `events_since` emits `LoginRequired` instead of silently stalling.
+      falsifying_mutation: collapsing `events_since` back to coarse `CloudState` removes `ToolUse`/`Thought` from SSE and turns the test red.
+    - test_name: cacp_codex_grpc_items_stream_to_ahr_and_sse
+      description: Integration test against a mock Codex `ThreadService` serving `ReadThread`/`ListTurns`/`ListItems` (`AgentMessage`, `FileChange`), verifying attach replay + incremental live turn items arrive on SSE without duplicates across repeated polls.
+      status: pending
+      vacuity_guard: assert both `FileEdit`/`Diff` and assistant text arrive from `ListItems` with `transport_tier == native_api`.
+      negative_control: re-polling the same turn cursor emits zero duplicate SSE events.
+      falsifying_mutation: omitting `ListItems` fetching leaves only coarse `Status` events and fails the test.
+    #+end_src
+
+** CACP-M3: Cursor / Grok Build live capture & attach (API + Electron/CDP fallback)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CACP-M1
+   :END:
+
+   Implements live event capture and attach-by-ID/URL (`bc-...` or
+   `https://cursor.com/agents/<id>`) for Cursor and Grok Build cloud sessions
+   (CACP-AREQ1..6): uses the verified `api.cursor.com` conversation/step endpoint
+   when available and the Electron/CDP `cursor-cloud` site adapter (network-frame
+   interception first, DOM fallback) via `automation-rpc.ts` for rich live
+   tool/diff/thought streaming.
+
+*** Deliverables
+    - [ ] `crates/ah-cloud-sessions/src/cursor_cloud/`: implement `CloudEventStream` supporting both newly launched and `attach` targets (`bc-...` ID or URL), preferring native API stream (per CACP-M0 findings) and falling back seamlessly to `browser_cdp` then `coarse_poll`.
+    - [ ] `electron-app/src/main/browser-automation/adapters/cursor-cloud/`: implement profile-bound `attachSession` + `observeSessionEvents` adapter for `cursor.com/agents/<id>` intercepting structured session network payloads (with DOM fallback), scrubbing cookies/tokens, and mapping commits/PRs/diffs/tools/messages.
+    - [ ] Wire `ah cloud attach --service cursor <id-or-url>` and `ah acp agent cursor` (`session/new` + `session/load` + `session/prompt` follow-up).
+
+*** Verification
+    #+begin_src yaml
+    - test_name: cacp_cursor_attach_by_url_and_stream_events
+      description: Integration test attaching to a Cursor/Grok session URL (`https://cursor.com/agents/bc-test`), verifying native API stream and Electron/CDP network-frame replay both produce canonical `ToolUse`, `FileEdit`/`Diff`, `SessionPullRequestAttributed`, and `TurnComplete` events on `events.ahr` and SSE, with zero leaked auth headers/cookies.
+      status: pending
+      vacuity_guard: assert tool, diff, PR attribution, and completion events appear on SSE and a regex scan of `events.ahr` finds zero bearer/cookie tokens injected into mock headers.
+      negative_control: invalid URL or 404 returns a structured not-found error without spawning an orphan browser page.
+      falsifying_mutation: removing cookie/header scrubbing fails the secret-leak check; dropping CDP network interception fails rich-event assertions when API returns coarse status only.
+    - test_name: cacp_cursor_cdp_drift_degrades_cleanly_to_coarse_poll
+      description: Integration test simulating selector/frame schema drift on the Electron `cursor-cloud` adapter and verifying `FidelityDegraded` (`browser_cdp -> coarse_poll`) arrives on SSE while `api.cursor.com` status updates continue.
+      status: pending
+      vacuity_guard: assert both `SessionActivityObservation` (degraded) and subsequent coarse `Finished` status arrive on SSE.
+      negative_control: matching frame schema stays on `browser_cdp` with zero degraded events.
+      falsifying_mutation: crashing the observer task on schema mismatch prevents the coarse `Finished` event and fails the test.
+    #+end_src
+
+** CACP-M4: GitHub Copilot & Antigravity live capture & attach
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CACP-M1
+   :END:
+
+   Implements live event capture and attach-by-ID/URL for GitHub Copilot Coding
+   Agent (Actions/task step & log streaming + Electron/CDP fallback) and
+   Antigravity Remote Agents (remote stream / structured PTY diff + Electron/CDP
+   observer that avoids holding the `agy` CLI `flock` during read-only viewing)
+   (CACP-AREQ1..6).
+
+*** Deliverables
+    - [ ] `crates/ah-cloud-sessions/src/copilot/`: implement `CloudEventStream` parsing agent-task step logs + PR/commit metadata (`native_api`), with Electron/CDP fallback adapter for Copilot web session view when Actions log streaming lags or lacks step output.
+    - [ ] `crates/ah-cloud-sessions/src/antigravity/`: implement `CloudEventStream` supporting `attach` by remote conversation ID or URL; use structured remote stream / Electron/CDP observer (not blocking `agy` CLI `flock`) as primary rich tier, stepping down cleanly to `pty_screen` diffing and `coarse_poll`.
+    - [ ] Wire `ah cloud attach --service copilot|antigravity <id-or-url>` and `ah acp agent copilot|antigravity` (`session/new` + `session/load`).
+
+*** Verification
+    #+begin_src yaml
+    - test_name: cacp_copilot_task_and_log_stream_to_sse
+      description: Integration test against mock GitHub agent-task + Actions log endpoints (plus mock CDP fallback) verifying step `ToolUse`/`Log`, `SessionGitCommitAttributed`, `SessionPullRequestAttributed`, and `TurnComplete` stream to `events.ahr` and SSE.
+      status: pending
+      vacuity_guard: assert step logs, commit/PR attribution, and completion all arrive in order on SSE without duplicates across log chunk offsets.
+      negative_control: a task with no PR yet still streams running step logs and never emits a bogus PR attribution.
+      falsifying_mutation: ignoring log byte offsets duplicates earlier log lines on the second poll and fails the dedup assertion.
+    - test_name: cacp_antigravity_capture_does_not_starve_cli_flock
+      description: Integration test verifying read-only `browser_cdp` / remote-stream capture for an attached Antigravity session emits `Thought`/`ToolUse`/`TurnComplete` on SSE concurrently while a second `agy` project-switch operation acquires the `flock` unblocked, and falls back to `pty_screen` with explicit `FidelityDegraded` when browser capture is unavailable.
+      status: pending
+      vacuity_guard: assert concurrent `flock` acquisition succeeds within 500 ms while SSE events continue streaming.
+      negative_control: when `browser_cdp` fails, `pty_screen` fallback emits `FidelityDegraded` and continues status updates.
+      falsifying_mutation: holding the `agy` `flock` across the read-only observer loop blocks the concurrent lock check and fails the test.
+    #+end_src
+
+** CACP-M5: Cross-provider WebUI SSE parity & degraded-fidelity E2E canary
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CACP-M2, CACP-M3, CACP-M4
+   :END:
+
+   Proves end-to-end across all five cloud coding providers plus `ah ask` attach
+   that canonical `SessionEvent`s recorded in `events.ahr` drive the real
+   `ah-rest-server` SSE endpoint and render in the real WebUI task details view
+   (tool calls, thoughts, diffs, approvals, PR links, and degraded-fidelity
+   badges) without provider-specific UI branching, plus an opt-in live canary
+   (`AH_CACP_LIVE=1`) exercising a real cloud session.
+
+*** Deliverables
+    - [ ] End-to-end Rust + WebUI headless-browser test driving `ah-rest-server` (`GET /api/v1/sessions/{id}/events` SSE + `/events/history`) with all 5 cloud providers (`claude`, `codex`, `cursor`, `copilot`, `antigravity`) and `ah ask --attach` fixtures, verifying identical WebUI rendering and zero console/schema errors.
+    - [ ] Opt-in live canary (`AH_CACP_LIVE=1`) attaching to a real cloud session (e.g., Cursor/Grok or Antigravity) and verifying live SSE events + `events.ahr` persistence.
+    - [ ] Update `specs/Cloud-Session-Event-Capture.md` implementation checkboxes and `milestones/2026-11-05-Operator-Requests-Ledger.milestones.org` R90 status.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: cacp_e2e_webui_renders_all_five_providers_via_sse
+      description: End-to-end test launching real `ah-rest-server` + headless WebUI against attached mock streams for Claude, Codex, Cursor, Copilot, Antigravity, and `ah ask`, asserting tool cards, diffs, assistant output, PR attribution, and degraded-fidelity notices render from `/api/v1/sessions/{id}/events` SSE and survive page reload via `/events/history`.
+      status: pending
+      vacuity_guard: assert all 6 provider sessions render non-empty tool/message DOM nodes on live SSE AND identically after full page reload from `events.ahr` history.
+      negative_control: disconnecting the mock stream after turn 1 still replays turn 1 cleanly from `events.ahr` history without UI errors.
+      falsifying_mutation: breaking `AhrEventWriterRegistry` persistence passes live broadcast but fails the post-reload `/events/history` DOM assertion.
+    #+end_src
