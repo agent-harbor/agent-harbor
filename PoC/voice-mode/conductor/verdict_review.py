@@ -5,8 +5,13 @@
 - specs/Voice-Channel.md § The Inbox Voice Mode: "The verdict, by surface" and
   "Moving between items" (approved 2026-11-30 by ZK, call-surfaces q4);
 - specs/Voice-Read-Back.md § What Is Read Back, "A call's verdict";
-- the operator's two answers of 2026-12-12 (call-demo q21): "back" to a confirmed
-  verdict reopens the item, and a delegated verdict is read back once as "Recorded: …".
+- the rules this implements, the operator's two answers of 2026-12-12 to call-demo's
+  read-back questions (approved 2026-12-12 by ZK; agents a688de5a7, Voice-Channel.md §
+  Moving between items): "back" to a confirmed verdict reopens the item, and a
+  delegated verdict is read back once as "Recorded: …";
+- Voice-Read-Back.md's wording of the delegated rule, approved 2026-12-16 by ZK
+  (call-demo q21; voice-mgr's transcript m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl,
+  line 50916).
 
 The hub chooses how verdicts are reviewed, because only it knows the surface and
 the user's settings. Its `prepare` carries `review` (ReviewSettings). The engine
@@ -110,11 +115,12 @@ def read_back_text(verdict: str, *, confidence: dict | None, delegated: bool, re
         decision += "."
     if delegated:
         return f"Recorded: {decision} Say undo to take it back."
-    if revision:
-        return f"Change the decision to {_lower_first(decision.rstrip('.!? '))}?"
     parts = []
     if confidence and confidence.get("level") == "low":
         parts.append("I'm not sure I understood this one.")
+    if revision and decision:  # with no decision to change to, it is read in full
+        parts.append(f"Change the decision to {_lower_first(decision.rstrip('.!? '))}?")
+        return " ".join(parts)
     parts.append(f"On {_lower_first(question)}: {decision}" if question else decision)
     # section() keeps the rest of the heading line, so the prompt's full name comes first.
     conditions = section(verdict, "conditions and follow-ups")
@@ -222,9 +228,11 @@ class _Entry:
     state: str  # to_confirm | confirmed | discarded | later | delegated
     delegated: bool
     standing: str | None = None  # the confirmed text that stands while a reopened item is reviewed
+    fields: dict | None = None  # the verdict's review fields (confidence, delegated), as written
+    standing_fields: dict | None = None  # the standing verdict's
     reopened: bool = False
     undo_until: float | None = None
-    before_undoable: tuple | None = None  # (state, standing) an undo goes back to
+    before_undoable: tuple | None = None  # (state, standing, text, fields) an undo goes back to
 
 
 class VerdictLedger:
@@ -233,7 +241,9 @@ class VerdictLedger:
     to_confirm --confirm--> confirmed, --discard--> discarded, --later--> later;
     a delegated one is recorded as delegated. An undo within UNDO_SECS of a confirm,
     a discard or a delegated recording goes back to to_confirm. A confirmed item
-    reopened with "back" keeps its verdict standing until a new one is confirmed."""
+    reopened with "back" keeps its verdict standing until a new one is confirmed: the
+    new one is a revision, and discarding it leaves the confirmed one
+    (`revision_discarded`)."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -246,19 +256,30 @@ class VerdictLedger:
         """Verdict `n` is written. For a reopened item it is the amended one."""
         old = self.entries.get(n)
         if old is not None and old.reopened:
-            old.text, old.state, old.delegated, old.reopened = text, "to_confirm", delegated, False
+            # The revision of a reopened item; a delegated one is recorded, with its undo,
+            # as the first was (Voice-Channel.md § Moving between items).
+            old.text, old.delegated, old.reopened, old.fields = text, delegated, False, fields
+            old.state = "to_confirm"
+            if delegated:
+                self._record_delegated(old)
             return [self._frame(n, "amended", text=text, **(fields or {}))]
-        entry = _Entry(text=text, state="delegated" if delegated else "to_confirm", delegated=delegated)
+        entry = _Entry(text=text, state="to_confirm", delegated=delegated, fields=fields)
         if delegated:
-            entry.undo_until = self.clock() + UNDO_SECS
-            entry.before_undoable = ("to_confirm", None)
+            self._record_delegated(entry)
         self.entries[n] = entry
         return []
+
+    def _record_delegated(self, entry):
+        """A delegated verdict is recorded at once; an undo within UNDO_SECS makes it one to
+        confirm (a reopened item's: its revision, with the verdict before still standing)."""
+        entry.before_undoable = ("to_confirm", entry.standing, entry.text, entry.fields)
+        entry.state, entry.undo_until = "delegated", self.clock() + UNDO_SECS
+        entry.standing, entry.standing_fields = entry.text, entry.fields
 
     def amended(self, n, text: str, fields: dict) -> list[dict]:
         """The thinking assistant amended verdict `n` with the user's correction."""
         entry = self.entries[n]
-        entry.text, entry.state, entry.undo_until = text, "to_confirm", None
+        entry.text, entry.state, entry.undo_until, entry.fields = text, "to_confirm", None, fields
         return [self._frame(n, "amended", text=text, **fields)]
 
     def answer(self, n, action: str, text: str | None = None) -> list[dict]:
@@ -271,25 +292,26 @@ class VerdictLedger:
         if action == "undo":
             if entry.undo_until is None or self.clock() > entry.undo_until:
                 return []
-            entry.state, entry.standing = entry.before_undoable
+            entry.state, entry.standing, entry.text, entry.fields = entry.before_undoable
             entry.undo_until = entry.before_undoable = None
             if entry.state == "confirmed":
                 entry.state = "to_confirm"
-            return [self._frame(n, "undone")]
+            # The text is the verdict under review again (a discarded revision's, after its undo).
+            return [self._frame(n, "undone", text=entry.text)]
         if action == "change":
             return []  # the caller has the verdict amended, then calls amended()
         if action == "later":
             entry.state, entry.undo_until = "later", None
             return [self._frame(n, "later")]
-        entry.before_undoable = (entry.state, entry.standing)
+        entry.before_undoable = (entry.state, entry.standing, entry.text, entry.fields)
         entry.undo_until = self.clock() + UNDO_SECS
         if action == "confirm":
-            entry.state, entry.standing = "confirmed", entry.text
+            entry.state, entry.standing, entry.standing_fields = "confirmed", entry.text, entry.fields
             return [self._frame(n, "confirmed")]
         if entry.standing is not None:  # a reopened item's new verdict discarded: the old one stands
-            entry.state, entry.text = "confirmed", entry.standing
-        else:
-            entry.state = "discarded"
+            entry.state, entry.text, entry.fields = "confirmed", entry.standing, entry.standing_fields
+            return [self._frame(n, "revision_discarded", text=entry.standing)]
+        entry.state = "discarded"
         return [self._frame(n, "discarded")]
 
     def reopen(self, n) -> None:
@@ -306,6 +328,19 @@ class VerdictLedger:
 
     def standing(self, n) -> str | None:
         return self.entries[n].standing
+
+    def kept(self, n) -> tuple[str, str | None]:
+        """What the call's record keeps for verdict `n`: the verdict that stands (the
+        confirmed one while a revision of it is reviewed; otherwise the latest, even when
+        discarded), and the revision under review, or None."""
+        entry = self.entries[n]
+        if entry.standing is not None and entry.state not in ("confirmed", "delegated"):
+            return entry.standing, entry.text
+        return entry.text, None
+
+    def fields(self, n) -> dict | None:
+        """The review fields of the verdict that is kept as verdict `n`'s outcome."""
+        return self.entries[n].fields
 
     def revising(self, n) -> bool:
         """Whether verdict `n` is a reopened item's new one, reviewed as a change to the one

@@ -66,7 +66,9 @@ gives each next item as a new brief and a transition. The reset arm gives
 each item a fresh talker and a fresh assistant session (prepared ahead
 where the talker allows it), a "so far" stitch, and the earlier items'
 transcripts in items-so-far.md for the assistant to read on demand. Each
-item gets its own verdict (verdict-<n>.md), and the record keeps the arm,
+item gets its own verdict (verdict-<n>.md: the one that stands, so the confirmed one
+while a reopened item's new verdict is reviewed; that revision is
+verdict-<n>.revision.md until it is confirmed or discarded), and the record keeps the arm,
 the order and each item's boundaries ("items") for call_analysis.py.
 
 The call engine (VCP-1b; specs/Voice-Channel.md § Persistent Voice Call
@@ -143,11 +145,15 @@ the loopback only. One call at a time, labs or engine.
                                         word: a verdict read back (the short form; "Recorded: …" for a
                                         delegated one), "Done. Say undo to take it back.", a question
                                         after doubt or "next", or "Next, item k of N: <title>"
-      {"type": "verdict_state", "n", "state": "confirmed"|"discarded"|"later"|"amended"|"undone",
-       "text"?, "confidence"?, "delegated"?}
+      {"type": "verdict_state", "n", "state": "confirmed"|"discarded"|"later"|"amended"|"undone"|
+       "revision_discarded", "text"?, "confidence"?, "delegated"?}
                                         a verdict's review: amended carries the new text and fields
                                         (a correction, or a reopened item's new verdict); undone, an
-                                        undo within 10 s of a confirm, a discard or a delegated record
+                                        undo within 10 s of a confirm, a discard or a delegated record,
+                                        with the text under review again; revision_discarded, a reopened
+                                        item's new verdict discarded, with the confirmed text that stands.
+                                        A hub's verdict_answer goes to its own n: to the read-back only
+                                        when that is the verdict being read back
       item_done's "reason" is also user_skip or user_back
       {"type": "item_brief", "n", "applied": bool}   the answer to item_brief: false when item n was
                                         already open, so the brief changed nothing
@@ -318,6 +324,11 @@ class Ring:
     ledger: VerdictLedger = field(default_factory=VerdictLedger)
     written: dict = field(default_factory=dict)
     answers: asyncio.Queue | None = None
+    # The verdict being read back, as (n,), while its read-back waits: a hub's answer goes
+    # to it only when it is for that n. And the items "back" reopened, whose verdict is
+    # still to be written again (the confirmed one stands meanwhile).
+    reading: tuple | None = None
+    reopened: set = field(default_factory=set)
 
 
 PartsFactory = Callable[[str, Brief, str], Awaitable[Parts]]
@@ -908,20 +919,54 @@ class CallServer:
             await self._send_json(ring.engine, {"type": "error", "message": "verdict_answer needs n and an action: "
                                                 "confirm, discard, later, undo or change"})
             return
-        self._keep_verdict_answer(ring, m)
-        if ring.answers is not None:
+        self._keep_verdict_answer(ring, m, "screen")
+        if ring.answers is not None and ring.reading == (n,):
             ring.answers.put_nowait(("screen", action, m.get("text")))
         elif n in ring.ledger.entries and action != "change":
-            for frame in ring.ledger.answer(n, action):
-                await self._tell_engine(ring, frame)
+            # Another card's answer, or one while no read-back waits ("Next, item k of N"
+            # listens too): applied to its own verdict, never to the one being read back.
+            await self._answer_verdict(ring, n, action)
 
-    def _keep_verdict_answer(self, ring, m):
+    async def _answer_verdict(self, ring, n, action) -> list:
+        """An answer applied to verdict `n`: the hub told, and the record's files kept
+        in step with what stands. The frames it sent (none when it changed nothing)."""
+        frames = ring.ledger.answer(n, action)
+        for frame in frames:
+            await self._tell_engine(ring, frame)
+        if frames:
+            self._keep_verdict_files(ring, n)
+            # The item's outcome carries the fields of the verdict that is kept: a discarded
+            # revision's are replaced by the standing verdict's again.
+            if n in ring.written and ring.ledger.fields(n) is not None:
+                ring.written[n].update(ring.ledger.fields(n))
+        return frames
+
+    @staticmethod
+    def _write_verdict_files(ring, n):
+        """verdict-<n>.md holds the verdict that stands; a reopened item's new verdict,
+        until it is confirmed or discarded, is verdict-<n>.revision.md beside it."""
+        stands, revision = ring.ledger.kept(n)
+        ring.record.write_verdict(stands, item=n)
+        ring.record.write_verdict_revision(revision, item=n)
+
+    def _keep_verdict_files(self, ring, n):
+        """The files kept in step with an answer or an amendment; a failure is logged and
+        the review goes on (the hub has the verdict's state)."""
+        if ring.record is None:
+            return
+        try:
+            self._write_verdict_files(ring, n)
+        except OSError as e:
+            self.log(f"{ring.call_id}: verdict {n} not written: {e}")
+
+    def _keep_verdict_answer(self, ring, m, source):
         """The user's review of a verdict, kept in the call's record for the Manager; the
         engine relays nothing itself."""
         n, action = m.get("n"), m.get("action")
         if action not in ("confirm", "discard", "later", "undo", "change") or (n is not None and not isinstance(n, int)):
             return
-        ring.verdict_answers.append({"n": n, "action": action, "text": m.get("text"), "t": round(time.time(), 3)})
+        ring.verdict_answers.append({"n": n, "action": action, "text": m.get("text"), "source": source,
+                                     "t": round(time.time(), 3)})
         if ring.record is not None:
             try:
                 ring.record.write_private(VERDICT_ANSWERS_FILE, json.dumps(ring.verdict_answers, indent=1))
@@ -1130,6 +1175,12 @@ class CallServer:
         if self.ring is not ring or ring.conductor is None or ring.conductor.ended:
             return
         reason, review, conductor = event.get("reason"), ring.review, ring.conductor
+        if reason == "user_back" and ring.item_idx == 0:
+            # No item before the first (fleet-review-2, low 7): said, and the item goes on.
+            conductor.item_done_sent = conductor.item_decided = False
+            conductor.next_turn = conductor.next_reason = None
+            await self._say(ring, None, "This is the first item.")
+            return
         info = ring.item_info[-1]  # this visit of the current item
         if review is not None and reason == "decided" and review.advance == "command":
             # `command`: the item changes only on the user's command; its decision stands.
@@ -1143,10 +1194,11 @@ class CallServer:
         n, idx, of = info["n"], ring.item_idx, len(ring.items)
         if reason == "user_back":
             # Back reopens the item before (the operator, 2026-12-12): its confirmed verdict
-            # stands until a new one is confirmed. This item is left with no verdict.
+            # stands until a new one is confirmed, so its outcome is kept (a skip or a
+            # hang-up leaves it as it was). This item is left with no verdict.
             target = max(idx - 1, 0)
             ring.ledger.reopen(target + 1)
-            ring.written.pop(target + 1, None)
+            ring.reopened.add(target + 1)
             await self._go_to(ring, target)
             return
         if review is not None and review.verdict_review == "per_item" and reason != "user_skip":
@@ -1215,9 +1267,17 @@ class CallServer:
         return [latest[n] for n in sorted(latest)]
 
     def _unreviewed(self, ring) -> list:
-        """The items still to get a verdict: not written in the call, and not skipped."""
+        """The items still to get a verdict: not written in the call, or reopened since,
+        and not skipped (a reopened item skipped keeps the verdict it had)."""
         return [i["n"] for i in self._latest_visits(ring)
-                if i["n"] not in ring.written and i.get("end_reason") != "user_skip"]
+                if (i["n"] not in ring.written or i["n"] in ring.reopened) and i.get("end_reason") != "user_skip"]
+
+    @staticmethod
+    def _keep_outcome(ring, n, outcome):
+        """Item `n`'s outcome; a failed new verdict does not replace one written before."""
+        if outcome.get("status") != "written" and (ring.written.get(n) or {}).get("status") == "written":
+            return
+        ring.written[n] = outcome
 
     def _item_inputs(self, ring, n):
         data = ring.record.data if ring.record is not None else {}
@@ -1236,7 +1296,8 @@ class CallServer:
             transcript, decisions, open_items = self._item_inputs(ring, n)
             outcome = await self._one_verdict(ring, brain, item=n, transcript=transcript, decisions=decisions,
                                               open_items=open_items)
-            ring.written[n] = outcome
+            self._keep_outcome(ring, n, outcome)
+            ring.reopened.discard(n)
             if outcome.get("status") == "written" and ring.review.read_back:
                 await self._read_back(ring, n)
 
@@ -1273,6 +1334,7 @@ class CallServer:
         asked about and never confirms or discards; "next" while it is pending is asked about.
         A delegated verdict is read once as "Recorded: …", with only the undo."""
         self._listen(ring)
+        ring.reading = (n,)
         try:
             read = True
             while ring.conductor is not None and not ring.conductor.ended:
@@ -1295,6 +1357,8 @@ class CallServer:
                     else:
                         answer = parse_verdict_answer(action)
                         action, text = answer.action, answer.text
+                        if action != "doubt":  # a spoken answer is kept as a screen's is
+                            self._keep_verdict_answer(ring, {"n": n, "action": action, "text": text}, "voice")
                 if source == "command":
                     if action == "next" and state == "to_confirm":
                         await self._say(ring, n, "Confirm, change or discard this one first?")
@@ -1308,9 +1372,7 @@ class CallServer:
                     if await self._amend_verdict(ring, n, text or ""):
                         read = True
                     continue
-                frames = ring.ledger.answer(n, action)
-                for frame in frames:
-                    await self._tell_engine(ring, frame)
+                frames = await self._answer_verdict(ring, n, action)
                 if action == "undo":
                     read = bool(frames)
                     continue
@@ -1319,12 +1381,14 @@ class CallServer:
                     got = await self._heard(ring, timeout=self.review_undo_secs)
                     if got is not None and (got[1] == "undo" or (got[0] == "voice"
                                                                   and parse_verdict_answer(got[1]).action == "undo")):
-                        for frame in ring.ledger.answer(n, "undo"):
-                            await self._tell_engine(ring, frame)
+                        if got[0] == "voice":
+                            self._keep_verdict_answer(ring, {"n": n, "action": "undo"}, "voice")
+                        await self._answer_verdict(ring, n, "undo")
                         read = True
                         continue
                 return
         finally:
+            ring.reading = None
             self._stop_listening(ring)
 
     async def _amend_verdict(self, ring, n, correction) -> bool:
@@ -1337,9 +1401,10 @@ class CallServer:
         except Exception as e:  # noqa: BLE001 - the verdict stays as it was, and is read back again
             self.log(f"{ring.call_id}: verdict {n} not amended: {e}")
             return True
-        ring.record.write_verdict(text + "\n", item=n)
+        frames = ring.ledger.amended(n, text + "\n", fields)
+        self._keep_verdict_files(ring, n)
         ring.written.setdefault(n, {}).update(fields)
-        for frame in ring.ledger.amended(n, text + "\n", fields):
+        for frame in frames:
             await self._tell_engine(ring, frame)
         return True
 
@@ -1426,12 +1491,20 @@ class CallServer:
                 # was said during that item, asked in that item's assistant session.
                 # Items whose verdict was written in the call (the review's per_item, or
                 # at_end read back) are not asked again; a skipped item has none.
-                outcomes = [ring.written[n] for n in sorted(ring.written)]
+                # A reopened item's new verdict, written now, is its revision: the confirmed
+                # one stands, and the outcome names the revision's file.
                 for n in self._unreviewed(ring):
                     transcript, decisions, open_items = self._item_inputs(ring, n)
-                    outcomes.append(await self._one_verdict(ring, brain, item=n, transcript=transcript,
-                                                            decisions=decisions, open_items=open_items))
-                record.data["verdicts"] = sorted(outcomes, key=lambda o: o.get("item") or 0)
+                    self._keep_outcome(ring, n, await self._one_verdict(ring, brain, item=n, transcript=transcript,
+                                                                        decisions=decisions, open_items=open_items))
+                outcomes = []
+                for n in sorted(ring.written):
+                    outcome = dict(ring.written[n])
+                    outcome.pop("revision", None)
+                    if n in ring.ledger.entries and ring.ledger.kept(n)[1] is not None:
+                        outcome["revision"] = f"verdict-{n}.revision.md"
+                    outcomes.append(outcome)
+                record.data["verdicts"] = outcomes
             else:
                 record.data["verdict"] = await self._one_verdict(
                     ring, brain, item=None, transcript=list(record.data.get("transcript", [])),
@@ -1467,11 +1540,12 @@ class CallServer:
         try:
             text, fields = await self._ask_verdict(ring, brain, item=item, transcript=transcript,
                                                    decisions=decisions, open_items=open_items)
-            ring.record.write_verdict(text + "\n", item=item)
+            # A reopened item's verdict is the amended one (the operator, 2026-12-12), kept
+            # beside the confirmed one, which stands until it is confirmed.
+            states = ring.ledger.written(item, text + "\n", delegated=fields["delegated"], fields=fields)
+            self._write_verdict_files(ring, item)
             outcome.update(status="written", secs=round(time.time() - started, 3), **fields)
             self.log(f"{ring.call_id}: {name} written")
-            # A reopened item's verdict is the amended one (the operator, 2026-12-12).
-            states = ring.ledger.written(item, text + "\n", delegated=fields["delegated"], fields=fields)
             await self._tell_engine(ring, {"type": "verdict", "n": item, "state": "written", "text": text + "\n",
                                            **fields})
             for frame in states:
