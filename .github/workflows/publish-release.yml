@@ -79,7 +79,7 @@ permissions: {}
 jobs:
   publish:
     name: Publish Release Assets
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, nixos]
     # 240 minutes of it for the fleet-name scan, which opens every package,
     # installer and archive (see release.yml's release-fleet-names-gate).
     timeout-minutes: 360

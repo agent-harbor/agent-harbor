@@ -4001,6 +4001,10 @@ repositories do not serve yet breaks every repository install. So:
   exists, else the runner's, else a `::error::` naming both. No top-level
   Justfile assignment needs a tool a runner may lack, since `just` evaluates
   them before every recipe.
+- Every release job that needs nix (it runs `nix`, `just` or
+  `scripts/ci-reclaim-nix-store.sh`, or uses a setup-nix action) asks for a
+  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS
+  (`tests/release_runs_on_nixos_contract.py`).
 
 _design choice, agent-upgrades 2026-12-16; the operator may overrule_
 

@@ -334,6 +334,11 @@ jobs:
       - name: Verify release steps run on runners without c++ or nix
         run: python3 tests/runner_tool_fallbacks_contract.py
 
+      # Every release job that needs nix asks for the `nixos` label: the
+      # generic linux labels also match the ephemeral pool, which has no nix.
+      - name: Verify release jobs that need nix ask for a runner with it
+        run: python3 tests/release_runs_on_nixos_contract.py
+
       # .github/sibling-repos must list every sibling-first package the
       # reprobuild engine on metacraft-github-actions `dev` compiles against.
       # Reads GitHub at fixed commits; fails, never skips, when it cannot.
