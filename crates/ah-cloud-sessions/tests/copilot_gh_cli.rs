@@ -64,7 +64,6 @@ fn task(prompt: &str) -> TaskSpec {
         repos: vec![],
         batch_id: "b".into(),
         task_key: "k".into(),
-        revision: None,
     }
 }
 

@@ -266,7 +266,6 @@ pub fn task(key: &str) -> TaskSpec {
         repos: vec![CANARY.into()],
         batch_id: "batch-1".into(),
         task_key: key.into(),
-        revision: None,
     }
 }
 

@@ -692,14 +692,24 @@ impl CloudService for CopilotService {
         env: &Binding,
         task: &TaskSpec,
     ) -> Result<SessionRef, ServiceError> {
-        let repo = match task.repos.as_slice() {
-            [] => binding_repo(env)?,
-            [one] => repo_slug(one).ok_or_else(|| {
-                service_error(
-                    "usage",
-                    format!("{one:?} is not an owner/name GitHub repository"),
-                )
-            })?,
+        // `owner/name` or `owner/name@<branch>` (the revision a task starts
+        // from, as `TaskSpec::repos` carries it).
+        let (repo, base) = match task.repos.as_slice() {
+            [] => (binding_repo(env)?, None),
+            // The whole value first: an SSH URL (`git@github.com:o/r`)
+            // holds an `@` of its own.
+            [one] => match repo_slug(one) {
+                Some(slug) => (slug, None),
+                None => one
+                    .rsplit_once('@')
+                    .and_then(|(name, base)| Some((repo_slug(name)?, Some(base))))
+                    .ok_or_else(|| {
+                        service_error(
+                            "usage",
+                            format!("{one:?} is not an owner/name GitHub repository"),
+                        )
+                    })?,
+            },
             _ => {
                 return Err(service_error(
                     "usage",
@@ -712,7 +722,7 @@ impl CloudService for CopilotService {
         }
         let what = format!("gh agent-task create in {repo}");
         let mut args = vec!["agent-task", "create", "-F", "-", "--repo", repo.as_str()];
-        if let Some(base) = task.revision.as_deref() {
+        if let Some(base) = base {
             if base.is_empty() || base.starts_with('-') || base.chars().any(char::is_whitespace) {
                 return Err(service_error(
                     "usage",

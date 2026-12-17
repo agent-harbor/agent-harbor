@@ -305,7 +305,7 @@ fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
             "apply",
             "reprobuild",
             "--service",
-            "cursor",
+            "codex",
             "--json",
         ],
     );
@@ -315,7 +315,7 @@ fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
     assert_eq!(result["outcome"], "failed");
     assert_eq!(result["code"], "unsupported");
     assert!(
-        result["message"].as_str().unwrap().contains("CENV-M5"),
+        result["message"].as_str().unwrap().contains("CENV-M7"),
         "{value}"
     );
     assert!(find_named(ws.path(), "cloud-env-bindings.json").is_empty());
@@ -354,7 +354,7 @@ fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
             "status",
             "session_0123456789abcdef",
             "--service",
-            "cursor",
+            "antigravity",
             "--json",
         ],
     );
@@ -362,7 +362,7 @@ fn cloud_commands_take_service_and_refuse_one_not_implemented_yet() {
     let value: Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(value["error"]["code"], "unsupported");
     assert!(
-        value["error"]["message"].as_str().unwrap().contains("CENV-M5"),
+        value["error"]["message"].as_str().unwrap().contains("CENV-M8"),
         "{value}"
     );
 

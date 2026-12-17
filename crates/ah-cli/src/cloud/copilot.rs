@@ -27,9 +27,8 @@ use serde_json::json;
 
 use super::commands::{
     CloudCommandFailed, CloudCommands, CmdResult, Ctx, LandArgs, StatusArgs, fit_text,
-    land_and_report, landable, refuse_not_stopped, warn_unshared,
+    land_request, refuse_unstopped, run_land, warn_unshared,
 };
-use super::land::{LandRequest, LandSource};
 use super::launch::LaunchArgs;
 use super::registry::{Registry, Sharing};
 
@@ -206,10 +205,13 @@ async fn launch(ctx: &Ctx, service: &CopilotService, args: &LaunchArgs) -> CmdRe
     };
     let task = TaskSpec {
         prompt,
-        repos: vec![slug.clone()],
+        // The revision rides on the repository (`TaskSpec::repos`).
+        repos: vec![match &args.revision {
+            Some(rev) => format!("{slug}@{rev}"),
+            None => slug.clone(),
+        }],
         batch_id: args.batch.clone(),
         task_key: args.task_key.clone(),
-        revision: args.revision.clone(),
     };
     let session: SessionRef = service
         .launch(&Account(account.clone()), &binding, &task)
@@ -296,18 +298,7 @@ async fn land(ctx: &Ctx, service: &CopilotService, args: &LandArgs) -> CmdResult
             "a Copilot task's result is a pull request; --bundle and --bundle-from-session do not apply",
         ));
     }
-    let mut request = LandRequest {
-        session_id: args.id.clone(),
-        checkout: args.checkout.clone(),
-        remote: args.remote.clone(),
-        to: args.to.clone(),
-        source: LandSource::Branch(args.branch.clone()),
-        session_repo: None,
-        session_branches: Vec::new(),
-        host: gethostname::gethostname().to_string_lossy().trim().to_owned(),
-        echo_push_output: !ctx.json,
-    };
-    super::land::validate_request(&request).map_err(|e| usage(ctx, e.to_string()))?;
+    let mut request = land_request(ctx, args)?;
 
     let registry = ctx.registry().await?;
     let (task, state, sharing) = read_and_record(
@@ -318,9 +309,7 @@ async fn land(ctx: &Ctx, service: &CopilotService, args: &LandArgs) -> CmdResult
         args.common.account.as_deref(),
     )
     .await?;
-    if !landable(state) {
-        return Err(refuse_not_stopped(ctx, &args.id, state, &sharing)?);
-    }
+    refuse_unstopped(ctx, &args.id, state, &sharing)?;
     let Some(url) = task.pull_request_url.filter(|u| !u.is_empty()) else {
         let message = format!("no_branch: Copilot task {} has no pull request", args.id);
         if ctx.json {
@@ -347,7 +336,7 @@ async fn land(ctx: &Ctx, service: &CopilotService, args: &LandArgs) -> CmdResult
     warn_unshared(&written.sharing);
     request.session_repo = Some(head.repo_url);
     request.session_branches = vec![head.branch];
-    land_and_report(ctx, &registry, &request, ServiceId::Copilot.as_str()).await
+    run_land(ctx, &request, &registry, ServiceId::Copilot.as_str()).await
 }
 
 #[cfg(test)]

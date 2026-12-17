@@ -443,7 +443,6 @@ mod tests {
             repos: vec!["agent-harbor/nim-libvterm".into()],
             batch_id: "b1".into(),
             task_key: key.into(),
-            revision: None,
         }
     }
 

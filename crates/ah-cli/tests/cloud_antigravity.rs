@@ -368,7 +368,6 @@ async fn live_canary() {
         repos: vec![repo.clone()],
         batch_id: key.clone(),
         task_key: key,
-        revision: None,
     };
     let s = svc.launch(&Account("default".into()), &bound, &task).await.unwrap();
     log.line(format!("launched {}", s.session_id));

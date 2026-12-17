@@ -302,13 +302,19 @@ fn binding_of(repo: &str) -> Binding {
     }
 }
 
+/// A task in `repos`; `revision`, when given, rides on the repository as
+/// `owner/name@<revision>` (how `TaskSpec::repos` carries it).
 fn task(prompt: &str, repos: &[&str], revision: Option<&str>) -> TaskSpec {
+    let mut repos: Vec<String> = repos.iter().map(|r| (*r).to_string()).collect();
+    if let Some(rev) = revision {
+        let repo = repos.pop().unwrap_or_else(|| REPO.to_string());
+        repos.push(format!("{repo}@{rev}"));
+    }
     TaskSpec {
         prompt: prompt.into(),
-        repos: repos.iter().map(|r| (*r).to_string()).collect(),
+        repos,
         batch_id: "b1".into(),
         task_key: "k1".into(),
-        revision: revision.map(str::to_string),
     }
 }
 
@@ -557,6 +563,19 @@ async fn launch_sends_the_prompt_on_stdin_and_reads_the_session() {
         .await
         .unwrap();
     assert_eq!(s.session_id, SESSION);
+    // An SSH URL holds an `@` of its own and is not read as a revision.
+    svc.launch(
+        &acct(),
+        &binding_of("x/y"),
+        &task("p", &["git@github.com:metacraft-labs/reprobuild.git"], None),
+    )
+    .await
+    .unwrap();
+    let call = gh.calls().pop().unwrap();
+    assert_eq!(
+        call.args,
+        ["agent-task", "create", "-F", "-", "--repo", REPO]
+    );
 }
 
 #[tokio::test]
