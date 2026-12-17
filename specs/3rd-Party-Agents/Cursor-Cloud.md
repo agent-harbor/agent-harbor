@@ -1,5 +1,7 @@
 # Cursor Cloud Agents — Integration Notes
 
+<!-- cspell:words CENV -->
+
 > **Last verified**: 2026-12-14. Virtualized hardware was live-measured on **2026-12-15**.
 > **Evidence basis**: Official Cursor documentation (`cursor.com/docs`, Cloud Agents API / Environments API, `.cursor/environment.json`), CLI documentation (`agent` / `cursor-agent`), and a live hardware probe on **2026-12-15** (`grok cloud send --model grok-4.7` from unified `grok 2.0.21`, launched from `m4`; account display SuperGrok Heavy with unified billing; private repo `github.com/zah/grok-cloud-hw-probe`; agent `bc-caeb5905-553e-4dbd-995b-f2df9a483a70`, status `FINISHED`, no pull request). Figures carried forward from 2026-12-14 are labeled as prior documentation.
 >
@@ -97,6 +99,10 @@ Cursor has the **strongest version-controlled environment configuration** among 
 
 ## Agent Harbor Integration & WebUI Gap-Closing
 
+- **`ah cloud --service cursor` (CENV-M5):** environments are applied, and agents launched,
+  followed, messaged and landed, through the Cloud Agents API v1 (`/v1/environments`,
+  `/v1/agents`), with `grok cloud send` as the launch route without an API key. The routes, the
+  status mapping and the error codes are in [Cloud-Environments.md § Cursor](../Cloud-Environments.md#cursor).
 - **API + CLI primary path:**
   - Unlike early 2026 (when Cursor Cloud was browser-only), Agent Harbor can now use the **Cloud Agents API (`api.cursor.com/v0/agents`)**, **Environments API**, and CLI `--cloud` / `&` flags for most launch, follow-up, status polling, and environment CRUD workflows.
 - **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `crates/cloud-providers/src/cursor.rs` (`CursorClaudeAdapter`), `specs/Browser-Automation/`, `ah browser` targeting `https://cursor.com/agents` and `https://cursor.com/dashboard/cloud-agents`):

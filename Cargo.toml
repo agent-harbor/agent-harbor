@@ -97,6 +97,8 @@ members = [
   "crates/ah-cloud-adapter-proto",
   # Per-platform first-boot bootstrap-payload renderer (BI1 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-cloud-bootstrap",
+  # Service-neutral cloud environments and sessions (CENV-M3, CENV-M4)
+  "crates/ah-cloud-sessions",
   # Cloud VM adapters implementing VmOrchestrator for public + local clouds (SC13)
   "crates/ah-cloud-vm",
   # Shared per-command allowlist (proxy-driven command routing, M20)
@@ -633,6 +635,7 @@ ah-client-api = { path = "./crates/ah-client-api" }
 ah-cloud-adapter-noop = { path = "./crates/ah-cloud-adapter-noop" }
 ah-cloud-adapter-proto = { path = "./crates/ah-cloud-adapter-proto" }
 ah-cloud-bootstrap = { path = "./crates/ah-cloud-bootstrap" }
+ah-cloud-sessions = { path = "./crates/ah-cloud-sessions" }
 ah-cloud-vm = { path = "./crates/ah-cloud-vm" }
 ah-cmdtrace-allowlist = { path = "./crates/ah-cmdtrace-allowlist" }
 ah-codex-cloud = { path = "./crates/ah-codex-cloud" }

@@ -1515,7 +1515,7 @@ Fixed by milestone SP2; implemented in
 the organization's set and its history, the publisher interface),
 `crates/ah-rest-server/src/handlers/site_pack_approvals.rs` (the two gates,
 `promote_site_packs` and `publish_site_packs`) and
-`crates/ah-cli/src/extras/site_pack.rs` (`ah extensions site-pack`). A pack an
+`crates/ah-cli/src/extensions/site_pack.rs` (`ah extensions site-pack`). A pack an
 agent wrote in a workspace's `tools/`, shaped as an Extension with a
 `[[site_packs]]` entry (SITE-AREQ1, SITE-AREQ6), leaves the workspace in two
 ways, each behind a person's approval of its exact version.

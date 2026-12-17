@@ -82,14 +82,20 @@ the loopback only. One call at a time, labs or engine.
        "why_now"?, "questions"?, "brief", "summary", "identifiers"?, "terms"?, "summary_bg"?,
        "items"?: [{"title", "brief", "summary", "situation"?, "identifiers"?, "terms"?}],
        "arm"?: "reset"|"long", "order"?: [permutation], "record"?: {"keep_audio": bool},
-       "delegated"?: bool}              items take "delegated"? too. true: the user has delegated
+       "delegated"?: bool, "review"?: {"verdict_review"?: "per_item"|"at_end", "read_back"?: bool,
+       "advance"?: "auto"|"command"|"both"}}
+                                        items take "delegated"? too. true: the user has delegated
                                         the decision (a standing authorization the hub holds), so
                                         a verdict that records one is sent as decided
                                         when the call starts ringing: the talker is warmed and the
                                         opening made; "brief" goes to the thinking assistant, "summary"
                                         to the talker, "identifiers" and "terms" to the STT prompt; an
                                         inbox call's items replace "brief", in "order" (default random,
-                                        recorded); no talker: the cascade
+                                        recorded); no talker: the cascade. "review" (VCP-M1j,
+                                        verdict_review.py): how the verdicts are reviewed in the call;
+                                        the hub sets read_back from the surface and read_back_verdicts.
+                                        Defaults at_end, false, command; without it, the engine reviews
+                                        nothing in the call and an item ends on its decision
       {"type": "answer"}                the call starts; audio is taken only after it
       binary: microphone PCM16 mono at 16 kHz
       {"type": "hangup", "reason"?}     before the answer it ends the ring; after, the call, with
@@ -97,8 +103,17 @@ the loopback only. One call at a time, labs or engine.
                                         sends user_requested for the user's Hang up, API.md), else
                                         client_closed
       {"type": "ping", "id", "t"} | {"type": "player_stats", ...}   the answering surface's, as the page's
-      {"type": "verdict_answer", "n", "action": "confirm"|"discard", "text"?}   kept in the record
-      {"type": "next"|"back"|"skip"}    the inbox commands, ignored until approved (call-surfaces question 2)
+      {"type": "verdict_answer", "n", "action": "confirm"|"discard"|"later"|"undo"|"change", "text"?}
+                                        a verdict answered on a screen or a remote: kept in the record;
+                                        it ends a pending read-back of it (confirmed anywhere is
+                                        confirmed everywhere), else it is applied to the verdict's state
+      {"type": "next"|"back"|"skip"}    the inbox commands (Voice-Channel.md § Moving between items):
+                                        the item ends at once (a command never waits); while a verdict
+                                        is read back, "next" is asked about. skip: no verdict for the
+                                        item; back: the item before reopens, its confirmed verdict
+                                        standing until a new one is confirmed. Also spoken, as the
+                                        whole utterance, when "review" is set
+      {"type": "review", "read_back": bool}   the surface changed: read verdicts back or not, from now
     engine -> hub
       {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "opening":
        "preparing"|"ready"|"failed"|"none", "secs"?, "opening_secs"?, "error"?}
@@ -109,7 +124,20 @@ the loopback only. One call at a time, labs or engine.
                                         after the end, once the verdict is written (if the socket is open);
                                         a written one carries its confidence (null when it states no
                                         level) and delegated: true when the call or item was delegated
-                                        and the verdict records a decision (verdict_fields.py)
+                                        and the verdict records a decision (verdict_fields.py). With
+                                        review per_item, an item's verdict is sent when the item ends,
+                                        before the next opens; at_end with read_back, after the last
+                                        item, before the call ends
+      {"type": "readback", "n": null|item, "text"}   the engine's words, said by the talker word for
+                                        word: a verdict read back (the short form; "Recorded: …" for a
+                                        delegated one), "Done. Say undo to take it back.", a question
+                                        after doubt or "next", or "Next, item k of N: <title>"
+      {"type": "verdict_state", "n", "state": "confirmed"|"discarded"|"later"|"amended"|"undone",
+       "text"?, "confidence"?, "delegated"?}
+                                        a verdict's review: amended carries the new text and fields
+                                        (a correction, or a reopened item's new verdict); undone, an
+                                        undo within 10 s of a confirm, a discard or a delegated record
+      item_done's "reason" is also user_skip or user_back
       {"type": "error", "message"}      a frame refused; the call goes on
       binary: the talker's audio, PCM16 mono at 24 kHz, 20 ms per message
     The socket closing ends the ring (hub_closed) or the call (client_closed). A
@@ -144,6 +172,8 @@ from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
 from talker_choices import DEFAULT as DEFAULT_TALKER
 from verdict_fields import verdict_fields
+from verdict_review import (AUTO_ADVANCE_SECS, UNDO_SECS, ReviewSettings, VerdictLedger, parse_inbox_command,
+                            parse_verdict_answer, read_back_text)
 
 # The live responders the page can choose per call (answers of 2026-11-25,
 # Q2 (c)): the built-in ones, plus any from --talkers (talker_choices.py; VMP's
@@ -263,6 +293,14 @@ class Ring:
     engine: object = None
     keep_audio: bool = True  # the user's turns kept as WAVs in the record (prepare's record.keep_audio)
     verdict_answers: list = field(default_factory=list)
+    # The verdict review in the call (VCP-M1j; verdict_review.py): prepare's `review`, or
+    # None (the engine as it was: verdicts after the call, nothing read back); each
+    # verdict's state; the verdicts written while the call ran (n -> outcome); and, while
+    # the engine waits for an answer, the answers as they come (voice, screen or command).
+    review: ReviewSettings | None = None
+    ledger: VerdictLedger = field(default_factory=VerdictLedger)
+    written: dict = field(default_factory=dict)
+    answers: asyncio.Queue | None = None
 
 
 PartsFactory = Callable[[str, Brief, str], Awaitable[Parts]]
@@ -273,8 +311,13 @@ class CallServer:
     def __init__(self, parts_factory: PartsFactory, brief_provider: BriefProvider, *,
                  max_duration: float = 600.0, ring_timeout: float = RING_TIMEOUT_S, records=None, static_dir=None,
                  log=print, warm: bool = True, host_sampler=None, keep_warm=None, keep_warm_every: float = 240.0,
-                 items_provider=None, talkers=None, engine_token: str | None = None):
+                 items_provider=None, talkers=None, engine_token: str | None = None,
+                 review_undo_secs: float = UNDO_SECS, auto_advance_secs: float = AUTO_ADVANCE_SECS):
         self.parts_factory = parts_factory
+        # The verdict review's times (verdict_review.py): the spec's 10 s undo and 3 s
+        # before the next item; settable so tests need not wait for them.
+        self.review_undo_secs = review_undo_secs
+        self.auto_advance_secs = auto_advance_secs
         # The engine endpoint's bearer token (dev_credentials: call-engine-token), or None:
         # the endpoint is off and answers 404.
         self.engine_token = engine_token
@@ -740,11 +783,22 @@ class CallServer:
                     else:
                         await self._end_ring("hub_hangup")
             elif kind == "verdict_answer":
-                self._keep_verdict_answer(ring, m)
+                await self._on_verdict_answer(ring, m)
             else:
                 await self._on_measure(ws, m)
         elif kind in ("next", "back", "skip"):
-            pass  # the inbox mode's commands (call-surfaces question 2): ignored until approved
+            # The inbox commands (Voice-Channel.md § Moving between items, approved 2026-11-30 by ZK).
+            if ring is None or ring.conductor is None or not ring.items:
+                await ws.send_json({"type": "error", "message": f"{kind} outside an inbox call"})
+            elif ring.answers is not None:
+                ring.answers.put_nowait(("command", kind, None))  # a read-back waits: asked about, or ignored
+            else:
+                ring.conductor.command(kind)
+        elif kind == "review":
+            if ring is None or ring.review is None or not isinstance(m.get("read_back"), bool):
+                await ws.send_json({"type": "error", "message": "review needs a prepared review and read_back: bool"})
+            else:  # the surface changed (a companion display appeared or went): read back or not, from now on
+                ring.review = ReviewSettings(ring.review.verdict_review, m["read_back"], ring.review.advance)
         else:
             await ws.send_json({"type": "error", "message": f"unknown message type {kind!r}"})
 
@@ -775,15 +829,32 @@ class CallServer:
                 raise ValueError(f"order must be a permutation of 0..{len(given) - 1}")
             items = [given[i] for i in order]
             kind = "call_request"  # an inbox call opens as a call request does
+        review = ReviewSettings.from_prepare(m["review"]) if m.get("review") is not None else None
         brief = items[0] if items else _engine_brief(m, kind, "")
         return Ring(call_id=call_id, kind=kind, brief=brief, talker=talker, items=items, arm=arm, order=order,
-                    engine=ws, keep_audio=record.get("keep_audio", True))
+                    engine=ws, keep_audio=record.get("keep_audio", True), review=review)
+
+    async def _on_verdict_answer(self, ring, m):
+        """A verdict answered on a screen or a remote. While its read-back is pending, the
+        answer ends it (a verdict confirmed anywhere is confirmed everywhere); otherwise it
+        is applied to the verdict's state. Either way it is kept in the record."""
+        n, action = m.get("n"), m.get("action")
+        if action not in ("confirm", "discard", "later", "undo", "change") or (n is not None and not isinstance(n, int)):
+            await self._send_json(ring.engine, {"type": "error", "message": "verdict_answer needs n and an action: "
+                                                "confirm, discard, later, undo or change"})
+            return
+        self._keep_verdict_answer(ring, m)
+        if ring.answers is not None:
+            ring.answers.put_nowait(("screen", action, m.get("text")))
+        elif n in ring.ledger.entries and action != "change":
+            for frame in ring.ledger.answer(n, action):
+                await self._tell_engine(ring, frame)
 
     def _keep_verdict_answer(self, ring, m):
-        """The user's review of a verdict (confirm or discard), kept in the call's record
-        for the Manager; the engine relays nothing itself."""
+        """The user's review of a verdict, kept in the call's record for the Manager; the
+        engine relays nothing itself."""
         n, action = m.get("n"), m.get("action")
-        if action not in ("confirm", "discard") or (n is not None and not isinstance(n, int)):
+        if action not in ("confirm", "discard", "later", "undo", "change") or (n is not None and not isinstance(n, int)):
             return
         ring.verdict_answers.append({"n": n, "action": action, "text": m.get("text"), "t": round(time.time(), 3)})
         if ring.record is not None:
@@ -811,7 +882,8 @@ class CallServer:
             if event.get("type") == "ended":
                 asyncio.get_running_loop().create_task(self._finish(event["reason"]))
             elif event.get("type") == "item_done":
-                asyncio.get_running_loop().create_task(self._next_item(ring, event))
+                # Tracked, so the call's end cancels a transition still waiting (a read-back's answer).
+                ring.tasks.append(asyncio.get_running_loop().create_task(self._next_item(ring, event)))
 
         ring.emit = emit
         ring.answered_at = answered_at
@@ -885,6 +957,7 @@ class CallServer:
         ws = ring.answered_by
         ring.output = WsOutput(conductor.player, lambda pcm: self._send_bytes(ws, pcm))
         ring.output.start()
+        conductor.commands = ring.review is not None
         ring.item_tasks = [asyncio.create_task(conductor.talker_loop()), asyncio.create_task(conductor.ticker())]
         if parts.brain is not None:
             ring.item_tasks.append(asyncio.create_task(conductor.brain_loop()))
@@ -987,28 +1060,57 @@ class CallServer:
         raise RuntimeError("the talker is in use by another client")
 
     async def _next_item(self, ring, event):
-        """The current item is done (call_mode's item_done): the call moves on, or ends after the last."""
+        """The current item is done (call_mode's item_done): its verdict is reviewed (with
+        the review's per_item), then the call moves on, back, or ends after the last."""
         if self.ring is not ring or ring.conductor is None or ring.conductor.ended:
             return
-        info = ring.item_info[ring.item_idx]
-        info["end_reason"] = event.get("reason")
+        reason, review, conductor = event.get("reason"), ring.review, ring.conductor
+        info = ring.item_info[-1]  # this visit of the current item
+        if review is not None and reason == "decided" and review.advance == "command":
+            # `command`: the item changes only on the user's command; its decision stands.
+            conductor.item_done_sent = conductor.item_decided = False
+            return
+        info["end_reason"] = reason
         info["decisions"] = list(event.get("decisions") or [])
         if ring.record is not None:
             info["ended_rel"] = ring.record.rel(time.time())
             info["open"] = [o.get("question") for o in ring.record.data.get("open", []) if o.get("item") == info["n"]]
-        if ring.item_idx + 1 >= len(ring.items):
-            await ring.conductor.end("agent_completed")
+        n, idx, of = info["n"], ring.item_idx, len(ring.items)
+        if reason == "user_back":
+            # Back reopens the item before (the operator, 2026-12-12): its confirmed verdict
+            # stands until a new one is confirmed. This item is left with no verdict.
+            target = max(idx - 1, 0)
+            ring.ledger.reopen(target + 1)
+            ring.written.pop(target + 1, None)
+            await self._go_to(ring, target)
             return
-        idx = ring.item_idx + 1
+        if review is not None and review.verdict_review == "per_item" and reason != "user_skip":
+            await self._review(ring, [n])
+            if self.ring is not ring or conductor.ended:
+                return
+        if idx + 1 >= of:
+            if review is not None and review.verdict_review == "at_end" and review.read_back:
+                await self._review(ring, self._unreviewed(ring))
+            if not conductor.ended:
+                await conductor.end("agent_completed")
+            return
+        if (review is not None and reason == "decided" and review.advance in ("auto", "both")
+                and not await self._announce_next(ring, idx + 1)):
+            conductor.item_done_sent = conductor.item_decided = False  # "wait": the item goes on
+            return
+        await self._go_to(ring, idx + 1)
+
+    async def _go_to(self, ring, idx):
+        """Open item `idx` (0-based): the long arm's same conversation, or the reset arm's
+        fresh talker and assistant session with the "so far" stitch."""
         brief = ring.items[idx]
         if ring.arm == "long":
             await self._open_item(ring, idx, ring.parts)
             await ring.conductor.next_item(summary_for(brief, self._language(ring.talker).code), idx + 1,
                                            len(ring.items))
             return
-        # The reset arm: a fresh talker and assistant session, with the "so far" stitch.
         old_conductor, old_parts, old_output = ring.conductor, ring.parts, ring.output
-        info["audio"] = old_conductor.audio_stats()
+        ring.item_info[-1]["audio"] = old_conductor.audio_stats()
         for task in ring.item_tasks:
             task.cancel()
         await old_conductor.close()
@@ -1017,6 +1119,9 @@ class CallServer:
         if old_parts.brain is not None:
             ring.old_brains.append(old_parts.brain)
         task, ring.next_prepared = ring.next_prepared, None
+        if task is not None and idx != ring.item_idx + 1:  # prepared for the item after, not this one (back)
+            await self._release_task(task)
+            task = None
         try:
             parts = await task if task is not None else await self._prepare_after_close(ring, brief)
         except Exception as e:  # noqa: BLE001 - the call cannot go on without a talker
@@ -1033,6 +1138,165 @@ class CallServer:
         await self._start_conductor(ring, parts, primed=True, at=time.time(),
                                     opening=language.next_item(idx + 1, len(ring.items)), stitch=stitch)
         self._prepare_next_item(ring)
+
+    # -- the verdict reviewed in the call (VCP-M1j; verdict_review.py) -----------------
+    @staticmethod
+    def _latest_visits(ring) -> list:
+        """Each item's last visit, in the call's order (an item may be visited again: back)."""
+        latest = {}
+        for info in ring.item_info:
+            latest[info["n"]] = info
+        return [latest[n] for n in sorted(latest)]
+
+    def _unreviewed(self, ring) -> list:
+        """The items still to get a verdict: not written in the call, and not skipped."""
+        return [i["n"] for i in self._latest_visits(ring)
+                if i["n"] not in ring.written and i.get("end_reason") != "user_skip"]
+
+    def _item_inputs(self, ring, n):
+        data = ring.record.data if ring.record is not None else {}
+        return ([e for e in data.get("transcript", []) if e.get("item") == n],
+                [d for d in data.get("decisions", []) if d.get("item") == n],
+                [o for o in data.get("open", []) if o.get("item") == n])
+
+    async def _review(self, ring, ns):
+        """Write items `ns`' verdicts now, in the call, and read each back if the review says so."""
+        brain = ring.parts.brain if ring.parts is not None else None
+        if brain is None or getattr(brain, "verdict", None) is None or ring.record is None:
+            return
+        for n in ns:
+            if ring.conductor is None or ring.conductor.ended:
+                return
+            transcript, decisions, open_items = self._item_inputs(ring, n)
+            outcome = await self._one_verdict(ring, brain, item=n, transcript=transcript, decisions=decisions,
+                                              open_items=open_items)
+            ring.written[n] = outcome
+            if outcome.get("status") == "written" and ring.review.read_back:
+                await self._read_back(ring, n)
+
+    async def _say(self, ring, n, text):
+        """The engine's words in the call: told to the hub as a `readback` event, and said by the talker."""
+        await self._tell_engine(ring, {"type": "readback", "n": n, "text": text})
+        await ring.conductor.say(text)
+
+    async def _heard(self, ring, timeout=None):
+        """The next answer while the engine listens: (source, action-or-text, text), or None
+        when `timeout` passes or the call ends."""
+        get = asyncio.ensure_future(ring.answers.get())
+        ended = asyncio.ensure_future(ring.conductor.ended_event.wait())
+        try:
+            done, _ = await asyncio.wait({get, ended}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            return get.result() if get in done else None
+        finally:
+            for f in (get, ended):
+                if not f.done():
+                    f.cancel()
+
+    def _listen(self, ring):
+        ring.answers = asyncio.Queue()
+        ring.conductor.listening = lambda text: ring.answers.put_nowait(("voice", text, None))
+
+    def _stop_listening(self, ring):
+        ring.answers = None
+        if ring.conductor is not None:
+            ring.conductor.listening = None
+
+    async def _read_back(self, ring, n):
+        """Read verdict `n` back and take the user's answer (Voice-Read-Back.md § What Is
+        Read Back): confirm, change, discard, later; undo within the undo window; doubt is
+        asked about and never confirms or discards; "next" while it is pending is asked about.
+        A delegated verdict is read once as "Recorded: …", with only the undo."""
+        self._listen(ring)
+        try:
+            read = True
+            while ring.conductor is not None and not ring.conductor.ended:
+                state = ring.ledger.state(n)
+                if state not in ("to_confirm", "delegated"):
+                    return
+                if read:
+                    fields = ring.written.get(n) or {}
+                    await self._say(ring, n, read_back_text(ring.ledger.text(n), confidence=fields.get("confidence"),
+                                                            delegated=state == "delegated",
+                                                            revision=ring.ledger.revising(n)))
+                    read = False
+                got = await self._heard(ring, timeout=self.review_undo_secs if state == "delegated" else None)
+                if got is None:
+                    return  # a delegated verdict not undone, or the call ended
+                source, action, text = got
+                if source == "voice":
+                    if parse_inbox_command(action) == "next":
+                        source, action = "command", "next"
+                    else:
+                        answer = parse_verdict_answer(action)
+                        action, text = answer.action, answer.text
+                if source == "command":
+                    if action == "next" and state == "to_confirm":
+                        await self._say(ring, n, "Confirm, change or discard this one first?")
+                    continue
+                if state == "delegated" and action != "undo":
+                    continue
+                if action == "doubt":
+                    await self._say(ring, n, "I didn't catch that. Confirm, change, or discard?")
+                    continue
+                if action == "change":
+                    if await self._amend_verdict(ring, n, text or ""):
+                        read = True
+                    continue
+                frames = ring.ledger.answer(n, action)
+                for frame in frames:
+                    await self._tell_engine(ring, frame)
+                if action == "undo":
+                    read = bool(frames)
+                    continue
+                if action in ("confirm", "discard"):
+                    await self._say(ring, n, "Done. Say undo to take it back.")
+                    got = await self._heard(ring, timeout=self.review_undo_secs)
+                    if got is not None and (got[1] == "undo" or (got[0] == "voice"
+                                                                  and parse_verdict_answer(got[1]).action == "undo")):
+                        for frame in ring.ledger.answer(n, "undo"):
+                            await self._tell_engine(ring, frame)
+                        read = True
+                        continue
+                return
+        finally:
+            self._stop_listening(ring)
+
+    async def _amend_verdict(self, ring, n, correction) -> bool:
+        """The user's correction: the thinking assistant writes the verdict again with it."""
+        transcript, decisions, open_items = self._item_inputs(ring, n)
+        transcript = transcript + [{"role": "user", "item": n, "text": f"(a correction to the verdict) {correction}"}]
+        try:
+            text, fields = await self._ask_verdict(ring, ring.parts.brain, item=n, transcript=transcript,
+                                                   decisions=decisions, open_items=open_items)
+        except Exception as e:  # noqa: BLE001 - the verdict stays as it was, and is read back again
+            self.log(f"{ring.call_id}: verdict {n} not amended: {e}")
+            return True
+        ring.record.write_verdict(text + "\n", item=n)
+        ring.written.setdefault(n, {}).update(fields)
+        for frame in ring.ledger.amended(n, text + "\n", fields):
+            await self._tell_engine(ring, frame)
+        return True
+
+    async def _announce_next(self, ring, idx) -> bool:
+        """`auto` and `both`: "Next, item k of N: <title>", then the next item after the
+        advance time, unless the user says "wait" or "hold on" (False: the item stays)."""
+        self._listen(ring)
+        try:
+            await self._say(ring, None, f"Next, item {idx + 1} of {len(ring.items)}: {ring.items[idx].title}.")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.auto_advance_secs
+            while (left := deadline - loop.time()) > 0:
+                got = await self._heard(ring, timeout=left)
+                if got is None:
+                    break
+                said = parse_inbox_command(got[1]) if got[0] == "voice" else got[1]
+                if said == "wait":
+                    return False
+                if said == "next":
+                    return True  # a command never waits for the 3 s
+            return not (ring.conductor is None or ring.conductor.ended)
+        finally:
+            self._stop_listening(ring)
 
     async def _finish(self, reason):
         """End the call (if any) and release everything it ran on."""
@@ -1094,16 +1358,14 @@ class CallServer:
             if ring.items:
                 # An inbox call: one verdict per item (verdict-<n>.md), each from what
                 # was said during that item, asked in that item's assistant session.
-                data = record.data
-                outcomes = []
-                for info in ring.item_info:
-                    n = info["n"]
-                    outcomes.append(await self._one_verdict(
-                        ring, brain, item=n,
-                        transcript=[e for e in data.get("transcript", []) if e.get("item") == n],
-                        decisions=[d for d in data.get("decisions", []) if d.get("item") == n],
-                        open_items=[o for o in data.get("open", []) if o.get("item") == n]))
-                record.data["verdicts"] = outcomes
+                # Items whose verdict was written in the call (the review's per_item, or
+                # at_end read back) are not asked again; a skipped item has none.
+                outcomes = [ring.written[n] for n in sorted(ring.written)]
+                for n in self._unreviewed(ring):
+                    transcript, decisions, open_items = self._item_inputs(ring, n)
+                    outcomes.append(await self._one_verdict(ring, brain, item=n, transcript=transcript,
+                                                            decisions=decisions, open_items=open_items))
+                record.data["verdicts"] = sorted(outcomes, key=lambda o: o.get("item") or 0)
             else:
                 record.data["verdict"] = await self._one_verdict(
                     ring, brain, item=None, transcript=list(record.data.get("transcript", [])),
@@ -1117,29 +1379,38 @@ class CallServer:
         except OSError as e:
             self.log(f"{ring.call_id}: call record not rewritten with the verdict: {e}")
 
+    async def _ask_verdict(self, ring, brain, *, item, transcript, decisions, open_items):
+        """The verdict's text and its review fields, asked of the thinking assistant."""
+        kwargs = {"timeout": self.verdict_timeout, "open_items": open_items}
+        if item is not None:
+            kwargs["item"] = item
+        reply = await asyncio.wait_for(brain.verdict(transcript, decisions, **kwargs), self.verdict_timeout + 5)
+        text = (reply.get("verdict") or "").strip()
+        if reply.get("status") != "completed" or not text:
+            raise RuntimeError(reply.get("error") or f"no verdict (status {reply.get('status')})")
+        # The review's confidence and "Recorded as decided" (WCALL-AREQ5), read from the
+        # verdict; delegation is the brief's, the call's or this item's (n is 1-based).
+        brief = ring.brief if item is None else ring.items[item - 1]
+        return text, verdict_fields(text, brief.delegated)
+
     async def _one_verdict(self, ring, brain, *, item, transcript, decisions, open_items) -> dict:
         """One verdict asked and written (verdict.md, or verdict-<item>.md); its outcome."""
         started = time.time()
         outcome = {"asked": started} if item is None else {"item": item, "asked": started}
         name = "verdict.md" if item is None else f"verdict-{item}.md"
         try:
-            kwargs = {"timeout": self.verdict_timeout, "open_items": open_items}
-            if item is not None:
-                kwargs["item"] = item
-            reply = await asyncio.wait_for(brain.verdict(transcript, decisions, **kwargs), self.verdict_timeout + 5)
-            text = (reply.get("verdict") or "").strip()
-            if reply.get("status") != "completed" or not text:
-                raise RuntimeError(reply.get("error") or f"no verdict (status {reply.get('status')})")
+            text, fields = await self._ask_verdict(ring, brain, item=item, transcript=transcript,
+                                                   decisions=decisions, open_items=open_items)
             ring.record.write_verdict(text + "\n", item=item)
-            # The review's confidence and "Recorded as decided" (WCALL-AREQ5), read from the
-            # verdict; delegation is the brief's, the call's or this item's (n is 1-based).
-            brief = ring.brief if item is None else ring.items[item - 1]
-            fields = verdict_fields(text, brief.delegated)
             outcome.update(status="written", secs=round(time.time() - started, 3), **fields)
             self.log(f"{ring.call_id}: {name} written")
+            # A reopened item's verdict is the amended one (the operator, 2026-12-12).
+            states = ring.ledger.written(item, text + "\n", delegated=fields["delegated"], fields=fields)
             await self._tell_engine(ring, {"type": "verdict", "n": item, "state": "written", "text": text + "\n",
                                            **fields})
-        except Exception as e:  # noqa: BLE001 - recorded; the call has already ended
+            for frame in states:
+                await self._tell_engine(ring, frame)
+        except Exception as e:  # noqa: BLE001 - recorded; the call goes on, or has already ended
             outcome.update(status="failed", error=f"{type(e).__name__}: {e}"[:300],
                            secs=round(time.time() - started, 3))
             self.log(f"{ring.call_id}: no {name}: {outcome['error']}")

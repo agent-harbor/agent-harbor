@@ -1580,7 +1580,13 @@ Verification contract (post-build/post-install, proves the bundle is _served_):
   operator's go-ahead 2026-11-25). A server that exits fails the check at once. When the server exits or does not
   answer in time, the check prints the server's output, its log and its exit
   status or process state; a server that answers with the wrong page fails on
-  what it served.
+  what it served. With `AH_WEBUI_EXPECT_VERSION` set, the `.sh` check also
+  fails unless `/api/v1/version` reports exactly that version, so the server
+  that answered is the build under test. The macOS release job sets it to the
+  workspace version, and points the daemon's app-bundle lookup at an empty
+  directory (`AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS`). Otherwise, on a runner
+  with the Agent Harbor app installed, the daemon re-execs into that app's CLI
+  (a daemon never displaces the bundle).
   `just test-assert-webui-sh` and `just test-assert-webui-ps1` hold this
   contract.
 - The distro install verifiers (`scripts/verify-{deb,rpm,alpine,arch}-install.sh`)
@@ -3988,6 +3994,17 @@ repositories do not serve yet breaks every repository install. So:
   the runner's own `PATH`: the release runners carry no `python3`. The job
   runs it under `nix shell --inputs-from .`, with `python3` for the pinned
   key fingerprints and `powershell` for the Windows script.
+- A job's steps work on every runner its labels can reach. The generic
+  `[self-hosted, linux, x64]` labels match NixOS runners (nix, no `python3`,
+  possibly no C++ compiler) and the ephemeral pool (no nix). The distro test
+  harness takes `python3` from `scripts/with-python3.sh`: the flake's where nix
+  exists, else the runner's, else a `::error::` naming both. No top-level
+  Justfile assignment needs a tool a runner may lack, since `just` evaluates
+  them before every recipe.
+- Every release job that needs nix (it runs `nix`, `just` or
+  `scripts/ci-reclaim-nix-store.sh`, or uses a setup-nix action) asks for a
+  runner that has nix: `nixos` on Linux, `nix-darwin` on macOS
+  (`tests/release_runs_on_nixos_contract.py`).
 
 _design choice, agent-upgrades 2026-12-16; the operator may overrule_
 

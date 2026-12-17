@@ -3,7 +3,7 @@
 
 [package]
 name = "ah-codex-cloud"
-description = "Client for Codex Cloud's environment configurations: list, read, create, edit and publish (CODEX-AREQ1, CODEX-AREQ2)"
+description = "Codex Cloud: environment configurations (CODEX-AREQ1, CODEX-AREQ2) and the CloudService that launches, follows and lands its threads (CENV-M7)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,10 +16,20 @@ repository.workspace = true
 # token the Codex CLI holds).
 
 [dependencies]
+# The `CloudService` trait CodexService implements (CENV-M7).
+ah-cloud-sessions = { workspace = true }
+# The Codex CLI and `gh` are run through it, never std's `Command::output`
+# (clippy.toml, #681).
+ah-process-output = { workspace = true }
+async-trait = { workspace = true }
 # The access token's `exp` claim is read from its base64url JWT payload.
 base64 = { workspace = true }
 # The default `CODEX_HOME` is `~/.codex`.
 dirs = { workspace = true }
+# The ThreadService reads: native gRPC over HTTP/2 with protobuf envelopes
+# hand-written from the Codex CLI's own client (`threads`). The same tonic
+# features as ah-otel, so no new lockfile entry.
+prost = "0.14"
 # The environment-config HTTPS calls (rustls, as every other API client here).
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -27,6 +37,13 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # The publication wait sleeps between reads.
 tokio = { workspace = true }
+tonic = { version = "0.14", default-features = false, features = [
+  "channel",
+  "codegen",
+  "tls-native-roots",
+  "tls-ring",
+] }
+tonic-prost = "0.14"
 # The base URL and its override check.
 url = { workspace = true }
 
@@ -35,3 +52,11 @@ url = { workspace = true }
 # axum line `ah-claude-cloud` uses.
 axum = { version = "0.7", features = ["tokio"] }
 tempfile = { workspace = true }
+tokio-stream = { version = "0.1", features = ["net"] }
+# The fixture ThreadService of the CENV-M7 tests is a real gRPC server.
+tonic = { version = "0.14", default-features = false, features = [
+  "channel",
+  "codegen",
+  "router",
+  "server",
+] }

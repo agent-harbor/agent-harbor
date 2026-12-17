@@ -133,6 +133,11 @@ pub struct LaunchArgs {
     /// Refuse instead of waiting for a launch slot or the spacing
     #[arg(long)]
     pub no_wait: bool,
+    /// `--service cursor`: the declared environment whose binding (written by
+    /// `ah cloud env apply`) the agent runs in; without it, Cursor picks the
+    /// repository's saved environment, else its `.cursor/environment.json`
+    #[arg(long, value_name = "ENV")]
+    pub environment: Option<String>,
     /// The cloud work queued, this launch included (default 1): the queue
     /// depth a banked-reset claim of `--account auto` is decided and logged
     /// with (CLD-AREQ17)
@@ -1351,6 +1356,7 @@ async fn account_input(
             account: Some(account.to_owned()),
             batch_id: None,
             state: Some(CloudSessionState::WaitingLimit),
+            service: Some(ah_domain_types::cloud_session::DEFAULT_CLOUD_SERVICE.to_owned()),
         })
         .await
         .map_err(|e| e.to_string())?
@@ -1405,6 +1411,7 @@ pub(super) async fn running_sessions(registry: &Registry, account: &str) -> CmdR
                 account: Some(account.to_owned()),
                 batch_id: None,
                 state: Some(state),
+                service: Some(ah_domain_types::cloud_session::DEFAULT_CLOUD_SERVICE.to_owned()),
             })
             .await
             .map_err(|e| e.to_string())?;

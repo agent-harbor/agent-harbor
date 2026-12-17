@@ -89,6 +89,11 @@ media when the question can benefit from this (screenshots, videos, etc)"*
   page with your own file tools (`fleet-ask checkout <id>` prints it), then
   `fleet-ask push <id> --note "<what changed>"`. Every surface reloads it
   ([Comments and in-place revisions](../../specs/Agent-Feedback.md#comments-and-in-place-revisions)).
+- **Boost rarely.** Pass `--priority-boost --boost-reason "<why>"` only when
+  the answer unblocks several lanes or has a short window. It moves the question
+  one level sooner, never to `urgent`, which only the operator sets; the session's
+  own priority does the rest ([Next-Item Selector](../../specs/Inbox-Prioritization.md#next-item-selector)).
+  A manager clears an unjustified boost when triaging.
 - A harness's synchronous question tool (`AskUserQuestion`, `ask_question`,
   `request_user_input`) can be turned into the same asynchronous request:
   `fleet-ask submit-from-tool --tool <name> --payload-file <f> --unlink`.
