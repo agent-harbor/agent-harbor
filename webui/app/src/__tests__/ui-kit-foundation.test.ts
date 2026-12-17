@@ -28,7 +28,7 @@ import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
 import { THEMES, type ThemeInfo } from '@agent-harbor/webui-shared/lib/themes';
-import { FEEDBACK_KIT_TOKENS } from '@agent-harbor/webui-shared/lib/feedback-postmessage';
+import { feedbackInitTheme } from '@agent-harbor/webui-shared/lib/feedback-postmessage';
 import {
   UI_KIT_TOKENS,
   UI_KIT_TONE_STATES,
@@ -438,17 +438,22 @@ describe('ui-kit chart module', () => {
 // -------------------------------------- the feedback kit's view of the bridge --
 
 describe('the feedback kit reads the one bridge', () => {
-  it('maps each of its tokens as the UI kit table does', () => {
+  it('a question form is sent every token of UI_KIT_TOKENS, resolved in the host theme', () => {
+    const { window } = new JSDOM(
+      '<!doctype html><html class="light" data-theme="daylight"></html>',
+    );
+    const root = window.document.documentElement;
     const bridge = uiKitTokensFor('feedback');
-    const statusTones: Record<string, string> = {
-      '--ah-success': '--ah-tone-success',
-      '--ah-warning': '--ah-tone-waiting',
-      '--ah-error': '--ah-tone-error',
-      '--ah-active': '--ah-tone-warning',
-    };
-    expect(Object.keys(FEEDBACK_KIT_TOKENS).length).toBe(31);
-    for (const [name, host] of Object.entries(FEEDBACK_KIT_TOKENS)) {
-      expect(host).toBe(bridge[statusTones[name] ?? name]);
+    // jsdom resolves no stylesheet: each host token is set on the root, as a theme does.
+    Object.values(bridge).forEach((host, i) =>
+      root.style.setProperty(host, `#${String(i).padStart(6, '0')}`),
+    );
+    const sent = feedbackInitTheme(root);
+    expect(sent.theme).toBe('light');
+    expect(sent.themeId).toBe('daylight');
+    expect(Object.keys(sent.tokens!).sort()).toEqual(Object.keys(bridge).sort());
+    for (const [kit, host] of Object.entries(bridge)) {
+      expect(sent.tokens![kit]).toBe(root.style.getPropertyValue(host));
     }
   });
 });

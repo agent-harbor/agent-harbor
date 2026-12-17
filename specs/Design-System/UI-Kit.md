@@ -336,8 +336,16 @@ admits the kit's classes and tokens. The classes added here join its allowlist
 (`feedback-portable-subset.json`), together with `aria-selected`,
 `aria-pressed`, `aria-sort`, `aria-expanded`, `aria-label` and `role`, so that
 a native client can map every kit control to one of its own.
+✓ Implemented (UIK-M2): the allowlist is generated from
+`FEEDBACK_PORTABLE_SUBSET` (`webui/shared/src/lib/feedback-portable-subset.ts`),
+which also holds the validator.
 
 ## The Question Kit
+
+✓ Implemented (UIK-M2, 2026-12-17): the question layer's source is
+`assets/feedback-kit/question-layer.css`; `just ui-kit-build` writes
+`feedback-kit.css` and inlines the chart module into `feedback-client.js`
+(the page has one URL and no module loader).
 
 `feedback-kit.css` is the document build of the foundation followed by the
 question layer, served at the same URL as today (`GET /api/v1/feedback-kit.css`),

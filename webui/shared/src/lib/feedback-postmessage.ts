@@ -29,75 +29,14 @@ export type FeedbackIframeMessageType =
   | 'ah.feedback.log';
 
 export const FEEDBACK_PARENT_INIT_TYPE = 'ah.feedback.init';
-
 /**
- * The feedback kit's tokens (assets/feedback-kit/feedback-kit.css) and the
- * WebUI token each one takes in `ah.feedback.init`'s `tokens`, so a custom
- * form follows every theme, not only dark/light (specs/Agent-Feedback.md,
- * specs/Design-System/Themes.md THM-4). The page is the popup surface the
- * WebUI frames it in; the main button is the theme's main action (Daylight's
- * green, not the brand blue); the chart series are the categorical lanes.
- *
- * Every row comes from the UI kit's one bridge, `UI_KIT_TOKENS` (./ui-kit-tokens.ts)
- * (specs/Design-System/UI-Kit.md § The token contract), restricted to the
- * tokens the feedback kit's stylesheet declares today. The four status names
- * the stylesheet still uses are mapped to the same WebUI tokens as their
- * tones; UIK-M2 renames them to `--ah-tone-*` with no aliases
- * (UI-Kit.md § Tones) and this becomes `uiKitTokensFor('feedback')`.
+ * The parent's theme changed while the form is open: the theme part of
+ * `init` again ({@link FeedbackInitTheme}; specs/Agent-Feedback.md § Parent →
+ * iframe messages, specs/Design-System/UI-Kit.md § How the tokens arrive).
  */
-const FEEDBACK_KIT_NAMES = [
-  '--ah-card',
-  '--ah-elevated',
-  '--ah-inset',
-  '--ah-input',
-  '--ah-hover',
-  '--ah-text',
-  '--ah-text-secondary',
-  '--ah-text-muted',
-  '--ah-heading',
-  '--ah-inverse',
-  '--ah-border',
-  '--ah-border-subtle',
-  '--ah-brand',
-  '--ah-brand-hover',
-  '--ah-brand-light',
-  '--ah-action',
-  '--ah-action-hover',
-  '--ah-action-text',
-  '--ah-chart-1',
-  '--ah-chart-2',
-  '--ah-chart-3',
-  '--ah-chart-4',
-  '--ah-chart-5',
-  '--ah-chart-6',
-  '--ah-chart-grid',
-  '--ah-chart-axis',
-] as const;
+export const FEEDBACK_PARENT_THEME_TYPE = 'ah.feedback.theme';
 
-/** The stylesheet's status names until UIK-M2, by the tone they become. */
-const FEEDBACK_KIT_STATUS_TONES = {
-  '--ah-success': '--ah-tone-success',
-  '--ah-warning': '--ah-tone-waiting',
-  '--ah-error': '--ah-tone-error',
-  '--ah-active': '--ah-tone-warning',
-} as const;
-
-function feedbackKitTokens(): Readonly<Record<string, string>> {
-  const bridge = uiKitTokensFor('feedback');
-  const pick = (name: string): string => {
-    const host = bridge[name];
-    if (!host) throw new Error(`UI_KIT_TOKENS has no ${name}`);
-    return host;
-  };
-  const tokens: Record<string, string> = { '--ah-page': pick('--ah-page') };
-  for (const name of FEEDBACK_KIT_NAMES) tokens[name] = pick(name);
-  for (const [name, tone] of Object.entries(FEEDBACK_KIT_STATUS_TONES)) tokens[name] = pick(tone);
-  return Object.freeze(tokens);
-}
-
-export const FEEDBACK_KIT_TOKENS: Readonly<Record<string, string>> = feedbackKitTokens();
-
-/** The theme part of `ah.feedback.init`'s payload. */
+/** The theme part of `ah.feedback.init`'s payload, and all of `ah.feedback.theme`'s. */
 export interface FeedbackInitTheme {
   /** The theme's base, as before: what an older kit or page keys on. */
   theme: 'dark' | 'light';
@@ -108,16 +47,18 @@ export interface FeedbackInitTheme {
 }
 
 /**
- * The theme a feedback page is told in `init`, read from the host's root:
- * its base (the `light` class), its id (`data-theme`) and the kit's tokens
- * resolved from the host's computed style.
+ * The theme a feedback page is told in `init` and `ah.feedback.theme`, read
+ * from the host's root: its base (the `light` class), its id (`data-theme`)
+ * and every kit token of the UI kit's one bridge (`UI_KIT_TOKENS`, the
+ * question form's context: specs/Design-System/UI-Kit.md § The token
+ * contract) resolved from the host's computed style.
  */
 export function feedbackInitTheme(root: HTMLElement): FeedbackInitTheme {
   const theme = root.classList.contains('light') ? 'light' : 'dark';
   const themeId = root.getAttribute('data-theme') ?? undefined;
   const style = root.ownerDocument.defaultView?.getComputedStyle(root);
   const tokens: Record<string, string> = {};
-  for (const [kit, host] of Object.entries(FEEDBACK_KIT_TOKENS)) {
+  for (const [kit, host] of Object.entries(uiKitTokensFor('feedback'))) {
     const value = style?.getPropertyValue(host).trim();
     if (value) tokens[kit] = value;
   }

@@ -15,6 +15,11 @@ node_modules
 # The UI kit's builds (webui/app/scripts/build-ui-kit.ts): a test compares
 # them byte for byte with a fresh build, so they keep the generator's format.
 assets/ui-kit/built/
+# The Question Kit's generated files (same build): the stylesheet, the
+# helper (its inlined chart module region) and the portable subset's allowlist.
+assets/feedback-kit/feedback-kit.css
+assets/feedback-kit/feedback-client.js
+assets/feedback-kit/feedback-portable-subset.json
 
 # Config files (keep original formatting)
 *.json

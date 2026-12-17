@@ -15,14 +15,18 @@ optional; plain HTML with hand-written `postMessage` still works
 
 Copy the nearest one into your content directory and edit it:
 
-| Template               | For                                                         |
-| ---------------------- | ----------------------------------------------------------- |
-| `chart-with-control`   | a number picked while seeing its effect (slider + chart)    |
-| `compare-designs`      | two or three designs side by side, pick one, say why        |
-| `confirm-diff-diagram` | yes/no on a change: a diff, a diagram, a risk, conditions   |
-| `notice-video`         | something to see, not decide: a video and an acknowledgment |
+| Template               | For                                                           | Portable |
+| ---------------------- | ------------------------------------------------------------- | -------- |
+| `portable-decision`    | a choice from numbers, a chart and a table: markup only       | yes      |
+| `chart-with-control`   | a number picked while seeing its effect (slider + live chart) | no       |
+| `compare-designs`      | two or three designs side by side, pick one, say why          | no       |
+| `confirm-diff-diagram` | yes/no on a change: a diff, a diagram, a risk, conditions     | no       |
+| `notice-video`         | something to see, not decide: a video and an acknowledgment   | no       |
 
 They live in `assets/feedback-kit/templates/` of the Agent Harbor checkout.
+Start from `portable-decision` unless the question needs a live preview
+(nested pages), a video or a control that redraws as it moves: those use
+`iframe`, `video` or a script, which the portable subset (below) leaves out.
 
 ## The page
 
@@ -61,35 +65,56 @@ WebUI gives it.
 
 Rules of the sandbox: no CDN, no external fetch, no form navigation. Anything
 you load (images, video, a library) goes inside the content directory and is
-referenced by a relative path. Inline `<style>` and `<script>` are fine.
+referenced by a relative path. Inline `<style>` and `<script>` work, but see
+[Script](#script-rarely) and [Portable forms](#portable-forms).
 
 ## Styles: `feedback-kit.css`
 
-Write plain semantic HTML; it looks like the WebUI in every theme (the theme
-follows the WebUI's: the WebUI sends its resolved `--ah-*` tokens, so use
-those variables and the page follows Fjord, Daylight and the rest too). Styled without classes: headings, `p`, `small`, `a`,
-`code`, `pre`, `blockquote`, `table` (`td.num` right-aligns numbers),
-`fieldset`/`legend`, `label`, every `input`, `select`, `textarea`, `output`,
-`button`, `img`, `video`, `iframe`, `figure`/`figcaption`.
+The stylesheet is the Agent Harbor UI kit (specs/Design-System/UI-Kit.md):
+the shared foundation, the same controls extension pages use, plus a few
+classes for questions. Write plain semantic HTML; it looks like the WebUI in
+every theme and follows a theme switch while the form is open. The whole
+foundation, every control and class, is shown in the catalog: Storybook story
+`Design System/UI Kit` (UI-Kit.md § Classes lists them).
 
-| Class        | Does                                                                  |
-| ------------ | --------------------------------------------------------------------- |
-| `ah-stack`   | children one under the other, evenly spaced                           |
-| `ah-row`     | children side by side, wrapping; `ah-grow` on a child stretches it    |
-| `ah-grid`    | cards in as many columns as fit (`style="--ah-grid-min: 160px"`)      |
-| `ah-card`    | a bordered panel; on a `<label>` around a radio, a selectable card    |
-| `ah-compare` | 2–3 candidates side by side at equal scale (stacks on narrow screens) |
-| `ah-callout` | a highlighted note; add `ah-warning`, `ah-danger` or `ah-success`     |
-| `ah-actions` | the submit row, buttons at the end (`ah-start` on one pushes it left) |
-| `ah-muted`   | secondary text                                                        |
-| `ah-primary` | a primary button (a `data-ah-submit` button is primary by default)    |
-| `ah-danger`  | a destructive button                                                  |
-| `ah-diff`    | on `<pre>`: one `<span class="file\|hunk\|add\|del">` per diff line   |
+Styled without classes: headings, `p`, `small`, `a`, `code`, `kbd`, `pre`,
+`blockquote`, `table` (`td.num` right-aligns numbers), `dl`, `details`,
+`fieldset`/`legend`, `label`, every `input`, `select`, `textarea`, `output`,
+`progress`, `meter`, `button` (a plain one is secondary), `img`, `video`,
+`iframe`, `figure`/`figcaption`.
+
+| Class                                          | Does                                                                                 |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `ah-stack`                                     | children one under the other, evenly spaced                                          |
+| `ah-row`                                       | children side by side, wrapping; `ah-grow` on a child stretches it                   |
+| `ah-grid`                                      | cards in as many columns as fit (`style="--ah-grid-min: 160px"`)                     |
+| `ah-split`                                     | main and side columns, one column when narrow                                        |
+| `ah-card`                                      | a bordered panel; on a `<label>` around a radio, a selectable card                   |
+| `ah-compare`                                   | 2–3 candidates side by side at equal scale (stacks on narrow screens)                |
+| `ah-callout`                                   | a highlighted note (brand tint); with a tone class, that tone's tint                 |
+| `ah-tone-<state>`                              | a tone: `success`, `error`, `warning`, `waiting`, `active`, `queued`, `paused`, …    |
+| `ah-badge`, `ah-dot`                           | a status word or dot, in the tone class it carries                                   |
+| `ah-kpi-strip`                                 | headline numbers: `<dl class="ah-kpi-strip"><div><dt>label</dt><dd>value</dd></div>` |
+| `ah-stacked-bar`                               | a proportional bar of `<span class="ah-tone-…" style="flex-grow: N">`, `aria-label`  |
+| `ah-table`, `ah-scroll-x`                      | a data table (sticky header, hairline rows); a sideways scroll box for a wide one    |
+| `ah-btn-primary`                               | a primary button (a `data-ah-submit` button is primary unless `data-ah-secondary`)   |
+| `ah-btn-danger`, `ah-btn-ghost`                | a destructive button; a button with no edge                                          |
+| `ah-actions`                                   | the submit row, buttons at the end (`ah-start` on one pushes it left)                |
+| `ah-muted`, `ah-mono`                          | secondary text; monospace                                                            |
+| `ah-diff`                                      | on `<pre>`: one `<span class="file\|hunk\|add\|del">` per diff line                  |
+| `ah-file-ref`, `ah-file-sidebar`               | a link to a packaged file (`href="files/…"`); a list of them beside the form         |
+| `ah-toolbar`, `ah-tabs`, `ah-chip`, `ah-empty` | shown in the catalog; in a form, prefer radios and `details` (they need no script)   |
+
+Kit 2 renamed the status colours, callout modifiers and button classes of
+kit 1 to the tone and `ah-btn-` classes above, with no aliases: a stored form
+that still uses an old name renders and submits, in the kit's neutral colours.
 
 Colours, if you need them in your own CSS: `var(--ah-text)`,
-`--ah-text-secondary`, `--ah-text-muted`, `--ah-page`, `--ah-card`,
-`--ah-border`, `--ah-brand`, `--ah-action` (the main button), `--ah-success`, `--ah-warning`, `--ah-error`,
-`--ah-chart-1` … `--ah-chart-6`. Never hard-code a colour: it breaks a theme.
+`--ah-text-secondary`, `--ah-text-muted`, `--ah-heading`, `--ah-page`,
+`--ah-card`, `--ah-border`, `--ah-border-subtle`, `--ah-brand`, `--ah-action`
+(the main button), `--ah-tone-<state>` and `--ah-tone-<state>-text` (a tone's
+fill and its words), `--ah-chart-1` … `--ah-chart-6`. Never hard-code a
+colour: it breaks a theme.
 
 ## Fields: `feedback-client.js`
 
@@ -115,20 +140,41 @@ typed by the control:
   keeps the submit buttons disabled until it is filled.
 - The frame's height follows your page by itself.
 
-## Script, when you need behaviour
+## Script, rarely
+
+The kit needs no script: fields, required fields, submit, layout and charts
+all work from markup. Write script only when interactivity strongly improves
+the operator's decision, such as a chart that redraws as a slider moves. A
+form with a script of its own still runs in the WebUI's sandbox, but it is
+not portable (below).
 
 ```js
 AhFeedback.values(); // what data-ah-submit would send
 AhFeedback.submit(response); // send any JSON yourself
 AhFeedback.cancel();
 AhFeedback.onInit(ctx => {}); // ctx.theme ('dark'|'light'), ctx.themeId, ctx.tokens, ctx.locale, ctx.taskId
+AhFeedback.onTheme(theme => {}); // the WebUI's theme changed: {theme, themeId, tokens}, already applied
 AhFeedback.chart(el, spec); // returns {update(spec)}
 ```
 
-## Charts: `AhFeedback.chart(el, spec)`
+## Charts
 
-Draws inline SVG in the kit's palette, both themes, into `el` (an empty
-`<div>`):
+With no script, declare it: the kit draws it in its palette, in every theme.
+
+```html
+<figure
+  data-ah-chart='{"type": "bar", "x": ["q1", "q2"], "series": [{"name": "reads", "values": [12, 30]}]}'
+>
+  <figcaption>Reads by quarter.</figcaption>
+</figure>
+```
+
+The spec is JSON (at most 64 KiB, 24 series, 5000 points); a series may
+take a tone instead of the palette's next colour (`"tone": "success"`). A
+spec that does not parse leaves the caption.
+
+With script, `AhFeedback.chart(el, spec)` draws the same spec into `el` (an
+empty `<div>`) and redraws it on `update`:
 
 ```js
 // <div id="plot"></div>
@@ -152,6 +198,21 @@ slider.addEventListener('input', () => chart.update({ ...spec, markers: [{ x: +s
 
 Bars group the series per category. A legend is drawn when there is more
 than one series or the series is named.
+
+## Portable forms
+
+A form inside the portable subset renders in clients with no browser engine
+(a native or terminal client), translated into their own controls
+(specs/Agent-Feedback.md § The portable subset). The subset is the kit's
+classes, the elements above except `iframe` and `video`, the ARIA states
+the kit styles (`aria-selected`, `aria-pressed`, `aria-sort`,
+`aria-expanded`, `aria-label`, `role`), and author CSS limited to layout,
+box, colour (`var(--ah-*)`) and type, with element, class and id selectors.
+No script of the form's own. The allowlist is
+`assets/feedback-kit/feedback-portable-subset.json`; the validator
+`validatePortableForm` (`webui/shared/src/lib/feedback-portable-subset.ts`)
+reports each violation with its line. Aim for it unless the question needs
+more.
 
 ## Check your page before you create the request
 

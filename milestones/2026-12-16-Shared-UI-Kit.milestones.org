@@ -175,37 +175,72 @@
    :END:
 
 *** Deliverables
-    - [ ] =feedback-kit.css= built as the document build plus the question layer (submit row, title hiding, diff, annotations, =ah-file-ref= and the referenced-files sidebar), served at the same URL.
-    - [ ] =feedback-client.js= uses the shared chart module and handles =ah.feedback.theme=.
-    - [ ] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
-    - [ ] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
-    - [ ] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
-    - [ ] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
+    - [X] =feedback-kit.css= built as the document build plus the question layer (submit row, title hiding, diff, annotations, =ah-file-ref= and the referenced-files sidebar), served at the same URL.
+    - [X] =feedback-client.js= uses the shared chart module and handles =ah.feedback.theme=.
+    - [X] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
+    - [X] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
+    - [X] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
+    - [X] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
 
 *** Verification
     - test_name: feedback kit templates render unchanged
-      description: Each template under assets/feedback-kit/templates renders pixel-identically before and after the change in Neon Cyan and Figma Clean, and collects and submits the same typed values.
-      status: pending
-      vacuity_guard: each template's screenshot is non-blank and its submit posts a non-empty response
+      description: Each template under assets/feedback-kit/templates, rendered with the kit before UIK-M2 (231c4850df) and after it in Neon Cyan and Figma Clean, collects and submits the same typed values; the before/after differences are written as a report (diff images, each changed band and the elements in it) for a visual check against the foundation's intended changes (no callout edge bar, the 8 px grid gutter, defaults regenerated from app.css, tone-token buttons, the kit select chevron); and this tree's captures are pinned as the pixel-identical regression baseline (webui/app/scripts/question-kit-baseline/, equal up to the raster's rounding: no channel differs by more than 2). Amended 2026-12-17 by agy-cloud-mgr (q-20261217T204920-e3224a): the approved foundation changes the look, so old and new cannot be pixel-identical.
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, two consecutive runs: 5 templates x Neon Cyan and Figma Clean, non-blank, identical typed submits before and after for the 4 that existed, the diff report written to target/question-kit-visual/<run>/question-kit-diff-report.md, and all 10 captures equal to the pinned baseline)
+      vacuity_guard: each template's capture is non-blank (more than 8 colours, more than 2 % inked, taller than 300 px) and its submit posts a non-empty response
+      negative_control: two captures of the same tree are identical (the baseline's determinism)
     - test_name: open form follows a theme switch
       description: With a form open in the WebUI, switching from Neon Cyan to Daylight changes the form's submit fill to Daylight's --action-primary without a reload.
-      status: pending
-      falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red
-      negative_control: a form that ignores the message keeps working on its opening theme
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, story Components/TaskDetails/FeedbackFormFrame: rgb(143, 245, 255) then rgb(31, 136, 61), no reload of the page or the frame; the page side in question-kit.test.ts)
+      falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red (applied to FeedbackFormFrame.tsx 2026-12-17: the submit stayed rgb(143, 245, 255); restored)
+      negative_control: a form that ignores the message keeps working on its opening theme (story IgnoresTheme: data-theme dark and its background unchanged after the switch, and it submits)
     - test_name: portable subset admits the kit
       description: A form using every kit class validates as portable; adding a script element still makes it non-portable.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit, question-kit.test.ts; each template gives its declared verdict: portable-decision portable, the other four not, with their violations)
+      vacuity_guard: the form holds every class of the allowlist, and the allowlist names every class the kit CSS defines (at least 40)
+      negative_control: a disallowed property, selector, at-rule, element, event handler and an old ah- class are each reported with their line
     - test_name: legacy kit names are gone
       description: No file of the repository (kit CSS, its reference, templates, the bridge, the guides) names --ah-success, --ah-error, --ah-warning, --ah-active, the callout modifiers ah-warning, ah-danger, ah-success, or button.ah-primary and button.ah-danger, and the kit CSS defines no alias for them.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit, question-kit.test.ts)
       vacuity_guard: the scan covers assets/feedback-kit, assets/ui-kit, webui/shared/src/lib and ah-lib/guides and reads at least one file in each
-      falsifying_mutation: re-adding --ah-warning to the kit CSS turns the test red
+      falsifying_mutation: re-adding --ah-warning to the kit CSS turns the test red (applied to assets/feedback-kit/feedback-kit.css 2026-12-17: two tests red; restored)
+      negative_control: the tone names that replaced them are not reported
     - test_name: a stored form with an old name still renders
       description: A form using --ah-warning and class ah-danger renders and submits; those elements take the kit's neutral colours.
-      status: pending
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh: the ah-danger callout has the plain callout's fill, var(--ah-warning) text the text colour, button.ah-danger the plain button's edge and colours, and it submits; jsdom half in question-kit.test.ts)
+      negative_control: a callout with a tone class differs from the plain one
     - test_name: a question form's own script still runs
       description: A template with an inline script (outside the portable subset) runs it in the sandboxed iframe, is reported portable false, and uses the kit's controls as a script-free form does.
-      status: pending
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, story ScriptedForm: chart-with-control in sandbox="allow-scripts" with an opaque origin draws two series through the kit and redraws on its slider, its submit fill equals the script-free KitForm's, it submits {"memoryBudgetMb":1536,"note":""}; question-kit.test.ts: the validator reports one violation, the script)
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: The feedback kit; Parent → iframe messages; The portable subset
+      summary: The kit is the Question Kit layer (implemented); ah.feedback.theme implemented with AhFeedback.onTheme; the declarative chart; the fifth template (portable-decision) and which templates are portable; the allowlist and validator exist, the server endpoint and create-time validation stay proposed; the Observed line says each template gives its declared verdict.
+      approval: non-normative status and Observed notes; the template verdicts decided by agy-cloud-mgr (q-20261217T205110-15686a)
+    - spec: specs/Design-System/UI-Kit.md
+      sections: The portable subset; The Question Kit
+      summary: Implemented markers naming the question layer source, the build and the allowlist's source.
+      approval: status notes only
+
+*** Implementation Details
+    - The question layer's source is assets/feedback-kit/question-layer.css; just ui-kit-build writes feedback-kit.css (the document build, its header replaced, then the layer), feedback-client.js's chart region and feedback-portable-subset.json. The three are generated, kept out of prettier, and question-kit.test.ts compares them with a fresh build.
+    - feedback-client.js stays a classic script at one URL (sandboxed pages have no module loader and an opaque origin): the build inlines assets/ui-kit/ah-chart.js between two markers as a local AhChart, its exports an object. The helper also draws every figure[data-ah-chart] on start and on a width change, so a portable form plots with no script.
+    - ah.feedback.theme replaces the previous theme's tokens (a token the new theme does not send returns to the kit's own value), is ignored before init and from any window but the parent, and runs the page's AhFeedback.onTheme handlers. kitVersion is 2.0.0 (the rename breaks kit 1 names).
+    - FeedbackFormFrame watches the root's data-theme, class and style with a MutationObserver after init and posts the theme when what it would send changed.
+    - FEEDBACK_KIT_TOKENS is gone: feedbackInitTheme sends every row of uiKitTokensFor('feedback').
+    - The portable subset (decided by agy-cloud-mgr, q-20261217T204735-2d3cd3): the allowlist and a validator over a parsed Document (line numbers from the source) in webui/shared; no REST endpoint and no create-time validation yet. It admits the page skeleton (the kit's stylesheet and helper), the kit's classes and the ARIA states; an ah- class the kit does not define is a violation, so a renamed name is reported.
+    - The template captures (test 1) render each page at the top level with the base theme's init and no host tokens, so the kit's own defaults are compared; the video is masked, the viewport is sized to the page (a resize moves the submit row's scroll-driven fade), the theme's transitions are let finish, and Chromium rasterizes in software. Even so, between page loads it rounds a few anti-aliased corner pixels either way (measured: up to 16 pixels a page, each by 1 or 2 in one channel), so the baseline is the PNGs themselves, compared with a tolerance of 2 per channel, with the browser version and platform that pinned them; another browser skips the pixel comparison and says so. On arch the browser is the system Chromium (PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium).
+    - The browser checks avoid the Pages/* stories: the new component story Components/TaskDetails/FeedbackFormFrame mounts the frame with a template's REST path (Storybook serves the templates there; fb-log-retention is the portable template).
+
+*** Key Source Files
+    - assets/feedback-kit/question-layer.css - the question layer's source.
+    - assets/feedback-kit/feedback-kit.css, feedback-client.js, feedback-portable-subset.json - generated (and the helper's hand-written rest).
+    - assets/feedback-kit/templates/portable-decision/index.html - the portable template.
+    - webui/shared/src/lib/feedback-portable-subset.ts - the allowlist and the validator.
+    - webui/shared/src/lib/feedback-postmessage.ts - FEEDBACK_PARENT_THEME_TYPE, feedbackInitTheme over UI_KIT_TOKENS.
+    - webui/app/src/components/task-details/FeedbackFormFrame.tsx - posts ah.feedback.theme; FeedbackFormFrame.stories.tsx.
+    - webui/app/scripts/ui-kit/build.ts, build-ui-kit.ts - buildFeedbackKit, inlineChartModule.
+    - webui/app/src/__tests__/question-kit.test.ts - the unit guards; webui/app/scripts/question-kit-visual-check.ts, scripts/test-question-kit-visual.sh - the browser guards.
 
 ** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
    :PROPERTIES:

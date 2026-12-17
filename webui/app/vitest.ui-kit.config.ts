@@ -18,7 +18,11 @@ export default defineConfig({
   resolve: { alias: sourceAliases(__dirname) },
   test: {
     environment: 'node',
-    include: ['src/__tests__/ui-kit-foundation.test.ts', 'src/__tests__/feedback-kit.test.ts'],
+    include: [
+      'src/__tests__/ui-kit-foundation.test.ts',
+      'src/__tests__/feedback-kit.test.ts',
+      'src/__tests__/question-kit.test.ts',
+    ],
     testTimeout: 60_000,
   },
 });
