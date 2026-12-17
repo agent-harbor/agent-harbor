@@ -15,6 +15,11 @@
 //!   (Claude Code's is `ah_claude_cloud::service::ClaudeService`), and
 //!   [`cloud_service::PlannedService`] for a service whose implementation is
 //!   a later milestone;
+//! * [`copilot`]: GitHub Copilot cloud agent's [`CloudService`], over `gh`
+//!   (CENV-M6);
+//! * [`cursor_cloud`]: Cursor cloud agents and Grok Build as a
+//!   [`CloudService`] over Cursor's Cloud Agents API, with `grok cloud send`
+//!   as the launch route without an API key (CENV-M5);
 //! * [`binding`]: which rendered digest each service environment carries,
 //!   `apply` (written only when the digest changed) and drift;
 //! * [`antigravity`]: Antigravity remote agents' [`CloudService`], over
@@ -27,6 +32,8 @@ pub mod access;
 pub mod antigravity;
 pub mod binding;
 pub mod cloud_service;
+pub mod copilot;
+pub mod cursor_cloud;
 pub mod declaration;
 pub mod render;
 pub mod service;

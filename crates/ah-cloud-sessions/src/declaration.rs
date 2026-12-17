@@ -673,7 +673,8 @@ const SECRET_KEY_WORDS: [&str; 7] = [
 
 /// GitHub credential prefixes, which `ah_domain_types::secret_patterns`
 /// does not detect (<https://github.blog/engineering/platform-security/behind-githubs-new-authentication-token-formats/>).
-const GITHUB_TOKEN_PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+pub(crate) const GITHUB_TOKEN_PREFIXES: [&str; 6] =
+    ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
 
 /// Refuse any value the file may not hold (spec § The declaration: "The
 /// file never holds a credential").

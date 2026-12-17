@@ -41,8 +41,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
 use super::commands::{
-    CloudCommandFailed, CmdResult, Ctx, LandArgs, RegistryLandRecorder, SendArgs, StatusArgs,
-    print_land_report, warn_unshared,
+    CloudCommandFailed, CmdResult, Ctx, LandArgs, SendArgs, StatusArgs, warn_unshared,
 };
 use super::registry::Sharing;
 use crate::rest_cli::write_stdout_line;
@@ -769,17 +768,7 @@ pub(super) async fn land(ctx: &Ctx, args: &LandArgs) -> CmdResult<()> {
         })
         .await
         .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), json))?;
-    let mut recorder = RegistryLandRecorder {
-        registry: &registry,
-        session_id: args.id.clone(),
-        service: ServiceId::Codex.as_str().to_owned(),
-        sharing: None,
-    };
-    let report = super::land::land(&request, &mut recorder)
-        .await
-        .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), json))?;
-    let sharing = recorder.sharing.clone().unwrap_or(Sharing::LocalOnly);
-    print_land_report(ctx, &report, &sharing)
+    super::commands::run_land(ctx, &request, &registry, ServiceId::Codex.as_str()).await
 }
 
 #[cfg(test)]

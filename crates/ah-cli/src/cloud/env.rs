@@ -361,8 +361,9 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// and Codex's need their logins; Antigravity's drives agy (CENV-M8); the
-/// others are later milestones.
+/// needs its login, Codex's its Codex login (CENV-M7), Cursor's its API key
+/// (`CURSOR_API_KEY`, CENV-M5), Copilot's runs `gh` (CENV-M6), Antigravity's
+/// drives agy (CENV-M8).
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -377,8 +378,14 @@ fn cloud_service(
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
         ServiceId::Codex => Ok(Box::new(super::codex::codex_service(None, json)?)),
+        // `gh` on PATH; secret values from `AH_CLOUD_SECRET_<NAME>`
+        // (spec § The Copilot cloud agent route).
+        ServiceId::Copilot => Ok(Box::new(ah_cloud_sessions::copilot::CopilotService::new(
+            Box::new(ah_cloud_sessions::copilot::gh::GhCli::default()),
+            Box::new(ah_cloud_sessions::copilot::EnvSecretSource),
+        ))),
+        ServiceId::Cursor => Ok(Box::new(super::cursor::service(None))),
         ServiceId::Antigravity => Ok(Box::new(antigravity_service(json)?)),
-        other => Ok(Box::new(PlannedService(other))),
     }
 }
 

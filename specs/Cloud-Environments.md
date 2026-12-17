@@ -6,8 +6,9 @@
 CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `@agy-cloud-mgr`.
 Implemented: the Codex environment writes of CODEX-M1; the declaration, the renderers and
 `ah cloud env render` (CENV-M3); the `CloudService` core, `--service`, the registry's `service`
-and `ah cloud env apply|status` with device bindings (CENV-M4); Antigravity's `CloudService` over
-`agy --remote-agent` in a pty (CENV-M8); the Codex `CloudService` (CENV-M7). Drafted by
+and `ah cloud env apply|status` with device bindings (CENV-M4); the Copilot cloud agent's
+`CloudService`, apply, launch, follow and land (CENV-M6); the Codex `CloudService` (CENV-M7);
+Antigravity's `CloudService` over `agy --remote-agent` in a pty (CENV-M8). Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -363,13 +364,67 @@ in a pty through `ah cloud launch`). Codex's is `ah_codex_cloud::CodexService` (
   patch bundle. A changed path outside the repository refuses the patch.
 - **answer** is `unsupported`: approvals are answered in the Codex app.
 
-Antigravity's is `ah_cloud_sessions::antigravity::AntigravityService` (§ Antigravity's
-`CloudService` below). Cursor and Copilot are `PlannedService` until their milestones: they
-render, and every call answers `unsupported` naming the milestone. The task
+Cursor's (and Grok Build's) is `ah_cloud_sessions::cursor_cloud::CursorService`, over
+Cursor's Cloud Agents API v1 (§ Cursor below), and Antigravity's is
+`ah_cloud_sessions::antigravity::AntigravityService` (§ Antigravity's `CloudService` below).
+Copilot's is described next. The task
 states (`CloudState`, `DerivedState`, `PendingAction`) and the watcher's pure half (`watch`:
 events, attention routing, batch completion, the limit follow-up) moved to `ah-cloud-sessions`;
 `ah-claude-cloud` re-exports them under their old paths. Its usage windows and depletion policy
 stay with it: they are Claude's own limits.
+
+GitHub Copilot's implementation is `ah_cloud_sessions::copilot::CopilotService` (CENV-M6). It
+drives the `gh` CLI (2.80 or newer; every call through one `GhRunner`, so tests substitute a
+scripted runner or a mock `gh` on `PATH`) and is described in § The Copilot cloud agent route.
+
+### The Copilot cloud agent route
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4; CPAF-AREQ3.
+
+A Copilot environment is a repository (`services.copilot.repo`); its binding's environment id is
+`owner/name` and its account is `default`.
+
+- **apply** (only when the rendered digest changed, as for every service) first reads every
+  value the rendering's secrets need from the operator's environment, `AH_CLOUD_SECRET_<NAME>`
+  for the secret `<NAME>`, and refuses with `secret_missing`, naming the variable and writing
+  nothing, when one is unset. It then writes, in this order, so the workflow never runs without its
+  secret:
+  1. each secret as an **Agents** secret, `gh secret set <NAME> --app agents --repo owner/name`,
+     the value on standard input (never an argument, an environment variable of `gh`, a log line
+     or an error message: any echo of it in `gh`'s output is replaced by `[secret]`);
+  2. the repository variable `COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` with `gh variable
+set`, or its deletion with `gh variable delete` when the rendering has no hosts (a variable
+     already absent is not an error);
+  3. each _commit_ artifact (`.github/workflows/copilot-setup-steps.yml`) through the contents
+     API on the default branch, `PUT /repos/{o}/{r}/contents/{path}` with the current blob's
+     `sha`, and no write when the file already holds the rendered text. The commit message is
+     `chore(copilot): apply cloud environment <env> (<digest prefix>)`. A refusal names the
+     scopes the `gh` login needs (`repo` and `workflow`).
+- **launch** runs `gh agent-task create -F - --repo owner/name [--base <revision>]`, the prompt
+  on standard input; the revision rides on the task's one repository, `owner/name@<branch>`, as
+  `TaskSpec::repos` carries it. The session id is the agent session's id (a UUID), read from the
+  `…/pull/<n>/agent-sessions/<id>` URL `gh` prints, else from the first UUID in its output; output
+  with neither is `launch_refused`. A task has one repository.
+- **Errors.** HTTP 403 on launch is `copilot_agent_disabled` (exit 13), saying that the Copilot
+  coding agent is off for the account or the repository and where it is enabled (the personal
+  Copilot settings, or the organization's Copilot policies and its repository access); Track G
+  measured 403 from `copilot-swe-agent` with that policy off. HTTP 403 on apply is `forbidden`,
+  naming the scopes. HTTP 401 or no `gh` login is `login_missing` (exit 3); HTTP 404 is
+  `not_found` (exit 4); any other failure is `gh_failed` with the last lines of `gh`'s error
+  output, credential-shaped text blanked.
+- **follow** reads `gh agent-task view <id> --json …`. Its `state` maps: `queued` and
+  `in_progress` to `running`; `completed` to `finished`; `idle` and `waiting_for_user` to `idle`;
+  `failed`, `timed_out` and `cancelled` to `failed`; anything else to `unknown`, with the
+  service's word kept as the detail. The poll cursor is the task's `updatedAt`; an unchanged task
+  yields no event.
+- **send** comments `@copilot <message>` on the task's pull request (`gh pr comment
+--body-file -`). **answer** is `unsupported`: Copilot asks for no approvals.
+- **result** is the task's pull request; **land** reads its head branch and head repository
+  (`gh pr view`, `gh repo view … --json url`) and runs CLD-AREQ9's lander on that branch, with the
+  same refusals: a session that is not finished, idle or archived is not landed.
+- **Commands.** `ah cloud --service copilot` runs `launch` (one `--repo`; `--revision` is the
+  base branch), `status <id>` and `land <id>`; each writes the registry record with `service =
+copilot`. Every other command answers `unsupported` (exit 18).
 
 `ServiceEvent` maps onto CLD-AREQ2's states by one shared function per service, tested with
 fixtures. A capability a service lacks (`answer` on Codex) returns a named
@@ -444,14 +499,13 @@ ah cloud fit <env|selector> [--service <s>] [--json]  # CENV-AREQ5 verdict and f
 
 `--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
 anything is read, with code `unsupported` (exit 18), naming the milestone that implements that
-service's `CloudService` (Cursor CENV-M5, Copilot CENV-M6).
-Session commands run on Claude Code, and `status`, `send` and `land` also on Codex
-(`--service codex <thread>`); a Codex task is started by `ah cloud codex launch <env> --prompt
-<text> [--account <a>]` in the environment's Codex binding on this device, and `launch`,
-`log`, `watch` and `approve` with `--service codex` are refused (exit 18) naming what to use
-instead. Each Codex command records the thread in the registry with service `codex`. `list
---registry` filters the service-neutral registry by service; `env` takes any service; `aws`
-refuses the flag, and `codex` accepts only `--service codex`.
+service's `CloudService`. The session commands run on Claude Code and Cursor, `launch`,
+`status` and `land` also on Copilot (§ The Copilot cloud agent route), and `status`, `send`
+and `land` also on Codex (`--service codex <thread>`); a Codex task is started by `ah cloud
+codex launch <env> --prompt <text> [--account <a>]` in the environment's Codex binding on this
+device, and `launch`, `log`, `watch` and `approve` with `--service codex` are refused (exit 18) naming what to use instead. Each Codex command records the thread in the registry with
+service `codex`. `list --registry` filters the service-neutral registry by service; `env`
+takes any service; `aws` refuses the flag, and `codex` accepts only `--service codex`.
 
 - **`env apply`** renders each named service (all declared ones without `--service`) and, for
   each account, calls the service's write path only when the rendered digest differs from the
@@ -473,6 +527,46 @@ refuses the flag, and `codex` accepts only `--service codex`.
 `ah agent start --cloud` and `ah task`'s `cloud-*` agent types route into `ah cloud launch`
 instead of the browser-automation stubs of `ah-cli/src/cloud_coding.rs`
 ([specs/CLI/task.md](CLI/task.md) § Cloud Agent Support is replaced by a pointer here).
+
+### Cursor
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+
+`CursorService` uses Cursor's Cloud Agents API v1 (public OpenAPI,
+`https://cursor.com/docs-static/cloud-agents-openapi.yaml`, read 2026-12-17) with a dashboard API
+key (`CURSOR_API_KEY`, sent as `Authorization: Bearer`; `AH_CURSOR_API_BASE_URL` overrides the
+host, `https` or loopback `http` only, and no redirect is followed). Grok Build cloud agents are
+Cursor agents: `AH_CURSOR_MODEL` (for example `grok-4.7`) is the model of every launch, Cursor's
+configured default when unset.
+
+- **`env apply --service cursor`**: the rendered `.cursor/environment.json` is the environment's
+  `environmentJson`. Apply replaces it on the bound environment (`PATCH /v1/environments/{id}`);
+  without a binding, or when the bound environment is gone (404), it adopts the account's
+  environment of the same name, else creates one (`POST /v1/environments`, owner
+  `AH_CURSOR_ENV_OWNER`, default `personal`, with the declared repositories); a name taken meanwhile
+  (`409 environment_name_conflict`) adopts the id Cursor answers. It then starts a build
+  (`POST /v1/environments/{id}/builds`), so agents start from an image whose `install` (the
+  committed `.cursor/ah-setup.sh`, which restores the bundle) already ran. A failed write or build
+  records no binding. Secrets are not written (CENV-M0 probe).
+- **`launch --service cursor`**: `POST /v1/agents` with `autoCreatePR`, in the environment
+  `--environment <env>` names (by its bound environment's name; an environment not applied to the
+  account is refused, code `not_applied`), else on `--repo` (`--revision` is the first
+  repository's `startingRef`). The agent id (`bc-<uuid>`) is the session id; the launch facts are
+  recorded under service `cursor`. Without an API key, `grok cloud send --model <model> -m
+<prompt>` launches from the current checkout (unified `grok` 2.0.21 or newer; an older `grok`
+  answers `unsupported`, naming that version); following still needs the key.
+- **Follow** (`status`, `log [--follow]`, `watch [--batch]`): the agent's newest run. Its status
+  maps onto the fixed states: `CREATING`, `RUNNING`, `WAITING_FOR_BACKGROUND_WORK` are `running`;
+  `FINISHED` `finished`; `CANCELLED` `idle` (the agent takes follow-ups); `ERROR` and `EXPIRED`
+  `failed`; an `ARCHIVED` agent is `archived`; any other status, or no run, `unknown`.
+- **`send`**: a follow-up run; while a run is active (`409 agent_busy`) the prompt is steered into
+  it (`delivery: steer`).
+- **`land`**: the branch the agent pushed (`git.branches`, the pull request's head) in the
+  repository it pushed to, landed by `ah cloud land`'s git route once the agent stopped.
+- `approve` (Cursor's API has no approvals), `preflight` and `resets` (Claude Code's) answer
+  `unsupported`. Errors keep the stable codes: no key `login_missing` and a refused key
+  `login_expired` (exit 3), `not_found` (4), `session_archived` (7), a malformed id
+  `invalid_session_id` (2).
 
 ### Fit
 
