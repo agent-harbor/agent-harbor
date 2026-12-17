@@ -12,6 +12,10 @@
 
 import type { OnboardingWizardProps } from '@agent-harbor/platform-contract/onboarding';
 
+import {
+  createOnboardingAdvancedSettingsVM,
+  type OnboardingAdvancedSettingsVM,
+} from '../../components/onboarding/session-import-settings';
 import type { OnboardingPageServices } from './services';
 
 /**
@@ -22,15 +26,44 @@ import type { OnboardingPageServices } from './services';
  */
 export const ONBOARDING_SUCCESS_PATH = '/welcome?next=/portal';
 
-export type OnboardingPageVM = Required<OnboardingWizardProps>;
+export interface OnboardingPageVM extends Required<OnboardingWizardProps> {
+  /** Non-mandatory Advanced settings modal & third-party session import tree state. */
+  advancedSettings: OnboardingAdvancedSettingsVM;
+  /**
+   * Persist onboarding completion with the current third-party session import
+   * selection (defaults to `"Import all"` if Advanced settings was never opened).
+   */
+  completeOnboarding: () => Promise<void>;
+}
 
 export function createOnboardingPageVM(
   services: OnboardingPageServices,
   options: { navigate: OnboardingWizardProps['navigate'] },
 ): OnboardingPageVM {
+  const advancedSettings = createOnboardingAdvancedSettingsVM();
+  let completionPromise: Promise<void> | null = null;
+
+  const completeOnboarding = (): Promise<void> => {
+    if (!completionPromise) {
+      completionPromise = Promise.resolve(
+        services.completeOnboarding?.(advancedSettings.selection()),
+      ).catch(() => undefined);
+    }
+    return completionPromise;
+  };
+
+  const navigate: OnboardingWizardProps['navigate'] = (path, opts) => {
+    if (path === ONBOARDING_SUCCESS_PATH) {
+      void completeOnboarding();
+    }
+    options.navigate(path, opts);
+  };
+
   return {
     api: services.api,
-    navigate: options.navigate,
+    navigate,
     successPath: ONBOARDING_SUCCESS_PATH,
+    advancedSettings,
+    completeOnboarding,
   };
 }
