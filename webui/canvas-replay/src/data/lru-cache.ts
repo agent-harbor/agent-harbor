@@ -44,7 +44,7 @@ export class ChunkLruCache<T> {
   private misses = 0;
   private evictions = 0;
   private playheadTsMs: number | null = null;
-  private readonly onEvict?: (key: string, value: T) => void;
+  private readonly onEvict: ((key: string, value: T) => void) | undefined;
 
   constructor(
     options: {

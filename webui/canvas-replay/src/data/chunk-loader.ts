@@ -197,17 +197,34 @@ export class ChunkLoader {
       maxBytes: options.maxCacheBytes ?? DEFAULT_CHUNK_CACHE_MAX_BYTES,
     });
     this.workerPool = new DecodeWorkerPool({
-      concurrency: options.concurrency,
-      useWebWorkers: options.useWebWorkers,
-      workerFactory: options.workerFactory,
-      customDecompressors: options.customDecompressors as
-        | Partial<Record<CompressionKind, CustomDecompressor>>
-        | undefined,
+      ...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+      ...(options.useWebWorkers !== undefined ? { useWebWorkers: options.useWebWorkers } : {}),
+      ...(options.workerFactory !== undefined ? { workerFactory: options.workerFactory } : {}),
+      ...(options.customDecompressors !== undefined
+        ? {
+            customDecompressors: options.customDecompressors as Partial<
+              Record<CompressionKind, CustomDecompressor>
+            >,
+          }
+        : {}),
     });
 
     for (const session of manifest.sessions) {
       this.sessionsById.set(session.session_id, session);
     }
+  }
+
+  /**
+   * Open a replay bundle from a URL, auto-detecting single-file `.ahrc`
+   * containers (`*.ahrc`) vs unpacked directory manifests (`replay-manifest.json`
+   * or REST `/manifest` endpoints).
+   */
+  static async fromUrl(url: string, options: ChunkLoaderOptions = {}): Promise<ChunkLoader> {
+    const clean = url.split(/[?#]/, 1)[0] ?? url;
+    if (clean.toLowerCase().endsWith('.ahrc')) {
+      return ChunkLoader.fromAhrcUrl(url, options);
+    }
+    return ChunkLoader.fromDirectoryUrl(url, options);
   }
 
   /**
@@ -305,8 +322,75 @@ export class ChunkLoader {
   /**
    * Preload compact Far-LOD throughput series for every session so Far-LOD
    * constellation rendering is immediately synchronous (`O(1)`).
+   *
+   * In `.ahrc` mode, contiguous/nearby throughput entries are coalesced into a
+   * minimal set of HTTP `Range` requests so 250-session bundles hydrate in
+   * 1–2 round-trips instead of 250 separate fetches (`ICSR-AREQ10`).
    */
   async preloadThroughputSeries(): Promise<void> {
+    if (this.transport.mode === 'ahrc') {
+      interface ResolvedRangeItem {
+        sessionId: string;
+        offset: number;
+        length: number;
+      }
+      const items: ResolvedRangeItem[] = [];
+      for (const session of this.manifest.sessions) {
+        const ref = session.throughput_series;
+        if (!ref) continue;
+        let offset = ref.container_offset;
+        let length = ref.container_length;
+        if (offset === undefined || length === undefined || length <= 0) {
+          const tocEntry = this.toc?.entries[ref.chunk_ref];
+          if (!tocEntry) {
+            throw new Error(`Asset '${ref.chunk_ref}' not found in .ahrc TOC`);
+          }
+          offset = tocEntry.offset;
+          length = tocEntry.length;
+        }
+        items.push({ sessionId: session.session_id, offset, length });
+      }
+      if (items.length === 0) return;
+
+      items.sort((a, b) => a.offset - b.offset);
+
+      const MAX_GAP_BYTES = 16 * 1024;
+      const MAX_BATCH_BYTES = 4 * 1024 * 1024;
+
+      interface RangeBatch {
+        start: number;
+        end: number;
+        entries: ResolvedRangeItem[];
+      }
+      const batches: RangeBatch[] = [];
+      for (const item of items) {
+        const itemEnd = item.offset + item.length;
+        const current = batches[batches.length - 1];
+        if (
+          current &&
+          item.offset <= current.end + MAX_GAP_BYTES &&
+          Math.max(current.end, itemEnd) - current.start <= MAX_BATCH_BYTES
+        ) {
+          current.end = Math.max(current.end, itemEnd);
+          current.entries.push(item);
+        } else {
+          batches.push({ start: item.offset, end: itemEnd, entries: [item] });
+        }
+      }
+
+      await Promise.all(
+        batches.map(async batch => {
+          const buf = await this.transport.fetchRange(batch.start, batch.end - batch.start);
+          for (const entry of batch.entries) {
+            const relStart = entry.offset - batch.start;
+            const slice = buf.subarray(relStart, relStart + entry.length);
+            this.throughputBySession.set(entry.sessionId, decodeThroughputSeries(slice));
+          }
+        }),
+      );
+      return;
+    }
+
     const tasks: Promise<void>[] = [];
     for (const session of this.manifest.sessions) {
       const ref = session.throughput_series;

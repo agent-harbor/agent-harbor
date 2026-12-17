@@ -84,6 +84,9 @@ ah-bot-manager = { workspace = true }
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
 ah-breakage-report = { workspace = true, features = ["client"] }
+# ICSR M5: Infinite-Canvas Multi-Session Replay bundle indexing and .ahrc
+# range serving for `/api/v1/replay/canvas/*`.
+ah-canvas-replay = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }

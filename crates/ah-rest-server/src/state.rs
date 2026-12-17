@@ -2276,6 +2276,10 @@ pub struct AppState {
     /// empty store) so the handler and tests share one instance.
     pub marketplace_catalog: Arc<MarketplaceCatalogState>,
 
+    /// ICSR M5: tenant-scoped registry of infinite-canvas multi-session replay
+    /// bundles built from local recordings and served via `/api/v1/replay/canvas/*`.
+    pub canvas_replay: Arc<crate::handlers::canvas_replay::CanvasReplayStore>,
+
     /// Local credentials provider (Credential-Automation M12). `None` on
     /// deployments with no vault-holding daemon, in which case the credentials
     /// REST endpoints behave as an empty vault. Serves per-executor

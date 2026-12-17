@@ -140,6 +140,18 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
         <option value="newest">{format(t({ ctx: 'sort order' })`Newest`)}</option>
         <option value="inbox">{format(t`Inbox order`)}</option>
       </FilterSelect>
+
+      <Show when={(sessionsInfo().items?.length ?? 0) > 1}>
+        <a
+          href={`/replay/canvas?sessions=${encodeURIComponent(
+            (sessionsInfo().items ?? []).map(s => s.id).join(','),
+          )}`}
+          class="ms-auto inline-flex h-7 items-center rounded-md border border-bdr-subtle bg-surface-elevated px-2.5 text-xs font-medium text-brand hover:bg-surface-hover"
+          data-testid="task-feed-replay-canvas-link"
+        >
+          {format(t`Replay in Canvas`)}
+        </a>
+      </Show>
     </div>
   );
 };

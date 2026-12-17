@@ -282,6 +282,7 @@ impl RestHarness {
         let app_state = AppState {
             onboarding,
             marketplace_catalog: crate::state::MarketplaceCatalogState::new().into(),
+            canvas_replay: Arc::new(crate::handlers::canvas_replay::CanvasReplayStore::new()),
             credentials,
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),

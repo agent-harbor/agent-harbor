@@ -9,8 +9,8 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use ah_canvas_replay::{
-    ContainerMode, CurationConfig, SyntheticFleetConfig, VtIndexConfig, generate_synthetic_bundle,
-    validate_bundle,
+    CompressionKind, ContainerMode, CurationConfig, SyntheticFleetConfig, VtIndexConfig,
+    generate_synthetic_bundle, validate_bundle,
 };
 use clap::{Parser, ValueEnum};
 
@@ -18,6 +18,13 @@ use clap::{Parser, ValueEnum};
 enum ModeArg {
     Ahrc,
     Dir,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CompressionArg {
+    Zstd,
+    Gzip,
+    None,
 }
 
 #[derive(Debug, Parser)]
@@ -33,6 +40,10 @@ struct Args {
     /// Container format (`ahrc` single-file or `dir` unpacked static directory).
     #[arg(long, value_enum, default_value_t = ModeArg::Ahrc)]
     mode: ModeArg,
+
+    /// Compression codec for emitted `AHCF` frame chunks (`zstd`, `gzip`, `none`).
+    #[arg(long, value_enum, default_value_t = CompressionArg::Zstd)]
+    compression: CompressionArg,
 
     /// Number of synthetic fleet sessions to generate.
     #[arg(long, default_value_t = 250)]
@@ -58,14 +69,18 @@ fn main() -> anyhow::Result<()> {
         ModeArg::Ahrc => ContainerMode::SingleFile,
         ModeArg::Dir => ContainerMode::Directory,
     };
+    let compression = match args.compression {
+        CompressionArg::Zstd => CompressionKind::Zstd,
+        CompressionArg::Gzip => CompressionKind::Gzip,
+        CompressionArg::None => CompressionKind::None,
+    };
+    let index_cfg = VtIndexConfig {
+        compression,
+        ..VtIndexConfig::default()
+    };
 
-    let manifest = generate_synthetic_bundle(
-        &cfg,
-        &args.out,
-        mode,
-        VtIndexConfig::default(),
-        CurationConfig::default(),
-    )?;
+    let manifest =
+        generate_synthetic_bundle(&cfg, &args.out, mode, index_cfg, CurationConfig::default())?;
 
     let mut stderr = io::stderr().lock();
     writeln!(

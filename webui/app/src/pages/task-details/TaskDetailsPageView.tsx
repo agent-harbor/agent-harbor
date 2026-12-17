@@ -1445,6 +1445,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           setShowTaskProgress(false);
                           navigate(`/tasks/${encodeURIComponent(id)}`);
                         }}
+                        {...(() => {
+                          const infos = sessionInfos();
+                          if (infos.length === 0) return {};
+                          const params = new URLSearchParams({
+                            sessions: infos.map(s => s.id).join(','),
+                          });
+                          const b = branchName();
+                          if (b) params.set('title', b);
+                          return { replayInCanvasHref: `/replay/canvas?${params.toString()}` };
+                        })()}
                       />
                     </div>
                   )}

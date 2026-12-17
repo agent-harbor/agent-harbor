@@ -336,6 +336,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
+        canvas_replay: Default::default(),
     };
 
     let server = Server::with_state(config, state).await?;

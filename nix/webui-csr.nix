@@ -142,7 +142,12 @@ let
   # dependencies are already satisfied by the existing Yarn cache, so the
   # fixed-output cache hash below did not move.
   #
-  expectedDependencyManifestFingerprint = "a76bfe35eece30c31871d01d61f9f70113a4b749ecfba805363caaff37fb36ef";
+  # Moved for ICSR M5 (2026-12-16): added `./embed` subpath export and
+  # `build:static` script to `webui/canvas-replay/package.json`. No dependency
+  # changed and `yarn.lock` is untouched, so the fixed-output cache hash below
+  # did not move.
+  #
+  expectedDependencyManifestFingerprint = "ebf18a48f1ddec45f1184dc957a4b8186debb800a48604afc4b0d3264d4283c0";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
