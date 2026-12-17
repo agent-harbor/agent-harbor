@@ -1134,6 +1134,11 @@ Hello), whether the person approves it in the Agent Harbor app, in the
 WebUI or from the notification. Holding Agent Harbor's UI credential is not
 enough. Rejecting a request needs no confirmation.
 
+**Proposed (SEC-864), awaiting the operator: why rejecting needs no
+confirmation.** A rejection fails safe. At worst a malicious local process
+rejects a legitimate app's request, and the app simply asks to connect
+again; no app gains anything by it (audit-mgr, Note 1525).
+
 > OPERATOR DIRECTION (2026-12-17, Note 1523), asked: "The reviewer found
 > one more gap in the app-approval design (SEC-864, D12, rated high).
 > Approving an app's connection request currently needs no system
