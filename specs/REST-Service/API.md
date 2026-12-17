@@ -892,9 +892,12 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   request names (its `Host` header, or the request target's authority under
   HTTP/2) before anything else: the REST listener, its TLS listener, the
   daemon's token-only session listener and the ACP WebSocket gateway. It
-  answers only a host that names it: an IP literal, `localhost` or a name
-  under `.localhost`, this machine's host name, the host of the configured
-  public base URL or canonical origin, the hosted front door's
+  answers only a host that names it: an IP literal, exactly `localhost` (a
+  name under it only when listed: not every browser or resolver keeps those
+  off DNS), this machine's host name on a request that came over the
+  server's own TLS (over plain HTTP a search domain or an outside resolver
+  could give that name to a page), the host of the configured public base
+  URL or canonical origin, the hosted front door's
   origin-ingress hosts (`AH_FRONT_DOOR_ORIGIN_HOSTS`), a name in
   `AH_TLS_SANS` (the names the hub's certificate covers), or a name listed
   in `AH_DAEMON_ALLOWED_HOSTS` (comma-separated). Any other host is answered
@@ -913,6 +916,34 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   request and its front door owns its host policy, so it does not apply
   this check. The metrics listener (`--metrics-listen`), which serves
   read-only counters to a collector, does not check the host.
+- **Origin**: every listener of every deployment (a WebUI cookie is an
+  ambient credential in each) refuses, with `403 Forbidden`, a request a
+  browser page of another origin sent that changes state (any method but
+  `GET`, `HEAD` and `OPTIONS`), upgrades to a WebSocket, asks for an event
+  stream, or is a `GET` with a side effect (a delivery operation marked
+  retrieved, the AREQ ledger recomputed, a chat integration's install flow
+  started). "Another origin" is any `Origin` but the request host's own
+  (over `http` or `https`), the configured public base URL's and canonical
+  origin, the WebUI development server's (`http://localhost:3000`,
+  `http://127.0.0.1:3000`) and those listed in `AH_DAEMON_ALLOWED_ORIGINS`
+  (comma-separated); `Origin: null`, which a sandboxed frame or a `file:`
+  or `data:` page sends, is always another origin. A request without
+  `Origin` whose `Sec-Fetch-Site` is `cross-site` or `same-site` (a
+  top-level navigation from another site sends no `Origin`) counts as one
+  too. A request with neither header is not a browser's (the CLI, the TUI,
+  an SDK, a server) and is not refused for it. Exempt are the routes that
+  authenticate a cross-site browser caller themselves: the browser-handoff
+  view's WebSocket (its sandboxed page sends `Origin: null` with a ticket)
+  and the SAML assertion consumer. CORS answers a preflight only from the
+  origins this check accepts; a server started with `--cors` (a development
+  and test switch) also accepts any loopback origin, never any origin. As a
+  second wall, every route that parses a raw body as JSON (task creation
+  first) refuses a state-changing request whose body's media type is not
+  `application/json` or `application/*+json` with `415 Unsupported Media
+Type`, whatever its origin, so no cross-site form or `text/plain` POST
+  reaches them. The
+  checks are the shared `ah-http-guard` crate's, which every Agent Harbor
+  HTTP listener applies.
 - **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.

@@ -3031,6 +3031,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-http-guard"
+version = "0.6.19"
+dependencies = [
+ "http 1.4.2",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "ah-hub-loadgen"
 version = "0.6.19"
 dependencies = [
@@ -4565,6 +4577,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-git-remote-identity",
  "ah-history-adapters",
+ "ah-http-guard",
  "ah-hub-metrics",
  "ah-inbox",
  "ah-intents",

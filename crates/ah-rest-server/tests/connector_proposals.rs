@@ -2999,8 +2999,12 @@ async fn the_webui_credentials_decide_a_proposal_and_the_cookie_needs_the_csrf_p
                 reqwest::StatusCode::FORBIDDEN,
                 "{label} {verdict} must be refused: {body}"
             );
+            // The route's refusal names the cookie and its rule; a request
+            // a browser marks cross-site or same-site is refused before it
+            // by the server's Origin check (its own problem type).
             assert!(
-                body.contains("ah_ui_session") && body.contains("X-AH-Requested-With: webui"),
+                (body.contains("ah_ui_session") && body.contains("X-AH-Requested-With: webui"))
+                    || body.contains("errors/cross-origin-request"),
                 "{label} {verdict}: the refusal names the cookie and the rule: {body}"
             );
         }

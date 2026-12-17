@@ -310,10 +310,16 @@ async fn the_password_session_cookie_is_refused_from_another_site_and_for_change
 
     let change_same_site =
         with_cookie("same-site", reqwest::Method::PUT).send().await.expect("request");
-    assert_eq!(
-        change_same_site.status(),
-        StatusCode::UNAUTHORIZED,
-        "a state-changing request must prove it is the WebUI's own"
+    // Refused by the route (`401`), or before it by the server's Origin
+    // check (`403`: the browser marked it same-site; specs/REST-Service/API.md
+    // § Security and Tenancy).
+    assert!(
+        matches!(
+            change_same_site.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "a state-changing request must prove it is the WebUI's own, got {}",
+        change_same_site.status()
     );
 
     let change_no_metadata = http
@@ -403,10 +409,16 @@ async fn a_change_without_fetch_metadata_is_admitted_only_from_the_hubs_own_orig
     ];
     for (what, origin, site) in refused {
         let response = change(origin, site).await.expect("request");
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "{what}: a change is refused"
+        // Refused either by the route (`401`) or, for an origin other than
+        // the request host's own, before it by the server's Origin check
+        // (`403`; specs/REST-Service/API.md § Security and Tenancy).
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "{what}: a change is refused, got {}",
+            response.status()
         );
     }
 

@@ -136,6 +136,8 @@ ah-fs-snapshots-traits = { workspace = true }
 ah-git-remote-identity = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# The Host and Origin checks every listener applies (`host_guard`).
+ah-http-guard = { workspace = true }
 # Hub Hot-Path Performance HHP-M1: request timing and the `/metrics` export.
 ah-hub-metrics = { workspace = true }
 # The next-item selector that orders `GET /api/v1/inbox`.
