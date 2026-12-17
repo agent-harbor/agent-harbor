@@ -27,6 +27,7 @@ pub mod aws;
 pub mod codex;
 pub mod commands;
 pub mod env;
+pub mod fit;
 pub mod land;
 pub mod launch;
 pub mod policy;

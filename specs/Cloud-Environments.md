@@ -409,8 +409,9 @@ Existing `ah cloud` commands gain `--service <claude|codex|cursor|copilot|antigr
 ```
 ah cloud env render <env> --service <s> [--out DIR]   # golden-testable, writes nothing remote
 ah cloud env apply  <env> [--service <s>] [--account <a>] [--dry-run] [--allow-unfit]
-ah cloud env status [<env>] [--json]                  # binding, digest drift, fit verdict
-ah cloud fit <env|selector> [--service <s>] [--json]  # CENV-AREQ5 verdict and figures
+                    [--baseline <file>] [--tier <id>]
+ah cloud env status [<env>] [--baseline <file>] [--tier <id>] [--json]   # binding, digest drift, fit verdict
+ah cloud fit <env|selector> [--service <s>] [--baseline <file>] [--tier <id>] [--json]  # CENV-AREQ5 verdict and figures
 ```
 
 `--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
@@ -426,7 +427,10 @@ accepts only `--service codex`.
   `--account`, else the declared labels; `"all"`, and the services whose environment belongs to a
   repository or project (Copilot, Antigravity), use the account `default` until each service
   lists its accounts. A failed service does not stop the others; the command exits with the
-  first failure's code. `--allow-unfit` is recorded on the binding (CENV-D7).
+  first failure's code. Before a service is rendered or contacted, its selection passes the
+  fit gate (§ Fit): a refused one fails with code `unfit` (exit 19) naming the resource and both
+  figures, and binds nothing, `--dry-run` included. `--allow-unfit` applies it with a warning and
+  is recorded on the binding (CENV-D7).
 - **Bindings** (service, account, environment, the service's environment id, the rendered
   digest, when, whether `--allow-unfit` was given) are kept on the device in
   `cloud-env-bindings.json` in Agent Harbor's state directory, written atomically; sharing them
@@ -446,10 +450,32 @@ instead of the browser-automation stubs of `ah-cli/src/cloud_coding.rs`
 Serves: CENV-AREQ5.
 
 The verdict reads Track B's baseline (reprobuild-pm `Measurements/*-Workspace-Cloud-Fit-Baseline.json`)
-and the hardware column above, kept as data in `ah-cloud-sessions`, not prose. A selection fits a
-service tier when, with 10% headroom: unpacked bundle plus the clean build's peak disk is at most
-the free disk, and the peak RSS of the clean build, incremental build and tests is at most the RAM
-(swap not counted). The JSON fields the verdict reads are agreed with Track B before CENV-M9.
+and the hardware column above, kept as data in `ah-cloud-sessions` (module `fit`), not prose. A
+selection fits a service tier when, with 10% headroom: unpacked bundle plus the clean build's peak
+disk is at most the free disk, and the peak RSS of the clean build, incremental build and tests is
+at most the RAM (swap not counted).
+
+The gate and the cloud-fit monitor share one rule and one tier table (CFM-M7): the baseline's
+fields map to figures as [Workspace-Cloud-Fit-Monitor.md](Workspace-Cloud-Fit-Monitor.md) §
+Record format (item 3) maps them, and the verdict is that spec's § Fit verdicts, whose `fit.mjs`
+the Rust module ports; a test compares both on the same fixtures. The tiers are that spec's
+default tiers, each belonging to one service; a service is checked against its smallest plan
+(Codex Plus for Codex) unless `--tier` names another of its tiers (`codex-pro`).
+
+- **Baseline:** `--baseline`, else `$AH_CLOUD_FIT_BASELINE`, else the newest
+  `*-Workspace-Cloud-Fit-Baseline.json` of `Measurements/` in the workspace root, in
+  `<root>/reprobuild-pm`, or in a `reprobuild-pm` beside the root. A named or found file that is
+  not a `reprobuild-pm.cloud-fit-baseline.v1` document fails with `invalid_baseline` (exit 2).
+- **Selection:** `bundle.selector` names the baseline's repositories of that name, else those
+  listed under a project of that name; the worst of their verdicts decides.
+- **Gate:** `does-not-fit` (a need over the capacity) and `fits-with-tuning` (within it, but inside
+  the 10% headroom) are refused, naming each short resource (`disk`, `RAM`), the measured need and
+  the tier's figure (the capacity, or the capacity less the headroom). `incomplete` (a need not
+  measured yet) and `unmeasured` (no baseline, or no repository matched) are applied with a warning
+  on stderr. Every `apply` and `status` row carries the verdict and figures under `fit`.
+- **`ah cloud fit`** prints the verdict and figures of an environment's selection on its declared
+  services, or of a bare selector on every service (one with `--service`, the tier's with
+  `--tier`); it exits 0 whatever the verdict.
 
 ### Reprobuild changes this needs (upstream, reprobuild-pm)
 
