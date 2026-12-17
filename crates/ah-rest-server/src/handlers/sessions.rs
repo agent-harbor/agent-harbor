@@ -1756,6 +1756,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
         SessionEvent::SessionSupervision(_) => "session_supervision",
+        SessionEvent::AntiHalting(_) => "anti_halting",
     }
 }
 
@@ -2026,6 +2027,7 @@ fn event_label(event: &SessionEvent) -> String {
             String::from_utf8_lossy(&event.state),
             String::from_utf8_lossy(&event.reason)
         ),
+        SessionEvent::AntiHalting(event) => format!("Anti-halting: {}", event.display_summary()),
         SessionEvent::SessionSupervision(event) => {
             format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
         }
@@ -15867,14 +15869,14 @@ impl TerminalWsQuery {
 
     /// Whether the client asked for `mode=auto`: read-write if the caller may
     /// type, else read-only (API.md § "Attach Session Terminal").
-    fn is_auto(&self) -> bool {
+    pub(crate) fn is_auto(&self) -> bool {
         self.mode
             .as_deref()
             .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("auto"))
     }
 
     /// Settle `mode=auto` to the mode it resolved to.
-    fn settle_mode(&mut self, mode: ah_passthrough_protocol::attach::AttachMode) {
+    pub(crate) fn settle_mode(&mut self, mode: ah_passthrough_protocol::attach::AttachMode) {
         use ah_passthrough_protocol::attach::AttachMode;
         self.mode = Some(
             match mode {
@@ -15924,7 +15926,7 @@ pub const AUTO_READ_ONLY_REASON: &str = "You can watch this session; typing into
 /// Resolve `mode=auto` for a caller with `grants`: read-write when it may
 /// type, else read-only, with the reason to show. A caller that may not even
 /// watch is resolved to read-only too, and the ordinary gate then refuses it.
-fn resolve_auto_mode(
+pub(crate) fn resolve_auto_mode(
     grants: &ah_passthrough_protocol::attach_authz::AttachGrants,
 ) -> (
     ah_passthrough_protocol::attach::AttachMode,
@@ -15961,7 +15963,7 @@ pub(crate) fn terminal_hello(read_only: bool, reason: Option<&str>) -> WsMessage
 
 /// Send `hello` (JSON framing only) on a freshly upgraded socket; `false` when
 /// the client is already gone.
-async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
+pub(crate) async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
     match hello {
         Some(hello) => socket.send(hello.clone()).await.is_ok(),
         None => true,
@@ -16423,7 +16425,7 @@ async fn relay_terminal_ws_binary(
 /// that recorded only denials would answer "who was refused" while leaving
 /// "who attached to this agent, and when" unanswerable — which is the question
 /// an incident actually starts from.
-async fn gate_attach_permission(
+pub(crate) async fn gate_attach_permission(
     state: &AppState,
     tenant_ctx: &TenantContext,
     principal: &crate::middleware::tenant::AuthenticatedTenantPrincipal,
@@ -16545,7 +16547,7 @@ pub fn attach_grants_for_role_for_test(
 }
 
 /// The grants a membership role carries for attachment.
-fn attach_grants_for_role(
+pub(crate) fn attach_grants_for_role(
     role: Option<&str>,
 ) -> ah_passthrough_protocol::attach_authz::AttachGrants {
     ah_passthrough_protocol::attach_authz::AttachGrants {
@@ -17074,7 +17076,7 @@ pub fn decode_framed_for_test(bytes: &[u8]) -> Option<TaskManagerMessage> {
 }
 
 /// The length-prefixed SSZ bytes for one frame, exactly as the socket carries.
-fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
+pub(crate) fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
     use ssz::Encode;
     let body = msg.as_ssz_bytes();
     let mut framed = Vec::with_capacity(4 + body.len());

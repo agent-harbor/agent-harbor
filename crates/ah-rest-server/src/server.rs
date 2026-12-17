@@ -3011,6 +3011,17 @@ impl Server {
                 "/sessions/:id/commands/:command_id/pty",
                 get(handlers::session_commands::stream_pty),
             )
+            // Anti-Halting Interactive Subprocess Terminal UI: list backgrounded
+            // subprocesses and attach a bidirectional WebSocket terminal
+            // (reusing the exact JSON/binary protocol of `/sessions/:id/terminal`).
+            .route(
+                "/sessions/:id/subprocesses",
+                get(handlers::session_commands::list_subprocesses),
+            )
+            .route(
+                "/sessions/:id/subprocesses/:command_id/terminal",
+                get(handlers::session_commands::stream_subprocess_terminal),
+            )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
             .route(

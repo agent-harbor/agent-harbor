@@ -41,6 +41,7 @@ export type ActivityCategory =
   | 'command'
   | 'tool'
   | 'subagent'
+  | 'anti_halting'
   | 'technical'
   | 'other';
 
@@ -1019,6 +1020,10 @@ function factRow(
     case 'subagent':
       row.title = `Agent(${str(first['subAgentId']) || str(first['description']) || type})`;
       break;
+    case 'anti_halting': {
+      describeAntiHalting(row, first);
+      break;
+    }
     case 'technical':
       row.title = technicalTitle(first, fact, events);
       row.clampLines = level.outputLines;
@@ -1029,6 +1034,95 @@ function factRow(
       row.title = firstLine(row.text) || type;
   }
   return row;
+}
+
+/**
+ * Format an anti-halting event (`anti_halting`, `command_handed_to_person`,
+ * `command_returned`) into a natural work-strip row in the session feed.
+ */
+function describeAntiHalting(row: ActivityRow, event: AnyEvent): void {
+  const type = str(event.type);
+  if (type === 'anti_halting_resume_confirmed') {
+    const command = str(event['command']);
+    const stallType = str(event['stallType'] ?? event['stall_type'] ?? event['classification']);
+    row.title = command ? `Anti-Halt(${command})` : 'Anti-Halt(Resumed)';
+    row.detail = stallType
+      ? format(t`Agent resumed after ${stallType} recovery`)
+      : format(t`Agent resumed cleanly`);
+    if (command) row.command = command;
+    row.state = 'ok';
+    return;
+  }
+  if (type === 'command_handed_to_person') {
+    const cmd = (event['command'] ?? {}) as Record<string, unknown>;
+    const commandLine = str(cmd['commandLine']);
+    const reason = str(cmd['reason']);
+    const lastOutput = Array.isArray(cmd['lastOutput'])
+      ? (cmd['lastOutput'] as unknown[]).map(String)
+      : [];
+    row.title = commandLine ? `Anti-Halt(${commandLine})` : 'Anti-Halt(Interactive PTY)';
+    row.detail = reason || format(t`Handed to operator for interactive input`);
+    if (commandLine) row.command = commandLine;
+    if (lastOutput.length > 0) row.text = lastOutput.join('\n');
+    row.state = 'running';
+    return;
+  }
+  if (type === 'command_returned') {
+    const commandId = str(event['commandId']);
+    const outcome = str(event['outcome']);
+    const exitStatus = event['exitStatus'];
+    const lastOutput = Array.isArray(event['lastOutput'])
+      ? (event['lastOutput'] as unknown[]).map(String)
+      : [];
+    row.title = commandId ? `Anti-Halt(${commandId})` : 'Anti-Halt(Returned)';
+    if (outcome === 'killed') {
+      row.detail = format(t`Terminated by operator`);
+      row.state = 'failed';
+      row.failed = 1;
+    } else if (outcome === 'exited') {
+      if (typeof exitStatus === 'number') {
+        const code = String(exitStatus);
+        row.detail = format(t`Exited with status ${code}`);
+      } else {
+        row.detail = format(t`Interactive command exited`);
+      }
+      row.state = typeof exitStatus === 'number' && exitStatus !== 0 ? 'failed' : 'ok';
+      if (row.state === 'failed') row.failed = 1;
+    } else {
+      row.detail = format(t`Handed back to agent`);
+      row.state = 'ok';
+    }
+    if (lastOutput.length > 0) row.text = lastOutput.join('\n');
+    return;
+  }
+  // Structured `anti_halting` timeline event.
+  const kind = str(event['kind']);
+  const command = str(event['command']);
+  const summary = str(event['summary']);
+  const feedback = str(event['feedback']);
+  const classification = str(event['classification']);
+  const ptyAttachable = event['ptyAttachable'] === true;
+  row.title = command
+    ? `Anti-Halt(${command})`
+    : classification
+      ? `Anti-Halt(${classification})`
+      : `Anti-Halt(${kind || 'monitor'})`;
+  row.detail = summary || classification || kind;
+  if (command) row.command = command;
+  if (feedback) row.text = feedback;
+  if (kind === 'process_terminated') {
+    row.state = 'failed';
+    row.failed = 1;
+  } else if (
+    ptyAttachable ||
+    kind === 'interactive_backgrounded' ||
+    kind === 'diagnostic_started' ||
+    kind === 'stall_reminded'
+  ) {
+    row.state = 'running';
+  } else {
+    row.state = 'ok';
+  }
 }
 
 /** `12k`, `666`. */
