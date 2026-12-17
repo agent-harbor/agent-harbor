@@ -4933,6 +4933,24 @@ webui-test-failed:
 webui-test-storybook *args: webui-build-libs
     ./scripts/webui-test-storybook.sh "$@"
 
+# The UI kit (specs/Design-System/UI-Kit.md): write its two builds from
+# assets/ui-kit/ah-ui-kit.css and app.css (commit them), or check they are current.
+ui-kit-build:
+    cd webui/app && npx tsx scripts/build-ui-kit.ts
+
+ui-kit-build-check:
+    cd webui/app && npx tsx scripts/build-ui-kit.ts --check
+
+# The UI kit's guards that need no browser (bridge, drift, tokens, contrast, chart).
+test-ui-kit:
+    cd webui/app && npx vitest run --config vitest.ui-kit.config.ts
+
+# The UI kit's browser checks against a Storybook it starts (no leak; the
+# catalog in every theme; live theme switches). Captures and the log go to
+# target/ui-kit-visual/<timestamp>/.
+test-ui-kit-visual:
+    ./scripts/test-ui-kit-visual.sh
+
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
 specs/WebUI-PRD.md

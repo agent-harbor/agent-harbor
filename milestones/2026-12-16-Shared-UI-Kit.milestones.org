@@ -100,39 +100,72 @@
    :END:
 
 *** Deliverables
-    - [ ] =webui/shared/src/lib/ui-kit-tokens.ts=: =UI_KIT_TOKENS= (spec § The token contract); =FEEDBACK_KIT_TOKENS= re-exports it.
-    - [ ] =assets/ui-kit/ah-ui-kit.css=: classless controls and every class of spec § Classes, reading =--ah-*= only.
-    - [ ] A build step that writes the document build (with the generated dark and light defaults), the scoped build (=@layer ah-kit=, =:where(.ah-kit)=) and the bridge rule from =UI_KIT_TOKENS=.
-    - [ ] =assets/ui-kit/ah-chart.js=: the chart module, moved out of =feedback-client.js=, drawing with DOM calls only.
-    - [ ] Storybook loads the scoped build; story =Design System/UI Kit= shows every control and class in a panel box and in a document, with the theme toolbar.
-    - [ ] The guards of spec § Guards that concern the foundation.
+    - [X] =webui/shared/src/lib/ui-kit-tokens.ts=: =UI_KIT_TOKENS= (spec § The token contract); =FEEDBACK_KIT_TOKENS= is derived from it (Implementation Details).
+    - [X] =assets/ui-kit/ah-ui-kit.css=: classless controls and every class of spec § Classes, reading =--ah-*= only.
+    - [X] A build step that writes the document build (with the generated dark and light defaults), the scoped build (=@layer ah-kit=, =:where(.ah-kit)=) and the bridge rule from =UI_KIT_TOKENS= (=just ui-kit-build=; committed in =assets/ui-kit/built/=).
+    - [X] =assets/ui-kit/ah-chart.js=: the chart module, moved out of =feedback-client.js=, drawing with DOM calls only (=feedback-client.js= switches to it in UIK-M2).
+    - [X] Storybook loads the scoped build; story =Design System/UI Kit= shows every control and class in a panel box and in a document, with the theme toolbar.
+    - [X] The guards of spec § Guards that concern the foundation (=just test-ui-kit=, =just test-ui-kit-visual=).
 
 *** Verification
     - test_name: ui-kit bridge completeness
       description: Every UI_KIT_TOKENS row resolves to a non-empty value under every theme of themes.ts, and every --ah-* read by ah-ui-kit.css has a row.
-      status: pending
-      vacuity_guard: asserts the registry lists at least 12 themes and the kit reads at least 40 tokens
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
+      vacuity_guard: asserts the registry lists every theme of Themes.md (11) with its block in app.css, the kit reads at least 40 tokens and the table has at least 50 rows
       negative_control: a row naming an undefined token fails with that row named
       falsifying_mutation: deleting --ah-tone-queued from the table turns the test red
     - test_name: ui-kit defaults do not drift
       description: The generated defaults equal app.css's dark and light blocks resolved through the bridge.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
       falsifying_mutation: changing --border-interactive in app.css's dark block without rebuilding turns the test red
     - test_name: ui-kit scoped build does not leak
       description: Representative WebUI stories (dashboard, task details, settings) render pixel-identically with and without ah-ui-kit.scoped.css loaded, in Neon Cyan, Figma Clean and one added theme.
-      status: pending
-      vacuity_guard: the stories render a non-empty table, button and input
-      falsifying_mutation: removing the :where(.ah-kit) prefix from one element rule makes a story differ
+      status: passing 2026-12-17 (just test-ui-kit-visual: Admin/FleetDashboard, Components/TaskDetails/AgentAvatar and Components/Settings/ExtensionsDefaultEditors in dark, light and fjord, identical captures and identical computed styles of every element; 57 checks)
+      vacuity_guard: the stories render a non-empty table, button and input (3 tables, 39 buttons, 6 inputs)
+      negative_control: a stylesheet rewrite that changes no style leaves a compared story's capture identical; a story that fails it (a canvas terminal that repaints) is not compared
+      falsifying_mutation: removing the :where(.ah-kit) prefix from one element rule makes a story differ (run by the check itself on every story and theme)
     - test_name: ui-kit catalog visual snapshots
       description: The catalog story's snapshots for every theme of the registry; a theme switch in the toolbar changes the computed colour of a kit button, badge and input without a reload.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit-visual: 11 distinct captures for 11 themes in the panel and in the document; after switching dark to light to fjord with no reload, the button, badge and input take exactly each theme's action, success-text and input values, in the panel and in the document)
+      vacuity_guard: each capture's catalog is taller than 600 px, and the page carries a marker that a reload would clear
     - test_name: ui-kit kit css reads kit tokens only
       description: ah-ui-kit.css names no WebUI token and no colour literal outside the generated defaults.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
       negative_control: the generated defaults block is exempt and its literals do not fail the check
+      falsifying_mutation: a colour literal written into ah-ui-kit.css turns the test red
     - test_name: ui-kit tone contrast
       description: Each tone's text on its derived tint, and the action text on the action fill, meet THM-6 in every theme.
-      status: pending
+      falsifying_mutation: the WebUI chip's 14 % tint fails in Fjord, Charcoal, Dusk, Solar Dark and Solar Light
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: Tones
+      summary: The tint of a badge or tinted callout is the kit constant --ah-tint, 9 %, instead of the WebUI chip's 14 %, because at 14 % some status words fall below 4.5:1 on their tint over the popup and elevated surfaces of five themes.
+      commits: pending
+      approval: pending
+
+*** Implementation Details
+    - FEEDBACK_KIT_TOKENS is derived from UI_KIT_TOKENS but keeps the key set feedback-kit.css declares today, including --ah-success, --ah-warning, --ah-error and --ah-active, mapped to the same WebUI tokens as their tones: the feedback kit test holds the two equal, and the rename with no aliases is UIK-M2's, together with feedback-kit.css.
+    - The builds are committed in assets/ui-kit/built/ (dist/ is gitignored) and kept out of prettier, because the drift test compares them byte for byte with a fresh build.
+    - The scoped build confines a rule by adding :where(.ah-kit, .ah-kit *) to its first compound selector (before a pseudo-element), so a class rule also matches a kit root that carries the class (<section class="ah-kit ah-card">); :root and html become :where(.ah-kit).
+    - The foundation's callout is a tinted fill with no edge bar (Design-System.md, border rule 7); the feedback kit's current callout has a 3 px left edge, which UIK-M2 replaces. The focus ring is the system's token (--focus-ring-width in --border-active), not a 2 px brand outline.
+    - The tone contrast test found that the WebUI chip's 14 % tint drops some status words under 4.5:1 (Fjord's warning word 4.19 on its tint over the popup surface; skipped 4.32-4.45 in Fjord, Dusk, Solar Dark and Solar Light). The kit's tint is 9 %, the strongest whole percentage that passes everywhere. THM-6 does not check words on their tint, so the WebUI's own status chips likely share this; not changed here.
+    - vitest.ui-kit.config.ts runs the kit's guards without the app config's global setup, which records interactive sessions first (minutes of work these tests never use, and it stalled on this host under memory pressure). The full suite runs the same files.
+    - The leak check does not use the Pages/* stories: they replay recorded agent sessions, and on a cold recording cache the dev shell starts interactive recordings, which drove this host into memory thrash twice (the session was killed). It takes, per area, the first candidate story that renders without recordings and passes the negative control: Admin/FleetDashboard, Components/TaskDetails/AgentAvatar (it has the tables) and Components/Settings/ExtensionsDefaultEditors. Task Details/Cards/Agent Prompts was rejected by the control: its terminal canvas repaints on any stylesheet change, while every element's computed style stayed the same.
+    - The browser checks need the Nix Playwright browsers (the dev shell's PLAYWRIGHT_BROWSERS_PATH): NixOS cannot run the downloaded Chromium. They capture with reduced motion, which the preview's motion setting follows, and wait for running animations before reading colours, so a transition is never read half-way.
+
+*** Key Source Files
+    - webui/shared/src/lib/ui-kit-tokens.ts - the bridge table (UI_KIT_TOKENS, uiKitTokensFor).
+    - webui/shared/src/lib/feedback-postmessage.ts - FEEDBACK_KIT_TOKENS derived from the bridge.
+    - assets/ui-kit/ah-ui-kit.css - the foundation's source.
+    - assets/ui-kit/built/ah-ui-kit.css, assets/ui-kit/built/ah-ui-kit.scoped.css - the generated builds.
+    - assets/ui-kit/ah-chart.js - the shared chart module.
+    - webui/app/scripts/ui-kit/build.ts, webui/app/scripts/build-ui-kit.ts - the build.
+    - webui/app/src/__tests__/ui-kit-foundation.test.ts, webui/app/vitest.ui-kit.config.ts - the unit guards.
+    - webui/app/scripts/ui-kit-visual-check.ts, scripts/test-ui-kit-visual.sh - the browser guards.
+    - webui/app/src/stories/design-system/UiKit.stories.tsx, ui-kit-catalog.ts - the visual catalog.
+    - webui/app/.storybook/preview.tsx - loads the scoped build.
 
 ** UIK-M2: The Question Kit on the shared foundation
    :PROPERTIES:

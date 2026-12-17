@@ -17,6 +17,7 @@ import {
   appendAnnotationsToResponse,
   parseFeedbackAnnotations,
 } from '../viewmodel/feedback-annotation-vm.js';
+import { uiKitTokensFor } from './ui-kit-tokens.js';
 
 export const FEEDBACK_PROTOCOL = 'ah.feedback.v1';
 
@@ -36,40 +37,65 @@ export const FEEDBACK_PARENT_INIT_TYPE = 'ah.feedback.init';
  * specs/Design-System/Themes.md THM-4). The page is the popup surface the
  * WebUI frames it in; the main button is the theme's main action (Daylight's
  * green, not the brand blue); the chart series are the categorical lanes.
+ *
+ * Every row comes from the UI kit's one bridge, `UI_KIT_TOKENS` (./ui-kit-tokens.ts)
+ * (specs/Design-System/UI-Kit.md § The token contract), restricted to the
+ * tokens the feedback kit's stylesheet declares today. The four status names
+ * the stylesheet still uses are mapped to the same WebUI tokens as their
+ * tones; UIK-M2 renames them to `--ah-tone-*` with no aliases
+ * (UI-Kit.md § Tones) and this becomes `uiKitTokensFor('feedback')`.
  */
-export const FEEDBACK_KIT_TOKENS: Readonly<Record<string, string>> = {
-  '--ah-page': '--surface-popup',
-  '--ah-card': '--surface-card',
-  '--ah-elevated': '--surface-elevated',
-  '--ah-inset': '--surface-inset',
-  '--ah-input': '--surface-input',
-  '--ah-hover': '--surface-hover',
-  '--ah-text': '--text-primary',
-  '--ah-text-secondary': '--text-secondary',
-  '--ah-text-muted': '--text-muted',
-  '--ah-heading': '--text-heading',
-  '--ah-inverse': '--text-inverse',
-  '--ah-border': '--border-interactive',
-  '--ah-border-subtle': '--border-default',
-  '--ah-brand': '--brand-primary',
-  '--ah-brand-hover': '--brand-hover',
-  '--ah-brand-light': '--brand-light',
-  '--ah-action': '--action-primary',
-  '--ah-action-hover': '--action-primary-hover',
-  '--ah-action-text': '--action-primary-text',
-  '--ah-success': '--status-success',
-  '--ah-warning': '--status-waiting',
-  '--ah-error': '--status-error',
-  '--ah-active': '--status-warning',
-  '--ah-chart-1': '--brand-primary',
-  '--ah-chart-2': '--lane-8',
-  '--ah-chart-3': '--lane-7',
-  '--ah-chart-4': '--lane-4',
-  '--ah-chart-5': '--lane-3',
-  '--ah-chart-6': '--lane-6',
-  '--ah-chart-grid': '--border-default',
-  '--ah-chart-axis': '--text-muted',
-};
+const FEEDBACK_KIT_NAMES = [
+  '--ah-card',
+  '--ah-elevated',
+  '--ah-inset',
+  '--ah-input',
+  '--ah-hover',
+  '--ah-text',
+  '--ah-text-secondary',
+  '--ah-text-muted',
+  '--ah-heading',
+  '--ah-inverse',
+  '--ah-border',
+  '--ah-border-subtle',
+  '--ah-brand',
+  '--ah-brand-hover',
+  '--ah-brand-light',
+  '--ah-action',
+  '--ah-action-hover',
+  '--ah-action-text',
+  '--ah-chart-1',
+  '--ah-chart-2',
+  '--ah-chart-3',
+  '--ah-chart-4',
+  '--ah-chart-5',
+  '--ah-chart-6',
+  '--ah-chart-grid',
+  '--ah-chart-axis',
+] as const;
+
+/** The stylesheet's status names until UIK-M2, by the tone they become. */
+const FEEDBACK_KIT_STATUS_TONES = {
+  '--ah-success': '--ah-tone-success',
+  '--ah-warning': '--ah-tone-waiting',
+  '--ah-error': '--ah-tone-error',
+  '--ah-active': '--ah-tone-warning',
+} as const;
+
+function feedbackKitTokens(): Readonly<Record<string, string>> {
+  const bridge = uiKitTokensFor('feedback');
+  const pick = (name: string): string => {
+    const host = bridge[name];
+    if (!host) throw new Error(`UI_KIT_TOKENS has no ${name}`);
+    return host;
+  };
+  const tokens: Record<string, string> = { '--ah-page': pick('--ah-page') };
+  for (const name of FEEDBACK_KIT_NAMES) tokens[name] = pick(name);
+  for (const [name, tone] of Object.entries(FEEDBACK_KIT_STATUS_TONES)) tokens[name] = pick(tone);
+  return Object.freeze(tokens);
+}
+
+export const FEEDBACK_KIT_TOKENS: Readonly<Record<string, string>> = feedbackKitTokens();
 
 /** The theme part of `ah.feedback.init`'s payload. */
 export interface FeedbackInitTheme {

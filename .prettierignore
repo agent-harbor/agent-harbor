@@ -12,6 +12,9 @@ node_modules
 
 # Generated files
 *.d.ts
+# The UI kit's builds (webui/app/scripts/build-ui-kit.ts): a test compares
+# them byte for byte with a fresh build, so they keep the generator's format.
+assets/ui-kit/built/
 
 # Config files (keep original formatting)
 *.json
