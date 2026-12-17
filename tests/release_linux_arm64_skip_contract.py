@@ -62,6 +62,8 @@ DOWNLOADS = {
     "Download portable Linux binaries (aarch64)": "build-portable-linux-aarch64",
 }
 WINDOWS_ARM64 = "build-windows-arm64"
+# publish waits for both Windows jobs to end; both setup steps are bounded.
+WINDOWS_JOBS = ("build-windows-x64", WINDOWS_ARM64)
 SETUP_STEP = "Set up the Reprobuild dev environment"
 SETUP_TIMEOUT_MINUTES = 120
 
@@ -209,11 +211,12 @@ def publish_downloads_arm64_artifacts_only_when_they_were_built() -> None:
 
 
 def windows_arm64_setup_cannot_hold_publish_for_hours() -> None:
-    steps = [s for s in jobs()[WINDOWS_ARM64].get("steps", []) if s.get("name") == SETUP_STEP]
-    assert len(steps) == 1, f"expected one {SETUP_STEP!r} step in {WINDOWS_ARM64}, found {len(steps)}"
-    timeout = steps[0].get("timeout-minutes")
-    assert timeout == str(SETUP_TIMEOUT_MINUTES), \
-        f"{WINDOWS_ARM64}'s {SETUP_STEP!r} step has timeout-minutes {timeout!r}, not {SETUP_TIMEOUT_MINUTES}"
+    for job in WINDOWS_JOBS:
+        steps = [s for s in jobs()[job].get("steps", []) if s.get("name") == SETUP_STEP]
+        assert len(steps) == 1, f"expected one {SETUP_STEP!r} step in {job}, found {len(steps)}"
+        timeout = steps[0].get("timeout-minutes")
+        assert timeout == str(SETUP_TIMEOUT_MINUTES), \
+            f"{job}'s {SETUP_STEP!r} step has timeout-minutes {timeout!r}, not {SETUP_TIMEOUT_MINUTES}"
 
 
 # The jobs that need a Linux arm64 job, directly or transitively, at the time

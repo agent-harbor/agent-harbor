@@ -1826,6 +1826,12 @@ jobs:
           Write-Host "reprobuild sibling: $dir at $head"
 
       - name: Set up the Reprobuild dev environment
+        # `repro exec` in this step can hang on the Windows runners, x64 as well
+        # as arm64 (metacraft-github-actions issues/2026-12-17-on-eph-win-arm64-the-
+        # setup-dev-env-repro-exec-witness-never-returns.md). Healthy runs took
+        # 40-73 min (release dry runs 44977765846, 45950515513), so a hang ends
+        # here instead of at the job's 18-hour limit.
+        timeout-minutes: 120
         uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
