@@ -394,7 +394,7 @@ mod tests {
 
         // Check if ZFS is available by trying to list pools
         let zfs_available = tokio_test::block_on(async {
-            tokio::process::Command::new("zfs")
+            crate::supervisor_process::daemon_command("zfs")
                 .arg("list")
                 .arg("-H")
                 .arg("-o")
