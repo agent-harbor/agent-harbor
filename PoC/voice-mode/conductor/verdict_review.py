@@ -224,7 +224,7 @@ class _Entry:
     standing: str | None = None  # the confirmed text that stands while a reopened item is reviewed
     reopened: bool = False
     undo_until: float | None = None
-    before_undoable: tuple | None = None  # (state, standing) an undo goes back to
+    before_undoable: tuple | None = None  # (state, standing, text) an undo goes back to
 
 
 class VerdictLedger:
@@ -233,7 +233,9 @@ class VerdictLedger:
     to_confirm --confirm--> confirmed, --discard--> discarded, --later--> later;
     a delegated one is recorded as delegated. An undo within UNDO_SECS of a confirm,
     a discard or a delegated recording goes back to to_confirm. A confirmed item
-    reopened with "back" keeps its verdict standing until a new one is confirmed."""
+    reopened with "back" keeps its verdict standing until a new one is confirmed: the
+    new one is a revision, and discarding it leaves the confirmed one
+    (`revision_discarded`)."""
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -251,7 +253,7 @@ class VerdictLedger:
         entry = _Entry(text=text, state="delegated" if delegated else "to_confirm", delegated=delegated)
         if delegated:
             entry.undo_until = self.clock() + UNDO_SECS
-            entry.before_undoable = ("to_confirm", None)
+            entry.before_undoable = ("to_confirm", None, text)
         self.entries[n] = entry
         return []
 
@@ -271,25 +273,26 @@ class VerdictLedger:
         if action == "undo":
             if entry.undo_until is None or self.clock() > entry.undo_until:
                 return []
-            entry.state, entry.standing = entry.before_undoable
+            entry.state, entry.standing, entry.text = entry.before_undoable
             entry.undo_until = entry.before_undoable = None
             if entry.state == "confirmed":
                 entry.state = "to_confirm"
-            return [self._frame(n, "undone")]
+            # The text is the verdict under review again (a discarded revision's, after its undo).
+            return [self._frame(n, "undone", text=entry.text)]
         if action == "change":
             return []  # the caller has the verdict amended, then calls amended()
         if action == "later":
             entry.state, entry.undo_until = "later", None
             return [self._frame(n, "later")]
-        entry.before_undoable = (entry.state, entry.standing)
+        entry.before_undoable = (entry.state, entry.standing, entry.text)
         entry.undo_until = self.clock() + UNDO_SECS
         if action == "confirm":
             entry.state, entry.standing = "confirmed", entry.text
             return [self._frame(n, "confirmed")]
         if entry.standing is not None:  # a reopened item's new verdict discarded: the old one stands
             entry.state, entry.text = "confirmed", entry.standing
-        else:
-            entry.state = "discarded"
+            return [self._frame(n, "revision_discarded", text=entry.standing)]
+        entry.state = "discarded"
         return [self._frame(n, "discarded")]
 
     def reopen(self, n) -> None:
@@ -306,6 +309,15 @@ class VerdictLedger:
 
     def standing(self, n) -> str | None:
         return self.entries[n].standing
+
+    def kept(self, n) -> tuple[str, str | None]:
+        """What the call's record keeps for verdict `n`: the verdict that stands (the
+        confirmed one while a revision of it is reviewed; otherwise the latest, even when
+        discarded), and the revision under review, or None."""
+        entry = self.entries[n]
+        if entry.standing is not None and entry.state != "confirmed":
+            return entry.standing, entry.text
+        return entry.text, None
 
     def revising(self, n) -> bool:
         """Whether verdict `n` is a reopened item's new one, reviewed as a change to the one

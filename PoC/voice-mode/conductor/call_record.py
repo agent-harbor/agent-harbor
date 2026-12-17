@@ -131,6 +131,15 @@ class CallRecord:
         verdict-<item>.md for one item of an inbox call."""
         return self.write_private("verdict.md" if item is None else f"verdict-{item}.md", text)
 
+    def write_verdict_revision(self, text: str | None, item: int | None = None):
+        """verdict-<item>.revision.md (0600): a reopened item's new verdict while the confirmed
+        one stands (call_server.py); None removes it, once it is confirmed or discarded."""
+        name = "verdict.revision.md" if item is None else f"verdict-{item}.revision.md"
+        if text is None:
+            (self.dir / name).unlink(missing_ok=True)
+            return None
+        return self.write_private(name, text)
+
     def page_stats(self, message: dict):
         """The page's playback and connection (call_server.py's player_stats): the
         latest counters, and every buffer sample, stamped on the call's clock."""

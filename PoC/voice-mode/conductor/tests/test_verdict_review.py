@@ -157,7 +157,7 @@ def test_confirm_then_undo_within_ten_seconds_reverses_it():
     ledger.written(1, VERDICT, delegated=False)
     assert ledger.answer(1, "confirm") == [{"type": "verdict_state", "n": 1, "state": "confirmed"}]
     clock.t += UNDO_SECS - 0.1
-    assert ledger.answer(1, "undo") == [{"type": "verdict_state", "n": 1, "state": "undone"}]
+    assert ledger.answer(1, "undo") == [{"type": "verdict_state", "n": 1, "state": "undone", "text": VERDICT}]
     assert ledger.state(1) == "to_confirm"
 
 
@@ -194,7 +194,7 @@ def test_a_delegated_verdict_is_recorded_and_its_undo_makes_it_one_to_confirm():
     ledger.written(1, VERDICT, delegated=True)
     assert ledger.state(1) == "delegated"
     clock.t += 2
-    assert ledger.answer(1, "undo") == [{"type": "verdict_state", "n": 1, "state": "undone"}]
+    assert ledger.answer(1, "undo") == [{"type": "verdict_state", "n": 1, "state": "undone", "text": VERDICT}]
     assert ledger.state(1) == "to_confirm"
 
 
@@ -222,8 +222,32 @@ def test_a_reopened_verdict_discarded_keeps_the_confirmed_one():
     ledger.answer(1, "confirm")
     ledger.reopen(1)
     ledger.written(1, VERDICT.replace("option B", "option A"), delegated=False)
-    ledger.answer(1, "discard")
+    assert ledger.kept(1) == (VERDICT, VERDICT.replace("option B", "option A"))
+    # The hub is told the revision is gone and which verdict stands (fleet-review-2, medium 2).
+    assert ledger.answer(1, "discard") == [{"type": "verdict_state", "n": 1, "state": "revision_discarded",
+                                            "text": VERDICT}]
     assert ledger.standing(1) == VERDICT and ledger.state(1) == "confirmed"
+    assert ledger.kept(1) == (VERDICT, None)
+
+
+def test_undoing_a_discarded_revision_brings_the_revision_back():
+    ledger = VerdictLedger(Clock())
+    new = VERDICT.replace("option B", "option A")
+    ledger.written(1, VERDICT, delegated=False)
+    ledger.answer(1, "confirm")
+    ledger.reopen(1)
+    ledger.written(1, new, delegated=False)
+    ledger.answer(1, "discard")
+    assert ledger.answer(1, "undo") == [{"type": "verdict_state", "n": 1, "state": "undone", "text": new}]
+    assert (ledger.state(1), ledger.text(1), ledger.kept(1)) == ("to_confirm", new, (VERDICT, new))
+
+
+def test_what_is_kept_is_the_verdict_that_stands_and_any_revision():
+    ledger = VerdictLedger(Clock())
+    ledger.written(1, VERDICT, delegated=False)
+    assert ledger.kept(1) == (VERDICT, None)
+    ledger.answer(1, "discard")
+    assert ledger.kept(1) == (VERDICT, None)  # a discarded verdict's record is kept
 
 
 def test_an_answer_for_no_verdict_or_an_unknown_action_is_refused():

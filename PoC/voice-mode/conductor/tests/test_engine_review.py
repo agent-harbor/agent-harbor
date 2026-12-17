@@ -26,6 +26,7 @@ not wait for them. Nothing is played and no microphone is opened.
 """
 
 import asyncio
+import json
 import tempfile
 from pathlib import Path
 
@@ -263,3 +264,108 @@ async def test_a_bad_review_is_refused():
         err = await next_json(hub, "error")
         assert err["message"] == "review.advance must be one of auto, command, both"
         await hub.close()
+
+
+# -- fleet-review-2's post-hoc review of VCP-M1j (2026-12-17), mediums 1-3 ---------------
+
+def record_file(root, name):
+    """A file of the call's record (one call per test)."""
+    found = list(Path(root).glob(f"rec/*/{name}"))
+    return found[0].read_text() if found else None
+
+
+async def confirm_then_reopen_item_1(c):
+    """Item 1's verdict confirmed, item 2 opened, then "back" to item 1."""
+    await c.say()  # "next"
+    await next_json(c.hub, "readback")
+    await c.say()  # "Yes."
+    assert (await next_json(c.hub, "verdict_state"))["state"] == "confirmed"
+    assert (await next_json(c.hub, "item"))["n"] == 2
+    await c.hub.send_json({"type": "back"})
+    assert (await next_json(c.hub, "item"))["n"] == 1
+
+
+async def test_a_screen_answer_for_another_verdict_goes_to_that_verdict():
+    """Medium 1: while verdict 2 is read back, Discard on card 1 discards verdict 1, and
+    verdict 2's read-back still waits for its own answer."""
+    async with Call(["next", "later", "next", "Yes."]) as c:
+        await c.say()  # "next": item 1 ends
+        await next_json(c.hub, "readback")
+        await c.say()  # "later"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "later"}
+        assert (await next_json(c.hub, "item"))["n"] == 2
+        await c.say()  # "next": item 2 ends
+        assert (await next_json(c.hub, "readback"))["n"] == 2
+        await c.hub.send_json({"type": "verdict_answer", "n": 1, "action": "discard"})
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "discarded"}
+        assert c.h.call_server.ring.ledger.state(2) == "to_confirm"
+        await c.say()  # "Yes.": verdict 2's own answer
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 2, "state": "confirmed"}
+
+
+async def test_a_screen_answer_during_next_item_is_applied():
+    """Medium 1: a screen answer while "Next, item k of N" is said is not dropped."""
+    review = {"verdict_review": "per_item", "read_back": False, "advance": "auto"}
+    async with Call([], review=review) as c:
+        c.h.call_server.ring.conductor._decision({"decision": "Option A.", "turn": 1, "t": 0.0})
+        assert (await next_json(c.hub, "verdict"))["n"] == 1
+        assert (await next_json(c.hub, "readback"))["text"] == "Next, item 2 of 2: Item 2."
+        await c.hub.send_json({"type": "verdict_answer", "n": 1, "action": "confirm"})
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "confirmed"}
+        assert (await next_json(c.hub, "item"))["n"] == 2  # and the announced item still opens
+
+
+async def test_a_discarded_revision_leaves_the_confirmed_verdict_standing(tmp_path):
+    """Medium 2: after "back", discarding the new verdict tells the hub the confirmed one
+    stands, and verdict-1.md keeps the confirmed text; undo brings the revision back."""
+    async with Call(["next", "Yes.", "next", "discard", "undo"], verdicts=(VERDICT, AMENDED),
+                    tmp_path=tmp_path, undo_secs=3.0) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.say()  # "next": item 1 ends again, its new verdict is written
+        assert (await next_json(c.hub, "verdict_state"))["state"] == "amended"
+        await next_json(c.hub, "readback")
+        # The confirmed verdict stands while the revision is reviewed.
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") == AMENDED
+        await c.say()  # "discard"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1,
+                                                          "state": "revision_discarded", "text": VERDICT}
+        assert c.h.call_server.ring.ledger.state(1) == "confirmed"
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") is None
+        await next_json(c.hub, "readback")  # "Done. Say undo to take it back."
+        await c.say()  # "undo"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "undone",
+                                                          "text": AMENDED}
+        assert c.h.call_server.ring.ledger.text(1) == AMENDED
+        assert record_file(tmp_path, "verdict-1.revision.md") == AMENDED
+
+
+async def test_skip_after_back_keeps_the_confirmed_verdict(tmp_path):
+    """Medium 3: "back", then skip: the item's confirmed verdict is still its verdict."""
+    async with Call(["next", "Yes."], verdicts=(VERDICT, AMENDED), tmp_path=tmp_path) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.hub.send_json({"type": "skip"})
+        assert (await next_json(c.hub, "item"))["n"] == 2
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        assert [v["item"] for v in c.brain.verdicts].count(1) == 1
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        verdicts = json.loads(record_file(tmp_path, "call.json"))["verdicts"]
+        assert [v["item"] for v in verdicts if v.get("status") == "written"].count(1) == 1
+
+
+async def test_hang_up_after_back_writes_no_unconfirmed_verdict_over_the_confirmed_one(tmp_path):
+    """Medium 3: "back", then hang up: the new verdict is written as a revision beside the
+    confirmed one, which stands."""
+    async with Call(["next", "Yes."], verdicts=(VERDICT, AMENDED), tmp_path=tmp_path) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") == AMENDED
+        verdicts = json.loads(record_file(tmp_path, "call.json"))["verdicts"]
+        ones = [v for v in verdicts if v.get("item") == 1]
+        assert len(ones) == 1 and ones[0]["revision"] == "verdict-1.revision.md"
