@@ -758,7 +758,7 @@ open were decided by the operator:
     user trust-settings domain (`SecTrustSettingsCopyTrustSettings`,
     `MacSystemTrust::state`). They never read the system domain, which
     holds Apple's built-in roots only and is read-only even to root
-    ([`SecTrustSettings.h`](https://opensource.apple.com/source/Security/Security-58286.31.2/trust/SecTrustSettings.h.auto.html)).
+    ([`SecTrustSettings.h`](https://github.com/apple-oss-distributions/Security/blob/Security-58286.31.2/trust/SecTrustSettings.h)).
     Whether a profile-installed root's trust appears in the admin domain is
     **not established**: Keychain Access shows such roots as "trusted for
     all users", the admin domain's wording, and Apple's support article 102390

@@ -726,7 +726,7 @@ settings default to `~/.config/amp/settings.json`, and credentials are stored at
 
 The installed package is currently wrong for this research. On 2026-05-20, `command -v amp` resolved to
 `/nix/store/6j71sp54r4bmh0ix4yvan2ka7v7jn2h9-amp-0.7.1/bin/amp`, `nix eval` reported the package
-homepage as <https://amp.rs>, and launching it showed `Amp v0.7.1` with the amp.rs editor TUI. That
+homepage as `https://amp.rs`, and launching it showed `Amp v0.7.1` with the amp.rs editor TUI. That
 binary does not expose Amp Code's documented `--execute` or `AMP_API_KEY` behavior, so any fault
 experiment against it would answer the wrong product.
 
