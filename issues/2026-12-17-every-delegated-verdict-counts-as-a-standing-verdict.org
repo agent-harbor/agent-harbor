@@ -1,0 +1,30 @@
+#+TITLE: Every delegated verdict counts as a standing verdict
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :observed_in: call-demo-review-fixes @ 461a49efb695; fleet-review-2's re-review, low 9
+  :area: PoC/voice-mode/conductor/verdict_review.py (=_record_delegated=, =answer=, =kept=)
+  :spec: specs/Voice-Channel.md § The Inbox Voice Mode → Moving between items
+  :owner: the call engine (call-demo)
+  :END:
+
+* Observed
+
+  =_record_delegated= sets =standing= to the delegated verdict's text, so every
+  delegated verdict counts as standing, not only one on a reopened item. Two
+  effects, without a "back":
+  - A screen discard after the 10 s undo sends =revision_discarded= with the
+    same text, not =discarded=.
+  - A screen "later" writes a copy of the verdict as =verdict-<n>.revision.md=,
+    and call.json's outcome names that file.
+
+* Expected
+
+  The spec makes a delegated decision stand after its 10 s undo. A revision
+  exists only after "back" reopens an item. A discard or "later" with no
+  reopened item acts on the delegated verdict itself, as on any other. It
+  doesn't treat the verdict as a revision of itself. Whether a screen answer
+  may discard a delegated verdict after its undo at all is not stated. If that
+  needs a rule, the operator decides it.
