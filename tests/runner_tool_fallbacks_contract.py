@@ -85,6 +85,26 @@ def run(cmd: list[str], path: str, **kw) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=600, **kw)
 
 
+def shell_functions_env() -> str:
+    """A BASH_ENV file defining `nix` and `python3` as shell functions.
+
+    The dev shell exports BASH_ENV=scripts/nix-override-shim.sh, which defines a
+    `nix` function in every non-interactive bash, so `command -v nix` is true
+    with no nix binary on PATH, and `exec nix` then fails ("exec: nix: cannot
+    execute: Is a directory", light-gate on gpu-server-001). with-python3.sh
+    must look for the programs themselves.
+    """
+    fake = Path(tempfile.mkdtemp(prefix="bash-env-")) / "functions.sh"
+    fake.write_text("nix() { echo 'the nix shell function ran' >&2; return 97; }\n"
+                    "python3() { echo 'the python3 shell function ran' >&2; return 98; }\n")
+    return str(fake)
+
+
+def run_with_functions(cmd: list[str], path: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, PATH=path, CI="true", BASH_ENV=shell_functions_env())
+    return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+
+
 def just_runs_without_a_cxx_compiler() -> None:
     if shutil.which("just") is None:
         raise Skip("just is not on PATH")
@@ -136,6 +156,11 @@ def with_python3_falls_back_to_path() -> None:
     assert done.returncode == 0, f"with-python3.sh fails with python3 on PATH and no nix:\n{done.stderr[-1500:]}"
     want = run(PROBE, shadow).stdout.strip()
     assert done.stdout.strip() == want, f"with-python3.sh ran {done.stdout.strip()!r}, PATH has {want!r}"
+    # A `nix` shell function (the dev shell's BASH_ENV) is not a nix program.
+    done = run_with_functions([str(WITH_PYTHON3), *PROBE], shadow)
+    assert done.returncode == 0 and done.stdout.strip() == want, (
+        f"with-python3.sh, with `nix` a shell function and no nix program, ran "
+        f"{done.stdout.strip()!r} (exit {done.returncode}), PATH has {want!r}:\n{done.stderr[-1500:]}")
 
 
 def with_python3_names_what_is_missing() -> None:
@@ -147,6 +172,12 @@ def with_python3_names_what_is_missing() -> None:
     error = [line for line in (done.stdout + done.stderr).splitlines() if line.startswith("::error")]
     assert error and "python3" in error[0] and "nix" in error[0], \
         f"with-python3.sh did not name the missing tools in a ::error:: line:\n{done.stdout}{done.stderr}"
+    # Shell functions named nix and python3 are not the programs either.
+    done = run_with_functions([str(WITH_PYTHON3), *PROBE], shadow)
+    error = [line for line in (done.stdout + done.stderr).splitlines() if line.startswith("::error")]
+    assert done.returncode != 0 and error and "python3" in error[0] and "nix" in error[0], (
+        f"with-python3.sh, with nix and python3 only shell functions, did not stop with a ::error:: "
+        f"(exit {done.returncode}):\n{done.stdout}{done.stderr}")
 
 
 def distro_harness_runs_through_with_python3() -> None:

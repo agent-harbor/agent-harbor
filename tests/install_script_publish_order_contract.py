@@ -132,7 +132,8 @@ def distro_test_harness_brings_python3() -> None:
     # (tests/runner_tool_fallbacks_contract.py checks each branch).
     assert "scripts/with-python3.sh" in harness[0]["run"], \
         "install-script-distro-test.yml runs the bundling harness without bringing python3"
-    assert BRINGS_PYTHON.search(WITH_PYTHON3.read_text()), "scripts/with-python3.sh does not bring python3"
+    assert re.search(r'"\$nix_bin" shell --inputs-from \. (?:\S+ )*nixpkgs#python3\b', WITH_PYTHON3.read_text()), \
+        "scripts/with-python3.sh does not bring python3"
 
 
 def install_script_goes_live_only_after_the_repositories_and_the_gate() -> None:
