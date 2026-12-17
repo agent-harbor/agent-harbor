@@ -217,7 +217,7 @@
 
 ** CENV-M7: Codex cloud
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M3 CENV-M4
    :END:
 
