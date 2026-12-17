@@ -25,8 +25,8 @@ expression rules, through a whitelist walker; nothing is eval()'d):
 4. Windows arm64 is best-effort, but `publish` waits for it to end. Its
    "Set up the Reprobuild dev environment" step, where `repro exec` can hang
    (metacraft-github-actions issues/2026-12-17-on-eph-win-arm64-the-setup-dev-env-repro-exec-witness-never-returns.md),
-   carries a timeout of its own (120 min: a healthy run took 72.5 min in
-   release dry run 44977765846), so a hang ends in two hours, not at the
+   carries a timeout of its own (arm64 120 min; x64 180 min, because its
+   setup took 68-117 min in healthy runs), so a stall ends there, not at the
    job's 18-hour limit.
 5. Every job that needs a Linux arm64 job, directly or through other jobs,
    has a status function (always() or cancelled()) in its `if:`. Without
@@ -63,9 +63,13 @@ DOWNLOADS = {
 }
 WINDOWS_ARM64 = "build-windows-arm64"
 # publish waits for both Windows jobs to end; both setup steps are bounded.
-WINDOWS_JOBS = ("build-windows-x64", WINDOWS_ARM64)
+# The setup step's bound per Windows job. x64 is required for publish and its
+# setup is slow on every run (68-117 min observed 2026-11-25..11-27, about 45
+# min of it a silent `repro exec` pre-phase on an ephemeral VM with no shared
+# repro cache), so its bound leaves room above that. arm64 is best-effort.
+SETUP_TIMEOUTS = {"build-windows-x64": 180, WINDOWS_ARM64: 120}
+WINDOWS_JOBS = tuple(SETUP_TIMEOUTS)
 SETUP_STEP = "Set up the Reprobuild dev environment"
-SETUP_TIMEOUT_MINUTES = 120
 
 # GitHub expressions are evaluated WITHOUT eval(): each one is rewritten into
 # Python syntax (every context path becomes a placeholder Name), parsed with
@@ -215,8 +219,8 @@ def windows_arm64_setup_cannot_hold_publish_for_hours() -> None:
         steps = [s for s in jobs()[job].get("steps", []) if s.get("name") == SETUP_STEP]
         assert len(steps) == 1, f"expected one {SETUP_STEP!r} step in {job}, found {len(steps)}"
         timeout = steps[0].get("timeout-minutes")
-        assert timeout == str(SETUP_TIMEOUT_MINUTES), \
-            f"{job}'s {SETUP_STEP!r} step has timeout-minutes {timeout!r}, not {SETUP_TIMEOUT_MINUTES}"
+        assert timeout == str(SETUP_TIMEOUTS[job]), \
+            f"{job}'s {SETUP_STEP!r} step has timeout-minutes {timeout!r}, not {SETUP_TIMEOUTS[job]}"
 
 
 # The jobs that need a Linux arm64 job, directly or transitively, at the time
