@@ -277,7 +277,7 @@ fn describe(destination: &ah_cloud_sessions::Destination) -> String {
 }
 
 /// The device's binding store (`<state dir>/cloud-env-bindings.json`).
-fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
+pub(super) fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
     Ok(BindingStore::at(state_dir(json)?.join(BINDINGS_FILE)))
 }
 
@@ -373,8 +373,9 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// needs its login; Antigravity's drives agy (CENV-M8); the others are
-/// later milestones.
+/// needs its login, Cursor's its API key (`CURSOR_API_KEY`, CENV-M5),
+/// Copilot's runs `gh` (CENV-M6), Antigravity's drives agy (CENV-M8); the
+/// others are later milestones.
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -388,6 +389,13 @@ fn cloud_service(
             .map_err(|e| CloudCommandFailed::new(e.code(), e.to_string(), json))?;
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
+        // `gh` on PATH; secret values from `AH_CLOUD_SECRET_<NAME>`
+        // (spec § The Copilot cloud agent route).
+        ServiceId::Copilot => Ok(Box::new(ah_cloud_sessions::copilot::CopilotService::new(
+            Box::new(ah_cloud_sessions::copilot::gh::GhCli::default()),
+            Box::new(ah_cloud_sessions::copilot::EnvSecretSource),
+        ))),
+        ServiceId::Cursor => Ok(Box::new(super::cursor::service(None))),
         ServiceId::Antigravity => Ok(Box::new(antigravity_service(json)?)),
         other => Ok(Box::new(PlannedService(other))),
     }

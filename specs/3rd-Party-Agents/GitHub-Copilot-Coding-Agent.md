@@ -1,5 +1,7 @@
 # GitHub Copilot Coding Agent (Cloud Agent) — Integration Notes
 
+<!-- cspell:words CENV -->
+
 > **Last verified**: 2026-12-14
 > **Evidence basis**: Official GitHub documentation (`docs.github.com/en/copilot/...` — Copilot coding/cloud agent, `copilot-setup-steps.yml`, firewall, MCP, GitHub-hosted and ARC runners).
 >
@@ -102,6 +104,12 @@ GitHub offers the most CI-native, version-controlled adaptation pipeline:
 
 ## Agent Harbor Integration & WebUI Gap-Closing
 
+- **The shipped route** is `ah_cloud_sessions::copilot::CopilotService` (CENV-M6), described in
+  [Cloud-Environments.md](../Cloud-Environments.md) § The Copilot cloud agent route: `ah cloud env
+apply` commits the rendered `copilot-setup-steps.yml`, writes the Agents secret and the firewall
+  variable through `gh`; `ah cloud --service copilot launch|status|land` runs `gh agent-task
+create`, follows the session and lands its pull request's branch. The adapter below is retired by
+  CENV-M10.
 - **GitHub API / `gh` CLI primary path** (`crates/cloud-providers/src/copilot.rs`, `CopilotAdapter`):
   - Full task lifecycle works cleanly without browser automation: create/assign issues to `@copilot`, poll issue comments and Actions workflow runs, manage `COPILOT_AGENT_FIREWALL_ALLOW_LIST_ADDITIONS` and secrets via `gh` / GitHub API, and manage `.github/workflows/copilot-setup-steps.yml` directly in git.
 - **WebUI automation layer for remaining gaps** (`crates/cloud-automation-core`, `specs/Browser-Automation/`, `ah browser` targeting `https://github.com`):
