@@ -1,12 +1,13 @@
 # Cloud Environments, Tasks and Monitoring Across Services
 
-<!-- cspell:words CENV CPAF environmens devshell Antigravity agy Grok optimised optimise byoc -->
+<!-- cspell:words CENV CPAF environmens devshell Antigravity agy Grok optimised optimise byoc flock -->
 
 **Status:** ✓ Approved 2026-12-16 by Zahary Karadjov (operator), with decisions CENV-D1 to
 CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `@agy-cloud-mgr`.
 Implemented: the Codex environment writes of CODEX-M1; the declaration, the renderers and
 `ah cloud env render` (CENV-M3); the `CloudService` core, `--service`, the registry's `service`
-and `ah cloud env apply|status` with device bindings (CENV-M4). Drafted by
+and `ah cloud env apply|status` with device bindings (CENV-M4); Antigravity's `CloudService` over
+`agy --remote-agent` in a pty (CENV-M8). Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -335,8 +336,9 @@ answers `unsupported` for `apply_environment` (whether the environment API takes
 a CENV-M0 probe, and editing is CLD-M15's browser route) and for `launch` (`claude --cloud` runs
 in a pty through `ah cloud launch`). Cursor's (and Grok Build's) is
 `ah_cloud_sessions::cursor_cloud::CursorService`, over Cursor's Cloud Agents API v1 (§ Cursor
-below). The three other services are `PlannedService` until their milestones: they render, and
-every call answers `unsupported` naming the milestone. The task
+below), and Antigravity's is `ah_cloud_sessions::antigravity::AntigravityService` (§
+Antigravity's `CloudService` below). The two other services are `PlannedService` until their
+milestones: they render, and every call answers `unsupported` naming the milestone. The task
 states (`CloudState`, `DerivedState`, `PendingAction`) and the watcher's pure half (`watch`:
 events, attention routing, batch completion, the limit follow-up) moved to `ah-cloud-sessions`;
 `ah-claude-cloud` re-exports them under their old paths. Its usage windows and depletion policy
@@ -347,6 +349,57 @@ fixtures. A capability a service lacks (`answer` on Codex) returns a named
 `unsupported` error, which the attention list shows as "needs the service's UI".
 `ah-provider-acp` (CLD-M13) wraps any `CloudService` as an ACP agent:
 `ah acp agent cloud --service <id>`; `ah acp agent claude-web` stays as its alias.
+
+### Antigravity's `CloudService`
+
+Serves: CENV-AREQ1, CENV-AREQ3, CENV-AREQ4.
+
+agy has no headless mode for remote agents and no public API, so every call drives
+`agy --remote-agent` in a pty (200 × 50). Every fact about agy's screens and keys is in one module,
+`ah_cloud_sessions::antigravity::screen`, each marked _observed_ (with the agy version, host and
+date: Track G's pilots on 1.5.30 to 1.5.32) or _assumed_; the canary run live
+(`AH_ANTIGRAVITY_LIVE=1`) confirms or corrects the assumed ones. A start screen is dismissed with
+Enter, then Escape; Escape is followed by a pause, so the next key is not read as an alt chord.
+
+- **One call at a time per login.** agy CLIs of one login share one _current project_: switching it
+  in one instance moves every other instance's view (Track G, 2026-12-16). Every call holds an
+  exclusive `flock` on `~/.gemini/ah-agy-current-project.lock`, holding a line naming the holder, from
+  agy's start until it has exited; a call that waits longer than its limit fails `project_busy`,
+  naming the holder. Because an agy started by hand does not take the lock, a launch reads agy's footer
+  (`remote · <project> · …`) after the switch and again after the prompt: another project there
+  fails `project_switched`, naming both projects.
+- **apply** writes the remote project named `services.antigravity.project`, through `/projects`. It
+  creates the project when the list lacks it (`+ New project...`, name typed over the prefilled one),
+  else opens it through _Edit_. On the Connections tab it ticks every declared repository. agy lists
+  only repositories of owners where the `antigravity-for-github` GitHub App is installed, so a declared
+  repository it does not list fails `github_app_missing`. The error names the repositories, their
+  owners and the App's install page; nothing is saved and no binding is recorded. GitHub not connected
+  fails `github_not_connected`. On the Setup Script tab, agy runs `$EDITOR` on the setup script. The
+  editor is a stand-in Agent Harbor writes into its state directory: it copies the rendered
+  `settings/env-setup.sh` over the file and records that it ran. The text is never typed (typing into
+  vim through a pty corrupted it, Track G). ctrl+s saves. The binding's environment id is the
+  project's name. `settings/project.json`'s variable names and network are not written: agy's
+  `/credentials` takes values, which the declaration never holds.
+- **launch** switches to the bound project (_Switch to project_, `y`), sends the prompt as one
+  bracketed paste and Enter. The prompt ends by naming the branch to push, `ah/antigravity/<task key>`,
+  in the task's first repository. The conversation id comes from the screen (a `--conversation=<id>`
+  hint or a `/conversations/<id>` link, _assumed_), else from the one `<id>.pb` agy's
+  `conversations/` directory gained during the launch (_assumed_). Leaving agy (ctrl+c twice) does
+  not stop the remote run. The launch is recorded in `antigravity-sessions.json` in Agent Harbor's
+  state directory (project, repository, branch, batch and task keys).
+- **poll** opens `--conversation=<id>`, waits until the screen is still, and maps it: sign-in screen:
+  an error `login_required`; "today's allowance of remote agent environment time": `waiting-limit`;
+  a GitHub connection prompt (an `AccountChooser` URL with `connect=github`): `waiting-github`;
+  `esc to cancel` or a background task in the footer (`N task(s)`, N > 0): `running`; the idle composer
+  (`? for shortcuts`): `finished` when `git ls-remote` finds the branch, else `idle`; anything else
+  `unknown`. An event is reported only when the state or its detail changed since the cursor.
+- **result** is the pushed branch (`TaskResult::Branch`), or nothing yet; `ah cloud land`'s lander
+  lands it like any session branch. **send** pastes the message into the conversation and, when agy
+  queues it behind a running turn ("alt+m to send immediately"), sends it at once. **answer** and
+  **list_environments** are `unsupported`: remote agents run "always proceed", and agy lists projects
+  only in its view.
+- The CLI's Antigravity service uses `AH_ANTIGRAVITY_AGY` (default `agy` on `PATH`), the login under
+  `$HOME`, and `AH_ANTIGRAVITY_GIT_BASE` (default `https://github.com/`) for reading pushed branches.
 
 ### Commands
 

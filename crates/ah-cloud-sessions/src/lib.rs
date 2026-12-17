@@ -20,11 +20,14 @@
 //!   as the launch route without an API key (CENV-M5);
 //! * [`binding`]: which rendered digest each service environment carries,
 //!   `apply` (written only when the digest changed) and drift;
+//! * [`antigravity`]: Antigravity remote agents' [`CloudService`], over
+//!   `agy --remote-agent` in a pty (CENV-M8);
 //! * [`state`] and [`watch`]: the fixed task states and the watcher's pure
 //!   half, moved here from `ah-claude-cloud` (CENV-M4), which re-exports
 //!   them.
 
 pub mod access;
+pub mod antigravity;
 pub mod binding;
 pub mod cloud_service;
 pub mod cursor_cloud;

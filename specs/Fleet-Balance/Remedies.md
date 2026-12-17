@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-12-10
+last_updated: 2026-12-17
 ---
 
 <!-- cspell:ignore autonous resounable -- the operator's verbatim quotes keep their typos -->
@@ -297,6 +297,38 @@ stateDiagram-v2
   An action's catalogue may define its own verification instead;
   [Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle) does, and adds the
   `inconclusive` end for a window whose evidence cannot judge the remedy.
+- **Running an accepted action.** _Choice 2026-12-17 (decided by
+  agent-upgrades for FBAL-M5; ☐ not yet approved by the operator):_ an
+  accepted remedy's action is carried out by the **action runner** of its
+  action. The server stores `offered → accepted` (with `accepted_by` and the
+  chosen option) and `accepted → in_progress` before it calls the runner, so
+  a second accept of the same remedy is refused by the lifecycle. At
+  `execute` the runner carries the action out; at `prepare` it prepares the
+  action up to the step a person takes
+  ([§ Autonomy](#autonomy)). For `operator.away_work`, which runs inline
+  ([Away-Hours.md → The remedy](Away-Hours.md#the-remedy-operatoraway_work)),
+  preparing opens the Manager conversation with the prepared request
+  ([Away-Hours.md → The action](Away-Hours.md#the-action-a-request-to-the-fleet-manager),
+  [Fleet-Summary.md → Remedies](Fleet-Summary.md#remedies)). Its states
+  follow its own table ([Away-Hours.md → Lifecycle](Away-Hours.md#lifecycle));
+  the `prepare` rule below applies to the other kinds. The runner's answer
+  moves the record:
+  - it finished every step: `in_progress → done`, and verification follows
+    as above;
+  - it failed: `in_progress → failed`;
+  - the action is still in flight: the record stays `in_progress`, with the
+    ids of what it has produced so far in `evidence`, until the runner
+    reports one of the other answers;
+  - a step only a person can take, which is where every `prepare`-level
+    action stops: `in_progress → waiting_on_person`, with the request's id
+    in `evidence`, as in Waiting on a person above.
+
+  Each move is a stored state change, so it is a key event and a `remedy`
+  event like any other. The runner sets only the status and `evidence`. When
+  the server starts, a record left `in_progress` whose runner is gone moves
+  to `failed`, with `interrupted` in its `evidence`; a runner may add
+  resumption later. Until the catalogue actions are implemented by their own
+  plans, no runner exists outside tests.
 
 ## Autonomy
 
@@ -318,6 +350,18 @@ at `execute` only when all of these hold:
 - the principal that runs it holds the grants it needs, such as `task.create`
   for a planning session started by the fleet manager
   ([Organizational-Context.md → Request categories](../Organizational-Context.md#request-categories)).
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ the key is read with the rest of `[fleet-balance]`
+([Configuration.md → `[fleet-balance]` Section](../Configuration.md#fleet-balance-section)),
+as `[fleet-balance.remedies.<category>.<name>] autonomy`. An action runs at
+its configured level, else its default level, else its highest. A configured
+level above the action's highest is an error reported, naming its key, when
+the configuration is loaded and by `ah health`; the action runs at its
+default level, and the rest of the configuration loads, as for the burn
+priors. An action name that matches no action is an unknown key of
+`[fleet-balance]` and, like that section's other unknown keys, fails the
+schema validation of the whole configuration load.
 
 ## Spend authority
 
@@ -463,6 +507,22 @@ receives the popup's projection of the remedy, with no options, prices or
 evidence, since the tray never shows prices; other subscribers receive the full
 record. The CLI
 is [CLI/fleet.md → `ah fleet remedy`](../CLI/fleet.md#ah-fleet-remedy).
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ accept is served first only for an option that runs inline
+(no money and no decision), at `execute` or `prepare` ([§ Lifecycle](#lifecycle),
+running an accepted action); an inline remedy at `recommend`, which has
+nothing to run, and an option that does not run inline are refused as
+needing confirmation on the remedy's page. A caller accepts when they may see
+the organization's fleet, as for the balance, and hold the grants the action
+runs with; the fleet manager's principal accepts `execute`-level remedies
+within its grants ([§ Delivery](#delivery)). The status codes are in
+[REST-Service/API.md](../REST-Service/API.md), Fleet remedies.
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ client-only navigation, such as opening the inbox from the
+popup ([Fleet-Popup.md → Remedies](Fleet-Popup.md#remedies)), is not a
+remedy accept, and the server runs nothing for it.
 
 ## Testing Strategy
 
