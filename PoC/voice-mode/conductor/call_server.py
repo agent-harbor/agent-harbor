@@ -53,7 +53,11 @@ one call, in the arm and order staged:
     server -> page   {"type": "hello", ..., "items": n, "arms": [...]}
                      {"type": "ring", ..., "items": [titles in the call's order], "arm"}
                      {"type": "item", "n", "of", "title", "brief"}   each item as it begins
-                     {"type": "item_done", "reason": "decided"|"user_next", "decisions"}  (call_mode)
+                     {"type": "item_done", "reason": "decided"|"user_next"|"user_skip"|"user_back",
+                      "decisions"}  (call_mode)
+                     {"type": "item_brief", "n", "applied": bool}   to the hub only: the answer to its
+                      item_brief (the engine's frames, below); false when item n had already opened,
+                      so it stays on the brief it opened with
 
 An item ends once its decision is confirmed or the user says "next"
 (call_mode.wants_next); the call ends after the last item (agent_completed).
