@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-12-16
+last_updated: 2026-12-17
 ---
 
 # Plugin Framework
@@ -95,7 +95,12 @@ file, PMON-M4), and the operator's decision of 2026-12-16 on where a plugin
 keeps its data (PF-AREQ6 and PF-AREQ7, approved 2026-12-16 by ZK in the
 cloud-fit monitor's planning,
 [2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org),
-CFM-M1). The contracts specified before 2026-11-11 carry no areq ids.
+CFM-M1). PF-AREQ8 records the operator's requirement of 2026-12-17 that the
+fleet hub serve the promotion monitor, quoted from the session in which the
+operator stated it; the design that serves it
+([Deployment: a packaged server runs plugins](#deployment-a-packaged-server-runs-plugins))
+is proposed, not yet approved. The contracts specified before 2026-11-11 carry
+no areq ids.
 
 <a id="pf-areq1"></a>
 
@@ -210,6 +215,36 @@ _Observed:_ the cloud-fit monitor, whose manifest declares
 directory. Two tenants get two directories, and a plugin without the
 declaration is refused with `not-granted`. Design:
 [Plugin storage](#plugin-storage).
+
+<a id="pf-areq8"></a>
+
+### PF-AREQ8: The fleet hub serves the promotion monitor to every machine logged in to it
+
+The operator opens the up-to-date promotions page from any of their computers
+that is logged in to the central hub. The hub serves the page. It reads
+the hub's own sessions, and the hub keeps its configuration, so no laptop or
+manager host has to be up for it.
+
+The operator, verbatim, 2026-12-17, in the promotions manager's session on m4
+(`/Users/zahary/.claude/projects/-Users-zahary-dotfiles/a84781b6-7386-4d9c-8b63-37116d1e084e.jsonl`):
+
+- line 137919: "I'd like to be able to look at the up-to-date promotions page
+  within agent harbor on m1-mini."
+- line 138130, answering a question about where the page should run: "The
+  architecture should be such that I can access the promotion page from any of
+  my computers where I'm logged in with the central hub".
+
+_Why:_ the monitor runs only where a source checkout starts its plugin host,
+so the promotions page exists on one machine and not on the others.
+
+_Observed:_ on a second machine logged in to the hub (m1-mini), the WebUI
+Analytics screen shows the promotions table. Every column of every repository
+equals `promotion-status --json` taken at the same time on m4, the owning
+session included. The hub runs no source checkout: its plugin host and the
+monitor come from the Agent Harbor package. The campaign map it uses is the
+one published to the hub, not a file on m4. Verified by PMON-M4.
+
+Design: [Deployment: a packaged server runs plugins](#deployment-a-packaged-server-runs-plugins).
 
 ## Status and Stability
 
@@ -2169,6 +2204,126 @@ The goal is thorough golden coverage **without ballooning the git repo**.
   so packets are stable across runs — a prerequisite for byte-exact goldens and
   cheap diffs.
 
+## Deployment: a packaged server runs plugins
+
+> **Status:** ☐ Proposed 2026-12-17 (PMON-M7 to PMON-M9 in
+> [2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org)).
+> Serves [PF-AREQ8](#pf-areq8). Until it is built, the supervisor starts the
+> JavaScript host only from a source checkout (`tsx` and `serve.ts`, found
+> upward from the working directory or named in the environment), and no Nix
+> output ships the host or a plugin.
+
+The JavaScript plugin host and the plugins Agent Harbor bundles ship in the
+Agent Harbor package. A server installed from that package runs plugins
+with nothing else on the machine.
+
+### The packaged plugin host
+
+Serves [PF-AREQ8](#pf-areq8).
+
+- **One Nix output,** `agent-harbor-plugin-host`
+  ([`nix/plugin-host.nix`](../nix/plugin-host.nix)). It holds:
+  - `share/agent-harbor/plugin-host/serve.mjs`: `serve.ts` and the host
+    modules it imports, compiled to JavaScript at build time, with their
+    runtime dependencies (`ajv`, `re2js`) bundled in. `worker.mjs` sits beside
+    it, because the host starts each worker from the file next to its own
+    module.
+  - `share/agent-harbor/plugins/<id>/`: each bundled plugin package, a
+    directory holding `ah-plugin.json`, copied as it is in
+    `js-libs/plugin-host/plugins/`. Today that is `promotion-monitor` and
+    `cloud-fit-monitor`. The test sample `hello-panel` is not shipped.
+  - `bin/ah-plugin-host`: a launcher that runs `serve.mjs` with the Node.js
+    the package was built with (a Nix store path, so the host never takes a
+    `node` from `PATH`).
+- **Narrow source.** The derivation's source is `js-libs/plugin-host` (its
+  `src/`, `plugins/`, `package.json`) and the workspace's lockfile entries for
+  its dependencies, and nothing else, so an edit elsewhere in the tree (a
+  spec, a crate) does not rebuild it.
+- **The server package names it** as `passthru.pluginHost`, so a deployment
+  takes the host that was built from the same revision as the server.
+- **How the supervisor finds it.**
+  - `AH_PLUGIN_HOST_RUNNER`, when set, is the program that runs the serve
+    entry: `bin/ah-plugin-host`, or `node`. `AH_PLUGIN_HOST_TSX_BIN`, the
+    variable used before, keeps working as a synonym.
+  - `AH_PLUGIN_HOST_SERVE_ENTRY` is the entry: `serve.mjs` in a package,
+    `serve.ts` in a source checkout. The launcher needs no entry; when the
+    runner is `bin/ah-plugin-host` the supervisor passes none.
+  - Neither set: the source-checkout search, as before (`node_modules/.bin/tsx`
+    and `js-libs/plugin-host/src/serve.ts`, upward from the working directory).
+  - `AH_PLUGIN_HOST_PLUGINS_DIR` stays required: no plugins directory, no
+    host. A packaged deployment points it at the package's
+    `share/agent-harbor/plugins`.
+  - When the variables name a file that does not exist, the server logs
+    `plugin_host_unavailable reason=<variable> path=<path>` once and starts
+    without plugins, as it does with the gate off. It does not crash-loop the
+    host.
+- **A read-only plugins directory.** The package's plugins directory is in the
+  Nix store. A server whose plugins directory is not writable refuses an
+  Extension install that would stage a `[[ui_plugins]]` part with
+  `plugins-dir-read-only`, naming the directory. It writes nothing. Its bundled
+  plugins are enabled and configured as usual
+  ([Shared and Tenant Tiers](#shared-and-tenant-tiers-experimental),
+  [Plugin Options](#plugin-options)).
+
+### The fleet hub
+
+Serves [PF-AREQ8](#pf-areq8).
+
+The NixOS module `ah-fleet-hub`
+([`nix/nixos-modules/ah-fleet-hub.nix`](../nix/nixos-modules/ah-fleet-hub.nix))
+has a `plugins` option set:
+
+- `plugins.enable` (default off) sets `AH_EXPERIMENTAL_PLUGINS=1` and the
+  supervisor variables above, from `plugins.package` (default: the server
+  package's `passthru.pluginHost`).
+- The host's state root is `AH_PLUGIN_HOST_STATE_DIR=<stateDir>/plugin-host`,
+  under the hub's own state directory, owned by the hub's user. Plugin
+  [storage](#plugin-storage) and [time series](#time-series) live there.
+- `plugins.githubTokenFile` (optional) is passed to the server as
+  `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE`, through systemd's `LoadCredential=`
+  so that only the hub's service reads it. The server makes the GitHub calls
+  for [`core:github`](#core-providers) with it. The plugin host never
+  receives it: the supervisor already builds the host's environment without
+  any token
+  ([PF-AREQ5](#pf-areq5)). The token is read-only and limited to the
+  organization whose repositories the monitor reads.
+- Enabling a plugin for a tenant, and its options, are tenant configuration
+  that the hub keeps in its database (`POST /api/v1/plugin/enable`, below).
+  None of it is in the NixOS module, so changing it needs no rebuild and no
+  restart.
+
+The hub's sessions are the fleet's sessions, so the monitor's
+[`sessions.read`](#sessions-read) on the hub sees every fleet session of
+its tenant. It needs no other source to find the session that owns a
+repository.
+
+### Publishing options to a server
+
+Serves [PF-AREQ8](#pf-areq8) and [PF-AREQ2](#pf-areq2).
+
+The promotion monitor's campaign map changes whenever the promotions manager
+starts or ends a campaign. It is a plugin option (`campaigns`,
+[Plugin Options](#plugin-options)), so it belongs to the server that runs
+the plugin, and whoever runs the campaigns publishes it there:
+
+- `PUT /api/v1/extensions/{name}/options?scope=tenant`
+  ([REST API](REST-Service/API.md) § Extensions), for a plugin's declared
+  options. The server validates each value against the plugin's manifest
+  (type, and a `json` option's `schema`, [Extensions](Extensions.md)). A value
+  that fails is refused, `400` with the key and the schema error, and nothing
+  is written. A valid request writes the keys into the caller's tenant's
+  `extensions` fragment and sends the running host `plugin/options` at once,
+  as a configuration reload does. The caller needs the tenant's admin role.
+  Only the `tenant` scope is served for plugin options; the other scopes are
+  refused `400 scope-unsupported` until a plugin reads them.
+- `ah extensions options <NAME> --set KEY=VALUE … [--api-base-url <hub>]`
+  ([CLI](CLI/extensions.md)) uses that endpoint in Remote Mode, with the
+  caller's login to that server. `--set campaigns=@<file>` reads a `json`
+  value from a file.
+- The promotions manager runs that command whenever its map changes. Its
+  `~/.local/state/promotions/campaigns.json` stays its working copy; the hub
+  never reads it.
+
 ## Trust and Security Model
 
 - **Two tiers under one marketplace.** The Plugin Framework is the _lighter_
@@ -2196,6 +2351,30 @@ The goal is thorough golden coverage **without ballooning the git repo**.
 - **Resource budgets.** Per-frame size and per-contribution frame-rate budgets
   prevent a plugin from wedging the render loop; workers are killed and
   restarted with backoff on crash or budget breach.
+- **Plugins on a server that holds key material** (the fleet hub holds the
+  executor CA, the token-signing key and the enrollment database:
+  [Deployment](#deployment-a-packaged-server-runs-plugins)). The plugin host
+  runs as the server's user, so a plugin that escaped the capability layer
+  could read what that user can. Before plugins are enabled on such a server,
+  four things must hold:
+  - only packaged plugins run: the plugins directory is the package's,
+    read-only, and Extension installs are refused
+    (`plugins-dir-read-only`);
+  - the host's environment carries no credential and no variable naming a
+    key file or the server's state. Today the supervisor passes the server's
+    environment on, minus the server secrets (`ah_core::server_secrets`) and
+    `GH_TOKEN`/`GITHUB_TOKEN`. A packaged host is started from an allowlist
+    instead: `PATH`, `HOME` (the host's state root), `TZ`, `LANG`, the
+    `AH_PLUGIN_HOST_*` variables, `AH_PLUGIN_HTTP_FIXTURES` (tests),
+    `AH_EXPERIMENTAL_PLUGINS` and `AH_PLUGIN_COMMERCIAL`. Anything else the
+    server has, such as `AH_HOME` or a key file's path, does not reach it;
+  - the GitHub token is read-only, scoped to one organization, and readable
+    only by the server's service;
+  - `sessions.read` gives the monitor only session identity fields, never
+    content ([Sessions read](#sessions-read)).
+    Running the host as a separate, unprivileged user, so that it cannot read
+    the hub's keys at all, is not yet built. It is tracked as an open question
+    below, with SEC-869.
 
 ## Relationship to Existing Systems
 
@@ -2302,3 +2481,14 @@ item is called out at the end.
 
   Both are implemented + tested in `crates/ah-plugin-protocol`
   (`inbox.rs::InboxModel`, `tests/inbox_item.rs`).
+
+**Open (2026-12-17): a separate user for the plugin host on a key-holding
+server.** On the fleet hub the plugin host runs as the hub's user
+([Trust and Security Model](#trust-and-security-model)), so plugin code that
+escaped the capability layer could read the hub's executor CA and signing
+key. Two ways out, neither built: the supervisor starts the host as a second,
+unprivileged user with its own state root (on NixOS a `DynamicUser` helper
+unit the hub talks to over a socket, which changes the stdio transport); or
+the X10 Rust host's per-plugin process sandbox. Until one is chosen, a hub
+runs only the packaged plugins, under the conditions in the Trust and Security
+Model. Tracked with SEC-869.

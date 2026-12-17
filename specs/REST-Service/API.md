@@ -10459,6 +10459,15 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   { "options": { "project": "storefront", "window": "90d" } }
   ```
 
+  ☐ For a plugin's declared options (2026-12-17, PMON-M8;
+  [Plugin-Framework § Publishing options to a server](../Plugin-Framework.md#publishing-options-to-a-server)),
+  `scope=tenant` only (another scope: `400 scope-unsupported`). The caller
+  needs the tenant's admin role. Each value is validated against the
+  manifest (its type, and a `json` option's `schema`). A failing value is
+  refused `400` with `{ "key", "error" }`, and nothing is written. On success
+  the running plugin host gets `plugin/options` at once. Response:
+  `200 { "options": { … the tenant's stored values … } }`.
+
 - `GET /api/v1/extensions/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   and `PUT /api/v1/extensions/defaults` → read and edit the per-scope enabled set. A
   `PUT` sets or clears the `extensions.{name}.enabled` keys in the scope's `extensions`

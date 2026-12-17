@@ -104,12 +104,22 @@ DESCRIPTION
   2026-10-30 they went to the CLI's own `state.db`, where no launch read them.
 
 OPTIONS
-  --set <KEY=VALUE>            Option key and value (repeatable)
+  --set <KEY=VALUE>            Option key and value (repeatable); KEY=@<file> reads
+                               the value from a file (a `json` option's JSON text)
   --scope <SCOPE>              Scope to update (tenant, team, workspace, repo; default: tenant)
 
 EXAMPLES
   ah extensions options repo-stats --set project=storefront --set window=90d --scope repo
+  ah --api-base-url https://hub.example:8443 extensions options promotion-monitor \
+     --set campaigns=@campaigns.json
 ```
+
+☐ In Remote Mode (`--api-base-url`, 2026-12-17, PMON-M8), the command writes
+through `PUT /api/v1/extensions/{name}/options` on that server, with the
+caller's login. It writes nothing locally. The server validates the values
+against the manifest: a plugin's `json` option against its `schema`
+([Plugin-Framework § Publishing options to a server](../Plugin-Framework.md#publishing-options-to-a-server)).
+A refusal prints the key and the schema error and exits non-zero.
 
 ### ah extensions install
 
