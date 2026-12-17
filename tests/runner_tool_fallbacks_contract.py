@@ -58,18 +58,26 @@ class Skip(Exception):
 
 
 def path_without(*excluded: re.Pattern[str]) -> str:
-    """A directory linking every executable on this PATH except those matching `excluded`."""
-    shadow = Path(tempfile.mkdtemp(prefix="runner-path-"))
-    for directory in os.environ.get("PATH", "").split(os.pathsep):
+    """This PATH with every executable matching `excluded` removed.
+
+    One shadow directory per PATH entry, in the same order, so a wrapper that
+    looks further down PATH for the tool it wraps (the dev shell's
+    dev-bin/just finds the real `just` that way) still finds it.
+    """
+    root = Path(tempfile.mkdtemp(prefix="runner-path-"))
+    shadows = []
+    for index, directory in enumerate(os.environ.get("PATH", "").split(os.pathsep)):
         if not directory or not os.path.isdir(directory):
             continue
+        shadow = root / str(index)
+        shadow.mkdir()
         for entry in os.scandir(directory):
-            name = entry.name
-            if any(p.match(name) for p in excluded) or (shadow / name).exists():
+            if any(p.match(entry.name) for p in excluded):
                 continue
             if os.access(entry.path, os.X_OK) and not entry.is_dir():
-                (shadow / name).symlink_to(entry.path)
-    return str(shadow)
+                (shadow / entry.name).symlink_to(entry.path)
+        shadows.append(str(shadow))
+    return os.pathsep.join(shadows)
 
 
 def run(cmd: list[str], path: str, **kw) -> subprocess.CompletedProcess[str]:
