@@ -10,7 +10,7 @@
 # has no nix (metacraft-labs/infra docs/runbooks/Ephemeral-Runner-Fleet.runbook.md,
 # "Consequence for `runs-on`"). So:
 #
-#   1. where nix exists, python3 comes from the flake's own nixpkgs
+#   1. where a nix program exists, python3 comes from the flake's own nixpkgs
 #      (`nix shell --inputs-from .`), the pinned interpreter;
 #   2. otherwise the runner's python3 on PATH is used;
 #   3. otherwise it stops with a GitHub `::error::` naming both missing tools.
@@ -24,11 +24,15 @@ if [[ $# -eq 0 ]]; then
   exit 2
 fi
 
-if command -v nix >/dev/null 2>&1; then
-  exec nix shell --inputs-from . nixpkgs#python3 -c "$@"
+# `type -P` finds programs only. The dev shell's BASH_ENV
+# (scripts/nix-override-shim.sh) defines a `nix` shell function, so
+# `command -v nix` is true even with no nix program on PATH, and `exec`
+# cannot run a function.
+if nix_bin=$(type -P nix); then
+  exec "$nix_bin" shell --inputs-from . nixpkgs#python3 -c "$@"
 fi
 
-if command -v python3 >/dev/null 2>&1; then
+if type -P python3 >/dev/null; then
   exec "$@"
 fi
 
