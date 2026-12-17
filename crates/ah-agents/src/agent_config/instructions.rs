@@ -66,6 +66,9 @@ impl ConceptEmitter for InstructionsAndRules {
         let sections = collect_sections(inputs);
         agents_md::plan(inputs, target, delivery, report);
         place_instructions(sections, folded_and_mentioned, target, delivery, report);
+        // Antigravity CLI reads its rules and instruction files only under
+        // its experiment flag, which the proxy turns on.
+        agents_md::name_experiment_flag_route(target, delivery, report);
     }
 }
 

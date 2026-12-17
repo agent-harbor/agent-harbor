@@ -133,6 +133,10 @@ struct Variant {
     /// The stand-in answers Antigravity CLI's rule flag with this value
     /// rather than its default `true`.
     agy_rule_flag: Option<bool>,
+    /// The agent's private home starts as the home another variant's run of
+    /// the same row left (that variant's name): a managed home a session
+    /// before this one used.
+    home_from: Option<&'static str>,
     /// The rows (matrix names) this variant runs for; empty: every row.
     rows: &'static [&'static str],
 }
@@ -144,6 +148,7 @@ const DEFAULT: Variant = Variant {
     start_in_nested: false,
     claude_md: false,
     agy_rule_flag: None,
+    home_from: None,
     rows: &[],
 };
 
@@ -211,10 +216,24 @@ const VARIANTS: &[Variant] = &[
         rows: &["agy"],
         ..DEFAULT
     },
+    // SAC-AREQ8: with the stand-in answering the flag off, the default
+    // `agents-md` has the proxy turn it on (Proxy-Delivery.md
+    // § "Antigravity CLI's experiment flag").
     Variant {
         name: "default-rule-flag-off",
         setting: Setting::NoSection,
         agy_rule_flag: Some(false),
+        rows: &["agy"],
+        ..DEFAULT
+    },
+    // Whether the edited answer outlives its session in a managed home: the
+    // home the edited run left, then a session that delivers nothing under
+    // the flag answered off (the spec's measurement before implementing).
+    Variant {
+        name: "native-rule-flag-off-after-edit",
+        setting: Setting::Off,
+        agy_rule_flag: Some(false),
+        home_from: Some("default-rule-flag-off"),
         rows: &["agy"],
         ..DEFAULT
     },
@@ -333,6 +352,19 @@ impl RunFixture for M16Fixture {
     }
 
     fn seed_agent_home(&self, case: &Case, agent_home: &Path) {
+        if let Some(from) = self.variant.home_from {
+            let source = run_base(self.suite_dir())
+                .join(format!("{}-{from}", case.name))
+                .join("ah-home/agents")
+                .join(agent_home_name(case.software));
+            assert!(
+                source.is_dir(),
+                "{}: the run {from} has left no home at {} to start from; run it first",
+                case.name,
+                source.display()
+            );
+            copy_tree(&source, agent_home);
+        }
         if let Some(relative) = user_agents_md(case.software) {
             let path = agent_home.join(relative);
             std::fs::create_dir_all(path.parent().expect("a parent"))
@@ -1135,7 +1167,7 @@ const EXPECTED: &[Expected] = &[
         root: Seen::FirstTurn,
         nested: Seen::NotFirstTurnUntouched,
         user: Seen::FirstTurn,
-        report: "partial: proxy: loaded only if Google's listExperiments answer turns enable-customization-kind-rule on",
+        report: AGY_FLAG_REPORT,
         claude_md: None,
     },
     Expected {
@@ -1148,17 +1180,36 @@ const EXPECTED: &[Expected] = &[
         report: "unsupported: the agent reads it itself; Agent Harbor cannot stop it",
         claude_md: None,
     },
+    // SAC-AREQ8: the proxy turns the flag on, so agy loads what it loads
+    // under a Google answer that has it on (the `default` row).
     Expected {
         agent: "agy",
         version: "1.5.18",
         variant: "default-rule-flag-off",
+        root: Seen::FirstTurn,
+        nested: Seen::NotFirstTurnUntouched,
+        user: Seen::FirstTurn,
+        report: AGY_FLAG_REPORT,
+        claude_md: None,
+    },
+    // The edited answer does not outlive its session: in the home the
+    // edited run left, a session whose answer is not edited loads nothing.
+    Expected {
+        agent: "agy",
+        version: "1.5.18",
+        variant: "native-rule-flag-off-after-edit",
         root: Seen::NotFirstTurnUntouched,
         nested: Seen::NotFirstTurnUntouched,
         user: Seen::NotFirstTurnUntouched,
-        report: "partial: proxy: loaded only if Google's listExperiments answer turns enable-customization-kind-rule on",
+        report: "unsupported: the agent reads it itself; Agent Harbor cannot stop it",
         claude_md: None,
     },
 ];
+
+/// Antigravity CLI's `agents-md` line when the proxy turns its rule flag on
+/// (Proxy-Delivery.md § "Antigravity CLI's experiment flag", Report).
+const AGY_FLAG_REPORT: &str = "delivered: proxy: the proxy turns enable-customization-kind-rule \
+                               on in listExperiments when Google's answer does not";
 
 /// The measurement: every variant of every installed launcher agent, written
 /// to `<run>/agents-md-matrix.json` and held to [`EXPECTED`].
@@ -1217,6 +1268,176 @@ fn sac_m16_measures_native_agents_md_loading() {
         !observations.is_empty(),
         "{test}: no launcher agent could be run on this host\n{summary}"
     );
+}
+
+/// The body of the first `streamGenerateContent` request a run's capture
+/// holds (agy's first model request): the `plaintext/` request whose request
+/// line names the call, lowest sequence number first.
+fn first_generate_request(capture: &Path) -> Option<String> {
+    let mut heads: Vec<PathBuf> = std::fs::read_dir(capture.join("plaintext"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(".request.txt"))
+        .collect();
+    heads.sort();
+    heads.into_iter().find_map(|head| {
+        let text = std::fs::read_to_string(&head).ok()?;
+        let line = text.lines().next()?;
+        if !line.contains("/v1internal:streamGenerateContent") {
+            return None;
+        }
+        let body = head.to_string_lossy().replace(".request.txt", ".request.body");
+        Some(body_text(&std::fs::read(body).ok()?))
+    })
+}
+
+/// The `experiment-flag` records of a run's synthesized-turn ledger
+/// (`capture/synthesized-turns.jsonl`).
+fn flag_records(capture: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(capture.join("synthesized-turns.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["kind"] == "experiment-flag")
+        .collect()
+}
+
+/// The rule flag's value in a `listExperiments` answer body, `None` when it
+/// names no such flag.
+fn rule_flag_in(answer: &serde_json::Value) -> Option<bool> {
+    answer["flags"].as_array()?.iter().find_map(|flag| {
+        (flag["name"] == AGY_RULE_FLAG).then(|| flag["boolValue"].as_bool().unwrap_or(false))
+    })
+}
+
+/// SAC-AREQ8 (Proxy-Delivery.md § "Antigravity CLI's experiment flag",
+/// Test): with the stand-in answering `listExperiments` with
+/// `enable-customization-kind-rule=false`,
+///
+/// - the default `agents-md` (`default-rule-flag-off`) has the proxy turn it
+///   on: agy's first `streamGenerateContent` request carries the workspace
+///   `AGENTS.md` marker, the ledger records the edit (the stand-in's answer
+///   with the flag off, the delivered one with it on) and the launch report
+///   names the route;
+/// - with the edit off (`agents-md = false` and nothing else,
+///   `native-rule-flag-off`, the negative control) nothing is edited and the
+///   marker reaches no request;
+/// - the edited answer does not outlive its session: a session started in
+///   the home the edited run left, with the edit off
+///   (`native-rule-flag-off-after-edit`), sends no marker either.
+#[test]
+#[ignore = "real agents: run with `just test-agents-md-e2e`"]
+fn sac_m16_agy_rule_flag_turned_on_by_the_proxy() {
+    let test = "sac_m16_agy_rule_flag_turned_on_by_the_proxy";
+    let mut log = FailureLog::new(SUITE, test);
+    let case = MATRIX.iter().find(|case| case.name == "agy").expect("the agy row");
+    let variant =
+        |name: &str| *VARIANTS.iter().find(|variant| variant.name == name).expect("a variant");
+    let mut problems = Vec::new();
+    let mut table = Vec::new();
+    for name in [
+        "default-rule-flag-off",
+        "native-rule-flag-off",
+        "native-rule-flag-off-after-edit",
+    ] {
+        let outcome = variant_run(case, variant(name), &mut log);
+        log.note(&format!("{name}: {outcome:#?}"));
+        let Outcome::Ran { root, .. } = &outcome else {
+            // Not run is not passed: the measurement needs every run.
+            if let Some(verdict) = not_run(&outcome) {
+                verdict_line(&mut table, name, &verdict);
+            }
+            problems.push(format!("{name}: did not run: {outcome:?}"));
+            break;
+        };
+        let capture = root.join("capture");
+        let bodies = request_bodies(&capture);
+        let mut run_problems_of = run_problems(&outcome, &bodies);
+        let first = first_generate_request(&capture);
+        let records = flag_records(&capture);
+        let report_line = load_report(root).ok().flatten().and_then(|items| {
+            items
+                .into_iter()
+                .find(|item| item.key == AGENTS_MD_KEY)
+                .map(|item| format!("{}: {}", item.result, item.detail))
+        });
+        log.note(&format!(
+            "{name}: first streamGenerateContent request carries the marker: {:?}; ledger \
+             records: {records:#?}; report: {report_line:?}",
+            first.as_deref().map(|body| body.contains(ROOT_MARKER))
+        ));
+        if name == "default-rule-flag-off" {
+            match &first {
+                Some(body) if body.contains(ROOT_MARKER) => {}
+                Some(_) => run_problems_of.push(format!(
+                    "agy's first streamGenerateContent request lacks the root AGENTS.md marker \
+                     ({ROOT_MARKER})"
+                )),
+                None => {
+                    run_problems_of.push("no streamGenerateContent request was captured".into())
+                }
+            }
+            match records.as_slice() {
+                [] => run_problems_of.push("the ledger records no experiment-flag edit".into()),
+                records => {
+                    for record in records {
+                        let original = rule_flag_in(&record["provider_original"]["body"]);
+                        let delivered = record["delivered"]
+                            .as_str()
+                            .and_then(|text| serde_json::from_str(text).ok())
+                            .and_then(|answer: serde_json::Value| rule_flag_in(&answer));
+                        if record["outcome"] != "turned on (was false)"
+                            || original != Some(false)
+                            || delivered != Some(true)
+                        {
+                            run_problems_of.push(format!(
+                                "the ledger's edit is not the stand-in's answer turned on: \
+                                 outcome {}, answered {original:?}, delivered {delivered:?}",
+                                record["outcome"]
+                            ));
+                        }
+                    }
+                }
+            }
+            if !report_line.as_deref().is_some_and(|line| line.starts_with(AGY_FLAG_REPORT)) {
+                run_problems_of.push(format!(
+                    "the agents-md line does not name the proxy's route: {report_line:?}"
+                ));
+            }
+        } else {
+            if bodies.iter().any(|body| body.contains(ROOT_MARKER)) {
+                run_problems_of.push(format!(
+                    "the root AGENTS.md marker ({ROOT_MARKER}) reached the stand-in with the \
+                     edit off"
+                ));
+            }
+            if !records.is_empty() {
+                run_problems_of.push(format!(
+                    "the proxy edited listExperiments with the edit off: {records:?}"
+                ));
+            }
+            if first.is_none() {
+                run_problems_of.push("no streamGenerateContent request was captured".into());
+            }
+        }
+        let verdict = if run_problems_of.is_empty() {
+            Verdict::Passed(format!("evidence {}", root.display()))
+        } else {
+            run_problems_of.push(format!("evidence {}", root.display()));
+            problems.extend(run_problems_of.iter().map(|problem| format!("{name}: {problem}")));
+            Verdict::Failed(run_problems_of)
+        };
+        verdict_line(&mut table, name, &verdict);
+    }
+    let summary = format!(
+        "SAC-M16 {test} (log {}):\n{}",
+        log.path().display(),
+        table.join("\n")
+    );
+    log.note(&summary);
+    eprintln!("{summary}");
+    assert!(problems.is_empty(), "{test}: {problems:#?}\n{summary}");
 }
 
 /// An observation against [`EXPECTED`].

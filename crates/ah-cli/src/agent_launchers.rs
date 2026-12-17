@@ -3318,6 +3318,31 @@ pub(crate) fn with_proxy_note_args(
     wrapper_args
 }
 
+/// Add Shared Agent Configuration's proxy delivery spec
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § Start and
+/// lifecycle) to a transparent-capture wrapper command line, as
+/// `--agent-config-delivery <json>` (and `--ah-session-id`, when the command
+/// line has none) before the `--` that starts the child command. Like the
+/// monitor bootstrap's, a command line with nowhere to put it is returned
+/// unchanged: the launch runs, and its responses are not edited.
+pub(crate) fn with_agent_config_delivery_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::agent_config_delivery::ProxyDeliverySpec,
+) -> Vec<String> {
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let Ok(json) = serde_json::to_string(spec) else {
+        return wrapper_args;
+    };
+    let mut inserted = vec!["--agent-config-delivery".to_string(), json];
+    if !wrapper_args[..separator].iter().any(|arg| arg == "--ah-session-id") {
+        inserted.extend(["--ah-session-id".to_string(), spec.session_id.clone()]);
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
 /// Where a capture wrapper's limit recorder sends its observations
 /// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
 /// proxy", "Sink").
@@ -6095,6 +6120,58 @@ mod tests {
 
         let no_child = vec!["raw-tls-mitm-launch".to_string()];
         assert_eq!(with_proxy_note_args(no_child.clone(), &spec), no_child);
+    }
+
+    /// SAC-M16 (Proxy-Delivery.md § Start and lifecycle): the proxy delivery
+    /// spec goes to the capture wrapper before the child command, naming the
+    /// session once, and a line with no child command is left as it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_agent_config_delivery_goes_to_the_wrapper_before_the_child_command() {
+        let spec = ah_domain_types::agent_config_delivery::ProxyDeliverySpec {
+            session_id: "ses_m16".into(),
+            ledger: None,
+            event_socket: Some("/run/ah/tm.sock".into()),
+            experiment_flag: Some(ah_domain_types::agent_config_delivery::ExperimentFlagEdit {
+                values: vec!["agent-config.instructions.agents-md".into()],
+            }),
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_agent_config_delivery_args(args.clone(), &spec);
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--agent-config-delivery");
+        let parsed: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+            serde_json::from_str(&spliced[4]).expect("the spec round-trips as JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..7], ["--ah-session-id", "ses_m16"]);
+        assert_eq!(&spliced[7..], &args[3..], "the child command is untouched");
+        let named: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--ah-session-id",
+            "ses_m16",
+            "--",
+            "agy",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_agent_config_delivery_args(named, &spec);
+        assert_eq!(
+            spliced.iter().filter(|arg| *arg == "--ah-session-id").count(),
+            1
+        );
+        let no_child = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(
+            with_agent_config_delivery_args(no_child.clone(), &spec),
+            no_child
+        );
     }
 
     /// `define_agent_launcher!` produces `--branch` and `--role` on **every**

@@ -1311,6 +1311,17 @@ enum Commands {
         #[arg(long = "proxy-note", value_name = "JSON")]
         proxy_note: Option<String>,
 
+        /// The session's Shared Agent Configuration proxy delivery
+        /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`, SAC-M16),
+        /// as the JSON of a `ProxyDeliverySpec` the launcher resolved from
+        /// the agent-config plan: Antigravity CLI's `listExperiments` answers
+        /// are then relayed with `enable-customization-kind-rule` turned on,
+        /// each edit recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse
+        /// or validate is logged and ignored: no response is edited.
+        #[arg(long = "agent-config-delivery", value_name = "JSON")]
+        agent_config_delivery: Option<String>,
+
         #[command(flatten)]
         question_rewrite: QuestionRewriteCliArgs,
 
@@ -1338,8 +1349,8 @@ enum Commands {
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
                 "account_limits_ingest", "monitor_bootstrap", "manager_feed",
-                "prefix_normalization", "proxy_note", "rewrite_sync_questions",
-                "collection_mode",
+                "prefix_normalization", "proxy_note", "agent_config_delivery",
+                "rewrite_sync_questions", "collection_mode",
             ]
         )]
         remote_proxy: Option<String>,
@@ -1911,6 +1922,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             manager_feed,
             prefix_normalization,
             proxy_note,
+            agent_config_delivery,
             question_rewrite,
             remote_proxy,
             remote_proxy_ca,
@@ -2034,6 +2046,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 manager_feed,
                 prefix_normalization,
                 proxy_note,
+                agent_config_delivery,
                 question_rewrite,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
@@ -3609,6 +3622,45 @@ fn build_note_injector(
     }
 }
 
+/// The session's Shared Agent Configuration proxy delivery from
+/// `--agent-config-delivery` (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`),
+/// its ledger defaulting into the capture directory `out_dir`. `None` —
+/// logged — when the spec does not parse, does not validate, asks for
+/// nothing, or its ledger cannot be opened: the session then runs with its
+/// responses unedited rather than failing to launch, and the launch report
+/// it was planned with says what the edit delivers.
+fn build_agent_config_delivery(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::agent_config_delivery::AgentConfigDelivery>> {
+    let spec: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+        match serde_json::from_str(json) {
+            Ok(spec) => spec,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "agent_config_delivery",
+                    "ignoring an --agent-config-delivery spec that does not parse: {error}"
+                );
+                return None;
+            }
+        };
+    if spec.is_empty() {
+        return None;
+    }
+    match llm_api_proxy::agent_config_delivery::AgentConfigDelivery::new(spec, out_dir) {
+        Ok(stage) => Some(std::sync::Arc::new(stage)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "agent_config_delivery",
+                "no agent-config proxy delivery for this session: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 /// The `--device-ca-*` options of `raw-tls-mitm-launch`.
 struct DeviceCaCliArgs {
     dir: Option<PathBuf>,
@@ -3886,6 +3938,7 @@ async fn run_raw_tls_mitm_launch(
     manager_feed_json: Option<String>,
     prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
+    agent_config_delivery_json: Option<String>,
     question_rewrite: QuestionRewriteCliArgs,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
@@ -4556,6 +4609,9 @@ async fn run_raw_tls_mitm_launch(
         .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
+    let agent_config_delivery = agent_config_delivery_json
+        .as_deref()
+        .and_then(|json| build_agent_config_delivery(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
     // the same session may have: its notes are recorded in the session's
     // ledger, in this capture directory, and only those are folded out of a
@@ -4619,6 +4675,10 @@ async fn run_raw_tls_mitm_launch(
     };
     let proxy = match prefix_normalization {
         Some(stage) => proxy.with_prefix_normalization(stage),
+        None => proxy,
+    };
+    let proxy = match agent_config_delivery {
+        Some(stage) => proxy.with_agent_config_delivery(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -15345,6 +15405,68 @@ timeline:
             Commands::RawTlsMitmLaunch { disable_http2, .. } => assert!(disable_http2),
             _ => panic!("expected raw-tls-mitm-launch command"),
         }
+    }
+
+    /// SAC-M16 (Proxy-Delivery.md § "Start and lifecycle"):
+    /// `--agent-config-delivery` carries the launcher's spec; a spec without
+    /// a ledger records into the capture directory, and a spec that does not
+    /// parse, does not validate or asks for nothing edits nothing instead of
+    /// failing the launch.
+    #[test]
+    fn raw_mitm_launch_builds_the_agent_config_delivery_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = serde_json::json!({
+            "session_id": "ses-flag",
+            "experiment_flag": {"values": ["agent-config.instructions.agents-md"]}
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--agent-config-delivery",
+            &spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --agent-config-delivery");
+        let Commands::RawTlsMitmLaunch {
+            agent_config_delivery,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(agent_config_delivery.as_deref(), Some(spec.as_str()));
+
+        let stage = build_agent_config_delivery(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.ledger_path(),
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+        );
+        assert!(stage.edits(
+            "daily-cloudcode-pa.googleapis.com",
+            "POST",
+            "/v1internal:listExperiments"
+        ));
+        assert!(build_agent_config_delivery("{not json", out_dir.path()).is_none());
+        assert!(
+            build_agent_config_delivery(r#"{"session_id":"s"}"#, out_dir.path()).is_none(),
+            "a spec that asks for nothing builds no stage"
+        );
+        assert!(
+            build_agent_config_delivery(
+                r#"{"session_id":"s","experiment_flag":{"values":[]}}"#,
+                out_dir.path()
+            )
+            .is_none(),
+            "a spec that does not validate builds no stage"
+        );
     }
 
     /// Agent Notification Channel M9: `--monitor-bootstrap` carries the
