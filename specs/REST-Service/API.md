@@ -5437,7 +5437,7 @@ them identically:
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>, "sentAtMs"?}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
-  - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
+  - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
   - _Approved 2026-12-05 by ZK (sudo and egress approval transport)._ `gateDecision`: `{"id", "kind": "gateDecision", "sessionId", "decision": {"gate", "requestId", "verdict", "scope", "credential"?}}`. It carries a person's decision on a sudo or egress request the session's launcher parked, answered as `POST /api/v1/sessions/{id}/sudo-approvals/{requestId}/decision` (or `…/domain-approvals/…`) would answer it on that machine: `200` `{"id", "resolved": true}` once it is sent down to the session's recorder, `404` when the request is not parked there, `503` when the recorder cannot be reached ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport)). `verdict` is 0 allow, 1 deny, 2 allow and persist, 3 deny and persist; `scope`, for a persisting verdict, 0 session, 1 user, 2 project, 3 organization; `credential`, the fallback backend's transient credential, comes with an approval only and is never logged. The origin delivers only to a session it uploads to this server, as for `prompt`, and never relays it further; the server waits 4 s for its answer, as for a claim.
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
   - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
@@ -11675,14 +11675,40 @@ runs_inline, href}`, with no options and so never a price
   24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
   records the standing rule; it returns the record. An unknown id is `404`
   (`.../not-found`) and a step the lifecycle refuses is `409`
-  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
-  not served yet. Each stored change is a `remedy` event on the fleet event
+  (`.../conflict`). Each stored change is a `remedy` event on the fleet event
   stream, its data the record after the change.
+  - _Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet
+    approved by the operator):_ `POST /api/v1/fleet/remedies/{id}/accept`
+    with `{"option": N}` is served for an offered remedy that `runs_inline`
+    (no money and no decision), at the remedy's resolved `autonomy`. The
+    record goes `offered → accepted → in_progress` and the action runner is
+    called ([Remedies.md → Lifecycle](../Fleet-Balance/Remedies.md#lifecycle),
+    running an accepted action): at `execute` it carries the action out; at
+    `prepare` it prepares the action and the record goes to
+    `waiting_on_person`. The call returns the record. An inline remedy at
+    `recommend` has nothing to run, and an option that does not run inline,
+    such as a priced one (`spend.approve`), needs confirmation on the
+    remedy's page: both are `409`
+    (`.../errors/fleet-remedies/needs-confirmation`) with the remedy's `href`
+    in the body, which is `null` until the remedy page is specified; serving
+    the accepts that are not inline is a later milestone's. An
+    `option` that is not one of the remedy's is `400`
+    (`.../errors/fleet-remedies/invalid-request`), and a remedy that is not
+    `offered` is `409` (`.../conflict`).
   - Visibility and authentication are the fleet balance's: a caller who may
     not see the organization's fleet gets the balance's `403`
     (`.../errors/fleet-balance/forbidden`), another organization's remedy
     reads as `404`, and the tree is a **data endpoint** of the
     `account-limits` source for every method.
+  - _Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet
+    approved by the operator):_ accepting also needs the grants the action
+    runs with, such as `task.create`
+    ([Remedies.md → Autonomy](../Fleet-Balance/Remedies.md#autonomy)). A
+    caller who sees the fleet but lacks one gets `403`
+    (`.../errors/fleet-remedies/forbidden`) naming the grant. The fleet
+    manager's principal accepts `execute`-level inline remedies within its
+    own grants
+    ([Remedies.md → Delivery](../Fleet-Balance/Remedies.md#delivery)).
   - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
     tray traffic; one record (with prices) and the dismissal are not.
 

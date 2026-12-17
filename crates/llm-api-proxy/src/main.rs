@@ -1652,6 +1652,21 @@ enum Commands {
         #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
         catalog_models: Vec<String>,
 
+        /// An experiment flag of the `listExperiments` answer the server
+        /// gives Antigravity CLI (`--agent-type agy`), as `NAME=true` or
+        /// `NAME=false`. Each one replaces the flag of that name in the
+        /// default answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]) or is added to
+        /// it, so `enable-customization-kind-rule=false` answers the rule
+        /// flag off (Scenario-Format.md "Antigravity CLI's experiment
+        /// flags"). Repeatable.
+        #[arg(
+            long = "antigravity-experiment-flag",
+            value_name = "NAME=BOOL",
+            value_parser = parse_antigravity_experiment_flag,
+            action = clap::ArgAction::Append
+        )]
+        antigravity_experiment_flags: Vec<(String, bool)>,
+
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
         /// and broadcasts them to connected clients (e.g., the recorder).
@@ -2080,6 +2095,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             scenario_defines,
             scenario_vars,
             catalog_models,
+            antigravity_experiment_flags,
             notification_socket,
         } => {
             run_test_server(
@@ -2098,6 +2114,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 scenario_defines,
                 scenario_vars,
                 catalog_models,
+                antigravity_experiment_flags,
                 notification_socket,
             )
             .await?;
@@ -6349,7 +6366,12 @@ async fn run_proxy_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&[]),
+    );
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -6483,6 +6505,7 @@ async fn run_test_server(
     scenario_defines: Vec<String>,
     scenario_vars: Option<PathBuf>,
     catalog_models: Vec<String>,
+    antigravity_experiment_flags: Vec<(String, bool)>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6751,7 +6774,12 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&antigravity_experiment_flags),
+    );
     let app = add_muse_routes(app, proxy.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
@@ -7636,19 +7664,43 @@ async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
 /// every other test that drives it against the stand-in.
 const ANTIGRAVITY_EXPERIMENT_FLAGS: &[(&str, bool)] = &[("enable-customization-kind-rule", true)];
 
-/// The stand-in's `listExperiments` answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]),
-/// in the shape Google's answer has: `experimentIds` and `flags`, each flag a
-/// `name` with a `boolValue`.
-fn antigravity_experiments_payload() -> serde_json::Value {
-    let flags: Vec<serde_json::Value> = ANTIGRAVITY_EXPERIMENT_FLAGS
+/// The stand-in's `listExperiments` answer, in the shape Google's answer
+/// has: `experimentIds` and `flags`, each flag a `name` with a `boolValue`.
+/// The flags are [`ANTIGRAVITY_EXPERIMENT_FLAGS`], each replaced by the
+/// `overrides` entry of the same name, then the `overrides` no default
+/// names, in their order (test-server `--antigravity-experiment-flag`).
+fn antigravity_experiments_payload(overrides: &[(String, bool)]) -> serde_json::Value {
+    let mut flags: Vec<(String, bool)> = ANTIGRAVITY_EXPERIMENT_FLAGS
+        .iter()
+        .map(|(name, value)| (name.to_string(), *value))
+        .collect();
+    for (name, value) in overrides {
+        match flags.iter_mut().find(|(known, _)| known == name) {
+            Some(flag) => flag.1 = *value,
+            None => flags.push((name.clone(), *value)),
+        }
+    }
+    let flags: Vec<serde_json::Value> = flags
         .iter()
         .map(|(name, value)| serde_json::json!({ "name": name, "boolValue": value }))
         .collect();
     serde_json::json!({ "experimentIds": [], "flags": flags })
 }
 
-async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
-    axum::Json(antigravity_experiments_payload())
+/// One `--antigravity-experiment-flag` value: `NAME=true` or `NAME=false`.
+fn parse_antigravity_experiment_flag(value: &str) -> Result<(String, bool), String> {
+    let (name, flag) =
+        value.split_once('=').ok_or_else(|| format!("{value:?} is not NAME=BOOL"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("{value:?} names no flag"));
+    }
+    let flag = match flag.trim() {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("{other:?} is not true or false")),
+    };
+    Ok((name.to_string(), flag))
 }
 
 async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
@@ -7686,10 +7738,13 @@ async fn handle_antigravity_unleash_ack() -> axum::http::StatusCode {
     axum::http::StatusCode::ACCEPTED
 }
 
+/// Antigravity CLI's Google endpoints. `experiments` is the
+/// `listExperiments` answer ([`antigravity_experiments_payload`]).
 fn add_antigravity_routes(
     app: Router,
     proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
     event_tx: EventSender,
+    experiments: serde_json::Value,
 ) -> Router {
     app.route(
         "/v1internal:loadCodeAssist",
@@ -7714,7 +7769,10 @@ fn add_antigravity_routes(
     )
     .route(
         "/v1internal:listExperiments",
-        post(handle_antigravity_experiments),
+        post(move || {
+            let experiments = experiments.clone();
+            async move { axum::Json(experiments) }
+        }),
     )
     .route(
         "/v1internal:writeTrajectoryAcls",
@@ -17203,7 +17261,7 @@ timeline:
     /// nor `AGENTS.md` (measured 2026-12-12).
     #[test]
     fn antigravity_experiments_turn_on_rule_customizations_only() {
-        let payload = antigravity_experiments_payload();
+        let payload = antigravity_experiments_payload(&[]);
         let log = write_unit_test_log(
             "antigravity-experiments",
             &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
@@ -17222,6 +17280,40 @@ timeline:
             "log={}",
             log.display()
         );
+    }
+
+    /// `--antigravity-experiment-flag` replaces a default flag of the same
+    /// name (SAC-M16 answers `enable-customization-kind-rule=false`, the
+    /// answer under which agy 1.5.18 loads neither rules nor `AGENTS.md`)
+    /// and adds any other, after the defaults; a value that is not
+    /// `NAME=true` or `NAME=false` is refused.
+    #[test]
+    fn antigravity_experiment_flag_overrides_replace_or_extend_the_defaults() {
+        let off = parse_antigravity_experiment_flag("enable-customization-kind-rule=false")
+            .expect("a valid override");
+        let extra =
+            parse_antigravity_experiment_flag("enable-customization-kind-skill=true").unwrap();
+        let payload = antigravity_experiments_payload(&[off, extra]);
+        let log = write_unit_test_log(
+            "antigravity-experiment-overrides",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": false },
+                { "name": "enable-customization-kind-skill", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
+        );
+        for bad in ["enable-customization-kind-rule", "=true", "x=yes", "x="] {
+            assert!(
+                parse_antigravity_experiment_flag(bad).is_err(),
+                "{bad:?} must be refused; log={}",
+                log.display()
+            );
+        }
     }
 
     #[test]

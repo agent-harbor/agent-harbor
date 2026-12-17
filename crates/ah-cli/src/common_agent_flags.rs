@@ -1235,6 +1235,7 @@ impl CommonAgentFlags {
                 ..Default::default()
             },
             proxy_note: None,
+            agent_config_probed_version: Default::default(),
             launch_prompt_recorder: None,
             notification_section_follow_up: None,
             adopted_session_row: None,
