@@ -846,6 +846,7 @@
     - [x] GET /api/v1/inbox serving the ordered items with priority, boost reasons, deadlines and explanations, so the WebUI and the TUI render one order; OpenAPI updated.
     - [x] SessionCacheExpiring raised through notification routing when inbox.notify-before is set.
     - [x] Configuration keys inbox.cache-boost, inbox.boost-threshold, inbox.local-boost-threshold, inbox.recency-window, inbox.reach-margin and inbox.notify-before, documented in Configuration.md and the inventory.
+    - [ ] The agent-requested question boost (operator, 2026-12-17, ledger R83; spec extended 2026-12-17, not built): a feedback request created with priorityBoost (and an optional boostReason, at most 160 characters) is a third boost reason beside cache warmth and recency. One level together with the others, never more; never to urgent (an urgent item is not marked boosted); a high item stays high and is marked boosted; no deadline, so it sorts after the timed boosts within its level; held while the request is pending whatever the agent's state; the explanation line adds "agent asked" and the reason; GET /api/v1/inbox serves the reason among the boost reasons. Needs the async feedback request items (see Outstanding Tasks).
 
 *** Verification
     - test_name: test_selector_order_rules
@@ -877,6 +878,15 @@
       file: crates/ah-inbox/src/selector_tests.rs
       description: next_change is the earliest boost end, warm-to-expiring instant (deadline - margin + 1 ms) or deadline; none when nothing is timed.
       status: passing 2026-11-05
+    - test_name: test_selector_agent_asked_boost
+      file: crates/ah-inbox/src/selector_tests.rs
+      description: Unit, crates/ah-inbox (R83). An async feedback request with priorityBoost at each level: low to normal and normal to high (boosted), high stays high and boosted, urgent stays urgent and unboosted; an item with the agent-asked and a cache or recency reason is raised one level only; within a level the agent-asked item sorts after the timed boosts and before unboosted items; the explanation reads "Normal priority, raised · agent asked: <reason>", and "agent asked" alone without a reason.
+      status: pending
+      falsifying_mutation: letting the agent-asked boost stack with the cache boost (two levels) or reach urgent must fail it
+    - test_name: e2e_rest_inbox_serves_agent_asked_boost
+      file: crates/ah-rest-server/tests/inbox_order_rest.rs
+      description: Crate integration (R83). A feedback request created with priorityBoost true and a boostReason over 160 characters is stored with the reason cut to 160; GET /api/v1/inbox serves its item raised one level with the agent-asked reason and the reason in the explanation; a twin without priorityBoost is not raised (negative control).
+      status: pending
     - test_name: test_wait_fold_parks_and_releases
       file: crates/ah-rest-server/src/inbox_tests.rs
       description: Unit, ah-rest-server. Parks (ended turn, question in either order and out of time order, pending-question refinement, login) and releases (resume, final statuses; not running, not stopped: inbox-on-stop); a second wait is a new item; replaying the last events is idempotent.
@@ -933,6 +943,7 @@
     - [ ] Sessions of crashed hosts and dead daemons read `stopped` and stay as inbox-on-stop items (78 items on the hub on 2026-11-05, most waiting for days). Needs an end cause on registrations from hub-session-identity; the inbox filter lands with it. issues/2026-11-05-the-hub-inbox-offers-sessions-of-crashed-hosts-as-waiting-for-the-user.org.
     - [x] A ToolUse releases a wait (closed 2026-11-05: the operator confirmed the spec governs; specs/Inbox-Prioritization.md § How the server serves it, "released by a resume, user input, a tool call or a final status". test_wait_fold_parks_and_releases now asserts the tool call and the user input as well). A transcript watcher that reports the parked question's own tool call after the park would release it early; the spec rule stands, and such a report is the watcher's defect to fix where it lives.
     - [ ] Next does not yet scroll the task-details page to the question card.
+    - [ ] The agent-requested question boost (R83, 2026-12-17): priorityBoost / boostReason on feedback request creation (REST, `ah feedback create --priority-boost --boost-reason`, `--from-tool` payloads) and the third boost reason in ah-inbox, after async feedback requests are collected. The fleet's questions app and fleet-ask implement the same rule today (dotfiles FAQ-M9, the app's FHA-M9).
 
 *** Modules to Study & Entry Points
     - webui/app/src/components/common/AgentQuestionInbox.tsx - the current inbox: which session statuses count as dormant and how pending questions are collected; the server-side selector replaces this collection
