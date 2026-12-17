@@ -566,11 +566,14 @@ and are carried per task on `CreateTaskRequest` beside `autoAnswer`
 (`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m",
 "secretary": [...], "secretaryHold": "15m" } }`).
 
-☐ Proposed (2026-12-17), approval pending: the two `secretary` keys.
-`manager.secretary` chooses the categories a Secretary studies when neither `auto-draft`
-nor `auto-answer` covers them, and `manager.secretary-hold` how long it may hold the
-operator's notification
-([Manager-Agent.md → The Secretary](Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate)).
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the two `secretary` keys,
+except the default `none` of `manager.secretary` (☐ Open). `manager.secretary` chooses
+the categories a Secretary studies when neither `auto-draft` nor `auto-answer` covers
+them. `manager.secretary-hold` is how long the Secretary may hold the operator's
+notification for an item of `normal` effective priority; the holds of the other levels
+scale from it
+([Manager-Agent.md → The Secretary](Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate),
+"The notification hold follows the asking session's urgency").
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved

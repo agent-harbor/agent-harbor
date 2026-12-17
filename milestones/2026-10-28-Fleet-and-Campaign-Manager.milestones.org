@@ -112,6 +112,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
 - [ ] FM28: ah manager ask, and the Secretary: Roles by Mandate
 - [ ] FM29: The Old-School Fleet Workflow Asks the Manager and the Secretary Through ah manager ask
+- [ ] FM30: Comments and In-Place Revisions of Feedback Requests (AFB-AREQ4, AFB-AREQ5)
+- [ ] FM31: The Secretary on Inbox Items, and the Drafting and Auto-Answering Managers' Secretary Duties
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -4496,49 +4498,35 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: high
    :END:
 
-   The operator's request of 2026-12-17 (=specs/Manager-Agent.md= =FM-AREQ56=..=FM-AREQ58=): a CLI API to the Manager for one-shot questions with follow-up threads, and the Secretary, a mandate that makes each question well-formed and attaches a decision bundle, which an auto-answering Manager also performs. Operator rulings of 2026-12-17: an agent's thread is the asking agent's conversation (agent origin, no main-conversation announcement, no inbox item for being started, opened from the asking session); =ah manager ask= blocks until the answer, prints only the thread id on =--timeout=, and =--thread <id> --wait= collects the answer. Everything else in the spec text waits for approval.
+   The operator's request of 2026-12-17 (=specs/Manager-Agent.md= =FM-AREQ56=..=FM-AREQ58=): a CLI API to the Manager for one-shot questions with follow-up threads, and the Secretary, a mandate that makes each question well-formed and attaches a decision bundle, which the drafting and auto-answering Managers also perform. This milestone builds =ah manager ask= and its =secretary= threads; the Secretary on inbox items, and the drafting and auto-answering Managers' share of its duties, are FM31. Operator rulings of 2026-12-17: an agent's thread is the asking agent's conversation (agent origin, no main-conversation announcement, no inbox item for being started, opened from the asking session); =ah manager ask= blocks until the answer, prints only the thread id on =--timeout=, and =--thread <id> --wait= collects the answer.
 
-   Prerequisite outside this plan: the Secretary's negotiation over a feedback request uses the comment route and in-place revisions of =specs/Agent-Feedback.md= (=AFB-AREQ4=, =AFB-AREQ5=, ☐ Proposed, not built), which no milestone of this repository plans yet. Slice 3 waits for them; slices 1 and 2 do not.
+   The operator's answers of 2026-12-17, relayed by fm-mgr, approved: S1 and S2 as written (agent turns are untrusted input and start no distillation; in an agent's thread the Manager takes no consent-guarded act or product decision and sends the asker to a feedback request; the default =--timeout 10m=; exit status 3 on a timeout); S3, the Secretary-only scenario, with three refinements (the notification hold scales with the asking item's effective priority; the operator may open an item the Secretary is still working on, marked "Secretary still working" with the partial bundle; the operator may answer at any time); S4, the drafting Manager also performs the Secretary's duties; and =--agent <name>=, which asks any journal-mode agent, the Manager by default. Still open: whether a drafting or auto-answering Manager also holds the notification until its first step (question 1); the default =manager.secretary = none= and the 600-character =situation= (question 3); which Manager answers a session a hub placed on another executor (question 4). Still pending: =--file=, =--mandate= and =secretary= threads, =--title=, =--asker=, =--hub=, =--json=, the names =--agent= takes, its refusals and the =agent= field, the other exit statuses, and the Secretary's tools (=ah agent secretary bundle=, =PUT /inbox/items/{itemId}/secretary=). FM29's flow (S5) is unanswered.
+
+   This milestone does not need FM30's comments and revisions of feedback requests: only the Secretary's negotiation over a feedback request does, and that is FM31's.
 
 *** Spec Changes
     - spec: specs/Manager-Agent.md
-      sections: FM-AREQ55; FM-AREQ56; FM-AREQ57; FM-AREQ58; Manager Conversations (Questions from the command line); The Secretary and the auto-answering Manager: roles by mandate (The decision bundle)
-      summary: A question asked with ah manager ask is a conversation turn and follows every conversation rule. An agent's thread has origin agent, is the asking agent's conversation, and its turns start no distillation. The Secretary, drafting and auto-answering Manager are mandates on the configured Manager's journal machinery; the item's mandate is chosen by the auto-answer, auto-draft and secretary category sets; a Secretary awakening studies the question, negotiates refinement with the asker and attaches a decision bundle of links and a short situation, never an answer.
-      commits: the commit that lands FM28's spec draft (docs(specs): ah manager ask and the Secretary mandate (FM28, FM29))
+      sections: FM-AREQ56; Manager Conversations (Questions from the command line); The Secretary and the auto-answering Manager: roles by mandate (The decision bundle)
+      summary: A question asked with ah manager ask is a conversation turn and follows every conversation rule; --agent asks any journal-mode agent under the same rules. An agent's thread has origin agent, is the asking agent's conversation, and its turns start no distillation; in it the agent takes no consent-guarded act and sends the asker to a feedback request. A secretary thread's Manager turns carry a decision bundle of links and a short situation, never an answer. FM-AREQ56 is approved (2026-12-17 by ZK, relayed by fm-mgr); open: the 600-character situation and which Manager answers a session a hub placed on another executor; pending: secretary threads, --asker, --hub, and the names --agent takes and how they reach the agent.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
       approval: pending
     - spec: specs/CLI/manager.md
-      sections: ah manager ask; ah agent conversation (reply --bundle-file); ah agent secretary
-      summary: ah manager ask is a thin client of the conversation routes with --thread, --wait, --timeout (default 10m), --mandate, --asker and --hub, printing the answer and the thread id, only the thread id on a timeout, and exit statuses 0 to 5. ah agent secretary bundle attaches a bundle to an inbox item and comments its refinement requests.
-      commits: the commit that lands FM28's spec draft (docs(specs): ah manager ask and the Secretary mandate (FM28, FM29))
+      sections: ah manager ask; ah agent conversation (reply --bundle-file)
+      summary: ah manager ask is a thin client of the conversation routes with --thread, --wait, --timeout (default 10m), --agent, --mandate, --asker and --hub, printing the answer and the thread id, only the thread id on a timeout, and exit statuses 0 to 5. --agent names a journal-mode agent (manager, or a journal-mode voice app's id); an unknown or session-mode agent is refused by the server (exit 4), and --mandate secretary with another agent is a usage error (exit 2). Approved 2026-12-17: the command, its blocking, --thread, --wait, --timeout, --agent (any journal-mode agent, the Manager by default), exit status 3 and the rules inside a session; pending: --file, --mandate, --title, --asker, --hub, --json, the names --agent takes and its refusals, and the other exit statuses.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
       approval: pending
     - spec: specs/REST-Service/API.md
-      sections: Inbox (secretary); Attach the Secretary's bundle to an item; Manager token allowlist; Manager Conversations (ConversationSummary, Turn, DecisionBundle, GET and POST /manager/conversations, POST turns)
-      summary: Conversations gain origin agent, askedBy and mandate; turns gain author agent and a bundle; a session capability token creates and follows only its own agent conversations; inbox items carry the Secretary's record, set through PUT /inbox/items/{itemId}/secretary.
-      commits: the commit that lands FM28's spec draft (docs(specs): ah manager ask and the Secretary mandate (FM28, FM29))
-      approval: pending
-    - spec: specs/Agent-Feedback.md
-      sections: Comments and in-place revisions
-      summary: A comment posted with a Manager's token has author secretary and is delivered as the Secretary's words, not the operator's.
-      commits: the commit that lands FM28's spec draft (docs(specs): ah manager ask and the Secretary mandate (FM28, FM29))
-      approval: pending
-    - spec: specs/Agent-Question-Automation.md
-      sections: The answering timeline
-      summary: Adds manager.secretary (categories a Secretary studies, default none) and manager.secretary-hold (the longest notification hold, default 15m), carried per task.
-      commits: the commit that lands FM28's spec draft (docs(specs): ah manager ask and the Secretary mandate (FM28, FM29))
-      approval: pending
-    - spec: specs/Configuration.md
-      sections: [manager] Section (answering timeline keys)
-      summary: Lists the two secretary keys beside the answering timeline's keys.
-      commits: the commit that lands FM28's spec draft (docs(specs): ah manager ask and the Secretary mandate (FM28, FM29))
+      sections: Manager Conversations (ConversationSummary, Turn, DecisionBundle, GET and POST /manager/conversations, POST turns)
+      summary: Conversations gain origin agent, askedBy, agent and mandate; the conversation routes serve every journal-mode agent's conversations, chosen by agent on creation and listing (404 unknown_agent, 400 not_journal_mode); turns gain author agent and a bundle; a session capability token creates and follows only its own agent conversations. Approved 2026-12-17: origin agent, askedBy, author agent and the session-token rules; pending: agent, mandate, bundle, asker and the list filters.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
       approval: pending
 
 *** Deliverables
     - [ ] Slice 1, =ah manager ask= with the =answer= mandate: the agent origin, =askedBy= and =agent= turns in the conversation store and routes; the session-token rules; no distillation for agent turns; agent conversations left out of the default list and listed with the asking session; the kick-off naming the asker and the mandate; the CLI with its output, =--json=, timeout, =--wait= and exit statuses. Built on FM27's turn router.
+    - [ ] Slice 1, =--agent <name>=: =agent= on =ConversationSummary=, on =POST /manager/conversations= and as a list filter; resolution by name among the journal-mode agents the server operates (=manager=, a journal-mode voice app's id); =unknown_agent= and =not_journal_mode= refusals; =--mandate secretary= with another agent refused; the CLI flag and its exit statuses.
     - [ ] Slice 2, =secretary= threads: =mandate=, =DecisionBundle= validation, =ah agent conversation reply --bundle-file=, and the bundle printed by =ah manager ask=.
-    - [ ] Slice 3, the Secretary on inbox items: =manager.secretary= and =manager.secretary-hold= through the precedence chain and =CreateTaskRequest=; mandate selection; the evaluation scheduler's awakening at entry and on each revision; the item's =secretary= record and =PUT /inbox/items/{itemId}/secretary=; =ah agent secretary bundle=; the comment with author =secretary=; the notification hold. Needs the Agent-Feedback comment route and revisions.
-    - [ ] Slice 4, the drafting and auto-answering Managers perform the Secretary's duties: the FM-AREQ55 evaluation writes the bundle before it acts and may ask for refinement.
-    - [ ] The template =ah-lib/agents/manager/Secretary.md= and its invocation in =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written), and the kick-off and evaluation templates' mandate instructions (FM-AREQ49).
-    - [ ] The WebUI and TUI show the Secretary's state and bundle on an item, and open an agent's threads from the asking session's page; designed in Storybook first.
+    - [ ] The template =ah-lib/agents/manager/Secretary.md= and its invocation for a =secretary= thread in =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written), and the kick-off template's mandate instructions (FM-AREQ49).
+    - [ ] The WebUI and TUI open an agent's threads from the asking session's page; designed in Storybook first.
 
 *** Verification
     - test_name: an_agents_question_opens_a_conversation_that_is_never_announced_and_never_an_inbox_item
@@ -4584,32 +4572,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Slice 2. A manager turn of a secretary conversation without a bundle, with an extra field (answer, recommendation) or with a situation over 600 characters is 400; a valid bundle is stored and streamed; a bundle on an answer conversation is 400; ah manager ask prints the bundle's links one per line.
       status: pending
       allowed_mocks: none
-    - test_name: test_mandate_follows_auto_answer_then_auto_draft_then_secretary
-      file: crates/ah-manager-agent/src/decision/mandate.rs
-      description: Slice 3. Mandate selection per category over every combination of the three sets; none of them gives no mandate.
+    - test_name: conversations_of_a_journal_mode_agent_are_created_and_listed_by_agent
+      file: crates/ah-rest-server/tests/manager_ask_conversations.rs
+      description: Slice 1. POST /manager/conversations with agent naming a journal-mode voice app creates that app's conversation (agent on the summary), listed with agent=<id> and not in the Manager's list; an unknown name is 404 unknown_agent, a session-mode app is 400 not_journal_mode, and mandate secretary with the app is 400. A session token's question to the app is an agent conversation with the same rules as the Manager's.
       status: pending
-      allowed_mocks: none (pure function)
-    - test_name: a_secretary_refines_a_feedback_request_and_forwards_the_revision
-      file: crates/ah-rest-server/tests/inbox_secretary.rs
-      description: Slice 3. With secretary = feedback, an async feedback request enters the inbox listed and marked studying, with its notification held; the awakening's refine bundle posts a secretary comment that reaches the asker's ah agent notifications; the asker's revision wakes a second awakening whose ready bundle releases the notification and stays on the item.
+      allowed_mocks: ScriptedManagerLlm standing in for the app's model
+    - test_name: ah_manager_ask_agent_reaches_a_journal_mode_agent
+      file: crates/ah-cli/tests/manager_ask.rs
+      description: Slice 1. ah manager ask --agent <app> prints the app's answer and the thread id, and --thread follows up in the app's conversation; --agent with --thread and --mandate secretary --agent <app> exit 2; an unknown name and a session-mode app exit 4 naming unknown_agent and not_journal_mode on stderr.
       status: pending
-      allowed_mocks: ScriptedManagerLlm for the forks' decisions; a manual clock
-      negative_control: with secretary = none the same request is notified at entry and gets no secretary record
-    - test_name: the_secretary_hold_forwards_an_item_that_is_not_ready
-      file: crates/ah-rest-server/tests/inbox_secretary.rs
-      description: Slice 3. An item still refining at manager.secretary-hold is notified with the bundle so far; the answering timeline's times count from entry.
-      status: pending
-      allowed_mocks: ScriptedManagerLlm; a manual clock
-    - test_name: the_operators_answer_ends_the_secretarys_work
-      file: crates/ah-rest-server/tests/inbox_secretary.rs
-      description: Slice 3. The operator answers an item the Secretary is studying; the awakening is cancelled and its later PUT /secretary is 409. A held question's refine is 400 and its ready bundle names the gaps.
-      status: pending
-      allowed_mocks: ScriptedManagerLlm
-    - test_name: an_auto_answering_manager_attaches_a_bundle_before_it_acts
-      file: crates/ah-rest-server/tests/inbox_secretary.rs
-      description: Slice 4. With the item's category in auto-answer, no separate Secretary awakening runs; the evaluation writes the bundle, then answers, and the item's secretary record and managerDisposition both remain. In auto-draft a passed-on item shows the bundle to the operator.
-      status: pending
-      allowed_mocks: ScriptedManagerLlm
+      allowed_mocks: ScriptedManagerLlm for the app's replies; no other mock
 
 ** FM29: The Old-School Fleet Workflow Asks the Manager and the Secretary Through ah manager ask
    :PROPERTIES:
@@ -4618,7 +4590,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: medium
    :END:
 
-   Later work, after FM28 slices 1 and 2. The operator, 2026-12-17: "Once we have this, I think it would be possible to gradually start introducing the agent harbor manager as a helpful oracle in the old school fleet development workflow. [...] We'll then build the manager/secretary invocation within the old school fleet development workflow through the newly developed CLI for interacting with manager-like fork-to-answer agents in agent harbor." The first client is the =fleet-ask= prototype in the dotfiles repository (=docs/fleet-ask.md=, its manager-triage flow, § 6). The work lands in the dotfiles repository; this milestone tracks it because it consumes =ah manager ask=. No spec of this repository changes.
+   Later work, after FM28. The operator, 2026-12-17: "Once we have this, I think it would be possible to gradually start introducing the agent harbor manager as a helpful oracle in the old school fleet development workflow. [...] We'll then build the manager/secretary invocation within the old school fleet development workflow through the newly developed CLI for interacting with manager-like fork-to-answer agents in agent harbor." The first client is the =fleet-ask= prototype in the dotfiles repository (=docs/fleet-ask.md=, its manager-triage flow, § 6). The work lands in the dotfiles repository; this milestone tracks it because it consumes =ah manager ask=. It needs FM28's =secretary= threads, not FM31: a =refine= bundle becomes a comment in =fleet-ask='s own question store, not on an Agent Harbor feedback request. No spec of this repository changes.
 
 *** Deliverables
     - [ ] On a driver's question entering triage, =fleet-ask= asks =ah manager ask --mandate secretary --asker <asker>= with the question and its packaged files, and records the thread id in =request.json=.
@@ -4631,3 +4603,175 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: In the dotfiles repository's tests/verify_fleet_ask.sh, against a local daemon with a scripted Manager, a triaged question gets a refine bundle as a secretary comment, the pushed revision follows up on the same thread, and the ready bundle's links appear in request.json.
       status: pending
       allowed_mocks: a scripted Manager LLM on the local daemon
+
+** FM30: Comments and In-Place Revisions of Feedback Requests (AFB-AREQ4, AFB-AREQ5)
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+   The operator's requirements of 2026-12-16 (=specs/Agent-Feedback.md= =AFB-AREQ4=, =AFB-AREQ5=; operator-requests ledger R79): a person comments on a pending feedback request without answering it, the comment reaches the asking session on its notification channel, and the asker revises the request in place while every surface reloads it and keeps the person's draft. The design is =specs/Agent-Feedback.md= § Comments and in-place revisions, which also serves =AFB-AREQ3= (comments and revisions cross hosts). FM31's Secretary negotiates with the asker through both, so FM31 depends on this milestone.
+
+   No spec changes: the requirements and the design are already in the specs, and this milestone implements them as written. The design section is marked ☐ Proposed; its approval travels with R79, not with this milestone, and the work starts once it is approved. The spec names no CLI verb for posting a comment or for revising (the asker revises through =PATCH=), so none is built here. The notification channel's class 3 delivery and the content directory already exist (=2026-09-26-Agent-Notification-Channel.milestones.org= M7 and M17, completed).
+
+*** Deliverables
+    - [ ] Comments: the comment record (=id=, =ts=, =author= =user= or =agent=, =by=, =surface=, =revision=, =text=), kept in order with the request; =GET= and =POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/comments=; the request stays =pending=; the content directory's =comments.jsonl=, one comment per line; the wire types in =ah-rest-api-contract=.
+    - [ ] Delivery: a person's comment published to the asking session as the class 3 event =feedback.commented=, quoting at most 160 characters only inside a frame naming the commenter the hub vouches for, else a pointer alone; a session with no active channel gets it on its next turn through the durable inbox; =ah feedback show <id>= prints the thread, =--comments= asks for it, and the JSON form always has =comments=.
+    - [ ] Revisions: =PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}= from the asking session's task credentials; =409= with the current revision for a stale =revision=, and =409= for a request that is not =pending=; the new content staged beside the old and swapped in by renames, every entry but =comments.jsonl=, the request record last; the referenced files packaged again and the portable check run again; a =note= appended to the thread as the agent's comment; the =Revision N= entry in the =* Feedback Log=; the SSE event =feedback_updated=.
+    - [ ] A response carries the revision it was given on, and a response to a stale revision is =409=.
+    - [ ] Surfaces: the comment strip below the form on every surface that shows a pending request (the WebUI's feedback view and the inbox card); on =feedback_updated= the WebUI reloads the iframe or the native form at the new revision, restoring each field whose =name= and control type the revision kept, dropping a removed field's value and keeping a changed option field's value only while it is still an option; designed in Storybook first.
+    - [ ] Across hosts (=AFB-AREQ3=): a comment on, and a revision of, a request asked from a session on another server reach the server that shows the request and the asking session through the substrate.
+
+*** Verification
+    - test_name: a_comment_leaves_the_request_pending_and_keeps_its_order
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: POST /comments on a pending request returns the comment with the revision the person saw; GET /comments lists the thread in order; the request is still pending and is answered afterwards with POST /respond; comments.jsonl holds one line per comment.
+      status: pending
+      allowed_mocks: none; the real server and content directory
+    - test_name: a_persons_comment_reaches_the_asker_as_feedback_commented
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: A user's comment publishes one feedback.commented class 3 event to the asking session, naming ah feedback show <id> --comments; the quote is at most 160 characters and appears only inside the frame naming the commenter; a session with no active channel gets the comment on its next turn through the durable inbox.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: dropping the commenter frame and appending the raw text to the summary fails the frame assertion
+    - test_name: ah_feedback_show_prints_the_comment_thread
+      file: crates/ah-cli/tests/feedback_show.rs
+      description: ah feedback show <id> prints the thread whenever there is one, --comments asks for it, and --json always carries comments (empty when there are none).
+      status: pending
+      allowed_mocks: none; a real local daemon
+    - test_name: a_revision_replaces_the_request_in_place_and_keeps_the_thread
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: PATCH from the asking session bumps revision, swaps the content directory so a concurrent reader sees either the old or the new revision and never half of one, keeps comments.jsonl, appends the note as the agent's comment, re-packages the referenced files from the new page, re-runs the portable check, writes the Revision 2 entry in the Feedback Log and sends feedback_updated on SSE.
+      status: pending
+      allowed_mocks: none
+      vacuity_guard: asserts the referenced files differ between revision 1 and revision 2 pages, so re-packaging is observable
+    - test_name: a_stale_or_closed_revision_and_a_stale_response_are_409
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: A PATCH from a stale revision is 409 with the current revision; a PATCH of a responded, expired or withdrawn request is 409 and changes nothing; a response given on revision 1 after revision 2 is 409; another session's PATCH is refused.
+      status: pending
+      allowed_mocks: none
+    - test_name: feedback_comment_and_revision_wire_types_round_trip
+      file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
+      description: The comment, the PATCH body and response and the feedback_updated event serialize to the shapes the spec shows, and an unknown author is rejected.
+      status: pending
+      allowed_mocks: none (serde round trip)
+    - test_name: a_revision_reloads_the_form_and_keeps_the_draft_of_unchanged_fields
+      file: webui/app/src/components/task-details/__tests__/feedback-revision-reload.test.ts
+      description: On feedback_updated the form reloads at the new revision; a field with the same name and control type keeps its value, a removed field drops it, and a changed option field keeps it only while it is still an option.
+      status: pending
+      allowed_mocks: a scripted SSE source in the view-model test; the form rendering is real
+    - test_name: feedback comments and in-place revisions
+      file: webui/e2e-tests/tests/feedback-comments-and-revisions.spec.ts
+      description: Against the real server, a comment sent from the comment strip leaves the request pending, and an agent revision reloads the open request with revision 2 shown and the typed draft of an unchanged field kept.
+      status: pending
+      allowed_mocks: none; mock-agent stands in for the asking agent
+    - test_name: a_comment_and_a_revision_cross_hosts
+      file: crates/ah-rest-server/tests/feedback_comments_and_revisions.rs
+      description: AFB-AREQ3. With a hub and a daemon whose session asked the request, a comment given on the hub reaches the session on the daemon, and the session's revision reloads the request the hub shows.
+      status: pending
+      allowed_mocks: none; two real servers in one test
+
+** FM31: The Secretary on Inbox Items, and the Drafting and Auto-Answering Managers' Secretary Duties
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM28 FM30
+   :complexity: high
+   :END:
+
+   The Secretary's work on inbox items (=specs/Manager-Agent.md= =FM-AREQ57=, =FM-AREQ58=; § The Secretary and the auto-answering Manager: roles by mandate), split out of FM28 so that =ah manager ask= does not wait for FM30. A Secretary awakening studies an item in =manager.secretary=, negotiates its refinement with the asker through comments on the feedback request and its in-place revisions (FM30), and attaches a decision bundle; the drafting and auto-answering Managers do the same at their first step. The operator's answers of 2026-12-17 (relayed by fm-mgr) approved S3 with its three refinements and S4: the notification hold scales with the item's effective priority, an item the Secretary still works on is listed with a "Secretary still working" indicator and its partial bundle, the operator may answer it at any time, and a drafting Manager also performs the Secretary's duties. Still open: whether a drafting or auto-answering Manager also holds the notification until its first step, the default =manager.secretary = none= and the 600-character =situation=. Still pending: the Secretary's tools (=ah agent secretary bundle=, =PUT /inbox/items/{itemId}/secretary=) and the item's =secretary= record.
+
+*** Spec Changes
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ55; FM-AREQ57; FM-AREQ58; The Secretary and the auto-answering Manager: roles by mandate
+      summary: The Secretary, drafting and auto-answering Manager are mandates on the configured Manager's journal machinery; the item's mandate is chosen by the auto-answer, auto-draft and secretary category sets; a Secretary awakening studies the question, negotiates refinement with the asker and attaches a decision bundle, never an answer, and the drafting and auto-answering Managers do the Secretary's work at their first step. The operator's notification waits for the Secretary for a hold that scales with the item's effective priority (urgent none, high a third, normal manager.secretary-hold, low twice), recomputed when the priority changes; an item the Secretary still works on is listed with a "Secretary still working" indicator and its partial bundle, and the operator may answer it at any time. FM-AREQ57 and FM-AREQ58 are approved (2026-12-17 by ZK, relayed by fm-mgr); open: the default secretary = none, the 600-character situation and whether drafting and auto-answering Managers also hold the notification; pending: the Secretary's tools.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
+      approval: pending
+    - spec: specs/CLI/manager.md
+      sections: ah agent secretary
+      summary: ah agent secretary bundle attaches a bundle to an inbox item and, with refine, comments its requests on the item's feedback request.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (secretary); Attach the Secretary's bundle to an item; Manager token allowlist
+      summary: Inbox items carry the Secretary's record (state, bundle, fork session, rounds, holdUntil, times), set through PUT /inbox/items/{itemId}/secretary; while the state is studying or refining a client shows the "Secretary still working" indicator and labels the bundle partial. Approved 2026-12-17: the indicator, the partial bundle and the urgency-scaled hold; pending: the record, the PUT route and its allowlist entry.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
+      approval: pending
+    - spec: specs/Agent-Feedback.md
+      sections: Comments and in-place revisions
+      summary: A comment posted with a Manager's token has author secretary and is delivered as the Secretary's words, not the operator's.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
+      approval: approved 2026-12-17 by ZK (relayed by fm-mgr)
+    - spec: specs/Agent-Question-Automation.md
+      sections: The answering timeline
+      summary: Adds manager.secretary (categories a Secretary studies, default none) and manager.secretary-hold (the notification hold at normal effective priority, default 15m, from which the other levels' holds scale), carried per task. Approved 2026-12-17 except the default none, which is open.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: [manager] Section (answering timeline keys)
+      summary: Lists the two secretary keys beside the answering timeline's keys. Approved 2026-12-17 except the default of secretary, which is open.
+      commits: 3c1e91ee64 and the commit that applies the operator's answers of 2026-12-17
+      approval: pending
+
+*** Deliverables
+    - [ ] Slice 1, the Secretary on inbox items: =manager.secretary= and =manager.secretary-hold= through the precedence chain and =CreateTaskRequest=; mandate selection; the evaluation scheduler's awakening at entry and on each revision; the item's =secretary= record and =PUT /inbox/items/{itemId}/secretary=; =ah agent secretary bundle=; the comment with author =secretary=, through FM30's comment route; the notification hold.
+    - [ ] Slice 1, the urgency-scaled hold: the hold per effective priority (=urgent= none, =high= a third of =manager.secretary-hold=, =normal= the key, =low= twice), using the =effectivePriority= the inbox orders by, including the asker's boost; =holdUntil= on the item's =secretary= record, recomputed on =PriorityChanged= and when a boost starts or ends, releasing at once when the new hold has passed.
+    - [ ] Slice 1, answering while the Secretary works: the operator's send on a =studying= or =refining= item is accepted, cancels the awakening and makes its later bundle =409=.
+    - [ ] Slice 2, the drafting and auto-answering Managers perform the Secretary's duties: the FM-AREQ55 evaluation writes the bundle before it acts and may ask for refinement.
+    - [ ] The Secretary awakening's invocation of =manager/Secretary.md= in =specs/Manager-Agent-Invocations.md= (a spec change of its own, recorded here when written), and the evaluation template's mandate instructions (FM-AREQ49).
+    - [ ] The WebUI and TUI show the Secretary's state and bundle on an item; designed in Storybook first.
+    - [ ] The "Secretary still working" indicator on every surface that lists or opens an item (the WebUI and TUI inbox, the session's page, =ah inbox=) while its state is =studying= or =refining=; the item opens with its bundle so far labelled partial, and its answer controls stay enabled.
+
+*** Verification
+    - test_name: test_mandate_follows_auto_answer_then_auto_draft_then_secretary
+      file: crates/ah-manager-agent/src/decision/mandate.rs
+      description: Slice 1. Mandate selection per category over every combination of the three sets; none of them gives no mandate.
+      status: pending
+      allowed_mocks: none (pure function)
+    - test_name: a_secretary_refines_a_feedback_request_and_forwards_the_revision
+      file: crates/ah-rest-server/tests/inbox_secretary.rs
+      description: Slice 1. With secretary = feedback, an async feedback request enters the inbox listed and marked studying, with its notification held; the awakening's refine bundle posts a secretary comment that reaches the asker's ah agent notifications; the asker's revision wakes a second awakening whose ready bundle releases the notification and stays on the item.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm for the forks' decisions; a manual clock
+      negative_control: with secretary = none the same request is notified at entry and gets no secretary record
+    - test_name: the_secretary_hold_forwards_an_item_that_is_not_ready
+      file: crates/ah-rest-server/tests/inbox_secretary.rs
+      description: Slice 1. An item still refining at manager.secretary-hold is notified with the bundle so far; the answering timeline's times count from entry.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm; a manual clock
+    - test_name: test_secretary_hold_per_effective_priority
+      file: crates/ah-manager-agent/src/decision/secretary_hold.rs
+      description: Slice 1. The hold for urgent, high, normal and low with the default and with manager.secretary-hold = 30m (0, 10m, 30m, 60m); a recomputation after a priority change that has already passed returns release-now.
+      status: pending
+      allowed_mocks: none (pure function)
+    - test_name: the_secretary_hold_scales_with_the_items_effective_priority
+      file: crates/ah-rest-server/tests/inbox_secretary.rs
+      description: Slice 1. With secretary = all, items of urgent, high, normal and low sessions are notified at entry, at 5m, at 15m and at 30m while the Secretary keeps refining; a low session's request the asker boosted is held for 15m; raising a held normal item to high at 7m notifies it at once, and lowering a high item to low at 2m moves holdUntil to 30m.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm keeping the awakening refining; a manual clock
+      negative_control: with the hold computed from the session's own level instead of effectivePriority, the boosted low request is notified at 30m and the test fails
+    - test_name: the_operators_answer_ends_the_secretarys_work
+      file: crates/ah-rest-server/tests/inbox_secretary.rs
+      description: Slice 1. The operator answers an item the Secretary is studying, and another it is refining, before the hold ends; each answer is delivered, the awakening is cancelled and its later PUT /secretary is 409. A held question's refine is 400 and its ready bundle names the gaps.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm
+    - test_name: an item the Secretary still works on shows the indicator and the partial bundle
+      file: webui/app/src/pages/inbox/__tests__/inbox-page.test.tsx
+      description: An item whose secretary.state is studying or refining shows "Secretary still working" in the list and on the opened card, with the bundle labelled partial and the reply controls enabled; a ready item shows the bundle without the indicator or the label.
+      status: pending
+      allowed_mocks: the inbox page's service fixture (the view under test is the real component)
+    - test_name: the_tui_inbox_marks_an_item_the_secretary_still_works_on
+      file: crates/ah-tui/src/view_model/dashboard_inbox_tests.rs
+      description: The TUI inbox row and its popup show the Secretary-still-working marker and the partial bundle for a studying or refining item, and not for a ready one.
+      status: pending
+      allowed_mocks: none (view-model test over a constructed item)
+    - test_name: ah_inbox_list_marks_an_item_the_secretary_still_works_on
+      file: crates/ah-cli/tests/manager_inbox_commands.rs
+      description: ah inbox lists a studying item with the Secretary-still-working marker and its --json carries the secretary record with holdUntil.
+      status: pending
+      allowed_mocks: none; a real local daemon with a seeded item
+    - test_name: an_auto_answering_manager_attaches_a_bundle_before_it_acts
+      file: crates/ah-rest-server/tests/inbox_secretary.rs
+      description: Slice 2. With the item's category in auto-answer, no separate Secretary awakening runs; the evaluation writes the bundle, then answers, and the item's secretary record and managerDisposition both remain. In auto-draft a passed-on item shows the bundle to the operator.
+      status: pending
+      allowed_mocks: ScriptedManagerLlm

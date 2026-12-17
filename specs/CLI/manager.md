@@ -297,19 +297,26 @@ DESCRIPTION
 
 ### ah manager ask
 
-☐ Proposed (2026-12-17), approval pending except where a note says otherwise; not
-built. Behaviour:
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the command and its
+blocking, the question forms `<TEXT>` and `-`, `--thread`, `--wait`, `--timeout`
+(default `10m`), `--agent` (any journal-mode agent, the Manager by default), the plain
+output, exit status 3 on a timeout, and the rules for a question asked inside a
+session. ☐ Proposed (2026-12-17), approval pending: `--file`, `--mandate`, `--title`,
+`--asker`, `--hub`, `--json`, the names `--agent` takes and its refusals, and the other
+exit statuses. Not built. Behaviour:
 [Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
 (FM-AREQ56).
 
 ```text
 ah manager ask [<TEXT> | - | --file <FILE>] [--thread <ID>] [--wait]
-               [--timeout <DURATION>] [--mandate answer|secretary]
-               [--title <TITLE>] [--asker <LABEL>] [--hub <NAME>] [--json]
+               [--timeout <DURATION>] [--agent <NAME>]
+               [--mandate answer|secretary] [--title <TITLE>]
+               [--asker <LABEL>] [--hub <NAME>] [--json]
 
 DESCRIPTION
-  Ask the Manager one question and print its answer and the thread id. With
-  --thread, ask a follow-up in that thread. Blocks until the answer.
+  Ask the Manager, or another agent operated in journal mode, one question
+  and print its answer and the thread id. With --thread, ask a follow-up in
+  that thread. Blocks until the answer.
 
 OPTIONS
   <TEXT>                 The question, Markdown. `-` reads it from stdin.
@@ -320,6 +327,9 @@ OPTIONS
                          has none yet.
   --timeout <DURATION>   The longest wait (default 10m). 0 sends the question
                          and returns at once, as on a timeout.
+  --agent <NAME>         Ask this journal-mode agent instead of the Manager
+                         (default `manager`). Refused with --thread: a
+                         thread's agent answers it.
   --mandate <MANDATE>    A new thread's mandate: `answer` (default) or
                          `secretary`, whose replies are decision bundles.
                          Refused with --thread.
@@ -383,13 +393,31 @@ command then exits 3, and with `--json` prints `{"thread": "<ID>", "status": "ti
   ([session.md](session.md#ah-session-list)). Without `--asker` the thread is an
   ordinary operator conversation.
 
-**Exit status.** 0: a Manager turn answered. 1: a `system` turn answered (the server
-runs no Manager, or the fork failed; its text goes to stderr), or another failure.
-2: a usage error (`--wait` without `--thread`, no question, `--mandate` with
-`--thread`, an option refused inside a session, any use inside a Manager session).
-3: timed out. 4: refused by the server
-(unauthenticated, or a thread the caller may not see). 5: the daemon or hub is
-unreachable.
+**Which agent.** `--agent <NAME>` asks one of the agents operated in journal mode, each
+of which the ACP facade also offers as its own agent
+([ACP.md → The Manager's conversations as ACP sessions](../ACP.md#the-managers-conversations-as-acp-sessions)).
+☐ Pending: the names, `manager` for the Manager and a journal-mode voice app's
+`[[voice_apps]]` `id` ([Extensions.md](../Extensions.md#voice_apps)), and the refusals
+below. The command sends the name with the new conversation
+(`POST /manager/conversations` with `agent`), and the server that answers resolves it
+among the agents it operates. The question then follows the same rules, in that
+agent's conversations
+([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)).
+
+- `--mandate secretary` with an agent other than the Manager is a usage error (exit 2):
+  the Secretary is a Manager mandate.
+- A name the server operates no agent under, or an agent operated in `session` mode,
+  is refused by the server (exit 4), which names the reason on stderr
+  (`unknown_agent` or `not_journal_mode`).
+
+**Exit status.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: 3; the
+rest ☐ pending. 0: the agent's turn answered. 1: a
+`system` turn answered (the server runs no Manager, or the fork failed; its text
+goes to stderr), or another failure. 2: a usage error (`--wait` without `--thread`, no
+question, `--mandate` or `--agent` with `--thread`, `--mandate secretary` with another
+agent, an option refused inside a session, any use inside a Manager session).
+3: timed out. 4: refused by the server (unauthenticated, a thread the caller may not
+see, an unknown or `session`-mode agent). 5: the daemon or hub is unreachable.
 
 ```text
 $ ah manager ask "Which spec owns the inbox order?"
@@ -477,7 +505,7 @@ ah agent secretary bundle <ITEM> --file <BUNDLE>
   which the server records with author `secretary`. An item without a feedback request
   it can revise (a held question) refuses `refine` with exit 2.
 - A bundle that breaks the bundle's limits (an answer or recommendation field, a
-  `situation` over 600 characters) is refused with exit 2 before anything is
+  `situation` over 600 characters; ☐ Open: the limit) is refused with exit 2 before anything is
   sent.
 
 ### ah agent areq
