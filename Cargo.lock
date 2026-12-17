@@ -3362,9 +3362,11 @@ name = "ah-llm-oneshot"
 version = "0.6.29"
 dependencies = [
  "ah-agents",
+ "ah-config-types",
  "ah-domain-types",
  "ah-lib-loader",
  "ah-test-paths",
+ "ah-world-data",
  "jsonschema 0.29.1",
  "launcher-commands-e2e",
  "nix 0.30.1",

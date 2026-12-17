@@ -1123,7 +1123,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 
 # Run Rust tests (this workspace + the commercial platform workspace)
 [positional-arguments]
-test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     status=0; \
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
     if [ "$#" -eq 0 ]; then \
@@ -1167,7 +1167,7 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # cargo-nextest and PostgreSQL (see `test-rust-package`).
 [doc('Run tests by name across the whole workspace (slow; prefer test-rust-package-focused <crate> <filter>)')]
 [positional-arguments]
-test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust-single *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     status=0; \
     selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'; \
     package_selected=0; \
@@ -1208,7 +1208,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # caller's `*args` are `"${@:2}"`.
 [doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
-test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust-package pkg *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
          | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then \
@@ -2643,7 +2643,7 @@ test-tui-integration *args: build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
 # Run Rust tests with verbose output
 [positional-arguments]
-test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
+test-rust-verbose *args: clean-ci-skipped-tests build-loop-driver build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
@@ -2653,7 +2653,7 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-l
 # `build-loop-driver`: the full workspace includes the suites that drive the real
 # `ah review`, which runs the compiled ah-lib loop.
 [positional-arguments]
-test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
+test-rust-shard shard total *args: build-loop-driver build-rust-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" AH_TEST_OUTER_CARGO_SELECTION="{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
 
 # Run the library-unit baseline used by generic PR workers. The complete
@@ -8363,6 +8363,18 @@ stage-ah-lib-runtime: build-loop-driver
 test-stage-ah-lib-runtime: build-loop-driver
     @python3 "{{root-dir}}/tests/stage_ah_lib_runtime_test.py"
 
+# Compiles the TypeScript that `ah review`, `ah exec` and the ah-lib tests run.
+# ah-lib/ is compiled in build mode (`tsc -b`, with its build state in
+# node_modules/.cache/ah-lib/, outside the embedded tree; ah-lib/tsconfig.json):
+# crates/ah-lib-loader embeds all of ah-lib/ and reruns on its mtimes, so a
+# plain `tsc`, which rewrites every file of ah-lib/dist/ on each run, made
+# ah-lib-loader and every crate above it stale on every test run. Build mode
+# rewrites nothing when no source changed and re-emits deleted outputs (plain
+# `--incremental` does not). The test recipes list this recipe BEFORE
+# `build-rust-test-binaries`, so that pre-build already sees the final ah-lib/
+# and the nextest setup scripts that rebuild with its selection find it current
+# (issues/2026-11-24-the-llm-api-proxy-setup-script-recompiles-ah-lib-loader-and-its-dependents-on-every-package-run.org).
+# Checked by `just test-build-loop-driver-keeps-ah-lib`.
 build-loop-driver:
     if [ ! -e node_modules/@agent-harbor/milestones-file ] || [ ! -e node_modules/@agent-harbor/rest-client ] || [ ! -e node_modules/@agent-harbor/sse-client ] || [ ! -e node_modules/@agent-harbor/sdk ] || [ ! -e node_modules/@agent-harbor/workflow-sdk ] || [ ! -e node_modules/@agent-harbor/embed-protocol ]; then yarn install --immutable; fi
     cd js-libs/rest-client && node ../../node_modules/typescript/bin/tsc
@@ -8371,8 +8383,13 @@ build-loop-driver:
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc
     cd js-libs/embed-protocol && node ../../node_modules/typescript/bin/tsc
     cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc
-    cd ah-lib && node ../node_modules/typescript/bin/tsc
+    cd ah-lib && node ../node_modules/typescript/bin/tsc -b
     cd packages/loop-driver && node ../../node_modules/typescript/bin/tsc
+
+# `build-loop-driver` leaves ah-lib/ untouched when nothing changed and restores
+# deleted outputs (scripts/tests/test-build-loop-driver-keeps-ah-lib.sh).
+test-build-loop-driver-keeps-ah-lib:
+    bash scripts/tests/test-build-loop-driver-keeps-ah-lib.sh
 
 # Run loop driver tests.
 #
