@@ -329,6 +329,11 @@ jobs:
       - name: Verify the install script is published only after its keys
         run: python3 tests/install_script_publish_order_contract.py
 
+      # Release and distro-test steps on every runner their labels reach: `just`
+      # with no C++ compiler, and python3 with or without nix (dry run 49976735281).
+      - name: Verify release steps run on runners without c++ or nix
+        run: python3 tests/runner_tool_fallbacks_contract.py
+
       # .github/sibling-repos must list every sibling-first package the
       # reprobuild engine on metacraft-github-actions `dev` compiles against.
       # Reads GitHub at fixed commits; fails, never skips, when it cannot.

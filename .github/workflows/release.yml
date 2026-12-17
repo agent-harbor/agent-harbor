@@ -1404,7 +1404,16 @@ jobs:
         run: |
           AH_BIN="ah-macos-arm64/ah"
           [[ -x "$AH_BIN" ]] || AH_BIN="target/aarch64-apple-darwin/release/ah"
-          ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
+          # Test this build, never an Agent Harbor app installed on the runner:
+          # a daemon started outside an installed bundle re-execs into it
+          # (crates/ah-server/src/exec_handover.rs, redirect_to_installed_bundle),
+          # which in dry run 49976735281 ran m3's older app CLI instead. An
+          # empty directory of the step's own is the only bundle location
+          # looked in (the variable is read by that redirect alone), and the
+          # server must report this checkout's version, so a redirect fails.
+          AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS="$(mktemp -d)" \
+          AH_WEBUI_EXPECT_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)" \
+            ./scripts/assert-ah-webui-embedded.sh "$AH_BIN"
 
       # Kept also when the check fails: a slow or failed first launch is the
       # case the capture explains.

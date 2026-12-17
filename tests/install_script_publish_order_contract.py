@@ -19,7 +19,7 @@ Checked here:
    step's own command, run against a PATH holding every tool of this host
    except python3, bundles the script (the job brings python3 itself with
    `nix shell --inputs-from .`). install-script-distro-test.yml's harness
-   step, which bundles too, brings python3 the same way.
+   step, which bundles too, brings python3 through scripts/with-python3.sh.
 2. Only one job deploys the install script to Cloudflare Pages, and it
    depends, directly or through other jobs, on build-and-upload-repos and
    release-fleet-names-gate; it runs only when they succeeded and never on a
@@ -47,6 +47,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
 RELEASE = WORKFLOWS / "release.yml"
 DISTRO = WORKFLOWS / "install-script-distro-test.yml"
+WITH_PYTHON3 = ROOT / "scripts/with-python3.sh"
 DEPLOY = re.compile(r"wrangler pages deploy\b[^\n]*--project-name=agent-harbor-install")
 BRINGS_PYTHON = re.compile(r"\bnix shell --inputs-from \. (?:\S+ )*nixpkgs#python3\b")
 
@@ -126,8 +127,12 @@ def distro_test_harness_brings_python3() -> None:
     harness = [s for job in jobs(DISTRO).values() for s in job.get("steps", [])
                if "distro-test.sh run" in s.get("run", "")]
     assert len(harness) == 1, f"expected one step running distro-test.sh run, found {len(harness)}"
-    assert BRINGS_PYTHON.search(harness[0]["run"]), \
+    # The harness's labels also reach the generic pool, which has no nix, so it
+    # runs through with-python3.sh: nix shell where nix exists, else PATH
+    # (tests/runner_tool_fallbacks_contract.py checks each branch).
+    assert "scripts/with-python3.sh" in harness[0]["run"], \
         "install-script-distro-test.yml runs the bundling harness without bringing python3"
+    assert BRINGS_PYTHON.search(WITH_PYTHON3.read_text()), "scripts/with-python3.sh does not bring python3"
 
 
 def install_script_goes_live_only_after_the_repositories_and_the_gate() -> None:
