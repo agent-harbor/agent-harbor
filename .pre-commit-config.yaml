@@ -593,6 +593,18 @@ repos:
         files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
         pass_filenames: false
 
+      - id: verify-windows-ci-runs-once-per-commit
+        name: verify push-triggered Windows CI jobs run once per commit
+        # The two-runner Windows pool queued the same commit twice (a -wip
+        # push and its landed branch). Each Windows job of the push-triggered
+        # Windows workflows carries a job-level concurrency group keyed on the
+        # sha, beside the per-ref workflow group (SEC-787 exception,
+        # audit-mgr, 2026-12-17).
+        entry: python3 tests/windows_ci_same_commit_concurrency_contract.py
+        language: system
+        files: ^(?:\.github/workflows/[^/]+\.ya?ml|tests/windows_ci_same_commit_concurrency_contract\.py)$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.

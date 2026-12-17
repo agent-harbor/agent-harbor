@@ -63,6 +63,9 @@ jobs:
   state-hiding:
     name: Windows sandbox | state hiding
     runs-on: [self-hosted, windows, x64]
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.job }}-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/stable' && github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-') && !startsWith(github.ref, 'refs/heads/pin/')) && format('sha-{0}', github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: true
     # Windows capacity is scarce; bound a hung run instead of holding a runner.
     # A cold build of the test crates takes 30 to 65 minutes (65 after a
     # toolchain change, run 48995976085), and the end-to-end suite about 5.
@@ -191,6 +194,9 @@ jobs:
   ah-cli-check:
     name: Windows sandbox | ah agent start compiles (ah-cli type check)
     runs-on: [self-hosted, windows, x64]
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.job }}-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/stable' && github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-') && !startsWith(github.ref, 'refs/heads/pin/')) && format('sha-{0}', github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: true
     # A cold type check of ah-cli's dependency tree takes over an hour.
     timeout-minutes: 200
     steps:
