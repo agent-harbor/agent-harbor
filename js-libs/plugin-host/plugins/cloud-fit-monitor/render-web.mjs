@@ -23,15 +23,29 @@
  * Pure: `renderWeb(state)` returns a string and reads nothing else.
  */
 
-import { GIB, VERDICTS, formatBytes } from './fit.mjs';
+import { GIB, VERDICTS, formatBytes, tierSpecs } from './fit.mjs';
 import { FRESHNESS } from './freshness.mjs';
 import {
+  AWS_GP3_USD_GB_MONTH,
+  HETZNER_VOLUME_EUR_GB_MONTH,
+  PRICED_ON,
+  RENT_HOURS,
+  RENT_VMS,
+  estimate,
+  money,
+  rentalFor,
+} from './pricing.mjs';
+import {
   ACTIONS,
+  DEVSET_SEP,
   FRESH_TONE,
   PAGE_ROWS,
+  RENT_HOURS_MODEL,
+  RENT_VMS_MODEL,
   SEARCH_MODEL,
   VERDICT_HINT,
   bundleSize,
+  developSetOf,
   diskOf,
   figureLabel,
   fitOf,
@@ -90,6 +104,18 @@ const STYLE = [
   `.ahcf-controls{display:flex;flex-direction:column;gap:${sp(2)}}`,
   `.ahcf-filter{display:flex;flex-wrap:wrap;align-items:center;gap:${sp(1)}}`,
   `.ahcf-filter>span{margin-right:${sp(1)};color:var(--text-muted)}`,
+  `.ahcf-tierbox{display:flex;flex-direction:column;gap:${sp(1)};margin-top:calc(-1 * ${sp(1)});padding:${sp(2)};border:thin solid var(--border-subtle);border-radius:var(--radius-lg)}`,
+  `.ahcf-billing{margin:0;color:var(--text-secondary)}`,
+  `.ahcf-billing>span,.ahcf-rent>span{margin-right:${sp(1)};color:var(--text-muted)}`,
+  `.ahcf-rent{display:flex;flex-wrap:wrap;align-items:center;gap:${sp(1)} ${sp(3)}}`,
+  `.ahcf-rent label{color:var(--text-secondary)}`,
+  `.ahcf-num-in{min-width:0;width:${sp(16)}}`,
+  `.ahcf-renttable{flex-basis:100%;border-collapse:collapse}`,
+  `.ahcf-renttable th,.ahcf-renttable td{padding:${sp(0.5)} ${sp(2)} ${sp(0.5)} 0;text-align:left;font-weight:var(--font-weight-normal)}`,
+  `.ahcf-renttable th{color:var(--text-muted)}`,
+  `.ahcf-renttable .ahcf-num{text-align:right}`,
+  `.ahcf-tierspec{margin:0;font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);color:var(--text-secondary)}`,
+  `.ahcf-tierspec b{margin-right:${sp(1)};font-weight:var(--font-weight-medium);color:var(--text-heading)}`,
   `.ahcf-chip{display:inline-flex;align-items:center;gap:${sp(1.5)};padding:${sp(1)} ${sp(2)};border:thin solid transparent;border-radius:var(--radius-lg);background:transparent;color:var(--text-secondary);font-family:${MONO};font-size:var(--text-xs);line-height:var(--text-xs--line-height);cursor:pointer}`,
   `.ahcf-chip:hover{background:${tint('var(--text-primary)', 5)}}`,
   `.ahcf-chip:focus-visible,.ahcf a:focus-visible,.ahcf-link:focus-visible,.ahcf-search:focus-visible{outline:${sp(0.5)} solid var(--border-active);outline-offset:0}`,
@@ -126,6 +152,20 @@ const STYLE = [
   `.ahcf-detail dt{color:var(--text-secondary)}`,
   `.ahcf-detail dd{margin:0}`,
   `.ahcf-detail p{margin:0 0 ${sp(1)}}`,
+  `.ahcf-devset{display:flex;flex-direction:column;gap:${sp(1.5)};margin:${sp(2)} 0;padding:${sp(2)};border:thin solid var(--border-subtle);border-radius:var(--radius-lg)}`,
+  `.ahcf-devset h4{margin:0;font-size:var(--text-xs);font-weight:var(--font-weight-semibold);color:var(--text-heading)}`,
+  `.ahcf-devset p{margin:0}`,
+  `.ahcf-sibs{display:grid;grid-template-columns:max-content minmax(${sp(24)},${sp(48)}) max-content 1fr;align-items:center;column-gap:${sp(3)};row-gap:${sp(1)};margin:0;padding:0;list-style:none}`,
+  `.ahcf-sibs li{display:contents}`,
+  `.ahcf-check{display:inline-flex;align-items:center;gap:${sp(1.5)};padding:0;border:0;background:none;color:var(--text-primary);font:inherit;font-family:${MONO};cursor:pointer}`,
+  `.ahcf-check:focus-visible{outline:${sp(0.5)} solid var(--border-active);outline-offset:0}`,
+  `.ahcf-check:disabled{cursor:default;color:var(--text-muted)}`,
+  `.ahcf-box{display:inline-block;width:${sp(3)};height:${sp(3)};border:thin solid var(--border-interactive);border-radius:var(--radius-sm);text-align:center;line-height:${sp(3)}}`,
+  `.ahcf-check[aria-checked="true"] .ahcf-box{background:var(--brand-light);border-color:var(--border-active)}`,
+  `.ahcf-ovbar{display:flex;height:${sp(2)};border-radius:var(--radius-sm);overflow:hidden;background:${tint('var(--text-primary)', 6)}}`,
+  `.ahcf-ovbar span{flex-basis:0;background:currentColor}`,
+  `.ahcf-key{display:inline-flex;align-items:center;gap:${sp(1)};margin-right:${sp(3)}}`,
+  `@container (max-width: 48rem){.ahcf-sibs{grid-template-columns:max-content 1fr max-content}.ahcf-sibs .ahcf-sibnote{grid-column:1 / -1}}`,
   `@container (max-width: 48rem){` +
     `.ahcf-table th:first-child,.ahcf-table td:first-child{border-right:thin solid var(--border-subtle)}` +
     `.ahcf-table td:first-child{max-width:${sp(32)};overflow:hidden;text-overflow:ellipsis}` +
@@ -235,6 +275,72 @@ function chip(action, label, on, title = '', n) {
   );
 }
 
+/**
+ * One provider's line of the rental calculator.
+ *
+ * @param {string} provider @param {string} server what is rented
+ * @param {import('./pricing.mjs').ProviderEstimate | null} est
+ * @param {'EUR' | 'USD'} cur @param {number} vms
+ */
+function rentRow(provider, server, est, cur, vms) {
+  if (!est)
+    return `<tr data-provider="${provider}"><th scope="row">${provider}</th><td colspan="3" class="ahcf-muted">no listed server is large enough</td></tr>`;
+  return (
+    `<tr data-provider="${provider}"><th scope="row">${provider}</th><td>${escapeHtml(server)}</td>` +
+    `<td class="ahcf-num" data-rent="monthly">${money(est.monthly, cur)}/mo</td>` +
+    `<td class="ahcf-num ahcf-muted" data-rent="hourly">${money(est.hourly, cur)}/h${vms > 1 ? ' per VM' : ''}</td></tr>`
+  );
+}
+
+/**
+ * The selected tier, directly below the tier selector: its hardware, what the
+ * LLM provider charges for the VM and its limits, and what renting a similar
+ * server would cost, live in the viewer's hours a day and number of VMs.
+ *
+ * @param {PanelState} state
+ */
+function tierBoxHtml(state) {
+  const tier = selectedTier(state);
+  if (!tier) return '';
+  const rental = rentalFor(tier);
+  const est = estimate(rental, state.rentHours, state.rentVms);
+  const hz = rental.hetzner;
+  const aws = rental.aws;
+  const hzServer = hz
+    ? `${hz.plan.name} (${hz.plan.vcpu} vCPU · ${hz.plan.ramGB} GB · ${hz.plan.diskGB} GB)` +
+      (hz.volumeGB ? ` + ${hz.volumeGB} GB volume` : '') +
+      `, ${money(hz.plan.hourly, 'EUR')}/h up to ${money(hz.plan.monthlyCap, 'EUR')}/mo`
+    : '';
+  const awsServer = aws
+    ? `${aws.instance.name} (${aws.instance.vcpu} vCPU · ${aws.instance.ramGiB} GiB) + ${aws.gp3GB} GB gp3, ` +
+      `${money(aws.instance.hourly, 'USD')}/h`
+    : '';
+  const num = (
+    /** @type {string} */ model,
+    /** @type {number} */ value,
+    /** @type {{min:number,max:number}} */ r,
+    /** @type {string} */ label,
+  ) =>
+    `<label>${label} <input type="number" class="ahcf-search ahcf-num-in" data-ah-model="${model}" min="${r.min}" max="${r.max}" step="1" value="${value}" aria-label="${label}"></label>`;
+  return (
+    `<section class="ahcf-tierbox" data-tier="${escapeHtml(tier.id)}" aria-label="Selected tier" aria-live="polite">` +
+    `<p class="ahcf-tierspec"><b>${escapeHtml(tier.name)}</b> ${escapeHtml(tierSpecs(tier))}</p>` +
+    (tier.billing
+      ? `<p class="ahcf-billing"><span>LLM provider</span> ${escapeHtml(tier.billing)}</p>`
+      : '') +
+    `<div class="ahcf-rent"><span>Renting a similar server</span>` +
+    num(RENT_HOURS_MODEL, state.rentHours, RENT_HOURS, 'hours a day') +
+    num(RENT_VMS_MODEL, state.rentVms, RENT_VMS, 'concurrent VMs') +
+    `<table class="ahcf-renttable"><tbody>` +
+    rentRow('Hetzner', hzServer, est.hetzner, 'EUR', est.vms) +
+    rentRow('AWS', awsServer, est.aws, 'USD', est.vms) +
+    `</tbody></table>` +
+    `<p class="ahcf-note">Prices of ${PRICED_ON}, excl. VAT: Hetzner Cloud cost-optimized, EU (EUR; servers listed as unavailable that day; volumes ${money(HETZNER_VOLUME_EUR_GB_MONTH, 'EUR')}/GB-mo from secondary sources) and AWS EC2 on-demand Linux, us-east-1 (USD; gp3 ${money(AWS_GP3_USD_GB_MONTH, 'USD')}/GB-mo). ` +
+    `${Math.round(est.hours)} h of use a month per VM: Hetzner bills a server until it is deleted, AWS a stopped instance's volume; storage counts the whole month.</p>` +
+    `</div></section>`
+  );
+}
+
 /** @param {PanelState} state */
 function controlsHtml(state) {
   if (state.rows.length === 0) return '';
@@ -244,7 +350,7 @@ function controlsHtml(state) {
         `${ACTIONS.tier}:${t.id}`,
         escapeHtml(t.name),
         state.tier === t.id,
-        `${t.vcpu} vCPU, ${t.ramGiB} GiB RAM, ${t.diskGiB} GiB disk${t.note ? ` (${t.note})` : ''}`,
+        tierSpecs(t),
       ),
     )
     .join('');
@@ -274,6 +380,7 @@ function controlsHtml(state) {
   return (
     `<div class="ahcf-controls">` +
     `<nav class="ahcf-filter" aria-label="Cloud tier"><span>tier</span>${tiers}</nav>` +
+    tierBoxHtml(state) +
     `<nav class="ahcf-filter" aria-label="Filter by verdict"><span>verdict</span>${verdicts}</nav>` +
     `<nav class="ahcf-filter" aria-label="Filter by freshness"><span>data</span>${fresh}` +
     `<input type="search" class="ahcf-search" data-ah-model="${SEARCH_MODEL}" value="${escapeHtml(state.search)}" placeholder="search repositories" aria-label="Search repositories"></nav>` +
@@ -368,6 +475,115 @@ function repoCell(row, state) {
   return name + scope + link;
 }
 
+/** Bytes with a sign, for a change: `+1.20 GiB`. @param {number} n */
+const plus = n => `+${formatBytes(n)}`;
+
+/**
+ * The develop set of an expanded row: which siblings it can take with their
+ * sources and dev shells, each with a bar of how its dev shell overlaps the
+ * set already chosen (shared, another pin of a package the set holds, new)
+ * and what it adds; the set's total and the selected tier's verdict with it.
+ * Without a recorded closure, how to record one.
+ * specs/Workspace-Cloud-Fit-Monitor.md § Develop set and dependency overlap.
+ *
+ * @param {Row} row @param {PanelState} state
+ */
+function developSetHtml(row, state) {
+  const head = `<h4>Develop set &amp; dependency overlap</h4>`;
+  const ds = developSetOf(state, row);
+  const open = `<section class="ahcf-devset" data-devset="${escapeHtml(row.key)}" aria-label="Develop set and dependency overlap">`;
+  if (!ds) {
+    return (
+      open +
+      head +
+      `<p class="ahcf-note" data-devset-missing>No dev shell closure is recorded for ${escapeHtml(row.repo)}, so what its siblings would add is not known. ` +
+      `Record it from the checkout with <code>${escapeHtml(`ah-cloud-fit closure --checkout <path to ${row.repo}> --dep <sibling>…`)}</code>, ` +
+      `which runs <code>nix develop --profile</code> and <code>nix path-info --recursive --json</code> on the dev shell, ` +
+      `or drop a <code>ah.cloud-fit.closures.v1</code> document for the whole workspace into the spool.</p></section>`
+    );
+  }
+  const { overlap: o, fit } = ds;
+  const tier = selectedTier(state);
+  const sibs = o.siblings
+    .map(s => {
+      const action = `${ACTIONS.devset}:${row.key}${DEVSET_SEP}${s.key}`;
+      const box = `<span class="ahcf-box" aria-hidden="true">${s.checked ? '✓' : ''}</span>`;
+      if (!s.available) {
+        return (
+          `<li data-sibling="${escapeHtml(s.key)}" data-available="false">` +
+          `<button type="button" class="ahcf-check" role="checkbox" aria-checked="false" disabled>${box}${escapeHtml(s.repo)}</button>` +
+          `<span class="ahcf-ovbar" aria-hidden="true"></span><span class="ahcf-num ahcf-muted">—</span>` +
+          `<span class="ahcf-muted ahcf-sibnote">no dev shell closure recorded</span></li>`
+        );
+      }
+      const pct = (/** @type {number} */ n) => (s.shellBytes > 0 ? ((100 * n) / s.shellBytes).toFixed(1) : '0');
+      const seg = (/** @type {number} */ n, /** @type {string} */ tone, /** @type {string} */ what) =>
+        n > 0
+          ? `<span class="ahcf-tone-${tone}" style="flex-grow:${pct(n)}" title="${escapeHtml(`${what} ${formatBytes(n)}`)}"></span>`
+          : '';
+      const parts = [
+        `shared ${formatBytes(s.shared)}`,
+        `pin drift ${formatBytes(s.drift)}`,
+        `new ${formatBytes(s.unique)}`,
+        `sources ${formatBytes(s.sourceBytes)}`,
+      ];
+      const top = s.top.length
+        ? ` · heaviest added: ${s.top.map(t => `${plus(t.bytes)} ${t.name}${t.drift ? ' (pin drift)' : ''}`).join(', ')}`
+        : '';
+      return (
+        `<li data-sibling="${escapeHtml(s.key)}" data-checked="${s.checked}">` +
+        `<button type="button" class="ahcf-check" role="checkbox" aria-checked="${s.checked}" data-ah-action="${escapeHtml(action)}">${box}${escapeHtml(s.repo)}</button>` +
+        // The parts are spelled out beside the bar, so the bar itself is decoration.
+        `<span class="ahcf-ovbar" aria-hidden="true">` +
+        seg(s.shared, 'success', 'shared') +
+        seg(s.drift, 'warning', 'pin drift') +
+        seg(s.unique, 'error', 'new') +
+        `</span>` +
+        `<span class="ahcf-num" data-overlap="delta" title="${s.checked ? 'unchecking it removes this' : 'checking it adds this'}">${escapeHtml(plus(s.delta))}</span>` +
+        `<span class="ahcf-muted ahcf-sibnote" data-overlap="parts">${escapeHtml(parts.join(' · ') + top)}</span></li>`
+      );
+    })
+    .join('');
+  const alone = o.shellBytes + o.sourceBytes;
+  const n = o.checked.length;
+  const total =
+    `<p data-devset-total="${o.total.bytes}"><b>${escapeHtml(row.repo)}</b> alone: sources ${escapeHtml(formatBytes(o.sourceBytes))} + dev shell ${escapeHtml(formatBytes(o.shellBytes))} = ${escapeHtml(formatBytes(alone))}. ` +
+    (n > 0
+      ? `With ${escapeHtml(n)} sibling${n === 1 ? '' : 's'}: <b>${escapeHtml(formatBytes(o.total.bytes))}</b> (${escapeHtml(plus(o.added.bytes))}: sources ${escapeHtml(plus(o.added.sourceBytes))}, dev shells ${escapeHtml(plus(o.added.shellBytes))})` +
+        (o.total.drift > 0 ? `, of which ${escapeHtml(formatBytes(o.total.drift))} are second pins of the same packages` : '') +
+        '.'
+      : 'Check siblings to add their sources and dev shells.') +
+    `</p>`;
+  let verdict = '';
+  if (fit && tier) {
+    const need = fit.disk.need ?? fit.disk.lowerBound;
+    const left = need === null ? null : fit.disk.capacity - need;
+    verdict =
+      `<p data-devset-verdict="${escapeHtml(fit.verdict)}">On ${escapeHtml(tier.name)} with this develop set: ` +
+      `<span class="ahcf-verdict" title="${escapeHtml(VERDICT_HINT[fit.verdict])}">${dot(verdictTone(fit.verdict))}${escapeHtml(fit.verdict)}</span>` +
+      (need === null
+        ? ''
+        : ` <span class="ahcf-muted">disk ${fit.disk.need === null ? '≥ ' : ''}${escapeHtml(formatBytes(need))} of ${escapeHtml(formatBytes(fit.disk.capacity))}, ` +
+          `${left !== null && left >= 0 ? `${escapeHtml(formatBytes(left))} left` : `${escapeHtml(formatBytes(-(left ?? 0)))} over`}</span>`) +
+      `</p>`;
+  }
+  const legend =
+    `<p class="ahcf-muted"><span class="ahcf-key">${dot('success')}shared: already in the set, adds 0 B</span>` +
+    `<span class="ahcf-key">${dot('warning')}pin drift: a package the set holds, at another pin</span>` +
+    `<span class="ahcf-key">${dot('error')}new</span>` +
+    `Each figure is what the sibling adds to the set as checked now; the total counts every store path once.</p>`;
+  return (
+    open +
+    head +
+    total +
+    verdict +
+    (o.siblings.length
+      ? `<ul class="ahcf-sibs">${sibs}</ul>${legend}`
+      : `<p class="ahcf-note">No direct sibling dependency is recorded for ${escapeHtml(row.repo)}.</p>`) +
+    `</section>`
+  );
+}
+
 /** The breakdown under an expanded row. @param {Row} row @param {PanelState} state @param {number} span */
 function detailHtml(row, state, span) {
   const figures = Object.entries(row.figures)
@@ -411,6 +627,7 @@ function detailHtml(row, state, span) {
     `<tr class="ahcf-detail" data-detail="${escapeHtml(row.key)}"><td colspan="${span}">` +
     (figures ? `<dl>${figures}</dl>` : '') +
     notes.map(n => `<p>${n}</p>`).join('') +
+    developSetHtml(row, state) +
     `</td></tr>`
   );
 }

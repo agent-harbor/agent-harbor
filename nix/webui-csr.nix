@@ -137,7 +137,12 @@ let
   # untouched, so the fixed-output hash below did not move. The platform input
   # moved with it, to 9c906036, which changes only its Cargo.lock.
   #
-  expectedDependencyManifestFingerprint = "76bf9618692a0076df91f2f89c9cbcb39fe83a968f5269bb2a5707abcf99cf9b";
+  # Moved for the Infinite-Canvas Session Replay M0-M3 integration
+  # (2026-12-16): added workspace member `webui/canvas-replay` whose
+  # dependencies are already satisfied by the existing Yarn cache, so the
+  # fixed-output cache hash below did not move.
+  #
+  expectedDependencyManifestFingerprint = "a76bfe35eece30c31871d01d61f9f70113a4b749ecfba805363caaff37fb36ef";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

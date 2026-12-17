@@ -278,12 +278,37 @@
 ** VCP-M1f: The inbox voice mode toggle
    :PROPERTIES:
    :status: planned
-   :depends_on: VCP-M1d, the inbox voice-mode experiment's result (call-demo)
-   :complexity: medium
+   :depends_on: VCP-M1d; each item's brief from the Manager (fm-mgr, below)
+   :complexity: high
    :END:
 
+   The arm: the reset per item, the spec's working design and the engine's default when
+   =prepare= names none; =arm= stays a =prepare= option, so the experiment's answer changes a
+   default, not this code (call-demo, 2026-12-09: neither arm favoured on fixtures; settling it
+   needs one more operator session, both arms over the same three items).
+
 *** Deliverables
-    - [ ] "Inbox by voice" (WCALL-AREQ6): on, "Item 1 of N", off by the toggle, an end phrase or Hang up; the verdicts to confirm afterwards
+    - [X] "Inbox by voice" (WCALL-AREQ6): on, "Item 1 of N", off by the toggle, an end phrase or Hang up; the verdicts to confirm afterwards
+    - [X] The hub's =POST /api/v1/voice/inbox-mode= (naming the surface) and =DELETE=: the user's
+      pending items by inbox priority, one call of =kind= =inbox= whose =prepare= carries them as
+      =items= (title, brief, summary), the call's =item= and =item_done= events, a verdict per item
+      (=n=); =DELETE= ends it at once, mid-item included (Voice-Channel.md § The Inbox Voice Mode;
+      API.md)
+    - [ ] Each item's brief, written by the Manager by an event fork seeded from its journal, into
+      the call brief's template, the next item's prepared while the current one is discussed, and
+      re-briefed when its question changed since its snapshot. The hub asks by the Manager event
+      =inbox_item_brief_needed= (FM-AREQ25, proposed 2026-12-14) and reads the brief at
+      =GET /api/v1/manager/inbox-items/{itemId}/brief=; with no brief in time the item opens from
+      its own summary and says so. Built on the hub (=crates/ah-rest-server/src/voice_inbox_mode.rs=);
+      open: a brief written after the call starts reaches the engine only once it takes an
+      =item_brief= frame (asked of call-demo, 2026-12-14)
+    - [ ] Nothing relayed or journaled while the mode is on; after it ends, the Manager relays each
+      confirmed verdict to its session through the owning manager, and an unconfirmed one stays
+      "A verdict to confirm"
+    - [X] The WebUI: the "Inbox by voice" toggle where the user starts it (WebUI-Task-Details-Page.md
+      TDP-AREQ21, agreed by ux-home 2026-12-14: enabled while the mode is on, pressed with "Inbox by
+      voice: on", mirrored in the bell dropdown), "Item k of N: <title>" in the call bar and panel, and the verdicts
+      per item in the review the call panel and a call's page already show
 
 *** Verification
     - test_name: vcp_1f_inbox_voice_mode_tests

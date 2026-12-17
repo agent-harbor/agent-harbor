@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: OPERATOR PRIORITY: FBAL-M0 (approved 2026-11-26) and FBAL-M1 (the pure ah-fleet-balance crate) are done. FBAL-M2 is in progress (scope decided 2026-11-27: the existing inputs plus ready work from the daemon's workspace index; host telemetry is a follow-up). Then FBAL-M3, which STL-M14 waits on, then FBAL-M4 and FBAL-M5. The driver runs on nixos-ci-bare-002.
-  :last_updated: 2026-11-27
-  :current_milestone: FBAL-M2
+  :next_steps: FBAL-M0 to FBAL-M4 are done (FBAL-M4 completed 2026-12-16: the remedy record, history, hub metrics and `ah fleet balance`). Next, in this plan's order: FBAL-M5, the remedy actions the popup can run. Open follow-ups of FBAL-M4 (FBAL-M4-CLOCK, -METRICS-CONSISTENCY N4, -CLI-EDGES, -FAULTS, and the lint-spec-paths nits) are listed under FBAL-M4. The driver runs on nixos-ci-bare-002.
+  :last_updated: 2026-12-16
+  :current_milestone: FBAL-M5
   :executive_summary: The daemon side of the Fleet popup: the balance model, its aggregation from the fleet, GET /api/v1/fleet/balance, the balance SSE event, and the remedy record the popup lists. No crate implements any of it today. STL-M14 (the popup's live feed) depends on FBAL-M3.
   :status: in_progress
   :END:
@@ -82,12 +82,26 @@
 *** Verification
     - test_name: ah lint milestones/2026-11-18-Fleet-Balance-Feed.milestones.org
       description: This plan stays lint-clean as it is updated.
-      status: pending
+      status: passing 2026-12-16
+      note: Exit 0; fixes/fbal-feed/evidence/m4-m0-lints-20261216.log (run on fbal-feed after agents 0e93796f2a, agent-upgrades 2026-12-16).
 
-    - test_name: just lint-specs
+    - test_name: just lint-spec-paths specs/Fleet-Balance specs/Schemas/fleet-balance-snapshot.v1.schema.json specs/Schemas/fleet-balance-history.v1.schema.json
       file: Justfile
-      description: The spec edits and the schema pass the repository's spec checks.
-      status: pending
+      description: The spec edits and the schema pass the repository's spec checks (lint-specs' markdownlint, cspell and lychee), run on this plan's specs and schemas only, with every check fatal.
+      status: passing 2026-12-16
+      vacuity_guard: A scratch copy of Remedies.md beside the specs, with a planted misspelling, fails through cspell; with a planted broken relative link, it fails through lychee.
+      negative_control: The same scratch copy unchanged passes all three checks.
+      note: Narrowed from =just lint-specs= (agent-upgrades 2026-12-16), whose whole-repo run fails on other lanes' files (see Notes). Evidence in fixes/fbal-feed/evidence: m0-lint-vacuity.sh, m0-lint-narrowed-20261216.log (guard red, control and real run green). Links are checked in Markdown only, as =just md-links= does; a schema's =$id= is an identifier, not a link (run 1 failed on the two =$id= URLs: m0-lint-narrowed-20261216-run1.log).
+
+*** Notes
+    Whole-repo =just lint-specs=, 2026-12-16: failing, not because of FBAL's
+    files. md-spell found 39 unknown words, all in
+    specs/Infinite-Canvas-Session-Replay.md. md-links found 39 errors in 28
+    other specs: stale relative links, links that are gone, and sites
+    unreachable from bare-002. The markdown lint passes. Log:
+    fixes/fbal-feed/evidence/m4-m0-lints-20261216.log. Filed as
+    =issues/2026-12-16-just-lint-specs-fails-on-agents-spelling-in-one-spec-stale-relative-links-and-unreachable-sites.org=
+    for routing to the owners (agent-upgrades 2026-12-16).
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Balance-Model.md= Interfaces and Snapshot shape.
@@ -304,7 +318,7 @@
 
 ** FBAL-M4: Remedy record, history, metrics and the CLI
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FBAL-M3
    :complexity: large
    :requires: os.linux
@@ -365,8 +379,10 @@
        after them are not atomic with respect to =render()=. A scrape that
        lands in that window (microseconds, once per sample) reads every
        pool's supplies and binding flags as 0: rare, but a false "all
-       capacity gone" sample. Fix: write the new values first, then zero only
-       the series this snapshot did not write.
+       capacity gone" sample. Closed with N5 (2026-12-16): =export_snapshot=
+       no longer resets; it writes the current pools, then removes the series
+       of pools that are gone. A scrape mid-export can mix old and new values
+       for an instant, but never reads a false 0.
      - N4: the quota counter goes flat after retention pruning. The counter
        is =raise_to= the stored total over all time; when retention prunes
        old =quota_expired= rows the stored total drops, and the counter stays
@@ -376,6 +392,20 @@
        of every kind, every hour (=waste(.., "", "~")=), filtered in Rust.
        Filtering by kind, or keeping a running delta from =maintain='s newly
        recorded events, would fix both.
+     - N5 (batch 4 landing review, 2026-12-16): a pool that leaves the
+       snapshot keeps exporting 0 instead of disappearing. =Family::reset()=
+       zeroes a gauge family's series but never drops them, so a pool that
+       was removed reads as a pool with no capacity for the rest of the
+       process. That is the 2026-12-13 choice in Balance-Model.md
+       ("Interfaces", metrics), which sets a vanished pool to 0. Dropping its
+       series instead (=Family::remove=, as an unknown supply already does)
+       would change that choice, so it needs agent-upgrades' decision first.
+       The same review re-found N3.
+       Decided (agent-upgrades, 2026-12-16): drop the series. Balance-Model.md
+       records the reversal. Test-first: a pool that appears in one snapshot
+       and is absent from the next has no balance series in the next scrape.
+       The falsifying mutation sets the vanished pool's series to 0
+       instead of removing them, and must fail the test.
    - Open follow-up (FBAL-M4-CLI-EDGES, 2026-12-16, agent-upgrades): three
      edges the batch 4 verifier's re-check found (N9 to N11 of
      =fixes/fbal-feed/evidence/verify-m4d-report.md=, "Re-check, 2026-12-16").
@@ -401,6 +431,16 @@
        =FleetBalanceArgs::target()= (=AH_API_BASE_URL= wins, as in
        =resolve_target_endpoint=) would go unnoticed. One more assertion in
        =test_the_direct_api_base_url_names_the_server= covers it.
+   - Open follow-up (FBAL-M4-LINT-TOOL, 2026-12-16, agent-upgrades): two
+     nits from the landing review of =scripts/lint-spec-paths.sh=
+     (=just lint-spec-paths=).
+     - =just md-links= excludes =specs/Public/= (=--exclude-path=); this
+       script does not, so a caller passing =specs/= gets link failures
+       =md-links= never reports. Mirror the exclusion, or document the
+       difference.
+     - Paths are resolved from the repository root, because =just= runs
+       recipes in the Justfile's directory. Say so in the usage line, or
+       resolve the caller's paths against the directory it ran from.
    - Open follow-up (FBAL-M4-FAULTS, 2026-12-14, agent-upgrades): the hub's
      =quota_expired= scan has no account-health records, so it cannot apply
      Loss-Metrics.md LOSS-INV5: a window that ends while the account is
@@ -434,11 +474,6 @@
       status: passing
       note: crates/ah-fleet-balance/tests/remedies.rs; evidence/m4b-fix-green-1.log (2026-12-11).
 
-    - test_name: test_concurrent_rental_admissions_never_pass_the_caps
-      description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
-      status: pending
-      note: Moved with admission reserves to the rental plan, which is not written yet (agent-upgrades, 2026-12-09).
-
     - test_name: test_window_rollover_records_a_quota_expired_event
       description: A rollover with known unused quota records one event of the expected size.
       status: passing
@@ -447,7 +482,18 @@
     - test_name: e2e_ah_fleet_balance_prints_the_snapshot
       description: The CLI output shows the same binding resource as the REST snapshot.
       status: passing
-      note: crates/ah-cli/tests/daemon_rest.rs; RED evidence/m4c-m4d-redb.log (2026-12-15), GREEN evidence/m4c-m4d-green1b.log (2026-12-16). Mutation: 28 mutants, all RED (m4c-m4d-red*-*.log).
+      note: crates/ah-cli/tests/daemon_rest.rs; RED evidence/m4c-m4d-redb.log (2026-12-15), GREEN evidence/m4c-m4d-green1b.log (2026-12-16). Mutation: 28 mutants in batch 4, all RED (m4c-m4d-red*-*.log); N5 added a 29th (m4c-m4d-red3-*.log).
+
+*** Deferred work
+    This entry is not part of FBAL-M4's verification. Moved to the rental plan
+    (agent-upgrades 2026-12-09), which is not written yet; carry this entry
+    into it when it is (agent-upgrades 2026-12-16). Remedies.md's admission
+    reserves bullet names the test, so whoever writes the rental plan finds it.
+
+    - test_name: test_concurrent_rental_admissions_never_pass_the_caps
+      description: Two admissions under one policy with one free unit and room for one month's cost; exactly one provisions, and a failed provisioning releases its reservation.
+      status: pending
+      note: Moved with admission reserves to the rental plan, which is not written yet (agent-upgrades, 2026-12-09).
 
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Remedies.md=, =specs/CLI/fleet.md=, =specs/Fleet-Observability.md= section 5.
@@ -463,23 +509,103 @@
    Added 2026-11-19. Fleet-Popup.md lets an action that needs no money and no
    decision run from the popup. The daemon needs an endpoint for it.
 
+   Decided by agent-upgrades 2026-12-17 (design choices the operator may
+   overrule; each is a dated choice in the spec it changes):
+   - =POST /api/v1/fleet/remedies/{id}/accept= (={"option": N}=) is served
+     for every option that =runs_inline= (no money and no decision), at the
+     action's resolved autonomy (widened the same day): at =execute= the
+     runner carries the action out; at =prepare= it prepares the action and
+     the record goes to =waiting_on_person= (for =operator.away_work=, it
+     opens the Manager conversation with the prepared request: Away-Hours.md
+     § The remedy and § The action, Fleet-Summary.md § Remedies). An inline
+     remedy at =recommend= has nothing to run, and an option that does not
+     run inline needs confirmation: both are =409=
+     (=.../errors/fleet-remedies/needs-confirmation=) with the remedy's
+     =href= in the body (=null= until the remedy page is specified)
+     (=specs/REST-Service/API.md=, Fleet remedies).
+   - The accept path calls an *action runner* after =accepted → in_progress=;
+     the runner's answer moves the record to =done=, =failed= or
+     =waiting_on_person=, or leaves it =in_progress= while the action is in
+     flight (Remedies.md § Lifecycle, running an accepted action). On server
+     start, an =in_progress= record whose runner is gone moves to =failed=
+     with =interrupted= in its evidence. In this milestone the only runner is
+     a test runner, test-only and never in a release build.
+   - Client-only navigation (opening the inbox from the popup) is not a
+     remedy accept; the server runs nothing for it (Remedies.md § REST).
+   - =fleet.balance.remedies.<action>.autonomy= is a =[fleet-balance]= key
+     (Configuration.md, =[fleet-balance]= Section). A level above the
+     action's highest is an error reported at load and by =ah health=,
+     naming the key; the action runs at its default level and the rest of
+     the configuration loads, as for the burn priors. An action name that
+     matches no action is an unknown key and fails the configuration load,
+     as the section's other unknown keys do.
+   - A caller accepts when they may see the organization's fleet (the
+     balance's visibility rule) and hold the action's own grants, such as
+     =task.create=; one who sees the fleet but lacks a grant gets =403=. The
+     fleet manager's principal accepts =execute=-level inline remedies within
+     its grants (Remedies.md § Delivery).
+   - Open follow-up (FBAL-M5-PRICED-ACCEPT, 2026-12-17, agent-upgrades):
+     accepting an option that does not run inline, such as a priced one
+     (=spend.approve=, Remedies.md § Spend authority), is not served here;
+     it stays =409= =needs-confirmation= until a later milestone serves it.
+     No milestone of this plan owns it yet.
+   - Open follow-up (FBAL-M5-KIND-CONFIG, 2026-12-17, agent-upgrades): each
+     milestone that implements a remedy kind registers its action's
+     =fleet.balance.remedies.<action>.autonomy= key in the configuration
+     schema. Until then an action table fails the load as an unknown key, and
+     FBAL-M5's load-refusal test uses a test-only kind.
+
 *** Deliverables
-    - [ ] Tests first: an action endpoint under the remedies resource that runs only actions at =execute= autonomy that are free and need no decision, and refuses every other action with the documented error.
-    - [ ] The remedy record's lifecycle follows (offered to accepted to running).
+    - [ ] Tests first: =POST /api/v1/fleet/remedies/{id}/accept= runs an offered remedy whose option =runs_inline= at its resolved autonomy (=execute= carries it out, =prepare= prepares it and parks it =waiting_on_person=), and refuses an inline remedy at =recommend= and every option that does not run inline with =409= =.../errors/fleet-remedies/needs-confirmation= carrying the remedy's =href= (API.md, Fleet remedies).
+    - [ ] The remedy record's lifecycle follows (offered → accepted → in_progress), stored before the action runner is called; the runner's answer moves it to =done=, =failed= or =waiting_on_person=, or leaves it =in_progress= in flight; on server start an =in_progress= record whose runner is gone moves to =failed= with =interrupted= in its evidence (Remedies.md § Lifecycle).
+    - [ ] The action-runner seam, with a test runner as its only implementation: under =cfg(test)= or in a test-only crate, never reachable in a release build, and a check that fails if it is.
+    - [ ] Accepting needs the balance's visibility and the action's own grants (=403= =.../errors/fleet-remedies/forbidden= naming the grant otherwise); the fleet manager's principal accepts =execute=-level inline remedies within its grants.
     - [ ] The endpoint is added to the REST API spec index.
-    - [ ] Each action's level is its configured =fleet.balance.remedies.<action>.autonomy=, else its default level, else its highest; a configured level above the action's highest is refused at load (Remedies.md § Autonomy).
+    - [ ] =fleet.balance.remedies.<action>.autonomy= in the configuration schema (=FleetBalanceConfig=, =specs/config.schema.expected.json= regenerated) and wired to =resolve_autonomy= (=crates/ah-fleet-balance/src/remedies/kind.rs=): each action's level is its configured level, else its default level, else its highest; a configured level above the action's highest is an error reported at load and by =ah health=, naming the key, and the action runs at its default level while the rest of the configuration loads; an unknown action fails the load as an unknown key (Remedies.md § Autonomy).
 
 *** Verification
     - test_name: test_popup_action_endpoint_refuses_costing_and_deciding_actions
-      description: A costing action and an action needing a decision are refused; a free automatic one starts and moves the remedy to accepted.
+      description: A priced option, an option that does not run inline, and an inline remedy at =recommend= are refused with =409= =needs-confirmation= and the remedy's =href= (=null=), and stay =offered=; a free inline =execute= one is accepted and moves to =in_progress=.
       status: pending
+
+    - test_name: e2e_an_inline_remedy_accepted_through_rest_runs_through_the_action_runner
+      description: Exit criterion. An offered inline =execute= remedy accepted through REST goes =offered → accepted → in_progress=, the test runner is called once with it, and its answer ends the record =done=, with the =remedy= events of each change on the fleet event stream. Same for a runner that fails (=failed=), one still in flight (stays =in_progress=, evidence recorded) and one that needs a person (=waiting_on_person=). A second accept is =409= =conflict=.
+      status: pending
+
+    - test_name: test_the_test_action_runner_is_not_in_a_release_build
+      description: The check fails when the test runner is reachable from a release build: it is compiled only under =cfg(test)= or in a crate that is only a dev-dependency, and a release build of the daemon contains none of it.
+      status: pending
+
+    - test_name: test_a_configured_autonomy_above_the_actions_highest_is_refused_at_load
+      description: RED first, with a test-only kind registered only in the test (FBAL-M5-KIND-CONFIG). A configuration setting =execute= for an action whose highest is =prepare= is reported as an error at load and by =ah health=, naming =fleet-balance.remedies.<category>.<name>.autonomy=; the action runs at its default level and the rest of the configuration loads. A configured action name that matches no action fails the load as an unknown key. Control: =prepare= for it loads; an unset action runs at its default, and one with no default at its highest.
+      status: pending
+
+    - test_name: test_accepting_an_inline_remedy_needs_the_fleet_and_the_actions_grant
+      description: Refusal matrix. A principal that may not see the fleet gets the balance's =403=; a principal that sees the fleet but lacks the action's grant is refused with =403= =.../errors/fleet-remedies/forbidden=; another organization's remedy is =404=; an unknown option is =400=; an inline remedy at =recommend= and an option that does not run inline are =409= =needs-confirmation=. A person with both is accepted at =execute= and at =prepare=, and the fleet manager's principal with the action's grants is accepted at =execute= (=accepted_by= names it) and without them refused.
+      status: pending
+
+    - test_name: test_a_prepare_level_inline_accept_ends_waiting_on_person
+      description: An offered inline remedy whose action resolves to =prepare= is accepted through REST; the test runner prepares it, and the record goes =offered → accepted → in_progress → waiting_on_person= with the request's id in its evidence. It is not =done=.
+      status: pending
+
+    - test_name: test_an_interrupted_in_progress_remedy_fails_on_server_start
+      description: A record left =in_progress= when the server stops, with no runner after the restart, is =failed= with =interrupted= in its evidence once the server has started. Control: a =waiting_on_person= record is left as it was.
+      status: pending
+
+*** Deferred work
+    This entry is not part of FBAL-M5's verification: no real =RemedyKind=
+    exists yet. TODO: move it under the milestone that owns starting the
+    planning session of Backlog-Remedies.md and Issue-Hunting-Campaigns.md;
+    no milestone in =milestones/= owns that yet (2026-12-17).
 
     - test_name: test_an_autonomy_above_the_actions_highest_is_refused
       description: =backlog.hunt= configured =execute= loads and runs at =execute=, unconfigured it runs at its default =prepare=; an action whose highest is =prepare= configured =execute= is refused with the key named.
       status: pending
+      note: no real RemedyKind exists yet.
 
 *** Modules to Study & Entry Points
-    - =specs/Fleet-Balance/Remedies.md= (Autonomy, Prices).
+    - =specs/Fleet-Balance/Remedies.md= (Lifecycle, Autonomy, Spend authority, Delivery, REST), =specs/REST-Service/API.md= (Fleet remedies), =specs/Configuration.md= (=[fleet-balance]= Section).
+    - =crates/ah-fleet-balance/src/remedies/kind.rs= (=resolve_autonomy=, =runs_inline=), =crates/ah-config-types/src/fleet_balance.rs=.
 
 ** FBAL-M6: The model follows the amended supply rules
    :PROPERTIES:

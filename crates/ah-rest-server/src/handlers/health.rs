@@ -264,48 +264,23 @@ fn git_dirty() -> bool {
     GIT_DIRTY_STR == "true"
 }
 
-/// Check if this is a release build (built from a version tag).
+/// Whether this is a release build: a `release`-channel build
+/// ([Versioning-Strategy.md § Build Identification](../../../../specs/Versioning-Strategy.md#build-identification)),
+/// tagged or not. Git metadata does not decide it.
 fn is_release_build() -> bool {
-    if git_dirty() {
-        return false;
-    }
-
-    if GIT_DESCRIBE.is_empty() {
-        return false;
-    }
-
-    // Release if describe is just `vX.Y.Z` without additional commits
-    // Non-release would be like `v0.1.0-5-ga1b2c3d` (5 commits after tag)
-    !GIT_DESCRIBE.contains("-g")
+    ah_domain_types::BUILD_CHANNEL == ah_domain_types::BuildChannel::Release
 }
 
-/// Generate the version string for display.
-///
-/// Format:
-/// - Release: `0.1.0`
-/// - Dev: `0.1.0-dev+a1b2c3d.main`
-/// - Dirty: `0.1.0-dev+a1b2c3d.dirty`
+/// The version string for display ([`ah_domain_types::display_version`]),
+/// the same one `ah --version` reports.
 fn version_string() -> String {
-    if is_release_build() {
-        return PKG_VERSION.to_string();
-    }
-
-    let mut version = format!("{}-dev", PKG_VERSION);
-
-    if !GIT_SHA.is_empty() {
-        version.push('+');
-        version.push_str(GIT_SHA);
-
-        if git_dirty() {
-            version.push_str(".dirty");
-        } else if !GIT_BRANCH.is_empty() {
-            version.push('.');
-            // Sanitize branch name (replace / with -)
-            version.push_str(&GIT_BRANCH.replace('/', "-"));
-        }
-    }
-
-    version
+    ah_domain_types::display_version(
+        ah_domain_types::BUILD_CHANNEL,
+        PKG_VERSION,
+        GIT_SHA,
+        GIT_BRANCH,
+        git_dirty(),
+    )
 }
 
 /// Version endpoint
@@ -347,6 +322,28 @@ pub async fn version() -> ServerResult<Json<VersionResponse>> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn the_version_endpoint_follows_this_binarys_channel() {
+        // A release-channel build reports the plain version and is_release; a
+        // dev build `-dev` with its metadata. Run in both channels.
+        let response = super::version().await.expect("version endpoint").0;
+        let pkg = env!("CARGO_PKG_VERSION");
+        match ah_domain_types::BUILD_CHANNEL {
+            ah_domain_types::BuildChannel::Release => {
+                assert!(response.build_info.is_release);
+                assert_eq!(response.version, pkg);
+            }
+            ah_domain_types::BuildChannel::Dev => {
+                assert!(!response.build_info.is_release);
+                assert!(
+                    response.version.starts_with(&format!("{pkg}-dev")),
+                    "{}",
+                    response.version
+                );
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

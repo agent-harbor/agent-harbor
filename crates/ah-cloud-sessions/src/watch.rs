@@ -13,7 +13,9 @@
 //! `cloud.<state>` and `cloud.silent` events of one session; batch
 //! completion ([`batch_completion`]), the limit follow-up's reset time
 //! ([`limit_reset_ms`], [`follow_up_due`]) and which events reach
-//! fleet-attention ([`routes_to_attention`]) are here too. Nothing in this
+//! fleet-attention ([`routes_to_attention`]) are here too. The module is
+//! service-neutral and lives in `ah-cloud-sessions` (CENV-M4);
+//! `ah_claude_cloud::watch` re-exports it. Nothing in this
 //! module does I/O or reads a clock: the caller passes `now_ms`.
 
 use serde::{Deserialize, Serialize};
@@ -394,7 +396,7 @@ pub fn batch_complete_dedupe_key(batch_id: &str, members: usize) -> String {
 
 /// Epoch milliseconds of a `resetsAt` value (a number or a digit string; a
 /// value below 10^11 is seconds).
-pub(crate) fn epoch_ms(value: &Value) -> Option<i64> {
+pub fn epoch_ms(value: &Value) -> Option<i64> {
     let n = match value {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
         Value::String(s) => s.trim().parse::<i64>().ok()?,

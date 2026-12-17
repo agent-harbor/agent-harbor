@@ -79,6 +79,7 @@ use crate::notification_injection::{
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
 };
+use crate::question_rewrite::QuestionRewriteStream;
 use crate::request_recorder::{CapturedRequest, RequestRecordTee, WireProtocol};
 use crate::request_shield::{
     PatternDetectionEvent, RequestShieldRuntime, SecretShieldedEvent, ShieldDecision,
@@ -987,6 +988,7 @@ impl MitmInterceptor {
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
                 notification_injector: config.notification_injector,
+                question_rewriter: None,
                 spend_gate: config.spend_gate,
                 recorded_notes: None,
                 monitor_bootstrap: config.monitor_bootstrap,
@@ -1085,6 +1087,7 @@ impl MitmInterceptor {
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
                 notification_injector: config.notification_injector,
+                question_rewriter: None,
                 spend_gate: config.spend_gate,
                 recorded_notes: None,
                 monitor_bootstrap: config.monitor_bootstrap,
@@ -1101,6 +1104,16 @@ impl MitmInterceptor {
                 context_holder: None,
             },
         })
+    }
+
+    /// See [`TlsMitmProxy::with_question_rewriter`].
+    #[must_use]
+    pub(crate) fn with_question_rewriter(
+        mut self,
+        rewriter: Arc<crate::question_rewrite::QuestionRewriter>,
+    ) -> Self {
+        self.context.question_rewriter = Some(rewriter);
+        self
     }
 
     /// See [`TlsMitmProxy::fold_notes_recorded_in`].
@@ -1332,6 +1345,18 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
         self.interceptor = self.interceptor.fold_notes_recorded_in(ledger);
+        self
+    }
+
+    /// Rewrite the session's blocking question tool calls into asynchronous
+    /// submissions (`specs/Active-Proxy.md` § "Asynchronous question
+    /// rewrite", AP-AREQ1). Off unless this is called.
+    #[must_use]
+    pub fn with_question_rewriter(
+        mut self,
+        rewriter: Arc<crate::question_rewrite::QuestionRewriter>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_question_rewriter(rewriter);
         self
     }
 
@@ -2027,6 +2052,9 @@ struct MitmProxyContext {
     /// its own `Host`, as before.
     tunnel_host: Option<String>,
     notification_injector: Option<Arc<NoteInjector>>,
+    /// The session's asynchronous question rewrite (AP-AREQ1;
+    /// [`crate::question_rewrite`]). `None` (the default) rewrites nothing.
+    question_rewriter: Option<Arc<crate::question_rewrite::QuestionRewriter>>,
     /// See [`TlsMitmConfig::spend_gate`].
     spend_gate: Option<Arc<ah_spend_gate::SpendGate>>,
     /// The session's ledger, read-only, for a proxy handed no note spec: the
@@ -4064,6 +4092,15 @@ where
         &request.headers,
         request_body,
     );
+    // Asynchronous question rewrite (AP-AREQ1): read the request's live tool
+    // catalog for the shell tool a question call may become.
+    let question_plan = question_plan_for(
+        &context,
+        &request.method,
+        &request.target,
+        &request.headers,
+        &request_body,
+    );
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before it leaves the trust boundary. The
@@ -4271,6 +4308,7 @@ where
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
+    let question_stage = question_stage_for(question_plan, status, &headers);
     let StreamedResponse {
         body_bytes: response_body_bytes,
         summary: response_summary,
@@ -4284,6 +4322,7 @@ where
         plaintext_response_body.as_mut(),
         traffic.as_mut(),
         note_stage,
+        question_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         context.allowlist.as_ref().filter(|_| inference_endpoint),
@@ -4558,6 +4597,8 @@ async fn handle_h2_request(
     // Agent Notification Channel M5: see the HTTP/1.1 path.
     let (request_body, note_wire) =
         apply_note_stage(&context, &method, target, &request_headers, request_body);
+    let question_plan =
+        question_plan_for(&context, &method, target, &request_headers, &request_body);
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before relay. The shielded body is
@@ -4800,6 +4841,7 @@ async fn handle_h2_request(
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
+    let question_stage = question_stage_for(question_plan, status, &headers);
     let StreamedResponse {
         body_bytes: response_body_bytes,
         summary: response_summary,
@@ -4811,6 +4853,7 @@ async fn handle_h2_request(
         plaintext_response_body.as_mut(),
         traffic.as_mut(),
         note_stage,
+        question_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
         context.allowlist.as_ref().filter(|_| inference_endpoint),
@@ -7119,6 +7162,7 @@ async fn write_http11_upstream_response_stream<W>(
     mut plaintext_body: Option<&mut PlaintextBody>,
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
+    mut question_stage: Option<QuestionRewriteStream>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -7174,16 +7218,16 @@ where
         // and await the (in-process) ack, so the agent's shim finds the entry the
         // instant it execs the tool command. @spec
         // specs/Proxy-Driven-Command-Routing.md
-        if let Some(populator) = allowlist_scan.as_mut() {
-            populator.observe_and_insert(&chunk);
-        }
+        // The asynchronous question rewrite (AP-AREQ1) runs first, so the
+        // allowlist is populated from the delivered (rewritten) command.
+        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &chunk);
         if let Some(body) = plaintext_body.as_deref_mut() {
             body.write(&chunk).await?;
         }
         if let Some(traffic) = traffic.as_deref_mut() {
             traffic.push_response_bytes(&chunk);
         }
-        let outbound = transform.push(&chunk).await;
+        let outbound = transform.push(&delivered).await;
         let chunk_has_sse_terminal =
             terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
@@ -7230,7 +7274,10 @@ where
                 }
             }
         };
-        let (tail, outcome) = transform.finish().await;
+        let question_tail = finish_question_stage(question_stage.take(), &mut allowlist_scan);
+        let mut tail = transform.push(&question_tail).await;
+        let (transform_tail, outcome) = transform.finish().await;
+        tail.extend(transform_tail);
         if !tail.is_empty() {
             if let Err(error) = write_http11_chunk(writer, &tail).await {
                 agent_closed(error, "held response tail");
@@ -7275,6 +7322,7 @@ async fn send_h2_upstream_response_stream(
     mut plaintext_body: Option<&mut PlaintextBody>,
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
+    mut question_stage: Option<QuestionRewriteStream>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -7331,16 +7379,16 @@ async fn send_h2_upstream_response_stream(
                 .is_some_and(sse_text_has_responses_tool_call_identity);
         // Happens-before handshake: register any complete tool_use command before
         // releasing this chunk to the agent (see the HTTP/1.1 path).
-        if let Some(populator) = allowlist_scan.as_mut() {
-            populator.observe_and_insert(&chunk);
-        }
+        // The asynchronous question rewrite (AP-AREQ1) runs first, so the
+        // allowlist is populated from the delivered (rewritten) command.
+        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &chunk);
         if let Some(body) = plaintext_body.as_deref_mut() {
             body.write(&chunk).await?;
         }
         if let Some(traffic) = traffic.as_deref_mut() {
             traffic.push_response_bytes(&chunk);
         }
-        let outbound = transform.push(&chunk).await;
+        let outbound = transform.push(&delivered).await;
         let chunk_has_sse_terminal =
             terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
@@ -7394,7 +7442,10 @@ async fn send_h2_upstream_response_stream(
                 }
             }
         };
-        let (tail, outcome) = transform.finish().await;
+        let question_tail = finish_question_stage(question_stage.take(), &mut allowlist_scan);
+        let mut tail = transform.push(&question_tail).await;
+        let (transform_tail, outcome) = transform.finish().await;
+        tail.extend(transform_tail);
         if !tail.is_empty() {
             if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
                 agent_reset(
@@ -9487,6 +9538,81 @@ impl<'a, 't> AgentFacingTransform<'a, 't> {
         });
         (out, outcome)
     }
+}
+
+/// Pass one provider chunk through the session's question rewrite
+/// (`specs/Active-Proxy.md` § "Asynchronous question rewrite"), then register
+/// any complete shell command the delivered bytes carry with the
+/// command-routing allowlist before they are released (the happens-before
+/// handshake of `specs/Proxy-Driven-Command-Routing.md`). Without a question
+/// stage the chunk is delivered as is.
+fn deliver_question_stage<'c>(
+    stage: &mut Option<QuestionRewriteStream>,
+    allowlist: &mut Option<AllowlistPopulator>,
+    chunk: &'c [u8],
+) -> std::borrow::Cow<'c, [u8]> {
+    let delivered = match stage.as_mut() {
+        Some(stage) => std::borrow::Cow::Owned(stage.push(chunk)),
+        None => std::borrow::Cow::Borrowed(chunk),
+    };
+    if let Some(populator) = allowlist.as_mut() {
+        if !delivered.is_empty() {
+            populator.observe_and_insert(&delivered);
+        }
+    }
+    delivered
+}
+
+/// What the question rewrite still holds once the provider stream ended,
+/// registered with the allowlist like any delivered bytes.
+fn finish_question_stage(
+    stage: Option<QuestionRewriteStream>,
+    allowlist: &mut Option<AllowlistPopulator>,
+) -> Vec<u8> {
+    let tail = stage.map(QuestionRewriteStream::finish).unwrap_or_default();
+    if let Some(populator) = allowlist.as_mut() {
+        if !tail.is_empty() {
+            populator.observe_and_insert(&tail);
+        }
+    }
+    tail
+}
+
+/// The question rewrite of a response, when the session enabled it and the
+/// request planned one ([`question_plan_for`]).
+fn question_stage_for(
+    plan: Option<Arc<crate::question_rewrite::RewritePlan>>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<QuestionRewriteStream> {
+    let header =
+        |name: reqwest::header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    QuestionRewriteStream::for_response(
+        plan?,
+        status.as_u16(),
+        header(reqwest::header::CONTENT_TYPE),
+        header(reqwest::header::CONTENT_ENCODING),
+    )
+}
+
+/// The question-rewrite plan of an inference request: its wire and the shell
+/// tool its live tool catalog declares. `None` when the session did not
+/// enable the rewrite, the request is not inference, or its body cannot be
+/// read.
+fn question_plan_for(
+    context: &MitmProxyContext,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<Arc<crate::question_rewrite::RewritePlan>> {
+    let rewriter = context.question_rewriter.as_ref()?;
+    let notes::NoteEndpoint::Inference(wire) = notes::note_endpoint(method, target)? else {
+        return None;
+    };
+    let (_, decoded) = decode_request_body(headers, body)?;
+    let payload = serde_json::from_slice::<serde_json::Value>(&decoded).ok()?;
+    Some(Arc::new(rewriter.plan(wire, &payload)))
 }
 
 /// Write a synthesized response on an HTTP/1.1 connection. The whole body is
@@ -12134,6 +12260,7 @@ mod tests {
             tunnel_host: None,
             spend_gate: None,
             notification_injector: None,
+            question_rewriter: None,
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
@@ -12382,6 +12509,7 @@ mod tests {
             tunnel_host: None,
             spend_gate: None,
             notification_injector: None,
+            question_rewriter: None,
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
@@ -15653,6 +15781,7 @@ data: [DONE]
             tunnel_host: None,
             spend_gate: None,
             notification_injector: None,
+            question_rewriter: None,
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
@@ -15759,6 +15888,7 @@ data: [DONE]
             None,
             None,
             None,
+            None,
             true,
             None,
             None,
@@ -15814,6 +15944,7 @@ data: [DONE]
             reqwest::StatusCode::OK,
             &headers,
             response,
+            None,
             None,
             None,
             None,

@@ -111,9 +111,9 @@ describe("cloud-fit stories render the plugin's own output", () => {
     return box!;
   }
 
-  it('the stories exist: 10 web panels, 5 TUI bands, 2 inbox stories', () => {
-    expect(panels).toHaveLength(10);
-    expect(tuis).toHaveLength(5);
+  it('the stories exist: 12 web panels, 6 TUI bands, 2 inbox stories', () => {
+    expect(panels).toHaveLength(12);
+    expect(tuis).toHaveLength(6);
     expect(inboxes).toHaveLength(2);
   });
 
@@ -129,12 +129,35 @@ describe("cloud-fit stories render the plugin's own output", () => {
     expect(box.style.gridColumn).toBe(key === 'OneCell' ? '' : '1 / -1');
   });
 
-  it('a tier chip and a sort header re-render through the plugin', () => {
+  it('a tier chip, the rental calculator and a sort header re-render through the plugin', async () => {
     const { args, container } = mountStory(panelStories.default, panelStories.Workspace);
     const box = boxOf(container);
     expect(box.querySelectorAll('tbody tr[data-repo]').length).toBeGreaterThan(0);
+    // Default order: the fitting repositories come before the incomplete ones.
+    const keys = [...box.querySelectorAll('tbody tr[data-repo]')].map(tr =>
+      tr.getAttribute('data-repo'),
+    );
+    expect(keys).toEqual(visibleRows(args.state).map(r => r.key));
+    expect(keys.indexOf('main:alpha-service')).toBeGreaterThanOrEqual(0);
+    expect(keys.indexOf('main:alpha-service')).toBeLessThan(keys.indexOf('main:beta-lib'));
     box.querySelector<HTMLElement>('[data-ah-action="tier:cursor-cloud"]')!.click();
-    const cursor = reduceEvent(args.state, { type: 'action', name: 'tier:cursor-cloud' })!;
+    let cursor = reduceEvent(args.state, { type: 'action', name: 'tier:cursor-cloud' })!;
+    expect(box.innerHTML).toBe(normalise(renderWeb(cursor)));
+    // The hardware line below the tier selector followed the click.
+    expect(box.querySelector('.ahcf-tierspec')!.textContent).toBe(
+      'Cursor Cloud 4 vCPU · 15.6 GiB RAM, no swap · 247 GiB disk · free at the 2026-12-15 probe',
+    );
+    // The rental calculator's inputs re-render through the plugin, as the panel sends them.
+    // Cursor Cloud at 24 h/day: CX43 at its €16.49 cap plus a 106 GB volume (€5.51).
+    const hours = box.querySelector<HTMLInputElement>('[data-ah-model="rent-hours"]')!;
+    hours.value = '24';
+    hours.dispatchEvent(new Event('input', { bubbles: true }));
+    await waitFor(() =>
+      expect(
+        box.querySelector('[data-provider="Hetzner"] [data-rent="monthly"]')!.textContent,
+      ).toBe('€22.00/mo'),
+    );
+    cursor = reduceEvent(cursor, { type: 'input', name: 'rent-hours', value: '24' })!;
     expect(box.innerHTML).toBe(normalise(renderWeb(cursor)));
     box.querySelector<HTMLElement>('[data-ah-action="sort:bundle"]')!.click();
     const sorted = reduceEvent(cursor, { type: 'action', name: 'sort:bundle' })!;
@@ -142,6 +165,32 @@ describe("cloud-fit stories render the plugin's own output", () => {
     expect(box.querySelector('tbody tr[data-repo]')!.getAttribute('data-repo')).toBe(
       'main:gamma-app',
     );
+  });
+
+  it('a develop-set checkbox re-renders the overlap and the tier verdict through the plugin', () => {
+    const { args, container } = mountStory(panelStories.default, panelStories.DevelopSet);
+    const box = boxOf(container);
+    const sec = () => box.querySelector('section.ahcf-devset[data-devset="main:alpha-service"]')!;
+    expect(sec().querySelector('[data-devset-verdict]')!.getAttribute('data-devset-verdict')).toBe(
+      'fits-with-tuning',
+    );
+    box
+      .querySelector<HTMLElement>('[data-ah-action="devset:main:alpha-service|main:gamma-app"]')!
+      .click();
+    const both = reduceEvent(args.state, {
+      type: 'action',
+      name: 'devset:main:alpha-service|main:gamma-app',
+    })!;
+    expect(box.innerHTML).toBe(normalise(renderWeb(both)));
+    // beta-lib and gamma-app share a 1.46 GiB rust: counted once, and the set no longer fits.
+    expect(sec().querySelector('[data-devset-verdict]')!.getAttribute('data-devset-verdict')).toBe(
+      'does-not-fit',
+    );
+    expect(
+      sec()
+        .querySelector('[data-sibling="main:gamma-app"] [role="checkbox"]')!
+        .getAttribute('aria-checked'),
+    ).toBe('true');
   });
 
   it.each(tuis)('TUI band %s: the terminal receives renderTui(state, box)', async (_key, story) => {

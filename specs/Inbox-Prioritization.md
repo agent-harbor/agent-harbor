@@ -586,7 +586,7 @@ The selector runs on the server, which serves the ordered inbox with each item's
 priority, boost reasons, deadline and explanation (`GET /api/v1/inbox`). The WebUI
 and the TUI render that order rather than computing their own.
 
-A stopped session can be **boosted** for one of two reasons:
+An item can be **boosted** for one of three reasons:
 
 - **Cache warm** — its state is `warm` and its stake is at least `boost-threshold`
   (default 25,000 token equivalents, or 10 seconds of prefill for local inference).
@@ -594,18 +594,31 @@ A stopped session can be **boosted** for one of two reasons:
 - **Recent** — it stopped less than `recency-window` ago (default 10 minutes). The
   boost lasts until the stop time plus the window. This applies on every surface,
   including `neutral` and `unknown` ones.
+- **Agent asked** — the agent that raised the item asked for it when it created the
+  request (`priorityBoost`, with an optional `boostReason`;
+  [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  It belongs to that one request, not to its session, holds while the request is
+  pending whatever the agent's state, and has no deadline. Whoever triages the
+  request before the user (a manager agent) may clear it; only the user can raise a
+  session to `urgent`.
+
+The cache and recency reasons apply to a stopped session's item. The three reasons
+are one discrete step together, never more: an item with several reasons is raised
+one level.
 
 Each boost has an end time, called its **deadline** below; a session with both
 reasons uses the later one. The selector orders the inbox as follows:
 
 1. **Effective priority.** It starts as the session's priority level. A boost raises
    it one level, from `low` to `normal` or from `normal` to `high`, for an item whose
-   agent is stopped (see [Inbox Items](#inbox-items)). The boost never reaches
-   `urgent`, which stays the user's own. A `high` session that qualifies keeps its
-   level and is marked boosted.
+   agent is stopped (see [Inbox Items](#inbox-items)) or whose request the agent
+   asked to boost. The boost never reaches `urgent`, which stays the user's own. A
+   `high` session that qualifies keeps its level and is marked boosted; an `urgent`
+   one is not marked.
 2. Higher effective priority first.
 3. Within one level, boosted items first, earliest deadline first, so the cache or
-   the memory closest to fading is used first.
+   the memory closest to fading is used first. An item boosted only because its
+   agent asked has no deadline and follows the timed ones.
 4. Then items whose agent is stopped before async feedback requests (the current
    rule).
 5. Then the larger stake first.
@@ -633,6 +646,7 @@ Every item shows why it is where it is, in one line, for example:
 - "High priority · cache warm, 3:12 left"
 - "Normal priority, raised · stopped 2 minutes ago"
 - "Normal priority · cache cold"
+- "Normal priority, raised · agent asked: unblocks three lanes"
 - "Low priority · request-billed plan, timing does not matter"
 
 The countdown is shown for `exact` and `estimated` confidence. A `learned` estimate
@@ -640,10 +654,13 @@ is shown as "likely warm" without seconds.
 
 The line is the level (", raised" when a boost lifted it), then what places the
 item, joined by " · ": the cache's state (nothing for an `unknown` surface or a
-working agent), and "stopped … ago" while the recency boost holds. An item with
+working agent), "stopped … ago" while the recency boost holds, and "agent asked"
+(with ": " and the request's `boostReason`, at most 160 characters, when it gave
+one) while the agent's boost holds. An item with
 neither says how long it has waited ("waiting 2 hours"), and an async feedback
 request says "agent still working". No line contains a currency, a price, a cost,
-a token count or the stake.
+a token count or the stake in the selector's own words; a `boostReason` is the
+agent's words, shown as given.
 
 ### Notifications
 
@@ -1325,7 +1342,9 @@ test and its harness.
 - **Claude Code status line.** Launch-settings unit tests, and a real Claude Code
   in the native TUI harness behind the proxy, asserting that `expires_at` reaches
   the estimate and outranks the capture.
-- **Selector.** Unit tests of the ordering rules; a REST test of
+- **Selector.** Unit tests of the ordering rules, including the agent-asked boost
+  (one level, never `urgent`, after timed boosts, not stacked with the others, its
+  reason in the line); a REST test of
   `GET /api/v1/inbox`; WebUI view-model tests with a test clock, a scenario test,
   and a Playwright test against the mock server asserting the order, the
   explanation lines, the countdown, that no money is shown, and that the visible

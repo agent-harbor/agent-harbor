@@ -132,6 +132,7 @@ pub async fn run_with_config(
 ) -> anyhow::Result<()> {
     let ctx = Ctx {
         json: false,
+        service: None,
         env: ah_claude_cloud::CloudEnv::from_process(),
         access: crate::server_access::ServerAccessContext::for_config(config),
     };

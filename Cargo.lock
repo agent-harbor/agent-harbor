@@ -1484,11 +1484,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-canvas-replay"
+version = "0.6.29"
+dependencies = [
+ "ah-credentials",
+ "ah-recorder",
+ "ah-rest-api-contract",
+ "ah-vault-crypto",
+ "anyhow",
+ "byteorder",
+ "chrono",
+ "clap",
+ "flate2",
+ "hex",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "toml 0.8.2",
+ "tracing",
+ "vt100",
+ "zstd",
+]
+
+[[package]]
 name = "ah-claude-cloud"
 version = "0.6.29"
 dependencies = [
+ "ah-cloud-sessions",
  "ah-domain-types",
  "ah-process-output",
+ "async-trait",
  "axum 0.7.9",
  "chrono",
  "dirs 5.0.1",
@@ -1540,8 +1569,10 @@ dependencies = [
  "ah-cache-algebra",
  "ah-claude-cloud",
  "ah-cloud-bootstrap",
+ "ah-cloud-sessions",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
+ "ah-codex-cloud",
  "ah-command-relay",
  "ah-command-trace-proto",
  "ah-command-trace-server",
@@ -1853,6 +1884,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-cloud-sessions"
+version = "0.6.29"
+dependencies = [
+ "ah-domain-types",
+ "ah-process-output",
+ "async-trait",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "chrono",
+ "fs2",
+ "hex",
+ "portable-pty",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.2",
+ "url",
+]
+
+[[package]]
 name = "ah-cloud-vm"
 version = "0.6.29"
 dependencies = [
@@ -1892,6 +1948,29 @@ dependencies = [
 [[package]]
 name = "ah-cmdtrace-allowlist"
 version = "0.6.29"
+
+[[package]]
+name = "ah-codex-cloud"
+version = "0.6.29"
+dependencies = [
+ "ah-cloud-sessions",
+ "ah-process-output",
+ "async-trait",
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "dirs 5.0.1",
+ "prost",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "url",
+]
 
 [[package]]
 name = "ah-command-relay"
@@ -4649,6 +4728,7 @@ dependencies = [
  "fs2",
  "fuser",
  "futures",
+ "gethostname 0.5.0",
  "hex",
  "hmac",
  "http-body 1.0.1",

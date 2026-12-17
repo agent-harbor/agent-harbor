@@ -13,6 +13,8 @@
 import baselineText from '../../../../../js-libs/plugin-host/tests/fixtures/cloud-fit-monitor/baseline-synthetic.json?raw';
 import measurementsText from '../../../../../js-libs/plugin-host/tests/fixtures/cloud-fit-monitor/measurements.jsonl?raw';
 import metricsText from '../../../../../js-libs/plugin-host/tests/fixtures/cloud-fit-monitor/metrics.jsonl?raw';
+import closuresText from '../../../../../js-libs/plugin-host/tests/fixtures/cloud-fit-monitor/closures-synthetic.json?raw';
+import { parseClosures } from '../../../../../js-libs/plugin-host/plugins/cloud-fit-monitor/overlap.mjs';
 import { DEFAULT_TIERS } from '../../../../../js-libs/plugin-host/plugins/cloud-fit-monitor/fit.mjs';
 import { parseSpool } from '../../../../../js-libs/plugin-host/plugins/cloud-fit-monitor/records.mjs';
 import {
@@ -74,6 +76,7 @@ function workspace(nowMs: number, init: Partial<PanelState> = {}): PanelState {
     refreshedAt: new Date(nowMs).toISOString(),
     nextRefreshAt: new Date(nowMs + 5 * 60_000).toISOString(),
     ingest: { files: 3, records: 8, rejected: 9, at: new Date(nowMs).toISOString() },
+    closures: parseClosures(JSON.parse(closuresText), NOW).closures,
     ...init,
   });
 }
@@ -90,6 +93,18 @@ export const SYNTHETIC_INCOMPLETE = act(SYNTHETIC, 'verdict:incomplete');
 export const SYNTHETIC_BY_BUNDLE = act(SYNTHETIC, 'sort:bundle');
 /** One repository expanded: figures with provenance, the regression, the stale reason. */
 export const SYNTHETIC_EXPANDED = act(SYNTHETIC, 'expand:delta-docs');
+/**
+ * The develop set of `alpha-service` on Codex Plus (8 GiB disk): `beta-lib`
+ * checked (it adds 1.87 GiB and takes the repository into the headroom
+ * margin), `gamma-app` unchecked (436 MiB more, since the set already holds
+ * its rust), `delta-docs` small, `omega-new` with no closure recorded.
+ */
+export const SYNTHETIC_DEVSET = act(
+  act(act(SYNTHETIC, 'tier:codex-plus'), 'expand:main:alpha-service'),
+  'devset:main:alpha-service|main:beta-lib',
+);
+/** A repository with no dev shell closure recorded expanded: how to record one. */
+export const SYNTHETIC_DEVSET_MISSING = act(SYNTHETIC, 'expand:zeta-tool');
 /** The same workspace a month later: every measured repository is stale. */
 export const SYNTHETIC_MONTH_LATER = workspace(NOW + 30 * 86_400_000);
 /** Nothing measured yet. */

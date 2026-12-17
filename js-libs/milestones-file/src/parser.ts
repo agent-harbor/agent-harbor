@@ -282,7 +282,18 @@ function parseOrgLinks(text: string): string[] {
 // Domain reading
 // =============================================================================
 
-const MILESTONE_HEADLINE_RE = /^((?:[A-Za-z]+-)?[A-Za-z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*):\s*(.+)$/;
+/**
+ * A milestone heading, `<ID>: <Name>`. The ID grammar is
+ * `ah-lib/specs/Milestones-Files.md` § "Milestone ID Format" with lowercase
+ * letters also allowed: zero or more `PREFIX-` segments (a letter, then
+ * letters and digits), then a core with no `-` — either a letter followed by
+ * letters, digits, `_` and `.` containing a digit (`M0`, `F.13`, `IP-M1`), or,
+ * only after at least one prefix, a digit followed by the same characters
+ * (`DEL-9`, `CXP-EVM-6`, `YH-3a`, `M-S0L-12`). Must stay identical to
+ * `is_milestone_id` in `crates/ah-cli/src/milestone.rs`.
+ */
+const MILESTONE_HEADLINE_RE =
+  /^((?:(?:[A-Za-z][A-Za-z0-9]*-)*[A-Za-z][A-Za-z0-9_.]*\d|(?:[A-Za-z][A-Za-z0-9]*-)+\d)[A-Za-z0-9_.]*):\s*(.+)$/;
 
 function parseMilestoneHeading(headlineText: string): { id: string; name: string } | undefined {
   const match = headlineText.match(MILESTONE_HEADLINE_RE);

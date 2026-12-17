@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :last_updated: 2026-12-15
+  :last_updated: 2026-12-16
   :current_milestone: M3
   :manager: @agy-cloud-mgr
   :landing_branch: agents
-  :next_steps: M1-M3 are implemented, verified and landed on agents (M3: bidirectional gRPC for agy's voice RPCs); M3 closes once the operator approves its LLM-Request-Capture.md step-4 amendment (Spec Changes entry 2: which requests stream, and that a streamed request is never replayed on another account); the remaining operator step is the proxy CA rotation on macbook-2012 and the caSha256 update in dotfiles config/llm-proxy.json (see "Rollout" under M2), then a live agy --remote-agent check.
+  :next_steps: M1-M3 are complete and landed on agents (M3: bidirectional gRPC for agy's voice RPCs); the remaining operator step is the proxy CA rotation on macbook-2012 and the caSha256 update in dotfiles config/llm-proxy.json (see "Rollout" under M2), then a live agy --remote-agent check.
   :executive_summary: Add aicode.googleapis.com to agy's intercepted remote-proxy host set with Google OAuth Bearer injection, admit Antigravity Remote Control RPCs on Cloud Code hosts, and verify HTTP/2 gRPC forwarding end-to-end so agy --remote-agent and agy --remote-control work under held-login remote-proxy mode without direct-agents opt-out (RLP-AREQ9).
   :END:
 
@@ -159,7 +159,7 @@
 
 ** M3: Bidirectional HTTP/2 gRPC request streaming and agy voice RPCs
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -197,7 +197,7 @@
       sections: MITM step 4; Remote proxy service (Path allowlist, aicode.googleapis.com)
       summary: Which requests stream (application/grpc[+fmt][;params], not gRPC-Web) and which are still read whole (inference requests, Amp's body-decided /api/internal, auth hosts the proxy answers); head checks run before the upstream opens; flow-control release, reset propagation, no clean end for a cut request; a streamed request is sent once (a 401/403/429 is passed on, not replayed on another account, its status still observed); traffic capture and plaintext recorder get it without its body; request trailers are not forwarded. The three voice methods move to Allowed.
       commits: f9a3eab3b7
-      approval: pending
+      approval: approved 2026-12-16 by operator (relayed by fleet-campaign)
     - spec: specs/3rd-Party-Agents/AntiGravity-Cloud.md
       sections: Through the Remote LLM Proxy (RLP-AREQ9), item 6
       summary: Voice is served full duplex.

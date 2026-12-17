@@ -44,7 +44,8 @@
             "ramGiB": { "type": "number", "exclusiveMinimum": 0 },
             "swapGiB": { "type": "number", "minimum": 0 },
             "diskGiB": { "type": "number", "exclusiveMinimum": 0 },
-            "note": { "type": "string", "maxLength": 128 }
+            "note": { "type": "string", "maxLength": 128 },
+            "billing": { "type": "string", "maxLength": 512 }
           }
         }
       }

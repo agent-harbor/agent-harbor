@@ -1997,7 +1997,7 @@ fleet:
 - Terminal config format: [Terminal-Config.md](Terminal-Config.md)
 - Existing example scenario: `tests/scenarios/realistic/realistic_development_scenario.yaml` (comprehensive timeline-based scenario with ~30-second execution)
 - REST API behavior: [REST-Service/API.md](REST-Service/API.md)
-- Shared playback crate: [`crates/ah-scenario-format`](../../crates/ah-scenario-format)
+- Shared playback crate: [`crates/ah-scenario-format`](../crates/ah-scenario-format)
 
 ### Reference Implementations
 

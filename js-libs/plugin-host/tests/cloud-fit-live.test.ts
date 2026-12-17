@@ -48,6 +48,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GIB } from '../plugins/cloud-fit-monitor/fit.mjs';
 import { RECORD_SCHEMA } from '../plugins/cloud-fit-monitor/records.mjs';
+import { CLOSURES_SCHEMA } from '../plugins/cloud-fit-monitor/overlap.mjs';
 import { spoolDirFor, writeSpoolFile } from '../plugins/cloud-fit-monitor/spool.mjs';
 import { referencePluginsDir } from './helpers.js';
 
@@ -323,7 +324,9 @@ describe('cloud-fit monitor in the live host', () => {
     // The TUI frame, laid out for 118 x 6, names it too.
     const tuiFrame = host.tui.at(-1)!;
     expect(tuiFrame).toContain('delta-docs');
-    expect(tuiFrame.split('\r\n')).toHaveLength(4);
+    // Title, counts, the selected tier's hardware, and the two repositories.
+    expect(tuiFrame.split('\r\n')).toHaveLength(5);
+    expect(tuiFrame.split('\r\n')[2]).toContain(' vCPU · ');
     // The inbox: a needs-measurement summary and the regression (900 -> 1100 MiB).
     // The newest upsert of an id is what the inbox holds (activation raised it
     // first with both repositories unmeasured).
@@ -359,6 +362,52 @@ describe('cloud-fit monitor in the live host', () => {
           ),
       'the sorted frame',
     );
+
+    // 3b. A develop-set closures document reaches the expanded row, and a
+    // checkbox click is answered with the overlap (CFM-M8).
+    const H = (c: string) => c.repeat(32);
+    await writeSpoolFile(
+      spool,
+      `${JSON.stringify({
+        schema: CLOSURES_SCHEMA,
+        measuredAt: '2026-12-15T09:00:00Z',
+        storePaths: [
+          { path: `/nix/store/${H('6')}-glibc-2.40`, bytes: 100 * 2 ** 20 },
+          { path: `/nix/store/${H('7')}-pandoc-3.1.0`, bytes: 300 * 2 ** 20 },
+        ],
+        repos: [
+          { repo: 'delta-docs', sourceBytes: 2 ** 20, directDeps: ['omega-new'], pathIds: [0] },
+          { repo: 'omega-new', sourceBytes: 2 ** 20, pathIds: [0, 1] },
+        ],
+      })}\n`,
+      'closure',
+    );
+    const event = (name: string) =>
+      host.send({
+        method: 'contribution/event',
+        tenant: TENANT,
+        params: { contributionId: PANEL, surface: 'web', event: { type: 'action', name } },
+      });
+    const beforeExpand = host.web.length;
+    event('expand:delta-docs');
+    await until(
+      () =>
+        host.web
+          .slice(beforeExpand)
+          .some(f => f.html.includes('data-sibling="omega-new" data-checked="false"')),
+      'the expanded row with its develop set',
+    );
+    const beforeCheck = host.web.length;
+    event('devset:delta-docs|omega-new');
+    await until(
+      () =>
+        host.web
+          .slice(beforeCheck)
+          .some(f => f.html.includes('data-sibling="omega-new" data-checked="true"')),
+      'the develop set with omega-new checked',
+    );
+    // 100 MiB glibc shared; 300 MiB pandoc and 1 MiB sources added.
+    expect(host.web.at(-1)!.html).toContain(`data-devset-total="${(100 + 1 + 300 + 1) * 2 ** 20}"`);
 
     // 4. A target tier the repository does not fit raises over-target, with no restart.
     const pidBefore = host.child.pid;
@@ -396,6 +445,20 @@ describe('cloud-fit monitor in the live host', () => {
           rowsOf(f.html).some(r => r.repo === 'delta-docs' && r.fresh === 'stale'),
         ),
       'the rows after a restart',
+    );
+    // The closures came back from the plugin's storage directory.
+    again.send({
+      method: 'contribution/event',
+      tenant: TENANT,
+      params: {
+        contributionId: PANEL,
+        surface: 'web',
+        event: { type: 'action', name: 'expand:delta-docs' },
+      },
+    });
+    await until(
+      () => again.web.some(f => f.html.includes('data-sibling="omega-new" data-checked="false"')),
+      'the develop set after a restart',
     );
     expect(readdirSync(spool).filter(n => !n.startsWith('.'))).toEqual([]);
   });

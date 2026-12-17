@@ -78,7 +78,8 @@ function tiersOf(raw) {
   const seen = new Set();
   for (const t of raw) {
     if (!t || typeof t !== 'object') continue;
-    const { id, name, vcpu, ramGiB, swapGiB, diskGiB, note } = /** @type {Record<string, unknown>} */ (t);
+    const { id, name, vcpu, ramGiB, swapGiB, diskGiB, note, billing } =
+      /** @type {Record<string, unknown>} */ (t);
     const pos = (/** @type {unknown} */ n) => typeof n === 'number' && Number.isFinite(n) && n > 0;
     if (typeof id !== 'string' || !TIER_ID_RE.test(id) || seen.has(id)) continue;
     if (typeof name !== 'string' || name.length === 0 || name.length > 64) continue;
@@ -92,6 +93,7 @@ function tiersOf(raw) {
       ...(typeof swapGiB === 'number' && swapGiB >= 0 ? { swapGiB } : {}),
       diskGiB: /** @type {number} */ (diskGiB),
       ...(typeof note === 'string' && note.length <= 128 ? { note } : {}),
+      ...(typeof billing === 'string' && billing.length <= 512 ? { billing } : {}),
     });
   }
   return out.length > 0 ? out : DEFAULT_TIERS;

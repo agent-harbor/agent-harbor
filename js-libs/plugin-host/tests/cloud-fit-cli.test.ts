@@ -16,6 +16,12 @@
  * in the host's observation store, and the rows' format is what
  * `runquota stats export` prints. Its own invocation of `runquota` is checked
  * with a recorded process runner (exit status 3, "no rows").
+ *
+ * `closure` reads synthetic `nix path-info --recursive --json` output
+ * (`--from`) instead of building a dev shell: a real `nix develop` needs a
+ * flake and its nixpkgs input, which a unit test cannot fetch or build. The
+ * sources size is measured on the real Git checkout, and its own `nix`
+ * invocations are checked with a recorded process runner.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -40,6 +46,11 @@ import {
 } from '../plugins/cloud-fit-monitor/cli.mjs';
 import { parseSpool, type MeasurementRecord } from '../plugins/cloud-fit-monitor/records.mjs';
 import { spoolDirFor } from '../plugins/cloud-fit-monitor/spool.mjs';
+import {
+  CLOSURES_SCHEMA,
+  overlapFor,
+  parseClosures,
+} from '../plugins/cloud-fit-monitor/overlap.mjs';
 import { storageDirPath } from '../src/plugin-storage.js';
 
 vi.setConfig({ testTimeout: 120_000 });
@@ -308,6 +319,134 @@ describe('harvest-runquota', () => {
       expect(err.join('\n')).toMatch(status === 3 ? /no rows/ : /capture-off/);
     }
     expect(calls[0]).toEqual(['stats', 'export', 'k', '--limit', '600']);
+  });
+});
+
+describe('closure', () => {
+  const H = (c: string) => c.repeat(32);
+  const pathInfo = {
+    [`/nix/store/${H('4')}-glibc-2.40`]: { narSize: 1000, references: [] },
+    [`/nix/store/${H('5')}-nim-2.2.0`]: { narSize: 2500, references: [] },
+  };
+  /** The spooled closures documents. */
+  const docs = (root: string) => {
+    const spool = spoolDirFor(root, 't1');
+    return readdirSync(spool).map(f => JSON.parse(readFileSync(join(spool, f), 'utf8')));
+  };
+
+  it('writes the checkout dev shell closure and the size of its tracked sources, which the worker accepts', async () => {
+    const root = temp('ah-cfm-root-');
+    const repo = gitRepo('alpha-service');
+    writeFileSync(join(repo.dir, 'untracked.bin'), 'not shipped');
+    const json = join(temp('ah-cfm-pi-'), 'path-info.json');
+    writeFileSync(json, JSON.stringify(pathInfo));
+    const r = await cli(
+      [
+        'closure',
+        '--checkout',
+        repo.dir,
+        '--dep',
+        'beta-lib',
+        '--dep',
+        'gamma-app',
+        '--scope',
+        'main',
+        '--from',
+        json,
+      ],
+      root,
+    );
+    expect(r.code, r.err.join('\n')).toBe(0);
+    expect(r.out[0]).toMatch(
+      /wrote the dev shell closure of alpha-service \(2 store paths, 3500 bytes\)/,
+    );
+    const [doc] = docs(root);
+    expect(doc.schema).toBe(CLOSURES_SCHEMA);
+    expect(doc.repos).toEqual([
+      // README holds one byte; the untracked file is not counted.
+      {
+        repo: 'alpha-service',
+        scope: 'main',
+        commit: repo.commit,
+        sourceBytes: 1,
+        directDeps: ['beta-lib', 'gamma-app'],
+        pathIds: [0, 1],
+      },
+    ]);
+    const { closures, rejected } = parseClosures(doc, Date.now());
+    expect(rejected).toEqual([]);
+    expect(overlapFor(closures, 'main:alpha-service', [])).toMatchObject({
+      shellBytes: 3500,
+      sourceBytes: 1,
+    });
+    // From standard input too.
+    const again = await cli(['closure', '--checkout', repo.dir, '--from', '-'], root, {
+      stdin: JSON.stringify(pathInfo),
+    });
+    expect(again.code).toBe(0);
+  });
+
+  it('builds the dev shell into a temporary profile and reads its closure, and refuses what it cannot read', async () => {
+    const repo = gitRepo('alpha-service');
+    const calls: { args: string[]; cwd?: string }[] = [];
+    const run = (devStatus: number, out: string) =>
+      ((cmd: string, args: string[], opts: { cwd?: string }) => {
+        if (cmd !== 'nix') return spawnSync(cmd, args, opts as never);
+        calls.push({ args, ...(opts?.cwd ? { cwd: opts.cwd } : {}) });
+        const isDev = args[0] === 'develop';
+        return {
+          status: isDev ? devStatus : 0,
+          stdout: isDev ? '' : out,
+          stderr: isDev && devStatus ? 'error: no flake' : '',
+          signal: null,
+          pid: 0,
+          output: [],
+          error: undefined,
+        };
+      }) as unknown as typeof spawnSync;
+    const root = temp('ah-cfm-root-');
+    const err: string[] = [];
+    const io = (r: typeof spawnSync) => ({
+      env: {},
+      out: () => {},
+      err: (l: string) => err.push(l),
+      run: r,
+    });
+    expect(
+      await main(
+        ['closure', '--checkout', repo.dir, '--state-dir', root],
+        io(run(0, JSON.stringify(pathInfo))),
+      ),
+    ).toBe(0);
+    const profile = calls[0]!.args[3]!;
+    expect(calls[0]).toEqual({
+      args: ['develop', repo.dir, '--profile', profile, '--command', 'true'],
+      cwd: repo.dir,
+    });
+    expect(calls[1]!.args).toEqual(['path-info', '--recursive', '--json', profile]);
+    expect(existsSync(profile)).toBe(false);
+    expect(docs(root)[0].repos[0].pathIds).toEqual([0, 1]);
+    // A failing nix develop writes nothing and says why.
+    const root2 = temp('ah-cfm-root-');
+    expect(
+      await main(
+        ['closure', '--checkout', repo.dir, '--installable', '.#ci', '--state-dir', root2],
+        io(run(1, '')),
+      ),
+    ).toBe(2);
+    expect(calls.at(-1)!.args.slice(0, 2)).toEqual(['develop', '.#ci']);
+    expect(err.join('\n')).toMatch(/nix develop failed \(exit 1\): error: no flake/);
+    expect(existsSync(spoolDirFor(root2, 't1'))).toBe(false);
+    // Output that is not store paths is refused.
+    expect(
+      await main(
+        ['closure', '--checkout', repo.dir, '--state-dir', root2],
+        io(run(0, '{"/tmp/x":{"narSize":1}}')),
+      ),
+    ).toBe(2);
+    expect(err.at(-1)).toMatch(/not a store path/);
+    expect(await main(['closure', '--state-dir', root2], io(run(0, '')))).toBe(2);
+    expect(err.at(-1)).toMatch(/closure needs --checkout/);
   });
 });
 

@@ -970,7 +970,6 @@ Reset ([Executive-Turn-Summary.md → ETS-AREQ15, ETS-AREQ16](Executive-Turn-Sum
   - **Experimental Agents**: Checkbox toggles for experimental features
     - "Enable Gemini (experimental)" - Google Gemini agent
     - "Enable Goose (experimental)" - Block's Goose agent
-    - "Enable Jules (experimental)" - Google Jules agent
     - Other experimental agents as they become available
 
 - **Model Availability**: For each agent type, select available models
