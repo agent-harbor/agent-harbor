@@ -39,7 +39,7 @@ When starting a new initiative or milestone tracking effort, create a `.plan.org
 
 1. **Granular milestones**: Break work into small, testable tasks
 2. **Automated verification**: Every deliverable must have automated tests
-3. **Session discipline**: Every agent session MUST end with a status file update in `milestones/`
+3. **Session discipline**: Every agent session MUST end by updating the canonical Org plan in `milestones/`
 4. **No deviation**: When blocked, document the problem rather than changing goals
 5. **Test-first planning**: Define verification criteria before implementation
 
@@ -58,9 +58,9 @@ These reports will be forwarded to senior developers and management who may adju
 
 Plan and milestone files are the primary coordination mechanism for the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) supervisor agent. The supervisor:
 
-1. Reads the status file to understand current state
+1. Reads the Org plan to understand current state
 2. Launches implementation agents to work on the next milestone
-3. Reviews status file updates at session boundaries
+3. Reviews Org plan updates at session boundaries
 4. Decides whether to continue, review, or escalate
 
 ### Testing Strategy

@@ -15,6 +15,8 @@ This document is the canonical design system reference for all Agent Harbor prod
   Apache-2.0; sources in Themes.md), their token
   values, the `data-theme` mechanism, the `ui.theme` setting and the contrast
   rules every theme must pass
+- [UI-Kit.md](UI-Kit.md) — ☐ planned, approved 2026-12-17: the kit that gives question forms and
+  extension pages these tokens and controls (`--ah-*`), in every theme
 
 A theme is a set of values for the tokens below and nothing else: no
 component has styles of its own for a theme. The user picks one in the top

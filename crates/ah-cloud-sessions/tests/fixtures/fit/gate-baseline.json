@@ -1,0 +1,177 @@
+{
+ "schema": "reprobuild-pm.cloud-fit-baseline.v1",
+ "generated": "2026-12-16T12:00:00+00:00",
+ "host": "synthetic-builder (8 logical cores, 32 GiB RAM)",
+ "repos": [
+  {
+   "repo": "small-svc",
+   "workspace": "/work/ws",
+   "projects": [
+    "smallproj"
+   ],
+   "head": "aaaaaaaaaaaa",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 1610612736,
+   "nix_half_zstd19_derived": 536870912,
+   "sources_half_unpacked": 104857600,
+   "sources_half_zstd19": 34952533,
+   "restore_peak_storage": 2684354560,
+   "work_disk_growth": 314572800,
+   "headroom": 104857600,
+   "steady_storage": 2147483648,
+   "peak_anon": 1610612736,
+   "build_test_ok": true,
+   "tests_ran": true,
+   "functional_failures": false,
+   "probe": {
+    "name": "small-svc",
+    "host": "synthetic-builder",
+    "started": "2026-12-16T10:00:00+00:00",
+    "revs": {
+     "small-svc": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "phases": {
+     "build": {
+      "rc": 0,
+      "peak_anon": 1073741824
+     },
+     "test": {
+      "rc": 0,
+      "peak_anon": 1610612736
+     }
+    }
+   }
+  },
+  {
+   "repo": "huge-mono",
+   "workspace": "/work/ws",
+   "projects": [
+    "monoproj"
+   ],
+   "head": "bbbbbbbbbbbb",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 19327352832,
+   "nix_half_zstd19_derived": 6442450944,
+   "sources_half_unpacked": 1073741824,
+   "sources_half_zstd19": 357913941,
+   "restore_peak_storage": 25769803776,
+   "work_disk_growth": 2147483648,
+   "headroom": 1073741824,
+   "steady_storage": 22548578304,
+   "peak_anon": 3221225472,
+   "build_test_ok": true,
+   "tests_ran": true,
+   "functional_failures": false,
+   "probe": {
+    "name": "huge-mono",
+    "host": "synthetic-builder",
+    "started": "2026-12-16T10:00:00+00:00",
+    "revs": {
+     "huge-mono": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "phases": {
+     "build": {
+      "rc": 0,
+      "peak_anon": 2147483648
+     },
+     "test": {
+      "rc": 0,
+      "peak_anon": 3221225472
+     }
+    }
+   }
+  },
+  {
+   "repo": "tight-lib",
+   "workspace": "/work/ws",
+   "projects": [
+    "tightproj"
+   ],
+   "head": "cccccccccccc",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 5368709120,
+   "nix_half_zstd19_derived": 1789569706,
+   "sources_half_unpacked": 209715200,
+   "sources_half_zstd19": 69905066,
+   "restore_peak_storage": 7945689497,
+   "work_disk_growth": 1073741824,
+   "headroom": 314572800,
+   "steady_storage": 8053063680,
+   "peak_anon": 1073741824,
+   "build_test_ok": true,
+   "tests_ran": true,
+   "functional_failures": false,
+   "probe": {
+    "name": "tight-lib",
+    "host": "synthetic-builder",
+    "started": "2026-12-16T10:00:00+00:00",
+    "revs": {
+     "tight-lib": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    "phases": {
+     "build": {
+      "rc": 0,
+      "peak_anon": 1073741824
+     },
+     "test": {
+      "rc": 0,
+      "peak_anon": 1073741824
+     }
+    }
+   }
+  },
+  {
+   "repo": "hungry-app",
+   "workspace": "/work/ws",
+   "projects": [
+    "hungryproj"
+   ],
+   "head": "dddddddddddd",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked": 1073741824,
+   "nix_half_zstd19_derived": 357913941,
+   "sources_half_unpacked": 104857600,
+   "sources_half_zstd19": 34952533,
+   "restore_peak_storage": 1610612736,
+   "work_disk_growth": 1073741824,
+   "headroom": 209715200,
+   "steady_storage": 3221225472,
+   "peak_anon": 12884901888,
+   "build_test_ok": true,
+   "tests_ran": true,
+   "functional_failures": false,
+   "probe": {
+    "name": "hungry-app",
+    "host": "synthetic-builder",
+    "started": "2026-12-16T10:00:00+00:00",
+    "revs": {
+     "hungry-app": "dddddddddddddddddddddddddddddddddddddddd"
+    },
+    "phases": {
+     "build": {
+      "rc": 0,
+      "peak_anon": 4294967296
+     },
+     "test": {
+      "rc": 0,
+      "peak_anon": 12884901888
+     }
+    }
+   }
+  },
+  {
+   "repo": "partial-bundle",
+   "workspace": "/work/ws",
+   "projects": [
+    "partialproj"
+   ],
+   "head": "eeeeeeeeeeee",
+   "tracked_bytes": 1000,
+   "nix_half_unpacked_root_only": 2147483648,
+   "nix_half_zstd19_derived": 734003200,
+   "sources_half_unpacked": 52428800,
+   "sources_half_zstd19": 20971520,
+   "restore_peak_storage": 3006477107
+  }
+ ]
+}

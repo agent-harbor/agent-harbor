@@ -7,7 +7,7 @@
 - Status: Implemented (`✓`)
 - Dual-mode architecture (interpose Detours hooks & AppContainer): `✓` ([`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
 - WinFsp Filesystem Provider: `✓` ([`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host))
-- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job.rs`](../../crates/ah-sandbox-windows/src/job.rs))
+- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job_object.rs`](../../crates/ah-sandbox-windows/src/job_object.rs))
 - Path Policy & Blacklisting: `✓` ([`crates/ah-sandbox-windows/src/cache_paths.rs`](../../crates/ah-sandbox-windows/src/cache_paths.rs), [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 
@@ -612,14 +612,16 @@ A root is kept entry by entry instead of whole, with a warning, when hiding it w
 
 **Not covered (residual).** The hiding is a file-access boundary inside the user's own account, not a separate identity:
 
-- **It is not a boundary against code that manipulates its own token (SEC-738).** Until SEC-738 is fixed, a Windows sandboxed session does not isolate untrusted code from Agent Harbor's state or the user's processes, and every Windows sandboxed launch says so in a warning on standard error (and in the log). The deny entries match the sandbox SID, which the workload holds only as a restricting SID of its token; a workload that derives a further-restricted token from its own, or that uses the token of one of the user's other processes (which its user SID lets it open), acts without that SID and reaches everything the user can (hidden paths, Agent Harbor's processes, other sessions). The hiding therefore stops what reads files and processes in the ordinary way (agent tools, scripts, accidental reads); it does not stop code written to escape it. Making it a boundary needs a different design (an allow-list token, integrity labels, or AppContainer mode), recorded with its options in the [redesign issue](../../issues/2026-12-12-the-windows-sandbox-hiding-is-not-a-boundary-against-code-that-manipulates-its-own-token.org).
-- The user's other unsandboxed processes (a shell, the desktop shell, a browser, an IDE) remain reachable to the workload, which runs as the same user: it can open them, read their memory, or ask a same-user broker (an out-of-process COM server, the Task Scheduler) to act for it. Of Agent Harbor's own processes only the launcher and the daemon are protected, and only the threads they run when they protect themselves: threads they create later, and Agent Harbor's helper processes (the session-file writer helpers, the LLM proxy), keep the default permissions. The boundary against all of that is AppContainer mode (§ 2, § 4.1) or a separate account ([issue](../../issues/2026-12-12-a-windows-agent-sandbox-shares-the-users-identity-with-the-users-other-processes.org)).
-- A hidden entry that is a junction or link is hidden on its target, but the link itself and the target's parent are not guarded: a workload can delete or re-point the link and create a directory of its own in its place, or move the target away.
-- A missing directory named by an override (`AH_RECORDINGS_DIR`, or the directory of `AH_DAEMON_DB_PATH` or `AH_CHAT_HISTORY_KEY_FILE`) is neither created nor guarded, so a workload can create it first.
-- A file keeping protected permissions of its own deeper than a hidden directory's direct children; a file moved into a hidden directory deeper than its direct children (hidden at the next launch only if it is a direct child).
-- Volume shadow copies and restore points taken before the first hidden launch keep the earlier permissions of what they hold; keys that existed then should be rotated.
-- Outside the user's profile only a hidden path's parent is guarded: a workload that renames a higher ancestor (where the user has that right) can make Agent Harbor create state elsewhere until the next launch hides it again.
-- An atomically rewritten `config.toml` loses its read-only carve-out until the next launch, when it is re-allowed.
+- **☐ Target: the hiding holds against code that manipulates its own token (SEC-738).** Until SEC-738 is closed, every Windows sandboxed launch warns on standard error (and in the log) that this target is not yet met. Meeting the target needs a different design (an allow-list token, integrity labels, or AppContainer mode), recorded with its options in the [redesign issue](../../issues/2026-12-12-the-windows-sandbox-hiding-is-not-a-boundary-against-code-that-manipulates-its-own-token.org).
+- **☐ Target: the hiding is complete for Agent Harbor's own state (SEC-855).**
+  - A hidden entry that is a link is guarded on the link and the target's parent too (SEC-855).
+  - The directories an override names (`AH_RECORDINGS_DIR`, and the directories of `AH_DAEMON_DB_PATH` and `AH_CHAT_HISTORY_KEY_FILE`) are created and guarded before a workload runs (SEC-855).
+  - Renaming an ancestor of a hidden path outside the user's profile does not expose a hidden entry (SEC-855).
+  - Files deeper than a hidden directory's direct children are hidden too, including one with protected permissions of its own and one moved in (SEC-855).
+  - The read-only carve-out of `config.toml` survives an atomic rewrite (SEC-855).
+  - Agent Harbor's helper processes (the session-file writer helpers, the LLM proxy), and the threads the launcher and the daemon create after protecting themselves, get the restricted permissions, not the defaults (SEC-855).
+- Accepted: the user's other unsandboxed processes (a shell, the desktop shell, a browser, an IDE) and same-user brokers (an out-of-process COM server, the Task Scheduler) are outside this boundary. The boundary against them is AppContainer mode (§ 2, § 4.1) or a separate account ([issue](../../issues/2026-12-12-a-windows-agent-sandbox-shares-the-users-identity-with-the-users-other-processes.org)), SEC-738.
+- Accepted: volume shadow copies and restore points taken before the first hidden launch keep the earlier permissions of what they hold. Operator guidance: rotate keys that existed then.
 
 Compatibility: a restricted token is refused by a few services that reject restricted callers (some credential stores and COM servers); a workload that needs them runs unsandboxed. A hidden path on a network volume (an `AppData` redirected to a server share) refuses every launch, and so does a hidden entry that is a link whose target is missing, until it is removed.
 

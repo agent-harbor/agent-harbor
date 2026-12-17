@@ -129,6 +129,11 @@ pub struct Config {
     #[serde(rename = "secret-shielding")]
     pub secret_shielding: Option<SecretShieldingConfig>,
 
+    /// Active Proxy options (`[active-proxy]`); today the asynchronous
+    /// question rewrite. See specs/Active-Proxy.md.
+    #[serde(default, rename = "active-proxy")]
+    pub active_proxy: Option<ah_config_types::active_proxy::ActiveProxyConfig>,
+
     /// Named LLM provider presets (`[[llm-provider]]`), usable as `--llm-api`
     /// aliases (e.g. `--llm-api local`). See specs/Configuration.md.
     #[serde(default, rename = "llm-provider")]
@@ -1176,6 +1181,13 @@ impl Config {
         self.secret_shielding.as_ref()
     }
 
+    /// The layered `[active-proxy.rewrite-sync-questions]` table.
+    pub fn rewrite_sync_questions(
+        &self,
+    ) -> Option<&ah_config_types::active_proxy::RewriteSyncQuestionsConfig> {
+        self.active_proxy.as_ref()?.rewrite_sync_questions.as_ref()
+    }
+
     /// Named `[[llm-provider]]` presets, usable as `--llm-api` aliases.
     pub fn llm_provider(&self) -> &[ah_config_types::llm_provider::LlmProviderPreset] {
         &self.llm_provider
@@ -1405,6 +1417,7 @@ mod tests {
             },
             sandbox: None,
             secret_shielding: None,
+            active_proxy: None,
             llm_provider: Vec::new(),
             sudo: None,
             network_access: None,

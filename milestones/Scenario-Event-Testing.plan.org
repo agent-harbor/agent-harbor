@@ -229,6 +229,20 @@
     properly captured. Full harness matrix coverage (AcpClient, RestTask) is
     deferred to future work.
 
+** LEGACY-M37: Scenario Format legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Scenario-Format.md][Scenario Format historical record]].
+
+*** Deliverables
+    - [ ] Keep completed structured format, rules and permission work in the record. Retain outstanding LoadSession, ACP capabilities/timeline, rich content, runner/mock integration, agentQuestion, and schema/docs tests that still apply. The source explicitly retires the legacy timeline shapes.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.
+
 * References
   - [[file:../specs/Scenario-Format.md][Scenario-Format.md]] - Event type definitions
   - [[file:../tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs][harness_matrix.rs]] - Matrix test infrastructure

@@ -126,6 +126,9 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// The people's passkeys (APR-AREQ6, the hosted passkey) are registered, read
 /// and given a new counter or disabled by the person-passkey routes; nothing
 /// deletes one (no DELETE, no sequence).
+/// The fleet balance history (FBAL-M4): samples are inserted, read and
+/// deleted once rolled up; hourly rollups are upserted and pruned; waste
+/// events are recorded once, read and pruned. None has a sequence.
 /// The Fleet Balance remedies (FBAL-M4) are inserted, read and advanced,
 /// never deleted (no DELETE); their snoozes are upserted (no DELETE) and
 /// their standing rules recorded and removed, never rewritten (no UPDATE).
@@ -140,7 +143,7 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the owner policy that also admits the tenant's coding sessions
 /// (`owner_user_id = '' OR owner_user_id = current_user_id()`,
 /// [`ah_local_db::hosted_history_owner_predicate_of`]).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 37] = [
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 40] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_accounts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_backfill_cursors", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -165,6 +168,9 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 37] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
+    ("fleet_balance_rollups", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("fleet_balance_samples", "DELETE,INSERT,SELECT", ""),
+    ("fleet_balance_waste", "DELETE,INSERT,SELECT", ""),
     ("fleet_remedies", "INSERT,SELECT,UPDATE", ""),
     ("fleet_remedy_rules", "DELETE,INSERT,SELECT", ""),
     ("fleet_remedy_snoozes", "INSERT,SELECT,UPDATE", ""),
@@ -269,11 +275,12 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261212090100_session_registration_tokens`), whose route answers 404 on
 /// a multi-tenant server, and the voice endpoint registry
 /// (`20261213150000_voice_endpoints`), whose routes answer 404 on a
-/// multi-tenant server. The feed log itself has hosted
+/// multi-tenant server, and the Extension setup plans and records
+/// (`20261216130000_extension_setup`), whose routes answer 404 there too. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 65] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 67] = [
     "agents",
     "runtimes",
     "operations",
@@ -325,6 +332,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 65] = [
     "connector_proposal_effects",
     "session_connector_records",
     "voice_endpoints",
+    "extension_setup_plans",
+    "extension_setup_records",
     "session_registration_tokens",
     "email_threads",
     "email_thread_replies",

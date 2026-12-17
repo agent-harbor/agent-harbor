@@ -1,0 +1,39 @@
+#+TITLE: ah fleet balance cannot tell a refused GUI token from an unreachable daemon: both exit 4
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :found_by: the FBAL-M4 batch 4 verifier (finding N1); kept as a known limitation by agent-upgrades, 2026-12-15
+  :observed_in: agent-harbor @ agents 213b1fb18a with the FBAL-M4 batch 4 changes (uncommitted)
+  :area: =crates/ah-cli/src/webui.rs= (=cli_ui_credential=, =ensure_daemon_url=, =request_ui_credential=), =crates/ah-cli/src/data_access_cmd.rs= (=DaemonUiClient::connect=), =crates/ah-cli/src/fleet_balance_cli.rs= (=FleetBalanceArgs::fetch=)
+  :spec: =specs/CLI/fleet.md= (=ah fleet balance=, exit statuses of 2026-12-13; Known limitations)
+  :severity: low: the exit status names the wrong cause; stderr carries the daemon's reason
+  :END:
+
+* Observed
+
+  Without =--server=, =ah fleet balance= asks this machine's daemon with a
+  GUI token it mints over the daemon's control socket
+  (=DaemonUiClient::connect= → =webui::cli_ui_credential=). Every error of
+  that call comes back as one =anyhow::Error=: the daemon not running or
+  not answering (=ensure_daemon_url=), and the daemon refusing to mint the
+  token (=request_ui_credential=, "the daemon refused: <reason>", where the
+  reason may itself be a transport failure on the stream). The command
+  cannot tell them apart and exits 4, "cannot be reached", for both.
+
+* Expected
+
+  =specs/CLI/fleet.md= gives 4 to a server that cannot be reached and 5 to
+  one that refuses the caller. A daemon that answers and refuses the token
+  refuses the caller, so it should exit 5.
+
+* To do
+
+  1. Have =webui::cli_ui_credential= report which failure happened, for
+     example with a typed error for the daemon's refusal (distinct from an
+     I/O error on the control socket), as =rest_cli::CredentialRenewalFailed=
+     does for a refused credential renewal.
+  2. Map the refusal to exit 5 in =FleetBalanceArgs::fetch=, with a test
+     against a daemon that refuses to mint the token.
+  3. Remove the Known limitations note from =specs/CLI/fleet.md=.

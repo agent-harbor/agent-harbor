@@ -1,0 +1,37 @@
+{
+  "artifacts": {
+    ".cursor/ah-setup.sh": {
+      "destination": {
+        "kind": "commit"
+      },
+      "sha256": "c4d5c75a730d5ad2ebf8cf06c9b87c4846c4afcabc25b1806532819552d0e704"
+    },
+    ".cursor/environment.json": {
+      "destination": {
+        "kind": "commit"
+      },
+      "sha256": "5ba80aa6f7493d5e81fcf8f7936df0bb63ae911f7267be12945a7fcf6b96384b"
+    }
+  },
+  "bundle": {
+    "family": "devshell-reprobuild",
+    "selector": "reprobuild"
+  },
+  "credential_secret": "ARTIFACT_READER",
+  "credential_tier": "long-lived",
+  "digest": "sha256:5c237d10c5d1ebe9f83c8560cc32eed09ce4adb01f0e724269f366a40b69a0c7",
+  "environment": "reprobuild",
+  "network_hosts": [
+    "devshells.example.com"
+  ],
+  "network_level": "limited",
+  "repos": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ],
+  "secret_names": [
+    "ARTIFACT_READER"
+  ],
+  "service": "cursor",
+  "service_name": "ah-reprobuild"
+}

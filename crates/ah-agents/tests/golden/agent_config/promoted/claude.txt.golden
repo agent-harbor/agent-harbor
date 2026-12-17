@@ -29,6 +29,7 @@ files:
      }
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   checkpointing | delivered | `fileCheckpointingEnabled` = false in the session's Claude Code settings (`--settings`)
   compaction.threshold | partial | tokens of the launch model's context window (`autoCompactWindow`, kept only between 100 000 and 1 000 000 tokens); `autoCompactWindow` = 150000 in the session's Claude Code settings (`--settings`) (150000 tokens of the 200000-token window the agent assumes when its model's own is not recorded (a model with a larger window compacts earlier))
   compaction.auto | delivered | `autoCompactEnabled` = true in the session's Claude Code settings (`--settings`)

@@ -17,7 +17,8 @@ overlay-path = ".ah/ah-lib-overlay"
 [bundles.webui]
 include = [
   "specs/WebUI-PRD.md",
-  "milestones/WebUI.status.md",
+  "milestones/WebUI-E2E-Testing.plan.org",
+  "docs/archive/milestone-status/WebUI.md",
   "specs/REST-Service.md",
   "specs/REST-Service.status.md",
   "specs/Configuration.md",
@@ -41,7 +42,8 @@ format = "markdown"
 [bundles.multi-os-fleets]
 include = [
   "specs/Multi-OS-Testing.md",
-  "milestones/Multi-OS-Testing.status.md",
+  "milestones/Fleet-Connect.milestones.org",
+  "docs/archive/milestone-status/Multi-OS-Testing.md",
   "specs/FS-Snapshots/FS-Snapshots-Overview.md",
   "specs/Agent-Time-Travel.md",
   "specs/Lima-VM-Images.md",
@@ -110,7 +112,8 @@ format = "markdown"
 include = [
   "specs/Agent-Browsers/Agent-Browser-Profiles.md",
   "specs/Browser-Automation/**",
-  "milestones/Cloud-Automation.status.md",
+  "milestones/2026-11-19-Cloud-Sessions.milestones.org",
+  "docs/archive/milestone-status/Cloud-Automation.md",
 ]
 header = "Cloud & Browser Automation Specifications and Status"
 format = "markdown"
@@ -120,7 +123,8 @@ include = [
   "specs/Computer-Use/**",
   "specs/Browser-Automation/**",
   "specs/Agent-Browsers/Agent-Browser-Profiles.md",
-  "milestones/Cloud-Automation.status.md",
+  "milestones/2026-11-19-Cloud-Sessions.milestones.org",
+  "docs/archive/milestone-status/Cloud-Automation.md",
   "specs/Milestone-Files.md",
   "specs/Executor-Enrollment.md",
   "specs/Multi-OS-Testing.md",

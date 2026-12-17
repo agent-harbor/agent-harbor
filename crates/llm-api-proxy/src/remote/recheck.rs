@@ -69,6 +69,34 @@ const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
 /// out of the probe's list and an API key is not sent a beta it does not use.
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 
+/// Limit details extracted from a re-check `429` or `2xx` inference probe.
+#[derive(Debug, PartialEq, Eq)]
+enum RecheckLimit {
+    /// A `429` time-bounded limit with its response headers.
+    TimeBounded {
+        reset: ah_credentials::LimitReset,
+        headers: Vec<(String, String)>,
+        started_at: super::selection::ObservationTime,
+        recorded_at: super::selection::ObservationTime,
+    },
+    /// A `429` limit without a known reset timestamp.
+    WithoutReset {
+        until_ms: i64,
+        started_at: super::selection::ObservationTime,
+        recorded_at: super::selection::ObservationTime,
+    },
+}
+
+/// Response metadata from a `< 400` restored inference probe used to reconcile
+/// stale holds in the limit book.
+#[derive(Debug, PartialEq, Eq)]
+struct RestoredProbe {
+    status: u16,
+    headers: Vec<(String, String)>,
+    started_at: super::selection::ObservationTime,
+    observed_at: super::selection::ObservationTime,
+}
+
 /// What one check found.
 #[derive(Debug, PartialEq, Eq)]
 struct Finding {
@@ -76,9 +104,12 @@ struct Finding {
     /// The provider's error code, the HTTP status, or why the check could
     /// not be made (never a body).
     detail: String,
-    /// For a `429` that is not the refusal: until when (Unix ms) the account
-    /// is held back as limited.
-    limited_until_ms: Option<i64>,
+    /// For a `429` that is not the refusal: the limit hold to record before
+    /// ending the unhealthy mark.
+    limited: Option<RecheckLimit>,
+    /// For a `< 400` restored probe: the response headers and timing to
+    /// reconcile against any stale holds in the limit book.
+    restored_headers: Option<RestoredProbe>,
 }
 
 impl Finding {
@@ -86,7 +117,8 @@ impl Finding {
         Self {
             outcome,
             detail: detail.into(),
-            limited_until_ms: None,
+            limited: None,
+            restored_headers: None,
         }
     }
 
@@ -153,10 +185,52 @@ impl OrganizationRefusalRechecker {
     /// Make the check of `ticket` and record what it found.
     async fn recheck(&self, ticket: RecheckTicket, settings: HealthSettings) {
         let finding = self.probe(&ticket).await;
-        if let Some(until_ms) = finding.limited_until_ms {
+        if let Some(limit) = finding.limited {
             // Before the mark ends: the account must never be selectable in
             // between.
-            self.accounts.book.mark_limited(ticket.agent, &ticket.name, until_ms);
+            match limit {
+                RecheckLimit::TimeBounded {
+                    reset,
+                    headers,
+                    started_at,
+                    recorded_at,
+                } => {
+                    self.accounts.book.mark_time_bounded_limit(
+                        ticket.agent,
+                        &ticket.name,
+                        &reset,
+                        headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+                        started_at,
+                        recorded_at,
+                    );
+                }
+                RecheckLimit::WithoutReset {
+                    until_ms,
+                    started_at,
+                    recorded_at,
+                } => {
+                    self.accounts.book.mark_windowless_limited_for_request(
+                        ticket.agent,
+                        &ticket.name,
+                        until_ms,
+                        started_at,
+                        recorded_at,
+                    );
+                }
+            }
+        }
+        if let Some(restored) = finding.restored_headers {
+            self.accounts.book.observe_response(
+                ticket.agent,
+                &ticket.name,
+                super::selection::ResponseObservationContext {
+                    status: restored.status,
+                    is_inference: true,
+                    started_at: restored.started_at,
+                    observed_at: restored.observed_at,
+                },
+                restored.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+            );
         }
         self.accounts.book.health().finish_recheck(
             ticket,
@@ -201,10 +275,12 @@ impl OrganizationRefusalRechecker {
         for (name, value) in credential.apply(&probe_headers()) {
             request = request.header(name, value);
         }
+        let started_at = super::selection::ObservationTime::now();
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(error) => return Finding::inconclusive(transport_detail(&error)),
         };
+        let observed_at = super::selection::ObservationTime::now();
         let status = response.status().as_u16();
         let headers: HashMap<String, String> = response
             .headers()
@@ -234,7 +310,7 @@ impl OrganizationRefusalRechecker {
                 Err(_) => break,
             }
         }
-        self.classify(ticket, status, &headers, &body)
+        self.classify(ticket, status, &headers, &body, started_at, observed_at)
     }
 
     /// What an answer of `status` means for the account.
@@ -244,19 +320,29 @@ impl OrganizationRefusalRechecker {
         status: u16,
         headers: &HashMap<String, String>,
         body: &[u8],
+        started_at: super::selection::ObservationTime,
+        observed_at: super::selection::ObservationTime,
     ) -> Finding {
         let detail = provider_error_code(body).unwrap_or_else(|| status.to_string());
         if is_organization_refusal(status, body) {
             return Finding::new(RecheckOutcome::Refused, detail);
         }
         if status < 400 {
-            return Finding::new(RecheckOutcome::Restored, status.to_string());
+            let mut finding = Finding::new(RecheckOutcome::Restored, status.to_string());
+            finding.restored_headers = Some(RestoredProbe {
+                status,
+                headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                started_at,
+                observed_at,
+            });
+            return finding;
         }
         if status == 429 {
             // The provider authenticated the account and answered with a
             // limit: the access is back, and the limit holds it back as any
             // limit does.
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let recorded_at = observed_at;
+            let now_ms = recorded_at.timestamp_ms;
             let cached = LimitSnapshotSource::exhausted_window(
                 &self.accounts.book.snapshots(),
                 &ah_account_limits::account_id(ticket.agent, &ticket.name),
@@ -270,11 +356,19 @@ impl OrganizationRefusalRechecker {
                 cached.as_ref(),
             );
             let mut finding = Finding::new(RecheckOutcome::Restored, status.to_string());
-            finding.limited_until_ms = match fault {
-                UpstreamFault::TimeBoundedLimit(reset) => i64::try_from(reset.reset_at_ms).ok(),
-                UpstreamFault::LimitWithoutReset => Some(
-                    now_ms + i64::try_from(BACKOFF_WITHOUT_RESET.as_millis()).unwrap_or(i64::MAX),
-                ),
+            finding.limited = match fault {
+                UpstreamFault::TimeBoundedLimit(reset) => Some(RecheckLimit::TimeBounded {
+                    reset,
+                    headers: headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                    started_at,
+                    recorded_at,
+                }),
+                UpstreamFault::LimitWithoutReset => Some(RecheckLimit::WithoutReset {
+                    until_ms: now_ms
+                        + i64::try_from(BACKOFF_WITHOUT_RESET.as_millis()).unwrap_or(i64::MAX),
+                    started_at,
+                    recorded_at,
+                }),
                 // A capacity overload is no limit of the account.
                 _ => None,
             };

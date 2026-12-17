@@ -262,10 +262,13 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
 at `/` (the GUI's window loads the WebUI's root):
-the left tree sidebar, an empty activity-feed column with the input box focused, and the
-changes sidebar on the right. Sending the first message turns the page into
-that conversation's page (`/c/<id>`, its task-details page in the GUI view;
-[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar));
+the left tree sidebar, an empty activity-feed column headed **"What should your
+fleet work on?"** with the normal composer (`InstructionsCard`) focused, and
+the live **Fleet** sidebar on the right (WHOME-AREQ6). Sending the first message
+turns the page into that conversation's page (`/c/<id>`, its task-details page
+in the GUI view;
+[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)),
+where the right sidebar switches back to **Changes**;
 a session's page stays `/tasks/<id>`. The home, the conversation page and the
 task-details page are one shell: the same top bar, status bar and sidebars
 (WHOME-AREQ7).
@@ -506,9 +509,22 @@ The page shows which way the message went and a one-click **Send to … instead*
 that re-sends it the other way (decided 2026-11-19). A message typed in an existing conversation goes
 to that conversation; the router runs only for new conversations.
 
-### WHOME-AREQ6: The changes sidebar is managed by the system
+### WHOME-AREQ6: The right sidebar shows live Fleet state on a new conversation, and Changes inside a conversation
 
-The right column is the changes sidebar
+✓ Amended (operator, 2026-12-17). On the **new-conversation page** (`/`), instead
+of an empty Changes placeholder, the right column displays the live **Fleet**
+sidebar (`HomeFleetSidebar`): moment-to-moment operational state wired to the
+real live services — active/waiting/queued sessions, live token throughput and
+fleet balance/remedies (sharing the left sidebar's `FleetPulseVM`), connected
+fleet machines/executors (`GET /api/v1/fleet/servers` + live executor CPU and
+per-machine activity), and live subscription/account-pool headroom
+(`GET /api/v1/account-limits` + SSE stream, degrading gracefully when
+unavailable). It contains only live operational metrics (no feature-ad or
+marketing copy) and uses the same top-bar right toggle ("Toggle the fleet
+sidebar"), resize handle, and double-click maximize controls of WHOME-AREQ3.
+
+Once inside an existing conversation (`/c/<id>`) or session (`/tasks/<id>`),
+the right column switches back to the **Changes** sidebar
 ([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)):
 in a Manager conversation it shows the requirements to approve and the changes
 of the branches the Manager created; in a branch session it shows that branch.
@@ -693,11 +709,15 @@ conversations/tasks".
   (`POST /api/v1/tasks`, or `POST /api/v1/scheduled-tasks`); otherwise it
   starts a Manager conversation.
 - Each message sent this way gets a row in a **Sent from this page** list
-  under the input, newest first: a spinner and "Starting…" while it is sent,
+  under the input (hidden until at least one backgrounded session is sent),
+  newest first: a spinner and "Starting…" while it is sent,
   then a check, a link to what it started (the conversation's title, or the
-  task's page) and "Conversation started", "Task started" or "Task
-  scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
-  the server's reason when it failed.
+  task's page) and its live updating status ("Conversation started", "Task
+  started", "Task scheduled", then live session/conversation state as work
+  progresses), or an alert glyph, "Not sent", **Retry** and, on its own line,
+  the server's reason when it failed. Sending in the background also inserts
+  the new conversation or session into the left sidebar right away and keeps
+  its status live.
   A message's destination and options are fixed when it is sent: **Retry**
   resends the row's own message with the Send to choice, agent, repository,
   branch, account, server and schedule it was sent with, whatever the dialog
@@ -713,10 +733,12 @@ conversations/tasks".
   does: there is no page to leave.
 - With a completion menu open (WAC-AREQ4), Enter takes the highlighted
   completion; Ctrl+Enter still sends and stays.
-- The status bar lists the shortcut while the input has the focus ("Send and
-  stay"), and the All shortcuts panel lists it under Composer
-  ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)). It
-  conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
+- `InstructionsCard` stays the normal composer with no extra inline "Send &
+  stay" button. Instead, the right side of the status bar displays the
+  contextual shortcut (`Ctrl+Enter` / `⌘Enter` **"Send in background"**) on
+  the new-conversation page only, and the All shortcuts panel lists it under
+  Composer ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)).
+  It conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
   AREQ card's edit, the comment and suggestion composers, the arena prompt)
   act only in their own fields.
 - _Observed by:_ `webui/app/src/pages/home/__tests__/home-page.test.tsx`
@@ -1705,7 +1727,7 @@ and the All shortcuts panel lists them under Composer):
 | Action                      | Shortcut                                                                                |
 | --------------------------- | --------------------------------------------------------------------------------------- |
 | Send / launch task          | Enter (in the text area; Go)                                                            |
-| Send and stay on the page   | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
+| Send in background          | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
 | New line                    | Shift+Enter                                                                             |
 | Completion: choose / insert | ↑ ↓ / Tab, Enter (WAC-AREQ4)                                                            |
 | Dismiss the completion menu | Escape                                                                                  |
@@ -3827,7 +3849,11 @@ Confirming it twice relays it once.
 **Inbox by voice** is a toggle in the header of the bell's dropdown and in the
 status bar beside the bell
 ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
-It is disabled when nothing waits. Turning it on is the answer: the microphone
+It is disabled when nothing waits, but only for turning the mode on: while the mode is on it stays
+enabled, so it can always end the mode, even after the last item is answered. While on, both
+toggles show as pressed (`aria-pressed="true"`), in the on style of the status bar's other
+toggles, labelled or titled "Inbox by voice: on", and the bell dropdown's toggle mirrors the
+status bar's (☐ proposed by ux-home, 2026-12-14). Turning it on is the answer: the microphone
 is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
 item's title
 ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
@@ -4651,7 +4677,7 @@ Standard ELO calculation tracks model performance across categories.
 
 ### Implementation Plan
 
-Planning and status tracking for this WebUI implementation live in [WebUI.status.md](../milestones/WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+Planning and status tracking for this WebUI implementation live in [WebUI E2E plan](../milestones/WebUI-E2E-Testing.plan.org). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
 
 ### Local Mode (--local)
 

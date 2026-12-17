@@ -352,3 +352,54 @@ describe('readVoiceCallVerdict', () => {
     expect(readVoiceCallVerdict('nope')).toBeNull();
   });
 });
+
+describe('the inbox voice mode (VCP-M1f; API.md § Voice Input, TTS, and Calls)', () => {
+  it('turns the mode on for this surface and returns its call', async () => {
+    const { api, sent } = client({ status: 201, body: { callId: 'call-7' } });
+    await expect(api.startInboxVoiceMode(surface)).resolves.toEqual({ on: true, callId: 'call-7' });
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/inbox-mode',
+      method: 'POST',
+      body: { surface },
+    });
+  });
+
+  it('reads a 409 with nothing waiting as a refusal, not an error', async () => {
+    const { api } = client({ status: 409, body: { error: 'nothing waits in the inbox' } });
+    await expect(api.startInboxVoiceMode(surface)).resolves.toEqual({
+      on: false,
+      reason: 'nothing_waits',
+    });
+  });
+
+  it('reads a 409 naming a call as the mode already on, with that call', async () => {
+    const { api } = client({
+      status: 409,
+      body: { error: 'the inbox voice mode is already on', callId: 'call-3' },
+    });
+    await expect(api.startInboxVoiceMode(surface)).resolves.toEqual({
+      on: false,
+      reason: 'already_on',
+      callId: 'call-3',
+    });
+  });
+
+  it('throws every other refusal', async () => {
+    const { api } = client({ status: 503, body: { error: 'no call engine is configured' } });
+    await expect(api.startInboxVoiceMode(surface)).rejects.toBeInstanceOf(ApiClientError);
+  });
+
+  it('turns the mode off, and reads a 404 as already off', async () => {
+    const { api, sent } = client(
+      { status: 202, body: { callId: 'call-7' } },
+      { status: 404, body: { error: 'the inbox voice mode is not on' } },
+    );
+    await expect(api.stopInboxVoiceMode()).resolves.toBe('call-7');
+    expect(sent(0)).toEqual({
+      url: 'http://example.test/api/v1/voice/inbox-mode',
+      method: 'DELETE',
+      body: undefined,
+    });
+    await expect(api.stopInboxVoiceMode()).resolves.toBeUndefined();
+  });
+});

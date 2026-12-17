@@ -3869,16 +3869,31 @@ per organization, not per workspace. It is a top-level table, and not `[fleet.ba
 `fleet` is the `[[fleet]]` array of tables
 (decided 2026-11-27, agent-upgrades).
 
-| Key                                  | Type   | Default | Purpose                                                                                    |
-| ------------------------------------ | ------ | ------- | ------------------------------------------------------------------------------------------ |
-| `fleet-balance.burn-prior.five-hour` | number | `0.10`  | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
-| `fleet-balance.burn-prior.weekly`    | number | `0.02`  | The same for a weekly window                                                               |
+| Key                                                 | Type   | Default              | Purpose                                                                                    |
+| --------------------------------------------------- | ------ | -------------------- | ------------------------------------------------------------------------------------------ |
+| `fleet-balance.burn-prior.five-hour`                | number | `0.10`               | Prior window fraction one session uses per hour of a 5-hour window, until burn is measured |
+| `fleet-balance.burn-prior.weekly`                   | number | `0.02`               | The same for a weekly window                                                               |
+| `fleet-balance.remedies.<category>.<name>.autonomy` | string | the action's default | `recommend`, `prepare` or `execute`, at most the action's highest level                    |
 
 A value that is not a positive number is reported, naming its key, and the
 default applies. Other window kinds have no prior, and an account whose only
 windows are of those kinds counts as `unknown`. The other `fleet.balance.*` keys
 the Fleet Balance specs name move here as they are wired
 (`issues/2026-11-27-the-fleet-balance-and-fleet-capacity-config-keys-cannot-be-written-under-the-fleet-array.org`).
+
+_Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet approved
+by the operator):_ `fleet-balance.remedies.<category>.<name>.autonomy` is the
+spec's `fleet.balance.remedies.<action>.autonomy`
+([Fleet-Balance/Remedies.md → Autonomy](Fleet-Balance/Remedies.md#autonomy)),
+for example `[fleet-balance.remedies.backlog.hunt] autonomy = "execute"`.
+An action runs at its configured level, else its default level, else its
+highest. A level above the action's highest is reported as an error, naming
+its key, when the configuration is loaded and by
+[`ah health`](CLI/repo.md#ah-health); the action's default level applies and
+the rest of the configuration loads, as for the burn priors. An action name
+that matches no action is an unknown key of the section: like any other
+unknown key there, it fails the schema validation of the whole
+configuration load.
 
 ### `[remote]` Section
 
@@ -4520,6 +4535,14 @@ behaviour is
 daemon from the host's own layers. The generic loader does not apply the
 floor; `ah_config_types::semantic_index::resolve_semantic_index` does, and is
 the section's only reader.
+
+`db-path` from a repository's own layers (the untrusted tier) must name a file
+inside the repository's state directory `.ah/`, by a relative path that stays
+there once `.` and `..` are resolved and whose names hold no `:` (a drive or a
+stream on Windows); any other value is ignored and reported,
+and a lower layer's value or the default stands. A trusted scope's value is
+used as written. See
+[Semantic-Index.md § Configuration](Semantic-Index.md#configuration).
 
 ### `[telemetry]` Section
 

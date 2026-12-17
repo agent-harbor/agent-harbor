@@ -6,7 +6,7 @@
   :recorded: 2026-11-27
   :observed_in: agent-harbor =agents= @ =48a135010a1=
   :area: =specs/Cloud-VM-Base-Images.md= § "10. Future work" ("Image signing and provenance"); the image publishing workflows (=.github/workflows/build-and-push-ah-base-images.yml=, =.github/workflows/release.yml=, =.github/workflows/cloud-launcher-release.yml=)
-  :related: [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] § 6 "OCI fallback (the canonical artifact)" and § 7; [[file:../milestones/Cloud-VM-Adapters.status.md][Cloud-VM-Adapters.status.md]] (CV15); the server role images question (BPP, 2026-11-27), whose signing proposal found this
+  :related: [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] § 6 "OCI fallback (the canonical artifact)" and § 7; [[file:../docs/archive/milestone-status/Cloud-VM-Adapters.md][Cloud-VM-Adapters.status.md]] (CV15); the server role images question (BPP, 2026-11-27), whose signing proposal found this
   :END:
 
 * Observed
@@ -78,5 +78,5 @@
 * Related
 
   - [[file:../specs/Cloud-VM-Base-Images.md][Cloud-VM-Base-Images.md]] § 6 "OCI fallback (the canonical artifact)" and § 7 "Per-cloud publishing pipeline": the target design that the signing belongs to.
-  - [[file:../milestones/Cloud-VM-Adapters.status.md][Cloud-VM-Adapters.status.md]]: CV15, the image publishing pipeline.
+  - [[file:../docs/archive/milestone-status/Cloud-VM-Adapters.md][Cloud-VM-Adapters.status.md]]: CV15, the image publishing pipeline.
   - The BPP question on server role images (2026-11-27), which proposes keyless cosign signing for the hub and LLM proxy images; checking what already exists for signing found this.

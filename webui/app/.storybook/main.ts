@@ -161,6 +161,18 @@ const config: StorybookConfig = {
     config.resolve.alias = [
       ...inheritedEntries,
       ...Object.entries(prefixAliases).map(([find, replacement]) => ({ find, replacement })),
+      // Resolve `@agent-harbor/rest-client` and `@agent-harbor/sse-client` from
+      // SOURCE, mirroring `source-aliases.ts` and `vitest.config.ts`, so
+      // Storybook never hits a stale `dist/` missing newer exports such as
+      // `TASK_EXECUTOR_LABEL`.
+      {
+        find: /^@agent-harbor\/rest-client$/,
+        replacement: resolve(__dirname, '../../../js-libs/rest-client/src/index.ts'),
+      },
+      {
+        find: /^@agent-harbor\/sse-client$/,
+        replacement: resolve(__dirname, '../../../js-libs/sse-client/src/index.ts'),
+      },
       // Resolve the shared WebUI package from SOURCE, exactly as app.config.ts
       // and vitest.config.ts do. Its published `dist/` is built by
       // webui/shared/vite.config.ts, which has no `vite-plugin-solid-svg`, so

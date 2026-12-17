@@ -228,3 +228,17 @@
     - test_name: release.yml (tag v0.7.0) :: public-channels-gate
       description: The gate job of the release run passes. Record the run ID.
       status: pending
+
+** LEGACY-M46: Windows release acceptance legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/Windows.Release.md][Windows release acceptance historical record]].
+
+*** Deliverables
+    - [ ] Release REL-M1–M3 and M6 govern current Windows dependencies, builds and dry run; keep unresolved W4 cross-platform installation/runtime end-to-end validation where REL-M6 and Windows Test Parity do not cover it. Retain W1–W3 history.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

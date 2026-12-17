@@ -1,0 +1,236 @@
+#+TITLE: Shared UI Kit: One Foundation for the Question Kit and the Extension Page Kit Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: UIK-M0 approved 2026-12-17. Start UIK-M1 (foundation, bridge, catalog). UIK-M2 and UIK-M3 start in parallel once UIK-M1 lands; UIK-M4 follows UIK-M3.
+  :last_updated: 2026-12-17
+  :current_milestone: UIK-M1
+  :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
+  :manager: @agy-cloud-mgr
+  :landing_branch: agents
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: (1) An agent writing a question form and a developer writing an extension page get the same controls from semantic HTML and documented classes, with no colour, size or font of their own. (2) Both follow the viewer's Agent Harbor theme, every theme, live. (3) Both kits are layers over one foundation. (4) No trust boundary moves. (5) Extension TUI frames follow the TUI's theme and fallbacks.
+  :related_specs: [[file:../specs/Design-System/UI-Kit.md][UI-Kit.md]], [[file:../specs/Design-System/Design-System.md][Design-System.md]], [[file:../specs/Design-System/Themes.md][Themes.md]], [[file:../specs/Agent-Feedback.md][Agent-Feedback.md]], [[file:../specs/Plugin-Framework.md][Plugin-Framework.md]], [[file:../specs/Extensions.md][Extensions.md]], [[file:../specs/TUI-Color-Theme.md][TUI-Color-Theme.md]]
+  :executor: home-pc:ah-ui-kit@agy-cloud-mgr
+  :END:
+
+  Operator direction (2026-12-16 16:26 EET, relayed by agy-cloud-mgr; ledger
+  row R82), verbatim:
+
+  #+begin_quote
+  "BTW, besides the kit of questions, agent harbor needs a kit for designing
+  extension pages. Both kits have the same goal. They promote the use of
+  consistent UI controls that support the existing agent harbor themability"
+  #+end_quote
+
+  *Starting point.* The question kit exists (=assets/feedback-kit/=: a
+  stylesheet with hand-copied dark and light token values, classless
+  controls and seven layout classes; =feedback-client.js=; the
+  =FEEDBACK_KIT_TOKENS= bridge in =webui/shared/src/lib/feedback-postmessage.ts=,
+  sent once in =ah.feedback.init=). Extension pages have no kit: the
+  promotion monitor and the cloud-fit monitor each carry a scoped =<style>=
+  block of about a hundred rules that reproduce WebUI components from raw
+  WebUI tokens, and each TUI renderer copies the same tone table, segment
+  writer and control stripping.
+
+  *Gaps the plan closes.* The kit's defaults have drifted from app.css; an
+  open question form does not follow a theme switch; the feedback kit's
+  =--ah-warning= and =--ah-active= are named against the statuses they map
+  to; plugin TUI frames use the terminal's 16 colours, which the TUI's
+  true-colour account theme (TCT-AREQ3) does not repaint.
+
+  Executors: home-pc (this branch). The TUI compositor change in UIK-M3 is
+  Rust in =ah-tui=; it needs a host with room for the crate's tests.
+
+* Milestones
+
+** UIK-M0: Operator sign-off on the UI kit spec
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [X] Ledger row R82 in milestones/2026-11-05-Operator-Requests-Ledger.milestones.org quotes the operator's words of 2026-12-16 16:26 and names the owner.
+    - [X] specs/Design-System/UI-Kit.md: UIK-AREQ1 to UIK-AREQ5 (proposed), the token contract, how the tokens arrive per context, the shared foundation, the Question Kit, the Extension Page Kit, ah-tui-kit, the authoring guide's outline, guards and compatibility.
+    - [X] Cross-references from Design-System.md, Agent-Feedback.md (§ The feedback kit), Plugin-Framework.md (§ The Frame Protocol) and Extensions.md.
+    - [X] The operator approves UIK-AREQ1 to UIK-AREQ5 and the design, or amends them; open decisions answered (approved 2026-12-17, question q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr).
+    - [X] The decisions and the operator's note on script are written into the spec (§ Decisions, UIK-AREQ4, § Tones, § Compatibility).
+
+*** Manual steps required
+    - Done 2026-12-17: the operator reviewed the draft on origin/ah-ui-kit-wip and decided (verbatim ids): u0_approve = approve_and_build; u1_opt_in = root_class_ah_kit; u2_tui_colors = map_16_ansi; u3_scoping = build_prefix_layer; u4_legacy_vars = rename_breaking; u5_state = plugin_rerenders. With the note, verbatim: "Please note that I never meant to outlaw the use of JavaScript in extensions. FastHTML (the content inside custom question forms) also allows the use of JavaScript in general, although agents should rarely use it (only when the use of interactivity in the question form strongly enhances the expected decision making of the operator)."
+
+*** Verification
+    - test_name: ah lint milestones/2026-12-16-Shared-UI-Kit.milestones.org
+      description: This plan passes the milestones linter.
+      status: passing 2026-12-17
+    - test_name: pre-commit hooks on the spec and plan
+      description: The changed specs pass the repository's Markdown lint, prettier and cspell hooks.
+      status: passing 2026-12-17
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: Authoritative requirements; The token contract; How the tokens arrive; The shared foundation; The Question Kit; The Extension Page Kit; Guards; Compatibility
+      summary: New spec: one UI kit for question forms and extension pages, a shared foundation over the theme tokens and two layers, plus a TUI helper; the operator's five decisions and note on script applied.
+      commits: b65a693a5e (draft on ah-ui-kit-wip); the approved text lands on agents with this plan
+      approval: approved 2026-12-17 by operator (relayed by agy-cloud-mgr)
+    - spec: specs/Design-System/Design-System.md, specs/Agent-Feedback.md, specs/Plugin-Framework.md, specs/Extensions.md
+      sections: Purpose; The feedback kit; Parent → iframe messages; The Frame Protocol; Cross-References
+      summary: Pointers to UI-Kit.md; Agent-Feedback.md gains the ah.feedback.theme message.
+      commits: b65a693a5e (draft on ah-ui-kit-wip); the approved text lands on agents with this plan
+      approval: approved 2026-12-17 by operator (relayed by agy-cloud-mgr)
+
+*** Implementation Details
+    - The draft was reviewed on origin/ah-ui-kit-wip and changed only by the operator's decisions: the legacy status tokens, callout modifiers and button classes are renamed with no aliases (u4), and UIK-AREQ4 no longer forbids script; it says the kit needs none and quotes the operator's guidance on when a question form may use it.
+    - "FastHTML" in the operator's note is the operator's name for a question form's content; the spec quotes it verbatim and defines nothing new under that name.
+
+*** Key Source Files
+    - specs/Design-System/UI-Kit.md - the governing spec.
+    - milestones/2026-11-05-Operator-Requests-Ledger.milestones.org - ledger row R82.
+
+** UIK-M1: The shared foundation, the token bridge and the visual catalog
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UIK-M0
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] =webui/shared/src/lib/ui-kit-tokens.ts=: =UI_KIT_TOKENS= (spec § The token contract); =FEEDBACK_KIT_TOKENS= re-exports it.
+    - [ ] =assets/ui-kit/ah-ui-kit.css=: classless controls and every class of spec § Classes, reading =--ah-*= only.
+    - [ ] A build step that writes the document build (with the generated dark and light defaults), the scoped build (=@layer ah-kit=, =:where(.ah-kit)=) and the bridge rule from =UI_KIT_TOKENS=.
+    - [ ] =assets/ui-kit/ah-chart.js=: the chart module, moved out of =feedback-client.js=, drawing with DOM calls only.
+    - [ ] Storybook loads the scoped build; story =Design System/UI Kit= shows every control and class in a panel box and in a document, with the theme toolbar.
+    - [ ] The guards of spec § Guards that concern the foundation.
+
+*** Verification
+    - test_name: ui-kit bridge completeness
+      description: Every UI_KIT_TOKENS row resolves to a non-empty value under every theme of themes.ts, and every --ah-* read by ah-ui-kit.css has a row.
+      status: pending
+      vacuity_guard: asserts the registry lists at least 12 themes and the kit reads at least 40 tokens
+      negative_control: a row naming an undefined token fails with that row named
+      falsifying_mutation: deleting --ah-tone-queued from the table turns the test red
+    - test_name: ui-kit defaults do not drift
+      description: The generated defaults equal app.css's dark and light blocks resolved through the bridge.
+      status: pending
+      falsifying_mutation: changing --border-interactive in app.css's dark block without rebuilding turns the test red
+    - test_name: ui-kit scoped build does not leak
+      description: Representative WebUI stories (dashboard, task details, settings) render pixel-identically with and without ah-ui-kit.scoped.css loaded, in Neon Cyan, Figma Clean and one added theme.
+      status: pending
+      vacuity_guard: the stories render a non-empty table, button and input
+      falsifying_mutation: removing the :where(.ah-kit) prefix from one element rule makes a story differ
+    - test_name: ui-kit catalog visual snapshots
+      description: The catalog story's snapshots for every theme of the registry; a theme switch in the toolbar changes the computed colour of a kit button, badge and input without a reload.
+      status: pending
+    - test_name: ui-kit kit css reads kit tokens only
+      description: ah-ui-kit.css names no WebUI token and no colour literal outside the generated defaults.
+      status: pending
+      negative_control: the generated defaults block is exempt and its literals do not fail the check
+    - test_name: ui-kit tone contrast
+      description: Each tone's text on its derived tint, and the action text on the action fill, meet THM-6 in every theme.
+      status: pending
+
+** UIK-M2: The Question Kit on the shared foundation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UIK-M1
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =feedback-kit.css= built as the document build plus the question layer (submit row, title hiding, diff, annotations, =ah-file-ref= and the referenced-files sidebar), served at the same URL.
+    - [ ] =feedback-client.js= uses the shared chart module and handles =ah.feedback.theme=.
+    - [ ] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
+    - [ ] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
+    - [ ] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
+    - [ ] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
+
+*** Verification
+    - test_name: feedback kit templates render unchanged
+      description: Each template under assets/feedback-kit/templates renders pixel-identically before and after the change in Neon Cyan and Figma Clean, and collects and submits the same typed values.
+      status: pending
+      vacuity_guard: each template's screenshot is non-blank and its submit posts a non-empty response
+    - test_name: open form follows a theme switch
+      description: With a form open in the WebUI, switching from Neon Cyan to Daylight changes the form's submit fill to Daylight's --action-primary without a reload.
+      status: pending
+      falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red
+      negative_control: a form that ignores the message keeps working on its opening theme
+    - test_name: portable subset admits the kit
+      description: A form using every kit class validates as portable; adding a script element still makes it non-portable.
+      status: pending
+    - test_name: legacy kit names are gone
+      description: No file of the repository (kit CSS, its reference, templates, the bridge, the guides) names --ah-success, --ah-error, --ah-warning, --ah-active, the callout modifiers ah-warning, ah-danger, ah-success, or button.ah-primary and button.ah-danger, and the kit CSS defines no alias for them.
+      status: pending
+      vacuity_guard: the scan covers assets/feedback-kit, assets/ui-kit, webui/shared/src/lib and ah-lib/guides and reads at least one file in each
+      falsifying_mutation: re-adding --ah-warning to the kit CSS turns the test red
+    - test_name: a stored form with an old name still renders
+      description: A form using --ah-warning and class ah-danger renders and submits; those elements take the kit's neutral colours.
+      status: pending
+    - test_name: a question form's own script still runs
+      description: A template with an inline script (outside the portable subset) runs it in the sandboxed iframe, is reported portable false, and uses the kit's controls as a script-free form does.
+      status: pending
+
+** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UIK-M1
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] The WebUI loads =ah-ui-kit.scoped.css= and =extension-kit.css= (=ah-panel=, =ah-panel-head=, container-query layouts); a fragment opts in with =class="ah-kit"=.
+    - [ ] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
+    - [ ] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
+    - [ ] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
+    - [ ] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
+
+*** Verification
+    - test_name: extension panel follows a theme switch
+      description: A story mounting a kit fragment in PluginPanelGrid changes the computed colours of its table header, badge and primary button when the theme toolbar switches among Neon Cyan, Figma Clean and Fjord.
+      status: pending
+      vacuity_guard: the fragment contains the ah-kit root and at least one of each control
+      negative_control: a fragment without ah-kit renders identically with and without the kit loaded
+    - test_name: runtime chart drawing is inert
+      description: A data-ah-chart spec containing markup in its labels draws text nodes only; an oversized or malformed spec leaves the figcaption.
+      status: pending
+      falsifying_mutation: building the SVG with innerHTML makes the injected element appear and turns the test red
+    - test_name: tui-kit output
+      description: tui-kit emits only the 16-colour SGR indices of TCT-AREQ2's mapping and the bold, dim and reverse attributes; lines never exceed the width; control characters never pass.
+      status: pending
+    - test_name: plugin frame palette parity
+      description: A TestBackend test composites a plugin frame with SGR 32 under the account theme and draws the theme's success colour; under color_depth none no cell carries a colour.
+      status: pending
+      falsifying_mutation: skipping the remap draws ANSI green and turns the test red
+
+** UIK-M4: Migrate the cloud-fit monitor and the promotion monitor to the Extension Page Kit
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UIK-M3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
+    - [ ] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
+    - [ ] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
+    - [ ] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean.
+
+*** Verification
+    - test_name: first-party plugins use the kit
+      description: Scans the renderWeb output of every plugin under js-libs/plugin-host/plugins for colour literals and raw WebUI tokens.
+      status: pending
+      vacuity_guard: the scan covers at least the two migrated plugins and a non-empty fragment from each
+      falsifying_mutation: adding var(--surface-card) to a plugin's style turns the guard red
+    - test_name: migrated panels follow a theme switch
+      description: Both panels' stories switch between Neon Cyan and Figma Clean with the expected computed colours, and their existing story and unit tests pass.
+      status: pending
+    - test_name: migrated panels keep their layout
+      description: Visual snapshots of both panels before and after the migration differ only where the kit's controls replace a bespoke look, each difference listed for the operator's review.
+      status: pending
+
+*** Manual steps required
+    - The operator reviews the migrated panels' stories in both themes.

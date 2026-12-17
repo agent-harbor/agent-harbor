@@ -1,0 +1,68 @@
+#+TITLE: Any spec edit rebuilds every Rust release output, because the workspace source takes all of specs/
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :observed_in: pin/0.6.29 (718065e9bba9) with the cherry-picked 0.6.29 dry-run fixes (fba6a8391f24 on agents); =nix eval= on gpu-server-001, 2026-12-17
+  :area: nix/packages.nix (=rootFiles=, =rustWorkspaceFiles=, =ah-rust-workspace-src=)
+  :kind: defect
+  :severity: low (no wrong output; a documentation edit costs a full Rust rebuild of every release artefact, ~9 h for x86_64 =ah-release= on a loaded host)
+  :source: light-gate (agent-upgrades), the 0.6.29 re-cut
+  :END:
+
+* Observed
+
+  The 0.6.29 dry-run fixes change only workflows, the Justfile, scripts,
+  tests and =specs/Packaging.md=. Cherry-picked onto =pin/0.6.29=, they
+  changed the drvPath of all three release outputs (x86_64-linux and
+  aarch64-darwin =ah-release=, aarch64-darwin
+  =agent-harbor-macos-app-release=):
+
+  #+begin_example
+  718065e9bba9                 src = /nix/store/ix7078aa...-ah-rust-workspace-src
+  718065e9bba9 + the fixes     src = /nix/store/p6rcfd1b...-ah-rust-workspace-src
+  ... with specs/Packaging.md  src = /nix/store/ix7078aa...-ah-rust-workspace-src
+      restored
+  #+end_example
+
+  =rootFiles= in nix/packages.nix lists =../specs= whole, so every file
+  under =specs/= is a build input of =ah-rust-workspace-src=, and with it of
+  every workspace Rust package. The Justfile, scripts, tests and workflows
+  are not in it.
+
+  The 0.6.29 pin therefore carries those fixes without their
+  =specs/Packaging.md= text, so that the outputs already built, smoked,
+  scanned and cached stay valid.
+
+* What the build reads from specs/
+
+  Seven files, all with =include_str!= (origin/agents, 2026-12-17):
+
+  | File                                             | Read by                                                                 |
+  |--------------------------------------------------+-------------------------------------------------------------------------|
+  | specs/config.schema.expected.json                | crates/config-core/src/schema.rs, crates/ah-agents/tests/agent_config_sac_m10.rs |
+  | specs/Schemas/cache-backend.v1.schema.json       | crates/ah-cache-algebra/src/schema.rs                                   |
+  | specs/Schemas/project-materializer.v1.schema.json | crates/ah-project-materializer/src/schema.rs                            |
+  | specs/CLI/account-limits.md                      | crates/ah-cli/src/account_limits.rs (tests)                             |
+  | specs/Account-Limits-Dashboard.md                | crates/ah-local-db/tests/account_limits_store.rs                        |
+  | specs/Active-Proxy.md                            | crates/ah-active-proxy-bench/tests/m0_acceptance.rs                     |
+  | specs/Active-Proxy-Subprocess-ADR.md             | crates/ah-active-proxy-bench/tests/m0_acceptance.rs                     |
+
+  The other files under =specs/= are not read by any compiled crate.
+
+* Expected
+
+  The source filter includes only what the build reads: the files above
+  (and any a test run inside the derivation opens at run time), not the
+  whole =specs/= tree. A spec edit then changes no release output unless it
+  edits one of those files.
+
+* Notes
+
+  - A guard keeps the list honest: a check that every
+    =include_str!=/=include_bytes!= path under =specs/= is in the fileset
+    (the build already fails with "couldn't read ..." when one is missing,
+    which catches the opposite direction).
+  - Before narrowing it, check that nothing reads =specs/= another way
+    (=rust-embed= folders, =build.rs=, a path under =CARGO_MANIFEST_DIR=).

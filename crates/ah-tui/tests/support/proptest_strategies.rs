@@ -298,7 +298,7 @@ pub fn arb_session_event() -> impl Strategy<Value = SessionEvent> {
 /// Generate a random [`AgentSoftware`] variant from all 13 supported agent types.
 ///
 /// Covers: Codex, Claude, Copilot, Gemini, Opencode, Qwen, CursorCli, Goose,
-/// Acp, CloudCodex, CloudCopilot, CloudCursor, CloudJules. Each agent type
+/// Acp, CloudCodex, CloudCopilot, CloudCursor. Each agent type
 /// has a distinct icon/label in the dashboard, so this exercises all rendering
 /// paths for agent card diversity.
 #[allow(dead_code)]
@@ -316,7 +316,6 @@ pub fn arb_agent_software() -> impl Strategy<Value = AgentSoftware> {
         Just(AgentSoftware::CloudCodex),
         Just(AgentSoftware::CloudCopilot),
         Just(AgentSoftware::CloudCursor),
-        Just(AgentSoftware::CloudJules),
     ]
 }
 
