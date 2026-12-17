@@ -2841,8 +2841,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // registry or the fleet reconciler. Without this the endpoints exist
         // and refuse every call, which is exactly how they shipped until this
         // line was written.
+        let local_onboarding_url = format!(
+            "http://{}:{}",
+            if bound.ip().is_unspecified() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                bound.ip()
+            },
+            bound.port()
+        );
         state.onboarding = Some(std::sync::Arc::new(
-            crate::onboard::backend::CliOnboardingBackend::reloading(),
+            crate::onboard::backend::CliOnboardingBackend::reloading_for_server(
+                local_onboarding_url,
+            ),
         ));
 
         // SC2: when the caller provided a shared SVID issuer (e.g.

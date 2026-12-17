@@ -346,6 +346,40 @@ pub async fn run(args: UploadArgs, json: bool) -> Result<()> {
 ///
 /// As [`run`], except that failed sessions are in the report.
 pub async fn run_upload(args: UploadArgs) -> Result<UploadReport> {
+    run_upload_inner(args, false).await
+}
+
+/// Run a third-party session import triggered by onboarding completion.
+///
+/// Imports all existing sessions for `agents` (returning an empty report
+/// immediately when `agents` is empty, without discovering or uploading).
+/// When `local_server_url` is provided, targets that local single-user REST
+/// server directly (using configured credentials if present, or an
+/// unauthenticated loopback client otherwise, identified by this host's
+/// device ID).
+pub async fn run_upload_for_onboarding(
+    local_server_url: Option<&str>,
+    agents: Vec<SessionFileAgent>,
+) -> Result<UploadReport> {
+    if agents.is_empty() {
+        return Ok(UploadReport::new(
+            local_server_url.map(str::to_owned),
+            false,
+        ));
+    }
+    let args = UploadArgs {
+        server: local_server_url.map(str::to_owned),
+        all: true,
+        agents,
+        ..UploadArgs::default()
+    };
+    run_upload_inner(args, local_server_url.is_some()).await
+}
+
+async fn run_upload_inner(
+    args: UploadArgs,
+    allow_local_unauthenticated: bool,
+) -> Result<UploadReport> {
     let config = crate::config::load_config(None, None, None).context("loading configuration")?;
     let import = ImportConfig::from_resolved(&config.resolved_json).map_err(|e| anyhow!(e))?;
     let server = args.server.clone().or_else(|| import.server.clone());
@@ -372,7 +406,25 @@ pub async fn run_upload(args: UploadArgs) -> Result<UploadReport> {
         };
         (url.map(TargetOrUrl::Url), state)
     } else {
-        let target = credentials::resolve_target(server.as_deref(), &access, &daemon).await?;
+        let target = match credentials::resolve_target(server.as_deref(), &access, &daemon).await {
+            Ok(target) => target,
+            Err(err) if allow_local_unauthenticated => {
+                let Some(url) = server.as_deref() else {
+                    return Err(err);
+                };
+                let client = ah_rest_client::RestClient::from_url(
+                    url,
+                    ah_rest_client::AuthConfig::default(),
+                )
+                .with_context(|| format!("invalid local server URL {url}"))?;
+                ImportTarget {
+                    url: url.to_string(),
+                    client,
+                    credential: CredentialKind::Configured,
+                }
+            }
+            Err(err) => return Err(err),
+        };
         let state = ImportState::open(&state_root, &target.url)?;
         (Some(TargetOrUrl::Target(Box::new(target))), state)
     };

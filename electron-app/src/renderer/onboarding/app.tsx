@@ -12,6 +12,11 @@ import type {
 } from '../../main/onboarding-wizard/wizard-state';
 import { stepNumberIn, wizardTheme } from '../../main/onboarding-wizard/step-plan';
 import { parseThemeSetting } from '@agent-harbor/webui-shared/lib/themes';
+import {
+  AdvancedSettingsButton,
+  AdvancedSettingsDialog,
+} from '../../../../webui/app/src/components/onboarding/AdvancedSettingsDialog';
+import { createOnboardingAdvancedSettingsVM } from '../../../../webui/app/src/components/onboarding/session-import-settings';
 import { ThemeProvider, useTheme } from '../../../../webui/app/src/contexts/ThemeContext';
 
 import { followWebuiMotion } from '../ui-motion';
@@ -35,6 +40,11 @@ const WizardApp = () => {
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
   const theme = useTheme();
+  const advancedSettings = createOnboardingAdvancedSettingsVM({
+    onSelectionChange: selection => {
+      void (window as any).electron?.wizardSetSessionImport?.(selection);
+    },
+  });
 
   onMount(async () => {
     // The WebUI's `ui.motion` / `ui.motionSpeed` (ThemeProvider marks the root).
@@ -51,6 +61,9 @@ const WizardApp = () => {
         setState(result.state);
         setStatus(result.status);
         setBrowserProfiles(result.browserProfiles ?? []);
+        advancedSettings.applySelection(
+          result.state?.sessionImport ?? result.status?.session_import,
+        );
       } else {
         setError(result.error || 'Failed to initialize wizard');
       }
@@ -119,10 +132,13 @@ const WizardApp = () => {
         }
       >
         <div class="wizard-header">
-          <h1 class="wizard-title">Agent Harbor Setup</h1>
-          <div class="wizard-progress" data-testid="wizard-progress">
-            Step {stepNumber()} of {totalSteps()}
+          <div>
+            <h1 class="wizard-title">Agent Harbor Setup</h1>
+            <div class="wizard-progress" data-testid="wizard-progress">
+              Step {stepNumber()} of {totalSteps()}
+            </div>
           </div>
+          <AdvancedSettingsButton vm={advancedSettings} />
         </div>
 
         <div class="wizard-content">
@@ -201,6 +217,7 @@ const WizardApp = () => {
             <CompletionScreen state={state()!} status={status()!} />
           </Show>
         </div>
+        <AdvancedSettingsDialog vm={advancedSettings} />
       </Show>
     </div>
   );
