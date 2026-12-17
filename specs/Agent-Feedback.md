@@ -1027,6 +1027,12 @@ section keeps what is particular to a form.
     values, typed by the control: numbers for `type=number|range`, booleans
     for checkboxes, arrays for multi-selects and repeated names.
   - `data-ah-required` blocks submit until the field is filled.
+  - `data-ah-choice`, on the controls that make up the answer's choice or on
+    an element containing them, marks the choice. A client that refuses an
+    empty answer reads it: when every marked control is empty and the comment
+    is empty, the answer says nothing and is refused (the fleet's questions
+    app, isonim-pm `spec/FastHTML-Ask.md` § 4.4). Agent Harbor's
+    clients accept the attribute and do not act on it yet.
   - Script is needed only for behaviour beyond that, such as a chart that
     redraws on a slider.
   - `AhFeedback.resize()` is automatic: the helper observes the body's size.
@@ -1086,7 +1092,7 @@ form's own:
     `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
 - **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
   `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
-  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
+  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
   `rowspan`, `open`, `style`.
 - **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
   Author CSS, in a `<style>` element or a `style` attribute, is limited to:

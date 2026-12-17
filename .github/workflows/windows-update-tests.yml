@@ -73,6 +73,9 @@ jobs:
   verdict-parity:
     name: Windows updater | verdict parity
     runs-on: [self-hosted, windows, x64]
+    concurrency:
+      group: ${{ github.workflow }}-verdict-parity-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/stable' && github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-') && !startsWith(github.ref, 'refs/heads/pin/')) && format('sha-{0}', github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: true
     timeout-minutes: 60
     steps:
       - name: Generate token for internal submodules
@@ -142,6 +145,9 @@ jobs:
   msi-update-e2e:
     name: Windows updater | MSI update end to end
     runs-on: [self-hosted, windows, x64]
+    concurrency:
+      group: ${{ github.workflow }}-msi-update-e2e-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/stable' && github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-') && !startsWith(github.ref, 'refs/heads/pin/')) && format('sha-{0}', github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: true
     # Windows capacity is scarce; bound a hung run instead of holding a
     # runner. The dev environment's set-up alone is capped at 75 minutes
     # below (see ci.yml's build-electron-windows); the build and the test
