@@ -10459,6 +10459,15 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   { "options": { "project": "storefront", "window": "90d" } }
   ```
 
+  ☐ For a plugin's declared options (2026-12-17, PMON-M8;
+  [Plugin-Framework § Publishing options to a server](../Plugin-Framework.md#publishing-options-to-a-server)),
+  `scope=tenant` only (another scope: `400 scope-unsupported`). Organization
+  owner or operator only (`403` otherwise), with a user login. Each value is validated against the
+  manifest (its type, and a `json` option's `schema`). A failing value is
+  refused `400` with `{ "key", "error" }`, and nothing is written. On success
+  the running plugin host gets `plugin/options` at once. Response:
+  `200 { "options": { … the tenant's stored values … } }`.
+
 - `GET /api/v1/extensions/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   and `PUT /api/v1/extensions/defaults` → read and edit the per-scope enabled set. A
   `PUT` sets or clears the `extensions.{name}.enabled` keys in the scope's `extensions`
@@ -10524,6 +10533,13 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   `outcome: "pending"` with the `detail` naming what blocks it, until an
   install of it with approvals approves it. `outcome: "current"` when it is
   installed already.
+
+  ☐ On a server whose plugins directory is read-only, or that runs its plugin
+  host as a separate service (socket mode; the fleet hub), an install or an
+  update that would stage or replace a `[[ui_plugins]]` part is refused `409`
+  with `code: "plugins-dir-read-only"` and the directory, and nothing is
+  written. Such a server's automatic update pass skips such an Extension
+  ([Plugin-Framework § The packaged plugin host](../Plugin-Framework.md#the-packaged-plugin-host)).
 
 - `GET /api/v1/extensions/{name}/grants` → the installed Extension's parts in
   the caller's organization: for each, `partType`, `partId`, `pluginId`,
