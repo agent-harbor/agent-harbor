@@ -492,20 +492,6 @@ pub const RECORDS: &[ConfigFacetEntry] = &[
         Unsupported(NO_HOST),
         pieces("2026-07-13"),
     ),
-    r(
-        A::CloudJules,
-        VersionScope::Any,
-        SKILLS,
-        Unsupported(NO_HOST),
-        pieces("2026-07-13"),
-    ),
-    r(
-        A::CloudJules,
-        VersionScope::Any,
-        MCP_SERVERS,
-        Unsupported(NO_HOST),
-        pieces("2026-07-13"),
-    ),
     // ---- instructions
     //
     // The native form is the agent's user-level instruction file; the

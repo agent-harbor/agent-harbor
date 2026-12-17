@@ -2810,11 +2810,6 @@ test-windows-sandbox-integration:
 test-windows-sandbox-stress:
     "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p ah-sandbox-interpose-shim -p ah-sandbox-supervisor-proto -p ah-sandbox-windows -p ah-sandbox-windows-e2e-tests -- --include-ignored
 
-# Cloud automation mock pipeline (headless, provider streaming)
-test-cloud-automation-mock:
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-automation-core -- driver_mock_provider_streams_events --nocapture
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo test -p cloud-worker -- tests::worker_emits_provider_events_in_mock_mode --nocapture
-
 test-cloud-automation-playwright-mock:
     cd electron-app && yarn tsc -p ../tests/tools/mock-cloud-agent-service/tsconfig.json
     cd electron-app && node ../tests/tools/mock-cloud-agent-service/dist/playwright-mock.js
@@ -3354,14 +3349,6 @@ build-sbx-helper-release:
 
 legacy-test:
     export RUBYLIB=legacy/ruby/lib && ruby -Ilegacy/ruby/test legacy/ruby/test/run_tests_shell.rb
-
-# Run codex-setup integration tests (Docker-based)
-legacy-test-codex-setup-integration:
-    ./setup-tests/test-runner.sh
-
-# Run the Claude Code cloud setup tests (claude-code-setup + SessionStart hook; no Docker)
-legacy-test-claude-code-setup:
-    ./setup-tests/claude-code-setup-test.sh
 
 # Run only snapshot-related tests (ZFS, Btrfs, and Git providers)
 legacy-test-snapshot:
@@ -7387,7 +7374,6 @@ specs/Agent-Browsers/Agent-Browser-Profiles.md
 specs/Glossary.md
 specs/Long-Horizon-Loop-Driver.milestones.org
 specs/ACP.md
-specs/Cloud-Setup-Mixins.md
 specs/Local-Mode.md
 """, "\n", ",")
 
@@ -7511,8 +7497,12 @@ VENV_COMMIT0 := EVALS_VENV_DIR / "commit0"
 VENV_HARBOR := EVALS_VENV_DIR / "harbor"
 
 # LD_LIBRARY_PATH setup for pip packages with native extensions (numpy, pyarrow, etc.)
-# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded
-EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `c++ --print-file-name=libstdc++.so.6 | xargs dirname` }
+# This ensures libstdc++.so.6 is available on NixOS even if direnv hasn't been reloaded.
+# `just` evaluates every top-level assignment before it runs ANY recipe, so this
+# backtick must not fail where there is no C++ compiler: it is empty there. A CI
+# runner without c++ (gpu-server-001) otherwise failed every recipe, the release
+# fleet-name scan included (dry run 49976735281; tests/runner_tool_fallbacks_contract.py).
+EVALS_LD_LIBRARY_PATH := if os_family() == "windows" { "" } else if os() == "macos" { "" } else { `if command -v c++ >/dev/null 2>&1; then dirname "$(c++ --print-file-name=libstdc++.so.6)"; fi` }
 
 # Helper to run Python with proper LD_LIBRARY_PATH for native extensions
 [private]

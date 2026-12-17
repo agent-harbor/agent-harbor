@@ -79,8 +79,6 @@ pub enum AgentSoftware {
     CloudCopilot,
     /// Cloud-based Cursor (via browser automation)
     CloudCursor,
-    /// Cloud-based Jules (via browser automation)
-    CloudJules,
 }
 
 /// Matching rule used by the canonical [`AgentSoftware`] alias registry.
@@ -321,11 +319,6 @@ const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
         software: AgentSoftware::CloudCursor,
         match_rule: AgentSoftwareAliasMatch::Normalized,
     },
-    AgentSoftwareAlias {
-        alias: "cloudjules",
-        software: AgentSoftware::CloudJules,
-        match_rule: AgentSoftwareAliasMatch::Normalized,
-    },
 ];
 
 impl std::fmt::Display for AgentSoftware {
@@ -406,7 +399,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -471,7 +463,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
             AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
             AgentSoftware::CloudCursor => "cloud-cursor-adapter",
-            AgentSoftware::CloudJules => "cloud-jules-adapter",
         }
     }
 
@@ -504,7 +495,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => &[],   // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCopilot => &[], // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCursor => &[],  // Cloud adapters launch directly in ACP mode
-            AgentSoftware::CloudJules => &[],   // Cloud adapters launch directly in ACP mode
         }
     }
 
@@ -572,7 +562,6 @@ impl AgentSoftware {
                 | AgentSoftware::CloudCodex
                 | AgentSoftware::CloudCopilot
                 | AgentSoftware::CloudCursor
-                | AgentSoftware::CloudJules
         )
     }
 
@@ -627,7 +616,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -666,7 +654,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "Cloud Codex",
             AgentSoftware::CloudCopilot => "Cloud Copilot",
             AgentSoftware::CloudCursor => "Cloud Cursor",
-            AgentSoftware::CloudJules => "Cloud Jules",
         }
     }
 
@@ -698,8 +685,7 @@ impl AgentSoftware {
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => self.display_name(),
+            | AgentSoftware::CloudCursor => self.display_name(),
         }
     }
 
@@ -766,10 +752,9 @@ impl AgentSoftware {
         match self {
             AgentSoftware::Claude => Some("anthropic"),
             AgentSoftware::Codex | AgentSoftware::CloudCodex => Some("openai"),
-            AgentSoftware::Gemini
-            | AgentSoftware::AntiGravity
-            | AgentSoftware::Antigravity
-            | AgentSoftware::CloudJules => Some("google"),
+            AgentSoftware::Gemini | AgentSoftware::AntiGravity | AgentSoftware::Antigravity => {
+                Some("google")
+            }
             AgentSoftware::Grok => Some("xai"),
             AgentSoftware::Cursor | AgentSoftware::CursorCli | AgentSoftware::CloudCursor => {
                 Some("cursor")
@@ -818,7 +803,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ]
     }
 
@@ -1099,23 +1083,21 @@ impl AgentSoftware {
                 last_verified: "2026-07-17",
             },
 
-            Self::Acp
-            | Self::CloudCodex
-            | Self::CloudCopilot
-            | Self::CloudCursor
-            | Self::CloudJules => CredentialSwitchingCapability {
-                preferred_strategy: CredentialSwitchStrategy::FailClosed,
-                subscription_strategy: CredentialSwitchStrategy::FailClosed,
-                fallback_strategy: None,
-                proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
-                billing_model: CredentialBillingModel::Unknown,
-                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
-                reload_behavior: CredentialReloadBehavior::Unknown,
-                source_available: false,
-                requires_fixed_version_impersonation: false,
-                verified_version: "not applicable",
-                last_verified: "2026-05-21",
-            },
+            Self::Acp | Self::CloudCodex | Self::CloudCopilot | Self::CloudCursor => {
+                CredentialSwitchingCapability {
+                    preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                    subscription_strategy: CredentialSwitchStrategy::FailClosed,
+                    fallback_strategy: None,
+                    proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                    billing_model: CredentialBillingModel::Unknown,
+                    subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
+                    reload_behavior: CredentialReloadBehavior::Unknown,
+                    source_available: false,
+                    requires_fixed_version_impersonation: false,
+                    verified_version: "not applicable",
+                    last_verified: "2026-05-21",
+                }
+            }
         }
     }
 
@@ -1262,15 +1244,13 @@ impl AgentSoftware {
             },
             // The generic ACP bridge and cloud browser-automation adapters have
             // no local materialization surface: a piece cannot be hosted here.
-            Self::Acp
-            | Self::CloudCodex
-            | Self::CloudCopilot
-            | Self::CloudCursor
-            | Self::CloudJules => ExtensionTranslationCapability {
-                plugins: ExtensionPieceSupport::Unsupported,
-                verified_version: "not applicable",
-                last_verified: "2026-07-13",
-            },
+            Self::Acp | Self::CloudCodex | Self::CloudCopilot | Self::CloudCursor => {
+                ExtensionTranslationCapability {
+                    plugins: ExtensionPieceSupport::Unsupported,
+                    verified_version: "not applicable",
+                    last_verified: "2026-07-13",
+                }
+            }
         }
     }
 
@@ -1484,10 +1464,9 @@ impl AgentSoftware {
             AgentSoftware::Antigravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
             // Generic ACP bridge and cloud browser-automation adapters have no
             // local provider host to connect-redirect at this layer.
-            AgentSoftware::Acp
-            | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => ProviderModel::BringYourOwnEndpoint,
+            AgentSoftware::Acp | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor => {
+                ProviderModel::BringYourOwnEndpoint
+            }
         }
     }
 
@@ -1503,7 +1482,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ]
     }
 }
@@ -3122,7 +3100,6 @@ mod tests {
             AgentSoftware::Acp,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ] {
             let model = agent.provider_model();
             assert_eq!(model, ProviderModel::BringYourOwnEndpoint, "{agent:?}");

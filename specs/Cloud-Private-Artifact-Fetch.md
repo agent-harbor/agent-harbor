@@ -1,6 +1,6 @@
 # Private Artifacts in Cloud Setup
 
-<!-- cspell:words CENV CPAF devshell Devin Jules octet privite artificats opreations -->
+<!-- cspell:words CENV CPAF devshell octet privite artificats opreations -->
 
 **Status:** ☐ Planned. Specification only; nothing here is implemented. Three authoritative
 requirements (CPAF-AREQ1 to CPAF-AREQ3); CPAF-D1 and CPAF-D2 are decided. The design revisions of
@@ -320,9 +320,7 @@ The operations admit more implementations without changing the other two:
 
 ## Related documents
 
-- [Claude-Code-Cloud-Setup.md](../docs/Claude-Code-Cloud-Setup.md): the Claude Code setup script and
-  SessionStart hook.
-- [Cloud-Setup-Mixins.md](Cloud-Setup-Mixins.md): the setup components the fetch sits beside.
+- [Cloud-Environments.md](Cloud-Environments.md): the per-service setup fragment the fetch runs in.
 - [3rd-Party-Agents/Claude-Code-Web.md](3rd-Party-Agents/Claude-Code-Web.md): CLD-AREQ22, the browser
   route that writes Claude Code environments.
 - [3rd-Party-Agents/Cloud-Coding-Agents-Summary.md](3rd-Party-Agents/Cloud-Coding-Agents-Summary.md):

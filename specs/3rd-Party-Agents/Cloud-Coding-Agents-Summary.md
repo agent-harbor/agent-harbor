@@ -70,12 +70,11 @@
 
 Every subscription above still keeps **some critical cloud configuration or lifecycle controls Web-UI-only** (especially environment creation, OAuth repo linking, network allowlists, secrets/vaults, spend caps, and multi-repo pickers). Agent Harbor closes those gaps using its dedicated browser-automation stack:
 
-- **`crates/cloud-automation-core`** ([src/lib.rs](../../crates/cloud-automation-core/src/lib.rs)): Profile-bound Playwright/Electron automation engine (`agent-browser-profiles`), persistent auth state (`auth_state.json`), hidden background `BrowserWindow` with CDP screencast handoff for interactive login or UI-drift intervention.
-- **`crates/cloud-providers`** ([src/lib.rs](../../crates/cloud-providers/src/lib.rs)): Provider adapters (`CodexAdapter`, `CopilotAdapter`, `CursorClaudeAdapter`) and site adapter design notes (`ChatGPT-Adapter.md`, `Claude-Adapter.md`, `Gemini-Adapter.md`, `Grok-Adapter.md`).
+- **The Electron automation host** (`electron-app/src/main/browser-automation/`): profile-bound automation (`agent-browser-profiles`), a hidden background `BrowserWindow` with CDP screencast handoff for interactive login or UI-drift intervention, and the site adapters with their design notes (`adapters/docs/`: `ChatGPT-Adapter.md`, `Claude-Adapter.md`, `Gemini-Adapter.md`, `Grok-Adapter.md`).
 - **`ah browser` & Browser Automation Specs** ([specs/Browser-Automation/README.md](../Browser-Automation/README.md), [Browser-Command.md](../Browser-Automation/Browser-Command.md)): General-purpose, profile-bound browser scripting CLI using Electron-hosted Chromium (with real-Chrome fallback for interactive OAuth acquisition where Google/Cloudflare block embedded frames).
 - **Recommended division of labor in Agent Harbor:**
   1. **Use native APIs / CLIs wherever they exist** (`ah cloud` for Claude Code on the Web, `gh` / GitHub API for Copilot, `api.cursor.com` + Environments API or `grok cloud send` / `agent --cloud` for the Cursor / Grok Build VM, `codex exec --cloud` (or its ThreadService) for Codex task execution, `agy --remote-agent` for Antigravity).
-  2. **Use `cloud-automation-core` / `cloud-providers` / `ah browser` specifically to close the WebUI-only configuration and lifecycle gaps** tabulated above, rather than scraping what the CLI/API already provides cleanly.
+  2. **Use `ah browser` and the Electron automation host specifically to close the WebUI-only configuration and lifecycle gaps** tabulated above, rather than scraping what the CLI/API already provides cleanly.
   3. **Put repo adaptation under version control whenever possible:** Commit `.agents/environment.json` (Antigravity), `.cursor/environment.json` + Dockerfile (Cursor), `.github/workflows/copilot-setup-steps.yml` (Copilot), and in-repo bootstrap scripts invoked by thin 1-line WebUI setup scripts or `SessionStart` hooks (Claude Code / Codex).
 
 ---

@@ -716,10 +716,6 @@ pub const AGENTS: &[AgentCoverage] = &[
         agent: AgentSoftware::CloudCursor,
         providers: &[LimitProvider::Unknown],
     },
-    AgentCoverage {
-        agent: AgentSoftware::CloudJules,
-        providers: &[LimitProvider::Unknown],
-    },
 ];
 
 /// The sources of `provider`, if the table has it.
@@ -929,8 +925,7 @@ mod tests {
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => AGENTS.iter().any(|entry| entry.agent == agent),
+            | AgentSoftware::CloudCursor => AGENTS.iter().any(|entry| entry.agent == agent),
         }
     }
 
@@ -1187,7 +1182,6 @@ mod tests {
                 }),
             ),
             (AgentSoftware::Qwen, None),
-            (AgentSoftware::CloudJules, None),
             (AgentSoftware::Amp, None),
             (AgentSoftware::Muse, None),
             (AgentSoftware::Zcode, None),

@@ -8422,49 +8422,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cloud-automation-core"
-version = "0.6.29"
-dependencies = [
- "agent-browser-profiles",
- "chrono",
- "crossbeam-channel",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "cloud-providers"
-version = "0.6.29"
-dependencies = [
- "chrono",
- "cloud-automation-core",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "cloud-worker"
-version = "0.1.0"
-dependencies = [
- "agent-browser-profiles",
- "chrono",
- "cloud-automation-core",
- "cloud-providers",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "clru"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -78,7 +78,7 @@ whose terms forbid agents should be set `operator-only`.
 
 ### Non-Goals (v1)
 
-- No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern; the Rust crate `cloud-automation-core` covers that use case for production integrations.
+- No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern.
 - No multi-tab automation inside a single instance. v1 binds one open page per instance; spawn a second instance against a different profile if you need parallelism.
 - No video recording. Use `ah desktop` or the per-service automations when recording is required.
 - No OCR or screenshot diffing. Screenshots are produced verbatim.

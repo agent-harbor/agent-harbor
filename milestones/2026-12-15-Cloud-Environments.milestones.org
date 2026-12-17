@@ -36,7 +36,7 @@
    | CENV-M7 Codex | nixos-ci-bare-002:cenv-m7-codex@agy-cloud-mgr | ~/campaigns/cenv-m7-codex | M3, M4, CODEX-M1 |
    | CENV-M8 Antigravity | nixos-ci-bare-002:cenv-m8-antigravity@agy-cloud-mgr | ~/campaigns/cenv-m8-antigravity | M3, M4, RLP-AREQ9 (Track D) |
    | CENV-M9 fit gating | home-pc:cenv-m9-fit-gating@agy-cloud-mgr | ~/campaigns/cenv-m9-fit-gating | M3, Track B baseline |
-   | CENV-M10 retire the legacy cloud paths | unassigned | | M4 |
+   | CENV-M10 retire the legacy cloud paths | home-pc:cenv-m10-retire-legacy@agy-cloud-mgr | ~/campaigns/cenv-m10-retire-legacy | M4 |
 
 * Milestones
 
@@ -310,15 +310,21 @@
 
 ** CENV-M10: Retire the legacy cloud paths
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M4
    :END:
 
 *** Deliverables
-    - [ ] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
-    - [ ] Remove Jules and Devin code (CENV-AREQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
+    - [X] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
+      2026-12-17: also removed `bins/cloud-worker`, the two crates' only consumer, which nothing ran; the `common-*` helpers only the setup scripts sourced; `setup-tests/` and the hosted-setup-env test that exercised them. The site adapter designs moved from `crates/cloud-providers/docs` beside the Electron adapters. `common-materialize-extensions` stays (remote extension delivery).
+    - [X] Remove Jules and Devin code (CENV-AREQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
+      2026-12-17: `AgentSoftware::CloudJules` and its alias, the TypeScript Jules adapter and its tests, the Electron `jules` provider, the mock service's Jules page, the `cache-surfaces.toml` Jules match and the published OpenAPI enum value; `--cloud` on Gemini is now refused. The fleet's generated `llm-proxy.direct-agents` lists `cloud-jules`, so a retired name there is dropped instead of refusing the configuration (`RETIRED_AGENT_NAMES` in ah-config-types, the scan's one allowance).
 
 *** Verification
     - test_name: no_jules_or_devin_left
+      file: crates/ah-cloud-sessions/tests/no_jules_or_devin_left.rs
       description: a search of crates, specs and scripts finds no Jules or Devin service, agent type or setup script.
-      status: pending
+      status: passing 2026-12-17; 3 of 3 in tests/no_jules_or_devin_left.rs, ah-cloud-sessions 33 of 33
+      vacuity_guard: the scan asserts it read more than 1000 code files and 100 prose files from `git ls-files`, including crates/ah-domain-types/src/agent.rs; no_jules_or_devin_left_rules_catch_planted_references shows each rule reporting a planted agent type, adapter, provider, setup script and spec identifier.
+      negative_control: no_jules_or_devin_left_negative_control shows prose naming the products for another fact (Antigravity's `julesfs` mount, the WebUI Devin benchmarks, OpenDevin), milestone, issue and archive history, and the scanner's own file are not reported.
+      falsifying_mutation: 2026-12-17, re-adding the removed `jules.googleapis.com`/`cloud-jules` match to crates/ah-llm-cost/data/cache-surfaces.toml and a "`cloud-jules`: Google Jules" line to specs/CLI/task.md turned the test red naming exactly those three lines; reverted, green. (Its first full run also caught a real identifier in the CENV-AREQ6 text, which led to narrowing the prose rule.)

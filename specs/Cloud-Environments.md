@@ -649,11 +649,17 @@ Serves: CENV-AREQ2; CPAF-AREQ1.
 Serves: CENV-AREQ6.
 
 - `specs/Cloud-Setup-Mixins.md` (the Ruby `EXTRAS` installer for `nix`, `direnv`, `cachix`) and the
-  per-service `*-setup` scripts at the repository root: the bundle's Nix half provides those tools.
-- `crates/cloud-providers` and `crates/cloud-automation-core`: unused (no crate depends on them),
-  start-URL stubs only. Browser steps go through `ah browser` and the Electron automation host, as
-  CLD-M15 and CODEX-M1 already do.
-- The `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, and every Devin reference.
+  per-service `*-setup` scripts at the repository root with the `common-*` helpers only they
+  sourced: the bundle's Nix half provides those tools, and each service's setup is rendered from
+  the declaration. `common-materialize-extensions`, the remote extension-delivery step, stays.
+- `crates/cloud-providers` and `crates/cloud-automation-core`: start-URL stubs whose only consumer
+  was `bins/cloud-worker`, which nothing ran; all three go. Browser steps go through `ah browser`
+  and the Electron automation host, as CLD-M15 and CODEX-M1 already do; the site adapter designs
+  that lived in `crates/cloud-providers/docs` sit beside those adapters.
+- The Jules agent type, its setup script, its cloud adapters and every Devin reference. `--cloud`
+  on Gemini is refused like on any agent without a cloud variant. A retired agent name in
+  `llm-proxy.direct-agents` is dropped, not refused, so a generated configuration that still lists
+  it keeps loading.
 
 ## Decisions
 

@@ -12,8 +12,8 @@ A TypeScript wrapper script that bridges Rust CLI commands to the cloud coding a
 
 - Command routing: `submit`, `status`, `list`, `pull`, `check-installed`, `check-authenticated`
 - JSON-based input/output for easy Rust integration
-- Support for both Jules Cloud and Cursor Cloud
-- Comprehensive argument parsing (--branch, --headless, --parallel, etc.)
+- Support for Cursor Cloud
+- Comprehensive argument parsing (--branch, --headless, --show, etc.)
 
 **Location:** `/home/zahary/blocksense/agent-harbor/cloud-automation/scripts/cloud-agents/cli-wrapper.ts`
 
@@ -51,7 +51,7 @@ All types match TypeScript interfaces for seamless JSON serialization:
 
 #### Helper Functions
 
-- `validate_agent_name()` - Validates agent name (jules-cloud, cursor-cloud)
+- `validate_agent_name()` - Validates agent name (cursor-cloud)
 - `validate_repo_name()` - Validates repo format (owner/repo)
 - `execute_cli_wrapper()` - Executes TypeScript wrapper via npx tsx
 - `find_workspace_root()` - Locates workspace root directory
@@ -111,7 +111,7 @@ Unit tests for:
 Complete documentation covering:
 
 - Overview and benefits
-- Supported agents (Jules Cloud, Cursor Cloud)
+- Supported agents (Cursor Cloud)
 - Installation and setup
 - All commands with examples
 - Configuration
@@ -154,9 +154,9 @@ execute_cli_wrapper() (invokes Node.js)
     ↓
 npx tsx cli-wrapper.ts (command routing)
     ↓
-JulesCloudAdapter / CursorCloudAdapter (TypeScript)
+CursorCloudAdapter (TypeScript)
     ↓
-jules CLI / Playwright browser automation
+Playwright browser automation
     ↓
 JSON Response
     ↓
@@ -189,7 +189,7 @@ Beautiful terminal output to user
 
 **Rationale:**
 
-- Existing Jules and Cursor adapters are in TypeScript
+- The existing Cursor adapter is in TypeScript
 - Browser automation (Playwright) is TypeScript-native
 - Rapid iteration on cloud service integration
 - Easy testing and mocking
@@ -255,10 +255,7 @@ Configuration via `ah.toml`:
 
 ```toml
 [cloud_automation]
-default_agent = "jules-cloud"
-
-[cloud_automation.jules]
-timeout = 60000
+default_agent = "cursor-cloud"
 
 [cloud_automation.cursor]
 headless = true
@@ -272,7 +269,7 @@ navigation_timeout = 30000
 
 ### Input Validation
 
-- Agent name validation (jules-cloud, cursor-cloud)
+- Agent name validation (cursor-cloud)
 - Repository format validation (owner/repo)
 - Empty prompt detection
 
@@ -389,7 +386,6 @@ All required dependencies already present in `Cargo.toml`:
 
 ### Cloud Service Dependencies
 
-- **Jules Cloud:** `jules` CLI (installed globally via npm)
 - **Cursor Cloud:** Playwright browsers (installed via npm/pnpm)
 
 ## Usage Examples
@@ -398,11 +394,11 @@ All required dependencies already present in `Cargo.toml`:
 
 ```bash
 # 1. Submit task
-ah task cloud submit --agent jules-cloud --repo zah/dotfiles "Add vim-plug plugin manager"
-# Output: Session ID: ses_abc123
+ah task cloud submit --agent cursor-cloud --repo zah/dotfiles "Add vim-plug plugin manager"
+# Output: Session ID: abc123
 
 # 2. Follow progress
-ah agent follow-cloud-task ses_abc123
+ah agent follow-cloud-task abc123
 # Output: Status: running | Progress: Running tests...
 
 # 3. Task completes
@@ -410,7 +406,7 @@ ah agent follow-cloud-task ses_abc123
 #         PR: https://github.com/zah/dotfiles/pull/42
 
 # 4. Pull detailed results
-ah task cloud pull --agent jules-cloud ses_abc123
+ah task cloud pull --agent cursor-cloud abc123
 # Output: Full results with commits, files, changes
 ```
 
@@ -444,8 +440,8 @@ cargo run -p ah-cli -- agent follow-cloud-task --help
 # 4. Test CLI wrapper
 npx tsx scripts/cloud-agents/cli-wrapper.ts --help
 
-# 5. Manual integration test (requires jules CLI)
-cargo run -p ah-cli -- task cloud submit --agent jules-cloud --repo test/repo "test task"
+# 5. Manual integration test (requires a logged-in Cursor browser profile)
+cargo run -p ah-cli -- task cloud submit --agent cursor-cloud --repo test/repo "test task"
 ```
 
 ## Success Criteria
@@ -462,12 +458,12 @@ cargo run -p ah-cli -- task cloud submit --agent jules-cloud --repo test/repo "t
 
 ## Conclusion
 
-This implementation provides a complete CLI integration for cloud coding agents in Agent Harbor. Users can now submit tasks, monitor progress, and retrieve results from Jules Cloud and Cursor Cloud directly from the command line.
+This implementation provides a complete CLI integration for cloud coding agents in Agent Harbor. Users can now submit tasks, monitor progress, and retrieve results from Cursor Cloud directly from the command line.
 
 The implementation is:
 
 - **Not yet verified against the services**: error handling and validation are
-  unit-tested, and the live Jules and Cursor flows are unchecked
+  unit-tested, and the live Cursor flows are unchecked
   ([IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) § Manual Testing
   Checklist)
 - **User-friendly**: Clear commands, beautiful output, comprehensive docs

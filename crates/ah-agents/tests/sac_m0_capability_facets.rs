@@ -171,7 +171,6 @@ const SURVEY_ROWS: &[(
     (AgentSoftware::CloudCodex, UNSUPPORTED, UNSUPPORTED, None),
     (AgentSoftware::CloudCopilot, UNSUPPORTED, UNSUPPORTED, None),
     (AgentSoftware::CloudCursor, UNSUPPORTED, UNSUPPORTED, None),
-    (AgentSoftware::CloudJules, UNSUPPORTED, UNSUPPORTED, None),
 ];
 
 /// The launcher of `software`, if this crate has one.
