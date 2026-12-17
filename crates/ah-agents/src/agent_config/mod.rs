@@ -44,6 +44,7 @@
 
 pub mod agent_sandbox;
 pub mod agent_specific;
+pub mod agents_md;
 pub mod commands;
 pub mod delivery;
 pub mod hooks;
@@ -376,6 +377,13 @@ pub struct LaunchFacts {
     /// world data embedded in this release only (a plan made with no
     /// configuration, as unit tests make).
     pub world_data: Option<ah_lib_loader::AhLib>,
+    /// Whether an LLM API proxy relays the agent's model traffic in this
+    /// launch (request capture, or a managed proxy): `Some(false)` when none
+    /// does, `None` when unknown (`ah agent-config preview`). Without one the
+    /// `agents-md` chain takes its last resort where it would reach the
+    /// proxy (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § Where
+    /// proxy delivery ranks; [`agents_md::proxy_step`]).
+    pub proxy_in_path: Option<bool>,
 }
 
 impl LaunchFacts {

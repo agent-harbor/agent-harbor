@@ -25,6 +25,8 @@ import {
   SYNTHETIC,
   SYNTHETIC_BY_BUNDLE,
   SYNTHETIC_CURSOR,
+  SYNTHETIC_DEVSET,
+  SYNTHETIC_DEVSET_MISSING,
   SYNTHETIC_EXPANDED,
   SYNTHETIC_INCOMPLETE,
   SYNTHETIC_MONTH_LATER,
@@ -78,6 +80,14 @@ export const ByBundle: Story = {
 export const Expanded: Story = {
   name: 'Synthetic: a stale repository expanded',
   args: { state: SYNTHETIC_EXPANDED },
+};
+export const DevelopSet: Story = {
+  name: 'Synthetic: develop set and dependency overlap, Codex Plus',
+  args: { state: SYNTHETIC_DEVSET },
+};
+export const DevelopSetMissing: Story = {
+  name: 'Synthetic: develop set, no closure recorded',
+  args: { state: SYNTHETIC_DEVSET_MISSING },
 };
 export const MonthLater: Story = {
   name: 'Synthetic: a month later, every measurement stale',

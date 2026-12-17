@@ -24,6 +24,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { MAX_SPOOL_FILE_BYTES, parseSpool } from './records.mjs';
 import { recordToPoints } from './store.mjs';
+import { CLOSURES_SCHEMA, closuresDocs, emptyClosures, mergeClosures, parseClosures } from './overlap.mjs';
 
 /** The plugin's id, as in `ah-plugin.json` (its storage directory's name). */
 export const PLUGIN_ID = 'cloud-fit-monitor';
@@ -31,6 +32,12 @@ export const PLUGIN_ID = 'cloud-fit-monitor';
 export const INCOMING = 'incoming';
 export const PROCESSED = 'processed';
 export const REJECTED = 'rejected';
+
+/**
+ * The develop-set closures the worker has accepted (`overlap.mjs`), one
+ * closures document per line, rewritten whole on every change.
+ */
+export const CLOSURES_FILE = 'closures.jsonl';
 
 /** Processed files kept for inspection; older ones are deleted. */
 export const KEEP_PROCESSED = 200;
@@ -108,9 +115,11 @@ export async function writeSpoolFile(incoming, text, hint = 'record') {
  *   files: number,
  *   records: number,
  *   rejected: number,
+ *   closures: number,
  *   problems: string[],
  * }} IngestResult
- *   `rejected` counts rejected lines; `problems` names files that could not be
+ *   `rejected` counts rejected lines; `closures` counts the repositories'
+ *   develop-set closures accepted; `problems` names files that could not be
  *   read or moved (they stay in `incoming/` and are retried).
  */
 
@@ -134,16 +143,27 @@ export async function ingestSpool(storageDir, append, nowMs) {
     .filter(n => !n.startsWith('.') && (n.endsWith('.jsonl') || n.endsWith('.json')))
     .sort();
   /** @type {IngestResult} */
-  const result = { files: 0, records: 0, rejected: 0, problems: [] };
+  const result = { files: 0, records: 0, rejected: 0, closures: 0, problems: [] };
   for (const name of names) {
     const file = join(incoming, name);
     try {
       const info = await stat(file);
       if (!info.isFile()) continue;
-      const parsed =
-        info.size > MAX_SPOOL_FILE_BYTES
-          ? { records: [], rejected: [{ line: 0, reason: `the file is larger than ${MAX_SPOOL_FILE_BYTES} bytes` }], ignored: 0 }
-          : parseSpool(await readFile(file, 'utf8'), nowMs);
+      const text = info.size > MAX_SPOOL_FILE_BYTES ? null : await readFile(file, 'utf8');
+      const closuresDoc = text === null ? null : closuresDocOf(text);
+      /** @type {import('./records.mjs').ParsedSpool} */
+      let parsed;
+      if (text === null) {
+        parsed = { records: [], rejected: [{ line: 0, reason: `the file is larger than ${MAX_SPOOL_FILE_BYTES} bytes` }], ignored: 0 };
+      } else if (closuresDoc !== null) {
+        // A develop-set closures document: merged into the closures file, not the series.
+        const got = parseClosures(closuresDoc, nowMs);
+        if (got.closures.repos.size > 0) {
+          await writeClosures(storageDir, mergeClosures(await readClosures(storageDir), got.closures));
+          result.closures += got.closures.repos.size;
+        }
+        parsed = { records: [], rejected: got.rejected, ignored: 0 };
+      } else parsed = parseSpool(text, nowMs);
       /** @type {Map<string, import('./store.mjs').StoredPoint[]>} */
       const bySeries = new Map();
       for (const r of parsed.records) {
@@ -176,6 +196,62 @@ export async function ingestSpool(storageDir, append, nowMs) {
   }
   await pruneProcessed(join(storageDir, PROCESSED));
   return result;
+}
+
+/**
+ * The text as a closures document, or null when it is not one.
+ *
+ * @param {string} text
+ * @returns {unknown}
+ */
+function closuresDocOf(text) {
+  const t = text.trim();
+  if (!t.startsWith('{') || !t.includes(CLOSURES_SCHEMA)) return null;
+  try {
+    const doc = JSON.parse(t);
+    return doc && doc.schema === CLOSURES_SCHEMA ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The closures the worker has accepted, or none. A line that no longer reads
+ * (a hand edit) is skipped.
+ *
+ * @param {string} storageDir
+ * @returns {Promise<import('./overlap.mjs').ClosureSet>}
+ */
+export async function readClosures(storageDir) {
+  let text;
+  try {
+    text = await readFile(join(storageDir, CLOSURES_FILE), 'utf8');
+  } catch (err) {
+    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return emptyClosures();
+    throw err;
+  }
+  let set = emptyClosures();
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      set = mergeClosures(set, parseClosures(JSON.parse(line), Number.MAX_SAFE_INTEGER).closures);
+    } catch {
+      // skipped
+    }
+  }
+  return set;
+}
+
+/**
+ * Replace the closures file, atomically.
+ *
+ * @param {string} storageDir
+ * @param {import('./overlap.mjs').ClosureSet} set
+ */
+async function writeClosures(storageDir, set) {
+  const tmp = join(storageDir, `.${CLOSURES_FILE}.tmp`);
+  await writeFile(tmp, closuresDocs(set).map(d => `${JSON.stringify(d)}\n`).join(''), { mode: 0o600 });
+  await rename(tmp, join(storageDir, CLOSURES_FILE));
 }
 
 /** Delete all but the newest {@link KEEP_PROCESSED} processed files. @param {string} dir */

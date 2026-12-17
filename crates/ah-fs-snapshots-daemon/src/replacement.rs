@@ -499,10 +499,10 @@ impl ReplacementReporter {
 /// activated version the launcher would run.
 pub fn launcher_version(launcher: &Path, limit: Duration) -> Result<String, String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Instant;
 
-    let mut child = Command::new(launcher)
+    let mut child = crate::supervisor_process::daemon_std_command(launcher)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -872,10 +872,10 @@ pub fn reexec_environment(
 /// start, exits non-zero or runs past the limit fails the replacement
 /// before anything irreversible happens, and the old image keeps serving.
 pub fn probe_launcher(launcher: &Path, limit: Duration) -> Result<(), String> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Instant;
 
-    let mut child = Command::new(launcher)
+    let mut child = crate::supervisor_process::daemon_std_command(launcher)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -1515,7 +1515,7 @@ Fixed by milestone SP2; implemented in
 the organization's set and its history, the publisher interface),
 `crates/ah-rest-server/src/handlers/site_pack_approvals.rs` (the two gates,
 `promote_site_packs` and `publish_site_packs`) and
-`crates/ah-cli/src/extras/site_pack.rs` (`ah extensions site-pack`). A pack an
+`crates/ah-cli/src/extensions/site_pack.rs` (`ah extensions site-pack`). A pack an
 agent wrote in a workspace's `tools/`, shaped as an Extension with a
 `[[site_packs]]` entry (SITE-AREQ1, SITE-AREQ6), leaves the workspace in two
 ways, each behind a person's approval of its exact version.
@@ -2296,6 +2296,41 @@ order, restoring each before-value that has not changed since, and a changed one
 the user instead of being overwritten. Re-running setup replaces the previous plan's resources
 through a new approved plan. The setup session's record (the plan, its decision, each operation
 with its before- and after-values, the self-test result) is kept like any session's.
+
+#### The setup plan and its operations
+
+A setup plan is a list of **typed operations**, each one change with its target and new value:
+
+| Operation           | Target                                                                    | Value               | Reverted by                                                   |
+| ------------------- | ------------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------- |
+| `config_key`        | a configuration key and its scope (`tenant`, `team`, `workspace`, `repo`) | the TOML value      | writing the before-value back, or removing the key it created |
+| `execution_profile` | `ext:<extension>/<id>`                                                    | the profile's table | removing the profile, or restoring the one it replaced        |
+| `state_file`        | a path relative to the Extension's state directory                        | the file's contents | restoring the file, or deleting the one it created            |
+
+Bindings and credential references are not operations yet: a plan that names one is refused
+when it is submitted, and setup asks for them in its report instead.
+
+- **Submitting.** The setup session submits its plan to the hub. The hub checks each operation
+  against what a setup may change (above) and refuses the whole plan on the first that it may
+  not, naming it. A plan it accepts becomes an approval request, a step of kind `setup_plan`
+  bound to the plan's hash, raised by the hub and never by an agent, like a site-pack step; the
+  person decides it under the conditions below.
+- **Applying.** The session asks the hub to apply each operation of the approved plan, in the
+  plan's order. The hub applies an operation only if it is, byte for byte, the next one of the
+  approved plan not yet applied; any other is refused, and nothing is written. Before writing,
+  the hub reads the target's **before-value** (or that it was absent) and records it with the
+  **after-value**, under the owner key (part kind `setup`).
+- **Failing.** An operation that fails stops the plan: no later operation is applied, the
+  operations already applied are reverted in reverse order as below, and the person who approved
+  the plan is told, with each operation left as it was and why.
+- **Reverting.** On removal, disable, an update that drops `[setup]`, or a re-run's new plan,
+  the hub reverts the recorded operations in reverse order. Each is reverted only while its
+  target still holds the after-value (a compare-and-swap write); one the user changed since is
+  left as it is and listed, with both values, in the result and in an inbox item for the user.
+- **The record** of each operation (target, before-value, after-value, applied and reverted
+  times, or why it was left) is kept with the setup session's record.
+
+_Approved 2026-12-16 by ZK (VA-I4 setup plan and operations, with the failure rule)._
 
 #### Conditions from the approval and site-pack lanes
 

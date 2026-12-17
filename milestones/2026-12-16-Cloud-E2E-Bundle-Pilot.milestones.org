@@ -5,8 +5,8 @@
   :last_updated: 2026-12-16
   :current_milestone: CEBP-M1
   :manager: @agy-cloud-mgr
-  :next_steps: Build and publish the nim-libvterm bundle (CEBP-M1); then configure the five services' environments to restore it (CEBP-M2).
-  :executive_summary: Real issue-fixing sessions on five cloud services, each in an environment that restores a public Reprobuild bundle; cache reuse is measured inside every VM.
+  :next_steps: Pilot 4 done on Cursor and Antigravity (verified); Copilot needs the coding agent enabled for zah; Claude Code needs a cleared account (cloud-mgr launches); Codex waits on Track A (install_script not run, no root); cross-host action-cache reuse needs nix tool provisioning (isonim-pm 52c52488).
+  :executive_summary: Pilots 1-4 fixed and independently verified on Cursor and Antigravity (setup 26-290 s from public bundles; runquota's 22 GiB repo-set bundle 112-288 s); action cache local-only across hosts; Copilot, Claude Code and Codex blocked.
   :END:
 
 * Introduction
@@ -54,8 +54,8 @@
 
 *** Deliverables
     - [X] Ledger row R77 quotes the operator's 2026-12-16 13:04-13:11 words.
-    - [ ] Credentials per service recorded in the scorecard (host, account or profile, route).
-    - [ ] A browser login reported to @agy-cloud-mgr for every service that needs one (exact host, profile, URL).
+    - [X] Credentials per service recorded in the scorecard (host, account or profile, route).
+    - [X] A browser login reported to @agy-cloud-mgr for every service that needs one (exact host, profile, URL).
 
 *** Verification
     - test_name: cebp_m0_every_service_has_a_route_or_a_login_request
@@ -69,9 +69,14 @@
    :END:
 
 *** Deliverables
-    - [ ] =repro bundle create nim-libvterm --no-sources= on arch, from a workspace whose action cache holds a passing =repro test= of nim-libvterm; creation wall time, max RSS and each half's sizes recorded.
-    - [ ] Published with =repro bundle publish --to=github:<public repo>=; =restore.sh= and =latest.json= fetched with no credentials.
+    - [X] =repro bundle create nim-libvterm --no-sources= on arch, from a workspace whose action cache holds a passing =repro test= of nim-libvterm; creation wall time, max RSS and each half's sizes recorded.
+    - [X] Published with =repro bundle publish --to=github:<public repo>=; =restore.sh= and =latest.json= fetched with no credentials.
     - [ ] A clean restore in a fresh container from the public URL: wall time, then =repro test= of a fresh nim-libvterm clone reporting action-cache hits.
+      Progress 2026-12-16 (arch:cloud-e2e-pilot):
+      Bundles are built from a minimal public workspace root at fixed paths (=/var/tmp/cebp/ws=, =REPRO_STORE_ROOT=/var/tmp/cebp/repro-store=), with sources included (all public), not =--no-sources=: the native half requires identical absolute paths (Store-Bundles.md §3).
+      Fresh GitHub VMs (metacraft-labs/repro-cloud-bundles =restore-check=): nim-libvterm setup 35-44 s and 135/135 tests; GuiAssert 66 s, =just test= green; isonim-gpui 66 s, =rust-test= and =test= green.
+      Cross-host action-cache reuse: 0 hits. Under =--tool-provisioning=path= records are =local-only=; nix provisioning of nim-libvterm is refused (ambiguous contributors). Within one VM: 632 s to 17 s.
+      Scorecard: reprobuild-pm =Measurements/2026-12-16-Cloud-E2E-Bundle-Pilot.md=.
 
 *** Verification
     - test_name: cebp_m1_public_restore_reuses_the_action_cache
@@ -152,6 +157,7 @@
 
 *** Deliverables
     - [ ] A repo-set bundle carrying nim-shm-lease, nim-shm-queue and reprobuild; sessions on the four services whose disk holds it; Copilot's 14 GB runner is reported as not fitting, or as fitting on a larger runner.
+      Progress 2026-12-17: bundle `runquota` published (created on nixos-ci-bare-002: Nix half 22.3 GiB unpacked / 5.5 GiB compressed; publish 314 s at 136 MB). Fresh GitHub `ubuntu-latest` VM: setup 216-288 s, 60 GiB left on its 145 GiB disk, so Copilot's standard runner holds it. Sessions: Cursor [[https://github.com/metacraft-labs/runquota/pull/61][PR #61]] and Antigravity agent-harbor/runquota `a8307fe`, both verified on fresh VMs. Not yet run: Claude Code, Codex and Copilot (blocked as for M3). Scorecard: reprobuild-pm Measurements §2.7 and §3.
 
 *** Verification
     - test_name: cebp_m6_scorecard_rows_for_runquota

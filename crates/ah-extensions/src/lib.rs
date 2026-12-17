@@ -66,6 +66,8 @@ pub mod revocation;
 pub mod role;
 pub mod runtime_grant_projection;
 pub mod schema;
+/// An Extension's `[setup]` table and its setup plan's typed operations (VA-I4).
+pub mod setup;
 pub mod site_pack;
 pub mod site_pack_promotion;
 pub mod slots;

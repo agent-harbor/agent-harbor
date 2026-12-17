@@ -944,7 +944,7 @@ impl CodeVerifier for CodesignVerifier {
 
 fn codesign(args: &[&str], path: &Path) -> Result<std::process::Output> {
     use ah_process_output::ReliableOutput;
-    std::process::Command::new("/usr/bin/codesign")
+    crate::supervisor_process::daemon_std_command("/usr/bin/codesign")
         .args(args)
         .arg(path)
         .reliable_output()
@@ -953,7 +953,9 @@ fn codesign(args: &[&str], path: &Path) -> Result<std::process::Output> {
 
 fn launchctl(args: &[&str]) -> io::Result<std::process::Output> {
     use ah_process_output::ReliableOutput;
-    std::process::Command::new("/bin/launchctl").args(args).reliable_output()
+    crate::supervisor_process::daemon_std_command("/bin/launchctl")
+        .args(args)
+        .reliable_output()
 }
 
 /// Install the daemon as a macOS LaunchDaemon system service.
@@ -1004,7 +1006,7 @@ pub fn uninstall() -> Result<()> {
     // Step 1: Bootout the daemon
     eprintln!("Stopping daemon...");
 
-    let bootout_result = std::process::Command::new("launchctl")
+    let bootout_result = crate::supervisor_process::daemon_std_command("launchctl")
         .arg("bootout")
         .arg("system")
         .arg(&plist_dest)
@@ -1020,7 +1022,7 @@ pub fn uninstall() -> Result<()> {
         } else {
             // Try legacy unload as fallback
             eprintln!("Bootout failed, trying legacy unload...");
-            let unload_result = std::process::Command::new("launchctl")
+            let unload_result = crate::supervisor_process::daemon_std_command("launchctl")
                 .arg("unload")
                 .arg(&plist_dest)
                 .reliable_output()

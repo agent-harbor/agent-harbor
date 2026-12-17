@@ -124,8 +124,11 @@ impl AcpGateway {
         ) {
             if let Some(listener) = self.listener {
                 let state = transport_state.clone();
+                // The gateway's listener refuses a host it does not answer
+                // to, as every listener of a single-user server does
+                // (crate::host_guard).
+                let app = crate::host_guard::guard(transport::router(state), &self.state.config);
                 tasks.spawn(async move {
-                    let app = transport::router(state);
                     // Small ACP frames go out without waiting for the
                     // previous one's acknowledgement, as on the REST
                     // listener (`Server::serve_with_shutdown`).

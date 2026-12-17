@@ -1,0 +1,110 @@
+{
+ "schema": "ah.cloud-fit.closures.v1",
+ "measuredAt": "2026-12-15T12:00:00Z",
+ "tool": "synthetic",
+ "storePaths": [
+  {
+   "path": "/nix/store/00000000000000000000000000000000-glibc-2.40",
+   "bytes": 104857600
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000001-gcc-13.2.0",
+   "bytes": 314572800
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000002-nim-2.2.0",
+   "bytes": 209715200
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000003-openssl-3.0.13",
+   "bytes": 10485760
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000004-webkitgtk-2.44.1",
+   "bytes": 398458880
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000005-rust-1.80.0",
+   "bytes": 1572864000
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000006-webkitgtk-2.44.1",
+   "bytes": 408944640
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000007-source",
+   "bytes": 5242880
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000008-python3-3.12.4",
+   "bytes": 419430400
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000009-source",
+   "bytes": 6291456
+  },
+  {
+   "path": "/nix/store/00000000000000000000000000000010-mdbook-0.4.40",
+   "bytes": 15728640
+  }
+ ],
+ "repos": [
+  {
+   "repo": "alpha-service",
+   "scope": "main",
+   "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "sourceBytes": 209715200,
+   "directDeps": [
+    "beta-lib",
+    "gamma-app",
+    "delta-docs",
+    "omega-new"
+   ],
+   "pathIds": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ]
+  },
+  {
+   "repo": "beta-lib",
+   "scope": "main",
+   "sourceBytes": 20971520,
+   "directDeps": [],
+   "pathIds": [
+    0,
+    1,
+    2,
+    5,
+    6,
+    7
+   ]
+  },
+  {
+   "repo": "gamma-app",
+   "scope": "main",
+   "sourceBytes": 31457280,
+   "directDeps": [
+    "beta-lib"
+   ],
+   "pathIds": [
+    0,
+    1,
+    2,
+    5,
+    8,
+    9
+   ]
+  },
+  {
+   "repo": "delta-docs",
+   "sourceBytes": 10485760,
+   "pathIds": [
+    0,
+    10
+   ]
+  }
+ ]
+}

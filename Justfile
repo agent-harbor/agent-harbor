@@ -1455,6 +1455,17 @@ test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
+# SAC-M16's AGENTS.md measurement (crates/ah-cli/tests/agent_config_sac_m16.rs):
+# every installed launcher agent, on SAC-M8's matrix harness and stand-in
+# provider, with dummy credentials only. `AH_SAC_M16_AGENTS=claude,codex`
+# narrows the rows; `AH_SAC_MATRIX_RUN=<id>` judges recorded runs again.
+[doc("Run SAC-M16's real-agent AGENTS.md measurement (every installed launcher agent, stand-in provider)")]
+[positional-arguments]
+test-agents-md-e2e *args: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m16 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
@@ -3427,6 +3438,11 @@ lychee-clean-cache:
 # Add URLs to the known-good list (for URLs that fail automated checks)
 allow-urls *urls:
     ./scripts/lychee-allow-urls.sh {{urls}}
+
+# lint-specs' checks (markdownlint, cspell, lychee) on the given spec paths
+# only, every one fatal; for a plan that verifies its own specs.
+lint-spec-paths +paths:
+    scripts/lint-spec-paths.sh {{paths}}
 
 # Spell-check Markdown with cspell (uses default dictionaries unless configured)
 md-spell:
@@ -5836,6 +5852,12 @@ check-public-channels *args:
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
     @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"
+
+# AHE-M1: validate that the Electron build workflow builds exactly the tag
+# electron/build.toml names, applies every patch or fails, never runs inside
+# release.yml, and records each archive's hash (electron_build_contract).
+test-electron-build-contract:
+    @bash "{{root-dir}}/tests/electron-build-contract-test"
 
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
@@ -9660,9 +9682,10 @@ build-cli-darwin-x64:
 #   Run this target once on an arm64 host and once on an x64 host, or use
 #   cross-compilation support if available in the upstream flake inputs.
 #
-# claude-code-acp is a launcher that runs the adapter's JS with the app's
-# Electron as Node.js; the JS and the pinned Claude Code it runs are staged in
-# claude-code-acp-runtime/ beside it (K1 (a), specs/Packaging.md "Bundled AI agents").
+# claude-code-acp is a launcher that runs the adapter's JS on the node on PATH
+# (until ah-node, AHE-M3); the JS and the pinned Claude Code it runs are staged
+# in claude-code-acp-runtime/ beside it (specs/Packaging.md PKG-AREQ11 and
+# "Bundled AI agents").
 #
 # Output: target/<current-triple>/release/{codex,codex-code-mode-host,codex-acp,claude-code-acp,claude-code-acp-runtime/}
 build-ai-agents-darwin:

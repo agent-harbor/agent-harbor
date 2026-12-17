@@ -119,6 +119,7 @@ pub mod site_pack_approvals;
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
 pub mod endpoint_approvals;
+pub mod extension_setup;
 pub mod llm_proxy;
 pub mod operations;
 pub mod responsibilities;
@@ -151,6 +152,7 @@ pub mod vm_sessions;
 pub mod voice;
 pub mod voice_endpoints;
 pub mod voice_engine_calls;
+pub mod voice_inbox_mode;
 pub mod voice_notes;
 pub mod voice_rings;
 pub mod watch;

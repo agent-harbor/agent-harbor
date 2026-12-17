@@ -69,9 +69,10 @@
   - =sed 's/\x1b\[[0-9;]*m//g' agent-harbor.log* | grep ah::live_usage=;
   - lines counted per =source=, per =counted=, and per 10 ms bucket (=cut -c12-21 | uniq -c=).
 
-  The code was read on origin/agents 2a5610a4bf. None of these files changed
-  between a8db5052db (0.6.26) and 2a5610a4bf, except =record.rs= in unrelated
-  parts:
+  The code was read on origin/agents 2a5610a4bf. Between a8db5052db (0.6.26)
+  and 2a5610a4bf, none of these files changed in its gap handling. =record.rs=
+  changed in unrelated parts, and =crates/ah-llm-cost/src/live_usage.rs= in
+  2238ee29d3 (overload resumes), which touches nothing gap-related:
   - =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs=;
   - =crates/ah-tui/src/live_usage_feed.rs=;
   - =crates/ah-rest-server/src/proxy_usage.rs=;

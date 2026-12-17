@@ -1487,6 +1487,13 @@ impl Server {
             // separate secret needs provisioning.
             let front_door = hosted_front_door_config(config);
             app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        } else {
+            // Every listener serving this application (REST, TLS, the
+            // token-only session listener) of a single-user server refuses a
+            // host it does not answer to, before any route or other
+            // middleware (crate::host_guard; a multi-tenant deployment's
+            // front door owns its host policy).
+            app = crate::host_guard::guard(app, config);
         }
 
         app
@@ -1605,6 +1612,16 @@ impl Server {
             .route(
                 "/manager/urgent-calls/:call_id/respond",
                 post(handlers::voice_rings::respond_urgent_call),
+            )
+            // The inbox voice mode (VCP-M1f; `crate::voice_inbox_mode`).
+            .route(
+                "/voice/inbox-mode",
+                post(handlers::voice_inbox_mode::start_inbox_mode)
+                    .delete(handlers::voice_inbox_mode::stop_inbox_mode),
+            )
+            .route(
+                "/manager/inbox-items/:item_id/brief",
+                get(handlers::voice_inbox_mode::get_inbox_item_brief),
             )
             .route("/voice/rings", get(handlers::voice_rings::list_rings))
             .route(
@@ -1746,6 +1763,20 @@ impl Server {
             .route(
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
+            )
+            // An Extension's setup plan (VA-I4; Extensions.md § "The setup
+            // plan and its operations").
+            .route(
+                handlers::extension_setup::PLANS_ROUTE,
+                post(handlers::extension_setup::submit_plan),
+            )
+            .route(
+                handlers::extension_setup::APPLY_ROUTE,
+                post(handlers::extension_setup::apply_operation),
+            )
+            .route(
+                handlers::extension_setup::SETUP_ROUTE,
+                get(handlers::extension_setup::get_setup),
             )
             // Extension management (EX5): info, remove, publish.
             .route(

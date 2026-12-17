@@ -6,6 +6,7 @@
 use crate::fuse_manager::AgentHarborFsFuseManager;
 use crate::interpose_manager::AgentHarborFsInterposeManager;
 use crate::server::{PeerCred, authorize_zfs_mountpoint};
+use crate::supervisor_process::daemon_command;
 use crate::types::{
     AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
     AgentHarborFsInterposeMountRequest, Response, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
@@ -19,7 +20,6 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
-use tokio::process::Command;
 #[cfg(target_os = "macos")]
 use tracing::info;
 use tracing::{debug, error, warn};
@@ -3304,7 +3304,7 @@ pub const BTRFS_QGROUP_DISABLED_MARKER: &str = "btrfs_qgroup_disabled";
 pub async fn handle_zfs_list_snapshot(snapshot_id: String) -> Response {
     debug!(operation = "zfs_list_snapshot", snapshot_id = %snapshot_id, "Querying ZFS snapshot usage");
 
-    let output = std::process::Command::new("zfs")
+    let output = crate::supervisor_process::daemon_std_command("zfs")
         .args([
             "list",
             "-t",
@@ -3472,7 +3472,7 @@ async fn run_command(program: &str, args: &[&str]) -> Result<Output, String> {
     debug!(operation = "run_command", program = %program, args = ?args, "Running command");
 
     let started = std::time::Instant::now();
-    let spawned = Command::new(program)
+    let spawned = daemon_command(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -6084,7 +6084,7 @@ mod macos_reset {
 
     /// Run a command and capture stdout only when it exits 0.
     async fn run_capture_ok(program: &str, args: &[&str]) -> Option<String> {
-        let output = Command::new(program)
+        let output = daemon_command(program)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -6101,7 +6101,7 @@ mod macos_reset {
     /// Run a command and capture stdout regardless of exit status. `plutil -p`
     /// and `lsof` can exit non-zero yet still emit the output we parse.
     async fn run_capture_any(program: &str, args: &[&str]) -> String {
-        match Command::new(program)
+        match daemon_command(program)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -6156,7 +6156,7 @@ mod macos_reset {
         // 1. Kill fskitd. NOT SIP-blocked (unlike `launchctl kickstart -k`); it
         //    is launch-on-demand and stays down until the next FSKit operation.
         //    The daemon runs as root, so no `sudo`.
-        let _ = Command::new("killall").arg("fskitd").output().await;
+        let _ = daemon_command("killall").arg("fskitd").output().await;
 
         // Give launchd/the kernel a moment to tear it down.
         for _ in 0..5 {
@@ -6186,7 +6186,7 @@ mod macos_reset {
         if !std::path::Path::new(LIVEFSD_SETTINGS_PATH).exists() {
             return;
         }
-        match Command::new("/usr/libexec/PlistBuddy")
+        match daemon_command("/usr/libexec/PlistBuddy")
             .args([
                 "-c",
                 "Delete :mounts",
@@ -6218,7 +6218,7 @@ mod macos_reset {
     /// `scripts/detach-cache-image-attachments.sh`, scoped to AH's own images so
     /// unrelated user disk images are never touched.
     async fn reclaim_cache_attachments() {
-        let plist = match Command::new("hdiutil")
+        let plist = match daemon_command("hdiutil")
             .args(["info", "-plist"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -6250,16 +6250,16 @@ mod macos_reset {
             };
             // Cleanly unmount any volume on this device first (never `-f`).
             for mount_point in mount_points_for_dev(&mount_output, &dev) {
-                let _ = Command::new("umount").arg(&mount_point).output().await;
+                let _ = daemon_command("umount").arg(&mount_point).output().await;
             }
-            let detached = Command::new("hdiutil")
+            let detached = daemon_command("hdiutil")
                 .args(["detach", &dev])
                 .output()
                 .await
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if !detached {
-                let _ = Command::new("hdiutil").args(["detach", "-force", &dev]).output().await;
+                let _ = daemon_command("hdiutil").args(["detach", "-force", &dev]).output().await;
             }
             info!(
                 operation = "reset_fskit_reclaimed_attachment",
@@ -6273,7 +6273,7 @@ mod macos_reset {
     /// Convert an XML plist (`hdiutil info -plist` output) to JSON via `plutil`.
     async fn plutil_to_json(plist: &[u8]) -> Option<String> {
         use tokio::io::AsyncWriteExt;
-        let mut child = Command::new("plutil")
+        let mut child = daemon_command("plutil")
             .args(["-convert", "json", "-o", "-", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -6436,7 +6436,7 @@ pub async fn handle_recover_agentharborfs_wedge() -> Response {
     let mut steps: Vec<String> = Vec::new();
 
     // 1. Kill the (deadlocked) AgentHarborFSKitExtension.
-    match tokio::process::Command::new("killall")
+    match daemon_command("killall")
         .args(["-9", "AgentHarborFSKitExtension"])
         .output()
         .await
@@ -6448,13 +6448,13 @@ pub async fn handle_recover_agentharborfs_wedge() -> Response {
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
     // 2. Force-unmount every live AgentHarborFS mount and detach its device.
-    let mount_output = tokio::process::Command::new("mount")
+    let mount_output = daemon_command("mount")
         .output()
         .await
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     for mp in parse_live_fskit_mounts(&mount_output) {
-        let _ = tokio::process::Command::new("umount").args(["-f", &mp]).output().await;
+        let _ = daemon_command("umount").args(["-f", &mp]).output().await;
         // `<dev> on <mp> (AgentHarborFS, …)` — recover the device for this mount.
         if let Some(dev) = mount_output.lines().find_map(|line| {
             let mut it = line.split_whitespace();
@@ -6465,10 +6465,7 @@ pub async fn handle_recover_agentharborfs_wedge() -> Response {
                 None
             }
         }) {
-            let _ = tokio::process::Command::new("hdiutil")
-                .args(["detach", "-force", &dev])
-                .output()
-                .await;
+            let _ = daemon_command("hdiutil").args(["detach", "-force", &dev]).output().await;
         }
         steps.push(format!("force-unmounted {mp}"));
     }
@@ -6693,8 +6690,6 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
     // branch ran on the host; the workspace lint otherwise steers to `tracing`.
     #[allow(clippy::disallowed_methods)]
     async fn e2e_fskit_reset_recovers_wedged_daemon() {
-        use tokio::process::Command as TokioCommand;
-
         // Detection must run against the live host without panicking.
         let detection = macos_reset_detect_for_test().await;
 
@@ -6739,10 +6734,10 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
         let _ = std::fs::remove_file(&image);
 
         // 1. Sparse backing image (negligible disk until written).
-        let _ = TokioCommand::new("mkfile").args(["-n", "64m"]).arg(&image).output().await;
+        let _ = daemon_command("mkfile").args(["-n", "64m"]).arg(&image).output().await;
 
         // 2. Attach as a raw block device, no mount.
-        let attach = TokioCommand::new("hdiutil")
+        let attach = daemon_command("hdiutil")
             .args([
                 "attach",
                 "-imagekey",
@@ -6763,7 +6758,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
             // 3. Mount via FSKit (needs the extension). If it fails, the host
             //    lacks the extension — skip the induce and fall through to the
             //    reset assertions, which still validate zombie-free recovery.
-            let _ = TokioCommand::new("mount")
+            let _ = daemon_command("mount")
                 .args(["-F", "-t", FSKIT_FS_TYPE, device])
                 .arg(&mount_point)
                 .output()
@@ -6771,7 +6766,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
             // 4. Induce the zombie: force-unmount a live FSKit volume.
-            let _ = TokioCommand::new("umount").arg("-f").arg(&mount_point).output().await;
+            let _ = daemon_command("umount").arg("-f").arg(&mount_point).output().await;
         }
 
         // 5. Run the reset with force (no live mount should remain after the
@@ -6793,7 +6788,7 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)
 
         // Cleanup best-effort.
         if let Some(device) = device.as_ref() {
-            let _ = TokioCommand::new("hdiutil").args(["detach", device]).output().await;
+            let _ = daemon_command("hdiutil").args(["detach", device]).output().await;
         }
         let _ = std::fs::remove_file(&image);
         let _ = std::fs::remove_dir(&mount_point);

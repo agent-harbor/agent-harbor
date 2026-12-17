@@ -1626,7 +1626,7 @@ AH controls the executor's provisioning step — either via a
 long-lived enrollment ceremony (§3.5) or via a per-VM first-boot
 bootstrap (§3.7).
 
-**Managed agent sandboxes** (Codex Cloud, Google Jules, GitHub
+**Managed agent sandboxes** (Codex Cloud, Antigravity Remote Agents, GitHub
 Coding Agent, Claude.ai Code's hosted sandbox, Cursor's hosted
 agents) do not give AH that control. The third-party provider owns
 the VM, owns its lifecycle, and runs the agent process inside it;

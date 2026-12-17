@@ -2380,6 +2380,14 @@ filter = 'package(ah-cli) & binary(=agent_config_sac_m8)'
 slow-timeout = { period = "120s", terminate-after = 30, grace-period = "30s" }
 
 [[profile.single.overrides]]
+# SAC-M16's AGENTS.md measurement (`just test-agents-md-e2e`): the
+# measurement test runs every variant of every installed launcher agent one
+# after another (about 30 runs, each bounded at 240s by the harness and about
+# a minute in practice), and the verification test reuses the default runs.
+filter = 'package(ah-cli) & binary(=agent_config_sac_m16)'
+slow-timeout = { period = "120s", terminate-after = 60, grace-period = "30s" }
+
+[[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_1_interpose/)'
 test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

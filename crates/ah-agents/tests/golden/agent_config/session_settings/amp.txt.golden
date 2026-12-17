@@ -31,6 +31,7 @@ files:
      }
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   effort | partial | an Amp mode also chooses the model, the system prompt and the tools; `--mode high`
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | delivered | a `reject` rule for `<root>/workspace/secrets/**` in `amp.permissions` of the session's Amp settings (`--settings-file`, over the user's own)

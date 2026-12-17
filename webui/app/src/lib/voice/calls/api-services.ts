@@ -33,7 +33,7 @@ import type { CallsServices, MicrophoneResult, Surface } from './rings';
 
 /** The REST client's methods the services use. */
 export type CallsApi = Pick<ApiClient, 'voiceRingEventsUrl' | 'respondToVoiceRing'> &
-  Partial<Pick<ApiClient, 'declareVoiceSurface'>>;
+  Partial<Pick<ApiClient, 'declareVoiceSurface' | 'startInboxVoiceMode' | 'stopInboxVoiceMode'>>;
 
 export interface ApiCallsServicesOptions {
   /** The `EventSource` constructor; absent, no ring stream is followed. */
@@ -191,6 +191,18 @@ export function createApiCallsServices(
       api.respondToVoiceRing(ring, response, surface, laterUntil),
     requestMicrophone: () => askMicrophone(options.mediaDevices),
     wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
+    ...inboxModeRoutes(api),
+  };
+}
+
+/** The inbox voice mode's routes, when the client has them (WCALL-AREQ6). */
+function inboxModeRoutes(api: CallsApi): Pick<CallsServices, 'startInboxMode' | 'stopInboxMode'> {
+  const start = api.startInboxVoiceMode;
+  const stop = api.stopInboxVoiceMode;
+  if (!start || !stop) return {};
+  return {
+    startInboxMode: (on: Surface) => start.call(api, on),
+    stopInboxMode: () => stop.call(api),
   };
 }
 

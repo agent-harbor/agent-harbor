@@ -7,7 +7,7 @@
 - Status: Implemented (`✓`)
 - Dual-mode architecture (interpose Detours hooks & AppContainer): `✓` ([`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
 - WinFsp Filesystem Provider: `✓` ([`crates/agentharborfs-winfsp-host`](../../crates/agentharborfs-winfsp-host))
-- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job.rs`](../../crates/ah-sandbox-windows/src/job.rs))
+- Job Object Resource Governance: `✓` ([`crates/ah-sandbox-windows/src/job_object.rs`](../../crates/ah-sandbox-windows/src/job_object.rs))
 - Path Policy & Blacklisting: `✓` ([`crates/ah-sandbox-windows/src/cache_paths.rs`](../../crates/ah-sandbox-windows/src/cache_paths.rs), [`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 

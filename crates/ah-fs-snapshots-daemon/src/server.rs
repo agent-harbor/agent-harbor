@@ -13,6 +13,7 @@ use crate::operations::{
     handle_zfs_list_snapshots, handle_zfs_renew_lease, handle_zfs_snapshot_owned,
     handle_zfs_unmount_exact, handle_zfs_unmount_owned,
 };
+use crate::supervisor_process::daemon_command;
 use crate::types::{
     AgentHarborFsFuseMountRequest, AgentHarborFsInterposeMountHints,
     AgentHarborFsInterposeMountRequest, Request, Response,
@@ -26,7 +27,6 @@ use std::sync::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant, timeout};
@@ -133,18 +133,139 @@ impl Drop for ReceivedFdGuard {
     }
 }
 
+/// Receive one chunk of a client request together with the descriptors
+/// passed with it as `SCM_RIGHTS`.
+///
+/// SECURITY (SEC-720): the daemon serves requests concurrently and spawns
+/// children for some of them, so a descriptor received for one request must
+/// never reach a child spawned for another: it would hand that child a
+/// terminal, pipe or file of another (possibly another user's) request.
+/// Every received descriptor is therefore close-on-exec from the moment it
+/// exists in this process:
+///
+/// - Linux receives with `MSG_CMSG_CLOEXEC`, so the kernel installs the
+///   descriptors close-on-exec atomically.
+/// - Other Unix systems (macOS has no `MSG_CMSG_CLOEXEC`) set `FD_CLOEXEC`
+///   on each descriptor right after `recvmsg`.
+///
+/// In addition, every child the daemon spawns (request workloads,
+/// supervised transports and helper tools) is created with
+/// `daemon_command` or `daemon_std_command` (`supervisor_process.rs`),
+/// whose `pre_exec` hook marks every descriptor above 2 close-on-exec in
+/// the child before `execve`.
+#[cfg(unix)]
+fn recv_request_chunk(
+    fd: std::os::unix::io::RawFd,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, ReceivedFdGuard)> {
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::io::IoSliceMut;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flags = MsgFlags::MSG_CMSG_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let flags = MsgFlags::empty();
+
+    // `fd_count` is encoded as a u8 in the wire protocol. Sizing for its full
+    // range keeps a malformed request from forcing MSG_CTRUNC and making
+    // received descriptors uninspectable.
+    let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; u8::MAX as usize]);
+    let mut iov = [IoSliceMut::new(&mut *buf)];
+    let msg =
+        recvmsg::<()>(fd, &mut iov, Some(&mut cmsg_space), flags).map_err(std::io::Error::from)?;
+    let bytes = msg.bytes;
+    let mut batch = ReceivedFdGuard::new(Vec::new());
+    for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
+        if let ControlMessageOwned::ScmRights(fds) = cmsg {
+            batch.extend(fds);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    for &received in batch.as_slice() {
+        // SAFETY: `received` was just installed in this process by recvmsg
+        // and is owned by `batch`; F_SETFD changes only its descriptor flags.
+        // On failure `batch` closes every received descriptor.
+        if unsafe { libc::fcntl(received, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((bytes, batch))
+}
+
+/// Mark `fd` close-on-exec.
+#[cfg(unix)]
+fn set_fd_cloexec(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: F_SETFD changes only the descriptor flags of `fd`; an invalid
+    // descriptor yields -1 with errno set.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Mark both ends of a PTY pair the daemon allocated close-on-exec.
+///
+/// SECURITY (SEC-720): openpty(3) does not set close-on-exec; the master
+/// lives as long as the session and neither end may reach a child spawned
+/// for another request.
+#[cfg(unix)]
+fn mark_pty_cloexec(pty: &nix::pty::OpenptyResult) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    set_fd_cloexec(pty.master.as_raw_fd())?;
+    set_fd_cloexec(pty.slave.as_raw_fd())
+}
+
+/// Duplicate a received descriptor for a child's stdio.
+///
+/// SECURITY (SEC-720): the copy is close-on-exec (`F_DUPFD_CLOEXEC`), so
+/// a child spawned concurrently for another request cannot inherit it while
+/// it waits in this request's `Command`. The child it is meant for still
+/// gets it: in the child, std copies each stdio descriptor onto 0, 1 or 2
+/// with `dup2`, and `dup2` clears `FD_CLOEXEC` on the target (std's own
+/// stdio pipes rely on this, they are created close-on-exec too); a source
+/// that already is 0, 1 or 2 is first moved above 2 by std. See `do_exec` and
+/// `Stdio::to_child_stdio` in
+/// <https://github.com/rust-lang/rust/blob/1.94.1/library/std/src/sys/process/unix/unix.rs>
+/// and
+/// <https://github.com/rust-lang/rust/blob/1.94.1/library/std/src/sys/process/unix/common.rs>;
+/// tokio's `Command` hands its stdio to std's.
 #[cfg(unix)]
 fn duplicate_fd_for_child(
     fd: std::os::unix::io::RawFd,
 ) -> std::io::Result<std::os::unix::io::RawFd> {
-    // SAFETY: dup has no Rust-level aliasing requirements; it returns a fresh
-    // descriptor or -1 with errno set.
-    let duped = unsafe { libc::dup(fd) };
+    // SAFETY: F_DUPFD_CLOEXEC has no Rust-level aliasing requirements; it
+    // returns a fresh descriptor or -1 with errno set.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
     if duped < 0 {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(duped)
     }
+}
+
+/// The stdin, stdout and stderr of a child whose terminal is the PTY slave
+/// `slave_fd`, which this takes ownership of: stdin is `slave_fd` itself,
+/// stdout and stderr are close-on-exec copies of it
+/// ([`duplicate_fd_for_child`]), so none of the three can reach a child
+/// spawned concurrently for another request. On error every descriptor,
+/// `slave_fd` included, is closed.
+#[cfg(unix)]
+fn pty_slave_stdio_for_child(
+    slave_fd: std::os::unix::io::RawFd,
+) -> std::io::Result<[std::fs::File; 3]> {
+    use std::os::unix::io::FromRawFd;
+
+    // SAFETY: the caller hands over ownership of `slave_fd`, and the copies
+    // are fresh descriptors owned by nothing else; each is closed once, when
+    // its `File` drops.
+    let stdin = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    let stdout = duplicate_fd_for_child(slave_fd)?;
+    let stdout = unsafe { std::fs::File::from_raw_fd(stdout) };
+    let stderr = duplicate_fd_for_child(slave_fd)?;
+    let stderr = unsafe { std::fs::File::from_raw_fd(stderr) };
+    Ok([stdin, stdout, stderr])
 }
 
 #[cfg(unix)]
@@ -158,7 +279,7 @@ fn duplicate_fds_for_child(
             Ok(duped) => out.push(duped),
             Err(err) => {
                 for duped in out {
-                    // SAFETY: descriptors in `out` were created by dup above.
+                    // SAFETY: descriptors in `out` were created above.
                     unsafe {
                         libc::close(duped);
                     }
@@ -1497,8 +1618,6 @@ async fn handle_client(
         "Handling new client connection"
     );
 
-    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
-    use std::io::IoSliceMut;
     use std::os::unix::io::AsRawFd;
 
     // Capture peer credentials before any reads. Used by privileged
@@ -1615,26 +1734,7 @@ async fn handle_client(
             }
 
             let recv_result = socket.try_io(Interest::READABLE, || {
-                // `fd_count` is encoded as a u8 in the wire protocol. Sizing
-                // for its full range keeps a malformed request from forcing
-                // MSG_CTRUNC and making received descriptors uninspectable.
-                let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; u8::MAX as usize]);
-                let mut iov = [IoSliceMut::new(&mut buf[..])];
-                let msg = recvmsg::<()>(
-                    socket.as_raw_fd(),
-                    &mut iov,
-                    Some(&mut cmsg_space),
-                    MsgFlags::empty(),
-                )
-                .map_err(std::io::Error::from)?;
-                let bytes = msg.bytes;
-                let mut batch = ReceivedFdGuard::new(Vec::new());
-                for cmsg in msg.cmsgs().map_err(std::io::Error::from)? {
-                    if let ControlMessageOwned::ScmRights(fds) = cmsg {
-                        batch.extend(fds);
-                    }
-                }
-                Ok((bytes, batch))
+                recv_request_chunk(socket.as_raw_fd(), &mut buf[..])
             });
 
             match recv_result {
@@ -3075,7 +3175,7 @@ impl DaemonState {
             );
         }
 
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = daemon_command(&argv[0]);
         // tokio::process::Command exposes arg0 as an inherent method (no CommandExt
         // import needed); mirrors the handle_run_elevated path below.
         #[cfg(unix)]
@@ -3136,38 +3236,28 @@ impl DaemonState {
                     slave_fd
                 ),
             );
-            unsafe {
-                let slave_stdout_fd = libc::dup(slave_fd);
-                let slave_stderr_fd = libc::dup(slave_fd);
-                if slave_stdout_fd < 0 || slave_stderr_fd < 0 {
-                    libc::close(slave_fd);
-                    if slave_stdout_fd >= 0 {
-                        libc::close(slave_stdout_fd);
+            let [slave_stdin, slave_stdout, slave_stderr] =
+                match pty_slave_stdio_for_child(slave_fd) {
+                    Ok(stdio) => stdio,
+                    Err(err) => {
+                        return Response::error(format!(
+                            "failed to duplicate sandbox PTY stdio fd: {err}"
+                        ));
                     }
-                    if slave_stderr_fd >= 0 {
-                        libc::close(slave_stderr_fd);
-                    }
-                    return Response::error(format!(
-                        "failed to duplicate sandbox PTY stdio fd: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_fd,
-                )));
-                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stdout_fd,
-                )));
-                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stderr_fd,
-                )));
-            }
+                };
+            cmd.stdin(std::process::Stdio::from(slave_stdin))
+                .stdout(std::process::Stdio::from(slave_stdout))
+                .stderr(std::process::Stdio::from(slave_stderr));
             // No PTY master relay needed here - CLI owns the master and handles the relay
         } else if use_pty {
             // stdio_mode == 2: Daemon creates PTY pair locally.
             // This is the fallback when the CLI cannot send FDs via SCM_RIGHTS.
             match nix::pty::openpty(None, None) {
                 Ok(pty) => {
+                    // SECURITY (SEC-720): see `mark_pty_cloexec`.
+                    if let Err(err) = mark_pty_cloexec(&pty) {
+                        return Response::error(format!("failed to set up sandbox PTY: {err}"));
+                    }
                     let master_file: std::fs::File = pty.master.into();
                     let master_fd_raw = master_file.as_raw_fd();
                     pty_master_fd = Some(master_fd_raw);
@@ -3177,22 +3267,20 @@ impl DaemonState {
                     pty_writer = Some(w);
 
                     let slave_file: std::fs::File = pty.slave.into();
-                    let slave_stdout_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
-                    let slave_stderr_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
+                    // `File::try_clone` duplicates with F_DUPFD_CLOEXEC.
+                    let (slave_stdout, slave_stderr) =
+                        match (slave_file.try_clone(), slave_file.try_clone()) {
+                            (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+                            (Err(err), _) | (_, Err(err)) => {
+                                return Response::error(format!(
+                                    "failed to duplicate sandbox PTY stdio fd: {err}"
+                                ));
+                            }
+                        };
 
-                    cmd.stdin(std::process::Stdio::from(
-                        slave_file.try_clone().unwrap_or_else(|_| unsafe {
-                            std::fs::File::from_raw_fd(libc::dup(slave_file.as_raw_fd()))
-                        }),
-                    ))
-                    .stdout(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stdout_fd)
-                    }))
-                    .stderr(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stderr_fd)
-                    }));
+                    cmd.stdin(std::process::Stdio::from(slave_file))
+                        .stdout(std::process::Stdio::from(slave_stdout))
+                        .stderr(std::process::Stdio::from(slave_stderr));
                 }
                 Err(err) => {
                     append_log(
@@ -3253,6 +3341,13 @@ impl DaemonState {
             }
         }
         let log_file_for_preexec = log_file.clone();
+
+        // SECURITY (SEC-720): `daemon_command` registered the hook that
+        // marks every descriptor above 2 close-on-exec as `cmd`'s first
+        // hook, so it runs before the chroot/setuid/seatbelt hook below,
+        // while the child is still unconfined; std runs every hook after
+        // its `dup2` of the stdio, so the stdio is untouched. The workload
+        // is handed nothing above 2 on purpose.
 
         if apply_chroot && !chroot_path.is_empty() {
             let chroot_c = match CString::new(chroot_path.clone()) {
@@ -4132,7 +4227,7 @@ impl DaemonState {
         let daemon_uid = unsafe { libc::geteuid() };
         let daemon_gid = unsafe { libc::getegid() };
 
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = daemon_command(&argv[0]);
         if let Some(arg0) = arg0_override.as_deref() {
             cmd.arg0(arg0);
         }
@@ -4175,39 +4270,25 @@ impl DaemonState {
                     return Response::error(format!("failed to duplicate PTY slave fd: {err}"));
                 }
             };
-            // SAFETY: slave_fd is a valid PTY slave received via SCM_RIGHTS;
-            // dup'ing yields independent owned descriptors for stdout/stderr.
-            unsafe {
-                let slave_stdout_fd = libc::dup(slave_fd);
-                let slave_stderr_fd = libc::dup(slave_fd);
-                if slave_stdout_fd < 0 || slave_stderr_fd < 0 {
-                    libc::close(slave_fd);
-                    if slave_stdout_fd >= 0 {
-                        libc::close(slave_stdout_fd);
+            let [slave_stdin, slave_stdout, slave_stderr] =
+                match pty_slave_stdio_for_child(slave_fd) {
+                    Ok(stdio) => stdio,
+                    Err(err) => {
+                        return Response::error(format!("failed to duplicate PTY stdio fd: {err}"));
                     }
-                    if slave_stderr_fd >= 0 {
-                        libc::close(slave_stderr_fd);
-                    }
-                    return Response::error(format!(
-                        "failed to duplicate PTY stdio fd: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                cmd.stdin(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_fd,
-                )));
-                cmd.stdout(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stdout_fd,
-                )));
-                cmd.stderr(std::process::Stdio::from(std::fs::File::from_raw_fd(
-                    slave_stderr_fd,
-                )));
-            }
+                };
+            cmd.stdin(std::process::Stdio::from(slave_stdin))
+                .stdout(std::process::Stdio::from(slave_stdout))
+                .stderr(std::process::Stdio::from(slave_stderr));
         } else if use_pty {
             // Daemon-owned PTY (mode 2): allocate a pair, give the slave to the
             // child and relay the master over the session socket.
             match nix::pty::openpty(None, None) {
                 Ok(pty) => {
+                    // SECURITY (SEC-720): see `mark_pty_cloexec`.
+                    if let Err(err) = mark_pty_cloexec(&pty) {
+                        return Response::error(format!("failed to set up PTY: {err}"));
+                    }
                     let master_file: std::fs::File = pty.master.into();
                     pty_master_fd = Some(master_file.as_raw_fd());
                     let master_async = tokio::fs::File::from_std(master_file);
@@ -4216,23 +4297,19 @@ impl DaemonState {
                     pty_writer = Some(w);
 
                     let slave_file: std::fs::File = pty.slave.into();
-                    // SAFETY: slave_file owns a valid PTY slave fd; dup yields
-                    // independent owned descriptors for stdout/stderr.
-                    let slave_stdout_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
-                    let slave_stderr_fd = nix::unistd::dup(slave_file.as_raw_fd())
-                        .unwrap_or_else(|_| unsafe { libc::dup(slave_file.as_raw_fd()) });
-                    cmd.stdin(std::process::Stdio::from(
-                        slave_file.try_clone().unwrap_or_else(|_| unsafe {
-                            std::fs::File::from_raw_fd(libc::dup(slave_file.as_raw_fd()))
-                        }),
-                    ))
-                    .stdout(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stdout_fd)
-                    }))
-                    .stderr(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(slave_stderr_fd)
-                    }));
+                    // `File::try_clone` duplicates with F_DUPFD_CLOEXEC.
+                    let (slave_stdout, slave_stderr) =
+                        match (slave_file.try_clone(), slave_file.try_clone()) {
+                            (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+                            (Err(err), _) | (_, Err(err)) => {
+                                return Response::error(format!(
+                                    "failed to duplicate PTY stdio fd: {err}"
+                                ));
+                            }
+                        };
+                    cmd.stdin(std::process::Stdio::from(slave_file))
+                        .stdout(std::process::Stdio::from(slave_stdout))
+                        .stderr(std::process::Stdio::from(slave_stderr));
                 }
                 Err(_) => {
                     cmd.stdin(std::process::Stdio::piped())
@@ -4254,6 +4331,11 @@ impl DaemonState {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        // SECURITY (SEC-720): the child keeps only its stdio: the first
+        // hook of `cmd`, registered by `daemon_command`, marks every
+        // descriptor above 2 close-on-exec. The child is handed nothing
+        // above 2 on purpose: `cwd` below is used by `fchdir` before
+        // `execve`, and close-on-exec does not close it.
         // Enter the checked working directory through its descriptor, so no
         // path is resolved again in the child. `cwd` lives until the spawn.
         let cwd_fd = cwd.as_raw_fd();
@@ -4941,6 +5023,144 @@ mod server_lifecycle_tests {
         assert!(
             eof_result.is_ok(),
             "attached descriptor leaked; {failure_context}"
+        );
+    }
+
+    /// The `FD_CLOEXEC` flag of a descriptor in this process.
+    fn is_cloexec(fd: std::os::unix::io::RawFd) -> bool {
+        // SAFETY: F_GETFD only reads the descriptor flags of `fd`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "F_GETFD({fd}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    /// Audit SEC-720, layer 1: a descriptor a client passes with SCM_RIGHTS is
+    /// close-on-exec as soon as the daemon holds it, so a child spawned for
+    /// another request cannot inherit it.
+    #[test]
+    fn contain_fd_received_descriptor_is_close_on_exec() {
+        let log_path = unique_test_log("contain-fd-received-descriptor-is-close-on-exec");
+        let (receiver, sender) = StdUnixStream::pair().expect("create Unix socket pair");
+        let passed: OwnedFd = std::fs::File::open("/dev/null").expect("open /dev/null").into();
+        // The client sends the frame and its descriptors in one sendmsg
+        // (`send_request_with_fds_inner` in client.rs).
+        send_frame_with_fd(&sender, b"request", &passed);
+
+        let mut buf = [0_u8; 64];
+        let (bytes, received) =
+            recv_request_chunk(receiver.as_raw_fd(), &mut buf).expect("receive request chunk");
+        let fds = received.as_slice().to_vec();
+        let cloexec: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let diagnostics = format!("bytes={bytes}\nfds={fds:?}\ncloexec={cloexec:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert_eq!(&buf[..bytes], b"request", "{failure_context}");
+        assert_eq!(
+            fds.len(),
+            1,
+            "the descriptor was not received; {failure_context}"
+        );
+        assert!(
+            cloexec[0],
+            "a received descriptor is inheritable by any child the daemon spawns; {failure_context}"
+        );
+    }
+
+    /// Audit SEC-720, layer 2: the copy of a received descriptor made for a
+    /// child's stdio is close-on-exec until std copies it onto 0/1/2 in
+    /// that child.
+    #[test]
+    fn contain_fd_duplicate_for_child_is_close_on_exec() {
+        use std::os::fd::FromRawFd;
+
+        let log_path = unique_test_log("contain-fd-duplicate-for-child-is-close-on-exec");
+        let original = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let duped = duplicate_fd_for_child(original.as_raw_fd()).expect("duplicate descriptor");
+        // SAFETY: `duped` is a fresh descriptor owned by nothing else.
+        let duped = unsafe { OwnedFd::from_raw_fd(duped) };
+        let cloexec = is_cloexec(duped.as_raw_fd());
+        let diagnostics = format!("duped={duped:?}\ncloexec={cloexec}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(
+            cloexec,
+            "a stdio copy waiting for one child is inheritable by any other; {failure_context}"
+        );
+    }
+
+    /// Audit SEC-720: the three stdio descriptors made from a PTY slave in
+    /// stdio mode 3 (`pty_slave_stdio_for_child`) are all close-on-exec until
+    /// std copies them onto 0/1/2 in the child they are meant for.
+    #[test]
+    fn contain_fd_pty_slave_stdio_copies_are_close_on_exec() {
+        let log_path = unique_test_log("contain-fd-pty-slave-stdio-copies-are-close-on-exec");
+        let slave = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let slave_fd = duplicate_fd_for_child(slave.as_raw_fd()).expect("duplicate stand-in");
+        drop(slave);
+        let stdio = pty_slave_stdio_for_child(slave_fd).expect("make PTY stdio");
+        let fds: Vec<std::os::unix::io::RawFd> =
+            stdio.iter().map(|file| file.as_raw_fd()).collect();
+        let cloexec: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let diagnostics = format!("slave_fd={slave_fd}\nfds={fds:?}\ncloexec={cloexec:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+        // The `File`s close the three descriptors.
+        drop(stdio);
+
+        assert_eq!(
+            fds[0], slave_fd,
+            "stdin is the slave itself; {failure_context}"
+        );
+        assert!(
+            fds[1] != fds[0] && fds[2] != fds[0] && fds[1] != fds[2],
+            "stdout and stderr must be independent copies; {failure_context}"
+        );
+        assert!(
+            cloexec.iter().all(|flag| *flag),
+            "a PTY stdio copy waiting for one child is inheritable by any other; \
+             {failure_context}"
+        );
+    }
+
+    /// Audit SEC-720: `mark_pty_cloexec` makes both ends of a PTY pair the
+    /// daemon allocates with openpty(3) close-on-exec. The flag is cleared
+    /// first, so the test does not depend on what openpty does by itself.
+    #[test]
+    fn contain_fd_openpty_pair_is_marked_close_on_exec() {
+        let log_path = unique_test_log("contain-fd-openpty-pair-is-marked-close-on-exec");
+        let pty = nix::pty::openpty(None, None).expect("allocate PTY pair");
+        let fds = [pty.master.as_raw_fd(), pty.slave.as_raw_fd()];
+        for fd in fds {
+            // SAFETY: F_SETFD changes only the descriptor flags of `fd`,
+            // which `pty` owns.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+            assert_eq!(
+                rc,
+                0,
+                "clear FD_CLOEXEC on {fd}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let cleared: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let result = mark_pty_cloexec(&pty);
+        let marked: Vec<bool> = fds.iter().map(|fd| is_cloexec(*fd)).collect();
+        let diagnostics =
+            format!("fds={fds:?}\ncleared={cleared:?}\nresult={result:?}\nmarked={marked:?}\n");
+        let failure_context = write_diagnostics(&log_path, &diagnostics);
+
+        assert!(result.is_ok(), "mark_pty_cloexec failed; {failure_context}");
+        assert_eq!(
+            cleared,
+            [false, false],
+            "the flag was not cleared; {failure_context}"
+        );
+        assert_eq!(
+            marked,
+            [true, true],
+            "an end of the daemon's PTY pair is inheritable by any child; {failure_context}"
         );
     }
 

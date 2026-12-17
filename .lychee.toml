@@ -231,6 +231,11 @@ exclude = [
   "https://venturebeat.com/.*",
   # OpenAI platform docs block automated requests (403)
   "https://platform.openai.com/.*",
+  # Codex Cloud web UI sits behind login and bot protection; a checker gets no 2xx (2026-12-17)
+  "https://chatgpt.com/codex.*",
+  # geminicli.com times out for every checker (bare-002, arch, WebFetch; 2026-12-17)
+  "https://geminicli.com/.*",
+  "https://www.geminicli.com/.*",
 ]
 
 # Network resilience settings to handle transient failures

@@ -182,6 +182,9 @@ jobs:
       - name: Verify shared CI source and benchmark workflow
         run: just test-devops-modules-ci-contract
 
+      - name: Verify the Electron build workflow contract
+        run: just test-electron-build-contract
+
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 

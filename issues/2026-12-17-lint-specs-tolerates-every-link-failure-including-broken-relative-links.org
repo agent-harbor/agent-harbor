@@ -1,0 +1,92 @@
+#+TITLE: just lint-specs tolerates every link failure, so broken relative links between specs go unnoticed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :found_by: the fbal-feed lane, fixing issues/2026-12-16-just-lint-specs-fails-on-agents-spelling-in-one-spec-stale-relative-links-and-unreachable-sites.org; filed as a policy question at agent-upgrades' request, 2026-12-16
+  :observed_in: agent-harbor @ agents fed2fdd79f
+  :area: =scripts/lint-specs.sh=, =Justfile= (=md-links=), =.lychee.toml=
+  :spec: =specs/Spec-Writing.md= (specs link to each other and to the code they govern)
+  :severity: medium: spec links rot without any check failing
+  :decision_needed: whether link failures should fail =just lint-specs=, and which ones. This is a policy for every lane, so it is proposed here, not changed.
+  :END:
+
+* Observed
+
+  =scripts/lint-specs.sh= runs:
+
+  #+begin_src sh
+  just md-links || echo "⚠️  Link checking found external certificate issues (non-fatal - these are external sites with SSL problems)"
+  #+end_src
+
+  That line dates from 89451b354c (2025-09-29, "chore: Fix pre-commit
+  linting issues on macOS"). It makes every lychee failure non-fatal,
+  not just certificate problems on external sites. On 2026-12-16 the
+  run that the issue above records had 39 link errors and still passed
+  the link step:
+
+  - *13 stale relative links between specs and to the code.* Moved
+    files, a renamed crate directory, an issue file deleted when it was
+    closed, one =../= too many. These are local, deterministic and
+    always the author's to fix.
+  - *4xx links* (404, 410, 402): pages that moved or are gone.
+  - *Sites unreachable from the checking host.* Some are reachable from
+    another host. An agent sandbox's HTTPS proxy also refuses some
+    hosts, so the same link can pass on one machine and fail on
+    another.
+
+  The message also misdescribes the failures, since most were not
+  certificate problems.
+
+* Expected
+
+  A check that fails only when something is actually wrong, and that
+  the author can act on. A broken relative link between specs is always
+  a defect. A remote site timing out from one host is not.
+
+* Proposal (recommendation; not applied)
+
+  Split the link check into two runs with different fatality:
+
+  1. *Local links are fatal.* Run lychee with =--offline=, which checks
+     only file links and fragments
+     (https://lychee.cli.rs/usage/cli/: "--offline: Only check local
+     files and block network requests"). Run it on =specs/**/*.md=.
+     Make its failure fail =just lint-specs=. It needs no network, so it
+     gives the same result on every host and in every sandbox. Today's
+     tree passes it once the 2026-12-16 issue is fixed.
+  2. *External links are reported, not fatal.* Keep the current online
+     run with its =.lychee.toml= excludes. Print its result as a
+     warning, with an accurate message ("N external links failed;
+     re-check from another host before changing them"). For now, a
+     periodic job or a human acts on it.
+
+  Optionally, later: once the external run has been quiet for a while,
+  make 4xx responses fatal but leave timeouts and connection failures
+  as warnings. A 404 is deterministic; a timeout is not.
+
+  *Symlinked specs need handling first.* =specs/Milestones-Files.md= is
+  a symlink to =ah-lib/specs/Milestones-Files.md=. Its relative links
+  (=../../milestones/…=, =../../specs/Manager-Agent.md=) are correct
+  from the real file. lychee resolves them from =specs/= and reports
+  them broken. A fatal local run would fail on these false positives.
+  Before making it fatal, either check symlinked specs at their real
+  path, or give such a spec links that resolve from both places, for
+  example absolute repository URLs. Today that is the only remaining
+  relative-link report after the 2026-12-16 fixes.
+
+  =scripts/lint-spec-paths.sh= (=just lint-spec-paths=, added
+  2026-12-16 for a plan to lint its own specs) already treats every link
+  failure as fatal on the paths it is given. If this proposal is
+  adopted, it should follow the same split.
+
+* To do (if approved)
+
+  1. Add a =md-links-local= recipe (=lychee --offline= with the same
+     config and =--exclude-path 'specs/Public/'=) and make
+     =scripts/lint-specs.sh= fail on it.
+  2. Rename the existing tolerant step's message to say what it is:
+     external links, non-fatal.
+  3. Apply the same split in =scripts/lint-spec-paths.sh=.
+  4. Note the policy in =specs/Spec-Writing.md=.
