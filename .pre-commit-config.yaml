@@ -605,6 +605,16 @@ repos:
         files: ^(?:\.github/workflows/[^/]+\.ya?ml|tests/windows_ci_same_commit_concurrency_contract\.py)$
         pass_filenames: false
 
+      - id: verify-release-linux-arm64-skip
+        name: verify a release can skip Linux arm64 only by the repository variable
+        # release.yml: RELEASE_SKIP_LINUX_ARM64 = 'true' skips the two Linux
+        # arm64 jobs and publish accepts exactly that skip; Windows arm64's
+        # setup step is bounded (SEC-787 exception, 2026-12-17).
+        entry: python3 tests/release_linux_arm64_skip_contract.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|tests/release_linux_arm64_skip_contract\.py)$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
