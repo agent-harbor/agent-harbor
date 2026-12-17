@@ -888,6 +888,31 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 ### Security and Tenancy
 
 - **AuthN**: API Keys, OIDC (Auth0/Keycloak), or JWT bearer tokens.
+- **Host**: every listener of a single-user server checks the host a
+  request names (its `Host` header, or the request target's authority under
+  HTTP/2) before anything else: the REST listener, its TLS listener, the
+  daemon's token-only session listener and the ACP WebSocket gateway. It
+  answers only a host that names it: an IP literal, `localhost` or a name
+  under `.localhost`, this machine's host name, the host of the configured
+  public base URL or canonical origin, the hosted front door's
+  origin-ingress hosts (`AH_FRONT_DOOR_ORIGIN_HOSTS`), a name in
+  `AH_TLS_SANS` (the names the hub's certificate covers), or a name listed
+  in `AH_DAEMON_ALLOWED_HOSTS` (comma-separated). Any other host is answered
+  `421 Misdirected Request`, whatever the route and whatever credential the
+  request carries. A page a browser loaded from a name that resolves to
+  this machine (DNS rebinding) names its own host, so it is refused, as the
+  browser-handoff view proxy refuses it
+  ([Browser-Command.md](../Browser-Automation/Browser-Command.md) § "Handing
+  the page to a person"). A request that names no host at all is not a
+  browser's and is not refused for it; a `Host` header that is present but
+  empty names an empty host and is refused. The refusal names
+  `AH_DAEMON_ALLOWED_HOSTS`, the setting that lets a deployment answer
+  another name. A hub configured with a public domain answers it: the hub
+  module and the launcher's runtime selection put the domain in
+  `AH_DAEMON_ALLOWED_HOSTS`. A multi-tenant deployment authenticates every
+  request and its front door owns its host policy, so it does not apply
+  this check. The metrics listener (`--metrics-listen`), which serves
+  read-only counters to a collector, does not check the host.
 - **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
