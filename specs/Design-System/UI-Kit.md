@@ -1,15 +1,17 @@
 ---
 title: Agent Harbor UI Kit — Question Kit and Extension Page Kit
-status: Draft
-last_updated: 2026-12-16
+status: Approved
+last_updated: 2026-12-17
 ---
 
-<!-- cspell:ignore classless themability oklab -->
+<!-- cspell:ignore classless themability oklab cfcc -->
 
 # Agent Harbor UI Kit
 
-☐ Proposed (2026-12-16; operator-requests ledger R82; plan
-[2026-12-16-Shared-UI-Kit.milestones.org](../../milestones/2026-12-16-Shared-UI-Kit.milestones.org)).
+☐ Planned: approved 2026-12-17 by the operator (question
+q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr; operator-requests ledger
+R82); not built yet. Plan:
+[2026-12-16-Shared-UI-Kit.milestones.org](../../milestones/2026-12-16-Shared-UI-Kit.milestones.org).
 
 Two kinds of content are written by someone other than the WebUI's own
 developers and shown inside Agent Harbor:
@@ -32,8 +34,9 @@ the active theme's tokens ([Design-System.md](Design-System.md),
 
 Stated by the operator on 2026-12-16 16:26 EET, relayed by agy-cloud-mgr
 (operator-requests ledger R82). Namespace `UIK`. Only the operator changes
-these; the design below serves them. Status: proposed, awaiting the operator's
-approval (UIK-M0).
+these; the design below serves them. Approved, with the design decisions of
+[§ Decisions](#decisions), on 2026-12-17 by the operator (relayed by
+agy-cloud-mgr).
 
 Operator, verbatim: "BTW, besides the kit of questions, agent harbor needs a kit
 for designing extension pages. Both kits have the same goal. They promote the use
@@ -78,16 +81,30 @@ theme.
 
 <a id="uik-areq4"></a>
 
-### UIK-AREQ4: The kit keeps the trust boundaries as they are
+### UIK-AREQ4: The kit needs no script and keeps the trust boundaries as they are
 
-Adopting the kit gives a question form or an extension page no capability it
-did not have: no extension JavaScript runs in the WebUI's page, a question form
-stays in its sandbox, and the kit's styles never change the WebUI outside the
-content they are applied to. _Why:_ a styling convenience must not become a
-way around the frame protocol's trust boundary or the feedback iframe's
-sandbox. _Observed:_ the WebUI's own screens render identically with and
-without the kit loaded, and an extension page using every kit feature ships
-no script.
+The kit's controls, layout, data display and charts work from markup alone, so
+an author writes script only for interactivity the kit cannot express. The kit
+does not forbid script: where a surface already runs an author's script (a
+question form in its sandboxed iframe, an extension's code in the plugin host)
+it still may. Adopting the kit moves no trust boundary: a question form stays
+in its sandbox, extension code runs where the frame protocol runs it, and the
+kit's styles never change the WebUI outside the content they are applied to.
+
+Operator, 2026-12-17, verbatim: "Please note that I never meant to outlaw the
+use of JavaScript in extensions. FastHTML (the content inside custom question
+forms) also allows the use of JavaScript in general, although agents should
+rarely use it (only when the use of interactivity in the question form strongly
+enhances the expected decision making of the operator)."
+
+_Why:_ markup is quick to write, renders in clients without a browser engine
+and cannot misbehave; script stays available for the rare page whose
+interactivity strongly improves a decision, and a styling convenience must
+not become a way around the frame protocol's trust boundary or the feedback
+iframe's sandbox. _Observed:_ every control of the catalog works in a page
+with no script of its own; the WebUI's own screens render identically with
+and without the kit loaded; a question form with its own script still runs in
+its sandbox.
 
 <a id="uik-areq5"></a>
 
@@ -191,12 +208,13 @@ status chip with the same state are the same colour:
 `color-mix(in oklab, var(--ah-tone-<state>) 14%, transparent)`, the WebUI's
 own chip formula, so it needs no token.
 
-The feedback kit's four status tokens stay as aliases for existing forms:
-`--ah-success` (`--ah-tone-success`), `--ah-error` (`--ah-tone-error`),
-`--ah-warning` (`--ah-tone-waiting`) and `--ah-active` (`--ah-tone-warning`).
-The last two are named against their meaning, so new content uses the tones;
-the aliases are documented as deprecated and never removed while a stored form
-may use them.
+The tones replace the feedback kit's four status tokens, with no aliases
+(operator decision, [§ Decisions](#decisions)): `--ah-success` becomes
+`--ah-tone-success`, `--ah-error` `--ah-tone-error`, `--ah-warning`
+`--ah-tone-waiting` and `--ah-active` `--ah-tone-warning`. The callout
+modifiers `ah-warning`, `ah-danger` and `ah-success` become `ah-tone-<state>`
+the same way. The kit, its reference, its templates and the bridge are renamed
+together ([§ Compatibility](#compatibility)).
 
 ### Charts, type, space and motion
 
@@ -295,7 +313,7 @@ the element it colours (nine states, [§ Tones](#tones)).
 | `ah-kpi-strip`                                    | a `dl` of headline figures: `dt` label, `dd` value, optional `ah-tone-*`                                       |
 | `ah-stacked-bar`                                  | a proportional bar of `span.ah-tone-<state>` parts sized by `style="flex-grow: N"`, with an `aria-label`       |
 | `ah-empty`                                        | an empty or loading state: a short sentence and an optional action                                             |
-| `ah-btn-primary`, `ah-btn-ghost`, `ah-btn-danger` | button variants (Design-System.md → Buttons); `button.ah-primary` and `button.ah-danger` stay as aliases       |
+| `ah-btn-primary`, `ah-btn-ghost`, `ah-btn-danger` | button variants (Design-System.md → Buttons); they replace `button.ah-primary` and `button.ah-danger`          |
 | `ah-muted`, `ah-mono`, `ah-nowrap`                | text helpers                                                                                                   |
 | `figure[data-ah-chart]`                           | a declarative chart, the spec of `AhFeedback.chart`; drawn by the kit's chart module in both kits              |
 
@@ -357,9 +375,11 @@ own styles. Nothing is injected per frame and nothing is fetched by the plugin.
     box with the shared chart module. The spec is parsed as JSON with a size
     cap and drawn with DOM calls, never by inserting plugin strings as markup.
     A chart that fails to parse is left as its `figcaption`.
-- **Trust boundary** (UIK-AREQ4). The kit adds no way for a plugin to run
-  script: the fragment is still HTML and declarative bindings; the stylesheets
-  and the chart module are the WebUI's own code. A plugin's own `<style>`
+- **Script and the trust boundary** (UIK-AREQ4). Everything the kit offers
+  works from markup and declarative bindings. The kit changes nothing about
+  where an extension's script runs: its code runs in the plugin host, as the
+  frame protocol says, and the stylesheets and the chart module are the
+  WebUI's own code. A plugin's own `<style>`
   block remains allowed for what the kit lacks; it should read `--ah-*` tokens
   only, so it follows the theme the same way.
 - **Storybook.** The preview loads the scoped build. The visual catalog story,
@@ -407,7 +427,8 @@ here. It discloses in steps:
 2. The ten-line page: `<section class="ah-kit ah-panel">`, a header, an
    `ah-kpi-strip`, an `ah-table`; no style.
 3. State and interaction: sort, expand, tabs and filters as `data-ah-action`
-   round trips; what the kit styles and what the plugin holds.
+   round trips; what the kit styles and what the plugin holds. Script only
+   for the rare interaction markup cannot express (UIK-AREQ4).
 4. The TUI twin with `ah-tui-kit`.
 5. Checking it: the plugin's story under every theme, and the guard below.
 
@@ -432,11 +453,31 @@ here. It discloses in steps:
 
 ## Compatibility
 
-- Existing question forms keep working unchanged: the URL, the class names,
-  the token names and the `init` payload stay. The deprecated tone aliases stay.
+- Question forms keep the URL, the layout class names and the `init` payload.
+  The status tokens, the callout modifiers and the button classes are renamed
+  with no aliases (operator decision, [§ Decisions](#decisions)). The kit's
+  templates, `feedback-kit.md`, the authoring guides and the bridge are renamed
+  in the same change. A stored form that uses an old name still renders and
+  submits; that element falls back to the kit's neutral colours.
+- Script stays allowed in question forms, outside the portable subset: rarely,
+  only when the interactivity strongly improves the operator's decision
+  (UIK-AREQ4). A form with script is `portable: false`, as today.
 - Existing extension pages keep working unchanged until they add `ah-kit`.
 - A host that sends no `ah.feedback.theme` leaves a form on the theme it opened
   with, as today.
+
+## Decisions
+
+The operator's decisions of 2026-12-17 (question q-20261216T151459-f8cfcc,
+relayed by agy-cloud-mgr), applied above:
+
+| Question                         | Decision                                                                                                                      |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| How an extension page opts in    | The class `ah-kit` on the fragment's root element ([§ The Extension Page Kit](#the-extension-page-kit))                       |
+| How TUI colours follow the theme | The compositor maps the 16 ANSI colour indices of a plugin frame to the theme ([§ ah-tui-kit](#ah-tui-kit-the-tui-side))      |
+| How the kit's CSS is scoped      | A build-time `:where(.ah-kit)` prefix inside `@layer ah-kit` ([§ The shared foundation](#the-shared-foundation-ah-ui-kitcss)) |
+| The misnamed legacy tokens       | Renamed cleanly, no deprecated aliases ([§ Tones](#tones))                                                                    |
+| Sort, expand and tabs            | The plugin holds the state and re-renders ([§ Classes](#classes))                                                             |
 
 ## Cross-references
 

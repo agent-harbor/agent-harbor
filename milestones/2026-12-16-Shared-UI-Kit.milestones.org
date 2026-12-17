@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: UIK-M0: the operator reviews specs/Design-System/UI-Kit.md (UIK-AREQ1 to UIK-AREQ5 and the design) on origin/ah-ui-kit-wip; nothing is built before the sign-off.
-  :last_updated: 2026-12-16
-  :current_milestone: UIK-M0
-  :executive_summary: Spec drafted for one UI kit behind question forms and extension pages: a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Waiting for the operator's sign-off.
+  :next_steps: UIK-M0 approved 2026-12-17. Start UIK-M1 (foundation, bridge, catalog). UIK-M2 and UIK-M3 start in parallel once UIK-M1 lands; UIK-M4 follows UIK-M3.
+  :last_updated: 2026-12-17
+  :current_milestone: UIK-M1
+  :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
   :manager: @agy-cloud-mgr
   :landing_branch: agents
   :END:
@@ -49,7 +49,7 @@
 
 ** UIK-M0: Operator sign-off on the UI kit spec
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -58,36 +58,39 @@
     - [X] Ledger row R82 in milestones/2026-11-05-Operator-Requests-Ledger.milestones.org quotes the operator's words of 2026-12-16 16:26 and names the owner.
     - [X] specs/Design-System/UI-Kit.md: UIK-AREQ1 to UIK-AREQ5 (proposed), the token contract, how the tokens arrive per context, the shared foundation, the Question Kit, the Extension Page Kit, ah-tui-kit, the authoring guide's outline, guards and compatibility.
     - [X] Cross-references from Design-System.md, Agent-Feedback.md (§ The feedback kit), Plugin-Framework.md (§ The Frame Protocol) and Extensions.md.
-    - [ ] The operator approves UIK-AREQ1 to UIK-AREQ5 and the design, or amends them; open decisions answered (listed under Manual steps).
+    - [X] The operator approves UIK-AREQ1 to UIK-AREQ5 and the design, or amends them; open decisions answered (approved 2026-12-17, question q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr).
+    - [X] The decisions and the operator's note on script are written into the spec (§ Decisions, UIK-AREQ4, § Tones, § Compatibility).
 
 *** Manual steps required
-    - The operator reviews specs/Design-System/UI-Kit.md on origin/ah-ui-kit-wip and decides:
-      1. Opt-in by an =ah-kit= class on the fragment's root (proposed) or kit styles on every contribution box.
-      2. TUI palette parity by the compositor remapping the 16 indices (proposed) or by the host sending the resolved palette for the plugin to emit true colour.
-      3. Scoping by a build-time =:where(.ah-kit)= prefix inside =@layer ah-kit= (proposed) or native =@scope=.
-      4. Keep =--ah-warning= and =--ah-active= as deprecated aliases (proposed) or rename them.
-      5. Sort, expand and tabs stay plugin-held round trips (proposed) or become client-only toggles in the runtime.
-    - Only after the sign-off is the spec merged to agents and UIK-M1 started.
+    - Done 2026-12-17: the operator reviewed the draft on origin/ah-ui-kit-wip and decided (verbatim ids): u0_approve = approve_and_build; u1_opt_in = root_class_ah_kit; u2_tui_colors = map_16_ansi; u3_scoping = build_prefix_layer; u4_legacy_vars = rename_breaking; u5_state = plugin_rerenders. With the note, verbatim: "Please note that I never meant to outlaw the use of JavaScript in extensions. FastHTML (the content inside custom question forms) also allows the use of JavaScript in general, although agents should rarely use it (only when the use of interactivity in the question form strongly enhances the expected decision making of the operator)."
 
 *** Verification
     - test_name: ah lint milestones/2026-12-16-Shared-UI-Kit.milestones.org
       description: This plan passes the milestones linter.
-      status: pending
+      status: passing 2026-12-17
     - test_name: pre-commit hooks on the spec and plan
       description: The changed specs pass the repository's Markdown lint, prettier and cspell hooks.
-      status: pending
+      status: passing 2026-12-17
 
 *** Spec Changes
     - spec: specs/Design-System/UI-Kit.md
       sections: Authoritative requirements; The token contract; How the tokens arrive; The shared foundation; The Question Kit; The Extension Page Kit; Guards; Compatibility
-      summary: New spec: one UI kit for question forms and extension pages, a shared foundation over the theme tokens and two layers, plus a TUI helper.
-      commits: pending
-      approval: pending
+      summary: New spec: one UI kit for question forms and extension pages, a shared foundation over the theme tokens and two layers, plus a TUI helper; the operator's five decisions and note on script applied.
+      commits: b65a693a5e (draft on ah-ui-kit-wip); the approved text lands on agents with this plan
+      approval: approved 2026-12-17 by operator (relayed by agy-cloud-mgr)
     - spec: specs/Design-System/Design-System.md, specs/Agent-Feedback.md, specs/Plugin-Framework.md, specs/Extensions.md
       sections: Purpose; The feedback kit; Parent → iframe messages; The Frame Protocol; Cross-References
-      summary: Pointers to UI-Kit.md; Agent-Feedback.md gains the ah.feedback.theme message and the kit's tone classes in the portable subset.
-      commits: pending
-      approval: pending
+      summary: Pointers to UI-Kit.md; Agent-Feedback.md gains the ah.feedback.theme message.
+      commits: b65a693a5e (draft on ah-ui-kit-wip); the approved text lands on agents with this plan
+      approval: approved 2026-12-17 by operator (relayed by agy-cloud-mgr)
+
+*** Implementation Details
+    - The draft was reviewed on origin/ah-ui-kit-wip and changed only by the operator's decisions: the legacy status tokens, callout modifiers and button classes are renamed with no aliases (u4), and UIK-AREQ4 no longer forbids script; it says the kit needs none and quotes the operator's guidance on when a question form may use it.
+    - "FastHTML" in the operator's note is the operator's name for a question form's content; the spec quotes it verbatim and defines nothing new under that name.
+
+*** Key Source Files
+    - specs/Design-System/UI-Kit.md - the governing spec.
+    - milestones/2026-11-05-Operator-Requests-Ledger.milestones.org - ledger row R82.
 
 ** UIK-M1: The shared foundation, the token bridge and the visual catalog
    :PROPERTIES:
@@ -143,7 +146,8 @@
     - [ ] =feedback-client.js= uses the shared chart module and handles =ah.feedback.theme=.
     - [ ] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
     - [ ] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
-    - [ ] =feedback-kit.md= points to the foundation's catalog and documents the tone classes and the deprecated aliases.
+    - [ ] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
+    - [ ] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
 
 *** Verification
     - test_name: feedback kit templates render unchanged
@@ -158,6 +162,17 @@
     - test_name: portable subset admits the kit
       description: A form using every kit class validates as portable; adding a script element still makes it non-portable.
       status: pending
+    - test_name: legacy kit names are gone
+      description: No file of the repository (kit CSS, its reference, templates, the bridge, the guides) names --ah-success, --ah-error, --ah-warning, --ah-active, the callout modifiers ah-warning, ah-danger, ah-success, or button.ah-primary and button.ah-danger, and the kit CSS defines no alias for them.
+      status: pending
+      vacuity_guard: the scan covers assets/feedback-kit, assets/ui-kit, webui/shared/src/lib and ah-lib/guides and reads at least one file in each
+      falsifying_mutation: re-adding --ah-warning to the kit CSS turns the test red
+    - test_name: a stored form with an old name still renders
+      description: A form using --ah-warning and class ah-danger renders and submits; those elements take the kit's neutral colours.
+      status: pending
+    - test_name: a question form's own script still runs
+      description: A template with an inline script (outside the portable subset) runs it in the sandboxed iframe, is reported portable false, and uses the kit's controls as a script-free form does.
+      status: pending
 
 ** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
    :PROPERTIES:
@@ -171,7 +186,7 @@
     - [ ] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
     - [ ] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
     - [ ] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
-    - [ ] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide).
+    - [ ] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
 
 *** Verification
     - test_name: extension panel follows a theme switch

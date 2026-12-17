@@ -1153,7 +1153,7 @@ first-party server-driven-UI story, the host provides a small client runtime.
   HTML + declarative bindings, never plugin JavaScript. A buggy plugin can
   corrupt its own box's HTML but cannot execute script in the AH page, read
   another contribution's DOM, or crash the WebUI.
-- **Styling.** ☐ Proposed: a fragment built with the Extension Page Kit
+- **Styling.** ☐ Planned, approved 2026-12-17: a fragment built with the Extension Page Kit
   (`class="ah-kit"` on its root) gets the WebUI's controls and follows every
   theme live, with no `<style>` of its own; its `renderTui` uses `ah-tui-kit`
   ([Design-System/UI-Kit.md](Design-System/UI-Kit.md)). The kit is the
