@@ -1154,11 +1154,13 @@
     - spec: specs/Plugin-Framework.md
       sections: Authoritative requirements (PF-AREQ8); Deployment: a packaged server runs plugins (The packaged plugin host; The fleet hub; Publishing options to a server); Trust and Security Model (plugins on a server that holds key material); Open Questions (a separate user for the plugin host)
       summary: PF-AREQ8 quotes the operator's two statements of 2026-12-17 (m4 session file, lines 137919 and 138130). The design proposes the agent-harbor-plugin-host Nix output and the supervisor's packaged lookup, an allowlisted host environment, the hub module's plugins options, and tenant options published over REST and the CLI.
-      approval: pending (audit-mgr security audit before any code; the design is proposed, not operator-approved)
+      commits: 7548cfd517
+      approval: pending
     - spec: specs/REST-Service/API.md, specs/CLI/extensions.md
       sections: PUT /api/v1/extensions/{name}/options; ah extensions options
       summary: plugin options are tenant scope only, validated against the manifest, and sent to the running host. Remote Mode for the CLI, and KEY=@file.
-      approval: pending (same review)
+      commits: 7548cfd517
+      approval: pending
 
 *** Verification
     - test_name: the packaged host serves the promotion monitor with no source checkout
