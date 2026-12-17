@@ -4640,6 +4640,7 @@ dependencies = [
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cache-algebra",
+ "ah-canvas-replay",
  "ah-cli",
  "ah-cloud-sessions",
  "ah-command-trace-proto",

@@ -1212,7 +1212,7 @@ msgstr ""
 msgid "intent tracking {$intentStatus}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:95
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:97
 msgctxt "view"
 msgid "Milestones"
 msgstr ""
@@ -2880,7 +2880,7 @@ msgstr ""
 msgid "Create a new API key"
 msgstr ""
 
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:150
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:152
 msgid "The clipboard refused the copy"
 msgstr ""
 
@@ -4967,7 +4967,7 @@ msgid ""
 "* {{{$count} hidden}}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:151
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:153
 msgid "Copy the branch name"
 msgstr ""
 
@@ -6206,7 +6206,7 @@ msgid "Unsaved"
 msgstr ""
 
 #. branch: a Git branch name
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:113
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:115
 msgid "Copy branch {$branch}"
 msgstr ""
 
@@ -7308,7 +7308,7 @@ msgid "stage {$stageNumber}: exit {$code}"
 msgstr ""
 
 #. branch: a Git branch name
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:109
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:111
 msgid "Branch {$branch}"
 msgstr ""
 
@@ -7706,7 +7706,7 @@ msgid "Start call"
 msgstr ""
 
 #: webui/shared/src/components/task-details/FeatureCatalog.tsx:722
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:79
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:81
 msgctxt "noun"
 msgid "View"
 msgstr ""
@@ -8226,7 +8226,7 @@ msgstr ""
 msgid "Starting point build"
 msgstr ""
 
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:244
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:246
 msgid "Milestones and sessions"
 msgstr ""
 
@@ -11763,6 +11763,10 @@ msgctxt "anti-halting classification"
 msgid "Network wait"
 msgstr ""
 
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:276
+msgid "Replay in Canvas"
+msgstr ""
+
 #: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1830
 msgctxt "anti-halting recovery action"
 msgid "Forward progress resumed"
@@ -11973,7 +11977,7 @@ msgid "Your sign-in credentials are set up"
 msgstr ""
 
 #: webui/shared/src/components/markdown/Markdown.tsx:94
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:158
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:160
 msgid "Copy failed"
 msgstr ""
 
@@ -12145,7 +12149,7 @@ msgstr ""
 msgid "Nothing can run: limited by every capacity"
 msgstr ""
 
-#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:96
+#: webui/shared/src/components/task-details/TaskProgressViewer.tsx:98
 msgctxt "view"
 msgid "Sessions"
 msgstr ""

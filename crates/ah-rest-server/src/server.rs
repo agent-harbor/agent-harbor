@@ -3193,6 +3193,24 @@ impl Server {
                 "/sessions/:id/recording/keyframes",
                 get(handlers::recording_rpc::recording_keyframes),
             )
+            // ICSR M5: Infinite-Canvas Multi-Session Replay bundle build,
+            // manifest, status, and HTTP Range chunk endpoints (ICSR-AREQ10).
+            .route(
+                "/replay/canvas/build",
+                post(handlers::canvas_replay::build_canvas_replay_bundle),
+            )
+            .route(
+                "/replay/canvas/:bundle_id/status",
+                get(handlers::canvas_replay::get_canvas_replay_status),
+            )
+            .route(
+                "/replay/canvas/:bundle_id/manifest",
+                get(handlers::canvas_replay::get_canvas_replay_manifest),
+            )
+            .route(
+                "/replay/canvas/:bundle_id/chunks/*path",
+                get(handlers::canvas_replay::get_canvas_replay_chunk),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))
@@ -7792,16 +7810,25 @@ mod tests {
 /// brotli already.
 pub(crate) fn compression_layer() -> CompressionLayer<
     tower_http::compression::predicate::And<
-        tower_http::compression::predicate::DefaultPredicate,
+        tower_http::compression::predicate::And<
+            tower_http::compression::predicate::DefaultPredicate,
+            tower_http::compression::predicate::NotForContentType,
+        >,
         tower_http::compression::predicate::NotForContentType,
     >,
 > {
     use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate as _};
     CompressionLayer::new()
         .quality(tower_http::CompressionLevel::Fastest)
-        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new(
-            ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
-        )))
+        .compress_when(
+            DefaultPredicate::new()
+                .and(NotForContentType::const_new(
+                    ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE,
+                ))
+                // Binary range-addressable chunks (`AHCF`/`AHCR`) are already
+                // compressed and must keep `Accept-Ranges: bytes` + `Content-Length`.
+                .and(NotForContentType::const_new("application/octet-stream")),
+        )
 }
 
 #[cfg(test)]

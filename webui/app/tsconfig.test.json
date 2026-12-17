@@ -32,7 +32,9 @@
       ],
       "@agent-harbor/platform/*": ["../../platform/*"],
       "@agent-harbor/webui-shared": ["../shared/src/index.ts"],
-      "@agent-harbor/webui-shared/*": ["../shared/src/*"]
+      "@agent-harbor/webui-shared/*": ["../shared/src/*"],
+      "@agent-harbor/canvas-replay": ["../canvas-replay/src/index.ts"],
+      "@agent-harbor/canvas-replay/*": ["../canvas-replay/src/*"]
     }
   },
   "include": [

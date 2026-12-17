@@ -91,6 +91,14 @@ export default defineConfig({
         find: /^@agent-harbor\/webui-shared\/(.*)$/,
         replacement: `${sharedSourceRoot}/$1`,
       },
+      {
+        find: /^@agent-harbor\/canvas-replay$/,
+        replacement: resolve(__dirname, '../canvas-replay/src/index.ts'),
+      },
+      {
+        find: /^@agent-harbor\/canvas-replay\/(.*)$/,
+        replacement: `${resolve(__dirname, '../canvas-replay/src')}/$1`,
+      },
     ],
   },
 });

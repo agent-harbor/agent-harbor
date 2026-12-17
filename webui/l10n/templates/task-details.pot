@@ -193,7 +193,7 @@ msgid "Agent activity"
 msgstr ""
 
 #. The right sidebar: the changes
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1618
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1628
 msgid "Changes"
 msgstr ""
 
@@ -208,7 +208,7 @@ msgstr ""
 #: webui/app/src/components/task-details/AntiHaltingInspectorPanel.tsx:58
 #: webui/app/src/components/task-details/OpenInIdeButton.tsx:402
 #: webui/app/src/components/task-details/OpenedFileReadonly.tsx:47
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2167
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2177
 msgid "Close"
 msgstr ""
 
@@ -242,7 +242,7 @@ msgid "{$text} — milestones and sessions"
 msgstr ""
 
 #. The label of the fork selector: a session's forks
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2109
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2119
 msgctxt "noun"
 msgid "Fork"
 msgstr ""
@@ -295,8 +295,8 @@ msgstr ""
 msgid "Show {$session}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2047
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2056
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2057
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2066
 msgid "Session status"
 msgstr ""
 
@@ -384,12 +384,12 @@ msgstr ""
 msgid "shared by {$ownerName}"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2120
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2130
 msgid "Fork: the session's diff, or one of its forks'"
 msgstr ""
 
 #. The label of the session selector
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2084
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2094
 msgid "Session"
 msgstr ""
 
@@ -459,7 +459,7 @@ msgstr ""
 msgid "Copied SSH command."
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2160
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2170
 msgid "Recorded changes"
 msgstr ""
 
@@ -481,7 +481,7 @@ msgid "No activity yet."
 msgstr ""
 
 #. The Manager agent
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1693
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:1703
 #: webui/app/src/pages/task-details/reframed-question-state.ts:248
 msgid "Manager"
 msgstr ""
@@ -1025,7 +1025,7 @@ msgstr ""
 msgid "cycles"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2001
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2011
 msgid "Continue from selected timeline moment..."
 msgstr ""
 
@@ -1287,7 +1287,7 @@ msgstr ""
 msgid "Ask {$approver} to approve it."
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2123
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2133
 msgid "Session diff"
 msgstr ""
 
@@ -1488,7 +1488,7 @@ msgstr ""
 msgid "Feedback delivered to agent"
 msgstr ""
 
-#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2003
+#: webui/app/src/pages/task-details/TaskDetailsPageView.tsx:2013
 msgid "Message the Manager"
 msgstr ""
 

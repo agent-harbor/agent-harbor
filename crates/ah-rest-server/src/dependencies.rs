@@ -6610,6 +6610,7 @@ impl DefaultServerDependencies {
             chat_history_keys,
             session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
+            canvas_replay: Arc::new(crate::handlers::canvas_replay::CanvasReplayStore::new()),
             credentials,
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,

@@ -47,6 +47,11 @@
       "import": "./dist/ui/index.js",
       "default": "./dist/ui/index.js"
     },
+    "./embed": {
+      "types": "./dist/types/embed/index.d.ts",
+      "import": "./dist/embed/index.js",
+      "default": "./dist/embed/index.js"
+    },
     "./export": {
       "types": "./dist/types/export/index.d.ts",
       "import": "./dist/export/index.js",
@@ -64,6 +69,7 @@
   ],
   "scripts": {
     "build": "rm -rf dist && vite build && tsc -p tsconfig.json --emitDeclarationOnly --outDir dist/types",
+    "build:static": "vite build --config vite.static.config.ts",
     "clean": "rm -rf dist",
     "dev": "vite",
     "type-check": "tsc -p tsconfig.json --noEmit",

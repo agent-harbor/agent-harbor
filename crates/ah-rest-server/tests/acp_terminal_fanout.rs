@@ -280,6 +280,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         ),
         daemon_channels: Default::default(),
         session_presence: Default::default(),
+        canvas_replay: Default::default(),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
