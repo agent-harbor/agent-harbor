@@ -294,6 +294,10 @@ class Ring:
     item_idx: int = 0
     item_tasks: list = field(default_factory=list)
     next_prepared: asyncio.Task | None = None
+    # Items the call has moved to: from the moment _go_to reads an item's brief, before the
+    # reset arm's seconds of closing the old talker and preparing the new one, so an
+    # item_brief in that gap is answered applied: false (it is too late for the talker).
+    opening: set = field(default_factory=set)
     brain_session: asyncio.Task | None = None  # the first item's assistant session, made while it rings
     opening_prepared: bool = False  # the call's opening was made while it rang (Voice-Channel.md, "The prepared opening")
     item_info: list = field(default_factory=list)
@@ -851,7 +855,9 @@ class CallServer:
 
     async def _on_item_brief(self, ws, ring, m):
         """A later brief for an inbox call's item (Voice-Channel.md § The Inbox Voice Mode →
-        Briefs, approved 2026-12-17 by ZK): the hub passes each brief on as it is written.
+        Briefs, approved 2026-12-17 by ZK, recorded by call-surfaces; the approval is in
+        voice-mgr's transcript, m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl):
+        the hub passes each brief on as it is written.
         An item that has not opened takes it, and whatever was prepared from the old brief
         is prepared again; an item already open stays on what it opened with. Either way
         the hub is told whether it was applied."""
@@ -876,7 +882,8 @@ class CallServer:
         except ValueError as e:
             await self._send_json(ws, {"type": "error", "message": str(e)})
             return
-        opened = any(info["n"] == n for info in ring.item_info) or (n == 1 and ring.answered_by is not None)
+        opened = (any(info["n"] == n for info in ring.item_info) or n in ring.opening
+                  or (n == 1 and ring.answered_by is not None))
         await self._send_json(ws, {"type": "item_brief", "n": n, "applied": not opened})
         if opened:
             return
@@ -1161,6 +1168,7 @@ class CallServer:
     async def _go_to(self, ring, idx):
         """Open item `idx` (0-based): the long arm's same conversation, or the reset arm's
         fresh talker and assistant session with the "so far" stitch."""
+        ring.opening.add(idx + 1)  # opened from here on: its brief is read now (before any wait)
         brief = ring.items[idx]
         if ring.arm == "long":
             await self._open_item(ring, idx, ring.parts)

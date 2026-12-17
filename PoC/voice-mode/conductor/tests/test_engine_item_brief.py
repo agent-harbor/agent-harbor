@@ -1,7 +1,9 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 """The hub's `item_brief` frame: a later brief for an inbox call's item
-(specs/Voice-Channel.md § The Inbox Voice Mode → Briefs, approved 2026-12-17 by ZK;
+(specs/Voice-Channel.md § The Inbox Voice Mode → Briefs, approved 2026-12-17 by ZK,
+recorded by call-surfaces; the approval is in voice-mgr's transcript,
+m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl;
 call-surfaces' ask relayed by voice-mgr, 2026-12-17).
 
 "The hub passes each brief to the call engine as it is written, so an item opens
@@ -195,4 +197,35 @@ async def test_a_bad_item_brief_is_refused():
                                 (dict(NEW2, terms="x"), "item_brief.terms must be a list of strings")):
                 await hub.send_json(frame)
                 assert (await next_json(hub, "error"))["message"] == says
+            await hub.close()
+
+
+async def test_a_brief_while_the_reset_arm_switches_to_the_item_is_not_applied():
+    """fleet-review-2 (item_brief review, medium): the reset arm reads item 2's brief, then
+    closes item 1's talker and prepares item 2's before item 2 counts as opened. A brief
+    arriving in that gap is too late for the talker, so it is answered applied: false."""
+    async with Server("subset", canned="Noted.") as talker:
+        talker.args.speed = 20.0
+        async with EngineHarness(talker, stt_texts=["next"], script=script(1)) as h:
+            hub = await h.hub()
+            await hub.send_json(inbox(arm="reset"))
+            await warmed(hub)
+            await hub.send_json({"type": "answer"})
+            await next_json(hub, "item")
+            conductor = h.call_server.ring.conductor
+            close = conductor.close
+
+            async def slow_close():  # widens the gap, so the brief surely lands in it
+                await asyncio.sleep(1.0)
+                await close()
+
+            conductor.close = slow_close
+            await speak(hub)  # "next"
+            assert (await next_json(hub, "item_done"))["reason"] == "user_next"
+            await asyncio.sleep(0.3)  # item 1's talker is closing; item 2 has not opened
+            await hub.send_json(NEW2)
+            assert await next_json(hub, "item_brief") == {"type": "item_brief", "n": 2, "applied": False}
+            item = await next_json(hub, "item")
+            assert (item["n"], item["brief"]) == (2, "# Call brief: Item 2\n")
+            await hub.send_json({"type": "hangup"})
             await hub.close()
