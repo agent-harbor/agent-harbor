@@ -215,12 +215,14 @@
 *** Spec Changes
     - spec: specs/Agent-Feedback.md
       sections: The feedback kit; Parent → iframe messages; The portable subset
-      summary: The kit is the Question Kit layer (implemented); ah.feedback.theme implemented with AhFeedback.onTheme; the declarative chart; the fifth template (portable-decision) and which templates are portable; the allowlist and validator exist, the server endpoint and create-time validation stay proposed; the Observed line says each template gives its declared verdict.
-      approval: non-normative status and Observed notes; the template verdicts decided by agy-cloud-mgr (q-20261217T205110-15686a)
+      summary: (The template verdicts and the amended Observed line were decided by agy-cloud-mgr, q-20261217T205110-15686a; awaiting the operator.) The kit is the Question Kit layer (implemented); ah.feedback.theme implemented with AhFeedback.onTheme; the declarative chart; the fifth template (portable-decision) and which templates are portable; the allowlist and validator exist, the server endpoint and create-time validation stay proposed; the Observed line says each template gives its declared verdict.
+      commits: b184594cda
+      approval: pending
     - spec: specs/Design-System/UI-Kit.md
       sections: The portable subset; The Question Kit
       summary: Implemented markers naming the question layer source, the build and the allowlist's source.
-      approval: status notes only
+      commits: b184594cda
+      approval: editorial
 
 *** Implementation Details
     - The question layer's source is assets/feedback-kit/question-layer.css; just ui-kit-build writes feedback-kit.css (the document build, its header replaced, then the layer), feedback-client.js's chart region and feedback-portable-subset.json. The three are generated, kept out of prettier, and question-kit.test.ts compares them with a fresh build.
