@@ -236,8 +236,11 @@ _FENCE = re.compile(r"</?\s*read-back\s*>", re.IGNORECASE)
 
 def read_back_item(text: str) -> str:
     """The system item that has the talker say `text` word for word; a fence tag inside
-    `text` is dropped, so the words cannot close the fence early."""
-    return READ_BACK_ITEM.format(text=_FENCE.sub("", text))
+    `text` is dropped, so the words cannot close the fence early. It is dropped until none
+    is left: one pass would leave "</read-</read-back>back>" as a working tag."""
+    while (stripped := _FENCE.sub("", text)) != text:
+        text = stripped
+    return READ_BACK_ITEM.format(text=text)
 
 
 def next_item_text(n: int, of: int) -> str:

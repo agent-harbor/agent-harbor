@@ -854,7 +854,7 @@ class CallServer:
             await self._send_json(ring.engine, {"type": "error", "message": "verdict_answer needs n and an action: "
                                                 "confirm, discard, later, undo or change"})
             return
-        self._keep_verdict_answer(ring, m)
+        self._keep_verdict_answer(ring, m, "screen")
         if ring.answers is not None and ring.reading == (n,):
             ring.answers.put_nowait(("screen", action, m.get("text")))
         elif n in ring.ledger.entries and action != "change":
@@ -870,6 +870,10 @@ class CallServer:
             await self._tell_engine(ring, frame)
         if frames:
             self._keep_verdict_files(ring, n)
+            # The item's outcome carries the fields of the verdict that is kept: a discarded
+            # revision's are replaced by the standing verdict's again.
+            if n in ring.written and ring.ledger.fields(n) is not None:
+                ring.written[n].update(ring.ledger.fields(n))
         return frames
 
     @staticmethod
@@ -890,13 +894,14 @@ class CallServer:
         except OSError as e:
             self.log(f"{ring.call_id}: verdict {n} not written: {e}")
 
-    def _keep_verdict_answer(self, ring, m):
+    def _keep_verdict_answer(self, ring, m, source):
         """The user's review of a verdict, kept in the call's record for the Manager; the
         engine relays nothing itself."""
         n, action = m.get("n"), m.get("action")
         if action not in ("confirm", "discard", "later", "undo", "change") or (n is not None and not isinstance(n, int)):
             return
-        ring.verdict_answers.append({"n": n, "action": action, "text": m.get("text"), "t": round(time.time(), 3)})
+        ring.verdict_answers.append({"n": n, "action": action, "text": m.get("text"), "source": source,
+                                     "t": round(time.time(), 3)})
         if ring.record is not None:
             try:
                 ring.record.write_private(VERDICT_ANSWERS_FILE, json.dumps(ring.verdict_answers, indent=1))
@@ -1105,6 +1110,12 @@ class CallServer:
         if self.ring is not ring or ring.conductor is None or ring.conductor.ended:
             return
         reason, review, conductor = event.get("reason"), ring.review, ring.conductor
+        if reason == "user_back" and ring.item_idx == 0:
+            # No item before the first (fleet-review-2, low 7): said, and the item goes on.
+            conductor.item_done_sent = conductor.item_decided = False
+            conductor.next_turn = conductor.next_reason = None
+            await self._say(ring, None, "This is the first item.")
+            return
         info = ring.item_info[-1]  # this visit of the current item
         if review is not None and reason == "decided" and review.advance == "command":
             # `command`: the item changes only on the user's command; its decision stands.
@@ -1280,6 +1291,8 @@ class CallServer:
                     else:
                         answer = parse_verdict_answer(action)
                         action, text = answer.action, answer.text
+                        if action != "doubt":  # a spoken answer is kept as a screen's is
+                            self._keep_verdict_answer(ring, {"n": n, "action": action, "text": text}, "voice")
                 if source == "command":
                     if action == "next" and state == "to_confirm":
                         await self._say(ring, n, "Confirm, change or discard this one first?")
@@ -1302,6 +1315,8 @@ class CallServer:
                     got = await self._heard(ring, timeout=self.review_undo_secs)
                     if got is not None and (got[1] == "undo" or (got[0] == "voice"
                                                                   and parse_verdict_answer(got[1]).action == "undo")):
+                        if got[0] == "voice":
+                            self._keep_verdict_answer(ring, {"n": n, "action": "undo"}, "voice")
                         await self._answer_verdict(ring, n, "undo")
                         read = True
                         continue

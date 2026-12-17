@@ -7,8 +7,13 @@ items 1-6, built on the operator's go of 2026-12-12).
 - specs/Voice-Channel.md § The Inbox Voice Mode: "The verdict, by surface" and
   "Moving between items" (approved 2026-11-30 by ZK, call-surfaces q4);
 - specs/Voice-Read-Back.md § What Is Read Back, "A call's verdict";
-- the operator's answers of 2026-12-12 (call-demo q21): "back" to a confirmed
-  verdict reopens it; a delegated verdict is read back once as "Recorded: …".
+- the rules this implements, the operator's two answers of 2026-12-12 to call-demo's
+  read-back questions (approved 2026-12-12 by ZK; agents a688de5a7, Voice-Channel.md §
+  Moving between items): "back" to a confirmed verdict reopens the item, and a
+  delegated verdict is read back once as "Recorded: …";
+- Voice-Read-Back.md's wording of the delegated rule, approved 2026-12-16 by ZK
+  (call-demo q21; voice-mgr's transcript m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl,
+  line 50916).
 
 The hub sends `prepare` with `review` ({verdict_review, read_back, advance}).
 With per_item, an item's verdict is written and sent when the item ends, before
@@ -369,3 +374,48 @@ async def test_hang_up_after_back_writes_no_unconfirmed_verdict_over_the_confirm
         verdicts = json.loads(record_file(tmp_path, "call.json"))["verdicts"]
         ones = [v for v in verdicts if v.get("item") == 1]
         assert len(ones) == 1 and ones[0]["revision"] == "verdict-1.revision.md"
+
+
+# -- fleet-review-2's re-review of call-demo-review-fixes, and its lows ---------------
+
+LOW_AMENDED = AMENDED.replace("High: turn 1.", "Low: turn 1.")
+
+
+async def test_a_discarded_revision_leaves_the_standing_verdicts_fields_in_the_record(tmp_path):
+    """call.json's outcome for the item is the standing verdict's, not the rejected one's."""
+    async with Call(["next", "Yes.", "next", "discard"], verdicts=(VERDICT, LOW_AMENDED), tmp_path=tmp_path) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.say()  # "next": the revision is written
+        assert (await next_json(c.hub, "verdict_state"))["confidence"]["level"] == "low"
+        await next_json(c.hub, "readback")
+        await c.say()  # "discard"
+        assert (await next_json(c.hub, "verdict_state"))["state"] == "revision_discarded"
+        assert (await next_json(c.hub, "item"))["n"] == 2  # after the (0.5 s) undo window
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        one = [v for v in json.loads(record_file(tmp_path, "call.json"))["verdicts"] if v["item"] == 1]
+        assert one[0]["confidence"]["level"] == "high" and "revision" not in one[0]
+
+
+async def test_back_on_the_first_item_says_so_and_stays():
+    """fleet-review-2, low 7: there is no item before the first; it is not restarted.
+    (Without review, so "next" opens item 2 at once.)"""
+    async with Call([], frame=inbox(None)) as c:
+        await c.hub.send_json({"type": "back"})
+        assert (await next_json(c.hub, "readback"))["text"] == "This is the first item."
+        assert c.h.call_server.ring.item_idx == 0 and len(c.h.call_server.ring.item_info) == 1
+        await c.hub.send_json({"type": "next"})  # the item goes on, so the commands still work
+        assert (await next_json(c.hub, "item"))["n"] == 2
+
+
+async def test_spoken_answers_are_kept_in_the_record(tmp_path):
+    """fleet-review-2, low 8: a spoken confirm is in verdict-answers.json, as a screen's is."""
+    async with Call(["next", "Yes."], tmp_path=tmp_path) as c:
+        await c.say()
+        await next_json(c.hub, "readback")
+        await c.say()  # "Yes."
+        assert (await next_json(c.hub, "verdict_state"))["state"] == "confirmed"
+        await asyncio.sleep(0.2)
+        answers = json.loads(record_file(tmp_path, "verdict-answers.json"))
+        assert [(a["n"], a["action"], a["source"]) for a in answers] == [(1, "confirm", "voice")]
