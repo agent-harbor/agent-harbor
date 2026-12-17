@@ -1,0 +1,73 @@
+#+TITLE: The SAC real-agent matrix's workspace sits in the operator's home, so Claude Code reads the operator's ~/.claude/CLAUDE.md as project instructions
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-16
+  :observed_in: xps-nixos (x86-64 Linux), agent-harbor =sac= at =5db00aa0d3= plus the SAC-M16 phase-1 working tree (not committed); Claude Code 2.1.322; =CARGO_TARGET_DIR=/home/zahary/.cache/ah/cargo-target/sac-m16=
+  :area: =crates/ah-cli/tests/agent_config_sac_m8.rs= (=RunDirs::create=, now =crates/ah-cli/tests/common/agent_config_matrix.rs=)
+  :END:
+
+* Observed
+
+  SAC-M16's first measurement run (=just test-agents-md-e2e=, evidence
+  =$CARGO_TARGET_TMPDIR/sac-m16/ee878a76-a12b-4c7f-a1d0-0d2ce3bddbae/claude-default/=).
+  The matrix harness created each run's workspace at =<root>/ws=, inside the
+  target directory, which is inside the operator's home
+  (=/home/<user>/.cache/...=). Claude Code reads =CLAUDE.md=,
+  =.claude/CLAUDE.md= and =CLAUDE.local.md= in every directory above the one it
+  starts in, up to =/=. It found the operator's own =~/.claude/CLAUDE.md= as
+  =.claude/CLAUDE.md= of the ancestor =/home/<user>= and sent it in each
+  request as "Contents of /home/<user>/.claude/CLAUDE.md (project
+  instructions, checked into the codebase)". Because a =CLAUDE.md= existed
+  above the workspace, Claude Code then did not read the workspace's
+  =AGENTS.md=: the measurement saw no =AGENTS.md= where a hermetic workspace
+  would.
+
+  The requests went only to the local stand-in (the capture fails closed),
+  but the operator's file is now in the run's evidence
+  (=capture/requests.jsonl=, =capture/plaintext/=, the stand-in's request
+  log). SAC-M8's matrix used the same layout, so its Claude Code rows on arch
+  and gpu-server-002 ran with the operator's =~/.claude/CLAUDE.md= (where that
+  host has one) in context, and its evidence directories hold it too.
+
+* Expected
+
+  - SAC-M8's harness rule (=specs/Shared-Agent-Configuration/README.md=
+    § Key Integration Tests, SAC-M8): each agent runs "in a private home",
+    never on the operator's login or configuration; and the matrix observes
+    the agent's behaviour in the fixture workspace alone.
+  - Claude-Code.md § "AGENTS.md fallback": Claude Code reads =AGENTS.md=
+    only when no =CLAUDE.md= exists in the cwd or above, so a workspace below
+    a =CLAUDE.md= measures a different case.
+
+* Evidence
+
+  - Run =ee878a76-a12b-4c7f-a1d0-0d2ce3bddbae= of =just test-agents-md-e2e=
+    on xps-nixos: =$CARGO_TARGET_TMPDIR/sac-m16/ee878a76-a12b-4c7f-a1d0-0d2ce3bddbae/claude-default/=,
+    whose =capture/requests.jsonl= carries "Contents of
+    /home/<user>/.claude/CLAUDE.md (project instructions, checked into the
+    codebase)" and no =AGENTS.md= marker.
+  - SAC-M8's =RunDirs::create= at =origin/agents= =5db00aa0d3=
+    (=crates/ah-cli/tests/agent_config_sac_m8.rs=): the workspace is
+    =<root>/ws= under =$CARGO_TARGET_TMPDIR=.
+
+* Related
+
+  - =milestones/2026-12-04-Shared-Agent-Configuration.milestones.org=,
+    SAC-M8 (the matrix) and SAC-M16 (whose measurement found it).
+
+* Fix and what remains
+
+  - Fixed in the harness (SAC-M16 phase 1): the workspace is =<tmp>/ws=, in
+    the run's private =TMPDIR= under =/tmp=, and copied to =<root>/ws= as
+    evidence at the end of the run. =hermetic_workspace= refuses to launch
+    any row whose workspace is inside the operator's home or below a
+    directory holding an instruction file (=CLAUDE.md=, =.claude/CLAUDE.md=,
+    =AGENTS.md=, =GEMINI.md=, …), with
+    =harness_tests::a_workspace_below_instruction_files_or_in_the_home_is_refused=
+    (=crates/ah-cli/tests/agent_config_sac_m16.rs=).
+  - Open: the operator's =CLAUDE.md= copies in earlier evidence directories
+    on arch and gpu-server-002 (=$CARGO_TARGET_TMPDIR/sac-m8/*/claude*/=).
+    Deleting them is the operator's call; delete this file once that is
+    decided.

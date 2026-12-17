@@ -1582,8 +1582,12 @@ async fn run() -> Result<()> {
         Some(Commands::Notify(args)) => {
             ah_cli::notify_cmd::run(&config_result.config, cli.json, args).await
         }
-        Some(Commands::Cloud { subcommand }) => ah_cli::cloud::commands::handle_cloud_command(
+        Some(Commands::Cloud {
             subcommand,
+            service,
+        }) => ah_cli::cloud::commands::handle_cloud_command_on(
+            subcommand,
+            service,
             &config_result.config,
             cli.json,
         )

@@ -1721,8 +1721,8 @@ rewrite: each word of `target-cmd` and each tool name must match
 characters. An extra argument may be any string without NUL and is
 single-quoted for the shell. `target-cmd` defaults to
 `fleet-ask submit-from-tool` (the fleet adapter, R81).
-`ah feedback create --from-tool` is the native target. ☐ That subcommand is
-proposed, not built ([Agent-Feedback.md](Agent-Feedback.md#asynchronous-questions-from-the-llm-proxy)).
+`ah feedback create --from-tool` is the native target
+([Agent-Feedback.md](Agent-Feedback.md#asynchronous-questions-from-the-llm-proxy)).
 
 ### Mechanism
 
@@ -1804,7 +1804,7 @@ removed) when the option is off, when the
 catalog has no recognized shell tool, when the arguments are not a complete
 JSON object, when the shell schema needs a field the table cannot fill, when
 the body is content-encoded, when a held response exceeds 8 MiB, on a
-WebSocket transport (☐ not yet supported), and when the ledger cannot record
+WebSocket transport, and when the ledger cannot record
 the rewrite. A question is never swallowed or truncated.
 
 Every rewrite and every pass-through of a question call is recorded **before

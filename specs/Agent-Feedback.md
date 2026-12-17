@@ -1731,8 +1731,8 @@ With [`active-proxy.rewrite-sync-questions`](Active-Proxy.md#asynchronous-questi
 on (AP-AREQ1), the LLM proxy rewrites an agent's blocking question tool call
 into a shell call of `<target-cmd> --tool <name>`, with the raw JSON arguments
 in `--payload-file <path> --unlink` (a `0600` file the target reads and
-removes) or on stdin (a here-document). ☐ Proposed, not built: `ah feedback
-create --from-tool` is the native target. It reads the payload, maps the tool's question shape
+removes) or on stdin (a here-document). `ah feedback create --from-tool` is the
+native target. It reads the payload, maps the tool's question shape
 (`AskUserQuestion` `questions[]` with `options[]`, `request_user_input`,
 `ask_question`) onto a `question` or `options` request of the session it runs
 in (`AH_SESSION_ID`), packages referenced files as any request does

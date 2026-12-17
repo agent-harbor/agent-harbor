@@ -49,6 +49,11 @@ pub const APPROVAL_CATEGORIES: [RequestCategory; 3] = [
 /// [`APPROVAL_CATEGORIES`] and refuses a `site_pack` step.
 pub const SITE_PACK_APPROVAL_CATEGORY: RequestCategory = RequestCategory::OrgChange;
 
+/// The category of an [`ApprovalStepKind::SetupPlan`] request: changing what
+/// an installed Extension configures in the organization is the authority that
+/// changes the organization's configuration.
+pub const SETUP_PLAN_CATEGORY: RequestCategory = RequestCategory::OrgChange;
+
 /// The category of a [`ApprovalStepKind::SitePackPromotion`] request:
 /// `org.change`, the authority over the organization's own set in
 /// `.ah/org/` (`specs/Extensions.md` § "Promotion and publication",
@@ -106,6 +111,14 @@ pub enum ApprovalStepKind {
     /// Harbor's publication gate raises one, and no session capability covers
     /// it.
     SitePackPublication,
+    /// An Extension's setup plan (`specs/Extensions.md` § "The setup plan and
+    /// its operations"): the typed operations a setup session will apply. The
+    /// `details` carry the Extension (`extension`), the plan's hash
+    /// (`planHash`) and one `operation` per typed operation; an approval
+    /// covers that hash only. Its category is [`SETUP_PLAN_CATEGORY`]
+    /// (`org.change`); only the hub raises one, when a setup session submits
+    /// its plan, and no session capability covers it, so a person decides.
+    SetupPlan,
 }
 
 impl ApprovalStepKind {
@@ -117,6 +130,7 @@ impl ApprovalStepKind {
             ApprovalStepKind::SitePack => Some(SITE_PACK_APPROVAL_CATEGORY),
             ApprovalStepKind::SitePackPromotion => Some(SITE_PACK_PROMOTION_CATEGORY),
             ApprovalStepKind::SitePackPublication => Some(SITE_PACK_PUBLICATION_CATEGORY),
+            ApprovalStepKind::SetupPlan => Some(SETUP_PLAN_CATEGORY),
             ApprovalStepKind::Message
             | ApprovalStepKind::Offer
             | ApprovalStepKind::Transfer
@@ -1091,6 +1105,9 @@ impl Capability {
             ApprovalStepKind::SitePack
             | ApprovalStepKind::SitePackPromotion
             | ApprovalStepKind::SitePackPublication => &[],
+            // An Extension's setup plan is the person's decision
+            // (Extensions.md § `[setup]`, condition 1).
+            ApprovalStepKind::SetupPlan => &[],
         }
     }
 }

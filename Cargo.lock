@@ -1514,8 +1514,10 @@ dependencies = [
 name = "ah-claude-cloud"
 version = "0.6.29"
 dependencies = [
+ "ah-cloud-sessions",
  "ah-domain-types",
  "ah-process-output",
+ "async-trait",
  "axum 0.7.9",
  "chrono",
  "dirs 5.0.1",
@@ -1887,6 +1889,7 @@ version = "0.6.29"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
+ "async-trait",
  "hex",
  "serde",
  "serde_json",
@@ -1894,6 +1897,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "toml 0.8.2",
 ]
 

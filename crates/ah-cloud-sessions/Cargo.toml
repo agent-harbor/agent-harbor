@@ -22,6 +22,8 @@ ah-domain-types = { workspace = true }
 # A workspace's own access command is run through it, never std's
 # `Command::output` (clippy.toml, #681).
 ah-process-output = { workspace = true }
+# The `CloudService` trait's async methods (object-safe, `dyn CloudService`).
+async-trait = { workspace = true }
 # The rendered digest.
 hex = { workspace = true }
 serde = { workspace = true }
@@ -35,3 +37,5 @@ toml = { workspace = true }
 # The rendered Copilot workflow is checked to be YAML with the required job.
 serde_yaml = { workspace = true }
 tempfile = { workspace = true }
+# The async `CloudService` calls of the apply tests.
+tokio = { workspace = true }

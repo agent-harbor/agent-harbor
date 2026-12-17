@@ -1417,7 +1417,7 @@ The following questions from earlier drafts have been resolved:
 - [DirectShell](https://github.com/IamLumae/DirectShell) — Accessibility layer as universal app interface (Windows, proof of concept)
 - [Dogtail](https://pypi.org/project/dogtail/) — AT-SPI GUI test automation (Python)
 - [kwin-mcp](https://github.com/isac322/kwin-mcp) — MCP server for KDE Wayland desktop automation
-- [openQA](http://open.qa/) — OS-level automated testing framework
+- [openQA](https://open.qa/) — OS-level automated testing framework
 - [Computer use tool — Claude API](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) — Claude's built-in computer use specification
 - [atspi crate (Odilia)](https://github.com/odilia-app/atspi) — Pure Rust AT-SPI2 bindings
 - [AccessKit](https://github.com/AccessKit/accesskit) — Cross-platform accessibility infrastructure (Rust)

@@ -197,7 +197,7 @@ and which test covers it.
   published with the same `SHA256SUMS` is left alone, and one published with other
   hashes is refused, because a published build id is immutable. Only the store's
   "not found" answer means a build id is unpublished. Any other failure to read it
-  (network, authorisation) stops the job, and nothing is uploaded.
+  (network, authorization) stops the job, and nothing is uploaded.
 - **Nix distribution.** After publishing, the build job adds the dist archive to the
   Nix store as a fixed-output path and pushes that path to the organisation's Attic
   cache. The path is the one a flat-mode fixed-output derivation with the archive's

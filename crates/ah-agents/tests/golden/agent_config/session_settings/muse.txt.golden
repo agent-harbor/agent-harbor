@@ -11,6 +11,7 @@ default model: (none)
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | unsupported | unverified: not run: blocked by SAC-M15, and its static binary is outside the capture
   effort | delivered | `-c reasoning_effort="high"`
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | unsupported | Muse has no ignore file and no path-scoped deny rule

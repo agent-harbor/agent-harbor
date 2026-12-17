@@ -1455,6 +1455,17 @@ test-agent-config-e2e *args: clean-ci-skipped-tests
     {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m8 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
+# SAC-M16's AGENTS.md measurement (crates/ah-cli/tests/agent_config_sac_m16.rs):
+# every installed launcher agent, on SAC-M8's matrix harness and stand-in
+# provider, with dummy credentials only. `AH_SAC_M16_AGENTS=claude,codex`
+# narrows the rows; `AH_SAC_MATRIX_RUN=<id>` judges recorded runs again.
+[doc("Run SAC-M16's real-agent AGENTS.md measurement (every installed launcher agent, stand-in provider)")]
+[positional-arguments]
+test-agents-md-e2e *args: clean-ci-skipped-tests
+    {{CARGO_DEBUG_ENV}} cargo build -p llm-api-proxy --bin llm-api-proxy
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_COMMAND_TRACE_SHIM}}
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --test agent_config_sac_m16 --run-ignored all --no-capture'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
@@ -3427,6 +3438,11 @@ lychee-clean-cache:
 # Add URLs to the known-good list (for URLs that fail automated checks)
 allow-urls *urls:
     ./scripts/lychee-allow-urls.sh {{urls}}
+
+# lint-specs' checks (markdownlint, cspell, lychee) on the given spec paths
+# only, every one fatal; for a plan that verifies its own specs.
+lint-spec-paths +paths:
+    scripts/lint-spec-paths.sh {{paths}}
 
 # Spell-check Markdown with cspell (uses default dictionaries unless configured)
 md-spell:

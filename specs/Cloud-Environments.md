@@ -5,7 +5,8 @@
 **Status:** ✓ Approved 2026-12-16 by Zahary Karadjov (operator), with decisions CENV-D1 to
 CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `@agy-cloud-mgr`.
 Implemented: the Codex environment writes of CODEX-M1; the declaration, the renderers and
-`ah cloud env render` (CENV-M3). Drafted by
+`ah cloud env render` (CENV-M3); the `CloudService` core, `--service`, the registry's `service`
+and `ah cloud env apply|status` with device bindings (CENV-M4). Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -327,6 +328,18 @@ pub trait CloudService {
 }
 ```
 
+The trait and its types are in `ah_cloud_sessions::cloud_service`. Claude Code's implementation
+is `ah_claude_cloud::ClaudeService`, over the CLD client: it follows (`poll` maps the session and
+its events with CLD's `derive_state`), sends, answers approvals and reads the pushed branch; it
+answers `unsupported` for `apply_environment` (whether the environment API takes a setup script is
+a CENV-M0 probe, and editing is CLD-M15's browser route) and for `launch` (`claude --cloud` runs
+in a pty through `ah cloud launch`). The four other services are `PlannedService` until their
+milestones: they render, and every call answers `unsupported` naming the milestone. The task
+states (`CloudState`, `DerivedState`, `PendingAction`) and the watcher's pure half (`watch`:
+events, attention routing, batch completion, the limit follow-up) moved to `ah-cloud-sessions`;
+`ah-claude-cloud` re-exports them under their old paths. Its usage windows and depletion policy
+stay with it: they are Claude's own limits.
+
 `ServiceEvent` maps onto CLD-AREQ2's states by one shared function per service, tested with
 fixtures. A capability a service lacks (`answer` on Codex) returns a named
 `unsupported` error, which the attention list shows as "needs the service's UI".
@@ -346,6 +359,30 @@ ah cloud env apply  <env> [--service <s>] [--account <a>] [--dry-run] [--allow-u
 ah cloud env status [<env>] [--json]                  # binding, digest drift, fit verdict
 ah cloud fit <env|selector> [--service <s>] [--json]  # CENV-AREQ5 verdict and figures
 ```
+
+`--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
+anything is read, with code `unsupported` (exit 18), naming the milestone that implements that
+service's `CloudService` (Cursor CENV-M5, Copilot CENV-M6, Codex CENV-M7, Antigravity CENV-M8).
+Today every session command runs on Claude Code only; `list --registry` filters the
+service-neutral registry by service; `env` takes any service; `aws` refuses the flag, and `codex`
+accepts only `--service codex`.
+
+- **`env apply`** renders each named service (all declared ones without `--service`) and, for
+  each account, calls the service's write path only when the rendered digest differs from the
+  binding's; an unchanged digest and `--dry-run` never contact the service. The accounts are
+  `--account`, else the declared labels; `"all"`, and the services whose environment belongs to a
+  repository or project (Copilot, Antigravity), use the account `default` until each service
+  lists its accounts. A failed service does not stop the others; the command exits with the
+  first failure's code. `--allow-unfit` is recorded on the binding (CENV-D7).
+- **Bindings** (service, account, environment, the service's environment id, the rendered
+  digest, when, whether `--allow-unfit` was given) are kept on the device in
+  `cloud-env-bindings.json` in Agent Harbor's state directory, written atomically; sharing them
+  through the hub, as session records are, follows.
+- **`env status`** compares every binding of the declared environments with a fresh rendering:
+  `in-sync`, `drifted` or `not-applied`. It contacts no service.
+- **Registry records** carry `service` (a launch fact; empty, the value of every record written
+  before CENV-M4, means Claude Code). Another service's session id is 5 to 128 letters, digits,
+  `-`, `_`, `.` and `:`; Claude Code's keep their `session_…`/`cse_…` form.
 
 `ah agent start --cloud` and `ah task`'s `cloud-*` agent types route into `ah cloud launch`
 instead of the browser-automation stubs of `ah-cli/src/cloud_coding.rs`

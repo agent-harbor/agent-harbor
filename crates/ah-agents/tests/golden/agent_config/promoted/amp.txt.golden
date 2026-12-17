@@ -15,6 +15,7 @@ files:
      }
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   checkpointing | unsupported | Amp has no checkpoint switch
   compaction.threshold | unsupported | unverified: only an internal key, `amp.internal.compactionThresholdPercent`, exists; Amp's settings reference does not document it
   compaction.auto | unsupported | Amp has no automatic-compaction switch

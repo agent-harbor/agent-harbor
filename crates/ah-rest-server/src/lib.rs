@@ -177,6 +177,8 @@ pub use ah_outbound_address as outbound_address;
 /// its unchanged safe-checkpoint report, held in memory instead of recorded.
 pub mod checkpoint_liveness;
 pub mod extension_install;
+/// An Extension's setup plan: applying and reverting its operations (VA-I4).
+pub mod extension_setup;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod perf;

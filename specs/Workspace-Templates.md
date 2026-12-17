@@ -108,9 +108,9 @@ collapses to zero human-to-human handoffs:
 - **Single-Minded Direction:** One domain owner holds the strategic intent for
   the department and briefs the Manager Agent.
 - **Execution at Agent Speed:** Sub-agents execute in parallel inside isolated
-  copy-on-write sandboxes ([FS Snapshots](FS-Snapshots/Architecture.md)),
+  copy-on-write sandboxes ([FS Snapshots](FS-Snapshots/FS-Snapshots-Overview.md)),
   supervised by the [anti-halting harness](Agent-Anti-Halting.md) and verified
-  by cross-vendor [Review Agents](Code-Review-Agents/Architecture.md).
+  by cross-vendor [Review Agents](Code-Review-Agents/Code-Review-Agents-Overview.md).
 - **Exception-Only Human Attention:** The human owner only intervenes on
   high-leverage architectural decisions, credential unlocks, or approval gates
   surfaced in the prioritized [Inbox](Inbox-Prioritization.md).
