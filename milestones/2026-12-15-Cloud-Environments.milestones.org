@@ -26,7 +26,7 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CENV-M0 live probes | needs a host holding the five services' logins (m1-mini for Claude Code, through @cloud-mgr) | | none |
-   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5, U6) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
+   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5, U6) | arch:cenv-m1-repro-restore@agy-cloud-mgr | ~/campaigns/cenv-m1-repro-restore | none (CPAF-approved) |
    | CENV-M2 CPAF GitHub-release route | unassigned | | M1, CENV-M0 (Claude Code proxy probe) |
    | CENV-M3 declaration and renderers | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr | ~/campaigns/cenv-m3-m4-core | none |
    | CENV-M4 service-neutral core | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr (with @cloud-mgr) | ~/campaigns/cenv-m3-m4-core | none |
@@ -69,7 +69,7 @@
 
 ** CENV-M1: Reprobuild restore prerequisites: private source (U1), optimised stores (U4), signed pointer (U5), no root (U6)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -78,28 +78,43 @@
    are independent of each other and can be driven in parallel (U6 as well).
 
 *** Deliverables
-    - [ ] Spec amendment in reprobuild-pm, approved by a named human.
-    - [ ] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect.
-    - [ ] U4: a Nix half created on a store with `auto-optimise-store` restores (reprobuild-pm issue of 2026-12-16, =6a6768b1=); today every such restore is refused.
-    - [ ] U5: `latest.json` and `restore.sh` are signed, and the restore verifies them before running anything (Workspace-Bundles §11; CENV-D3).
-    - [ ] U6: a non-root user restores and activates (activation into a profile the user can write; a restore that cannot create `/nix` says so before downloading). Not yet filed in reprobuild-pm; the CEBP pilot record marks it "to file".
+    - [X] Spec amendment in reprobuild-pm, approved by a named human: Workspace-Bundles.md §7.1–§7.3, §7 step 3.2 and step 6 (reprobuild-pm `39448d16`), approved by the operator on 2026-12-17 (q-20261216T161418-262771), including the dev shell's `shellHook` run at activation.
+    - [X] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect (reprobuild `e31c6f9b3d`, `libs/repro_bundle/src/repro_bundle/transfer.nim`).
+    - [X] U4: a Nix half created on a store with `auto-optimise-store` restores (reprobuild-pm issue of 2026-12-16, =6a6768b1=, fixed in reprobuild `e31c6f9b3d`).
+    - [X] U5: `latest.json` and `restore.sh` are signed (`repro bundle create --sign-key`), and the restore verifies them before running anything: `repro bundle setup-script` prints the line that verifies `restore.sh`, and `--signer-keys` has `latest.json` verified before any half is fetched (reprobuild `e31c6f9b3d`).
+    - [X] U6: a non-root user restores and activates (reprobuild `e31c6f9b3d`; filed as reprobuild-pm `issues/2026-12-16-bundle-restore-activate-fails-for-a-user-without-root-after-every-half-is-restored.md`). Activation also runs the dev shell's `shellHook` (reprobuild-pm issue a3940257).
 
 *** Verification
     - test_name: restore_from_a_private_source_with_a_token
-      description: against a local HTTPS server that requires the token and redirects asset reads to a second host, the restore succeeds; the second host's request log shows no Authorization header; without the token the restore fails naming the source.
-      status: pending
+      description: against a local HTTPS server that requires the token and redirects asset reads to a second host, the restore succeeds; the second host's request log shows no Authorization header; without the token the restore fails naming the source. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, cases "…: an https:// source" and "…: a github: source" (58/58 cases of the file pass).
+      status: passing
+      vacuity_guard: the asset host's log must show the redirected part reads, so the redirect was really met; the API host's log must show every request carried the token.
+      negative_control: without a token the restore fails with HTTP 401 naming the source and writes no workspace; a wrong token is reported as refused.
+      falsifying_mutation: giving the redirected transfer the token's header (transfer.download) puts Authorization in the asset host's log; both cases fail.
     - test_name: restore_never_writes_the_token
-      description: after a restore, grep of the logs, the restored store, the activation file and the process command lines finds no token.
-      status: pending
+      description: after a restore, grep of the logs, the restored store, the activation file and the process command lines finds no token. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, case "restore_never_writes_the_token: restore.sh, its handoff and every command line" (every tool runs through an argv-logging wrapper).
+      status: passing
+      vacuity_guard: the argv log must hold curl command lines (the wrappers ran), and the handoff `repro` must receive the token on its descriptor.
+      negative_control: REPRO_BUNDLE_TOKEN and --token-fd together are refused before any request.
+      falsifying_mutation: restore.sh's redirected transfer given `-H "Authorization: Bearer $TOKEN"` puts the token on a curl command line and in the asset host's log; the case fails.
     - test_name: restore_of_an_optimised_store_nix_half
-      description: a bundle created from a store whose identical symlinks are hard-linked restores on a fresh host, and its paths match the source.
-      status: pending
+      description: a bundle created from a store whose identical symlinks are hard-linked restores on a fresh host, and its paths match the source. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, case "restore_of_an_optimised_store_nix_half: hard-linked symlinks, by both entry points" (a real `nix-store --optimise` over a store of the test's own), and "a hard link to a symlink is a symlink: nothing below it is written".
+      status: passing
+      vacuity_guard: the source store's symlink must have a link count above 1, and the half's tar listing must carry at least two hard links to symlink members.
+      negative_control: a hostile stream whose file lies below a hard link to a symlink is refused by both entry points, and nothing is written outside the store.
+      falsifying_mutation: refusing a hard link to a symlink (Nim check, then restore.sh's awk) refuses the half again; not counting such a link as a symlink lets the hostile file through.
     - test_name: restore_and_activate_as_a_non_root_user
-      description: as a user who cannot write `/etc/profile.d`, `restore.sh --activate` restores every half and activates; a new login shell of that user has the bundle's dev shell.
-      status: pending
+      description: as a user who cannot write `/etc/profile.d`, `restore.sh --activate` restores every half and activates; a new login shell of that user has the bundle's dev shell. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, case "restore_and_activate_as_a_non_root_user: restore.sh --activate, then a login shell" (the login shell also sees a variable only the `shellHook` exports, and none of its output), and "a store this user cannot write is reported before anything is downloaded".
+      status: passing
+      vacuity_guard: the login shell must print the environment's and the hook's variables; the activation file and both profile lines must exist, each once after a second restore.
+      negative_control: /etc/profile.d is left as it was; a store the user cannot write is refused before the half is staged.
+      falsifying_mutation: activation back in /etc for every user, the store precheck removed, or the shellHook line removed: each turns its case red.
     - test_name: restore_refuses_an_unsigned_or_altered_pointer
-      description: an altered `latest.json` or `restore.sh`, or one without a valid signature, is refused before any part is fetched or run.
-      status: pending
+      description: an altered `latest.json` or `restore.sh`, or one without a valid signature, is refused before any part is fetched or run. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, cases "…: repro bundle restore" and "…: the setup script and restore.sh".
+      status: passing
+      vacuity_guard: the signed, unaltered bundle restores and the handoff is passed --signer-keys; the server's logs are checked for part reads.
+      negative_control: an altered file, another key, another namespace and a missing signature are each refused; a keys file that is not one is refused, not read as no keys.
+      falsifying_mutation: skipping verifySignature, making the setup script's verify_sig true, or removing restore.sh's signer-keys block turns the matching case red.
 
 ** CENV-M2: CPAF's shipped GitHub-release route, end to end
    :PROPERTIES:
