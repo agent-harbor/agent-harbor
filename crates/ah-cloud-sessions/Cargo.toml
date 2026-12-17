@@ -24,18 +24,24 @@ ah-domain-types = { workspace = true }
 ah-process-output = { workspace = true }
 # The `CloudService` trait's async methods (object-safe, `dyn CloudService`).
 async-trait = { workspace = true }
+# The current-project lock of Antigravity's agy calls (`flock`).
+fs2 = { workspace = true }
 # The rendered digest.
 hex = { workspace = true }
+# Antigravity's agy runs in a pty: its remote agents have no headless mode.
+portable-pty = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# The scratch directory of one agy call (the setup script the editor
+# stand-in copies).
+tempfile = { workspace = true }
 thiserror = { workspace = true }
+# Antigravity's blocking agy calls run on tokio's blocking pool.
+tokio = { workspace = true }
 # The declaration file.
 toml = { workspace = true }
 
 [dev-dependencies]
 # The rendered Copilot workflow is checked to be YAML with the required job.
 serde_yaml = { workspace = true }
-tempfile = { workspace = true }
-# The async `CloudService` calls of the apply tests.
-tokio = { workspace = true }

@@ -266,14 +266,49 @@ fn describe(destination: &ah_cloud_sessions::Destination) -> String {
 
 /// The device's binding store (`<state dir>/cloud-env-bindings.json`).
 fn binding_store(json: bool) -> Result<BindingStore, CloudCommandFailed> {
-    let dir = ah_local_db::Database::default_base_dir().map_err(|e| {
+    Ok(BindingStore::at(state_dir(json)?.join(BINDINGS_FILE)))
+}
+
+/// Agent Harbor's state directory (`AH_HOME`, else the platform default).
+fn state_dir(json: bool) -> Result<PathBuf, CloudCommandFailed> {
+    ah_local_db::Database::default_base_dir().map_err(|e| {
         CloudCommandFailed::new(
             "registry",
             format!("Agent Harbor's state directory: {e}"),
             json,
         )
+    })
+}
+
+/// The agy program Antigravity's calls run (else `agy` on `PATH`).
+pub const ANTIGRAVITY_AGY_ENV: &str = "AH_ANTIGRAVITY_AGY";
+
+/// Where Antigravity's pushed branches are read (else GitHub): a base URL
+/// that `<owner>/<name>.git` is appended to.
+pub const ANTIGRAVITY_GIT_BASE_ENV: &str = "AH_ANTIGRAVITY_GIT_BASE";
+
+/// Antigravity's `CloudService` over this device's agy login (`$HOME`'s
+/// `.gemini`), with its state in Agent Harbor's state directory.
+pub fn antigravity_service(
+    json: bool,
+) -> Result<ah_cloud_sessions::antigravity::AntigravityService, CloudCommandFailed> {
+    use ah_cloud_sessions::antigravity::{AgyConfig, AntigravityService, GITHUB_BASE, Timeouts};
+    let nonempty = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).ok_or_else(|| {
+        CloudCommandFailed::new(
+            "usage",
+            "HOME is not set: agy's login is found under it",
+            json,
+        )
     })?;
-    Ok(BindingStore::at(dir.join(BINDINGS_FILE)))
+    Ok(AntigravityService::new(AgyConfig {
+        program: PathBuf::from(nonempty(ANTIGRAVITY_AGY_ENV).unwrap_or_else(|| "agy".into())),
+        env: Vec::new(),
+        agy_home: PathBuf::from(home),
+        state_dir: state_dir(json)?,
+        git_base: nonempty(ANTIGRAVITY_GIT_BASE_ENV).unwrap_or_else(|| GITHUB_BASE.into()),
+        timeouts: Timeouts::default(),
+    }))
 }
 
 /// The services `env` is applied to: `--service`, else every service it
@@ -326,7 +361,8 @@ fn accounts_of(
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// The `CloudService` that writes `service`'s environments. Claude Code's
-/// needs its login; the others are later milestones.
+/// needs its login; Antigravity's drives agy (CENV-M8); the others are
+/// later milestones.
 fn cloud_service(
     service: ServiceId,
     json: bool,
@@ -340,6 +376,7 @@ fn cloud_service(
             .map_err(|e| CloudCommandFailed::new(e.code(), e.to_string(), json))?;
             Ok(Box::new(ah_claude_cloud::ClaudeService::new(client, None)))
         }
+        ServiceId::Antigravity => Ok(Box::new(antigravity_service(json)?)),
         other => Ok(Box::new(PlannedService(other))),
     }
 }

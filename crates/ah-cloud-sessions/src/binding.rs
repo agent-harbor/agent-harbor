@@ -103,16 +103,28 @@ impl BindingStore {
         })
         .map_err(|e| self.fail(e))?;
         text.push('\n');
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| self.fail(e))?;
-        }
-        let tmp = self.path.with_extension(format!("json.tmp-{}", std::process::id()));
-        std::fs::write(&tmp, text).map_err(|e| self.fail(e))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            self.fail(e)
-        })
+        write_atomically(&self.path, &text).map_err(|e| self.fail(e))
     }
+}
+
+/// Write `text` to `path` atomically: a temporary file beside it, renamed
+/// over it (the parent is created). Shared by every device-side JSON store
+/// of the crate.
+pub fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".tmp-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 fn key(b: &Binding) -> (ServiceId, &str, &str) {
