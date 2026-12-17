@@ -305,7 +305,7 @@ fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
             "apply",
             "reprobuild",
             "--service",
-            "antigravity",
+            "cursor",
             "--json",
         ],
     );
@@ -315,7 +315,7 @@ fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
     assert_eq!(result["outcome"], "failed");
     assert_eq!(result["code"], "unsupported");
     assert!(
-        result["message"].as_str().unwrap().contains("CENV-M8"),
+        result["message"].as_str().unwrap().contains("CENV-M5"),
         "{value}"
     );
     assert!(find_named(ws.path(), "cloud-env-bindings.json").is_empty());

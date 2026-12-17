@@ -28,13 +28,20 @@ async-trait = { workspace = true }
 # agent task's timestamps.
 base64 = { workspace = true }
 chrono = { workspace = true }
+# The current-project lock of Antigravity's agy calls (`flock`).
+fs2 = { workspace = true }
 # The rendered digest.
 hex = { workspace = true }
+# Antigravity's agy runs in a pty: its remote agents have no headless mode.
+portable-pty = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# The scratch directory of one agy call (the setup script the editor
+# stand-in copies).
+tempfile = { workspace = true }
 thiserror = { workspace = true }
-# The Copilot service runs `gh` on a blocking thread.
+# `gh` (Copilot) and agy (Antigravity) run on tokio's blocking pool.
 tokio = { workspace = true }
 # The declaration file.
 toml = { workspace = true }
@@ -42,4 +49,3 @@ toml = { workspace = true }
 [dev-dependencies]
 # The rendered Copilot workflow is checked to be YAML with the required job.
 serde_yaml = { workspace = true }
-tempfile = { workspace = true }
