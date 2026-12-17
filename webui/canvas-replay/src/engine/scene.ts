@@ -122,6 +122,10 @@ export interface StepFrameOptions {
   statelessLod?: boolean;
   /** World-unit frustum culling margin (default: 0). */
   frustumMarginWorld?: number;
+  /** Optional spotlight dimming multiplier in `[0, 1]` for non-focused panes. */
+  spotlightDim?: number;
+  /** Optional focused session ID spared from spotlight dimming. */
+  focusedSessionId?: string | null;
 }
 
 export interface StepFrameResult {
@@ -396,6 +400,10 @@ export class CanvasReplayScene {
       ...(this.layoutClusters.length > 0 ? { clusters: this.layoutClusters } : {}),
       ...(this.layoutEdges.length > 0 ? { edges: this.layoutEdges } : {}),
       ...(this.layoutTimeRings.length > 0 ? { timeRings: this.layoutTimeRings } : {}),
+      ...(options.spotlightDim !== undefined ? { spotlightDim: options.spotlightDim } : {}),
+      ...(options.focusedSessionId !== undefined
+        ? { focusedSessionId: options.focusedSessionId }
+        : {}),
     };
 
     this.lastFrame = frame;

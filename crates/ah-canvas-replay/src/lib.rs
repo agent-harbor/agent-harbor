@@ -10,6 +10,7 @@
 
 pub mod ahcf;
 pub mod bundle;
+pub mod choreography;
 pub mod clock_skew;
 pub mod curation;
 pub mod ingest;
@@ -33,6 +34,13 @@ pub use bundle::{
     AHCR_CHUNK_ALIGN, AHCR_MAGIC, AHCR_VERSION, AhcrHeader, AhrcReader, AhrcToc, AhrcTocEntry,
     AssembledBundle, BundleError, BundleValidationReport, ByteRangeSource, FileRangeSource,
     SliceRangeSource, validate_bundle, write_ahrc_bundle, write_directory_bundle,
+};
+pub use choreography::{
+    CHOREOGRAPHY_SCHEMA_VERSION, CameraKeyframe, CameraTarget, CaptionMarker,
+    ChoreographyDiagnostic, ChoreographyDocument, ChoreographyError, DEFAULT_CHOREOGRAPHY_FPS,
+    HudConfig, MAX_ANCHOR_SCALE_FACTOR, TimeAnchor, TimeWarpEasing, TimeWarpKeyframe,
+    load_and_validate_choreography, parse_choreography_str, serialize_choreography_json,
+    validate_choreography,
 };
 pub use clock_skew::{
     CausalConstraint, ClockSkewError, ClockSkewSolution, apply_skew_ms, solve_clock_skew,
@@ -152,7 +160,26 @@ pub fn build_replay_bundle(
     out_path: &Path,
     options: &BuildOptions,
 ) -> Result<ReplayManifest, BuildError> {
-    let assembled = assemble_replay_bundle(inputs, options)?;
+    build_replay_bundle_with_jobs(inputs, out_path, options, None)
+}
+
+/// Variant of [`build_replay_bundle`] allowing an explicit Rayon worker thread
+/// count (`jobs = Some(n)`).
+pub fn build_replay_bundle_with_jobs(
+    inputs: &[PathBuf],
+    out_path: &Path,
+    options: &BuildOptions,
+    jobs: Option<usize>,
+) -> Result<ReplayManifest, BuildError> {
+    let assembled = if let Some(n) = jobs.filter(|&n| n > 0) {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .map_err(|e| BuildError::IndexIo(std::io::Error::other(e.to_string())))?;
+        pool.install(|| assemble_replay_bundle(inputs, options))?
+    } else {
+        assemble_replay_bundle(inputs, options)?
+    };
     let manifest = match options.mode {
         ContainerMode::Directory => write_directory_bundle(&assembled, out_path)?,
         ContainerMode::SingleFile => write_ahrc_bundle(&assembled, out_path)?,
