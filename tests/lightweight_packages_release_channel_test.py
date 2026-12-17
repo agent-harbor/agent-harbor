@@ -77,6 +77,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -257,6 +258,36 @@ class MacosFirstLaunchLogTest(unittest.TestCase):
         self.assertEqual(len(uploads), 1, f"no upload-artifact step uploads {saved.group(1)}")
         self.assertRegex(uploads[0], r"(?m)^        if: always\(\)$")
         self.assertRegex(uploads[0], r"(?m)^          if-no-files-found: (warn|ignore)$")
+
+
+class MacosWebuiChecksTheBuildTest(unittest.TestCase):
+    """The macOS WebUI check tests the build, not an app installed on the runner.
+
+    Release dry run 49976735281: on m3, `ah server start` of the CLI under test
+    re-execed into /Applications/Agent Harbor.app's older CLI (the daemon never
+    displaces the bundle, crates/ah-server/src/exec_handover.rs), which failed
+    on `--no-acp`. The step points the bundle lookup at an empty directory of
+    its own (AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS, read only by that redirect)
+    and requires the server to report the workspace version
+    (AH_WEBUI_EXPECT_VERSION, tests/assert-webui-sh-test cases 13-15), so a
+    redirect can never pass silently.
+    """
+
+    def test_the_macos_webui_step_isolates_the_bundle_and_expects_the_version(self) -> None:
+        _, steps = job_steps("build-macos")
+        checks = [step for step in steps if step.startswith("name: Verify macOS ah serves the embedded WebUI")]
+        self.assertEqual(len(checks), 1, "vacuity guard: the macOS WebUI step is found")
+        step = checks[0]
+        self.assertRegex(step, r'AH_TEST_EXEC_HANDOVER_APP_BUNDLE_DIRS="\$\(mktemp -d\)"',
+                         "the step does not point the app-bundle lookup at an empty directory of its own")
+        self.assertRegex(step, r"AH_WEBUI_EXPECT_VERSION=", "the step does not require the build's version")
+        self.assertIn("workspace.package", step, "the expected version is not read from [workspace.package]")
+        # The step's own extraction, run on this checkout, yields the workspace version.
+        extract = re.search(r'AH_WEBUI_EXPECT_VERSION="\$\((.+)\)" \\$', step, re.M)
+        self.assertIsNotNone(extract, "the expected version is not a command substitution")
+        got = subprocess.run(["bash", "-c", extract.group(1)], cwd=ROOT, capture_output=True, text=True, check=True)
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        self.assertEqual(got.stdout.strip(), cargo)
 
 
 class TarballChannelTest(unittest.TestCase):

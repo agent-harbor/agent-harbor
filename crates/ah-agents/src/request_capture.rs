@@ -212,8 +212,7 @@ pub fn provider_endpoint_env_vars(agent: AgentSoftware) -> &'static [&'static st
         | AgentSoftware::Antigravity
         | AgentSoftware::Acp
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => &[],
+        | AgentSoftware::CloudCursor => &[],
     }
 }
 

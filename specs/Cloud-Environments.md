@@ -7,8 +7,8 @@ CENV-D7 below, through FastHTML question `q-20261216T115144-1601d9` relayed by `
 Implemented: the Codex environment writes of CODEX-M1; the declaration, the renderers and
 `ah cloud env render` (CENV-M3); the `CloudService` core, `--service`, the registry's `service`
 and `ah cloud env apply|status` with device bindings (CENV-M4); the Copilot cloud agent's
-`CloudService`, apply, launch, follow and land (CENV-M6); Antigravity's `CloudService` over
-`agy --remote-agent` in a pty (CENV-M8). Drafted by
+`CloudService`, apply, launch, follow and land (CENV-M6); the Codex `CloudService` (CENV-M7);
+Antigravity's `CloudService` over `agy --remote-agent` in a pty (CENV-M8). Drafted by
 `nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr` for operator request R74
 ([ledger](../milestones/2026-11-05-Operator-Requests-Ledger.milestones.org)). The plan is
 [2026-12-15-Cloud-Environments.milestones.org](../milestones/2026-12-15-Cloud-Environments.milestones.org).
@@ -255,7 +255,8 @@ Every service runs the same three steps; only where they are written differs:
 Steps 1 and 2 run in the cached setup phase where the service has one, so a cached environment
 starts with the bundle in place. The fragment cannot assume root: on Codex the agent user has no
 root and no `sudo`, and its API-published configurations run no setup at all, so how a bundle's
-Nix half reaches a Codex task is settled by CENV-M0 before CENV-M7.
+Nix half reaches a Codex task is settled by CENV-M0. Until then a Codex task starts without the
+bundle, and `ah cloud env apply` and `ah cloud codex launch` say so, naming both causes.
 
 ### Bundles made for cloud environments
 
@@ -297,7 +298,7 @@ What each service offers for each layer, as documented or measured on 2026-12-15
 | Credential slot   | embedded in setup text (CPAF); GitHub proxy serves only attached repositories                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `secrets` (`environment_variable` or `http_header` targets) with values through `/v1/environment-values`: **probe**                                                                                                                                                                                                                                                                      | `PUT /v1/environments/{id}/secrets/{name}` (`runtime_secret` or `environment_variable`, ≤ 4096 bytes); Build Secrets not settable by API; whether `install` sees the API types: **probe** | Agents secret, written by `PUT /repos/{o}/{r}/agents/secrets/{name}` or the org endpoint (both answered on 2026-12-15); env var in setup and agent | env var or network secret; which reaches setup: **probe**                               |
 | Launch            | `claude --cloud` in a pty (CLD-AREQ7)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | `codex exec --cloud --env` (the `codex cloud` subcommands were removed on 2026-12-02), or ThreadService `Prewarm` + `AddUserMessage`                                                                                                                                                                                                                                                     | Cloud Agents API `POST /v1/agents` or `grok cloud send`                                                                                                                                   | `gh agent-task create` (gh ≥ 2.80, preview) or issue assignment                                                                                    | `agy --remote-agent` in a pty                                                           |
 | Follow            | `/v1/code/sessions` events (CLD-M4)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | ThreadService `ReadThread` / `ListTurns` / `ListItems`; a thread blocked by Codex's safety filter cannot be read back and is shown as such                                                                                                                                                                                                                                               | Agents API status and conversation (poll)                                                                                                                                                 | `gh agent-task view --log --follow`, PR timeline                                                                                                   | pty transcript; the RPCs once RLP-AREQ9 lands                                           |
-| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the thread's branch (`GitInfo`); route to GitHub: **probe**                                                                                                                                                                                                                                                                                                                              | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
+| Result            | `claude/*` branch or patch bundle (CLD-AREQ8)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the thread's completed file changes (`ListItems`) as a patch bundle; a branch on GitHub: **probe**                                                                                                                                                                                                                                                                                       | branch and pull request                                                                                                                                                                   | draft pull request                                                                                                                                 | branch pushed from the VM                                                               |
 | Hardware          | ~4 vCPU, ~16 GB, ~30 GB                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 2/8/8 GiB (Plus), 4/16/32 GiB (Pro+)                                                                                                                                                                                                                                                                                                                                                     | 4 vCPU, 15.6 GiB, 254 GB                                                                                                                                                                  | 2/8/14 GB private, 4/16/14 GB public, larger runners                                                                                               | 2 vCPU, 8 GiB + 8 swap, 98 GB                                                           |
 
 ### The `CloudService` trait and the registry
@@ -335,11 +336,38 @@ is `ah_claude_cloud::ClaudeService`, over the CLD client: it follows (`poll` map
 its events with CLD's `derive_state`), sends, answers approvals and reads the pushed branch; it
 answers `unsupported` for `apply_environment` (whether the environment API takes a setup script is
 a CENV-M0 probe, and editing is CLD-M15's browser route) and for `launch` (`claude --cloud` runs
-in a pty through `ah cloud launch`). Cursor's (and Grok Build's) is
-`ah_cloud_sessions::cursor_cloud::CursorService`, over Cursor's Cloud Agents API v1 (§ Cursor
-below), and Antigravity's is `ah_cloud_sessions::antigravity::AntigravityService` (§
-Antigravity's `CloudService` below). Copilot's is described next. Codex is a `PlannedService`
-until its milestone: it renders, and every call answers `unsupported` naming the milestone. The task
+in a pty through `ah cloud launch`). Codex's is `ah_codex_cloud::CodexService` (CENV-M7):
+
+- **apply** writes the rendered configuration through the CODEX-M1 environment API: the first apply
+  creates and publishes it (or adopts the one configuration of that name the account owns, so a
+  binding lost on this device does not create a duplicate), a later one updates and republishes
+  the bound one, and one deleted on the service is created again. The rendered `owner/name`
+  repositories resolve to `github-<id>` at their default branch through the operator's `gh`
+  login, before anything is written. Every apply says that Codex will not run the rendered install
+  script and that its agent user cannot create `/nix` (§ One setup fragment for every service).
+- **launch** runs `codex exec --cloud --json --env <id> -- <prompt>` detached (its own process
+  group, output to a log under the state directory) and answers once the CLI reports the turn
+  admitted (`turn.started` after `thread.started`), not when the turn ends. A CLI that ends
+  first, or reports `turn.failed` or `error`, fails the launch naming the thread it created;
+  so does a 150-second wait without admission. **send** is `codex exec --cloud --json resume --
+<thread> <message>`, the same way.
+- **poll** reads the thread through the ThreadService (`ReadThread`, then every page of
+  `ListTurns`) over native gRPC with the Codex login, the envelopes hand-written from the Codex
+  CLI's own client (`codex-rs/cloud-client`). An active thread is `running`, or
+  `waiting-approval` while it waits on an approval, or `idle` while it waits on the user's
+  answer; at rest, the last turn decides: completed is `finished`, failed `failed`, interrupted
+  `idle`. A thread the safety filter blocked (a refused read, or a turn failed with the
+  `cyber_policy` error) is `unknown` with the detail `safety-blocked: …`, never missing or failed.
+- **result** is the thread's completed file changes as one `git format-patch` message with the
+  thread's base commit (`GitInfo.sha`) as `base-commit:`, named `codex-<thread>.<repo>.patch` for
+  the repository of `GitInfo.origin_url`. `ah cloud land` applies it with `git am --3way` like any
+  patch bundle. A changed path outside the repository refuses the patch.
+- **answer** is `unsupported`: approvals are answered in the Codex app.
+
+Cursor's (and Grok Build's) is `ah_cloud_sessions::cursor_cloud::CursorService`, over
+Cursor's Cloud Agents API v1 (§ Cursor below), and Antigravity's is
+`ah_cloud_sessions::antigravity::AntigravityService` (§ Antigravity's `CloudService` below).
+Copilot's is described next. The task
 states (`CloudState`, `DerivedState`, `PendingAction`) and the watcher's pure half (`watch`:
 events, attention routing, batch completion, the limit follow-up) moved to `ah-cloud-sessions`;
 `ah-claude-cloud` re-exports them under their old paths. Its usage windows and depletion policy
@@ -472,11 +500,13 @@ ah cloud fit <env|selector> [--service <s>] [--baseline <file>] [--tier <id>] [-
 
 `--service` is a global flag of `ah cloud`. A command a service cannot run yet is refused before
 anything is read, with code `unsupported` (exit 18), naming the milestone that implements that
-service's `CloudService` (Cursor CENV-M5, Copilot CENV-M6, Codex CENV-M7, Antigravity CENV-M8).
-The session commands run on Claude Code and Cursor, and `launch`, `status` and `land` also on
-Copilot (§ The Copilot cloud agent route); `list --registry` filters the
-service-neutral registry by service; `env` takes any service; `aws` refuses the flag, and `codex`
-accepts only `--service codex`.
+service's `CloudService`. The session commands run on Claude Code and Cursor, `launch`,
+`status` and `land` also on Copilot (§ The Copilot cloud agent route), and `status`, `send`
+and `land` also on Codex (`--service codex <thread>`); a Codex task is started by `ah cloud
+codex launch <env> --prompt <text> [--account <a>]` in the environment's Codex binding on this
+device, and `launch`, `log`, `watch` and `approve` with `--service codex` are refused (exit 18) naming what to use instead. Each Codex command records the thread in the registry with
+service `codex`. `list --registry` filters the service-neutral registry by service; `env`
+takes any service; `aws` refuses the flag, and `codex` accepts only `--service codex`.
 
 - **`env apply`** renders each named service (all declared ones without `--service`) and, for
   each account, calls the service's write path only when the rendered digest differs from the
@@ -609,11 +639,17 @@ Serves: CENV-AREQ2; CPAF-AREQ1.
 Serves: CENV-AREQ6.
 
 - `specs/Cloud-Setup-Mixins.md` (the Ruby `EXTRAS` installer for `nix`, `direnv`, `cachix`) and the
-  per-service `*-setup` scripts at the repository root: the bundle's Nix half provides those tools.
-- `crates/cloud-providers` and `crates/cloud-automation-core`: unused (no crate depends on them),
-  start-URL stubs only. Browser steps go through `ah browser` and the Electron automation host, as
-  CLD-M15 and CODEX-M1 already do.
-- The `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, and every Devin reference.
+  per-service `*-setup` scripts at the repository root with the `common-*` helpers only they
+  sourced: the bundle's Nix half provides those tools, and each service's setup is rendered from
+  the declaration. `common-materialize-extensions`, the remote extension-delivery step, stays.
+- `crates/cloud-providers` and `crates/cloud-automation-core`: start-URL stubs whose only consumer
+  was `bins/cloud-worker`, which nothing ran; all three go. Browser steps go through `ah browser`
+  and the Electron automation host, as CLD-M15 and CODEX-M1 already do; the site adapter designs
+  that lived in `crates/cloud-providers/docs` sit beside those adapters.
+- The Jules agent type, its setup script, its cloud adapters and every Devin reference. `--cloud`
+  on Gemini is refused like on any agent without a cloud variant. A retired agent name in
+  `llm-proxy.direct-agents` is dropped, not refused, so a generated configuration that still lists
+  it keeps loading.
 
 ## Decisions
 

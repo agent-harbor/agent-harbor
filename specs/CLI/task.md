@@ -539,46 +539,14 @@ This enables sophisticated workflows where different AI agents can collaborate o
 
 #### Cloud Agent Support
 
-See [Cloud Sessions plan](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for current cloud session implementation. The [historical cloud automation record](../../docs/archive/milestone-status/Cloud-Automation.md) documents the earlier workers, tunnels, and adapters.
+The `cloud-codex`, `cloud-copilot` and `cloud-cursor` agent types run the task on that service's
+cloud. Their environments, launch, monitoring and landing are specified in
+[Cloud-Environments.md](../Cloud-Environments.md) (§ Commands): `ah task` routes these agent
+types into `ah cloud launch`, which applies the fit check, records the session in the
+service-neutral registry and follows it there.
 
-The following cloud agent types are supported: `cloud-codex`, `cloud-copilot` and `cloud-cursor`. These agents run on external cloud platforms, typically configured and operated through a web interface.
-
-**Cloud Agent Types:**
-
-- `cloud-codex`: OpenAI Codex running on ChatGPT platform
-- `cloud-copilot`: GitHub Copilot with cloud execution
-- `cloud-cursor`: Anthropic Claude via Cursor IDE cloud
-
-**Workspace Configuration:**
-
-- `--workspace <NAME>`: Specifies the cloud workspace where the agent will work (generic option)
-- Provider-specific options with higher precedence:
-  - `--codex-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-codex
-  - `--copilot-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-copilot
-  - `--cursor-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-cursor
-
-**Launch Methods:**
-
-- **API-based**: When the cloud service provides programmatic job launching APIs
-- **CLI-based**: When the cloud service offers command-line tools for job submission
-- **Browser Automation**: Currently required for all cloud agents due to lack of support for the above
-
-**Browser Automation Integration:**
-All cloud agents currently require browser automation for:
-
-- Authentication and session management
-- Workspace selection and navigation
-- Job submission and monitoring
-- Result retrieval and download
-
-**Configuration Storage:**
-While these options can be supplied on the command line, typical usage involves setting them in local project configuration:
-
-```bash
-# Set cloud workspace for current project
-ah config codex-workspace "workspace-name-used-at-codex"
-ah config workspace "workspace-name-used-everywhere-else"
-```
+- `--workspace <NAME>`: the cloud workspace the agent works in; `--codex-workspace`,
+  `--copilot-workspace` and `--cursor-workspace` override it for one service.
 
 Behavior overview:
 
@@ -974,17 +942,9 @@ When agents are spawned, the execution follows this detailed process:
 
 ##### Cloud Agent Execution
 
-See the implementation roadmap in [Cloud Sessions plan](../../milestones/2026-11-19-Cloud-Sessions.milestones.org) for current cloud session milestones and verification.
-
-1. **Browser Automation Launch**: Cloud agents are launched using browser automation that:
-   - Handles authentication and session management
-   - Navigates to the appropriate cloud platform
-   - Submits the task with proper parameters
-   - Monitors execution progress in real-time
-2. **Dual Monitoring**: Cloud agents support both:
-   - **Browser Stream Monitoring**: `ah agent follow-cloud-task` translates live browser output to terminal display
-   - **TUI Integration**: Launch `ah tui` interface to monitor cloud agent progress alongside local activities
-3. **Unified Recording**: Cloud monitoring processes are recorded using the same `ah agent record` mechanism as local agents
+Cloud agent types are launched, followed and landed through `ah cloud`
+([Cloud-Environments.md](../Cloud-Environments.md) § Commands); their sessions appear in the same
+registry and attention list as every other service's.
 
 ##### Notification and Result Delivery
 

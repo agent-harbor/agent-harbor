@@ -2134,8 +2134,7 @@ fn rest_provider_credential_transport(
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => RestProviderCredentialTransport::CompatibilityArgv,
+        | AgentSoftware::CloudCursor => RestProviderCredentialTransport::CompatibilityArgv,
     }
 }
 

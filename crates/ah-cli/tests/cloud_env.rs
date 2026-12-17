@@ -305,9 +305,12 @@ fn cloud_env_apply_dry_run_writes_nothing() {
     assert!(find_named(ws.path(), "cloud-env-bindings.json").is_empty());
 }
 
+/// Every service has its `CloudService` since CENV-M7 (no `PlannedService`
+/// left), so a service that cannot be written fails on its own terms: here
+/// Codex, with no Codex login on the host, reads the login before any call.
 #[test]
-fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
-    let mut log = TestLog::new("apply-planned");
+fn cloud_env_apply_without_a_service_login_fails_and_records_nothing() {
+    let mut log = TestLog::new("apply-no-login");
     let ws = fixture_workspace();
     let run = ah(
         &mut log,
@@ -322,15 +325,11 @@ fn cloud_env_apply_on_a_planned_service_is_refused_naming_its_milestone() {
             "--json",
         ],
     );
-    assert_eq!(run.status, 18, "{}", run.stdout);
+    assert_eq!(run.status, 3, "{}", run.stdout);
     let value: Value = serde_json::from_str(&run.stdout).unwrap();
     let result = &value["applied"][0]["result"];
     assert_eq!(result["outcome"], "failed");
-    assert_eq!(result["code"], "unsupported");
-    assert!(
-        result["message"].as_str().unwrap().contains("CENV-M7"),
-        "{value}"
-    );
+    assert_eq!(result["code"], "login_missing", "{value}");
     assert!(find_named(ws.path(), "cloud-env-bindings.json").is_empty());
 }
 

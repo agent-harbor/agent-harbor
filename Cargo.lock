@@ -1953,15 +1953,22 @@ version = "0.6.29"
 name = "ah-codex-cloud"
 version = "0.6.29"
 dependencies = [
+ "ah-cloud-sessions",
+ "ah-process-output",
+ "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
  "dirs 5.0.1",
+ "prost",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
  "url",
 ]
 
@@ -8412,49 +8419,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bde03770d3df201d4fb868f2c9c59e66a3e4e2bd06692a0fe701e7103c7e84d4"
 dependencies = [
  "error-code",
-]
-
-[[package]]
-name = "cloud-automation-core"
-version = "0.6.29"
-dependencies = [
- "agent-browser-profiles",
- "chrono",
- "crossbeam-channel",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "cloud-providers"
-version = "0.6.29"
-dependencies = [
- "chrono",
- "cloud-automation-core",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "cloud-worker"
-version = "0.1.0"
-dependencies = [
- "agent-browser-profiles",
- "chrono",
- "cloud-automation-core",
- "cloud-providers",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

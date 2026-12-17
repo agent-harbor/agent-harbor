@@ -163,7 +163,6 @@ The following areas warrant deeper investigation:
 - `ah-logging` - logging system (16 tests for 1.3K LOC)
 - `ah-ssh-bridge` - SSH bridging (19 tests for 902 LOC)
 - `ah-command-trace-shim` - command tracing shim (7 tests, no integration dir)
-- `cloud-providers` - cloud provider abstractions (7 tests, 515 LOC)
 - `agentharborfs-fuse-host` - FUSE host layer (9 tests for 5.4K LOC - high risk)
 - `ah-rest-client` - REST client (19 tests for 868 LOC)
 

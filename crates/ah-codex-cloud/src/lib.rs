@@ -19,11 +19,26 @@
 //! What the client does not do (spec § Environment operations): it writes no
 //! secrets or runtime requirements, and it does not drive the web app's
 //! onboarding thread, which is the only place Codex runs an install script.
+//!
+//! Codex Cloud's tasks (milestone CENV-M7, `specs/Cloud-Environments.md`):
+//!
+//! * [`exec`]: launching and messaging threads through `codex exec --cloud`;
+//! * [`threads`]: following them through the ThreadService (gRPC reads);
+//! * [`patch`]: a thread's file changes as the patch bundle `ah cloud land`
+//!   applies;
+//! * [`repos`]: `owner/name` to the `github-<id>` a configuration takes;
+//! * [`service`]: all of it as the [`ah_cloud_sessions::CloudService`]
+//!   [`CodexService`].
 
 pub mod client;
 pub mod error;
+pub mod exec;
 pub mod login;
 pub mod model;
+pub mod patch;
+pub mod repos;
+pub mod service;
+pub mod threads;
 
 pub use client::{EnvironmentClient, PublishWait};
 pub use error::CodexCloudError;
@@ -33,3 +48,4 @@ pub use model::{
     EnvironmentUpdate, ListScope, MetadataChange, NetworkPolicy, Repository, SettingsChange,
     ShareSettings,
 };
+pub use service::{CodexService, LAUNCH_CAVEAT, apply_caveats};

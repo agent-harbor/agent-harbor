@@ -10,8 +10,8 @@
 //!
 //! The provider of the authoritative remote state is a scripted
 //! [`RemoteStateQuery`]. Justification: the real providers are credentialed
-//! remote services (Amp's thread servers, the Codex, Copilot, Cursor and
-//! Jules clouds, a GUI application's backend) that a test cannot reach, and
+//! remote services (Amp's thread servers, the Codex, Copilot and Cursor
+//! clouds, a GUI application's backend) that a test cannot reach, and
 //! the decision under test is pure: it reads only the entry, the recorded
 //! identity and the provider's answer. The operator authorised proving the
 //! never-duplicate rule by injected provider responses on 2026-11-15. The

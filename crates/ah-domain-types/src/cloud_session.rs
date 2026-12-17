@@ -957,9 +957,9 @@ mod tests {
         assert_eq!(wrong.validate().unwrap_err().field, "session_id");
 
         // An unknown service is refused, naming the field.
-        let mut jules = base();
-        jules.service = "jules".to_string();
-        assert_eq!(jules.validate().unwrap_err().field, "service");
+        let mut unknown = base();
+        unknown.service = "windsurf".to_string();
+        assert_eq!(unknown.validate().unwrap_err().field, "service");
 
         // `service` is left out of the JSON when empty, so a Claude record
         // reads as it always did.

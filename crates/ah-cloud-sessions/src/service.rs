@@ -117,8 +117,8 @@ mod tests {
         for id in ServiceId::ALL {
             assert_eq!(id.as_str().parse::<ServiceId>(), Ok(id));
         }
-        let err = "jules".parse::<ServiceId>().unwrap_err();
-        assert!(err.to_string().contains("\"jules\""), "{err}");
+        let err = "windsurf".parse::<ServiceId>().unwrap_err();
+        assert!(err.to_string().contains("\"windsurf\""), "{err}");
     }
 
     #[test]

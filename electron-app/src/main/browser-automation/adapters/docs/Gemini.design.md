@@ -649,7 +649,7 @@ test.skip('Gemini workspace integration (requires Advanced)', async () => {
 ## Gemini-Specific Service Interface
 
 Each operation does what
-[Gemini-Adapter.md § Gemini-Specific Interface](../../../../../../crates/cloud-providers/docs/Gemini-Adapter.md#gemini-specific-interface)
+[Gemini-Adapter.md § Gemini-Specific Interface](./Gemini-Adapter.md#gemini-specific-interface)
 specifies for its Rust counterpart, and fails with the `ChatError` code of the
 same name: no operation resolves without having acted, and an empty list means
 the page shows none.

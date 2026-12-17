@@ -535,6 +535,19 @@ fn refuse_service(
             json,
         )),
         _ if service == ServiceId::Claude => None,
+        // Codex Cloud (CENV-M7): status, send and land run on it; a launch
+        // needs a bound environment (`ah cloud codex launch <env>`); the
+        // rest have no Codex route.
+        CloudCommands::Status(_) | CloudCommands::Send(_) | CloudCommands::Land(_)
+            if service == ServiceId::Codex =>
+        {
+            None
+        }
+        _ if service == ServiceId::Codex => Some(CloudCommandFailed::new(
+            UNSUPPORTED,
+            super::codex::unsupported_command(name),
+            json,
+        )),
         // Cursor's own commands (CENV-M5); the ones it has no route for are
         // refused here, naming why.
         _ if service == ServiceId::Cursor => super::cursor::refusal(command, json),
@@ -584,6 +597,17 @@ pub async fn handle_cloud_command_on(
         env: CloudEnv::from_process(),
         access: ServerAccessContext::for_config(config),
     };
+    // The session commands `refuse_service` lets through for Codex Cloud
+    // (CENV-M7); `env`, `list --registry` and `codex` are service-neutral
+    // or Codex's own and run below.
+    if service == Some(ah_cloud_sessions::ServiceId::Codex) {
+        match &command {
+            CloudCommands::Status(args) => return super::codex::status(&ctx, args).await,
+            CloudCommands::Send(args) => return super::codex::send(&ctx, args).await,
+            CloudCommands::Land(args) => return super::codex::land(&ctx, args).await,
+            _ => {}
+        }
+    }
     if service == Some(ah_cloud_sessions::ServiceId::Cursor) && super::cursor::routes(&command) {
         return super::cursor::run(&ctx, command).await;
     }
@@ -607,7 +631,7 @@ pub async fn handle_cloud_command_on(
         CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
         CloudCommands::Resets { command } => super::resets::run(&ctx, &command).await,
         CloudCommands::Aws { command } => super::aws::run(command, json).await,
-        CloudCommands::Codex { command } => super::codex::run(command, json).await,
+        CloudCommands::Codex { command } => super::codex::run(&ctx, command).await,
         CloudCommands::Env { command } => super::env::run(command, service, json).await,
         CloudCommands::Fit(args) => super::fit::run(&args, service, json),
     }
@@ -1467,8 +1491,6 @@ pub(super) async fn run_land(
     registry: &Registry,
     service: &str,
 ) -> CmdResult<()> {
-    use super::land::LandStatus;
-
     let mut recorder = RegistryLandRecorder {
         registry,
         session_id: request.session_id.clone(),
@@ -1479,12 +1501,22 @@ pub(super) async fn run_land(
         .await
         .map_err(|e| CloudCommandFailed::new("registry", e.to_string(), ctx.json))?;
     let sharing = recorder.sharing.clone().unwrap_or(Sharing::LocalOnly);
+    print_land_report(ctx, &report, &sharing)
+}
 
+/// Prints `land`'s report (JSON or lines) and answers its exit: `Ok` when
+/// landed, else `land_refused` or `git_failed`, already answered.
+pub(super) fn print_land_report(
+    ctx: &Ctx,
+    report: &super::land::LandReport,
+    sharing: &Sharing,
+) -> CmdResult<()> {
+    use super::land::LandStatus;
     if ctx.json {
         let mut answer =
-            serde_json::to_value(&report).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+            serde_json::to_value(report).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
         answer["registry"] =
-            serde_json::to_value(&sharing).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
+            serde_json::to_value(sharing).map_err(|e| ctx.fail_output(&anyhow::Error::new(e)))?;
         ctx.print_json(&answer)?;
     } else {
         ctx.print_line(format!(
