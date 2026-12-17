@@ -1401,8 +1401,9 @@ takes one action:
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)._ Under FM-AREQ58, in the
 auto-answer, auto-drafting and both modes the fork first does the Secretary's work at its
 first step and attaches a [decision bundle](#the-decision-bundle), and it may ask the asker
-to refine the question instead of acting. Under "Neither", an item in `manager.secretary`
-gets a Secretary awakening
+to refine the question instead of acting; it holds the operator's notification as the
+Secretary does. An item whose category is in `manager.secretary-only` gets a Secretary
+awakening instead of the row's action, and an item under "Neither" gets no mandate
 ([Roles by mandate](#the-secretary-and-the-auto-answering-manager-roles-by-mandate)).
 
 - **Reframe.** The specs leave a gap only the operator can close, and the question as
@@ -1452,8 +1453,7 @@ syntax: [CLI/manager.md → ah manager ask](CLI/manager.md#ah-manager-ask).
 ### FM-AREQ57: The Secretary makes each question well-formed and gathers what the operator needs to decide it `[status:approved]`
 
 Origin: operator, 2026-12-17, the mgr-ask request.
-_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ ☐ Open: the default
-`manager.secretary = none` and the 600-character limit on the bundle's `situation`.
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)._
 
 A Secretary studies each question before the operator sees it, until it understands
 the question fully: it reads the specs and the asking session's state, and negotiates
@@ -1476,7 +1476,11 @@ clearly marked as such, and answer it, which ends the Secretary's work. The oper
 words (2026-12-17): "the delay may depend on the urgency status of the originating
 session I guess. I may also be allowed to see something the secretary is still working
 on as long as there is a clear indicator for this. I should be allowed to answer even if
-the secretary is still working towards improving the question". Design:
+the secretary is still working towards improving the question".
+
+The bundle's situation has a soft, configurable length limit of 1200 characters by
+default: a longer one is accepted with a warning. The operator's words (2026-12-17):
+"soft configurable limit (defaults to 1200)". Design:
 [The Secretary](#the-secretary-and-the-auto-answering-manager-roles-by-mandate).
 
 ### FM-AREQ58: The Secretary and the auto-answering Manager are mandates; the auto-answering Manager also performs the Secretary's duties `[status:approved]`
@@ -1492,7 +1496,15 @@ but when the user has chosen to use an auto-answering manager, the manager itsel
 performs all the duties of the secretary (because it already has the same starting
 index plus more and already has to study the presented question in order to provide
 a potential automatic answer)." The operator confirmed the same day that a drafting
-Manager does too. Design:
+Manager does too.
+
+The default is the standard Manager: a fresh install drafts and answers under the
+engine-derived `auto-draft` and `auto-answer` defaults and so performs the Secretary's
+duties, and a Secretary alone is a non-default choice. The operator's words
+(2026-12-17): "The default is the standard manager on. secretary only is one possible
+non-default choice". A drafting or auto-answering Manager holds the operator's
+notification as the Secretary does, scaled by the item's urgency (operator, 2026-12-17,
+answer B). Design:
 [Roles by mandate](#the-secretary-and-the-auto-answering-manager-roles-by-mandate).
 
 ## Manager Roles
@@ -3295,12 +3307,32 @@ the points marked ☐ pending; not built. Syntax:
   The command blocks until the answer, at most `--timeout` (default `10m`). On timeout
   it prints only the thread id and exits 3. The fork goes on, its answer arrives as a
   turn, and `ah manager ask --thread <id> --wait` prints it.
-- **Which Manager.** Inside a session, the Manager of the server whose session listener
-  the session has; outside a session, the local daemon's Manager, or (☐ pending) the
-  Manager of the hub `--hub` names. A server that runs no Manager answers with a
-  `system` turn, as for any turn. ☐ Open: for a session a hub placed on another
-  executor, whether its question goes to the Manager of the server whose listener the
-  session has or to the hub's Manager.
+- **Which Manager.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)._ One
+  Manager answers every question asked through a hub: the hub's Manager, which for each
+  workspace is that workspace's Manager ("One Manager per workspace",
+  [The evaluation scheduler](#the-evaluation-scheduler)). It gets the questions of the
+  sessions on every executor of the hub.
+  - **Where the Manager runs** does not change which Manager answers. The hub's Manager
+    session is placed like any session (FM-AREQ51): it may run on any executor, and the
+    `[manager] executor` key pins it to one.
+  - **Inside a session** (☐ pending: how the question reaches the hub), the command asks
+    the server whose session listener the session has. A server that is not a hub and is
+    connected to one (an executor's daemon, a user's daemon enrolled with the hub)
+    relays the conversation to the hub through the substrate, as it relays decisions
+    ("Sessions on other servers"), and relays the answer back; the thread lives on the
+    hub. A session the hub does not know (one started on a user's daemon and never
+    registered with the hub) and a server connected to no hub are answered by that
+    server's own Manager. This narrows only who answers `ah manager ask`: a daemon's
+    Manager still evaluates the inbox items it sees ("Sessions on other servers").
+  - **Outside a session** (☐ pending), the asker is the operator: the local daemon's
+    Manager answers, or the Manager of the hub `--hub` names.
+  - A hub that runs no Manager answers with a `system` turn, as for any turn.
+
+  The operator's words (2026-12-17): "There is one manager session at the hub and it
+  gets the questions from all executors. it doesn't need to run on the same machine as
+  the hub. it could run on any executor. the configuration can pin to a specific
+  executor".
+
 - **Which agent.** `--agent <name>` asks another agent operated in journal mode instead
   of the Manager, which is the default. Every such agent has conversations, the fused
   stream and the turn router
@@ -3900,7 +3932,7 @@ stay with `ah agent notifications`.
 ### The Secretary and the auto-answering Manager: roles by mandate
 
 _Serves: `FM-AREQ57`, `FM-AREQ58`._ _Approved 2026-12-17 by ZK (manager ask and the Secretary)_,
-except the points marked ☐ Open or ☐ pending; not built.
+except the points marked ☐ pending; not built.
 
 **A mandate, not an agent.** A mandate is what a Manager fork is responsible for on one
 question and what it may do there. Every mandate runs on the configured Manager's
@@ -3921,19 +3953,28 @@ the next fork's seed (FM-AREQ23), and the specs themselves are read on demand
 The drafting and auto-answering Managers perform the Secretary's duties because they
 study the question anyway (FM-AREQ58).
 
-**Choosing the mandate.** `manager.secretary` is a category set like `auto-draft`
-(values `questions`, `feedback`, `all` for both, and `none`; default `none`, ☐ Open), resolved and carried
-per task as the timeline's keys are
+**Choosing the mandate.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)_:
+the default is the standard Manager, and a Secretary alone is a non-default choice. The
+standard Manager is the drafting or auto-answering Manager that `auto-draft` and
+`auto-answer` choose, and their engine-derived defaults (`all` under the `agent-harbor`
+and `manager-harness` engines) turn it on for every category, so a fresh install's
+Manager performs the Secretary's duties with no setting. ☐ Pending: the key's shape.
+`manager.secretary-only` is a category set like `auto-draft` (values `questions`,
+`feedback`, `all` for both, and `none`; default `none`), resolved and carried per task as
+the timeline's keys are
 ([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)).
-An item's mandate is the first that applies:
+A category in it gets the Secretary and is neither drafted nor answered for the operator,
+whatever `auto-draft` and `auto-answer` say. An item's mandate is the first that applies:
 
-1. its category is in `auto-answer`: the auto-answering Manager;
-2. in `auto-draft`: the drafting Manager;
-3. in `secretary`: the Secretary;
+1. its category is in `secretary-only`: the Secretary;
+2. in `auto-answer`: the auto-answering Manager;
+3. in `auto-draft`: the drafting Manager;
 4. none of them: no mandate; the item reaches the operator as it arrived.
 
-A user who wants a Secretary alone sets `secretary = ["all"]`, `auto-draft = ["none"]`
-and `auto-answer = ["none"]`. The Secretary takes no consent-guarded act: a request to
+A user who wants a Secretary alone sets `secretary-only = ["all"]`; one who wants it for
+feedback requests only, and the standard Manager for questions, sets
+`secretary-only = ["feedback"]`. `secretary-only` only narrows what the Manager does, so
+it needs no consent beyond `auto-answer`'s. The Secretary takes no consent-guarded act: a request to
 refine is a message the asking session may ignore, like a briefing (FM-AREQ54, B33).
 
 **What wakes it.**
@@ -4012,10 +4053,17 @@ the three layouts at one width: the question asks the operator to choose between
   At the hold's end the item is forwarded as it is, with the partial bundle. The
   answering timeline's times still count from entry.
 
-- ☐ Open: whether a drafting or auto-answering Manager, which does the Secretary's work
-  at its first step, also holds the notification until that step ends, and if so under
-  the same urgency-scaled hold. Until this is settled, only an item under the
-  Secretary's mandate is held.
+- **A drafting or auto-answering Manager holds it the same way.** _Approved 2026-12-17
+  by ZK (manager ask and the Secretary)_ (answer B): under either mandate the operator's
+  notification waits under the same urgency-scaled hold from entry, and an `urgent` item
+  is notified at entry. ☐ Pending: what releases it and what the operator sees
+  meanwhile. The hold ends when the evaluation's first step has ended with a `ready`
+  bundle: the draft step's proposal (a draft, a reframe or a pass-on) when the item's
+  category is in `auto-draft`, else the answer step's action. A `refine` verdict keeps
+  the hold, as for the Secretary. An item the Manager answered leaves the inbox and is not
+  notified, as an auto-answered item is not. While the step runs, the item's Secretary
+  state is `studying` or `refining` and the "Secretary still working" indicator shows,
+  as for the Secretary.
 
 <a id="the-decision-bundle"></a>
 
@@ -4026,13 +4074,19 @@ an answer:
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `verdict`   | `ready` or `refine`                                                                                                                                                                                                                                               |
 | `links`     | most relevant first; each `{target, label, why?}`. `target` is `path#heading`, `path:line`, a URL or a session id. `why` is at most 80 characters. A path opens read-only in the files sidebar ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)) |
-| `situation` | at most 600 characters (☐ Open: the limit): the personas and components the decision affects, and what each option does                                                                                                                                           |
+| `situation` | a few lines, under a soft limit of `manager.situation-limit` characters (default `1200`): the personas and components the decision affects, and what each option does                                                                                             |
 | `gaps`      | the points the specs leave open, named in their vocabulary (as a reframed question's item 1)                                                                                                                                                                      |
 | `requests`  | with `refine`: what the asker must add or change                                                                                                                                                                                                                  |
 
-The bundle has no answer and no recommendation field, and a `situation` over its limit
-is refused. The operator already knows many of the linked specs, so the links let them
-choose what to read. A Manager that drafts or answers writes the bundle before it acts,
+The bundle has no answer and no recommendation field. The `situation` limit is soft
+(_Approved 2026-12-17 by ZK (manager ask and the Secretary)._): a longer `situation` is
+accepted and stored whole, and the answer to the call that attached it carries a
+`situation_over_limit` warning naming the limit and the length, which the tool prints so
+the fork can shorten it. `manager.situation-limit` is read from the host layers of the
+server that stores the bundle, the hub for a hub's Manager (☐ pending: the key's name and
+scope; [Configuration.md → `[manager]` Section](Configuration.md#manager-section)). The
+operator already knows many of the linked specs, so the links let them choose what to
+read. A Manager that drafts or answers writes the bundle before it acts,
 and the bundle stays on the item: a passed-on or proposed item shows it to the operator,
 and an answered one keeps it for the audit.
 

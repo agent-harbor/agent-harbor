@@ -558,22 +558,30 @@ timeline, measured from the moment it entered the inbox:
 | `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer`         | engine-derived |
 | `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`                      | `1m`           |
 | `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`             | `10m`          |
-| `manager.secretary`             | `--secretary <comma-set>` / `AH_SECRETARY`                        | `questions`, `feedback`, `all`, `none` | `none`         |
+| `manager.secretary-only`        | `--secretary-only <comma-set>` / `AH_SECRETARY_ONLY`              | `questions`, `feedback`, `all`, `none` | `none`         |
 | `manager.secretary-hold`        | `--secretary-hold <DURATION>` / `AH_SECRETARY_HOLD`               | duration                               | `15m`          |
 
 All five are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
 (`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m",
-"secretary": [...], "secretaryHold": "15m" } }`).
+"secretaryOnly": [...], "secretaryHold": "15m" } }`).
 
-_Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the two `secretary` keys,
-except the default `none` of `manager.secretary` (☐ Open). `manager.secretary` chooses
-the categories a Secretary studies when neither `auto-draft` nor `auto-answer` covers
-them. `manager.secretary-hold` is how long the Secretary may hold the operator's
-notification for an item of `normal` effective priority; the holds of the other levels
-scale from it
+_Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the default is the standard
+Manager, and a Secretary alone is a non-default choice; the hold. ☐ Pending: the shape
+and name of `manager.secretary-only`. The drafting and auto-answering Managers that
+`auto-draft` and `auto-answer` choose perform the Secretary's duties, so under the
+`agent-harbor` and `manager-harness` engines, whose engine-derived defaults are `all`,
+every item gets them with no setting.
+`manager.secretary-only` names the categories that get the Secretary alone: an item in
+one is studied and forwarded with a decision bundle and is neither drafted nor answered
+for the operator, whatever `auto-draft` and `auto-answer` say. `manager.secretary-hold`
+is how long the operator's notification of an item under any of the three mandates may
+wait for the bundle at `normal` effective priority; the holds of the other levels scale
+from it, and an `urgent` item is notified at once
 ([Manager-Agent.md → The Secretary](Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate),
-"The notification hold follows the asking session's urgency").
+"The notification hold follows the asking session's urgency"). So the notification at
+time 0 in the table above is held for an item under a mandate; the timeline's times
+still count from entry.
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved

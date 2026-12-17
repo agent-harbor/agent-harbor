@@ -3508,7 +3508,9 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   `null`), `forkSessionId`, `rounds`, `holdUntil`, `since` and `updatedAt`. `studying` is set when the
   awakening claims the item, `refining` and `ready` by the bundle's verdict, and
   `rounds` counts the `refine` verdicts. An item whose notification the
-  Secretary holds is listed all the same; `holdUntil` is when the hold ends at
+  Secretary, or a drafting or auto-answering Manager, holds is listed all the
+  same (_Approved 2026-12-17 by ZK (manager ask and the Secretary)._ for the
+  hold under every mandate); `holdUntil` is when the hold ends at
   the latest (by the item's `effectivePriority` and `manager.secretary-hold`;
   [Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate)),
   recomputed when that priority changes, and `null` once the notification is
@@ -8298,13 +8300,19 @@ reads the operator's turns only). ☐ Pending: `bundle`, a `DecisionBundle`
 {
   "verdict": "ready" | "refine",
   "links": [ { "target": "specs/Inbox-Prioritization.md#next-item-selector", "label": "Next-item selector", "why": "owns the order" } ],
-  "situation": "≤ 600 characters (☐ Open: the limit): who and what the decision affects, what each option does",
+  "situation": "a few lines, soft limit manager.situation-limit (default 1200 characters): who and what the decision affects, what each option does",
   "gaps": [ "string" ],
   "requests": [ "string" ]               // verdict = refine: what the asker must add or change
 }
 ```
 
-A bundle with any other field, or a `situation` over 600 characters, is `400`.
+A bundle with any other field is `400`. The `situation` limit is soft
+(_Approved 2026-12-17 by ZK (manager ask and the Secretary)._): a `situation` longer than
+`manager.situation-limit` (default 1200 characters; the storing server's host layers) is
+stored whole, and the answer that accepted it (`201 Turn`, or the `200` of
+`PUT /inbox/items/{itemId}/secretary`) carries
+`"warnings": [{"code": "situation_over_limit", "limit": 1200, "length": 1534}]`. An
+answer with no warning has no `warnings` field.
 
 ###### `GET /api/v1/manager/conversations`
 
@@ -8355,6 +8363,20 @@ FM-AREQ56), except the points marked ☐ pending. The body also takes
   `asker` with a session token is `400`.
 - ☐ Pending: a Manager's token may not create an `agent` conversation (`403`, `asker`
   or not).
+- **Relayed to the hub.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)_:
+  the hub's Manager answers the questions of the sessions on every executor of the hub
+  ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask),
+  "Which Manager"). ☐ Pending: the relay that follows. A server that is not a hub and is connected to one (an executor's or a
+  user's daemon) does not answer a conversation a session asks (a session token's create)
+  with a Manager of its own: it relays the create to the hub over its hub connection,
+  naming the asking session (which the hub knows, as a session it placed or a direct
+  session registered with it), and returns the hub's `201`. The conversation lives on the hub, under the
+  hub's id. The relaying server records the id, and relays that conversation's later
+  routes (`GET`, `turns`, `events`) to the hub with the same caller, so a session reaches
+  its thread through its own session listener wherever it runs. A server connected to no
+  hub, and a session the hub does not know, are answered by that server's own Manager. A hub that cannot be reached is `502`
+  (`hub_unreachable`), and the CLI exits 5. A user's create is not relayed: the user
+  names a hub with `ah manager ask --hub`.
 
 ###### `GET /api/v1/manager/conversations/{id}` → `200 Conversation` (all turns), `404`
 

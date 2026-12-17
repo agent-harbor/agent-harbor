@@ -300,8 +300,8 @@ DESCRIPTION
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the command and its
 blocking, the question forms `<TEXT>` and `-`, `--thread`, `--wait`, `--timeout`
 (default `10m`), `--agent` (any journal-mode agent, the Manager by default), the plain
-output, exit status 3 on a timeout, and the rules for a question asked inside a
-session. ☐ Proposed (2026-12-17), approval pending: `--file`, `--mandate`, `--title`,
+output, exit status 3 on a timeout, the rules for a question asked inside a
+session, and which Manager answers (the hub's). ☐ Proposed (2026-12-17), approval pending: `--file`, `--mandate`, `--title`,
 `--asker`, `--hub`, `--json`, the names `--agent` takes and its refusals, and the other
 exit statuses. Not built. Behaviour:
 [Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
@@ -387,8 +387,18 @@ command then exits 3, and with `--json` prints `{"thread": "<ID>", "status": "ti
   origin `agent`, not announced in the main conversation, no inbox item for being
   started, opened from the asking session. `--hub` and `--asker` are refused. In a Manager session the command is
   refused: the Manager uses `ah agent conversation`.
+- **Which Manager answers.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)._
+  Inside a session, the hub's Manager answers the questions of the sessions on every
+  executor of the hub, and the command is the same wherever the session runs and
+  wherever the Manager runs (any executor; `[manager] executor` pins it). ☐ Pending: a
+  server connected to a hub relays the conversation there and relays the answer back,
+  and the thread lives on the hub; a server connected to no hub answers with its own
+  Manager
+  ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask),
+  "Which Manager").
 - **Outside a session**, the asker is the user. The local daemon (auto-spawned) is
-  reached over its control socket with a connection-bound GUI token; `--hub <NAME>` is
+  reached over its control socket with a connection-bound GUI token, and its own Manager
+  answers (☐ pending); `--hub <NAME>` is
   resolved and authenticated as `ah session` resolves `--hub`
   ([session.md](session.md#ah-session-list)). Without `--asker` the thread is an
   ordinary operator conversation.
@@ -504,9 +514,13 @@ ah agent secretary bundle <ITEM> --file <BUNDLE>
   ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
   which the server records with author `secretary`. An item without a feedback request
   it can revise (a held question) refuses `refine` with exit 2.
-- A bundle that breaks the bundle's limits (an answer or recommendation field, a
-  `situation` over 600 characters; ☐ Open: the limit) is refused with exit 2 before anything is
-  sent.
+- A bundle with a field the bundle does not have (an answer or a recommendation) is
+  refused with exit 2 before anything is sent.
+- A `situation` longer than `manager.situation-limit` (default 1200 characters) is sent
+  and attached; the command prints the server's `situation_over_limit` warning on stderr,
+  naming the limit and the length, and exits 0. The limit is soft
+  (_Approved 2026-12-17 by ZK (manager ask and the Secretary)._).
+  `ah agent conversation reply --bundle-file` prints the same warning.
 
 ### ah agent areq
 
