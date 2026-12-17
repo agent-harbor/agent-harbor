@@ -1127,17 +1127,19 @@ app approval without them (audit-mgr's standing condition, Note 1516).
 macOS has no APR-AREQ20 check yet, so there the setting cannot be turned on
 until that check exists (APR-AREQ20).
 
-**Approving a connection needs the person's confirmation.** Approving a
-connection request always needs the per-decision operating-system
-confirmation of APR-AREQ6 (the person's password, Touch ID or Windows
-Hello), whether the person approves it in the Agent Harbor app, in the
-WebUI or from the notification. Holding Agent Harbor's UI credential is not
-enough. Rejecting a request needs no confirmation.
+**Approving a connection needs the person's confirmation.** Approving an
+app's connection always asks for the person's per-decision operating-system
+confirmation (APR-AREQ6), from the Agent Harbor app, the WebUI or the
+notification.
 
-**Proposed (SEC-864), awaiting the operator: why rejecting needs no
-confirmation.** A rejection fails safe. At worst a malicious local process
-rejects a legitimate app's request, and the app simply asks to connect
-again; no app gains anything by it (audit-mgr, Note 1525).
+**Proposed (SEC-864), awaiting the operator: the UI credential and rejections.** Holding Agent
+Harbor's UI credential is not enough to approve a connection. Rejecting a
+request needs no confirmation, because a rejection fails safe: at worst a
+malicious local process rejects a legitimate app's request, and the app
+simply asks to connect again; no app gains anything by it (audit-mgr, Note
+1525). The request's record keeps who rejected it (the caller's verified
+identity and the credential it presented), and the app may ask again at
+once.
 
 > OPERATOR DIRECTION (2026-12-17, Note 1523), asked: "The reviewer found
 > one more gap in the app-approval design (SEC-864, D12, rated high).
@@ -1189,12 +1191,14 @@ approved app appears in the approved apps of both the Agent Harbor app and
 the WebUI, and once revoked there its next call is refused; a process that
 declares an Agent Harbor client's name but presents no Agent Harbor
 credential registers a request like any other app.
-Approving a connection request from the Agent Harbor app, the WebUI or the
+_Proposed (SEC-864), awaiting the operator:_ approving a connection request from the Agent Harbor app, the WebUI or the
 notification raises the operating-system confirmation and takes effect only
 once the person confirms; a caller holding the UI credential that approves
 without the confirmation, an `ah` client in an agent session among them, is
 refused, and the app stays unapproved. A mutant that approves a connection
-without the confirmation fails this check.
+without the confirmation fails this check. A rejection takes effect without
+the confirmation, its record names who rejected it, and the app's next
+connection registers a new request.
 
 ### APR-AREQ17: An approved local front-end app's approval decisions take effect directly `[status:approved]`
 
@@ -1488,6 +1492,11 @@ and no request is registered for it, when the peer process (APR-AREQ18):
 - or arrives from inside a virtual machine or a container that Agent Harbor
   runs for an agent.
 
+_Proposed (SEC-864), awaiting the operator:_ these two bullets reword the approved text's
+(which named the supervisor's records, the cgroup, a Job Object, the
+sandbox SID and host-side forwarders inside them); how the server tells is
+the next paragraph.
+
 **Proposed (SEC-864), awaiting the operator: how the server tells.** It judges only from the
 following, never from anything the caller sends:
 
@@ -1505,10 +1514,16 @@ following, never from anything the caller sends:
   out to the host, so no app connection can arrive that way; a forward out
   that is added later carries this refusal with it.
 
-A process an agent starts through a broker, or any unsandboxed agent's
-process outside these marks, is not attributed. For those, the
-confirmation that approving a connection needs (APR-AREQ16, decided
-2026-12-17) is what stops an agent approving a program it controls.
+**Proposed (SEC-864), awaiting the operator: what this does not cover.** A process an agent starts
+through a broker, or any unsandboxed agent's process outside these marks,
+is not attributed. For a **new** approval, the confirmation that approving
+a connection needs (APR-AREQ16, decided 2026-12-17) still stops such a
+process from getting a program it controls approved. It does not protect an
+app that is **already approved**: on Linux and Windows, such a process can
+read an approved app's credential, or run its own code inside that app's
+executable (for example through an injected library), and decide approval
+requests with that app's power, with no confirmation. This risk is open
+(SEC-864, D14) until the operator decides how it is handled.
 
 _Provisional (SEC-864, Note 1509):_ an approved app's credential is stored
 outside every agent sandbox's readable roots, and Agent Harbor's own
