@@ -310,7 +310,7 @@
 
 ** CENV-M10: Retire the legacy cloud paths
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M4
    :END:
 
