@@ -114,6 +114,13 @@ the loopback only. One call at a time, labs or engine.
                                         standing until a new one is confirmed. Also spoken, as the
                                         whole utterance, when "review" is set
       {"type": "review", "read_back": bool}   the surface changed: read verdicts back or not, from now
+      {"type": "item_brief", "n", "brief", "summary", "identifiers"?, "terms"?}
+                                        a later brief for item n (1-based, in the call's order) of an
+                                        inbox call (Voice-Channel.md § The Inbox Voice Mode → Briefs):
+                                        an item not yet open takes it, and what was prepared from the
+                                        old brief is prepared again (item 1 while it rings, the reset
+                                        arm's next item); an item already open stays on its brief.
+                                        Absent identifiers or terms are none, as in prepare
     engine -> hub
       {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "opening":
        "preparing"|"ready"|"failed"|"none", "secs"?, "opening_secs"?, "error"?}
@@ -138,6 +145,8 @@ the loopback only. One call at a time, labs or engine.
                                         (a correction, or a reopened item's new verdict); undone, an
                                         undo within 10 s of a confirm, a discard or a delegated record
       item_done's "reason" is also user_skip or user_back
+      {"type": "item_brief", "n", "applied": bool}   the answer to item_brief: false when item n was
+                                        already open, so the brief changed nothing
       {"type": "error", "message"}      a frame refused; the call goes on
       binary: the talker's audio, PCM16 mono at 24 kHz, 20 ms per message
     The socket closing ends the ring (hub_closed) or the call (client_closed). A
@@ -786,6 +795,8 @@ class CallServer:
                 await self._on_verdict_answer(ring, m)
             else:
                 await self._on_measure(ws, m)
+        elif kind == "item_brief":
+            await self._on_item_brief(ws, ring, m)
         elif kind in ("next", "back", "skip"):
             # The inbox commands (Voice-Channel.md § Moving between items, approved 2026-11-30 by ZK).
             if ring is None or ring.conductor is None or not ring.items:
@@ -833,6 +844,49 @@ class CallServer:
         brief = items[0] if items else _engine_brief(m, kind, "")
         return Ring(call_id=call_id, kind=kind, brief=brief, talker=talker, items=items, arm=arm, order=order,
                     engine=ws, keep_audio=record.get("keep_audio", True), review=review)
+
+    async def _on_item_brief(self, ws, ring, m):
+        """A later brief for an inbox call's item (Voice-Channel.md § The Inbox Voice Mode →
+        Briefs, approved 2026-12-17 by ZK): the hub passes each brief on as it is written.
+        An item that has not opened takes it, and whatever was prepared from the old brief
+        is prepared again; an item already open stays on what it opened with. Either way
+        the hub is told whether it was applied."""
+        if ring is None:
+            await self._send_json(ws, {"type": "error", "message": "item_brief before prepare"})
+            return
+        if not ring.items:
+            await self._send_json(ws, {"type": "error", "message": "item_brief outside an inbox call"})
+            return
+        n, of = m.get("n"), len(ring.items)
+        if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= of:
+            await self._send_json(ws, {"type": "error", "message": f"item_brief.n must be an item of the call: 1 to {of}"})
+            return
+        old = ring.items[n - 1]
+        try:
+            # The brief, its summary, identifiers and terms are the frame's; the item's
+            # title, questions and delegation stay the ones `prepare` gave it.
+            new = _engine_brief({"title": old.title, "situation": old.situation, "questions": old.questions,
+                                 "why_now": old.why_now, "delegated": old.delegated, "brief": m.get("brief"),
+                                 "summary": m.get("summary"), "identifiers": m.get("identifiers", []),
+                                 "terms": m.get("terms", [])}, old.kind, "item_brief.")
+        except ValueError as e:
+            await self._send_json(ws, {"type": "error", "message": str(e)})
+            return
+        opened = any(info["n"] == n for info in ring.item_info) or (n == 1 and ring.answered_by is not None)
+        await self._send_json(ws, {"type": "item_brief", "n": n, "applied": not opened})
+        if opened:
+            return
+        ring.items[n - 1] = new
+        if n == 1:
+            ring.brief = new
+            if ring.prepared is not None:  # the call rings, prepared from the old brief: prepare it again
+                await self._release_prepared(ring)
+                ring.prepared = asyncio.create_task(self._prepare(ring))
+        elif ring.next_prepared is not None and n - 1 == ring.item_idx + 1:
+            # The reset arm's next item, prepared ahead from the old brief.
+            task, ring.next_prepared = ring.next_prepared, None
+            await self._release_task(task)
+            ring.next_prepared = asyncio.create_task(self._prepare(ring, brief=new))
 
     async def _on_verdict_answer(self, ring, m):
         """A verdict answered on a screen or a remote. While its read-back is pending, the
