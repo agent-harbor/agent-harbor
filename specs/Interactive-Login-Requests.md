@@ -1089,9 +1089,9 @@ option and installs no polkit action for approvals.
 
 _A paragraph labelled **Provisional (SEC-864)** was drafted on 2026-12-16
 from fleet-review-2's review and audit SEC-864 (Notes 1496, 1498, 1502 and 1509) and approved by the operator with the rest; the label records where it
-came from. A paragraph labelled **Proposed (SEC-864), awaiting the operator** is text the operator
-has not seen in this exact form (Notes 1523 and later); it is proposed until
-the operator approves it._
+came from. A paragraph labelled **Approved (SEC-864, operator,
+2026-12-17)** was proposed after that review (Note 1523 and later) and
+approved by the operator on 2026-12-17 ("Approve all", Note 1527)._
 
 **Outcome.** A local Agent Harbor server has a setting that decides whether a
 local front-end app must be approved before it connects. It is on by
@@ -1121,7 +1121,7 @@ approved app) and APR-AREQ21 (no self-approval). The setting stays on by
 default, as the operator decided on 2026-12-16. Where APR-AREQ20's check is
 unavailable, approving apps is unavailable on that platform (APR-AREQ20).
 
-**Proposed (SEC-864), awaiting the operator: the same release.** Both guards are implemented and
+**Approved (SEC-864, operator, 2026-12-17): the same release.** Both guards are implemented and
 tested in the same release that turns app approval on, and no build offers
 app approval without them (audit-mgr's standing condition, Note 1516).
 macOS has no APR-AREQ20 check yet, so there the setting cannot be turned on
@@ -1132,7 +1132,7 @@ app's connection always asks for the person's per-decision operating-system
 confirmation (APR-AREQ6), from the Agent Harbor app, the WebUI or the
 notification.
 
-**Proposed (SEC-864), awaiting the operator: the UI credential and rejections.** Holding Agent
+**Approved (SEC-864, operator, 2026-12-17): the UI credential and rejections.** Holding Agent
 Harbor's UI credential is not enough to approve a connection. Rejecting a
 request needs no confirmation, because a rejection fails safe: at worst a
 malicious local process rejects a legitimate app's request, and the app
@@ -1159,7 +1159,7 @@ once.
 the identity the server verified (APR-AREQ18). The name the app declares is
 shown only marked as the app's own claim.
 
-**Proposed (SEC-864), awaiting the operator: own clients by credential.** An Agent Harbor client is
+**Approved (SEC-864, operator, 2026-12-17): own clients by credential.** An Agent Harbor client is
 exempt because it presents a credential Agent Harbor issued to it: the UI
 credential the daemon gives its own desktop app and WebUI, access to the
 daemon's control socket for the `ah` CLI and the TUI, or the credentials
@@ -1191,7 +1191,7 @@ approved app appears in the approved apps of both the Agent Harbor app and
 the WebUI, and once revoked there its next call is refused; a process that
 declares an Agent Harbor client's name but presents no Agent Harbor
 credential registers a request like any other app.
-_Proposed (SEC-864), awaiting the operator:_ approving a connection request from the Agent Harbor app, the WebUI or the
+_Approved (SEC-864, operator, 2026-12-17):_ approving a connection request from the Agent Harbor app, the WebUI or the
 notification raises the operating-system confirmation and takes effect only
 once the person confirms; a caller holding the UI credential that approves
 without the confirmation, an `ah` client in an agent session among them, is
@@ -1228,7 +1228,7 @@ or a session it started or acts in, raised (APR-AREQ21). An unverified app
 (APR-AREQ19) decides with the same power as a verified one, and each of its
 decisions shows the unverified warning.
 
-**Proposed (SEC-864), awaiting the operator: which decisions need the confirmation.** The
+**Approved (SEC-864, operator, 2026-12-17): which decisions need the confirmation.** The
 per-decision operating-system confirmation of APR-AREQ6 applies to
 **approval requests**: this spec's login and credential approvals, the
 outward steps of APR-AREQ1, purchases (APR-AREQ5), the setup-plan approvals
@@ -1259,7 +1259,7 @@ request's record names the app. The same decision from an app that is not
 approved, or after its approval was revoked, is refused with `403`.
 _Provisional (SEC-864):_ with APR-AREQ16's setting off, a local app's
 decision is refused unless it carries the person credential and the person
-confirms it in the operating system's prompt. _Proposed (SEC-864), awaiting the operator:_ an `ah`
+confirms it in the operating system's prompt. _Approved (SEC-864, operator, 2026-12-17):_ an `ah`
 client deciding an approval request from inside an agent session, sandboxed or not, still
 needs the confirmation, while a manager agent's `ah inbox answer` and
 `ah inbox approve` on questions and permission gates work as before. A
@@ -1289,7 +1289,7 @@ the same signer (or store path), so an update the same signer signed keeps
 its approval. A different executable presenting the credential is refused,
 and no request is registered for it.
 
-**Proposed (SEC-864), awaiting the operator: how the server knows the process.** The identity comes
+**Approved (SEC-864, operator, 2026-12-17): how the server knows the process.** The identity comes
 from the connection itself, never from anything the app sends, and only
 from a transport whose peer the kernel records when the connection is made:
 
@@ -1327,7 +1327,7 @@ process is an interpreter or runtime running the app's code (a shell,
 Python, Node.js, a JVM), what the server can verify is the interpreter, not
 the app: such an app is tied to the interpreter and the hash of the script
 it runs (APR-AREQ19, the operator's decision of 2026-12-16).
-_Proposed (SEC-864), awaiting the operator:_ the server takes the script from the process's real
+_Approved (SEC-864, operator, 2026-12-17):_ the server takes the script from the process's real
 argument vector as the operating system records it (on Linux,
 `/proc/<pid>/cmdline` of the held process), never from anything the app
 sends, and refuses when it cannot tell which file the interpreter runs. A
@@ -1355,7 +1355,7 @@ Windows, the Nix store path of an unsigned Linux build). After approval, a
 different executable presenting the approved app's credential is refused.
 _Provisional (SEC-864):_ the prompt shows the resolved path and the signer's
 name; a process of another user, or a different program from the same
-signer, presenting the credential is refused; _Proposed (SEC-864), awaiting the operator:_ a
+signer, presenting the credential is refused; _Approved (SEC-864, operator, 2026-12-17):_ a
 connection request or app credential arriving over loopback TCP is
 refused, and a process whose executable on disk was replaced after it
 started is refused; an app run by an interpreter is tied to the
@@ -1492,12 +1492,12 @@ and no request is registered for it, when the peer process (APR-AREQ18):
 - or arrives from inside a virtual machine or a container that Agent Harbor
   runs for an agent.
 
-_Proposed (SEC-864), awaiting the operator:_ these two bullets reword the approved text's
-(which named the supervisor's records, the cgroup, a Job Object, the
+_Approved (SEC-864, operator, 2026-12-17):_ these two bullets reword the approved text's
+bullets (which named the supervisor's records, the cgroup, a Job Object, the
 sandbox SID and host-side forwarders inside them); how the server tells is
 the next paragraph.
 
-**Proposed (SEC-864), awaiting the operator: how the server tells.** It judges only from the
+**Approved (SEC-864, operator, 2026-12-17): how the server tells.** It judges only from the
 following, never from anything the caller sends:
 
 - the agent supervisor's records of the processes it started, and their
@@ -1514,7 +1514,7 @@ following, never from anything the caller sends:
   out to the host, so no app connection can arrive that way; a forward out
   that is added later carries this refusal with it.
 
-**Proposed (SEC-864), awaiting the operator: what this does not cover.** A process an agent starts
+**Approved (SEC-864, operator, 2026-12-17): what this does not cover.** A process an agent starts
 through a broker, or any unsandboxed agent's process outside these marks,
 is not attributed. For a **new** approval, the confirmation that approving
 a connection needs (APR-AREQ16, decided 2026-12-17) still stops such a
@@ -1522,8 +1522,8 @@ process from getting a program it controls approved. It does not protect an
 app that is **already approved**: on Linux and Windows, such a process can
 read an approved app's credential, or run its own code inside that app's
 executable (for example through an injected library), and decide approval
-requests with that app's power, with no confirmation. This risk is open
-(SEC-864, D14) until the operator decides how it is handled.
+requests with that app's power, with no confirmation. The operator
+decided on 2026-12-17 how this risk is handled (APR-AREQ22).
 
 _Provisional (SEC-864, Note 1509):_ an approved app's credential is stored
 outside every agent sandbox's readable roots, and Agent Harbor's own
@@ -1574,6 +1574,39 @@ refused with `403`, and the request stays open. Another approved app, or
 the Agent Harbor app, can decide it. An approved app that calls the
 connection-request decision route, for itself or another app, is refused
 with `403`.
+
+### APR-AREQ22: App approval ships on Linux and Windows, with its open risk documented `[status:approved]`
+
+> OPERATOR DIRECTION (2026-12-17, Note 1527), asked how to handle the risk
+> that, on Linux and Windows, an agent process Agent Harbor cannot trace
+> could use an already approved app's credential or program and decide
+> login requests with no confirmation (APR-AREQ20, "what this does not
+> cover"): "Ship on windows and Linux, but document the risk and work
+> towards ways to enhance the security"
+
+**Outcome.**
+
+- App approval (APR-AREQ16 to APR-AREQ21) ships on Linux and Windows, with
+  the guards of APR-AREQ20 and APR-AREQ21. macOS stays as APR-AREQ20 says:
+  the setting cannot be turned on there until its check exists.
+- The open risk is documented plainly, in this spec and in the user
+  documentation of app approval: on Linux and Windows, an agent process
+  Agent Harbor cannot attribute to an agent (one started through a system
+  broker, or belonging to an unsandboxed agent) can use an already approved
+  app's credential, or run its own code inside that app's executable, and
+  decide approval requests with that app's power, with no
+  operating-system prompt.
+- Hardening is future work, tracked in
+  [the SEC-864 hardening issue](../issues/2026-12-17-an-agent-process-can-use-an-approved-apps-credential-or-executable.org): an approved app's
+  credential is to be held where only the verified, unmodified process can
+  use it. It has its own milestone in the plan for these requirements.
+
+**Rationale.** The operator chose to ship "Trust approved apps" on Linux and
+Windows now rather than hold it back, with the person told plainly what it
+does not protect against, and with the gap closed over time.
+
+**Observed:** the user documentation of app approval states the risk in the
+words above, and the hardening issue and its milestone exist and are open.
 
 ## Cross-References
 
