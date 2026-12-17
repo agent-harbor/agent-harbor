@@ -1366,11 +1366,11 @@ a page, to a Notion database.
 - Not idempotent: a second send adds a second row.
 
 **Credentials** (the write-scopes decision, § The executor's write
-credential). The session's `[[credentials]]` are unchanged: Google's three
-`.readonly` scopes, Notion's `read_content`, PandaDoc's `read` and DocuSign's
-`signature`. (Operator decision (a), _Approved 2026-12-01 by ZK (DocuSign
-session credential)._ This sentence is agent-proposed, `approval: pending`:
-DocuSign's goes, in M6 S3b; see "No DocuSign session credential" above.)
+credential). The session's `[[credentials]]` are Google's three `.readonly`
+scopes, Notion's `read_content` and PandaDoc's `read`; it holds no DocuSign
+credential. (Operator decision (a), _Approved 2026-12-01 by ZK (DocuSign
+session credential)._ `approval: editorial`; see "No DocuSign session
+credential" above.)
 Each connector gains one `[[executor_credentials]]` entry,
 which only the approved-call executor binds. It is injected into the session
 credential's own variable, so the code reads one name:
@@ -1440,8 +1440,8 @@ The reasons for each scope:
   list entries express.
 - **DocuSign.** `signature` is the only eSignature scope
   ([OAuth scopes](https://developers.docusign.com/platform/auth/reference/scopes/)).
-  So the executor's credential is no wider than the session's, and the
-  session's DocuSign credential is not read-only (M6's Outstanding Tasks).
+  So the executor's credential is the connector's only DocuSign credential;
+  the session holds none (`approval: editorial`).
   The executor credential still keeps one rule for every connector: a write
   runs only with a credential the session never holds. (Operator decision
   (a), _Approved 2026-12-01 by ZK (DocuSign session credential)._ The rest
@@ -6732,8 +6732,7 @@ read-only tool to name, as for QuickBooks.
 | `docusign-pandadoc-legal` | DocuSign eSignature & PandaDoc | `oauth_subscription` / `api_key`        | List envelopes/documents, download counterparty MSAs/DPAs/NDAs into `departments/legal/msas/`, extract clause deviations          | Create draft envelope from approved template, send redlined counterparty response or signature request | `X-DocuSign-Signature-1` / PandaDoc HMAC webhook: `envelope-sent`, `envelope-completed`, `envelope-declined` |
 
 The write-gated columns name each group's approval category. The
-capability for every write tool, including the ones that wait on decisions P
-and O, is in the table of
+capability for every write tool is in the table of
 [Capabilities and Grant Bundles for Connector Tool Calls](#capabilities-and-grant-bundles-for-connector-tool-calls)
 (approved 2026-11-28 by operator (relayed by fm-mgr)). The legal group's write tools are specified in
 § Legal and knowledge connector handlers, "Write tools" (M6,
@@ -6770,9 +6769,9 @@ templates bundle, so packaging them also resolves those templates' practice
 setup hints. A preset never names an Extension that is not packaged, because
 § `--with` Selection item 2 refuses one.
 
-✓ All three presets are packaged (`legal-suite` in M6; `finance-suite` and
-`marketing-suite` in M4 and M5 by operator decision K of 2026-11-15; the
-section's text approved 2026-11-21 by operator, relayed by fm-mgr). With
+All three presets are packaged (`finance-suite` and `marketing-suite` by
+operator decision K of 2026-11-15; the section's text approved 2026-11-21 by
+operator, relayed by fm-mgr; `approval: editorial`). With
 credential
 brokering (M7d) a local or REST launch that enables `finance-suite` or
 `marketing-suite` is no longer refused under operator decision C; a launch
