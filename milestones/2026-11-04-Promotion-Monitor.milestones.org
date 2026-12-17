@@ -1149,6 +1149,7 @@
     - [ ] =nix/packages.nix=: =packages.agent-harbor-plugin-host=, and =passthru.pluginHost= on the server package.
     - [ ] =crates/ah-rest-server/src/plugin_host_supervisor.rs=: =AH_PLUGIN_HOST_RUNNER= (=AH_PLUGIN_HOST_TSX_BIN= kept as a synonym), no entry argument for the launcher, =plugin_host_unavailable= logged once for a missing file. The host's environment is built from the allowlist in Trust and Security Model, not the server's.
     - [ ] A server whose plugins directory is read-only refuses a =[[ui_plugins]]= install with =plugins-dir-read-only= and writes nothing.
+    - [ ] =bin/ah-plugin-host --listen-fd=: serve the one connection accepted on fd 3 and exit when it closes. The supervisor's socket mode (=AH_PLUGIN_HOST_SOCKET=): connect instead of spawn, close the connection to stop or reload, reconnect with backoff, and refuse to start when a runner or entry variable is also set.
 
 *** Spec Changes
     - spec: specs/Plugin-Framework.md
@@ -1222,20 +1223,28 @@
    Serves PF-AREQ8 (=specs/Plugin-Framework.md= § Deployment > The fleet
    hub; § Trust and Security Model, plugins on a server that holds key
    material). Plugins on the hub are new attack surface on a host that holds
-   the executor CA and the signing key. audit-mgr audits this spec before
-   any code. SEC-869 is open.
+   the executor CA and the signing key. audit-mgr reviewed the spec on
+   2026-12-17 (96a73375f4) and cleared it with changes: the plugin host runs
+   as its own hardened systemd unit under a different user before it is
+   enabled on the hub, without waiting for SEC-869's spawner.
 
 *** Deliverables
-    - [ ] =nix/nixos-modules/ah-fleet-hub.nix=: =plugins.enable= (default off), =plugins.package= (default: the server's =passthru.pluginHost=), =plugins.githubTokenFile= (passed via =LoadCredential== as =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE=), =AH_PLUGIN_HOST_STATE_DIR= under =stateDir=.
+    - [ ] =nix/nixos-modules/ah-fleet-hub.nix=: =plugins.enable= (default off) and =plugins.package= (default: the server's =passthru.pluginHost=). =ah-plugin-host.socket= and =ah-plugin-host.service= are added (DynamicUser, =StateDirectory=ah-plugin-host=, ProtectSystem=strict, ProtectHome, PrivateTmp, NoNewPrivileges, an empty CapabilityBoundingSet, InaccessiblePaths= over the hub's state and runtime directories and =/run/agenix=, =RestrictAddressFamilies=AF_UNIX=, =IPAddressDeny=any=, no credential). The group =ah-plugin-host= holds the socket and =/run/ah-plugin-host/enablement.json=. The hub runs in socket mode (=AH_PLUGIN_HOST_SOCKET=). =plugins.githubTokenFile= goes only to =ah-fleet-hub.service=, via =LoadCredential== as =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE=. Required by audit-mgr, 2026-12-17.
     - [ ] The hub host's configuration (macbook-2012: metacraft-labs/infra, =machines/server/macbook-2012/=): =plugins.enable= and the agenix secret for the org-scoped, read-only GitHub token (minted by the operator, or by an agent under the operator's minting rule, audited by audit-mgr).
     - [ ] After the switch (a root step with the operator present, SEC-878; main-manager queues it), =POST /api/v1/plugin/enable= for the org's tenant, and the campaign map published (PMON-M8).
 
 *** Verification
     - test_name: hub module plugin options
       file: nix/nixos-modules/tests/ah-fleet-hub-plugins.nix
-      description: A NixOS VM test with =plugins.enable= and a token file. The service's environment names the packaged runner, entry and plugins directory. The token file is readable by the hub's user only. The plugin host process's =/proc/<pid>/environ= holds no token and no =AH_HOME=. =GET /api/v1/plugin/frames= streams a frame from the monitor once it is enabled.
+      description: A NixOS VM test with =plugins.enable= and a token file. The plugin host runs as a user other than the hub's. As that unit (=systemd-run --pty -p ...= with the unit's sandbox, or a probe plugin inside it) it fails to read the hub's state directory, its key files and =/run/agenix= (=EACCES= or =ENOENT=), fails to open an =AF_INET= socket, and its =/proc/self/environ= holds no token and no =AH_HOME=. The token file is readable by the hub's service only. The hub never forks a node process. =GET /api/v1/plugin/frames= streams a frame from the monitor once it is enabled.
       status: pending
-      negative_control: With =plugins.enable= off, the service has none of the variables and the plugin routes answer =404=.
+      vacuity_guard: Before the denied reads, the test checks that the probe reads its own =StateDirectory= and that the hub's user reads the same hub files, so a probe that cannot read anything at all fails.
+      negative_control: With =plugins.enable= off, neither unit exists, the hub has none of the variables and the plugin routes answer =404=.
+      falsifying_mutation: To apply when built: dropping =InaccessiblePaths== and =DynamicUser== from the unit turns the denied-read assertions red.
+    - test_name: systemd-analyze security ah-plugin-host.service
+      file: nix/nixos-modules/tests/ah-fleet-hub-plugins.nix
+      description: In the same VM, =systemd-analyze security ah-plugin-host.service= reports an exposure level of =OK= or lower.
+      status: pending
 
 *** Manual steps required
     - The operator, or an agent under the operator's minting rule, mints the read-only org-scoped GitHub token. It goes in as an agenix secret. audit-mgr audits it. The request goes through =fleet-ask=.

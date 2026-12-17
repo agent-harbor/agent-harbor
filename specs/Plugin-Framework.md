@@ -2234,7 +2234,11 @@ Serves [PF-AREQ8](#pf-areq8).
     `cloud-fit-monitor`. The test sample `hello-panel` is not shipped.
   - `bin/ah-plugin-host`: a launcher that runs `serve.mjs` with the Node.js
     the package was built with (a Nix store path, so the host never takes a
-    `node` from `PATH`).
+    `node` from `PATH`). By default the host speaks the protocol on its
+    stdin and stdout, as a child of the supervisor. With `--listen-fd` it
+    speaks it on the one connection it accepts from a socket that systemd
+    passes (fd 3), and exits when that connection closes
+    ([The fleet hub](#the-fleet-hub)).
 - **Narrow source.** The derivation's source is `js-libs/plugin-host` (its
   `src/`, `plugins/`, `package.json`) and the workspace's lockfile entries for
   its dependencies, and nothing else, so an edit elsewhere in the tree (a
@@ -2269,28 +2273,77 @@ Serves [PF-AREQ8](#pf-areq8).
 
 Serves [PF-AREQ8](#pf-areq8).
 
+On the fleet hub the plugin host runs as **its own systemd service, as a
+different user from the hub**, and the hub never runs plugin code itself.
+_Required by audit-mgr on 2026-12-17 (review of 96a73375f4) before plugins
+are enabled on a server that holds key material:_ the hub's executor CA,
+token-signing key and enrollment database are files, and only a different
+user keeps plugin code from reading them. An environment allowlist does not.
+
 The NixOS module `ah-fleet-hub`
 ([`nix/nixos-modules/ah-fleet-hub.nix`](../nix/nixos-modules/ah-fleet-hub.nix))
-has a `plugins` option set:
+has a `plugins` option set. `plugins.enable` (default off) adds:
 
-- `plugins.enable` (default off) sets `AH_EXPERIMENTAL_PLUGINS=1` and the
-  supervisor variables above, from `plugins.package` (default: the server
-  package's `passthru.pluginHost`).
-- The host's state root is `AH_PLUGIN_HOST_STATE_DIR=<stateDir>/plugin-host`,
-  under the hub's own state directory, owned by the hub's user. Plugin
-  [storage](#plugin-storage) and [time series](#time-series) live there.
-- `plugins.githubTokenFile` (optional) is passed to the server as
-  `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE`, through systemd's `LoadCredential=`
-  so that only the hub's service reads it. The server makes the GitHub calls
-  for [`core:github`](#core-providers) with it. The plugin host never
-  receives it: the supervisor already builds the host's environment without
-  any token
-  ([PF-AREQ5](#pf-areq5)). The token is read-only and limited to the
-  organization whose repositories the monitor reads.
+- **`ah-plugin-host.socket` and `ah-plugin-host.service`.** The socket is
+  `/run/ah-plugin-host/host.sock`, owned by `root:ah-plugin-host`, mode
+  `0660`. The hub's user is a member of the group `ah-plugin-host`. The
+  service is socket-activated (`Accept=no`). Its `ExecStart` is
+  `bin/ah-plugin-host --listen-fd` from `plugins.package` (default: the
+  server package's `passthru.pluginHost`), a Nix store path, and its plugins
+  directory is that package's `share/agent-harbor/plugins`. Nothing is
+  installed or fetched at run time. The service runs with:
+  - `DynamicUser=yes`, `SupplementaryGroups=ah-plugin-host`;
+  - `StateDirectory=ah-plugin-host`, which is the host's state root
+    (`AH_PLUGIN_HOST_STATE_DIR`): plugin [storage](#plugin-storage) and
+    [time series](#time-series) live there, not under the hub's state;
+  - `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
+    `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=`,
+    `InaccessiblePaths=` covering the hub's state directory, its runtime
+    directory and `/run/agenix`;
+  - **no network:** `RestrictAddressFamilies=AF_UNIX` and
+    `IPAddressDeny=any`. The plugin host needs none. A plugin reaches GitHub
+    only through the server's [`core:github`](#core-providers), and the
+    packaged plugins declare no `network` capability. A plugin that declares
+    `network` cannot work on the hub, and the host logs
+    `plugin_network_unavailable plugin=<id>` once;
+  - no credential at all: no `LoadCredential=` and no token in its
+    environment.
+- **The hub connects instead of spawning.** `AH_PLUGIN_HOST_SOCKET=<path>`
+  puts the supervisor in socket mode. It connects to the socket and speaks
+  the same NDJSON [Plugin Protocol](#plugin-protocol) it speaks over a
+  child's stdio. It never starts a host process, and it refuses to start in
+  socket mode when `AH_PLUGIN_HOST_RUNNER`, `AH_PLUGIN_HOST_TSX_BIN` or
+  `AH_PLUGIN_HOST_SERVE_ENTRY` is also set. What each supervision action
+  becomes:
+  - spawn: connect;
+  - stop, and a reload's stop: close the connection. The host stops its
+    workers and exits when its connection closes, and the next connection
+    starts it again;
+  - a crash: the connection ends. The supervisor reconnects with the same
+    backoff it uses for restarts.
+    The supervisor's pid slot stays empty in socket mode, because systemd
+    owns the process.
+- **Configuration through a shared directory.** The server writes the
+  enablement and options projection (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) to
+  `/run/ah-plugin-host/enablement.json`, group `ah-plugin-host`, mode `0640`.
+  The host reads it on every connection, and `plugin/options` still carries
+  option changes in-band. Nothing else of the hub's is shared with the host.
+- **The GitHub token stays with the server.** `plugins.githubTokenFile` is
+  passed to `ah-fleet-hub.service` through `LoadCredential=`, as
+  `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE`. The server makes the GitHub calls for
+  `core:github` with it ([PF-AREQ5](#pf-areq5)). The token is a
+  fine-grained token, read-only, and limited to the one organization whose
+  repositories the monitor reads.
 - Enabling a plugin for a tenant, and its options, are tenant configuration
-  that the hub keeps in its database (`POST /api/v1/plugin/enable`, below).
-  None of it is in the NixOS module, so changing it needs no rebuild and no
-  restart.
+  that the hub keeps in its database (`POST /api/v1/plugin/enable`,
+  [Publishing options](#publishing-options-to-a-server)). None of it is in
+  the NixOS module, so changing it needs no rebuild and no restart.
+
+How this is checked: `systemd-analyze security ah-plugin-host.service`
+rates the unit `OK` or better, and a NixOS VM test runs the unit next to the
+hub. The unit fails to read the hub's state directory and `/run/agenix`
+(`EACCES` or `ENOENT`), fails to open an `AF_INET` socket, and has no token
+in its environment. The hub still gets the monitor's frames over the socket.
 
 The hub's sessions are the fleet's sessions, so the monitor's
 [`sessions.read`](#sessions-read) on the hub sees every fleet session of
@@ -2352,29 +2405,34 @@ the plugin, and whoever runs the campaigns publishes it there:
   prevent a plugin from wedging the render loop; workers are killed and
   restarted with backoff on crash or budget breach.
 - **Plugins on a server that holds key material** (the fleet hub holds the
-  executor CA, the token-signing key and the enrollment database:
-  [Deployment](#deployment-a-packaged-server-runs-plugins)). The plugin host
-  runs as the server's user, so a plugin that escaped the capability layer
-  could read what that user can. Before plugins are enabled on such a server,
-  four things must hold:
-  - only packaged plugins run: the plugins directory is the package's,
-    read-only, and Extension installs are refused
-    (`plugins-dir-read-only`);
-  - the host's environment carries no credential and no variable naming a
-    key file or the server's state. Today the supervisor passes the server's
-    environment on, minus the server secrets (`ah_core::server_secrets`) and
-    `GH_TOKEN`/`GITHUB_TOKEN`. A packaged host is started from an allowlist
-    instead: `PATH`, `HOME` (the host's state root), `TZ`, `LANG`, the
-    `AH_PLUGIN_HOST_*` variables, `AH_PLUGIN_HTTP_FIXTURES` (tests),
-    `AH_EXPERIMENTAL_PLUGINS` and `AH_PLUGIN_COMMERCIAL`. Anything else the
-    server has, such as `AH_HOME` or a key file's path, does not reach it;
-  - the GitHub token is read-only, scoped to one organization, and readable
-    only by the server's service;
+  executor CA, the token-signing key and the enrollment database). Before
+  plugins are enabled on such a server, all of the following must hold
+  (audit-mgr, 2026-12-17):
+  - the plugin host runs as a different user from the server, in its own
+    hardened systemd unit that cannot read the server's state, runtime or
+    secrets directories and has no network, and the server never runs plugin
+    code ([The fleet hub](#the-fleet-hub));
+  - only packaged plugins run, pinned by Nix store path. The plugins
+    directory is the package's, read-only, nothing is fetched at run time, and
+    Extension installs are refused (`plugins-dir-read-only`);
+  - no credential reaches the plugin host. The GitHub token is fine-grained,
+    read-only, limited to one organization, and readable only by the server's
+    service;
+  - writing a plugin's options needs the tenant-admin authority
+    ([Publishing options](#publishing-options-to-a-server));
   - `sessions.read` gives the monitor only session identity fields, never
     content ([Sessions read](#sessions-read)).
-    Running the host as a separate, unprivileged user, so that it cannot read
-    the hub's keys at all, is not yet built. It is tracked as an open question
-    below, with SEC-869.
+- **The plugin host's environment** carries no credential and no variable
+  naming a key file or the server's state, on every server and not only the
+  hub. Today the supervisor passes the server's environment on, minus the
+  server secrets (`ah_core::server_secrets`) and `GH_TOKEN`/`GITHUB_TOKEN`.
+  A host the supervisor starts is started from an allowlist instead: `PATH`,
+  `HOME` (the host's state root), `TZ`, `LANG`, the `AH_PLUGIN_HOST_*`
+  variables, `AH_PLUGIN_HTTP_FIXTURES` (tests), `AH_EXPERIMENTAL_PLUGINS`
+  and `AH_PLUGIN_COMMERCIAL`. Anything else the server has, such as
+  `AH_HOME` or a key file's path, does not reach it. Where the host shares
+  the server's user, this hides paths but does not protect files. That is
+  why the hub runs the host as a different user.
 
 ## Relationship to Existing Systems
 
@@ -2482,13 +2540,9 @@ item is called out at the end.
   Both are implemented + tested in `crates/ah-plugin-protocol`
   (`inbox.rs::InboxModel`, `tests/inbox_item.rs`).
 
-**Open (2026-12-17): a separate user for the plugin host on a key-holding
-server.** On the fleet hub the plugin host runs as the hub's user
-([Trust and Security Model](#trust-and-security-model)), so plugin code that
-escaped the capability layer could read the hub's executor CA and signing
-key. Two ways out, neither built: the supervisor starts the host as a second,
-unprivileged user with its own state root (on NixOS a `DynamicUser` helper
-unit the hub talks to over a socket, which changes the stdio transport); or
-the X10 Rust host's per-plugin process sandbox. Until one is chosen, a hub
-runs only the packaged plugins, under the conditions in the Trust and Security
-Model. Tracked with SEC-869.
+**Resolved (2026-12-17): a separate user for the plugin host on a
+key-holding server.** It is required before plugins are enabled on such a
+server, and it is built as the hub's own systemd unit
+([The fleet hub](#the-fleet-hub)). It does not wait for a general sandboxed
+spawner (SEC-869). Ruled by audit-mgr on 2026-12-17 in its review of
+96a73375f4.
