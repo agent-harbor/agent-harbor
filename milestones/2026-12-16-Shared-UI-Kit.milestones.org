@@ -419,7 +419,7 @@
     - [X] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
     - [X] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
     - [X] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
-    - [ ] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean.
+    - [X] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean (approved 2026-12-18 via fleet-ask q-20261218T090026-1a7411).
 
 *** Verification
     - test_name: first-party plugins use the kit
@@ -465,4 +465,4 @@
     - tests/webui-csr-assets-contract, nix/webui-csr.nix - the UI kit's assets in the Nix WebUI build.
 
 *** Manual steps required
-    - The operator reviews the migrated panels' stories in both themes (the before | after | diff sheets of the review report).
+    - Done (2026-12-18, fleet-ask q-20261218T090026-1a7411: Approve and complete UIK-M4).
