@@ -53,6 +53,7 @@ runs. ⚠ Today only `local` is implemented; see
 
 ```text
 ah sandbox [OPTIONS] [--] <COMMAND> [ARGS...]
+ah sandbox capabilities [--json] [--server <NAME|URL> | --remote-server <URL>]
 ```
 
 Runs `<COMMAND>` inside a sandboxed environment with filesystem isolation, resource limits, and network restrictions. The command first reduces its [selection and override flags](#sandbox-profile-selection-and-shared-flags), the `AH_SANDBOX_*` [environment variables](#environment-variables) and the layered configuration to one [`SandboxSpec`](../Sandboxing/Sandbox-Spec.md), with this precedence:
@@ -262,7 +263,7 @@ as `ah sandbox` documents them.
 - `--docker-api <BOOL>` `[status:approved]`:
   Start a Docker-compatible API for the sandbox (Linux, default `no`): a per-launch `podman system service` at `/run/docker.sock`. The workload gets `DOCKER_HOST`, `CONTAINER_HOST` and `DOCKER_CONFIG` pointing at it ([Local-Sandboxing-on-Linux § 23.1](../Sandboxing/Local-Sandboxing-on-Linux.md#231-a-docker-compatible-api-in-a-static-mode-sandbox-statusproposed)). It requires `--allow-containers yes`, and with `--allow-containers no` it fails with exit code `2`. On a host without podman, `newuidmap`/`newgidmap`, or a subordinate id range for the caller, the launch fails with exit code `1`, naming what is missing. Its container state lives in a fresh directory under `$XDG_STATE_HOME/agent-harbor/sandbox-containers/`, which is removed when the sandbox exits. With `--via-daemon` it is forwarded as the job's `sandbox.dockerApi`, and the state lives in the job's directory instead. The hidden `--container-state-dir <DIR>` flag, through which the daemon names that directory, is written only by the daemon and refused with `--via-daemon`, like the `--notification-drain-*` flags.
 - `--allow-kvm <BOOL>`:
-  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). `[status:approved]`, offered once the host-`/dev` exposure is fixed ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`. With `no`, `/dev/kvm` is hidden, and opening it in the sandbox fails. Today `no` hides nothing ([Local-Sandboxing-on-Linux § 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed)). Neither value exposes `vhost` or `vsock` devices. For `--via-daemon` jobs, an omitted value means `no`.
+  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). `[status:approved]`, offered once the host-`/dev` exposure is fixed ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)). Defaults to the profile's `allow-kvm`; for the built-in `local` with `sandbox.allow-kvm` unset that is `yes` when the host has `/dev/kvm` and `no` when it has not, and `no` whenever `vm` resolves to `no` (operator ruling 2026-12-18; the code defaults to `no` until SBP-M14 slice K1). `yes` implies `--allow-vms yes`. With `no`, `/dev/kvm` is hidden, and opening it in the sandbox fails. Today `no` hides nothing ([Local-Sandboxing-on-Linux § 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed)). Neither value exposes `vhost` or `vsock` devices. For `--via-daemon` jobs, an omitted value means `no`.
 - `--allow-nested-sandbox <BOOL>` `[status:proposed]`:
   Let the workload start its own `ah sandbox` (Linux, default `no`; an `ah sandbox` flag, not one of the shared override flags, since no other launching command offers nesting). The sandbox delegates a cgroup subtree below its own limits, in a cgroup namespace of its own, with a writable `cgroup2` at `/sys/fs/cgroup`; an `ah` inside detects it and uses it instead of the user manager, and its limits stay within this sandbox's ([Local-Sandboxing-on-Linux § 31](../Sandboxing/Local-Sandboxing-on-Linux.md#31-nested-sandboxes-statusproposed)). Only the outer sandbox's creator can allow it; there is no configuration key or environment variable. Without it, an `ah sandbox` inside fails, naming this flag. On a host whose cgroup v2 hierarchy is not mounted with `nsdelegate`, with `--allow-containers no` (a nested sandbox starts by creating the user namespace it denies), and on macOS and Windows, `yes` is refused; the refusal under `--allow-containers no` exits `2` (`sandbox_keys_conflict`) before anything starts. With `--via-daemon` it is forwarded as the job's `sandbox.allowNestedSandbox`.
 - `--seccomp <BOOL>`:
@@ -363,6 +364,43 @@ The lifecycle, TTL, cleanup and REST endpoints a job goes through are
 specified in [Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md);
 daemon discovery and on-demand start in
 [Auto-Daemonization](../Auto-Daemonization.md).
+
+### Sandbox setting enforcement report (`ah sandbox capabilities`)
+
+`[status:approved]` _Approved by the operator, Zahary Karadjov, 2026-12-18._ Not implemented yet (SBP-M13).
+
+```text
+ah sandbox capabilities [--json] [--server <NAME|URL> | --remote-server <URL>]
+                        [--api-key <KEY>] [--bearer-token <TOKEN>]
+```
+
+Prints which values of each sandbox setting Agent Harbor enforces for the
+launches this CLI makes, in the `sandboxSettings` shape of the signed
+capability manifest
+([Direct-Sandbox-Launch § Sandbox setting enforcement report](../REST-Service/Direct-Sandbox-Launch.md#sandbox-setting-enforcement-report-statusapproved)).
+It launches nothing.
+
+- It always reports this host as `cli-local` entries (`executor: "local"`),
+  generated by the same code, from the same enforcement table and the same
+  host defaults, that admission uses when this CLI launches an agent here.
+- When a server is named, as `ah task create` resolves one (`--server`,
+  `--remote-server`, `AH_REMOTE_SERVER`, the `remote-server` configuration
+  key), it fetches `GET /api/v1/sandbox/capabilities` from it, verifies the
+  signature over the payload bytes and the expiry, and adds one `remote`
+  entry for each of the server's `rest-task` and `cloud-vm` entries
+  (`server`, `serverLaunchPath`; the server's `local` becomes its
+  `serverId`). A server whose manifest has no `sandboxSettings` adds no
+  entry, and the human output says so. A server that cannot be reached, or
+  whose manifest does not verify or has expired, fails the command with exit
+  `1`, naming the server, and adds nothing.
+- `--json` prints `{ "sandboxSettings": [...] }`, adding `remoteManifest`,
+  the server's signed response verbatim, when a server was consulted, so a
+  consumer can verify it against a key it pins itself. Without `--json` it
+  prints one table per entry: setting, default, and each value's state with
+  its reason.
+
+To run a program named `capabilities` in a sandbox, write
+`ah sandbox -- capabilities`.
 
 ---
 

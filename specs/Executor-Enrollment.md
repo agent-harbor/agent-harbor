@@ -2672,6 +2672,21 @@ host's `vault/this-device.json`; only the id is read, never a key. A launching
 device reads it (`GET /api/v1/executors/{id}/features`) to seal a credential for
 that executor. A host that is not a vault device advertises nothing.
 
+`[status:approved]` **`sandbox.settings` is a non-canonical convention**
+(SBP-M13; _approved by the operator, Zahary Karadjov, 2026-12-18_; not implemented yet). Every enrollment daemon that launches
+agents in a sandbox advertises it (version `1.0.0`, `SystemWide`, `Available`)
+after its probes and the manifest merge, so a manifest cannot rewrite it. Its
+one attribute, `entries`, holds the daemon's own `rest-task` entries of the
+sandbox setting enforcement report, with `executor: "local"`, generated on its
+host from the enforcement table admission reads
+([Direct-Sandbox-Launch § Sandbox setting enforcement report](REST-Service/Direct-Sandbox-Launch.md#sandbox-setting-enforcement-report-statusapproved)).
+A change of the host's state that changes an entry changes the feature-set
+hash. The server relays the entries in its capability manifest under the
+executor's id and places a task that sets a sandbox value only on an executor
+whose entry admits it. An executor that advertises no such feature, or one the
+server cannot parse, has no entries, which reads as "not enforced": it runs
+only tasks at its defaults.
+
 | Group        | Name                   | Attributes                                                                                                                                                                                                          | Notes                                                                                                                                                                                                                                                                                                                                      |
 | ------------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `browser`    | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                                                                                         | Backed by `ah browser`.                                                                                                                                                                                                                                                                                                                    |

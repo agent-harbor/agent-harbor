@@ -2,13 +2,13 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (resolved in the specs 2026-12-18 by the operator's ruling: the default is host-dependent; the code fix is SBP-M14 slice K1, which deletes this file when it lands)
   :recorded: 2026-12-18
   :observed_in: agent-harbor agents @ 079b7c63fc (specs and code)
   :area: specs/REST-Service/API.md (Create Task, =sandbox.allow-kvm=); specs/REST-Service/Direct-Sandbox-Launch.md (Docker and KVM in a job)
   :spec: specs/CLI/sandbox.md (=--allow-kvm=); specs/Sandboxing/Sandbox-Spec.md § Backend admission (the =local= defaults)
   :kind: defect
-  :severity: low (documentation; the sandbox setting enforcement report publishes the resolved default, so a reader of these two specs expects another value than the one reported)
+  :severity: low (on a host with =/dev/kvm= the code resolves =false=, where the specs, and the enforcement report once it exists, give =true=)
   :source: drafting the sandbox setting enforcement report (SBP-M13)
   :END:
 
@@ -26,10 +26,27 @@
 
 * Expected
 
-  One default everywhere. CLI/sandbox.md, Sandbox-Spec and the code agree on
-  =false=; API.md and Direct-Sandbox-Launch should say so too, unless a person
-  decides the host-dependent default instead, in which case the other three
-  change.
+  One default everywhere: the one the operator chose (below).
+
+* Ruling and spec fix
+
+  The operator, Zahary Karadjov, ruled on 2026-12-18: =allow-kvm= defaults to =true= when the host has =/dev/kvm=
+  and to =false= otherwise, as API.md and Direct-Sandbox-Launch already said.
+  The specs now agree:
+
+  - CLI/sandbox.md, =--allow-kvm=: the built-in =local= default is =yes= when
+    the host has =/dev/kvm=, =no= when it has not, and =no= whenever =vm=
+    resolves to =no=.
+  - Sandbox-Spec § Backend admission: the =local= defaults list =kvm= on when
+    the host has =/dev/kvm= and off when it has not.
+  - API.md, =allow-kvm=: =false= is the default where the host has no
+    =/dev/kvm=.
+  - Configuration.md, the =[sandbox]= key comments: the same default.
+
+  What remains is the code: =SandboxConfig::effective_allow_kvm= still
+  returns =false= when the key is unset. SBP-M14 slice K1 changes it, with
+  the test =allow_kvm_defaults_to_the_hosts_kvm=; the commit that lands it
+  deletes this file.
 
 * Related
 

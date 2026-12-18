@@ -459,44 +459,115 @@ Signing rules:
   A consumer MUST NOT advertise a label for a substrate that is not
   `available`.
 
-### Sandbox setting enforcement report `[status:proposed]`
+### Sandbox setting enforcement report `[status:approved]`
 
-> Proposed 2026-12-18, as the item after SEC-892 (every sandbox setting a
-> launch path cannot enforce is refused at create time, by name). Not
-> approved.
+> Approved by the operator, Zahary Karadjov, 2026-12-18, with the report covering every executor and every launch
+> path, not only this server's own host. Proposed 2026-12-18, as the item
+> after SEC-892, which the same ruling approved: every sandbox setting a
+> launch path cannot enforce is refused at create time, by name, by the CLI
+> and by the REST API
+> ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
+> Not implemented (SBP-M13).
 
 A service that launches Agent Harbor sessions for someone else lets that
 person choose the sandbox settings. It needs to know which values Agent Harbor
-actually enforces, so it can refuse the others before it asks. The manifest
-therefore gains `sandboxSettings`: for each launch path this server runs, every
-sandbox setting the path decides, the default this host resolves for it, and
-the state of each value.
+actually enforces wherever the session will run, so it can refuse the others
+before it asks. The manifest therefore gains `sandboxSettings`: for each launch
+path and each executor the path runs on, every sandbox setting the path
+decides, the default that executor resolves for it, and the state of each
+value. The CLI prints the same member for its own host and for the server it
+submits tasks to
+([CLI/sandbox.md § `ah sandbox capabilities`](../CLI/sandbox.md#sandbox-setting-enforcement-report-ah-sandbox-capabilities)).
 
 **Version.** This is an additive member of `ah.sandbox.capabilities/v1`, as
 `startingPoints` and the `local-sandbox` `features` were. No v1 member changes
 meaning, the signature still covers the exact payload bytes, and no label is
 derived from the new member. Absence is safe: a consumer treats a manifest
-without `sandboxSettings`, a launch path or setting it does not list, a value
-no entry matches, and a state it does not know as **not enforced**, so an
-older server degrades to "defaults only" rather than over-claiming. A
-consumer MUST NOT infer the member's presence from `schema`. A v2 is needed
-only if a v1 member changes meaning.
+without `sandboxSettings`, a launch path, executor or setting it does not
+list, a value no entry matches, and a state or field value it does not know
+as **not enforced**, so an older server or executor degrades to "defaults
+only" rather than over-claiming. A consumer MUST NOT infer the member's
+presence from `schema`. A v2 is needed only if a v1 member changes meaning.
 
-**Shape.** `sandboxSettings` is an array with one entry per launch path:
+**Launch paths and executors.** Each entry describes one launch path on one
+executor:
 
-- `launchPath`: `rest-task` (`POST /api/v1/tasks` and `POST /api/v1/sessions`
-  for an agent launched on this server's host, which runs `ah agent start`).
-  Other paths (`sandbox-job`) may be added later as further entries.
-- `os` and `backend`: the host OS and the sandbox kind the path launches
-  (`local`).
+| `launchPath` | What launches                                                                                                                                                                                                         | `executor`                                                           | Reported by |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ----------- |
+| `cli-local`  | The CLI on its own host: `ah agent start`, the direct launchers, and `ah task create` when it resolves to local execution.                                                                                            | `local`                                                              | the CLI     |
+| `rest-task`  | A task or session created over REST (`POST /api/v1/tasks`, `POST /api/v1/sessions`), which an executor runs through its `ah agent start`.                                                                             | `local` for the server's own host, else its id                       | the server  |
+| `cloud-vm`   | A REST task for which the server provisions a cloud VM through a cloud adapter ([Cloud-VM-Adapters](../Cloud-VM-Adapters.md)); the `ah` in the VM enrolls as an executor and launches the agent.                      | the enrolled instance's executor id                                  | the server  |
+| `remote`     | A task the CLI submits to a server (`ah task create` with a named server or `--execution server`, `ah agent start --server`): one entry for each `rest-task` and `cloud-vm` entry of that server's verified manifest. | the server entry's, with `local` replaced by the server's `serverId` | the CLI     |
+
+`local` always means the host that generated the report, so a `remote` entry
+never carries it. A server reports
+`rest-task` and `cloud-vm` entries; the CLI reports `cli-local` and `remote`
+entries. `ah sandbox` and sandbox jobs are not launch paths of this report
+yet; a consumer treats them as not listed.
+
+**Where an executor's entries come from.** The rules a test can check:
+
+1. **Generated, never guessed.** `local` entries are generated on the host
+   they describe, from the enforcement table admission reads and the defaults
+   admission resolves there (One source, below). An entry for any other
+   executor is taken from that executor's own report. The server never
+   derives one from the executor's OS, version, features or any table the
+   server holds.
+2. **How an executor reports.** An enrolled executor generates its own
+   `rest-task` entries (with `executor: "local"`) and advertises them on the
+   enrollment channel as the non-canonical feature `sandbox.settings`
+   (version `1.0.0`, `SystemWide`), whose one attribute `entries` holds them
+   ([Executor-Enrollment § 6.8](../Executor-Enrollment.md#68-capability-advertisement)).
+   The enrollment daemon adds it after its probes and the manifest merge, so
+   an executor-side manifest cannot rewrite it, and a change of the host's
+   state changes the feature-set hash, so the server fetches it again
+   (`FeaturesReannounce`).
+3. **Relayed verbatim.** The server copies each advertised entry unchanged
+   but for two fields: `executor` becomes the executor's id, and `launchPath`
+   becomes `cloud-vm` for an instance the server provisioned through a cloud
+   adapter.
+4. **Absent means not enforced.** An executor has no entries when it
+   advertises no `sandbox.settings` feature (an executor older than this
+   report), when the feature is not `Available` or its entries do not parse,
+   when it is not connected (presence other than available or busy), and when
+   it is a managed agent sandbox
+   ([Managed-Agent-Sandbox-Executor](../Managed-Agent-Sandbox-Executor.md)),
+   where Agent Harbor launches no sandbox. A cloud target with no enrolled
+   instance has none either: a task that would provision a new instance has
+   no entry to promise anything, so a task that sets a value (below) is never
+   placed by provisioning one. The server omits such entries. It never writes
+   a substitute entry for them.
+5. **The caller's executors.** The server lists the executors that
+   `GET /api/v1/executors` lists to the same caller, and no other.
+
+**Placement follows the report.** A REST task that sets a sandbox value other
+than an executor's default is placed only on an executor whose entry admits
+that value (state `enforced` or `unmeasured`). A task pinned to one executor
+(the `agentHarbor.executorId` placement label,
+[CLI/executor.md § Using an executor as a target](../CLI/executor.md#using-an-executor-as-a-target))
+that does not admit the value, and a task no listed executor admits, is refused
+at create time with `400`, naming the key. A default is never refused. An
+executor without entries therefore still runs tasks at its defaults, and no
+task that sets a value.
+
+**Shape.** `sandboxSettings` is an array of entries:
+
+- `launchPath`: `cli-local`, `rest-task`, `cloud-vm` or `remote` (above).
+- `executor`: `local`, the executor's id, or (on a `remote` entry for the
+  server's own host) the server's `serverId`.
+- `server` and `serverLaunchPath`: only on a `remote` entry, the `serverId`
+  of the manifest it was copied from and the `launchPath` that manifest gave
+  it.
+- `os` and `backend`: the executor's OS and the sandbox kind the path
+  launches (`local`).
 - `settings`: one entry per setting of the path's enforcement table:
   - `key`: the key as the REST request's `sandbox` object spells it, with a
-    nested key dotted (`limits.memory-max`). It is the name the `400` refusal
-    of that key uses.
+    nested key dotted (`limits.memory-max`); it is also the configuration key
+    below `[sandbox]`. It is the name the `400` refusal of that key uses.
   - `specField`: the `SandboxSpec` field as its dotted JSON path, the name a
     `sandbox_field_not_enforced` refusal uses (`process.debug`).
-  - `default`: the value this host resolves when the key is omitted, in the
-    request's JSON spelling; `null` when the default is "not set".
+  - `default`: the value the executor resolves when the key is omitted, in
+    the request's JSON spelling; `null` when the default is "not set".
   - `values`: the states, each `{ "match", "value"?, "state", "reason"? }`.
     `match` is `exact` (with `value`), `default` (the value equal to
     `default`) or `other` (every value that neither an `exact` entry nor
@@ -511,42 +582,70 @@ only if a v1 member changes meaning.
 | `enforced`            | yes      | An end-to-end test observes the value's effect from inside the sandbox against an unconfined control, on the launcher this path runs, and a test shows the value reaches that launcher (a default needs none). |
 | `unmeasured`          | yes      | Admitted and expected to hold, but no such test observes it.                                                                                                                                                   |
 | `admitted-unenforced` | yes      | Admitted, and has no effect on this path. Only a default can be in this state: admission never refuses a default, and every other value it cannot enforce is refused.                                          |
-| `refused`             | no       | The create request is refused with `400`, naming the key (the CLI exits `2` with `sandbox_field_not_enforced`).                                                                                                |
+| `refused`             | no       | The launch is refused before anything starts: a REST create request with `400` naming the key, the CLI with exit `2` and `sandbox_field_not_enforced` naming the field.                                        |
 
-A consumer that admits an operator-chosen value only when Agent Harbor enforces
-it admits a value whose state is `enforced`, after verifying the signature and
-the expiry as above.
+A state that depends on the host is reported as admission decides it on that
+host when the report is generated, and its `reason` names the missing
+facility. Examples: `debug = false` is `enforced` only where the kernel
+provides BPF LSM and `refused` elsewhere (SBP-M14 slice P1); `allow-kvm`
+defaults to `true` on a host with `/dev/kvm` and to `false` without it, where
+`true` is `refused`.
+
+A consumer that admits an operator-chosen value only when Agent Harbor
+enforces it, after verifying the signature and the expiry as above, admits
+the value for a REST task only when the entry of every executor the task may
+be placed on reports it `enforced`: the pinned executor's entry, or else every
+`rest-task` and `cloud-vm` entry. Where the task may land on an executor with
+no entry, a new cloud instance among them, it admits only defaults.
 
 **One source.** The report is generated from the enforcement table that
 admission reads ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)),
-evaluated against the same defaults admission resolves on this host (the
+evaluated against the same defaults admission resolves on the host (the
 `local` built-in profile with nothing set; `tmpfs-size` from the resolved
-`limits.memory-max`). It is never a hand-kept list. A value whose state
-depends on the host is reported as admission decides it on this host. Three
-tests hold this:
+`limits.memory-max`; `allow-kvm` from the presence of `/dev/kvm`). It is never
+a hand-kept list. The CLI, the server and every executor run the same
+generator. These tests hold it:
 
-- Agreement: for every entry of every setting, a create request carrying that
-  value (for `other`, a non-default value the table names as its sample) is
-  refused with `400` naming the key exactly when the state is `refused`, and
-  every key admission can name in a refusal is in the report.
-- Coverage: every key of the REST `sandbox` object's schema appears in the
-  `rest-task` entry, so a key added without a table row fails.
-- Signing: the member is inside the signed payload and survives verification.
+- Agreement: for every value entry of every setting (for `other`, a
+  non-default value the table names as its sample), the launch is refused
+  exactly when the state is `refused`: on `cli-local`, `ah agent start` exits
+  `2` naming the field; on `rest-task` with executor `local`, the create
+  request answers `400` naming the key; for an enrolled executor, a task
+  pinned to it is refused at create time. Every key admission can name in a
+  refusal is in the report.
+- Coverage: every key of the REST `sandbox` object's schema appears in every
+  `rest-task` and `cli-local` entry, so a key added without a table row
+  fails.
+- Relay: the server's entries for an enrolled executor equal that executor's
+  advertised entries but for `executor` (and `launchPath` for a cloud
+  instance); an executor without the feature, a disconnected executor and a
+  managed agent sandbox have none, and nothing else is listed for them.
+- Placement: a task that sets a value is not placed on an executor whose
+  entry is absent or refuses it, and is refused with `400` naming the key
+  when no executor it may be placed on admits it.
+- CLI: `ah sandbox capabilities --json` prints the `cli-local` entries the
+  generator gives on its host; with a server named, its `remote` entries
+  equal that server's verified entries, and a manifest whose signature does
+  not verify or which has expired yields no `remote` entry.
+- Signing: the member, relayed entries included, is inside the signed
+  payload and survives verification.
 
-**Scope.** The report describes launches on this server's own host. A task
-placed on another executor is decided by that executor. The endpoint answers
-on every server that launches REST tasks on its host, not only where sandbox
-jobs are enabled; without sandbox jobs every substrate entry is
-`available: false` with its reason, and the rest of the manifest is unchanged.
+**Scope.** The endpoint answers on every server that launches REST tasks, not
+only where sandbox jobs are enabled; without sandbox jobs every substrate
+entry is `available: false` with its reason, and the rest of the manifest is
+unchanged.
 
-Example (a Linux host whose resolved `memory-max` is `8G`; the states are
-illustrative of the `rest-task` path once SEC-892 has landed, and the live
-report is authoritative):
+Example of a server's report (its own Linux host has `/dev/kvm` and a
+resolved `memory-max` of `8G`; it places tasks on one enrolled executor and
+on one cloud instance; the states are illustrative of the paths once SEC-892
+has landed, and the live report is authoritative; the second and third
+entries are cut to one setting):
 
 ```json
 "sandboxSettings": [
   {
     "launchPath": "rest-task",
+    "executor": "local",
     "os": "linux",
     "backend": "local",
     "settings": [
@@ -580,10 +679,10 @@ report is authoritative):
       {
         "key": "allow-kvm",
         "specField": "nesting.kvm",
-        "default": false,
+        "default": true,
         "values": [
-          { "match": "exact", "value": false, "state": "admitted-unenforced", "reason": "not enforced on this path yet" },
-          { "match": "exact", "value": true, "state": "unmeasured", "reason": "no end-to-end test observes it on this path" }
+          { "match": "exact", "value": true, "state": "unmeasured", "reason": "no end-to-end test observes it on this path" },
+          { "match": "exact", "value": false, "state": "refused", "reason": "not enforced on this path yet" }
         ]
       },
       {
@@ -612,6 +711,85 @@ report is authoritative):
           { "match": "exact", "value": "allow", "state": "unmeasured", "reason": "no end-to-end test observes it on this path" },
           { "match": "exact", "value": "deny-with-allowlist", "state": "refused", "reason": "not enforced on this path yet" },
           { "match": "exact", "value": "deny", "state": "refused", "reason": "not enforced on this path yet" }
+        ]
+      }
+    ]
+  },
+  {
+    "launchPath": "rest-task",
+    "executor": "exec-linux-01",
+    "os": "linux",
+    "backend": "local",
+    "settings": [
+      {
+        "key": "allow-kvm",
+        "specField": "nesting.kvm",
+        "default": false,
+        "values": [
+          { "match": "exact", "value": false, "state": "unmeasured", "reason": "no end-to-end test observes it on this path" },
+          { "match": "exact", "value": true, "state": "refused", "reason": "this host has no /dev/kvm" }
+        ]
+      }
+    ]
+  },
+  {
+    "launchPath": "cloud-vm",
+    "executor": "exec-cloud-7f3a",
+    "os": "linux",
+    "backend": "local",
+    "settings": [
+      {
+        "key": "debug",
+        "specField": "process.debug",
+        "default": true,
+        "values": [
+          { "match": "exact", "value": true, "state": "enforced" },
+          { "match": "exact", "value": false, "state": "refused", "reason": "not enforced on this host: the kernel does not provide BPF LSM" }
+        ]
+      }
+    ]
+  }
+]
+```
+
+The CLI's report (`ah sandbox capabilities --json`) on a workstation that
+submits tasks to that server has the same member, cut here to one setting per
+entry:
+
+```json
+"sandboxSettings": [
+  {
+    "launchPath": "cli-local",
+    "executor": "local",
+    "os": "linux",
+    "backend": "local",
+    "settings": [
+      {
+        "key": "containers",
+        "specField": "nesting.containers",
+        "default": true,
+        "values": [
+          { "match": "exact", "value": true, "state": "enforced" },
+          { "match": "exact", "value": false, "state": "enforced" }
+        ]
+      }
+    ]
+  },
+  {
+    "launchPath": "remote",
+    "executor": "exec-linux-01",
+    "server": "ahsrv-…",
+    "serverLaunchPath": "rest-task",
+    "os": "linux",
+    "backend": "local",
+    "settings": [
+      {
+        "key": "allow-kvm",
+        "specField": "nesting.kvm",
+        "default": false,
+        "values": [
+          { "match": "exact", "value": false, "state": "unmeasured", "reason": "no end-to-end test observes it on this path" },
+          { "match": "exact", "value": true, "state": "refused", "reason": "this host has no /dev/kvm" }
         ]
       }
     ]
@@ -1167,17 +1345,17 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 
 ## Implementation status
 
-| part                                                           | status                                                                                                |
-| -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| endpoints, ledger, TTL sweeper, idempotency, name conflict     | AH2 — implemented                                                                                     |
-| `local-sandbox` substrate (Linux)                              | AH2 — implemented                                                                                     |
-| `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                                                                          |
-| signed capability manifest + labels                            | AH2 — implemented                                                                                     |
-| `ah sandbox --via-daemon/--detach`                             | AH2 — implemented                                                                                     |
-| `vm` substrate                                                 | AH1 — returns `501` until then                                                                        |
-| `cloud-vm` substrate, cloud reconcile source, expiry reaper    | AH6 — implemented (adapters with a user-data launch: `aws-ec2`)                                       |
-| ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir)                                                   |
-| RESUME branch of R4                                            | not planned for v1                                                                                    |
-| `startingPoint` on launch (per-job branch of a starting point) | AH5 — implemented for `local-sandbox`; `vm`/`cloud-vm` reject it (image-backed layers not mapped yet) |
-| `dockerApi`, `allowKvm` hiding, manifest `features` (Linux)    | approved — [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved); not implemented        |
-| manifest `sandboxSettings` (enforcement report)                | proposed — [Sandbox setting enforcement report](#sandbox-setting-enforcement-report-statusproposed)   |
+| part                                                            | status                                                                                                                         |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| endpoints, ledger, TTL sweeper, idempotency, name conflict      | AH2 — implemented                                                                                                              |
+| `local-sandbox` substrate (Linux)                               | AH2 — implemented                                                                                                              |
+| `local-sandbox` substrate (macOS, Windows)                      | launcher runs; not yet gated                                                                                                   |
+| signed capability manifest + labels                             | AH2 — implemented                                                                                                              |
+| `ah sandbox --via-daemon/--detach`                              | AH2 — implemented                                                                                                              |
+| `vm` substrate                                                  | AH1 — returns `501` until then                                                                                                 |
+| `cloud-vm` substrate, cloud reconcile source, expiry reaper     | AH6 — implemented (adapters with a user-data launch: `aws-ec2`)                                                                |
+| ledger in the daemon DB + `ah gc` integration                   | AH6 (v1 ledger: JSON files in the daemon state dir)                                                                            |
+| RESUME branch of R4                                             | not planned for v1                                                                                                             |
+| `startingPoint` on launch (per-job branch of a starting point)  | AH5 — implemented for `local-sandbox`; `vm`/`cloud-vm` reject it (image-backed layers not mapped yet)                          |
+| `dockerApi`, `allowKvm` hiding, manifest `features` (Linux)     | approved — [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved); not implemented                                 |
+| manifest `sandboxSettings` (enforcement report, every executor) | approved — [Sandbox setting enforcement report](#sandbox-setting-enforcement-report-statusapproved); not implemented (SBP-M13) |

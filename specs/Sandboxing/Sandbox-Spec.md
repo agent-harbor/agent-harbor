@@ -213,7 +213,8 @@ default for a field is the value the built-in profile of its kind
 (`local`, `devcontainer`, `vm`) resolves to on the launching host with
 nothing set. For `local` that is `host_view = full`, no allowlist, no
 broker, no `io_max`, no confinement, `containers`, `vms` and `debug` on,
-`kvm` off, executable mappings allowed with no allowlist, the escape hatch
+`kvm` on when the host has `/dev/kvm` and off when it has not, executable
+mappings allowed with no allowlist, the escape hatch
 allowed, and the `tmpfs_size` that the spec's own `memory_max` gives
 ([host-relative resource defaults](../Configuration.md#host-relative-resource-defaults)),
 so a spec that sets only a memory limit has not set `tmpfs_size`.
@@ -259,18 +260,27 @@ grants nothing and `denied` holds. The REST `local-sandbox` substrate runs
 every job with `--no-escape`
 ([Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md)).
 
-`[status:proposed]` **The table is published.** What admission decides for
+`[status:approved]` **Refused at create time, on every path (SEC-892).**
+Every launch path refuses each setting, key or profile it cannot enforce
+when the launch is created, naming it, and never ignores it: the CLI before
+anything is launched, with exit `2` and `sandbox_field_not_enforced`; the
+REST API at the create request (`POST /api/v1/tasks`,
+`POST /api/v1/sessions`), with `400` naming the key. The REST task path,
+launching through `ah agent start`, is a launch path of its own: a value is
+enforced there only when `ah agent start` enforces it and a test shows the
+value reaches it. _Approved by the operator, Zahary Karadjov, 2026-12-18._ Not implemented yet.
+
+`[status:approved]` **The table is published.** What admission decides for
 each launch path is held in one enforcement table (SEC-892), and the signed
-capability manifest publishes it per launch path
-([Direct-Sandbox-Launch § Sandbox setting enforcement report](../REST-Service/Direct-Sandbox-Launch.md#sandbox-setting-enforcement-report-statusproposed)).
-The report is generated from that table; a test fails when the report and
-admission disagree. Its four states map onto this section: a ✓ value is
-`enforced`; an admitted value no end-to-end test observes (`escape`) is
-`unmeasured`; a default the path does not enforce is `admitted-unenforced`;
-a refused value is `refused`. The REST task path (`POST /api/v1/tasks`,
-launching through `ah agent start`) is a launch path of its own in that
-table: a value is enforced there only when `ah agent start` enforces it and
-a test shows the value reaches it.
+capability manifest publishes it for every launch path and every executor
+([Direct-Sandbox-Launch § Sandbox setting enforcement report](../REST-Service/Direct-Sandbox-Launch.md#sandbox-setting-enforcement-report-statusapproved)).
+The report is generated from that table on the host it describes; a test
+fails when the report and admission disagree. Its four states map onto this
+section: a ✓ value is `enforced`; an admitted value no end-to-end test
+observes (`escape`) is `unmeasured`; a default the path does not enforce is
+`admitted-unenforced`; a refused value is `refused`. _Approved by the
+operator, Zahary Karadjov, 2026-12-18._ Not
+implemented yet (SBP-M13).
 
 The Linux `local` column is realized by sandbox-core
 ([Local-Sandboxing-on-Linux](Local-Sandboxing-on-Linux.md)):
