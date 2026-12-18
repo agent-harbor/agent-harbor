@@ -450,30 +450,47 @@ so no adapter invents its own:
      terminal (SS-2) or the session is removed, so no key outlives its
      session. A REST status of `Failed` or `Cancelled` does not delete it: a
      session that looks failed may still hold an open obligation (SS-3), and
-     its recovery needs the key.
+     its recovery needs the key. _Operator decisions 2026-12-18:_ as long as
+     no relaunch of milestone M5 exists, a REST status of `Completed` deletes
+     the entry at once; once one exists, `Completed` keeps the entry as `Failed` and `Cancelled` do, until the
+     obligation's terminal commit or the session's removal. A session with no
+     managed obligation row (one that never launched, or a `legacy_unmanaged`
+     or `legacy_terminal` record) has its entry deleted at `Completed`,
+     `Failed` or `Cancelled`.
    - **A key from the environment.** A provider key the user has already
-     exported in the launching environment, one of the variables listed in
+     exported in the launching environment, one of the variables of
      [Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)
-     item 2 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the others named
-     there), is carried to the daemon by a supervised launch and held in the
-     vault under this rule like an explicit key. This settles, for provider
-     keys, the §3.2 amendment of 2026-12-03 ("a setting the launch resolves
-     from its environment ... is not dropped silently"). Whether that list's
-     subscription tokens (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`)
-     and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) count as provider keys
-     here is open (milestone M4, Outstanding Tasks).
+     item 2 listed below, is carried to the daemon by a supervised launch and
+     held in the vault under this rule like an explicit key. This settles, for
+     provider keys, the §3.2 amendment of 2026-12-03 ("a setting the launch
+     resolves from its environment ... is not dropped silently"). _Operator
+     decision 2026-12-18:_ the provider keys are the API keys
+     `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
+     `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AMP_API_KEY` and
+     `COPILOT_PROVIDER_API_KEY`, and the subscription tokens
+     `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`. `GH_TOKEN` and
+     `GITHUB_TOKEN` are not provider keys here; they stay with the
+     forge-credential path.
    - **The permit.** Retaining a one-off key for recovery needs its own
      permit, separate from the checks that govern the launch: the
      configuration key `supervision.retain-one-off-keys`
      ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)),
-     on by default, which an administrator can pin off. When the permit is
-     off, the launch proceeds without retention and warns that the session
-     cannot recover unattended; its recovery then reports the
-     missing-credential cause below.
+     on by default, which an administrator can pin off. It is `org-scoped`
+     ([Configuration.md § Organization-scoped values](Configuration.md#organization-scoped-values)):
+     a launch uses its organization's value (operator decision 2026-12-18).
+     When the permit is off, the launch proceeds without holding the key and
+     warns that the session cannot recover unattended, with the code
+     `one-off-key-retention-disabled` through the channel of the no-vault
+     warning below (operator decision 2026-12-18); its recovery then reports
+     the missing-credential cause below.
    - **No vault.** On a device with no vault the launch proceeds without
      retention, as with the permit off, and warns that the session cannot
      recover unattended: on stderr for the CLI, in the task-creation response
      for REST ([REST-Service/API.md § Create Task / Session: a one-off provider key](REST-Service/API.md#create-task--session-a-one-off-provider-key)).
+     _Operator decision 2026-12-18:_ the warning's code is
+     `one-off-key-not-retained`. The `201 Created` body carries it in a
+     `warnings` array of `{ code, message }`; `SupervisedLaunchReply` carries
+     the same warnings to the CLI, which prints each on stderr.
 
    A launch with a one-off key is refused, before anything starts, when the
    vault is locked; the error asks the owner to unlock it. _Manager decision
@@ -673,7 +690,8 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   JSON `SupervisedLaunchRequest` whose `task` is the body
   `POST /api/v1/tasks` takes, run on this host. The reply's result is a
   `SupervisedLaunchReply` (task id, session id, execution epoch, the parent
-  session for a sub-session, and the handle: the session id, the `ah`
+  session for a sub-session, the task creation's `warnings` (§3.1 rule 3),
+  and the handle: the session id, the `ah`
   arguments `session attach --launched <id>` and the REST path of its event
   stream) or a `SupervisedLaunchRefusal` with a code: `invalid-request`,
   `unauthorized`, `payload-mismatch`, `refused` and `unconfigured` started

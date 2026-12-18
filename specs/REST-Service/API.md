@@ -2477,9 +2477,37 @@ session, obligation, workspace or process:
 _Operator decision 2026-12-10._ On a device with no vault, or with
 `supervision.retain-one-off-keys` off, the task is created without retaining
 the key, and the `201 Created` response carries a warning that the session
-cannot recover unattended. The warning's shape (proposed: a `warnings` array
-of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
-operator's review.
+cannot recover unattended.
+
+_Operator decisions 2026-12-18._ The warning is an entry of the response's
+`warnings` array:
+
+- `warnings`: array of `{ "code", "message" }`. `code` is
+  `one-off-key-not-retained` on a device with no vault, and
+  `one-off-key-retention-disabled` when `supervision.retain-one-off-keys` is
+  off; `message` is a sentence for the user.
+
+```json
+{
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+  "status": "queued",
+  "warnings": [
+    {
+      "code": "one-off-key-not-retained",
+      "message": "This device has no vault, so the session's one-off key is not held for recovery. The session cannot recover unattended."
+    }
+  ],
+  "links": {
+    "self": "/api/v1/sessions/01HVZ6K9T1...",
+    "events": "/api/v1/sessions/01HVZ6K9T1.../events",
+    "logs": "/api/v1/sessions/01HVZ6K9T1.../logs"
+  }
+}
+```
+
+A supervised launch's `SupervisedLaunchReply` carries the same warnings to
+the CLI, which prints each on stderr.
 
 #### Create Task / Session: the Manager's baseline conversation
 
