@@ -410,7 +410,7 @@
 
 ** UIK-M4: Migrate the cloud-fit monitor and the promotion monitor to the Extension Page Kit
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: UIK-M3
    :complexity: medium
    :END:
@@ -445,6 +445,7 @@
     - spec: specs/Design-System/UI-Kit.md
       sections: status line; Guards (First-party pages use the kit)
       summary: Implemented markers: the monitors are on the kit, and the guard's test and scope.
+      commits: 278aa41686
       approval: editorial
 
 *** Implementation Details
