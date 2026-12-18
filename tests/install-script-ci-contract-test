@@ -122,6 +122,32 @@ elif [ -s "$args_file" ]; then
 else
   pass
 fi
+# The Arch and Alpine test repositories are signed too (§ "Signed Arch and
+# Alpine repositories"): no SKIP_GPG_CHECK, and no run without --keys-dir.
+for distro in archlinux:latest alpine:latest alpine:3.19; do
+  : >"$args_file"
+  (
+    cd "$root" &&
+      PATH="${bin}:${PATH}" FAKE_DOCKER_ARGS="$args_file" FAKE_DOCKER_SCRIPT="$mounted" \
+        ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:1 --keys-dir "${root}/packaging/keys" \
+        --skip-webui "$distro"
+  ) >>"$log" 2>&1
+  container_cmd="$(cat "$args_file" 2>/dev/null)"
+  expect_contains "e2e ${distro} ran" "$container_cmd" "_REPO_URL="
+  expect_lacks "e2e ${distro} is signed" "$container_cmd" "SKIP_GPG_CHECK"
+  : >"$args_file"
+  if (
+    cd "$root" &&
+      PATH="${bin}:${PATH}" FAKE_DOCKER_ARGS="$args_file" FAKE_DOCKER_SCRIPT="$mounted" \
+        ./scripts/verify-install-script-e2e.sh --repo-url http://localhost:1 --skip-webui "$distro"
+  ) >>"$log" 2>&1; then
+    fail "[e2e] ${distro} ran without --keys-dir"
+  elif [ -s "$args_file" ]; then
+    fail "[e2e] docker ran for ${distro} without --keys-dir"
+  else
+    pass
+  fi
+done
 
 # --- 3. the test repositories use the production layout ----------------------
 if grep -q -- '--repo-path' "${root}/scripts/build-test-repos.sh"; then

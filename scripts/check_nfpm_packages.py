@@ -5,14 +5,16 @@
 """Check the nFPM packages a release built, before they are published (IS-M9).
 
 The nFPM configs (packaging/nfpm/*.yaml) each build a .deb, an .rpm, an Arch
-package and an .apk, except agent-harbor-archive-keyring, which is a .deb and
-an .rpm only (FORMATS). For the package files in a directory (the release's
+package and an .apk, except the keyring packages, each built in its own
+formats only (FORMATS): agent-harbor-archive-keyring a .deb and an .rpm,
+agent-harbor-keyring an Arch package, agent-harbor-keys an .apk. For the package files in a directory (the release's
 dist/), this refuses:
 
 - a package missing in one of its formats, or present twice;
 - a package file of any other name, such as the retired CLI-only
   agent-harbor-cli (BPP-M2p, specs/Packaging.md PKG-AREQ10), or in a format
-  its config is not built in (an Arch or .apk keyring package);
+  its config is not built in (an Arch agent-harbor-archive-keyring, for
+  example);
 - a path that two packages install (BPP-M2p: agent-harbor depends on
   agent-harbor-fs and agent-harbor-ai-tools instead of carrying their files);
 - an `agent-harbor` package without the Electron app's launcher
@@ -49,14 +51,22 @@ dist/), this refuses:
   the keyring scripts/archive_keyring.py builds from <root>/packaging/keys/
   (binary in the .deb, armoured in the .rpm), or that installs anything else
   (specs/Packaging.md § "The release key and its keyring package": the
-  package carries exactly the trusted keys).
+  package carries exactly the trusted keys);
+- an agent-harbor-keyring package whose files are not exactly
+  /usr/share/pacman/keyrings/agent-harbor.gpg, agent-harbor-trusted and
+  agent-harbor-revoked as `scripts/archive_keyring.py build-pacman` builds
+  them from <root>/packaging/keys/, or an agent-harbor-keys package whose
+  files are not exactly /etc/apk/keys/<keyname>.rsa.pub for each key of
+  <root>/packaging/keys/apk/, byte for byte (§ "Signed Arch and Alpine
+  repositories").
 
 Packages are read the way each package manager reads them: dpkg-deb for the
 .deb, rpm and rpm2cpio for the .rpm, bsdtar for the Arch package and the
 .apk. Usable as a library: tests/lib/nfpm_packages.py reads packages with the
 functions below.
 
-Usage: check_nfpm_packages.py [--root <repo>] [--ah-channel release|dev] [--electron-libraries] [--stripped-ah] <dist>
+Usage: check_nfpm_packages.py [--root <repo>] [--apk-keys-dir <dir>] [--ah-channel release|dev] [--electron-libraries]
+                              [--stripped-ah] <dist>
 """
 
 from __future__ import annotations
@@ -72,17 +82,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apk_keys  # noqa: E402
 import archive_keyring  # noqa: E402
 
 KEYRING = "agent-harbor-archive-keyring"
-NAMES = ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", KEYRING)
+PACMAN_KEYRING = "agent-harbor-keyring"
+APK_KEYS = "agent-harbor-keys"
+KEYRING_PACKAGES = (KEYRING, PACMAN_KEYRING, APK_KEYS)
+NAMES = ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools") + KEYRING_PACKAGES
 PACKAGERS = ("apk", "archlinux", "deb", "rpm")
-# The formats each config is built in: the keyring package is a .deb and an
-# .rpm only, because the Arch and Alpine repositories are not signed with it.
-FORMATS = {name: PACKAGERS for name in NAMES} | {KEYRING: ("deb", "rpm")}
-# The file the keyring package installs in each of its formats.
+# The formats each config is built in: each keyring package only in the
+# formats of the repositories its keys sign.
+FORMATS = {name: PACKAGERS for name in NAMES} | {KEYRING: ("deb", "rpm"), PACMAN_KEYRING: ("archlinux",),
+                                                APK_KEYS: ("apk",)}
+# The file agent-harbor-archive-keyring installs in each of its formats.
 KEYRING_FILES = {"deb": "usr/share/keyrings/agent-harbor-archive-keyring.pgp",
                  "rpm": "etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"}
+# Where agent-harbor-keyring and agent-harbor-keys install their files.
+PACMAN_KEYRING_DIR = "usr/share/pacman/keyrings/"
+APK_KEYS_DIR = "etc/apk/keys/"
 # The nFPM file names: <name>_<version>-<release>_<arch>.deb,
 # <name>-<version>-<release>.<arch>.rpm, <name>-<version>-<release>-<arch>.pkg.tar.zst
 # and <name>_<version>-r<release>_<arch>.apk. A digit after the separator
@@ -594,9 +612,40 @@ def keyring_problems(packages: dict[str, Path], listings: dict[str, dict[str, st
     return problems
 
 
+def pacman_keyring_problems(package: Path, listing: dict[str, str], keys_dir: Path) -> list[str]:
+    """Why the Arch keyring package does not carry exactly the pacman keyring files of `keys_dir`."""
+    try:
+        expected = {PACMAN_KEYRING_DIR + name: content for name, content in archive_keyring.pacman_files(keys_dir).items()}
+    except archive_keyring.KeyringError as error:
+        return [f"{PACMAN_KEYRING}: {error}"]
+    if set(listing) != set(expected):
+        return [f"{package.name}: installs {sorted(listing)}, not {sorted(expected)}"]
+    return [f"{package.name}: {path} is not the file built from {keys_dir}" for path, content in sorted(expected.items())
+            if member("archlinux", package, path) != content]
+
+
+def apk_keys_problems(package: Path, listing: dict[str, str], keys_dir: Path) -> list[str]:
+    """Why the .apk keys package does not carry exactly the key files of `keys_dir`."""
+    try:
+        keys = apk_keys.load_keys(keys_dir)
+    except apk_keys.ApkKeyError as error:
+        return [f"{APK_KEYS}: {error}"]
+    if not keys:
+        return [f"{APK_KEYS}: {keys_dir} holds no key (packaging/keys/apk/README.md)"]
+    expected = {APK_KEYS_DIR + name: content for name, content in keys}
+    if set(listing) != set(expected):
+        return [f"{package.name}: installs {sorted(listing)}, not {sorted(expected)}"]
+    return [f"{package.name}: {path} is not the key file of {keys_dir}" for path, content in sorted(expected.items())
+            if member("apk", package, path) != content]
+
+
 def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
-          electron_libraries: bool = False, stripped_ah: bool = False) -> list[str]:
-    """Every problem with the nFPM packages in `dist`; empty when they pass."""
+          electron_libraries: bool = False, stripped_ah: bool = False, apk_keys_dir: Path | None = None) -> list[str]:
+    """Every problem with the nFPM packages in `dist`; empty when they pass.
+
+    `apk_keys_dir` is the Alpine keys agent-harbor-keys must carry (default
+    <root>/packaging/keys/apk); the tests pass their stand-in key's directory.
+    """
     languages = electron_languages(root)
     found, problems = find_packages(dist)
     owners: dict[tuple[str, str], list[str]] = {}
@@ -608,6 +657,10 @@ def check(dist: Path, root: Path = ROOT, ah_channel: str | None = None,
         problems += [f"{name}: {problem}" for problem in parity_problems(listings, packager_only_paths(config))]
         if name == KEYRING:
             problems += keyring_problems(packages, listings, root / "packaging/keys")
+        elif name == PACMAN_KEYRING:
+            problems += pacman_keyring_problems(packages["archlinux"], listings["archlinux"], root / "packaging/keys")
+        elif name == APK_KEYS:
+            problems += apk_keys_problems(packages["apk"], listings["apk"], apk_keys_dir or root / "packaging/keys/apk")
         for packager, listing in listings.items():
             for path in listing:
                 owners.setdefault((packager, path), []).append(name)
@@ -662,14 +715,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--stripped-ah", action="store_true",
                         help="require the `ah` payload to be a stripped ELF file (the release's packages; the"
                              " tests' stand-ins are scripts)")
+    parser.add_argument("--apk-keys-dir", type=Path,
+                        help="the Alpine keys agent-harbor-keys must carry (default: <root>/packaging/keys/apk)")
     arguments = parser.parse_args(argv)
     problems = check(arguments.dist, arguments.root, arguments.ah_channel, arguments.electron_libraries,
-                     arguments.stripped_ah)
+                     arguments.stripped_ah, arguments.apk_keys_dir)
     for problem in problems:
         print(f"nFPM package check: {problem}", file=sys.stderr)
     if problems:
         return 1
-    print(f"nFPM packages in {arguments.dist}: each in its formats, identical files, the keyring of packaging/keys, no shared path, the Electron app"
+    print(f"nFPM packages in {arguments.dist}: each in its formats, identical files, the keyrings of packaging/keys, no shared path, the Electron app"
           " with its CLI linked to the payload, oq on PATH, upgrade hooks"
           + (f", ah channel {arguments.ah_channel}" if arguments.ah_channel else "")
           + (", the Electron libraries declared" if arguments.electron_libraries else "")

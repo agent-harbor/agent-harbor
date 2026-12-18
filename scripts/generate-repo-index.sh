@@ -188,24 +188,32 @@ YUMHTML
 
 # Generate Alpine APK index.html
 generate_apk_index() {
-  local dir="$1"
+  local dir="$1" key_file key_name="&lt;keyname&gt;.rsa.pub"
   [[ -d "$dir" ]] || return 0
   echo "Generating Alpine APK index.html in ${dir}..."
+  # The key the repository serves (build-alpine-repo.sh writes keys/<keyname>.rsa.pub).
+  for key_file in "${dir}"/keys/*.rsa.pub; do
+    [[ -f "$key_file" ]] && key_name="$(basename "$key_file")"
+  done
   cat >"${dir}/index.html" <<APKHTML
 $(html_head "Agent Harbor Alpine Repository")
   <h1>Agent Harbor Alpine Repository</h1>
   <p><span class="badge">v${VERSION}</span> Alpine Linux package repository</p>
 
   <h2>Quick Install</h2>
-  <pre><code>wget -O /etc/apk/keys/agent-harbor.rsa.pub https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+  <p>The install script checks the key against the SHA-256 it pins:</p>
+  <pre><code>curl -fsSL https://install.agent-harbor.com | sh</code></pre>
+  <p>By hand, after checking the key:</p>
+  <pre><code>wget -P /etc/apk/keys/ https://apk.agent-harbor.com/keys/${key_name}
 echo "https://apk.agent-harbor.com/v3.19/main" >> /etc/apk/repositories
 apk update
-apk add agent-harbor</code></pre>
+apk add agent-harbor-keys agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
   <p><code>agent-harbor</code> &mdash; Agent Harbor's CLI core (the desktop app needs glibc and is not supported on Alpine)</p>
   <p><code>agent-harbor-fs</code> &mdash; AgentHarborFS, installed with agent-harbor</p>
   <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
+  <p><code>agent-harbor-keys</code> &mdash; the key the repository is signed with, installed with agent-harbor</p>
 
   <h2>Supported Versions</h2>
   <p>Alpine Linux 3.19+</p>
@@ -228,32 +236,36 @@ $(html_head "Agent Harbor Arch Linux Repository")
   <p><span class="badge">v${VERSION}</span> Arch Linux / Manjaro package repository</p>
 
   <h2>Quick Install</h2>
-  <pre><code># Import the GPG key
-curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | sudo pacman-key --add -
-KEY_ID=\$(curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | gpg --show-keys 2>/dev/null | grep -E "^      [A-F0-9]" | head -1 | tr -d " " | tail -c 17)
-sudo pacman-key --lsign-key "\$KEY_ID"
+  <p>The install script checks the keys against the fingerprints it pins:</p>
+  <pre><code>curl -fsSL https://install.agent-harbor.com | sh</code></pre>
+  <p>By hand, after checking each key's fingerprint:</p>
+  <pre><code>curl -fsSL https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc -o agent-harbor-keys.asc
+gpg --show-keys agent-harbor-keys.asc
+sudo pacman-key --init
+sudo pacman-key --add agent-harbor-keys.asc
+sudo pacman-key --lsign-key &lt;FINGERPRINT&gt;
 
 # Add repository to /etc/pacman.conf
 cat &lt;&lt; 'EOF' | sudo tee -a /etc/pacman.conf
 
 [agent-harbor]
-SigLevel = Required DatabaseOptional
+SigLevel = Required DatabaseRequired
 Server = https://arch.agent-harbor.com/\$arch
 EOF
 
-sudo pacman -Sy
-sudo pacman -S agent-harbor</code></pre>
+sudo pacman -Syu agent-harbor-keyring agent-harbor</code></pre>
 
   <h2>Available Packages</h2>
   <p><code>agent-harbor</code> &mdash; Agent Harbor: the CLI and the desktop app (install this)</p>
   <p><code>agent-harbor-fs</code> &mdash; AgentHarborFS, installed with agent-harbor</p>
   <p><code>agent-harbor-ai-tools</code> &mdash; the bundled AI coding agents, installed with agent-harbor</p>
+  <p><code>agent-harbor-keyring</code> &mdash; the keys the repository is signed with, installed with agent-harbor</p>
 
   <h2>Supported Distributions</h2>
   <p>Arch Linux, Manjaro, EndeavourOS, and other Arch-based distributions.</p>
 
-  <h2>GPG Key</h2>
-  <p>Repository packages are signed. The public key is available at <a href="/gpg-key.asc">/gpg-key.asc</a>.</p>
+  <h2>Signing Keys</h2>
+  <p>The database and every package are signed. The keys are at <a href="/agent-harbor-archive-keyring.asc">/agent-harbor-archive-keyring.asc</a>.</p>
 
   <h2>Documentation</h2>
   <p>See the <a href="https://docs.agent-harbor.com/getting-started/installation">installation guide</a> for detailed instructions.</p>

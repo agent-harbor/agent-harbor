@@ -43,6 +43,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 from nfpm_packages import PACKAGERS, ROOT, VERSION, build, config_text, require_tools, stage  # noqa: E402
 
+# The keyring packages and the formats each is built in.
+KEYRING_FORMATS = {"agent-harbor-archive-keyring": ("deb", "rpm"), "agent-harbor-keyring": ("archlinux",),
+                   "agent-harbor-keys": ("apk",)}
+KEYRINGS = tuple(KEYRING_FORMATS)
+
 
 SCRIPT = ROOT / "scripts/check-repo-package-names.py"
 
@@ -80,11 +85,12 @@ class RepoPackageNamesTest(unittest.TestCase):
         cls.nfpm = cls.work / "nfpm"
         cls.nfpm.mkdir()
         cls.built: dict[tuple[str, str], Path] = {}
-        # The keyring package is a .deb and an .rpm only (specs/Packaging.md
-        # § "The release key and its keyring package").
-        for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor-archive-keyring"):
+        # Each keyring package is built in its own formats only
+        # (specs/Packaging.md § "The release key and its keyring package", §
+        # "Signed Arch and Alpine repositories").
+        for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools") + KEYRINGS:
             text = config_text(name, variables)
-            for packager in PACKAGERS if name != "agent-harbor-archive-keyring" else ("deb", "rpm"):
+            for packager in KEYRING_FORMATS.get(name, PACKAGERS):
                 package = build(text, packager, cls.work / "out" / f"{name}-{packager}")
                 cls.built[(name, packager)] = shutil.copy2(package, cls.nfpm / package.name)
         # electron-builder's .deb and .rpm, header name agent-harbor, version
@@ -124,13 +130,18 @@ class RepoPackageNamesTest(unittest.TestCase):
 
     def test_declared_names_are_the_nfpm_configs(self) -> None:
         self.assertEqual(self.guard.declared_names(ROOT / "packaging/nfpm"),
-                         {"agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", "agent-harbor-archive-keyring"})
+                         {"agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools", *KEYRINGS})
 
     def test_the_nfpm_set_is_accepted(self) -> None:
         # Vacuity guard: the set holds the keyring package's .deb and .rpm.
         self.assertIn(("agent-harbor-archive-keyring", "rpm"), self.built)
         header = self.guard.read_header(self.built[("agent-harbor-archive-keyring", "rpm")])
         self.assertEqual((header.name, header.arch), ("agent-harbor-archive-keyring", "noarch"))
+        # And the Arch and .apk keyring packages, architecture-independent.
+        header = self.guard.read_header(self.built[("agent-harbor-keyring", "archlinux")])
+        self.assertEqual((header.name, header.arch), ("agent-harbor-keyring", "any"))
+        header = self.guard.read_header(self.built[("agent-harbor-keys", "apk")])
+        self.assertEqual((header.name, header.arch), ("agent-harbor-keys", "noarch"))
         result = self.run_cli(self.nfpm)
         self.assertEqual(result.returncode, 0, result.stderr)
 

@@ -5297,11 +5297,20 @@ test-yum-repo-rpm-signing:
 test-archive-keyring:
     @python3 -I "{{root-dir}}/tests/archive_keyring_test.py"
 
-# The install script on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9
-# and fedora:41 installs from APT and YUM test repositories signed with a
-# throwaway key it pins, and verifies them through the keyring package's file;
-# it refuses a served keyring with a key outside its pinned list. Opt-in:
-# needs docker and network (stand-in payloads, real packages and scripts).
+# Validate scripts/apk_keys.py: the Alpine keys of packaging/keys/apk/ (none
+# until the production key is minted), their pins, and RSA256 signatures of
+# indexes and packages, refusals included (specs/Packaging.md § "Signed Arch
+# and Alpine repositories"). Throwaway keys. With
+# AH_APK_KEYS_CONTAINER_TEST=1 and docker, the real apk 2 and apk 3 verify them.
+test-apk-keys:
+    @python3 -I "{{root-dir}}/tests/apk_keys_test.py"
+
+# The install script on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9,
+# fedora:41, archlinux:latest, alpine:3.19 and alpine:latest installs from
+# test repositories signed with throwaway keys it pins, and verifies them
+# through the keyring package; it refuses a served key outside its pinned
+# list, and pacman and apk refuse an unsigned database, package or index.
+# Opt-in: needs docker and network (stand-in payloads, real packages and scripts).
 test-install-script-signed-repos:
     @"{{root-dir}}/tests/install-script-signed-repos-test"
 
@@ -8778,6 +8787,17 @@ bundle-archive-keyring-deb:
 bundle-archive-keyring-rpm:
     ./scripts/build-lightweight-packages.sh rpm agent-harbor-archive-keyring
 
+# Build agent-harbor-keyring, the Arch package of the keys in packaging/keys/
+# that sign the Arch repository, and agent-harbor-keys, the .apk of the RSA
+# keys in packaging/keys/apk/ that sign the Alpine repository
+# (specs/Packaging.md § "Signed Arch and Alpine repositories"). No Nix build.
+# bundle-keys-apk fails while packaging/keys/apk/ holds no key.
+bundle-keyring-archlinux:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-keyring
+
+bundle-keys-apk:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-keys
+
 # Build all lightweight .rpm packages
 bundle-rpm-all:
     ./scripts/build-lightweight-packages.sh rpm all
@@ -8907,7 +8927,8 @@ verify-alpine path:
 #
 # Environment variables for production:
 #   GPG_KEY_ID                 - GPG key fingerprint for signing (APT, YUM, Arch)
-#   APK_RSA_KEY                - RSA private key path for Alpine signing
+#   APK_SIGNING_KEY            - base64 of the Alpine repository's PEM RSA private key
+#   APK_KEY_NAME               - its name, without .rsa.pub (a key of packaging/keys/apk)
 #   CLOUDFLARE_ACCOUNT_ID      - Cloudflare account ID for R2
 #   R2_ACCESS_KEY_ID   - R2 access key ID
 #   R2_SECRET_ACCESS_KEY   - R2 secret access key
@@ -8937,24 +8958,18 @@ build-yum-repo-unsigned input="dist/packages" output="dist/yum-repo":
 # Build Alpine APK repository from .apk packages
 # Usage: just build-alpine-repo [input-dir] [output-dir]
 # Default input: dist/packages, Default output: dist/apk-repo
-# Use --unsigned for local testing without RSA signing
+# Always signed (APK_SIGNING_KEY, APK_KEY_NAME, a key of packaging/keys/apk);
+# the tests sign with a throwaway key (scripts/build-test-repos.sh).
 build-alpine-repo input="dist/packages" output="dist/apk-repo" *args="":
     ./scripts/build-alpine-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
-
-# Build Alpine APK repository without RSA signing (for local testing)
-build-alpine-repo-unsigned input="dist/packages" output="dist/apk-repo":
-    ./scripts/build-alpine-repo.sh -i "{{input}}" -o "{{output}}" --unsigned
 
 # Build Arch Linux repository from .pkg.tar.zst packages (requires repo-add)
 # Usage: just build-arch-repo [input-dir] [output-dir]
 # Default input: dist/packages, Default output: dist/arch-repo
-# Use --unsigned for local testing without GPG signing
+# Always signed (GPG_KEY_ID, a key of packaging/keys); the tests sign with a
+# throwaway key (scripts/build-test-repos.sh).
 build-arch-repo input="dist/packages" output="dist/arch-repo" *args="":
     ./scripts/build-arch-repo.sh -i "{{input}}" -o "{{output}}" {{args}}
-
-# Build Arch Linux repository without GPG signing (for local testing)
-build-arch-repo-unsigned input="dist/packages" output="dist/arch-repo":
-    ./scripts/build-arch-repo.sh -i "{{input}}" -o "{{output}}" --unsigned
 
 # Verify APT repository works correctly in an Ubuntu container
 # Usage: just verify-apt-repo [repo-path-or-url]
@@ -9028,8 +9043,9 @@ upload-repos-dry-run:
 # Install Script E2E Testing (M19)
 # ============================================================================
 # End-to-end testing of install.sh using temporary test repositories.
-# This builds unsigned package repositories, serves them via HTTP, and
-# verifies install.sh works correctly in Docker containers.
+# This builds package repositories signed with a throwaway key, serves them
+# via HTTP, and verifies install.sh, bundled to pin that key, in Docker
+# containers.
 #
 # Workflow:
 #   1. Build packages: just bundle-deb && just bundle-rpm && just bundle-apk && just bundle-archlinux
@@ -9041,7 +9057,8 @@ upload-repos-dry-run:
 #   just test-install-script-e2e
 
 # Build test repositories from packages in dist/
-# Creates unsigned repos suitable for testing install.sh
+# Creates repos signed with a throwaway key (keys/ beside them) for testing
+# install.sh bundled with --keys-dir
 # Usage: just build-test-repos [input-dir] [output-dir]
 build-test-repos input="dist" output="dist/test-repos":
     ./scripts/build-test-repos.sh -i "{{input}}" -o "{{output}}"

@@ -247,12 +247,12 @@ curl -I https://apt.agent-harbor.com/gpg-key.asc
 curl -I https://yum.agent-harbor.com/repodata/repomd.xml
 # Should return: HTTP/2 200
 
-# Test Alpine APK repository
-curl -I https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+# Test Alpine APK repository (keys/<keyname>.rsa.pub, a key of packaging/keys/apk/)
+curl -I https://apk.agent-harbor.com/keys/<keyname>.rsa.pub
 # Should return: HTTP/2 200
 
 # Test Arch Linux repository
-curl -I https://arch.agent-harbor.com/gpg-key.asc
+curl -I https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc
 # Should return: HTTP/2 200
 
 # Test portable-tarball downloads (after a release has run)
@@ -474,13 +474,13 @@ upload's `Cache-Control` for the metadata paths.
 
 Each repository's index is signed, and the client verifies it against a key it installed first:
 
-| Repository                                              | Signed object                                                            | Key users install                                       |
-| ------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------- |
-| APT                                                     | `InRelease` / `Release.gpg`                                              | `gpg-key.asc` (release GPG key)                         |
-| YUM/DNF                                                 | `repodata/repomd.xml` (`repo_gpgcheck=1`) and each `.rpm` (`gpgcheck=1`) | `gpg-key.asc` (release GPG key)                         |
-| Alpine APK                                              | `APKINDEX.tar.gz`                                                        | `keys/agent-harbor.rsa.pub` (an RSA key, not a GPG key) |
-| Arch                                                    | the repository database (`agent-harbor.db`)                              | `gpg-key.asc` (release GPG key), through `pacman-key`   |
-| Portable tarballs (`downloads.agent-harbor.com/linux/`) | `SHA256SUMS`, by `SHA256SUMS.asc` (detached)                             | `gpg-key.asc` (release GPG key)                         |
+| Repository                                              | Signed object                                                            | Key users install                                        |
+| ------------------------------------------------------- | ------------------------------------------------------------------------ | -------------------------------------------------------- |
+| APT                                                     | `InRelease` / `Release.gpg`                                              | `gpg-key.asc` (release GPG key)                          |
+| YUM/DNF                                                 | `repodata/repomd.xml` (`repo_gpgcheck=1`) and each `.rpm` (`gpgcheck=1`) | `gpg-key.asc` (release GPG key)                          |
+| Alpine APK                                              | `APKINDEX.tar.gz` and each `.apk`                                        | `keys/<keyname>.rsa.pub` (an RSA key, not a GPG key)     |
+| Arch                                                    | the repository database (`agent-harbor.db`) and each package (`.sig`)    | `agent-harbor-archive-keyring.asc`, through `pacman-key` |
+| Portable tarballs (`downloads.agent-harbor.com/linux/`) | `SHA256SUMS`, by `SHA256SUMS.asc` (detached)                             | `gpg-key.asc` (release GPG key)                          |
 
 The portable tarballs are not a repository: each release publishes `SHA256SUMS` and its
 detached signature `SHA256SUMS.asc` beside them, and `latest/` carries the same two files

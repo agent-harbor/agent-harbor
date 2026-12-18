@@ -7,12 +7,14 @@
 specs/Packaging.md § "The release key and its keyring package", following
 metacraft-dev-guidelines policies/package-repository-keys.md (rules 2, 5, 7).
 
-packaging/keys/ holds the public keys a host trusts for the APT and YUM
-repositories, one ASCII-armoured file per key, named by that key's
+packaging/keys/ holds the OpenPGP public keys a host trusts for the APT, YUM
+and Arch repositories, one ASCII-armoured file per key, named by that key's
 fingerprint: `<40 upper-case hex digits>.asc`. The name is checked against
 the key the file holds, so the directory listing is the trusted set and
-nothing else may be in the directory. Changing the trusted set is therefore a
-reviewed change of one file.
+nothing else may be in the directory, except the `apk/` subdirectory, which
+holds the Alpine repository's RSA keys and is read by scripts/apk_keys.py
+(specs/Packaging.md § "Signed Arch and Alpine repositories"). Changing the
+trusted set is therefore a reviewed change of one file.
 
 Everything that trusts a key is built from that directory, by this script:
 
@@ -26,6 +28,14 @@ Everything that trusts a key is built from that directory, by this script:
   one is that keyring armoured with fixed line lengths and no armour headers
   (RFC 9580 § 6). No GnuPG runs, so its version and its import filters
   cannot change the bytes.
+- `build-pacman KEYS_DIR OUT_DIR` writes the files of the Arch keyring
+  package agent-harbor-keyring, the ones pacman-key(8) `--populate
+  agent-harbor` reads from /usr/share/pacman/keyrings/: agent-harbor.gpg
+  (the binary keyring), agent-harbor-trusted (one `<FINGERPRINT>:4:` line
+  per key, sorted, the ownertrust form archlinux-keyring uses) and
+  agent-harbor-revoked (the retired keys' fingerprints; empty while no key
+  has been retired). metacraft-dev-guidelines
+  policies/package-repository-keys.md § 4.1.
 - `fingerprints KEYS_DIR` prints the fingerprints, one per line: the install
   script's pinned list (scripts/bundle-install-script.sh).
 - `keyring-fingerprints FILE` prints the primary-key fingerprints of a binary
@@ -56,6 +66,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 KEYS_DIR = ROOT / "packaging/keys"
 NAME = "agent-harbor-archive-keyring"
+# The pacman keyring name: pacman-key --populate <PACMAN_NAME> reads
+# <PACMAN_NAME>.gpg, <PACMAN_NAME>-trusted and <PACMAN_NAME>-revoked
+# (pacman-key(8), https://man.archlinux.org/man/pacman-key.8).
+PACMAN_NAME = "agent-harbor"
+# The subdirectory of the keys directory that holds the Alpine RSA keys
+# (scripts/apk_keys.py); it is not an OpenPGP key file.
+APK_SUBDIR = "apk"
 FINGERPRINT = re.compile(r"^[0-9A-F]{40}$")
 ARMOR_HEADER = "-----BEGIN PGP PUBLIC KEY BLOCK-----"
 ARMOR_FOOTER = "-----END PGP PUBLIC KEY BLOCK-----"
@@ -185,8 +202,11 @@ def load_keys(keys_dir: Path) -> list[tuple[str, bytes]]:
         raise KeyringError(f"{keys_dir}: not a directory")
     keys = []
     for path in sorted(keys_dir.iterdir()):
+        if path.name == APK_SUBDIR and path.is_dir() and not path.is_symlink():
+            continue
         if path.suffix != ".asc" or not path.is_file():
-            raise KeyringError(f"{path.name}: packaging/keys holds only <FINGERPRINT>.asc key files")
+            raise KeyringError(f"{path.name}: packaging/keys holds only <FINGERPRINT>.asc key files"
+                               f" and the {APK_SUBDIR}/ directory")
         try:
             data = dearmor(path.read_text(encoding="ascii"))
         except (KeyringError, UnicodeDecodeError) as error:
@@ -214,15 +234,42 @@ def binary_keyring(keys_dir: Path) -> bytes:
 def build(keys_dir: Path, out_dir: Path) -> tuple[Path, Path]:
     """Write <NAME>.pgp and <NAME>.asc into `out_dir`; nothing is written on a refusal."""
     binary = binary_keyring(keys_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
     written = (out_dir / f"{NAME}.pgp", out_dir / f"{NAME}.asc")
-    for path, content in zip(written, (binary, armor(binary).encode())):
-        # Write beside the target and rename, so a reader never sees half a keyring.
+    write_atomically(out_dir, dict(zip(written, (binary, armor(binary).encode()))))
+    return written
+
+
+def write_atomically(out_dir: Path, written: dict[Path, bytes]) -> None:
+    """Write each file beside its target and rename it, so a reader never sees half of one."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for path, content in written.items():
         with tempfile.NamedTemporaryFile(dir=out_dir, delete=False) as temporary:
             temporary.write(content)
         Path(temporary.name).chmod(0o644)
         Path(temporary.name).replace(path)
-    return written
+
+
+def pacman_files(keys_dir: Path, revoked: tuple[str, ...] = ()) -> dict[str, bytes]:
+    """The Arch keyring package's three files, by name, built from `keys_dir`.
+
+    `revoked` lists the fingerprints of retired keys (none today: a key is
+    revoked in the third release of a rotation, § 4.3 of the guideline).
+    """
+    keys = load_keys(keys_dir)
+    trusted = "".join(f"{fpr}:4:\n" for fpr in sorted(fpr for fpr, _ in keys))
+    return {
+        f"{PACMAN_NAME}.gpg": b"".join(data for _, data in keys),
+        f"{PACMAN_NAME}-trusted": trusted.encode(),
+        f"{PACMAN_NAME}-revoked": "".join(f"{fpr}\n" for fpr in sorted(revoked)).encode(),
+    }
+
+
+def build_pacman(keys_dir: Path, out_dir: Path) -> list[Path]:
+    """Write the Arch keyring package's files into `out_dir`; nothing is written on a refusal."""
+    files = pacman_files(keys_dir)
+    written = {out_dir / name: content for name, content in files.items()}
+    write_atomically(out_dir, written)
+    return list(written)
 
 
 def main(argv: list[str]) -> int:
@@ -231,6 +278,9 @@ def main(argv: list[str]) -> int:
     build_parser = commands.add_parser("build", help="write the binary and armoured keyrings")
     build_parser.add_argument("keys_dir", type=Path)
     build_parser.add_argument("out_dir", type=Path)
+    pacman_parser = commands.add_parser("build-pacman", help="write the Arch keyring package's files")
+    pacman_parser.add_argument("keys_dir", type=Path)
+    pacman_parser.add_argument("out_dir", type=Path)
     commands.add_parser("fingerprints", help="print the trusted fingerprints").add_argument("keys_dir", type=Path)
     commands.add_parser("keyring-fingerprints", help="print a keyring file's fingerprints").add_argument(
         "file", type=Path)
@@ -241,6 +291,9 @@ def main(argv: list[str]) -> int:
     try:
         if arguments.command == "build":
             for path in build(arguments.keys_dir, arguments.out_dir):
+                print(path)
+        elif arguments.command == "build-pacman":
+            for path in build_pacman(arguments.keys_dir, arguments.out_dir):
                 print(path)
         elif arguments.command == "fingerprints":
             print("\n".join(fingerprints(arguments.keys_dir)))

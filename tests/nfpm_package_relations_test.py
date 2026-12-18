@@ -8,9 +8,10 @@ specs/Packaging.md § Package Hierarchy, § System Dependencies and § Linux
 Package Repositories (approved by Zahary Karadjov, 2026-11-21,
 bpp-answers-2026-11-21d.md, amended: agent-harbor-cli removed at once):
 
-- four nFPM configs, `agent-harbor`, `agent-harbor-fs`,
-  `agent-harbor-ai-tools` and `agent-harbor-archive-keyring`; the CLI-only
-  `agent-harbor-cli` is retired;
+- six nFPM configs, `agent-harbor`, `agent-harbor-fs`,
+  `agent-harbor-ai-tools` and the keyring packages
+  `agent-harbor-archive-keyring`, `agent-harbor-keyring` and
+  `agent-harbor-keys`; the CLI-only `agent-harbor-cli` is retired;
 - the keyring package (§ "The release key and its keyring package", approved
   2026-12-11 by ZK) is a .deb and an .rpm only, architecture-independent. The
   .deb installs /usr/share/keyrings/agent-harbor-archive-keyring.pgp, the
@@ -19,6 +20,17 @@ bpp-answers-2026-11-21d.md, amended: agent-harbor-cli removed at once):
   plain file (not %config). Neither has a maintainer script. agent-harbor
   depends on it at its own version in the .deb and .rpm, and neither the
   dependency nor the keyring's files appear in the Arch or .apk packages;
+- the Arch and .apk keyring packages (§ "Signed Arch and Alpine
+  repositories", approved 2026-12-11 by ZK; guideline § 4): agent-harbor-keyring
+  is an Arch package only, `any`, installing
+  /usr/share/pacman/keyrings/agent-harbor.gpg (the same binary keyring),
+  agent-harbor-trusted (`<FINGERPRINT>:4:` per key) and agent-harbor-revoked
+  (empty), whose post_install and post_upgrade run
+  `usr/bin/pacman-key --populate agent-harbor` only when
+  `usr/bin/pacman-key -l` succeeds; agent-harbor-keys is an .apk only,
+  `noarch`, installing /etc/apk/keys/<keyname>.rsa.pub for each key and no
+  script. agent-harbor depends on its format's keyring package at its own
+  version, and no other format's package names or carries it;
 - no two of them install the same path: `agent-harbor` no longer carries the
   five AgentHarborFS files, it depends on `agent-harbor-fs` and
   `agent-harbor-ai-tools` of its own version;
@@ -59,7 +71,9 @@ installed on a clean host with the real apt/dpkg (debian:12), dnf/rpm
 (rockylinux:9), pacman (archlinux:latest) and apk (alpine:latest), in
 containers this test creates without network and removes by their IDs. Each
 package manager then names the expected owner of each package's files, the
-keyring package's included with apt and dnf.
+keyring package's included in every format. On Arch, pacman-key's keyring is
+initialised first, as the install script does, and the keyring package's
+scriptlet must then have imported and locally signed the keys.
 
 Mock justification: the payloads are tests/lib/nfpm_packages.py's stand-ins,
 and the payload `ah` that the maintainer scripts run is a no-op script; what
@@ -82,20 +96,29 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from nfpm_packages import (PACKAGERS, ROOT, Container, build, expand, files, keep_only_own_depends,  # noqa: E402
-                           member, pkginfo, require_tools, run, stage)
+from nfpm_packages import (APK_FIXTURE_KEYS, PACKAGERS, ROOT, Container, arch_hooks, build, expand,  # noqa: E402
+                           files, keep_only_own_depends, member, pkginfo, require_tools, run, stage)
 from check_nfpm_packages import ELECTRON_LIBRARIES  # noqa: E402  (nfpm_packages puts scripts/ on the path)
+import apk_keys  # noqa: E402  (scripts/, as above)
 import archive_keyring  # noqa: E402  (scripts/, as above)
 
 FULL, FS, AI_TOOLS = "agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"
 # Packages Agent Harbor no longer builds: no relation may name them.
 RETIRED = ("agent-harbor-cli", "agent-harbor-gui")
 NAMES = (FULL, FS, AI_TOOLS)
-# The keyring package: a .deb and an .rpm only.
+# The keyring packages: agent-harbor-archive-keyring a .deb and an .rpm only,
+# agent-harbor-keyring an Arch package only, agent-harbor-keys an .apk only.
 KEYRING = "agent-harbor-archive-keyring"
+PACMAN_KEYRING = "agent-harbor-keyring"
+APK_KEYS = "agent-harbor-keys"
 KEYRING_PACKAGERS = ("deb", "rpm")
+KEYRING_OF = {"deb": KEYRING, "rpm": KEYRING, "archlinux": PACMAN_KEYRING, "apk": APK_KEYS}
 KEYRING_FILES = {"deb": "usr/share/keyrings/agent-harbor-archive-keyring.pgp",
                  "rpm": "etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor"}
+PACMAN_KEYRING_FILES = ("usr/share/pacman/keyrings/agent-harbor.gpg", "usr/share/pacman/keyrings/agent-harbor-trusted",
+                        "usr/share/pacman/keyrings/agent-harbor-revoked")
+# Where any format's keyring package puts keys: no other package may.
+KEY_PATHS = ("usr/share/keyrings/", "etc/pki/rpm-gpg/", "usr/share/pacman/keyrings/", "etc/apk/keys/")
 
 EXPECTED = {
     FULL: {
@@ -210,10 +233,10 @@ class PackageRelationsTest(unittest.TestCase):
         cls.packages = {(name, packager): build(expand((ROOT / f"packaging/nfpm/{name}.yaml").read_text(),
                                                        cls.variables), packager, cls.work / name / packager)
                         for name in NAMES for packager in PACKAGERS}
-        for packager in KEYRING_PACKAGERS:
-            cls.packages[(KEYRING, packager)] = build(
-                expand((ROOT / f"packaging/nfpm/{KEYRING}.yaml").read_text(), cls.variables), packager,
-                cls.work / KEYRING / packager)
+        for packager, keyring in KEYRING_OF.items():
+            cls.packages[(keyring, packager)] = build(
+                expand((ROOT / f"packaging/nfpm/{keyring}.yaml").read_text(), cls.variables), packager,
+                cls.work / keyring / packager)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -221,11 +244,11 @@ class PackageRelationsTest(unittest.TestCase):
 
     def test_the_cli_only_package_is_retired(self) -> None:
         configs = sorted(path.stem for path in (ROOT / "packaging/nfpm").glob("*.yaml"))
-        self.assertEqual(configs, sorted(NAMES + (KEYRING,)))
+        self.assertEqual(configs, sorted(NAMES + (KEYRING, PACMAN_KEYRING, APK_KEYS)))
 
     def test_no_two_packages_install_one_path(self) -> None:
         for packager in PACKAGERS:
-            names_ = NAMES + ((KEYRING,) if packager in KEYRING_PACKAGERS else ())
+            names_ = NAMES + (KEYRING_OF[packager],)
             listings = {name: set(files(packager, self.packages[(name, packager)])) for name in names_}
             # Vacuity guard: each package installs something, the full one ah and oq.
             self.assertTrue({"usr/bin/ah", "usr/bin/oq"} <= listings[FULL], packager)
@@ -247,7 +270,7 @@ class PackageRelationsTest(unittest.TestCase):
         # Every package of every format, the components and the keyring
         # included, and every relation field the reader knows.
         for packager in PACKAGERS:
-            names_ = NAMES + ((KEYRING,) if packager in KEYRING_PACKAGERS else ())
+            names_ = NAMES + (KEYRING_OF[packager],)
             for name in names_:
                 actual = relations(packager, self.packages[(name, packager)])
                 named = {target for values in actual.values() for target in names(values)}
@@ -270,25 +293,66 @@ class PackageRelationsTest(unittest.TestCase):
                     # No unversioned relation with a component.
                     self.assertNotIn(component, hard)
 
-    def test_agent_harbor_requires_the_keyring_at_its_version_in_deb_and_rpm_only(self) -> None:
-        operator = {"deb": "{name} (= {version})", "rpm": "{name} = {version}"}
+    def test_agent_harbor_requires_its_format_s_keyring_at_its_version_and_no_other(self) -> None:
+        operator = {"deb": "{name} (= {version})", "rpm": "{name} = {version}", "archlinux": "{name}={version}",
+                    "apk": "{name}={version}"}
         for packager in PACKAGERS:
+            keyring = KEYRING_OF[packager]
             with self.subTest(packager=packager):
                 hard = depends(packager, self.packages[(FULL, packager)])
-                if packager in KEYRING_PACKAGERS:
-                    version = own_version(packager, self.packages[(KEYRING, packager)])
-                    self.assertEqual(version, own_version(packager, self.packages[(FULL, packager)]))
-                    self.assertIn(operator[packager].format(name=KEYRING, version=version), hard)
-                    self.assertNotIn(KEYRING, hard, "the relation must carry the version")
-                else:
-                    self.assertNotIn(KEYRING, names(hard))
-                # No package of any name carries a keyring file in Arch or apk.
-                if packager not in KEYRING_PACKAGERS:
-                    for name in NAMES:
-                        listing = files(packager, self.packages[(name, packager)])
-                        self.assertEqual({path for path in listing if path.startswith(("usr/share/keyrings/",
-                                                                                       "etc/pki/rpm-gpg/"))},
-                                         set(), name)
+                version = own_version(packager, self.packages[(keyring, packager)])
+                self.assertEqual(version, own_version(packager, self.packages[(FULL, packager)]))
+                self.assertIn(operator[packager].format(name=keyring, version=version), hard)
+                self.assertNotIn(keyring, hard, "the relation must carry the version")
+                # Another format's keyring package is never named.
+                self.assertEqual(set(names(hard)) & (set(KEYRING_OF.values()) - {keyring}), set())
+                # Only the keyring package carries keys.
+                for name in NAMES:
+                    listing = files(packager, self.packages[(name, packager)])
+                    self.assertEqual({path for path in listing if path.startswith(KEY_PATHS)}, set(), name)
+
+    def test_the_arch_keyring_package_carries_the_pacman_keyring_of_packaging_keys(self) -> None:
+        package = self.packages[(PACMAN_KEYRING, "archlinux")]
+        keys = ROOT / "packaging/keys"
+        built = archive_keyring.pacman_files(keys)
+        self.assertEqual(files("archlinux", package), {path: "-rw-r--r--" for path in PACMAN_KEYRING_FILES})
+        for path in PACMAN_KEYRING_FILES:
+            with self.subTest(path=path):
+                self.assertEqual(member("archlinux", package, path), built[path.rsplit("/", 1)[1]])
+        # The keys are packaging/keys', each trusted, none revoked.
+        gpg = member("archlinux", package, PACMAN_KEYRING_FILES[0])
+        self.assertEqual(gpg, archive_keyring.binary_keyring(keys))
+        self.assertEqual(member("archlinux", package, PACMAN_KEYRING_FILES[1]).decode(),
+                         "".join(f"{fpr}:4:\n" for fpr in archive_keyring.fingerprints(keys)))
+        self.assertEqual(member("archlinux", package, PACMAN_KEYRING_FILES[2]), b"")
+        info = dict(pkginfo(package))
+        self.assertEqual(info["arch"], "any")
+        self.assertEqual(depends("archlinux", package), [], "the keyring package needs nothing")
+        # The scriptlet: one populate step, as post_install and post_upgrade,
+        # guarded by `pacman-key -l` as archlinux-keyring.install guards it.
+        hooks = arch_hooks(package)
+        self.assertEqual(sorted(hooks), ["post_install", "post_upgrade"])
+        self.assertEqual(hooks["post_install"], hooks["post_upgrade"])
+        code = [line.strip() for line in hooks["post_install"].splitlines()
+                if line.strip() and not line.strip().startswith("#")]
+        self.assertEqual(code, ["if usr/bin/pacman-key -l >/dev/null 2>&1; then",
+                                "usr/bin/pacman-key --populate agent-harbor", "fi"])
+
+    def test_the_apk_keys_package_carries_the_alpine_keys(self) -> None:
+        package = self.packages[(APK_KEYS, "apk")]
+        keys = dict(apk_keys.load_keys(APK_FIXTURE_KEYS))
+        self.assertTrue(keys, "vacuity guard: the stand-in key directory holds a key")
+        self.assertEqual(files("apk", package), {f"etc/apk/keys/{name}": "-rw-r--r--" for name in keys})
+        for name, content in keys.items():
+            self.assertEqual(member("apk", package, f"etc/apk/keys/{name}"), content)
+        self.assertEqual(dict(pkginfo(package))["arch"], "noarch")
+        self.assertEqual(depends("apk", package), [])
+        # No scriptlet: an upgrade replaces an unmodified key file.
+        listing = run("bsdtar", "-tf", str(package)).split()
+        self.assertEqual([entry for entry in listing if entry.startswith(".") and not entry.startswith(".PKGINFO")
+                          and not entry.startswith(".SIGN.")], [])
+        # nFPM builds it unsigned: the repository build signs it with RSA256.
+        self.assertEqual([entry for entry in listing if entry.startswith(".SIGN.")], [])
 
     def test_the_keyring_package_carries_exactly_the_keys_of_packaging_keys(self) -> None:
         keys = ROOT / "packaging/keys"
@@ -386,7 +450,7 @@ class PackageRelationsTest(unittest.TestCase):
 
     def test_the_apk_declares_no_gui_library_or_desktop_stack(self) -> None:
         hard = set(names(depends("apk", self.packages[(FULL, "apk")])))
-        self.assertEqual(hard, {"tmux", FS, AI_TOOLS})
+        self.assertEqual(hard, {"tmux", FS, AI_TOOLS, APK_KEYS})
 
 
 # A payload `ah` that does nothing: the maintainer scripts run it.
@@ -404,8 +468,13 @@ class InstallContainerTest(unittest.TestCase):
         "deb": ("debian:12", "deb", "apt-get install -y {files}", "dpkg-query -S {path} | cut -d: -f1"),
         "rpm": ("rockylinux:9", "rpm", "dnf -y --disablerepo='*' install {files}",
                 "rpm -qf --qf '%{{NAME}}\\n' {path}"),
-        "archlinux": ("archlinux:latest", "pkg.tar.zst", "pacman -U --noconfirm {files}", "pacman -Qoq {path}"),
-        # Unsigned local files: these test packages carry no signature.
+        # pacman-key --init first, as the install script does: the image's
+        # keyring has the Arch keys but no local master key to sign with.
+        "archlinux": ("archlinux:latest", "pkg.tar.zst",
+                      "pacman-key --init >/dev/null 2>&1 && pacman -U --noconfirm {files}", "pacman -Qoq {path}"),
+        # Unsigned local files: nFPM builds the .apk files unsigned, and the
+        # repository build signs them (tests/install-script-signed-repos-test
+        # installs signed ones without this option).
         "apk": ("alpine:latest", "apk", "apk add --allow-untrusted --no-network {files}",
                 "apk info -q --who-owns {path} | sed 's/-[0-9].*//'"),
     }
@@ -420,9 +489,9 @@ class InstallContainerTest(unittest.TestCase):
                 config = (ROOT / f"packaging/nfpm/{name}.yaml").read_text()
                 build(keep_only_own_depends(expand(config, variables), keep_keyring=True), packager,
                       cls.work / packager / name)
-            if packager in KEYRING_PACKAGERS:
-                build(expand((ROOT / f"packaging/nfpm/{KEYRING}.yaml").read_text(), variables), packager,
-                      cls.work / packager / KEYRING)
+            keyring = KEYRING_OF[packager]
+            build(expand((ROOT / f"packaging/nfpm/{keyring}.yaml").read_text(), variables), packager,
+                  cls.work / packager / keyring)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -431,7 +500,7 @@ class InstallContainerTest(unittest.TestCase):
     def test_the_current_packages_install_and_own_their_files(self) -> None:
         for packager, (image, extension, install, owner) in self.MANAGERS.items():
             with self.subTest(packager=packager):
-                names_ = NAMES + ((KEYRING,) if packager in KEYRING_PACKAGERS else ())
+                names_ = NAMES + (KEYRING_OF[packager],)
                 file_args = " ".join(f"/p/{name}/*.{extension}" for name in names_)
                 with Container(image, {self.work / packager: "/p"}) as container:
                     result = container.sh(install.format(files=file_args), check=False)
@@ -447,6 +516,21 @@ class InstallContainerTest(unittest.TestCase):
                                  " && test -e /usr/lib/agent-harbor/pkg/0.6.18/bin/agentharborfs-fuse")
                     if packager in KEYRING_PACKAGERS:
                         self.assertEqual(owners(f"/{KEYRING_FILES[packager]}"), {KEYRING})
+                    elif packager == "archlinux":
+                        for path in PACMAN_KEYRING_FILES:
+                            self.assertEqual(owners(f"/{path}"), {PACMAN_KEYRING}, path)
+                        # The scriptlet populated pacman's keyring: each key
+                        # is there and valid through the local master key's
+                        # signature (validity f or u in `--with-colons`).
+                        for fpr in archive_keyring.fingerprints(ROOT / "packaging/keys"):
+                            listing = container.sh(f"gpg --homedir /etc/pacman.d/gnupg --batch --with-colons"
+                                                   f" --list-keys {fpr}").stdout
+                            validity = next(line.split(":")[1] for line in listing.splitlines()
+                                            if line.startswith("pub:"))
+                            self.assertIn(validity, ("f", "u"), listing)
+                    else:
+                        for name, _ in apk_keys.load_keys(APK_FIXTURE_KEYS):
+                            self.assertEqual(owners(f"/etc/apk/keys/{name}"), {APK_KEYS}, name)
 
 
 @unittest.skipUnless(os.environ.get("AH_NFPM_CHROMIUM_APT_TEST") == "1",

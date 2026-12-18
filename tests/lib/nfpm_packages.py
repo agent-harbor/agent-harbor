@@ -13,9 +13,11 @@ bsdtar for the apk and Arch archives, dpkg-deb for the .deb, rpm -qp for the
 The payload binaries, the ah-lib tree, the Appium tree and the Electron app
 are stand-in files (see each test's mock justification). The launchers,
 systemd units, OpenRC service, polkit policy, desktop entry and maintainer
-scripts are the repository's real files, and so is the archive keyring: it is
-built from packaging/keys/ by scripts/archive_keyring.py, as the release
-builds it.
+scripts are the repository's real files, and so are the OpenPGP keyrings: they
+are built from packaging/keys/ by scripts/archive_keyring.py, as the release
+builds them. The Alpine key of agent-harbor-keys is the stand-in public key
+in tests/fixtures/apk-keys/, because packaging/keys/apk/ holds no key until
+the production key is minted (its README).
 
 The container helpers run a shell script in a throwaway container created
 from a local image with no network, and remove that container by its ID.
@@ -36,9 +38,12 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from check_nfpm_packages import NAMES as CONFIGS  # noqa: E402,F401
 from check_nfpm_packages import (FORMATS, PACKAGERS, apk_hooks, arch_hooks, files, member,  # noqa: E402,F401
                                  packager_only_paths, parity_problems, pkginfo, run)
+import apk_keys  # noqa: E402
 import archive_keyring  # noqa: E402
 
 VERSION = "0.6.17"
+# The stand-in Alpine repository key (tests/fixtures/apk-keys/README.md).
+APK_FIXTURE_KEYS = ROOT / "tests/fixtures/apk-keys"
 VARIABLE = re.compile(r"\$\{([A-Z_]+)\}")
 # Every payload file a config's `contents:` reads from ${BINDIR} or ${LIBDIR}.
 BINARIES = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy", "oq", "ah-mcp-connector",
@@ -90,8 +95,13 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
     # The nFPM package carries the app with its CLI copies replaced by links
     # into the payload's bin/, staged by the script the release build runs.
     stage_electron(app, work / "electron")
-    # The keyring package's files, from the repository's trusted keys.
+    # The keyring packages' files, from the repository's trusted keys.
     archive_keyring.build(ROOT / "packaging/keys", work / "keyring")
+    archive_keyring.build_pacman(ROOT / "packaging/keys", work / "keyring")
+    # The Alpine key files alone, as build-lightweight-packages.sh stages them.
+    (work / "apk-keys").mkdir()
+    for name, content in apk_keys.load_keys(APK_FIXTURE_KEYS):
+        (work / "apk-keys" / name).write_bytes(content)
     return {
         "VERSION": VERSION,
         "ARCH": "amd64",
@@ -106,6 +116,7 @@ def stage(work: Path, ah_script: str | None = None) -> dict[str, str]:
         "ELECTRON_DIR": str(work / "electron"),
         "DESKTOP_DIR": str(ROOT / "packaging/nfpm/desktop"),
         "KEYRING_DIR": str(work / "keyring"),
+        "APK_KEYS_DIR": str(work / "apk-keys"),
     }
 
 
@@ -152,6 +163,8 @@ DEPENDS_BLOCK = re.compile(r"^(?P<indent> *)depends:\n(?P<items>(?:(?P=indent)  
 
 
 KEYRING = "agent-harbor-archive-keyring"
+# The keyring package of each format: agent-harbor depends on its format's.
+KEYRINGS = (KEYRING, "agent-harbor-keyring", "agent-harbor-keys")
 
 
 def keep_only_own_depends(text: str, keep_keyring: bool = False) -> str:
@@ -164,14 +177,15 @@ def keep_only_own_depends(text: str, keep_keyring: bool = False) -> str:
     check is the relations between Agent Harbor's packages and the
     maintainer scripts, not the distribution's dependency resolution.
 
-    The dependency on agent-harbor-archive-keyring is dropped too unless
-    `keep_keyring`: a test that installs only the packages it is about need
-    not build the keyring package. tests/nfpm_package_relations_test.py keeps
-    it, and installs the keyring package with the others.
+    The dependency on the format's keyring package (KEYRINGS) is dropped too
+    unless `keep_keyring`: a test that installs only the packages it is about
+    need not build the keyring package. tests/nfpm_package_relations_test.py
+    keeps it, and installs the keyring package with the others.
     """
     def own(line: str) -> bool:
         name = line.split("- ", 1)[1].strip().strip("'\"")
-        return name.startswith(("!", "agent-harbor")) and (keep_keyring or not name.startswith(KEYRING))
+        base = re.split(r"[\s(<>=]", name, maxsplit=1)[0]
+        return name.startswith(("!", "agent-harbor")) and (keep_keyring or base not in KEYRINGS)
 
     def keep(match: re.Match[str]) -> str:
         items = [line for line in match.group("items").splitlines(keepends=True)

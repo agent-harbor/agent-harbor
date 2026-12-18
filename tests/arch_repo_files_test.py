@@ -17,8 +17,13 @@ served only the `.tar.gz` files and pacman could not sync. The cases:
 
   - scripts/build-arch-repo.sh's output holds `agent-harbor.db` and
     `agent-harbor.files` as regular files with the same bytes as their
-    `.tar.gz`, unsigned and signed (then also the `.sig` files), and no
-    symlink at all;
+    `.tar.gz`, their `.sig` files as regular files, and no symlink at all;
+  - the repository is always signed (specs/Packaging.md § "Signed Arch and
+    Alpine repositories"): the build refuses without GPG_KEY_ID and with a
+    key outside the trusted keys directory, writing no database; a signed
+    build gives each package a `.sig`, every signature verifies with gpgv
+    against the keyring of the keys directory, and the root serves that
+    keyring as agent-harbor-archive-keyring.asc (and no gpg-key.asc);
   - the channel probe (scripts/lib/public-channels.sh, probe_arch) reads
     `x86_64/agent-harbor.db`: the database just built, served as that URL,
     is OK at its version, and a repository that serves only
@@ -116,42 +121,75 @@ def fixture_key(url: str) -> str:
     return url.split("://", 1)[1].replace("/", "__")
 
 
-def case_unsigned(work: Path) -> Path:
-    packages = work / "packages"
-    packages.mkdir()
-    make_package(packages, "agent-harbor-cli")
-    make_package(packages, "agent-harbor")
-    out = work / "repo-unsigned"
-    result = build(packages, out, ["--unsigned"], dict(os.environ))
-    check(result.returncode == 0, f"[unsigned] build-arch-repo.sh failed: {result.stdout}{result.stderr}")
-    if result.returncode == 0:
-        check_published(out / "x86_64", [f"{REPO}.db", f"{REPO}.files"], "unsigned")
-    return out
+def new_key(env: dict[str, str], user: str) -> str:
+    """A throwaway signing key in env's GNUPGHOME; its fingerprint."""
+    gen = subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-gen-key", user, "default", "default",
+                          "never"], env=env, capture_output=True, text=True)
+    check(gen.returncode == 0, f"[signed] could not make a test key: {gen.stderr}")
+    listing = subprocess.run(["gpg", "--batch", "--with-colons", "--list-secret-keys", user], env=env,
+                             capture_output=True, text=True).stdout
+    lines = listing.splitlines()
+    return next(lines[i + 1].split(":")[9] for i, line in enumerate(lines)
+                if line.startswith("sec:") and lines[i + 1].startswith("fpr:"))
 
 
-def case_signed(work: Path) -> None:
-    if shutil.which("gpg") is None:
-        check(False, "[signed] gpg is not on PATH; run inside the dev shell")
-        return
+def case_signed(work: Path) -> Path | None:
+    """A signed repository of two packages, keys directory holding the key."""
+    if shutil.which("gpg") is None or shutil.which("gpgv") is None:
+        check(False, "[signed] gpg or gpgv is not on PATH; run inside the dev shell")
+        return None
     home = work / "gnupg"
     home.mkdir(mode=0o700)
     env = {**os.environ, "GNUPGHOME": str(home)}
     try:
-        gen = subprocess.run(["gpg", "--batch", "--passphrase", "", "--quick-gen-key",
-                              "Agent Harbor test <test@invalid>", "default", "default", "never"],
-                             env=env, capture_output=True, text=True)
-        check(gen.returncode == 0, f"[signed] could not make a test key: {gen.stderr}")
-        if gen.returncode != 0:
-            return
+        fpr = new_key(env, "Agent Harbor test <test@invalid>")
+        outsider = new_key(env, "Outsider <outsider@invalid>")
+        keys = work / "keys"
+        keys.mkdir()
+        (keys / f"{fpr}.asc").write_bytes(subprocess.run(["gpg", "--batch", "--armor", "--export", fpr], env=env,
+                                                         capture_output=True, check=True).stdout)
         packages = work / "packages-signed"
         packages.mkdir()
-        make_package(packages, "agent-harbor-cli")
+        # Current package names: the probe reports a repository that carries
+        # the retired agent-harbor-cli as RETIRED (PKG-AREQ10).
+        make_package(packages, "agent-harbor-fs")
+        make_package(packages, "agent-harbor")
+
+        # Refusals: no key at all, and a key outside the keys directory.
+        for label, extra in (("no key", ["--keys-dir", str(keys)]),
+                             ("outside key", ["--keys-dir", str(keys), "--gpg-key-id", outsider])):
+            out = work / f"repo-{label.replace(' ', '-')}"
+            refused_env = {k: v for k, v in env.items() if k != "GPG_KEY_ID"}
+            result = build(packages, out, extra, refused_env)
+            check(result.returncode != 0, f"[{label}] build-arch-repo.sh did not refuse: {result.stdout}")
+            check(not (out / "x86_64" / f"{REPO}.db").exists(), f"[{label}] a database was written")
+
         out = work / "repo-signed"
-        result = build(packages, out, ["--gpg-key-id", "test@invalid"], env)
+        result = build(packages, out, ["--gpg-key-id", "test@invalid", "--keys-dir", str(keys)], env)
         check(result.returncode == 0, f"[signed] build-arch-repo.sh failed: {result.stdout}{result.stderr}")
-        if result.returncode == 0:
-            check_published(out / "x86_64", [f"{REPO}.db", f"{REPO}.files", f"{REPO}.db.sig", f"{REPO}.files.sig"],
-                            "signed")
+        if result.returncode != 0:
+            return None
+        arch_dir = out / "x86_64"
+        check_published(arch_dir, [f"{REPO}.db", f"{REPO}.files", f"{REPO}.db.sig", f"{REPO}.files.sig"], "signed")
+        # The served keyring, the one the install script checks; no gpg-key.asc.
+        served = out / "agent-harbor-archive-keyring.asc"
+        check(served.is_file(), "[signed] agent-harbor-archive-keyring.asc is not served")
+        check(not (out / "gpg-key.asc").exists(), "[signed] gpg-key.asc is still served")
+        # Every signature verifies with gpgv against the served keyring alone.
+        keyring = work / "served.gpg"
+        subprocess.run(["gpg", "--batch", "--dearmor", "-o", str(keyring), str(served)], env=env, check=True,
+                       capture_output=True)
+        signed = [arch_dir / f"{REPO}.db", arch_dir / f"{REPO}.files", *sorted(arch_dir.glob("*.pkg.tar.zst"))]
+        check(len(signed) == 4, f"[signed] signed files: {signed}")
+        for path in signed:
+            sig = path.with_name(path.name + ".sig")
+            ok = sig.is_file() and subprocess.run(["gpgv", "--keyring", str(keyring), str(sig), str(path)],
+                                                  capture_output=True).returncode == 0
+            check(ok, f"[signed] {path.name}: no signature that verifies against the served keyring")
+        # The pacman.conf snippet requires signatures.
+        conf = (out / f"{REPO}.conf").read_text()
+        check("SigLevel = Required DatabaseRequired" in conf, f"[signed] {REPO}.conf: {conf}")
+        return out
     finally:
         subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, capture_output=True)
 
@@ -193,16 +231,16 @@ def case_probe(work: Path, repo: Path) -> None:
 
 
 def main() -> int:
-    for tool in ("repo-add", "bsdtar", "tar", "zstd"):
+    for tool in ("repo-add", "bsdtar", "tar", "zstd", "gpg", "gpgv", "python3"):
         if shutil.which(tool) is None:
             print(f"FAIL {tool} is not on PATH; run inside the dev shell (nix develop)", file=sys.stderr)
             return 1
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         try:
-            repo = case_unsigned(work)
-            case_signed(work)
-            case_probe(work, repo)
+            repo = case_signed(work)
+            if repo is not None:
+                case_probe(work, repo)
         except Exception:  # noqa: BLE001 - report any crash as a failure
             FAILURES.append(traceback.format_exc())
     if FAILURES:

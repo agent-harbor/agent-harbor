@@ -6,8 +6,23 @@
 #
 # This script generates a complete Alpine repository structure that can be
 # hosted on any static file server (Cloudflare Pages, R2, S3, nginx, etc.).
-# The repository follows Alpine Linux repository conventions and can be
-# signed with RSA keys for package authenticity verification.
+# The repository follows Alpine Linux repository conventions and is signed
+# with an RSA key (specs/Packaging.md § "Signed Arch and Alpine repositories";
+# metacraft-dev-guidelines policies/package-repository-keys.md § 4.2):
+#
+#   - the key is a 4096-bit RSA key infra mints and seals: its PEM private
+#     half (APK_SIGNING_KEY, base64, or --rsa-key) and its name (APK_KEY_NAME,
+#     `<keyname>` without `.rsa.pub`). The script refuses to sign unless
+#     <keys-dir>/<keyname>.rsa.pub is that key's public half (--keys-dir,
+#     default packaging/keys/apk/), and so refuses while that directory holds
+#     no key: the repository is never built unsigned;
+#   - every .apk is signed with RSA and SHA-256 (abuild-sign -t RSA256), and
+#     so is each APKINDEX.tar.gz (scripts/apk_keys.py). nFPM builds the .apk
+#     files unsigned, and a signature nFPM made (SHA-1) is replaced;
+#   - every signature is then checked against the keys directory alone, and
+#     a missing or failing one stops the build;
+#   - the root serves each key of the directory as keys/<keyname>.rsa.pub,
+#     the file agent-harbor-keys installs and the install script pins.
 #
 # =============================================================================
 # PACKAGE MODEL (nFPM packages; specs/Packaging.md § Linux Packaging)
@@ -20,9 +35,10 @@
 #   -----------------------|---------------------------------------------------
 #   agent-harbor           | The one Agent Harbor package: ah, oq, the snapshot
 #                          | daemon, llm-api-proxy, ah-lib and the Electron app.
-#                          | Depends on the two below at its own version.
+#                          | Depends on the three below at its own version.
 #   agent-harbor-fs        | AgentHarborFS (agentharborfs-fuse, -daemon, shim)
 #   agent-harbor-ai-tools  | codex, codex-acp, claude-code-acp
+#   agent-harbor-keys      | the keys the repository is signed with (noarch)
 #
 #   The .apk declares no GUI library: the bundled Electron is a glibc build
 #   and does not run on musl. The CLI core works; the desktop app and browser
@@ -36,10 +52,6 @@
 #
 # =============================================================================
 #
-# The script automatically discovers and includes all .apk files found in
-# the input directory, regardless of package name. All packages will be
-# available in the same repository for user convenience.
-#
 # Usage:
 #   ./scripts/build-alpine-repo.sh [OPTIONS]
 #
@@ -47,54 +59,51 @@
 #   -i, --input-dir DIR       Directory containing .apk files (default: dist/packages)
 #   -o, --output-dir DIR      Output directory for repository (default: dist/apk-repo)
 #   -v, --alpine-version VER  Alpine version for repository (default: v3.19)
-#   -k, --rsa-key PATH        RSA private key for signing (default: $APK_RSA_KEY env var)
-#   --unsigned                Skip signing (for local testing)
+#   -k, --rsa-key PATH        The PEM RSA private key (default: APK_SIGNING_KEY)
+#   -n, --key-name NAME       The key's name, without .rsa.pub (default: APK_KEY_NAME)
+#   --keys-dir DIR            The trusted keys (default: packaging/keys/apk)
+#   --repo-path PATH          Repository path (default: ${ALPINE_VERSION}/main)
 #   -h, --help                Show this help message
 #
 # Environment Variables:
-#   APK_RSA_KEY               Path to RSA private key file for signing
-#   APK_RSA_KEY_CONTENT       RSA private key content (alternative to file)
+#   APK_SIGNING_KEY           base64 of the PEM RSA private key (infra's secret)
+#   APK_KEY_NAME              the key's name, without .rsa.pub (infra's secret)
 #
 # Prerequisites:
-#   - apk-tools (available in Nix devshell or Alpine)
-#   - openssl (for key generation and signing)
+#   - apk-tools (`apk index`; the Nix dev shell has it)
+#   - openssl and python3 (scripts/apk_keys.py)
 #   - .apk files must exist in the input directory
 #
 # Repository Structure (output):
 #   dist/apk-repo/
-#     v3.19/                    Alpine version
-#       main/                   Repository component
-#         x86_64/               Architecture directory
-#           APKINDEX.tar.gz     Package index (signed if key provided)
-#           *.apk               APK packages
-#         aarch64/              ARM64 architecture
-#           APKINDEX.tar.gz
-#           *.apk
-#     keys/                     Public keys directory
-#       agent-harbor.rsa.pub    Public RSA key
+#     v3.19/main/x86_64/        Architecture directory
+#       APKINDEX.tar.gz         Package index, signed (.SIGN.RSA256.<keyname>.rsa.pub)
+#       *.apk                   APK packages, each signed the same way
+#     keys/<keyname>.rsa.pub    The trusted keys
 #     README.md                 Repository documentation
 #
 # Example:
-#   # Build repository with RSA signing
-#   APK_RSA_KEY=/path/to/key.rsa ./scripts/build-alpine-repo.sh -i dist/packages
-#
-#   # Build repository without signing (local testing)
-#   ./scripts/build-alpine-repo.sh --unsigned
+#   APK_SIGNING_KEY="$(base64 -w0 key.rsa)" APK_KEY_NAME=<keyname> \
+#     ./scripts/build-alpine-repo.sh -i dist/packages
 #
 # References:
 #   - https://wiki.alpinelinux.org/wiki/Apk_spec
-#   - https://wiki.alpinelinux.org/wiki/Creating_an_Alpine_package
+#   - https://gitlab.alpinelinux.org/alpine/abuild/-/blob/master/abuild-sign.in
 #   - https://wiki.alpinelinux.org/wiki/Alpine_local_backup#Repository
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APK_KEYS="${SCRIPT_DIR}/apk_keys.py"
 
 # Default values
 INPUT_DIR="dist/packages"
 OUTPUT_DIR="dist/apk-repo"
 ALPINE_VERSION="v3.19"
-RSA_KEY="${APK_RSA_KEY:-}"
-UNSIGNED=false
-REPO_PATH="" # If empty, uses ${ALPINE_VERSION}/main; can be overridden for test repos
+RSA_KEY=""
+KEY_NAME="${APK_KEY_NAME:-}"
+KEYS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/packaging/keys/apk"
+REPO_PATH="" # If empty, uses ${ALPINE_VERSION}/main
 
 # Color output helpers (disabled in CI or when not a tty)
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
@@ -117,24 +126,25 @@ usage() {
   cat <<EOF
 Usage: $0 [OPTIONS]
 
-Build an Alpine APK repository from .apk packages.
+Build a signed Alpine APK repository from .apk packages.
 
 Options:
   -i, --input-dir DIR       Directory containing .apk files (default: dist/packages)
   -o, --output-dir DIR      Output directory for repository (default: dist/apk-repo)
   -v, --alpine-version VER  Alpine version (default: v3.19)
-  -k, --rsa-key PATH        RSA private key for signing
-  --unsigned                Skip signing (for local testing)
+  -k, --rsa-key PATH        The PEM RSA private key (default: APK_SIGNING_KEY)
+  -n, --key-name NAME       The key's name, without .rsa.pub (default: APK_KEY_NAME)
+  --keys-dir DIR            The trusted keys; signing with any other key is refused
+                            (default: packaging/keys/apk)
   --repo-path PATH          Repository path structure (default: \${ALPINE_VERSION}/main)
-                            Use 'packages/main' for install.sh test compatibility
   -h, --help                Show this help message
 
 Environment Variables:
-  APK_RSA_KEY               Path to RSA private key file
-  APK_RSA_KEY_CONTENT       RSA private key content (base64)
+  APK_SIGNING_KEY           base64 of the PEM RSA private key
+  APK_KEY_NAME              the key's name, without .rsa.pub
 
 Example:
-  APK_RSA_KEY=/path/to/key.rsa $0 -i dist/packages -o dist/apk-repo
+  APK_SIGNING_KEY="\$(base64 -w0 key.rsa)" APK_KEY_NAME=<keyname> $0 -i dist/packages -o dist/apk-repo
 EOF
 }
 
@@ -157,9 +167,13 @@ while [[ $# -gt 0 ]]; do
     RSA_KEY="$2"
     shift 2
     ;;
-  --unsigned)
-    UNSIGNED=true
-    shift
+  -n | --key-name)
+    KEY_NAME="$2"
+    shift 2
+    ;;
+  --keys-dir)
+    KEYS_DIR="$2"
+    shift 2
     ;;
   --repo-path)
     REPO_PATH="$2"
@@ -196,81 +210,65 @@ fi
 
 log_info "Found ${#APK_FILES[@]} .apk file(s) in ${INPUT_DIR}"
 
-# Validate RSA key if signing is enabled
-if [[ "${UNSIGNED}" == "false" ]]; then
-  # Check for key from environment content (CI use case)
-  if [[ -n "${APK_RSA_KEY_CONTENT:-}" ]] && [[ -z "${RSA_KEY}" ]]; then
-    log_info "Using RSA key from APK_RSA_KEY_CONTENT environment variable"
-    RSA_KEY_TMP=$(mktemp)
-    echo "${APK_RSA_KEY_CONTENT}" | base64 -d >"${RSA_KEY_TMP}"
-    RSA_KEY="${RSA_KEY_TMP}"
-    trap 'rm -f "${RSA_KEY_TMP}"' EXIT
-  fi
-
-  if [[ -z "${RSA_KEY}" ]]; then
-    log_error "RSA key not specified. Either set APK_RSA_KEY, use --rsa-key, or use --unsigned"
+for tool in apk openssl python3; do
+  if ! command -v "${tool}" >/dev/null 2>&1; then
+    log_error "${tool} not found (enter the Nix dev shell)"
     exit 1
   fi
+done
 
-  if [[ ! -f "${RSA_KEY}" ]]; then
-    log_error "RSA key file not found: ${RSA_KEY}"
+# The signing key: from --rsa-key, else infra's APK_SIGNING_KEY (base64 of
+# the PEM), written to a private temporary file that is removed at exit.
+WORK_DIR="$(mktemp -d)"
+chmod 700 "${WORK_DIR}"
+trap 'rm -rf "${WORK_DIR:?}"' EXIT
+if [[ -z "${RSA_KEY}" ]]; then
+  if [[ -z "${APK_SIGNING_KEY:-}" ]]; then
+    log_error "No signing key: set APK_SIGNING_KEY (base64 of the PEM RSA private key) or use --rsa-key; the repository is always signed"
     exit 1
   fi
-
-  log_info "Using RSA key: ${RSA_KEY}"
+  RSA_KEY="${WORK_DIR}/signing.rsa"
+  (
+    umask 077
+    printf '%s' "${APK_SIGNING_KEY}" | base64 -d >"${RSA_KEY}"
+  ) || {
+    log_error "APK_SIGNING_KEY is not base64"
+    exit 1
+  }
 fi
-
-# Check for required tools
-# apk-tools provides `apk index` command
-# If not available, we will use a fallback approach
-HAVE_APK_TOOLS=false
-if command -v apk >/dev/null 2>&1; then
-  HAVE_APK_TOOLS=true
-  log_info "Using apk-tools for index generation"
-else
-  log_warn "apk-tools not found - will generate index manually with tar"
-  # Ensure we have tar and gzip
-  if ! command -v tar >/dev/null 2>&1; then
-    log_error "tar not found. Please install tar."
-    exit 1
-  fi
-fi
-
-# Check for openssl (needed for signing)
-if [[ "${UNSIGNED}" == "false" ]] && ! command -v openssl >/dev/null 2>&1; then
-  log_error "openssl not found. Please install it or use --unsigned"
+if [[ ! -f "${RSA_KEY}" ]]; then
+  log_error "RSA key file not found: ${RSA_KEY}"
   exit 1
 fi
+if [[ -z "${KEY_NAME}" ]]; then
+  log_error "No key name: set APK_KEY_NAME (the key's name, without .rsa.pub) or use --key-name"
+  exit 1
+fi
+# Only a trusted key signs: hosts verify with the keys of KEYS_DIR, which
+# agent-harbor-keys installs. apk_keys.py names the remedy for an empty
+# directory (packaging/keys/apk/README.md).
+if ! python3 -I "${APK_KEYS}" require-signing-key "${KEYS_DIR}" "${KEY_NAME}" "${RSA_KEY}"; then
+  log_error "Refusing to sign the Alpine repository with ${KEY_NAME}: its public half is not a key in ${KEYS_DIR}"
+  exit 1
+fi
+log_info "Signing with ${KEY_NAME}.rsa.pub (trusted in ${KEYS_DIR})"
 
-# Group packages by architecture
-# Alpine APK filenames follow: package-version-release.apk
-# We need to check the Architecture field from each package
+# Group packages by architecture, from each package's .PKGINFO.
 declare -A ARCH_PACKAGES
 
 for apk_file in "${APK_FILES[@]}"; do
-  # Extract architecture from package metadata
-  # APK files are gzipped tarballs with a .PKGINFO file
   ARCH=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null | grep "^arch = " | cut -d' ' -f3 || echo "x86_64")
 
-  # Normalize architecture names
   case "${ARCH}" in
-  x86_64 | amd64)
-    ARCH="x86_64"
-    ;;
-  aarch64 | arm64)
-    ARCH="aarch64"
-    ;;
-  noarch)
-    # noarch packages go in all architecture directories
-    ARCH="noarch"
-    ;;
+  x86_64 | amd64) ARCH="x86_64" ;;
+  aarch64 | arm64) ARCH="aarch64" ;;
+  noarch) ARCH="noarch" ;;
   *)
     log_warn "Unknown architecture '${ARCH}' for $(basename "${apk_file}"), defaulting to x86_64"
     ARCH="x86_64"
     ;;
   esac
 
-  # Add to architecture group
   if [[ -z "${ARCH_PACKAGES[$ARCH]:-}" ]]; then
     ARCH_PACKAGES[$ARCH]="${apk_file}"
   else
@@ -285,236 +283,113 @@ if [[ -z "${REPO_PATH}" ]]; then
   REPO_PATH="${ALPINE_VERSION}/main"
 fi
 
-# Create output directory structure
 log_info "Creating repository structure in ${OUTPUT_DIR}"
 log_info "Repository path: ${REPO_PATH}"
 mkdir -p "${OUTPUT_DIR}/${REPO_PATH}"
-mkdir -p "${OUTPUT_DIR}/keys"
 
-# Process each architecture
+# noarch packages (agent-harbor-keys) go into the directory of every
+# architecture the input has packages for, x86_64 when it has none.
+NOARCH_TARGETS=()
+for ARCH in "${!ARCH_PACKAGES[@]}"; do
+  [[ "${ARCH}" == "noarch" ]] || NOARCH_TARGETS+=("${ARCH}")
+done
+[[ ${#NOARCH_TARGETS[@]} -gt 0 ]] || NOARCH_TARGETS=("x86_64")
+
+# copy_package APK DIR: copy APK into DIR under Alpine's file name,
+# <name>-<version>.apk (nFPM names it <name>_<version>_<arch>.apk), and sign
+# the copy with RSA256.
+copy_package() {
+  local apk_file="$1" dir="$2" pkginfo name version dest
+  pkginfo=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null || true)
+  name=$(echo "${pkginfo}" | grep "^pkgname = " | cut -d' ' -f3)
+  version=$(echo "${pkginfo}" | grep "^pkgver = " | cut -d' ' -f3)
+  if [[ -z "${name}" || -z "${version}" ]]; then
+    log_error "Could not read the name and version of $(basename "${apk_file}")"
+    exit 1
+  fi
+  dest="${dir}/${name}-${version}.apk"
+  log_info "  Copying and signing: $(basename "${apk_file}") -> $(basename "${dest}")"
+  cp "${apk_file}" "${dest}"
+  python3 -I "${APK_KEYS}" sign package "${RSA_KEY}" "${KEY_NAME}" "${dest}"
+}
+
 for ARCH in "${!ARCH_PACKAGES[@]}"; do
   if [[ "${ARCH}" == "noarch" ]]; then
-    # noarch packages should be copied to all architectures
-    # For now, we put them in x86_64
-    TARGET_ARCH="x86_64"
+    TARGET_ARCHS=("${NOARCH_TARGETS[@]}")
   else
-    TARGET_ARCH="${ARCH}"
+    TARGET_ARCHS=("${ARCH}")
   fi
-
-  ARCH_DIR="${OUTPUT_DIR}/${REPO_PATH}/${TARGET_ARCH}"
-  mkdir -p "${ARCH_DIR}"
-
-  log_info "Processing ${TARGET_ARCH} packages..."
-
-  # Copy packages to architecture directory
-  # Alpine APK expects filenames in the format: {name}-{version}.apk
-  # But nfpm generates: {name}_{version}_{arch}.apk
-  # We need to rename during copy to match Alpine's expected naming
   IFS=':' read -ra FILES <<<"${ARCH_PACKAGES[$ARCH]}"
-  for apk_file in "${FILES[@]}"; do
-    # Extract package name and version from .PKGINFO inside the APK
-    PKGINFO=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null || true)
-    PKG_NAME=$(echo "${PKGINFO}" | grep "^pkgname = " | cut -d' ' -f3)
-    PKG_VER=$(echo "${PKGINFO}" | grep "^pkgver = " | cut -d' ' -f3)
-
-    if [[ -n "${PKG_NAME}" ]] && [[ -n "${PKG_VER}" ]]; then
-      # Use Alpine's expected naming convention: {name}-{version}.apk
-      DEST_NAME="${PKG_NAME}-${PKG_VER}.apk"
-      log_info "  Copying: $(basename "${apk_file}") -> ${DEST_NAME}"
-      cp "${apk_file}" "${ARCH_DIR}/${DEST_NAME}"
-    else
-      # Fallback: copy as-is if we can't extract metadata
-      log_warn "  Could not extract metadata from $(basename "${apk_file}"), copying as-is"
-      cp "${apk_file}" "${ARCH_DIR}/"
-    fi
+  for TARGET_ARCH in "${TARGET_ARCHS[@]}"; do
+    mkdir -p "${OUTPUT_DIR}/${REPO_PATH}/${TARGET_ARCH}"
+    for apk_file in "${FILES[@]}"; do
+      copy_package "${apk_file}" "${OUTPUT_DIR}/${REPO_PATH}/${TARGET_ARCH}"
+    done
   done
 done
 
-# Also copy noarch packages to aarch64 if we have aarch64 packages
-if [[ -n "${ARCH_PACKAGES[noarch]:-}" ]] && [[ -n "${ARCH_PACKAGES[aarch64]:-}" ]]; then
-  AARCH64_DIR="${OUTPUT_DIR}/${REPO_PATH}/aarch64"
-  mkdir -p "${AARCH64_DIR}"
-  IFS=':' read -ra FILES <<<"${ARCH_PACKAGES[noarch]}"
-  for apk_file in "${FILES[@]}"; do
-    # Extract package name and version for proper naming
-    PKGINFO=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null || true)
-    PKG_NAME=$(echo "${PKGINFO}" | grep "^pkgname = " | cut -d' ' -f3)
-    PKG_VER=$(echo "${PKGINFO}" | grep "^pkgver = " | cut -d' ' -f3)
-
-    if [[ -n "${PKG_NAME}" ]] && [[ -n "${PKG_VER}" ]]; then
-      DEST_NAME="${PKG_NAME}-${PKG_VER}.apk"
-      cp "${apk_file}" "${AARCH64_DIR}/${DEST_NAME}"
-    else
-      cp "${apk_file}" "${AARCH64_DIR}/"
-    fi
-  done
-fi
-
-# Generate APKINDEX for each architecture directory
+# Generate, sign and check the APKINDEX of each architecture directory.
 for ARCH_DIR in "${OUTPUT_DIR}/${REPO_PATH}"/*/; do
-  if [[ ! -d "${ARCH_DIR}" ]]; then
-    continue
-  fi
-
+  [[ -d "${ARCH_DIR}" ]] || continue
   ARCH=$(basename "${ARCH_DIR}")
   log_info "Generating APKINDEX for ${ARCH}..."
-
-  # Generate the index
-  if [[ "${HAVE_APK_TOOLS}" == "true" ]]; then
-    # Use apk-tools native index generation
-    # Note: apk index requires the packages to be in the current directory or uses absolute paths
-    # --allow-untrusted is needed because nfpm-built packages may have embedded signatures
-    # that are not trusted by the apk tools in the build environment
-    (
-      cd "${ARCH_DIR}"
-      apk index --allow-untrusted -o APKINDEX.unsigned.tar.gz ./*.apk
-    )
-  else
-    # Manual index generation using tar
-    # APKINDEX format: plain text file with package metadata blocks separated by blank lines
-    # Then gzipped and tarred as APKINDEX.tar.gz
-    log_info "  Generating index manually..."
-
-    APKINDEX_FILE="${ARCH_DIR}/APKINDEX"
-    : >"${APKINDEX_FILE}"
-
-    for apk_file in "${ARCH_DIR}"/*.apk; do
-      if [[ ! -f "${apk_file}" ]]; then
-        continue
-      fi
-
-      # Extract PKGINFO from package
-      PKGINFO=$(tar -xzf "${apk_file}" -O .PKGINFO 2>/dev/null || true)
-
-      if [[ -z "${PKGINFO}" ]]; then
-        log_warn "  Could not extract .PKGINFO from $(basename "${apk_file}")"
-        continue
-      fi
-
-      # Get checksum (SHA1) of the package
-      CHECKSUM=$(sha1sum "${apk_file}" | cut -d' ' -f1)
-
-      # Get file size
-      SIZE=$(stat -c%s "${apk_file}")
-
-      # Convert PKGINFO to APKINDEX format
-      # APKINDEX uses single-letter prefixes:
-      # C: checksum, P: package name, V: version, A: architecture
-      # S: installed size, I: installed size, T: description
-      # U: URL, L: license, o: origin, m: maintainer
-      # t: timestamp, c: commit, D: depends, p: provides
-      {
-        # Checksum (Q: is for old-style, C: is for new-style SHA256)
-        echo "C:Q1${CHECKSUM}"
-
-        # Parse PKGINFO and convert to APKINDEX format
-        PKG_NAME=$(echo "${PKGINFO}" | grep "^pkgname = " | cut -d' ' -f3)
-        PKG_VER=$(echo "${PKGINFO}" | grep "^pkgver = " | cut -d' ' -f3)
-        PKG_ARCH=$(echo "${PKGINFO}" | grep "^arch = " | cut -d' ' -f3)
-        PKG_DESC=$(echo "${PKGINFO}" | grep "^pkgdesc = " | cut -d' ' -f3-)
-        PKG_URL=$(echo "${PKGINFO}" | grep "^url = " | cut -d' ' -f3)
-        PKG_LICENSE=$(echo "${PKGINFO}" | grep "^license = " | cut -d' ' -f3)
-        PKG_SIZE=$(echo "${PKGINFO}" | grep "^size = " | cut -d' ' -f3)
-        PKG_DEPENDS=$(echo "${PKGINFO}" | grep "^depend = " | cut -d' ' -f3 | tr '\n' ' ')
-        PKG_PROVIDES=$(echo "${PKGINFO}" | grep "^provides = " | cut -d' ' -f3 | tr '\n' ' ')
-
-        echo "P:${PKG_NAME:-unknown}"
-        echo "V:${PKG_VER:-0}"
-        echo "A:${PKG_ARCH:-x86_64}"
-        echo "S:${SIZE}"
-        echo "I:${PKG_SIZE:-${SIZE}}"
-        [[ -n "${PKG_DESC}" ]] && echo "T:${PKG_DESC}"
-        [[ -n "${PKG_URL}" ]] && echo "U:${PKG_URL}"
-        [[ -n "${PKG_LICENSE}" ]] && echo "L:${PKG_LICENSE}"
-        [[ -n "${PKG_DEPENDS}" ]] && echo "D:${PKG_DEPENDS}"
-        [[ -n "${PKG_PROVIDES}" ]] && echo "p:${PKG_PROVIDES}"
-
-        # Empty line to separate packages
-        echo ""
-      } >>"${APKINDEX_FILE}"
-    done
-
-    # Create the tarball
-    (
-      cd "${ARCH_DIR}"
-      tar -czf APKINDEX.unsigned.tar.gz APKINDEX
-      rm -f APKINDEX
-    )
+  (
+    cd "${ARCH_DIR}"
+    rm -f APKINDEX.tar.gz
+    # --keys-dir: apk reads the packages' signatures with the trusted keys,
+    # never --allow-untrusted. --rewrite-arch: apk fetches
+    # <repository>/<package arch>/<file>, so a noarch package is indexed as
+    # this directory's architecture, as Alpine's own repositories do
+    # (apk-index(8)).
+    apk index --keys-dir "${KEYS_DIR}" --rewrite-arch "${ARCH}" -o APKINDEX.tar.gz ./*.apk
+  )
+  python3 -I "${APK_KEYS}" sign index "${RSA_KEY}" "${KEY_NAME}" "${ARCH_DIR}APKINDEX.tar.gz"
+  # The index and every package must verify against the trusted keys alone.
+  if ! python3 -I "${APK_KEYS}" verify "${KEYS_DIR}" "${ARCH_DIR}APKINDEX.tar.gz" "${ARCH_DIR}"*.apk >/dev/null; then
+    log_error "${ARCH_DIR}: a signature is missing or does not verify against ${KEYS_DIR}"
+    exit 1
   fi
-
-  # Sign the index if signing is enabled
-  if [[ "${UNSIGNED}" == "false" ]]; then
-    log_info "  Signing APKINDEX..."
-
-    # Sign with RSA key using abuild-sign if available, otherwise openssl
-    if command -v abuild-sign >/dev/null 2>&1; then
-      # abuild-sign is the standard Alpine signing tool
-      abuild-sign -k "${RSA_KEY}" "${ARCH_DIR}/APKINDEX.unsigned.tar.gz"
-      mv "${ARCH_DIR}/APKINDEX.unsigned.tar.gz" "${ARCH_DIR}/APKINDEX.tar.gz"
-    else
-      # Manual signing with openssl
-      # APK signature format: .SIGN.RSA.<keyname>.rsa.pub prepended to tar
-      KEY_NAME=$(basename "${RSA_KEY}" .rsa)
-      KEY_NAME="${KEY_NAME:-agent-harbor}"
-
-      # Create signature file
-      openssl dgst -sha1 -sign "${RSA_KEY}" \
-        -out "${ARCH_DIR}/.SIGN.RSA.${KEY_NAME}.rsa.pub" \
-        "${ARCH_DIR}/APKINDEX.unsigned.tar.gz"
-
-      # Create signed tarball: signature file + unsigned tarball content
-      # The signature goes in a separate control section
-      (
-        cd "${ARCH_DIR}"
-        # Extract the unsigned tarball
-        gunzip -c APKINDEX.unsigned.tar.gz >APKINDEX.unsigned.tar
-
-        # Create a new tarball with the signature prepended
-        tar -cf APKINDEX.tar ".SIGN.RSA.${KEY_NAME}.rsa.pub"
-        cat APKINDEX.unsigned.tar >>APKINDEX.tar
-        gzip -9 APKINDEX.tar
-        mv APKINDEX.tar.gz APKINDEX.tar.gz.new
-
-        # Clean up
-        rm -f APKINDEX.unsigned.tar APKINDEX.unsigned.tar.gz ".SIGN.RSA.${KEY_NAME}.rsa.pub"
-        mv APKINDEX.tar.gz.new APKINDEX.tar.gz
-      )
-    fi
-  else
-    # Just rename the unsigned index
-    mv "${ARCH_DIR}/APKINDEX.unsigned.tar.gz" "${ARCH_DIR}/APKINDEX.tar.gz"
-  fi
-
-  log_info "  APKINDEX created: ${ARCH_DIR}/APKINDEX.tar.gz"
+  log_info "  APKINDEX created and signed: ${ARCH_DIR}APKINDEX.tar.gz"
 done
 
-# Export the public RSA key for users to import
-if [[ "${UNSIGNED}" == "false" ]]; then
-  log_info "Exporting public RSA key..."
-  KEY_NAME=$(basename "${RSA_KEY}" .rsa)
-  KEY_NAME="${KEY_NAME:-agent-harbor}"
-  openssl rsa -in "${RSA_KEY}" -pubout -out "${OUTPUT_DIR}/keys/${KEY_NAME}.rsa.pub" 2>/dev/null
-  log_info "Public key exported to ${OUTPUT_DIR}/keys/${KEY_NAME}.rsa.pub"
-fi
+# Serve the trusted keys: keys/<keyname>.rsa.pub, byte for byte the files
+# agent-harbor-keys installs and the install script pins.
+rm -rf "${OUTPUT_DIR:?}/keys"
+mkdir -p "${OUTPUT_DIR}/keys"
+while IFS= read -r key_file; do
+  cp "${KEYS_DIR}/${key_file}" "${OUTPUT_DIR}/keys/${key_file}"
+done < <(python3 -I "${APK_KEYS}" names "${KEYS_DIR}")
+log_info "Serving the trusted keys in ${OUTPUT_DIR}/keys/"
 
 # Create a README for the repository
 cat >"${OUTPUT_DIR}/README.md" <<'EOF'
 # Agent Harbor Alpine Repository
 
-This is the official Alpine APK repository for Agent Harbor.
+This is the official Alpine APK repository for Agent Harbor. Its index and
+every package are signed with RSA and SHA-256.
 
 ## Quick Setup
 
+The install script does this, and checks the key against the SHA-256 it pins
+before trusting it:
+
 ```bash
-# Download and install the public key
-wget -O /etc/apk/keys/agent-harbor.rsa.pub https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+curl -fsSL https://install.agent-harbor.com | sh
+```
+
+By hand:
+
+```bash
+# Download the public key named in keys/, check it, and install it
+wget -P /etc/apk/keys/ https://apk.agent-harbor.com/keys/<keyname>.rsa.pub
+sha256sum /etc/apk/keys/<keyname>.rsa.pub
 
 # Add the repository (Alpine 3.19)
 echo "https://apk.agent-harbor.com/v3.19/main" >> /etc/apk/repositories
 
-# Update and install
+# Update and install; agent-harbor-keys keeps the key current
 apk update
-apk add agent-harbor
+apk add agent-harbor-keys agent-harbor
 ```
 
 ## Available Packages
@@ -524,51 +399,23 @@ apk add agent-harbor
 | `agent-harbor` | `ah`, `oq`, the snapshot daemon, ah-lib and the desktop app | Agent Harbor: the package to install |
 | `agent-harbor-fs` | AgentHarborFS (`agentharborfs-fuse`, `agentharborfs-daemon`) | Installed with `agent-harbor`; alone for filesystem mounts only |
 | `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | Installed with `agent-harbor` |
+| `agent-harbor-keys` | The keys the repository is signed with | Installed with `agent-harbor` |
 
-`agent-harbor` installs the other two at its own version. The CLI-only `agent-harbor-cli` of
-v0.6.17 and earlier is retired.
+`agent-harbor` installs the other three at its own version. The CLI-only
+`agent-harbor-cli` of v0.6.17 and earlier is retired.
 
 The `.apk` carries the CLI core. The desktop app and browser automation need glibc and are not
 supported on Alpine.
 
-### Install Options
-
-```bash
-# Agent Harbor (recommended)
-apk add agent-harbor
-
-# AgentHarborFS alone
-apk add agent-harbor-fs
-```
-
 ## Supported Versions
 
-- Alpine Linux 3.19
-- Alpine Linux 3.20 (edge)
+- Alpine Linux 3.19 and later
 
 ## Architectures
 
 - x86_64 (amd64)
-- aarch64 (arm64)
-
-## Manual Key Installation
-
-If you prefer to verify the key manually:
-
-```bash
-# Download the key
-wget https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
-
-# Verify the key (check against published fingerprint)
-openssl rsa -pubin -in agent-harbor.rsa.pub -text -noout
-
-# Install the key
-sudo cp agent-harbor.rsa.pub /etc/apk/keys/
-```
 
 ## Updating
-
-Once installed from the repository, Agent Harbor updates automatically with apk:
 
 ```bash
 apk update && apk upgrade
@@ -577,8 +424,7 @@ apk update && apk upgrade
 ## Uninstalling
 
 ```bash
-apk del agent-harbor
-rm /etc/apk/keys/agent-harbor.rsa.pub
+apk del agent-harbor agent-harbor-keys
 # Remove the repository line from /etc/apk/repositories
 ```
 
@@ -595,19 +441,10 @@ echo ""
 echo "Repository location: ${OUTPUT_DIR}"
 echo "Alpine version: ${ALPINE_VERSION}"
 echo "Packages added: ${#APK_FILES[@]}"
+echo "Signed with: ${KEY_NAME}.rsa.pub (verified against ${KEYS_DIR})"
 echo ""
 echo "Repository structure:"
 find "${OUTPUT_DIR}" -type f \( -name "*.apk" -o -name "APKINDEX.tar.gz" -o -name "*.rsa.pub" \) 2>/dev/null | head -20 | sed 's/^/  /'
-echo ""
-
-if [[ "${UNSIGNED}" == "true" ]]; then
-  log_warn "Repository was built WITHOUT RSA signing (--unsigned)"
-  log_warn "This is suitable for local testing only."
-else
-  echo "RSA signing: Enabled"
-  echo "Public key: ${OUTPUT_DIR}/keys/"
-fi
-
 echo ""
 echo "To test locally with Docker:"
 echo "  ./scripts/verify-alpine-repo.sh ${OUTPUT_DIR}"

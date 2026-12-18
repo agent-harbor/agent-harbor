@@ -1,31 +1,47 @@
 #!/usr/bin/env bash
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-# cspell:words keyrings rockylinux
+# cspell:words keyrings rockylinux lsign
 #
-# The install script trusts the APT and DNF/YUM repositories only through the
-# keyring package (specs/Packaging.md § "The release key and its keyring
-# package", Checks; approved 2026-12-11 by ZK).
+# The install script trusts every repository only through its keyring
+# package (specs/Packaging.md § "The release key and its keyring package",
+# Checks, and § "Signed Arch and Alpine repositories"; approved 2026-12-11 by
+# ZK).
 #
 # This runs CI's end-to-end harness (scripts/build-test-repos.sh,
 # scripts/serve-test-repos.sh, scripts/verify-install-script-e2e.sh) on
 # packages built here, so it runs on a developer host without the multi-hour
 # package build:
-#   1. build-test-repos.sh signs the APT and YUM repositories with a throwaway
-#      key it generates, writes that key's public half to keys/, and replaces
-#      the keyring packages with ones that carry it;
-#   2. on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9 and fedora:41,
-#      the bundle, pinned to that key and run without SKIP_GPG_CHECK, installs
-#      agent-harbor-archive-keyring, agent-harbor and tmux from those
-#      repositories; afterwards the source or .repo names the keyring
-#      package's file, the package owns it, and `apt-get update` (which fails
-#      once the file is moved away) or `dnf makecache` verifies the repository
-#      through it (verify-install-script-e2e.sh);
-#   3. negative controls: the bundle refuses a served keyring that holds a key
-#      outside its pinned list (the pinned key plus another one) on debian:12
-#      and rockylinux:9, and a bundle pinned to packaging/keys/ refuses the
-#      throwaway key; each writes no keyring file and no repository
-#      configuration.
+#   1. build-test-repos.sh signs the APT, YUM and Arch repositories with a
+#      throwaway OpenPGP key and the Alpine repository with a throwaway RSA
+#      key, both generated at test time, writes their public halves to keys/
+#      (keys/apk/ for the RSA key), and replaces the keyring packages with
+#      ones that carry them. The Arch database signatures are real files, and
+#      the Alpine root serves keys/<keyname>.rsa.pub;
+#   2. on debian:12, ubuntu:22.04, ubuntu:24.04, rockylinux:9, fedora:41,
+#      archlinux:latest, alpine:3.19 and alpine:latest, the bundle, pinned to
+#      those keys, installs the format's keyring package, agent-harbor and
+#      tmux from those repositories with every signature check on; afterwards
+#      the keyring package owns its files, and `apt-get update`, `dnf
+#      makecache`, `pacman -Syy` or `apk update` verifies the repository
+#      through them, and (except DNF) fails once they are taken away
+#      (verify-install-script-e2e.sh);
+#   3. negative controls, each of which must leave the host's trust and
+#      repository configuration untouched:
+#      - a served OpenPGP keyring that holds a key outside the pinned list
+#        (the pinned key plus another one) is refused on debian:12,
+#        rockylinux:9 and archlinux:latest; a bundle pinned to
+#        packaging/keys/ refuses the throwaway key (APT and Arch);
+#      - a served Alpine key whose SHA-256 is not the pinned one is refused
+#        on alpine:3.19, and the production bundle, which pins no Alpine key
+#        (packaging/keys/apk/ holds none yet), refuses the APK route;
+#      - a repository whose database or index is unsigned, or whose package
+#        signature is missing, is refused by pacman or apk themselves: the
+#        install fails and agent-harbor is not installed;
+#   4. the release gate's checks, scripts/verify-arch-repo.sh and
+#      scripts/verify-alpine-repo.sh, accept and install from the signed
+#      repositories and refuse each unsigned variant, an .apk without its
+#      signature included, and a keys directory that is not the signer's.
 #
 # Mock justification: the package payloads are stand-ins
 # (tests/lib/nfpm_packages.py stages them; `ah` is a small script that
@@ -34,14 +50,15 @@
 # agentharborfs-fuse print a line), and the packages depend only on each
 # other (keep_only_own_depends), because the real payloads need the
 # multi-hour Nix build and the Electron libraries a large download. The
-# packages are real nFPM packages of the real configs, the keyring package is
-# the real one, and the install script, the repository scripts, the signing,
-# the containers' package managers and their signature checks are real. The
-# containers use the host network for the distributions' own packages (tmux,
-# gnupg, ca-certificates).
+# packages are real nFPM packages of the real configs, the keyring packages
+# are the real ones, and the install script, the repository scripts, the
+# signing, the containers' package managers and their signature checks are
+# real. The containers use the host network for the distributions' own
+# packages (tmux, gnupg, ca-certificates, bash).
 #
 # Opt-in: needs docker, network and the dev shell (nfpm, reprepro,
-# createrepo_c, rpm). Run with `just test-install-script-signed-repos`.
+# createrepo_c, rpm, repo-add, apk, openssl). Run with
+# `just test-install-script-signed-repos`.
 
 set -uo pipefail
 
@@ -59,7 +76,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for tool in docker nfpm reprepro createrepo_c rpm dpkg-deb python3; do
+for tool in docker nfpm reprepro createrepo_c rpm dpkg-deb repo-add apk openssl bsdtar python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "install-script-signed-repos-test: ${tool} not found (enter the Nix dev shell; docker is needed)" >&2
     exit 2
@@ -114,15 +131,16 @@ for name in ("oq", "agentharborfs-fuse", "agentharborfs-daemon"):
     payload.write_text(f"#!/bin/sh\necho '{name} 0.6.17 (stand-in)'\n")
     payload.chmod(0o755)
 for name in ("agent-harbor", "agent-harbor-fs", "agent-harbor-ai-tools"):
-    for packager in ("deb", "rpm"):
+    for packager in ("deb", "rpm", "archlinux", "apk"):
         package = build(keep_only_own_depends(config_text(name, variables), keep_keyring=True), packager,
                         stage_dir / "out" / name / packager)
         package.rename(dist / package.name)
-# The keyring package of the real keys, as the release builds it: the test
-# repositories must replace it with the throwaway key's.
-for packager in ("deb", "rpm"):
-    package = build(config_text("agent-harbor-archive-keyring", variables), packager,
-                    stage_dir / "out" / "keyring" / packager)
+# The keyring packages of the real keys (the .apk one of the stand-in key),
+# as the release builds them: the test repositories must replace them with
+# the throwaway keys'.
+for keyring, packager in (("agent-harbor-archive-keyring", "deb"), ("agent-harbor-archive-keyring", "rpm"),
+                          ("agent-harbor-keyring", "archlinux"), ("agent-harbor-keys", "apk")):
+    package = build(config_text(keyring, variables), packager, stage_dir / "out" / keyring / packager)
     package.rename(dist / package.name)
 PY
   fail "building the stand-in packages (log: ${log})"
@@ -135,17 +153,33 @@ if ! "${root}/scripts/build-test-repos.sh" -i "$dist" -o "$repos" >>"$log" 2>&1;
   fail "build-test-repos.sh failed (log: ${log})"
   exit 1
 fi
-mapfile -t keys < <(find "${repos}/keys" -name '*.asc' -printf '%f\n')
-release_key="$(find "${root}/packaging/keys" -name '*.asc' -printf '%f\n')"
+mapfile -t keys < <(find "${repos}/keys" -maxdepth 1 -name '*.asc' -printf '%f\n')
+release_key="$(find "${root}/packaging/keys" -maxdepth 1 -name '*.asc' -printf '%f\n')"
 if [[ "${#keys[@]}" -eq 1 && "${keys[0]}" != "${release_key}" ]]; then
-  pass "build-test-repos.sh wrote one throwaway key: ${keys[0]%.asc}"
+  pass "build-test-repos.sh wrote one throwaway OpenPGP key: ${keys[0]%.asc}"
 else
   fail "build-test-repos.sh keys/: ${keys[*]:-none} (the release key is ${release_key})"
 fi
 throwaway="${keys[0]%.asc}"
+mapfile -t apk_keys < <(find "${repos}/keys/apk" -name '*.rsa.pub' -printf '%f\n' 2>/dev/null)
+if [[ "${#apk_keys[@]}" -eq 1 ]] && python3 -I "${root}/scripts/apk_keys.py" names "${repos}/keys/apk" >/dev/null 2>&1; then
+  pass "build-test-repos.sh wrote one throwaway 4096-bit RSA key: ${apk_keys[0]}"
+else
+  fail "build-test-repos.sh keys/apk/: ${apk_keys[*]:-none}"
+fi
+apk_key="${apk_keys[0]:-none}"
+
 served="$(python3 -I "${root}/scripts/archive_keyring.py" keyring-fingerprints "${repos}/apt/agent-harbor-archive-keyring.pgp" 2>&1)"
 if [[ "$served" == "$throwaway" ]]; then pass "the APT repository serves the throwaway key's keyring"; else fail "the APT repository serves: ${served}"; fi
-# The keyring package in the repository carries the throwaway key, not the release key.
+served="$(python3 -I "${root}/scripts/archive_keyring.py" keyring-fingerprints "${repos}/arch/agent-harbor-archive-keyring.asc" 2>&1)"
+if [[ "$served" == "$throwaway" ]]; then pass "the Arch repository serves the throwaway key's keyring"; else fail "the Arch repository serves: ${served}"; fi
+if cmp -s "${repos}/apk/keys/${apk_key}" "${repos}/keys/apk/${apk_key}" &&
+  [[ "$(find "${repos}/apk/keys" -type f | wc -l)" -eq 1 ]]; then
+  pass "the Alpine repository serves keys/${apk_key} and nothing else there"
+else
+  fail "the Alpine repository's keys/: $(find "${repos}/apk/keys" -type f -printf '%f ' 2>/dev/null)"
+fi
+# The keyring packages in the repositories carry the throwaway keys, not the release ones.
 pool_deb="$(find "${repos}/apt/pool" -name 'agent-harbor-archive-keyring_*_all.deb' -print -quit)"
 if [[ -n "$pool_deb" ]] && dpkg-deb --fsys-tarfile "$pool_deb" | tar -xOf - ./usr/share/keyrings/agent-harbor-archive-keyring.pgp |
   cmp -s - "${repos}/apt/agent-harbor-archive-keyring.pgp"; then
@@ -153,10 +187,43 @@ if [[ -n "$pool_deb" ]] && dpkg-deb --fsys-tarfile "$pool_deb" | tar -xOf - ./us
 else
   fail "the APT repository's keyring package does not carry the served keyring (${pool_deb:-none})"
 fi
-if [[ "$(find "$repos/apt/pool" "$repos/yum/packages" -type f -name 'agent-harbor-archive-keyring[_-][0-9]*' | wc -l)" -eq 2 ]]; then
-  pass "one keyring package in each of the APT and YUM repositories"
+arch_keyring="$(find "${repos}/arch/x86_64" -name 'agent-harbor-keyring-*-any.pkg.tar.zst' -print -quit)"
+if [[ -n "$arch_keyring" ]] &&
+  [[ "$(bsdtar -xOf "$arch_keyring" usr/share/pacman/keyrings/agent-harbor-trusted)" == "${throwaway}:4:" ]]; then
+  pass "the Arch repository's agent-harbor-keyring trusts the throwaway key"
 else
-  fail "keyring packages: $(find "$repos" -name 'agent-harbor-archive-keyring*' | tr '\n' ' ')"
+  fail "the Arch repository's agent-harbor-keyring (${arch_keyring:-none}) does not trust ${throwaway}"
+fi
+apk_keys_package="$(find "${repos}/apk/v3.19/main/x86_64" -name 'agent-harbor-keys-*.apk' -print -quit)"
+if [[ -n "$apk_keys_package" ]] && bsdtar -xOf "$apk_keys_package" "etc/apk/keys/${apk_key}" 2>/dev/null |
+  cmp -s - "${repos}/keys/apk/${apk_key}"; then
+  pass "the Alpine repository's agent-harbor-keys carries the throwaway key"
+else
+  fail "the Alpine repository's agent-harbor-keys (${apk_keys_package:-none}) does not carry ${apk_key}"
+fi
+apt_yum_keyrings="$(find "$repos/apt/pool" "$repos/yum/packages" -type f -name 'agent-harbor-archive-keyring[_-][0-9]*' | wc -l)"
+arch_keyrings="$(find "$repos/arch" -type f -name 'agent-harbor-keyring-[0-9]*.pkg.tar.zst' | wc -l)"
+apk_keyrings="$(find "$repos/apk" -type f -name 'agent-harbor-keys-[0-9]*.apk' | wc -l)"
+if [[ "$apt_yum_keyrings" -eq 2 && "$arch_keyrings" -eq 1 && "$apk_keyrings" -eq 1 ]]; then
+  pass "one keyring package in each repository"
+else
+  fail "keyring packages: $(find "$repos" -name 'agent-harbor-*keyring*' -o -name 'agent-harbor-keys*' | tr '\n' ' ')"
+fi
+# Object storage keeps no symlink: the database signatures are real files.
+for file in agent-harbor.db agent-harbor.db.sig agent-harbor.files agent-harbor.files.sig; do
+  if [[ -f "${repos}/arch/x86_64/${file}" && ! -L "${repos}/arch/x86_64/${file}" ]]; then
+    pass "arch/x86_64/${file} is a regular file"
+  else
+    fail "arch/x86_64/${file} is missing or a symlink"
+  fi
+done
+# The repository checks of the release accept these repositories (the
+# container installs run in step 2).
+if python3 -I "${root}/scripts/apk_keys.py" verify "${repos}/keys/apk" "${repos}"/apk/v3.19/main/x86_64/APKINDEX.tar.gz \
+  "${repos}"/apk/v3.19/main/x86_64/*.apk >>"$log" 2>&1; then
+  pass "every Alpine index and package carries a valid RSA256 signature"
+else
+  fail "an Alpine index or package is not validly signed (log: ${log})"
 fi
 
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -165,13 +232,13 @@ if ! "${root}/scripts/serve-test-repos.sh" -d "$repos" -p "$port" --background -
   exit 1
 fi
 for _ in $(seq 1 50); do
-  curl -fsS "http://localhost:${port}/apt/agent-harbor-archive-keyring.pgp" -o /dev/null 2>/dev/null && break
+  curl -fsS "http://127.0.0.1:${port}/apt/agent-harbor-archive-keyring.pgp" -o /dev/null 2>/dev/null && break
   sleep 0.2
 done
 
-# --- 2. the five distributions -------------------------------------------------
-for distro in debian:12 ubuntu:22.04 ubuntu:24.04 rockylinux:9 fedora:41; do
-  if "${root}/scripts/verify-install-script-e2e.sh" --repo-url "http://localhost:${port}" \
+# --- 2. the eight distributions ------------------------------------------------
+for distro in debian:12 ubuntu:22.04 ubuntu:24.04 rockylinux:9 fedora:41 archlinux:latest alpine:3.19 alpine:latest; do
+  if "${root}/scripts/verify-install-script-e2e.sh" --repo-url "http://127.0.0.1:${port}" \
     --keys-dir "${repos}/keys" --skip-webui "$distro" >>"$log" 2>&1; then
     pass "${distro}: installed from the throwaway-signed repository and verified it through the keyring package"
   else
@@ -179,40 +246,162 @@ for distro in debian:12 ubuntu:22.04 ubuntu:24.04 rockylinux:9 fedora:41; do
   fi
 done
 
+# A host that ran the v0.6.17 installer has an [agent-harbor] section with
+# `SigLevel = Optional TrustAll`. A re-run must leave one section that
+# requires signatures, and install from the signed repository through it.
+old_section="${work}/v0.6.17-pacman-section"
+# shellcheck disable=SC2016 # $arch is pacman's variable, written literally
+printf '\n[agent-harbor]\nSigLevel = Optional TrustAll\nServer = http://127.0.0.1:%s/arch/$arch\n' "$port" >"$old_section"
+bundle_rerun="${work}/bundle-rerun"
+"${root}/scripts/bundle-install-script.sh" --without-windows --keys-dir "${repos}/keys" "$bundle_rerun" >>"$log" 2>&1
+rerun_out="$(docker run --rm --network host -v "${bundle_rerun}/install.sh:/install.sh:ro" -v "${old_section}:/old-section:ro" \
+  -e NO_COLOR=true -e "ARCH_REPO_URL=http://127.0.0.1:${port}/arch" archlinux:latest sh -c '
+cat /old-section >>/etc/pacman.conf
+sh -s -- --yes </install.sh >/dev/null 2>&1; status=$?
+echo "SECTIONS $(grep -c "^\[agent-harbor\]" /etc/pacman.conf)"
+grep -A2 "^\[agent-harbor\]" /etc/pacman.conf
+pacman -Q agent-harbor >/dev/null 2>&1 && echo INSTALLED
+exit $status' 2>&1)"
+rerun_status=$?
+printf '$ re-run over a v0.6.17 pacman section: exit %s\n%s\n' "$rerun_status" "$rerun_out" >>"$log"
+if [[ "$rerun_status" -eq 0 && "$rerun_out" == *"SECTIONS 1"* && "$rerun_out" == *"SigLevel = Required DatabaseRequired"* &&
+  "$rerun_out" != *TrustAll* && "$rerun_out" == *INSTALLED* ]]; then
+  pass "a re-run over a v0.6.17 [agent-harbor] section leaves one section that requires signatures"
+else
+  fail "a re-run over a v0.6.17 [agent-harbor] section: exit ${rerun_status}; $(tr '\n' ' ' <<<"$rerun_out")"
+fi
+
 # --- 3. negative controls ------------------------------------------------------
 bundle_pinned="${work}/bundle-pinned"
 bundle_release="${work}/bundle-release"
 "${root}/scripts/bundle-install-script.sh" --without-windows --keys-dir "${repos}/keys" "$bundle_pinned" >>"$log" 2>&1
 "${root}/scripts/bundle-install-script.sh" --without-windows "$bundle_release" >>"$log" 2>&1
 
-# refused NAME IMAGE BUNDLE ENV...: the bundle must stop with the refusal and
-# leave no keyring file and no repository configuration.
+# What a refusal must leave untouched: every keyring file and repository
+# configuration the script could write, and pacman's keyring.
+LEFT_BEHIND='for f in /usr/share/keyrings/agent-harbor-archive-keyring.pgp /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor \
+  /etc/apt/sources.list.d/agent-harbor.list /etc/yum.repos.d/agent-harbor.repo /etc/apk/keys/'"${apk_key}"'; do
+  [ ! -e "$f" ] || echo "LEFT-BEHIND $f"
+done
+if [ -f /etc/pacman.conf ] && grep -q "^\[agent-harbor\]" /etc/pacman.conf; then echo "LEFT-BEHIND [agent-harbor] in pacman.conf"; fi
+if [ -f /etc/apk/repositories ] && grep -q "127.0.0.1" /etc/apk/repositories; then echo "LEFT-BEHIND /etc/apk/repositories line"; fi
+if command -v pacman-key >/dev/null 2>&1 && pacman-key --list-keys '"${throwaway}"' >/dev/null 2>&1; then echo "LEFT-BEHIND the key in pacman'"'"'s keyring"; fi'
+
+# refused NAME IMAGE BUNDLE NEEDLE ENV...: the bundle must stop with a message
+# holding NEEDLE and leave nothing behind (LEFT_BEHIND).
 refused() {
-  local name="$1" image="$2" bundle="$3" output status
-  shift 3
+  local name="$1" image="$2" bundle="$3" needle="$4" output status kv
+  shift 4
   local env_args=()
-  local kv
   for kv in "$@"; do env_args+=(-e "$kv"); done
   output="$(docker run --rm --network host -v "${bundle}/install.sh:/install.sh:ro" -e NO_COLOR=true "${env_args[@]}" \
     "$image" sh -c 'sh -s -- --yes </install.sh; status=$?
-for f in /usr/share/keyrings/agent-harbor-archive-keyring.pgp /etc/pki/rpm-gpg/RPM-GPG-KEY-agent-harbor \
-  /etc/apt/sources.list.d/agent-harbor.list /etc/yum.repos.d/agent-harbor.repo; do
-  [ ! -e "$f" ] || echo "LEFT-BEHIND $f"
-done
+'"${LEFT_BEHIND}"'
 exit $status' 2>&1)"
   status=$?
   printf '$ refused %s (%s): exit %s\n%s\n' "$name" "$image" "$status" "$output" >>"$log"
-  if [[ "$status" -ne 0 && "$output" == *"Refusing the repository keyring"* && "$output" != *LEFT-BEHIND* ]]; then
+  if [[ "$status" -ne 0 && "$output" == *"$needle"* && "$output" != *LEFT-BEHIND* ]]; then
     pass "${name}: refused, nothing written"
   else
-    fail "${name}: exit ${status}; refusal $([[ "$output" == *"Refusing the repository keyring"* ]] && echo shown || echo missing); $(grep -o 'LEFT-BEHIND [^ ]*' <<<"$output" | tr '\n' ' ')"
+    fail "${name}: exit ${status}; refusal $([[ "$output" == *"$needle"* ]] && echo shown || echo missing); $(grep -o 'LEFT-BEHIND .*' <<<"$output" | tr '\n' ' ')"
+  fi
+}
+
+# not_installed NAME IMAGE ENV...: the pinned bundle's install must fail,
+# refused by the package manager, and agent-harbor must not be installed.
+not_installed() {
+  local name="$1" image="$2" output status kv
+  shift 2
+  local env_args=()
+  for kv in "$@"; do env_args+=(-e "$kv"); done
+  output="$(docker run --rm --network host -v "${bundle_pinned}/install.sh:/install.sh:ro" -e NO_COLOR=true \
+    "${env_args[@]}" "$image" sh -c 'sh -s -- --yes </install.sh; status=$?
+if command -v pacman >/dev/null 2>&1; then pacman -Q agent-harbor >/dev/null 2>&1 && echo INSTALLED; fi
+if command -v apk >/dev/null 2>&1; then apk info -e agent-harbor >/dev/null 2>&1 && echo INSTALLED; fi
+exit $status' 2>&1)"
+  status=$?
+  printf '$ not_installed %s (%s): exit %s\n%s\n' "$name" "$image" "$status" "$output" >>"$log"
+  if [[ "$status" -ne 0 && "$output" != *INSTALLED* ]]; then
+    pass "${name}: the package manager refused it, agent-harbor not installed"
+  else
+    fail "${name}: exit ${status}$([[ "$output" == *INSTALLED* ]] && echo ', agent-harbor installed')"
   fi
 }
 
 refused "a bundle pinned to packaging/keys against the throwaway key (APT)" debian:12 "$bundle_release" \
-  "APT_REPO_URL=http://localhost:${port}/apt"
+  "Refusing the repository keyring" "APT_REPO_URL=http://127.0.0.1:${port}/apt"
+refused "a bundle pinned to packaging/keys against the throwaway key (Arch)" archlinux:latest "$bundle_release" \
+  "Refusing the repository keyring" "ARCH_REPO_URL=http://127.0.0.1:${port}/arch"
+refused "the production bundle, which pins no Alpine key (APK)" alpine:3.19 "$bundle_release" \
+  "pins no Alpine repository key" "APK_REPO_URL=http://127.0.0.1:${port}/apk"
 
-# The served keyrings gain a key outside the pinned list.
+# Repositories the package managers must refuse, beside the good ones: an
+# Arch database without its signatures, an Arch package without its
+# signature, and an Alpine index without its signature.
+cp -a "${repos}/arch" "${repos}/arch-unsigned-db"
+rm -f "${repos}"/arch-unsigned-db/x86_64/agent-harbor.{db,files}{,.tar.gz}.sig
+cp -a "${repos}/arch" "${repos}/arch-unsigned-package"
+rm -f "${repos}"/arch-unsigned-package/x86_64/agent-harbor-0*.pkg.tar.zst.sig
+cp -a "${repos}/apk" "${repos}/apk-unsigned-index"
+python3 -I - "${repos}/apk-unsigned-index/v3.19/main/x86_64/APKINDEX.tar.gz" "$root" >>"$log" 2>&1 <<'PY'
+import sys
+from pathlib import Path
+
+index, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root / "scripts"))
+import apk_keys  # noqa: E402
+
+segment, signed, rest = apk_keys.split(index.read_bytes())
+assert segment is not None, "the index was signed"
+index.write_bytes(signed + rest)
+PY
+not_installed "an Arch database without its signatures" archlinux:latest "ARCH_REPO_URL=http://127.0.0.1:${port}/arch-unsigned-db"
+not_installed "an Arch package without its signature" archlinux:latest "ARCH_REPO_URL=http://127.0.0.1:${port}/arch-unsigned-package"
+not_installed "an unsigned Alpine index (apk 2)" alpine:3.19 "APK_REPO_URL=http://127.0.0.1:${port}/apk-unsigned-index"
+not_installed "an unsigned Alpine index (apk 3)" alpine:latest "APK_REPO_URL=http://127.0.0.1:${port}/apk-unsigned-index"
+
+# The release gate's repository checks (scripts/verify-arch-repo.sh and
+# scripts/verify-alpine-repo.sh, as build-and-upload-repos runs them, with
+# the test keys): each accepts the signed repository and installs from it,
+# and fails on a missing signature of the database, a package or the index.
+# An .apk without its signature is caught here even though apk itself would
+# install it from a trusted index.
+cp -a "${repos}/apk" "${repos}/apk-unsigned-package"
+python3 -I - "${repos}/apk-unsigned-package/v3.19/main/x86_64" "$root" >>"$log" 2>&1 <<'PY'
+import sys
+from pathlib import Path
+
+directory, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root / "scripts"))
+import apk_keys  # noqa: E402
+
+(package,) = [path for path in directory.glob("agent-harbor-0*.apk")]
+segment, signed, rest = apk_keys.split(package.read_bytes())
+assert segment is not None, "the package was signed"
+package.write_bytes(signed + rest)
+PY
+# gate NAME SCRIPT KEYS REPO WANT: run the gate script and expect WANT (pass or fail).
+gate() {
+  local name="$1" script="$2" keys_dir="$3" repo="$4" want="$5" status
+  "${root}/scripts/${script}" --skip-gui --package agent-harbor --keys-dir "$keys_dir" "$repo" >>"$log" 2>&1
+  status=$?
+  if [[ "$want" == pass && "$status" -eq 0 ]] || [[ "$want" == fail && "$status" -ne 0 ]]; then
+    pass "${name}: ${script} $([[ "$want" == pass ]] && echo accepts it || echo refuses it)"
+  else
+    fail "${name}: ${script} exited ${status}, want ${want} (log: ${log})"
+  fi
+}
+gate "the signed Arch repository" verify-arch-repo.sh "${repos}/keys" "${repos}/arch" pass
+gate "an Arch database without its signatures" verify-arch-repo.sh "${repos}/keys" "${repos}/arch-unsigned-db" fail
+gate "an Arch package without its signature" verify-arch-repo.sh "${repos}/keys" "${repos}/arch-unsigned-package" fail
+gate "the signed Arch repository against packaging/keys" verify-arch-repo.sh "${root}/packaging/keys" "${repos}/arch" fail
+gate "the signed Alpine repository" verify-alpine-repo.sh "${repos}/keys/apk" "${repos}/apk" pass
+gate "an unsigned Alpine index" verify-alpine-repo.sh "${repos}/keys/apk" "${repos}/apk-unsigned-index" fail
+gate "an Alpine package without its signature" verify-alpine-repo.sh "${repos}/keys/apk" "${repos}/apk-unsigned-package" fail
+gate "the signed Alpine repository against packaging/keys/apk (no key)" verify-alpine-repo.sh "${root}/packaging/keys/apk" "${repos}/apk" fail
+
+# The served keys change: a keyring with a key outside the pinned list, and
+# an Alpine key file with other bytes (another RSA key's).
 outsider_home="$(mktemp -d)"
 gpg_bin="$(bash -c 'source "$1/scripts/lib/gnupg-tools.sh"; gnupg_tool gpg' _ "$root")"
 "$gpg_bin" --homedir "$outsider_home" --batch --quiet --passphrase '' \
@@ -226,10 +415,16 @@ rm -rf "${outsider_home:?}"
 python3 -I "${root}/scripts/archive_keyring.py" build "${work}/two-keys" "${work}/two-keys-out" >>"$log" 2>&1
 cp "${work}/two-keys-out/agent-harbor-archive-keyring.pgp" "${repos}/apt/"
 cp "${work}/two-keys-out/agent-harbor-archive-keyring.asc" "${repos}/yum/"
+cp "${work}/two-keys-out/agent-harbor-archive-keyring.asc" "${repos}/arch/"
+openssl genrsa 4096 2>/dev/null | openssl rsa -pubout -out "${repos}/apk/keys/${apk_key}" 2>/dev/null
 refused "a served keyring with a key outside the pinned list (APT)" debian:12 "$bundle_pinned" \
-  "APT_REPO_URL=http://localhost:${port}/apt"
+  "Refusing the repository keyring" "APT_REPO_URL=http://127.0.0.1:${port}/apt"
 refused "a served keyring with a key outside the pinned list (DNF)" rockylinux:9 "$bundle_pinned" \
-  "YUM_REPO_URL=http://localhost:${port}/yum"
+  "Refusing the repository keyring" "YUM_REPO_URL=http://127.0.0.1:${port}/yum"
+refused "a served keyring with a key outside the pinned list (Arch)" archlinux:latest "$bundle_pinned" \
+  "Refusing the repository keyring" "ARCH_REPO_URL=http://127.0.0.1:${port}/arch"
+refused "a served Alpine key whose SHA-256 is not pinned (APK)" alpine:3.19 "$bundle_pinned" \
+  "Refusing the repository key" "APK_REPO_URL=http://127.0.0.1:${port}/apk"
 
 if [[ "$failures" -ne 0 ]]; then
   echo "install-script-signed-repos-test: ${failures} of $((checks + failures)) checks failed; log: ${log}" >&2

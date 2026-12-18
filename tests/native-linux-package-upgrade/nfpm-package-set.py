@@ -28,10 +28,11 @@ expanded, and:
 - points ELECTRON_DIR and AHLIB_DIR at stand-in trees: a stub Electron app,
   which nothing in the guest starts;
 - drops every dependency on a distribution package except `tmux` and
-  `fuse3`, the dependency on agent-harbor-archive-keyring (the harnesses
-  install the three packages that carry payloads; the keyring package is
-  covered by tests/nfpm_package_relations_test.py and the install-script
-  tests), and every `recommends:`/`suggests:` list. Kept: the relations
+  `fuse3`, the dependency on the format's keyring package
+  (agent-harbor-archive-keyring, agent-harbor-keyring or agent-harbor-keys:
+  the harnesses install the three packages that carry payloads; the keyring
+  packages are covered by tests/nfpm_package_relations_test.py and the
+  install-script tests), and every `recommends:`/`suggests:` list. Kept: the relations
   between Agent Harbor's own packages, the apk's negated dependencies
   (`!name`, its conflicts), and the two packages the prepared base images
   carry (prepare-*-package-base.sh). The Incus guests install from an offline
@@ -67,7 +68,10 @@ RELATION_BLOCK = re.compile(
 
 def kept(item: str) -> bool:
     name = item.split("- ", 1)[1].strip().strip("'\"")
-    if name.startswith("agent-harbor-archive-keyring"):
+    # The keyring packages (one per format) carry no payload: the harnesses
+    # install the three that do.
+    if re.split(r"[ =<>(]", name, maxsplit=1)[0] in ("agent-harbor-archive-keyring", "agent-harbor-keyring",
+                                                      "agent-harbor-keys"):
         return False
     return name.startswith(("!", "agent-harbor")) or re.split(r"[ =<>(]", name, maxsplit=1)[0] in \
         KEPT_DISTRIBUTION_DEPENDS

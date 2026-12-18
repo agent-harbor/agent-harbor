@@ -14,15 +14,17 @@
 #   2. The repository is properly configured
 #   3. Packages are installed successfully
 #   4. Installed binaries work (ah --version, ah webui smoke test)
-#   5. On APT and DNF/YUM hosts, the repository is trusted through the keyring
-#      package (specs/Packaging.md § "The release key and its keyring
-#      package"): the bundle pins the throwaway key the test repositories are
-#      signed with (--keys-dir, from scripts/build-test-repos.sh), it runs
-#      without SKIP_GPG_CHECK, the source or .repo names the keyring
-#      package's file, agent-harbor-archive-keyring owns that file, and
-#      `apt-get update` or `dnf makecache` then verifies the repository
-#      through it. Arch and Alpine repositories are unsigned and run with
-#      SKIP_GPG_CHECK=true.
+#   5. On every host, the repository is trusted through the keyring package
+#      (specs/Packaging.md § "The release key and its keyring package" and §
+#      "Signed Arch and Alpine repositories"): the bundle pins the throwaway
+#      keys the test repositories are signed with (--keys-dir, from
+#      scripts/build-test-repos.sh), the format's keyring package owns its
+#      files, and the package manager then verifies the repository through
+#      them: `apt-get update` or `dnf makecache` through the APT or YUM
+#      keyring file, `pacman -Syy` through the keys agent-harbor-keyring
+#      populated into pacman's keyring, `apk update` through the key files
+#      agent-harbor-keys installs. Where a negative control is possible, the
+#      same check fails once those keys are taken away.
 #
 # Usage:
 #   ./scripts/verify-install-script-e2e.sh [OPTIONS] <distro>
@@ -31,7 +33,7 @@
 #   --repo-url URL          Base URL for test repositories (default: http://host.docker.internal:8080)
 #   --install-script PATH   Script to test (default: the bundle of install/, built here)
 #   --keys-dir DIR          The trusted keys the bundle pins (build-test-repos.sh's
-#                           <output-dir>/keys); required to bundle for APT and DNF/YUM
+#                           <output-dir>/keys); required to bundle
 #   --skip-webui            Skip the webui smoke test
 #   -h, --help              Show this help message
 #
@@ -39,7 +41,7 @@
 #   ubuntu:24.04, ubuntu:22.04, debian:12
 #   fedora:40, fedora:41, rockylinux:9, almalinux:9
 #   archlinux:latest
-#   alpine:latest
+#   alpine:latest, alpine:3.19
 #
 # Example:
 #   # Test on Ubuntu 24.04 with local repo server
@@ -68,7 +70,7 @@ TEST_ALL=false
 DEBIAN_DISTROS=("ubuntu:24.04" "ubuntu:22.04" "debian:12")
 RHEL_DISTROS=("fedora:40" "fedora:41" "rockylinux:9" "almalinux:9")
 ARCH_DISTROS=("archlinux:latest")
-ALPINE_DISTROS=("alpine:latest")
+ALPINE_DISTROS=("alpine:latest" "alpine:3.19")
 
 ALL_DISTROS=("${DEBIAN_DISTROS[@]}" "${RHEL_DISTROS[@]}" "${ARCH_DISTROS[@]}" "${ALPINE_DISTROS[@]}")
 
@@ -204,8 +206,8 @@ test_distro() {
     local keys_args=()
     if [[ -n "${KEYS_DIR}" ]]; then
       keys_args=(--keys-dir "${KEYS_DIR}")
-    elif [[ "${distro_type}" == apt || "${distro_type}" == yum ]]; then
-      log_error "--keys-dir is required for ${distro}: the APT and YUM test repositories are signed"
+    else
+      log_error "--keys-dir is required: every test repository is signed with a throwaway key"
       return 1
     fi
     BUNDLE_DIR="$(mktemp -d)"
@@ -237,13 +239,16 @@ test_distro() {
     # which can fail due to firewall rules or Docker networking issues
     docker_extra_args+=("--network=host")
 
-    # When using --network=host, translate host.docker.internal to localhost
-    effective_repo_url="${REPO_BASE_URL//host.docker.internal/localhost}"
+    # When using --network=host, translate host.docker.internal and
+    # localhost to 127.0.0.1, where serve-test-repos.sh listens (0.0.0.0).
+    # Busybox wget, the Alpine image's only downloader, takes the first
+    # address of `localhost`, ::1, and does not fall back to IPv4.
+    effective_repo_url="${REPO_BASE_URL//host.docker.internal/127.0.0.1}"
+    effective_repo_url="${effective_repo_url//localhost/127.0.0.1}"
   fi
 
-  # Prepare environment variables for the container. SKIP_GPG_CHECK only for
-  # the unsigned Arch and Alpine repositories: APT and DNF/YUM have no such
-  # path, and their test repositories are signed.
+  # Prepare environment variables for the container: the repository URL of
+  # the family. No variable skips a signature check: there is none.
   local env_vars=()
   env_vars+=("-e" "NO_COLOR=true")
 
@@ -251,9 +256,7 @@ test_distro() {
   # key and its keyring package", Checks): the configuration names the
   # package's file, the package owns it, and the package manager verifies the
   # repository through it.
-  local keyring_test='
-echo "[keyring] SKIPPED: the ${DISTRO_TYPE} repository is not signed"
-'
+  local keyring_test=""
   case "${distro_type}" in
   apt)
     env_vars+=("-e" "APT_REPO_URL=${effective_repo_url}/apt")
@@ -296,12 +299,47 @@ echo "      PASSED: dnf makecache verifies the repository through ${keyring}, ow
 '
     ;;
   arch)
-    env_vars+=("-e" "SKIP_GPG_CHECK=true")
     env_vars+=("-e" "ARCH_REPO_URL=${effective_repo_url}/arch")
+    keyring_test='
+echo "[keyring] Verifying the repository through agent-harbor-keyring..."
+grep -qx "SigLevel = Required DatabaseRequired" /etc/pacman.conf
+owner="$(pacman -Qqo /usr/share/pacman/keyrings/agent-harbor.gpg)"
+[ "${owner}" = agent-harbor-keyring ] || { echo "ERROR: agent-harbor.gpg belongs to ${owner:-no package}" >&2; exit 1; }
+for f in agent-harbor-trusted agent-harbor-revoked; do
+  [ "$(pacman -Qqo "/usr/share/pacman/keyrings/${f}")" = agent-harbor-keyring ]
+done
+pacman -Syy --noconfirm >/tmp/sync.log 2>&1 || { cat /tmp/sync.log >&2; echo "ERROR: pacman -Syy did not verify the repository" >&2; exit 1; }
+# Negative control: without the keys in pacman'"'"'s keyring the same sync
+# fails; the keyring package'"'"'s populate step brings them back.
+fprs="$(cut -d: -f1 /usr/share/pacman/keyrings/agent-harbor-trusted)"
+for fpr in ${fprs}; do pacman-key --delete "${fpr}" >/dev/null 2>&1; done
+if pacman -Syy --noconfirm >/tmp/sync.log 2>&1; then echo "ERROR: pacman -Syy passed without the keys" >&2; exit 1; fi
+pacman-key --populate agent-harbor >/dev/null 2>&1
+pacman -Syy --noconfirm >/tmp/sync.log 2>&1 || { cat /tmp/sync.log >&2; echo "ERROR: pacman -Syy failed after pacman-key --populate agent-harbor" >&2; exit 1; }
+echo "      PASSED: pacman verifies the database through the keys agent-harbor-keyring populates, and fails without them."
+'
     ;;
   apk)
-    env_vars+=("-e" "SKIP_GPG_CHECK=true")
     env_vars+=("-e" "APK_REPO_URL=${effective_repo_url}/apk")
+    keyring_test='
+echo "[keyring] Verifying the repository through agent-harbor-keys..."
+keys="$(apk info -qL agent-harbor-keys | grep "^etc/apk/keys/")"
+[ -n "${keys}" ] || { echo "ERROR: agent-harbor-keys installs no key" >&2; exit 1; }
+for key in ${keys}; do
+  owner="$(apk info -q --who-owns "/${key}")"
+  [ "${owner}" = agent-harbor-keys ] || { echo "ERROR: /${key} belongs to ${owner:-no package}" >&2; exit 1; }
+done
+apk update >/tmp/apk-update.log 2>&1 || { cat /tmp/apk-update.log >&2; exit 1; }
+if grep -q UNTRUSTED /tmp/apk-update.log; then cat /tmp/apk-update.log >&2; echo "ERROR: apk does not trust the index" >&2; exit 1; fi
+# Negative control: without the package'"'"'s key files the index is untrusted.
+mkdir -p /tmp/keys.moved
+for key in ${keys}; do mv "/${key}" /tmp/keys.moved/; done
+apk update >/tmp/apk-update.log 2>&1 || true
+grep -q UNTRUSTED /tmp/apk-update.log || { cat /tmp/apk-update.log >&2; echo "ERROR: apk update trusted the index without the keys" >&2; exit 1; }
+for key in ${keys}; do mv "/tmp/keys.moved/$(basename "${key}")" "/${key}"; done
+apk update >/dev/null 2>&1
+echo "      PASSED: apk verifies the index through the keys agent-harbor-keys owns, and refuses it without them."
+'
     ;;
   esac
   env_vars+=("-e" "DISTRO_TYPE=${distro_type}")

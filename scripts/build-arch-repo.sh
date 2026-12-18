@@ -7,7 +7,25 @@
 # This script generates a complete Arch Linux repository structure that can be
 # hosted on any static file server (Cloudflare Pages, R2, S3, nginx, etc.).
 # The repository follows Arch Linux repository conventions and is signed with
-# GPG for package authenticity verification.
+# the release key (specs/Packaging.md § "Signed Arch and Alpine
+# repositories"; metacraft-dev-guidelines policies/package-repository-keys.md
+# § 4.1):
+#
+#   - only a key in the trusted keys directory (--keys-dir, default
+#     packaging/keys/) signs: GPG_KEY_ID must name one, or nothing is built;
+#   - each package gets a detached signature, <package>.sig, served beside it;
+#   - the database is signed with `repo-add --sign`, and agent-harbor.db.sig
+#     and agent-harbor.files.sig are written as real files: repo-add makes
+#     them symlinks, and the upload skips symlinks;
+#   - every signature is then checked with gpgv against the keyring built
+#     from the keys directory, the keys agent-harbor-keyring installs, and a
+#     missing or failing one stops the build;
+#   - the root serves that keyring as agent-harbor-archive-keyring.asc, the
+#     file the install script checks against its pinned fingerprints.
+#
+# There is no unsigned mode: the install script requires signatures
+# (SigLevel = Required DatabaseRequired), and the tests sign their
+# repositories with a throwaway key (scripts/build-test-repos.sh).
 #
 # =============================================================================
 # PACKAGE MODEL (nFPM packages; specs/Packaging.md § Linux Packaging)
@@ -23,6 +41,7 @@
 #                          | Depends on the two below at its own version.
 #   agent-harbor-fs        | AgentHarborFS (agentharborfs-fuse, -daemon, shim)
 #   agent-harbor-ai-tools  | codex, codex-acp, claude-code-acp
+#   agent-harbor-keyring   | the keys the repository is signed with (`any`)
 #
 #   pacman has no optional dependencies that nFPM can write, so the
 #   desktop-automation stack, nodejs and chromium are hard dependencies here.
@@ -47,16 +66,17 @@
 #   -o, --output-dir DIR      Output directory for repository (default: dist/arch-repo)
 #   -n, --repo-name NAME      Repository name (default: agent-harbor)
 #   -k, --gpg-key-id ID       GPG key ID for signing (default: $GPG_KEY_ID env var)
-#   --unsigned                Skip GPG signing (for local testing)
+#   --keys-dir DIR            The trusted keys (default: packaging/keys)
 #   -h, --help                Show this help message
 #
 # Environment Variables:
-#   GPG_KEY_ID                GPG key fingerprint or ID for signing packages
+#   GPG_KEY_ID                GPG key fingerprint or ID for signing packages (required)
 #   GPG_PASSPHRASE            Optional GPG passphrase (if key requires it)
 #
 # Prerequisites:
 #   - pacman (repo-add command, available in Arch or via package)
-#   - gnupg (for signing)
+#   - gnupg (for signing, and gpgv for the check)
+#   - python3 (scripts/archive_keyring.py)
 #   - .pkg.tar.zst files must exist in the input directory
 #
 # Repository Structure (output):
@@ -64,23 +84,21 @@
 #     x86_64/                     Architecture directory
 #       agent-harbor.db           Repository database, the file pacman fetches
 #                                 (a copy of agent-harbor.db.tar.gz, not repo-add's symlink)
+#       agent-harbor.db.sig       its signature, a regular file
 #       agent-harbor.db.tar.gz    Repository database
-#       agent-harbor.db.tar.gz.sig GPG signature (if signed)
+#       agent-harbor.db.tar.gz.sig its signature
 #       agent-harbor.files        Files database, a copy of agent-harbor.files.tar.gz
+#       agent-harbor.files.sig    its signature, a regular file
 #       agent-harbor.files.tar.gz Files database
-#       agent-harbor.files.tar.gz.sig GPG signature (if signed)
+#       agent-harbor.files.tar.gz.sig its signature
 #       *.pkg.tar.zst             Package files
-#       *.pkg.tar.zst.sig         Package signatures (if signed)
-#     gpg-key.asc                 Public GPG key
+#       *.pkg.tar.zst.sig         Package signatures
+#     agent-harbor-archive-keyring.asc  the trusted keys, armoured
 #     agent-harbor.conf           Pacman repository configuration
 #     README.md                   Repository documentation
 #
 # Example:
-#   # Build repository with GPG signing
-#   GPG_KEY_ID=ABC123 ./scripts/build-arch-repo.sh -i dist/packages -o dist/arch-repo
-#
-#   # Build repository without signing (local testing)
-#   ./scripts/build-arch-repo.sh --unsigned
+#   GPG_KEY_ID=<fingerprint> ./scripts/build-arch-repo.sh -i dist/packages -o dist/arch-repo
 #
 # References:
 #   - https://wiki.archlinux.org/title/Pacman/Tips_and_tricks#Custom_local_repository
@@ -89,12 +107,16 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/repo-signing-keys.sh
+source "${SCRIPT_DIR}/lib/repo-signing-keys.sh"
+
 # Default values
 INPUT_DIR="dist/packages"
 OUTPUT_DIR="dist/arch-repo"
 REPO_NAME="agent-harbor"
 GPG_KEY_ID="${GPG_KEY_ID:-}"
-UNSIGNED=false
+KEYS_DIR="${REPO_DEFAULT_KEYS_DIR}"
 
 # Repository metadata
 REPO_BASEURL="https://arch.agent-harbor.com"
@@ -127,11 +149,12 @@ Options:
   -o, --output-dir DIR      Output directory for repository (default: dist/arch-repo)
   -n, --repo-name NAME      Repository name (default: agent-harbor)
   -k, --gpg-key-id ID       GPG key ID for signing
-  --unsigned                Skip GPG signing (for local testing)
+  --keys-dir DIR            The trusted keys; signing with any other key is refused
+                            (default: packaging/keys)
   -h, --help                Show this help message
 
 Environment Variables:
-  GPG_KEY_ID                GPG key fingerprint or ID for signing
+  GPG_KEY_ID                GPG key fingerprint or ID for signing (required)
   GPG_PASSPHRASE            Optional GPG passphrase
 
 Example:
@@ -158,9 +181,9 @@ while [[ $# -gt 0 ]]; do
     GPG_KEY_ID="$2"
     shift 2
     ;;
-  --unsigned)
-    UNSIGNED=true
-    shift
+  --keys-dir)
+    KEYS_DIR="$2"
+    shift 2
     ;;
   -h | --help)
     usage
@@ -194,22 +217,17 @@ fi
 
 log_info "Found ${#PKG_FILES[@]} package file(s) in ${INPUT_DIR}"
 
-# Validate GPG key if signing is enabled
-if [[ "${UNSIGNED}" == "false" ]]; then
-  if [[ -z "${GPG_KEY_ID}" ]]; then
-    log_error "GPG_KEY_ID not set. Either set the environment variable, use --gpg-key-id, or use --unsigned"
-    exit 1
-  fi
-
-  # Verify the GPG key exists
-  if ! gpg --list-keys "${GPG_KEY_ID}" >/dev/null 2>&1; then
-    log_error "GPG key not found in keyring: ${GPG_KEY_ID}"
-    log_error "Available keys:"
-    gpg --list-keys --keyid-format long 2>/dev/null | grep -E "^pub|^uid" || true
-    exit 1
-  fi
-  log_info "Using GPG key: ${GPG_KEY_ID}"
+# The signing key: required, and only a trusted one. Hosts verify with the
+# keyring of KEYS_DIR (agent-harbor-keyring).
+if [[ -z "${GPG_KEY_ID}" ]]; then
+  log_error "GPG_KEY_ID not set: set the environment variable or use --gpg-key-id (the repository is always signed)"
+  exit 1
 fi
+if ! repo_require_trusted_signing_key "${KEYS_DIR}" "${GPG_KEY_ID}"; then
+  log_error "Refusing to sign with ${GPG_KEY_ID}: it is not a trusted key in ${KEYS_DIR}"
+  exit 1
+fi
+log_info "Using GPG key: ${GPG_KEY_ID} (trusted in ${KEYS_DIR})"
 
 # Check for repo-add (from pacman package)
 if ! command -v repo-add >/dev/null 2>&1; then
@@ -264,11 +282,20 @@ done
 # Create output directory structure
 log_info "Creating repository structure in ${OUTPUT_DIR}"
 
+# 'any' packages (agent-harbor-keyring) go into the directory of every
+# architecture the input has packages for, x86_64 when it has none: a
+# directory holding only them would be an architecture the repository does
+# not otherwise serve.
+ANY_TARGETS=()
+for ARCH in "${!ARCH_PACKAGES[@]}"; do
+  [[ "${ARCH}" == "any" ]] || ANY_TARGETS+=("${ARCH}")
+done
+[[ ${#ANY_TARGETS[@]} -gt 0 ]] || ANY_TARGETS=("x86_64")
+
 # Process each architecture
 for ARCH in "${!ARCH_PACKAGES[@]}"; do
   if [[ "${ARCH}" == "any" ]]; then
-    # 'any' architecture packages go in each architecture directory
-    TARGET_ARCHS=("x86_64" "aarch64")
+    TARGET_ARCHS=("${ANY_TARGETS[@]}")
   else
     TARGET_ARCHS=("${ARCH}")
   fi
@@ -285,16 +312,15 @@ for ARCH in "${!ARCH_PACKAGES[@]}"; do
       log_info "  Copying: $(basename "${pkg_file}")"
       cp "${pkg_file}" "${ARCH_DIR}/"
 
-      # Sign the package if signing is enabled
-      if [[ "${UNSIGNED}" == "false" ]]; then
-        DEST_FILE="${ARCH_DIR}/$(basename "${pkg_file}")"
-        log_info "  Signing: $(basename "${pkg_file}")"
-        gpg --batch --yes \
-          --default-key "${GPG_KEY_ID}" \
-          --detach-sign \
-          --output "${DEST_FILE}.sig" \
-          "${DEST_FILE}"
-      fi
+      # A detached binary signature beside the package; pacman always
+      # downloads it (pacman.conf(5), SigLevel).
+      DEST_FILE="${ARCH_DIR}/$(basename "${pkg_file}")"
+      log_info "  Signing: $(basename "${pkg_file}")"
+      gpg --batch --yes \
+        --local-user "${GPG_KEY_ID}" \
+        --detach-sign \
+        --output "${DEST_FILE}.sig" \
+        "${DEST_FILE}"
     done
   done
 done
@@ -308,13 +334,8 @@ for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
   ARCH=$(basename "${ARCH_DIR}")
   log_info "Generating repository database for ${ARCH}..."
 
-  # Build the repo-add command
-  REPO_ADD_ARGS=()
-
-  if [[ "${UNSIGNED}" == "false" ]]; then
-    # Sign the database
-    REPO_ADD_ARGS+=("--sign" "--key" "${GPG_KEY_ID}")
-  fi
+  # repo-add signs the database (and the files database) with the key.
+  REPO_ADD_ARGS=("--sign" "--key" "${GPG_KEY_ID}")
 
   # repo-add creates/updates the database
   # It creates both .db and .files databases
@@ -346,28 +367,51 @@ for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
       rm -f "${link:?}"
       cp "${target}" "${link}"
     done
+    for file in "${REPO_NAME}.db" "${REPO_NAME}.db.sig" "${REPO_NAME}.files" "${REPO_NAME}.files.sig"; do
+      if [[ ! -f "${file}" || -L "${file}" ]]; then
+        log_error "${ARCH_DIR}${file} is missing or not a regular file"
+        exit 1
+      fi
+    done
   )
 
   log_info "  Database created: ${ARCH_DIR}/${REPO_NAME}.db.tar.gz"
 done
 
-# Export the public GPG key for users to import
-if [[ "${UNSIGNED}" == "false" ]]; then
-  log_info "Exporting public GPG key to ${OUTPUT_DIR}/gpg-key.asc"
-  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
-fi
+# Serve the trusted keys at the repository root as the armoured keyring the
+# install script checks (agent-harbor-archive-keyring.asc), and check every
+# signature against the keyring built from them alone: what a host trusts
+# once agent-harbor-keyring is installed, never an export of the signing key.
+CHECK_KEYRING_DIR="$(mktemp -d)"
+trap 'rm -rf "${CHECK_KEYRING_DIR:?}"' EXIT
+repo_write_served_keyring "${KEYS_DIR}" "${CHECK_KEYRING_DIR}"
+cp "${CHECK_KEYRING_DIR}/${REPO_KEYRING_NAME}.asc" "${OUTPUT_DIR}/${REPO_KEYRING_NAME}.asc"
+rm -f "${OUTPUT_DIR:?}/gpg-key.asc" "${OUTPUT_DIR:?}/${REPO_KEYRING_NAME}.pgp"
+CHECK_KEYRING="${CHECK_KEYRING_DIR}/${REPO_KEYRING_NAME}.pgp"
+log_info "Verifying every signature against the archive keyring of ${KEYS_DIR}..."
+for ARCH_DIR in "${OUTPUT_DIR}"/*/; do
+  [[ -d "${ARCH_DIR}" ]] || continue
+  shopt -s nullglob
+  SIGNED_FILES=("${ARCH_DIR}"*.pkg.tar.zst "${ARCH_DIR}"*.pkg.tar.xz "${ARCH_DIR}${REPO_NAME}.db" "${ARCH_DIR}${REPO_NAME}.files")
+  shopt -u nullglob
+  for signed in "${SIGNED_FILES[@]}"; do
+    if [[ ! -f "${signed}.sig" ]] || ! repo_verify_signature "${CHECK_KEYRING}" "${signed}.sig" "${signed}" >/dev/null; then
+      log_error "${signed}: its signature is missing or does not verify against the archive keyring of ${KEYS_DIR}"
+      exit 1
+    fi
+  done
+done
 
-# Create a pacman.conf snippet for the repository
+# Create a pacman.conf snippet for the repository: signatures required for
+# the database and the packages (Arch's default for a section is
+# `Required DatabaseOptional`; pacman.conf(5)).
 cat >"${OUTPUT_DIR}/${REPO_NAME}.conf" <<EOF
 # Agent Harbor Arch Linux Repository
-# Add this to /etc/pacman.conf
-#
-# [agent-harbor]
-# SigLevel = Required DatabaseOptional
-# Server = ${REPO_BASEURL}/\$arch
+# Add this to /etc/pacman.conf, after adding the keys
+# (agent-harbor-archive-keyring.asc) to pacman's keyring.
 
 [${REPO_NAME}]
-SigLevel = $(if [[ "${UNSIGNED}" == "true" ]]; then echo "Never"; else echo "Required DatabaseOptional"; fi)
+SigLevel = Required DatabaseRequired
 Server = ${REPO_BASEURL}/\$arch
 EOF
 
@@ -379,26 +423,34 @@ This is the official Arch Linux repository for Agent Harbor.
 
 ## Quick Setup
 
-```bash
-# Import the GPG key
-sudo pacman-key --recv-keys <KEY_ID>
-sudo pacman-key --lsign-key <KEY_ID>
+The install script does this, and checks the keys against the fingerprints it
+pins before trusting them:
 
-# Or import from URL
-curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | sudo pacman-key --add -
-sudo pacman-key --lsign-key <KEY_ID>
+```bash
+curl -fsSL https://install.agent-harbor.com | sh
+```
+
+By hand:
+
+```bash
+# Add the repository's keys to pacman's keyring, and trust each one after
+# checking its fingerprint
+curl -fsSL https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc -o agent-harbor-keys.asc
+gpg --show-keys agent-harbor-keys.asc
+sudo pacman-key --init
+sudo pacman-key --add agent-harbor-keys.asc
+sudo pacman-key --lsign-key <FINGERPRINT>
 
 # Add the repository to /etc/pacman.conf
 cat << 'REPO' | sudo tee -a /etc/pacman.conf
 
 [agent-harbor]
-SigLevel = Required DatabaseOptional
+SigLevel = Required DatabaseRequired
 Server = https://arch.agent-harbor.com/$arch
 REPO
 
-# Update and install
-sudo pacman -Sy
-sudo pacman -S agent-harbor
+# Update and install; agent-harbor-keyring keeps the keys current
+sudo pacman -Syu agent-harbor-keyring agent-harbor
 ```
 
 ## Available Packages
@@ -408,8 +460,9 @@ sudo pacman -S agent-harbor
 | `agent-harbor` | `ah`, `oq`, the snapshot daemon, ah-lib and the desktop app | Agent Harbor: the package to install |
 | `agent-harbor-fs` | AgentHarborFS (`agentharborfs-fuse`, `agentharborfs-daemon`) | Installed with `agent-harbor`; alone for filesystem mounts only |
 | `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | Installed with `agent-harbor` |
+| `agent-harbor-keyring` | The keys the repository is signed with | Installed with `agent-harbor` |
 
-`agent-harbor` installs the other two at its own version. The CLI-only `agent-harbor-cli` of
+`agent-harbor` installs the other three at its own version. The CLI-only `agent-harbor-cli` of
 v0.6.17 and earlier is retired.
 
 Arch has no optional dependencies, so `agent-harbor` also installs the desktop-automation stack
@@ -439,17 +492,16 @@ sudo pacman -S agent-harbor-fs
 
 ## Verifying Package Signatures
 
-All packages are GPG-signed. Pacman will automatically verify signatures
-when `SigLevel = Required` is set.
+The database and every package are signed. pacman verifies them when
+`SigLevel = Required DatabaseRequired` is set, against the keys
+`agent-harbor-keyring` adds to its keyring.
 
-To manually verify:
+To verify by hand:
 
 ```bash
-# Verify a package signature
+gpg --show-keys agent-harbor-archive-keyring.asc
 gpg --verify agent-harbor-*.pkg.tar.zst.sig agent-harbor-*.pkg.tar.zst
-
-# Verify database signature
-gpg --verify agent-harbor.db.tar.gz.sig agent-harbor.db.tar.gz
+gpg --verify agent-harbor.db.sig agent-harbor.db
 ```
 
 ## Updating
@@ -464,9 +516,10 @@ sudo pacman -Syu
 
 ```bash
 sudo pacman -R agent-harbor
-# Remove the repository section from /etc/pacman.conf
-# Optionally remove the signing key:
-# sudo pacman-key --delete <KEY_ID>
+# Remove the repository section from /etc/pacman.conf, then:
+sudo pacman -R agent-harbor-keyring
+# Optionally remove the signing key from pacman's keyring:
+# sudo pacman-key --delete <FINGERPRINT>
 ```
 
 ## Support
@@ -487,13 +540,8 @@ echo "Repository structure:"
 find "${OUTPUT_DIR}" -type f \( -name "*.pkg.tar.*" -o -name "*.db*" -o -name "*.files*" -o -name "*.asc" -o -name "*.conf" \) 2>/dev/null | head -25 | sed 's/^/  /'
 echo ""
 
-if [[ "${UNSIGNED}" == "true" ]]; then
-  log_warn "Repository was built WITHOUT GPG signing (--unsigned)"
-  log_warn "This is suitable for local testing only."
-else
-  echo "GPG signing: Enabled (${GPG_KEY_ID})"
-  echo "Public key: ${OUTPUT_DIR}/gpg-key.asc"
-fi
+echo "Signed with: ${GPG_KEY_ID} (verified against ${KEYS_DIR})"
+echo "Served keyring: ${OUTPUT_DIR}/${REPO_KEYRING_NAME}.asc"
 
 echo ""
 echo "To test locally with Docker:"

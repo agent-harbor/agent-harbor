@@ -93,38 +93,50 @@ sudo dnf install agent-harbor
 
 ### Alpine Linux (APK)
 
+The repository's index and packages are signed with an RSA key that the
+repository serves as `keys/<keyname>.rsa.pub`. The install script checks that
+file against the SHA-256 it pins; by hand, check it against the key published
+with the release notes before you trust it.
+
 ```bash
-# Download and install the public key
-wget -O /etc/apk/keys/agent-harbor.rsa.pub https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+# Download the public key, check it, and install it
+wget -P /etc/apk/keys/ https://apk.agent-harbor.com/keys/<keyname>.rsa.pub
+sha256sum /etc/apk/keys/<keyname>.rsa.pub
 
 # Add the repository
 echo "https://apk.agent-harbor.com/v3.19/main" >> /etc/apk/repositories
 
-# Update and install
+# Update and install; agent-harbor-keys owns the key file from now on
 apk update
-apk add agent-harbor
+apk add agent-harbor-keys agent-harbor
 ```
 
 ### Arch Linux (Pacman)
 
+The database and every package are signed with the release key. pacman checks
+signatures only against its own keyring, so the key is added there once, and
+`agent-harbor-keyring` keeps it current afterwards.
+
 ```bash
-# Import the GPG key
-curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | sudo pacman-key --add -
-# Get the key ID and sign it locally
-KEY_ID=$(curl -fsSL https://arch.agent-harbor.com/gpg-key.asc | gpg --show-keys 2>/dev/null | grep -E "^      [A-F0-9]" | head -1 | tr -d " " | tail -c 17)
-sudo pacman-key --lsign-key "$KEY_ID"
+# Download the keys and show their fingerprints
+curl -fsSL https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc -o agent-harbor-keys.asc
+gpg --show-keys agent-harbor-keys.asc
+
+# After checking the fingerprints, add the keys to pacman's keyring
+sudo pacman-key --init
+sudo pacman-key --add agent-harbor-keys.asc
+sudo pacman-key --lsign-key <FINGERPRINT>
 
 # Add the repository to /etc/pacman.conf
 cat << 'EOF' | sudo tee -a /etc/pacman.conf
 
 [agent-harbor]
-SigLevel = Required DatabaseOptional
+SigLevel = Required DatabaseRequired
 Server = https://arch.agent-harbor.com/$arch
 EOF
 
 # Update and install
-sudo pacman -Sy
-sudo pacman -S agent-harbor
+sudo pacman -Syu agent-harbor-keyring agent-harbor
 ```
 
 ## Repository URLs
@@ -207,28 +219,27 @@ sudo rpm --import agent-harbor.asc
 
 ```bash
 # Download the key
-wget https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+wget https://apk.agent-harbor.com/keys/<keyname>.rsa.pub
 
-# Verify the key (check against published fingerprint)
-openssl rsa -pubin -in agent-harbor.rsa.pub -text -noout
+# Check its SHA-256 against the published one
+sha256sum <keyname>.rsa.pub
 
-# After verification, install the key
-sudo cp agent-harbor.rsa.pub /etc/apk/keys/
+# After verification, install the key under the same name
+sudo cp <keyname>.rsa.pub /etc/apk/keys/
 ```
 
 ### Arch
 
 ```bash
-# Download the key
-curl -fsSL https://arch.agent-harbor.com/gpg-key.asc -o agent-harbor.asc
+# Download the keys
+curl -fsSL https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc -o agent-harbor-keys.asc
 
-# Show the key fingerprint
-gpg --show-keys agent-harbor.asc
+# Show the key fingerprints
+gpg --show-keys agent-harbor-keys.asc
 
-# After verification, import to pacman keyring
-sudo pacman-key --add agent-harbor.asc
-KEY_ID=$(gpg --show-keys agent-harbor.asc 2>/dev/null | grep -E "^      [A-F0-9]" | head -1 | tr -d " " | tail -c 17)
-sudo pacman-key --lsign-key "$KEY_ID"
+# After verification, import to pacman keyring and sign each key locally
+sudo pacman-key --add agent-harbor-keys.asc
+sudo pacman-key --lsign-key <FINGERPRINT>
 ```
 
 ## Filesystem Snapshots Daemon (systemd)
@@ -306,12 +317,11 @@ sudo dnf remove agent-harbor
 sudo rm /etc/yum.repos.d/agent-harbor.repo
 
 # Alpine
-apk del agent-harbor
-rm /etc/apk/keys/agent-harbor.rsa.pub
+apk del agent-harbor agent-harbor-keys
 # Remove the repository line from /etc/apk/repositories
 
 # Arch
-sudo pacman -R agent-harbor
+sudo pacman -R agent-harbor agent-harbor-keyring
 # Remove the [agent-harbor] section from /etc/pacman.conf
 # Optionally remove the signing key:
 # sudo pacman-key --delete <KEY_ID>

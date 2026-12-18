@@ -43,8 +43,13 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 #   DRY-RUN MATCH: text the --dry-run output must contain (exit 0 unless the
 #   outcome is refused).
 # Known failures (production):
-#   - alpine (as of 2026-11-19): https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub answers
-#     404, so the key cannot be installed (IS-M3, the Alpine signing key).
+#   - alpine (as of 2026-12-11): the bundle pins no Alpine repository key until
+#     the production RSA key is minted and copied into packaging/keys/apk/, so
+#     the APK route refuses before any change (specs/Packaging.md § "Signed
+#     Arch and Alpine repositories").
+#   - archlinux (as of 2026-12-11): the published Arch repository is unsigned
+#     and serves no agent-harbor-archive-keyring.asc, which the installer now
+#     requires; the first release that signs it makes this row installed again.
 # alpine has no bash: --dry-run stops at the `apk add bash` it would run first.
 # Debian 11 is not listed: its LTS ended 2026-08-31, and Debian's security pool no
 # longer serves the packages its index names (operator decision, Zahary Karadjov,
@@ -60,8 +65,8 @@ EXPECTATIONS=(
   "rockylinux:9|installed|${installed}|${plan}"
   "almalinux:9|installed|${installed}|${plan}"
   "quay.io/centos/centos:stream9|installed|${installed}|${plan}"
-  "archlinux:latest|installed|${installed}|${plan}"
-  "alpine:3.20|fails|Could not fetch https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub|apk add bash"
+  "archlinux:latest|fails|Could not download the repository keyring https://arch.agent-harbor.com/agent-harbor-archive-keyring.asc|${plan}"
+  "alpine:3.20|fails|pins no Alpine repository key|apk add bash"
   "opensuse/leap:15.6|refused|${routes}|${routes}"
   "gentoo/stage3:latest|refused|${routes}|${routes}"
 )

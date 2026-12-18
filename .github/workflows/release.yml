@@ -44,6 +44,9 @@
 #   GPG_SIGNING_KEY                - Base64-encoded GPG private key for package signing
 #   GPG_KEY_ID                     - GPG key fingerprint (40 hex characters)
 #   GPG_PASSPHRASE                 - GPG key passphrase (optional, if key requires it)
+#   APK_SIGNING_KEY                - base64 of the Alpine repository's PEM RSA private key
+#   APK_KEY_NAME                   - that key's name, without .rsa.pub (its public half
+#                                    must be packaging/keys/apk/<name>.rsa.pub)
 #   CLOUDFLARE_ACCOUNT_ID          - Cloudflare account ID for R2 access
 #   CLOUDFLARE_API_TOKEN           - Cloudflare API token with cache purge permission
 #   R2_ACCESS_KEY_ID       - R2 API access key ID
@@ -79,7 +82,7 @@ on:
         type: boolean
         default: true
       republish_tag:
-        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories, the Homebrew tap staging and the signed Windows MSIs on channel 3 of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
+        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories, the Homebrew tap staging and the signed Windows MSIs on channel 3 of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on a release tag (v*): the repository job, the only one given the signing secrets, runs only for a v* tag ref, so a dispatch on a branch republishes no repository.'
         type: string
         default: ''
       # The metacraft-github-actions revision the Windows jobs run
@@ -326,6 +329,14 @@ jobs:
       - name: Build lightweight agent-harbor .rpm package
         run: just bundle-rpm
 
+      # The keys that sign the Alpine repository, from packaging/keys/apk/
+      # (specs/Packaging.md § "Signed Arch and Alpine repositories"):
+      # agent-harbor depends on this package at its own version in the .apk.
+      # It fails while that directory holds no key: the Alpine repository is
+      # never published unsigned (packaging/keys/apk/README.md).
+      - name: Build agent-harbor-keys .apk package
+        run: just bundle-keys-apk
+
       - name: Build lightweight agent-harbor-fs .apk package
         run: just bundle-apk-fs
 
@@ -335,6 +346,12 @@ jobs:
 
       - name: Build lightweight agent-harbor .apk package
         run: just bundle-apk
+
+      # The keys that sign the Arch repository, from packaging/keys/ (same
+      # section): agent-harbor depends on this package at its own version in
+      # the Arch package, and its scriptlet populates pacman's keyring.
+      - name: Build agent-harbor-keyring Arch package
+        run: just bundle-keyring-archlinux
 
       - name: Build lightweight agent-harbor-fs Arch package
         run: just bundle-archlinux-fs
@@ -355,10 +372,10 @@ jobs:
       - name: Check the unified packages carry the Electron x64 app
         run: just verify-unified-electron-app "${RUNNER_TEMP}/electron-linux-x64-app/electron-linux-x64-app.json" dist
 
-      # IS-M9: the fourteen nFPM packages themselves, before anything uploads
-      # them: each package in its formats with identical files (G3; the
-      # keyring package in the .deb and .rpm only, carrying exactly the keyring
-      # of packaging/keys),
+      # IS-M9: the sixteen nFPM packages themselves, before anything uploads
+      # them: each package in its formats with identical files (G3; each
+      # keyring package in its own formats only, carrying exactly the keys of
+      # packaging/keys and packaging/keys/apk),
       # /usr/bin/ah and /usr/bin/oq with their payloads in agent-harbor (G5),
       # the Arch and apk upgrade hooks that activate the new version (G2), and
       # an `ah` that reports the release channel; BPP-M2p: no path in two
@@ -2519,8 +2536,14 @@ jobs:
     # publish job requires them: the repositories must not move to a release
     # whose publish job cannot run. With `republish_tag` every build job is
     # skipped and the packages come from the release's own files instead.
+    #
+    # It is the only job that reads the release signing secrets (GPG_* and
+    # APK_*), so it runs only for a v* tag ref: a tag push, or a republish
+    # dispatched on a release tag. A dispatch on a branch skips it, and the
+    # `release` environment admits only v* tags as well (specs/Packaging.md
+    # § "The signing secrets in the release").
     if: >-
-      ${{ always() && !inputs.dry_run
+      ${{ startsWith(github.ref, 'refs/tags/v') && always() && !inputs.dry_run
       && (inputs.republish_tag != ''
       || (needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
@@ -2528,6 +2551,7 @@ jobs:
       && needs.verify-electron-linux.result == 'success'
       && needs.release-fleet-names-gate.result == 'success')) }}
     runs-on: [self-hosted, linux, x64, nixos]
+    environment: release
     # Read-only: the job only downloads artifacts or, on a republish, the
     # release's package files. It never writes to this repository.
     permissions:
@@ -2632,18 +2656,36 @@ jobs:
       - name: Check that every package name is declared and unique
         run: just check-repo-package-names dist/packages
 
-      # build-apt-repo.sh and build-yum-repo.sh refuse to sign unless
-      # GPG_KEY_ID names a key in packaging/keys/, serve the keyring built from
-      # that directory (agent-harbor-archive-keyring.pgp and .asc) at each
-      # root, and verify InRelease, Release.gpg, repomd.xml.asc and every .rpm
-      # against that keyring, not against the signing key's own export
-      # (specs/Packaging.md § "The release key and its keyring package").
+      # build-apt-repo.sh, build-yum-repo.sh and build-arch-repo.sh refuse to
+      # sign unless GPG_KEY_ID names a key in packaging/keys/, serve the
+      # keyring built from that directory (agent-harbor-archive-keyring.pgp
+      # and .asc; the Arch root the .asc) at each root, and verify InRelease,
+      # Release.gpg, repomd.xml.asc, every .rpm, the Arch database signatures
+      # and every Arch package signature against that keyring, not against the
+      # signing key's own export (specs/Packaging.md § "The release key and
+      # its keyring package", § "Signed Arch and Alpine repositories").
+      # The key material lives only here: a 0700 directory under the
+      # runner's temporary directory holding the GnuPG home (its private keys
+      # are 0600 files) and the Alpine build's 0600 key file. The job's last
+      # step removes it whatever happened, and the runner's own ~/.gnupg is
+      # never touched.
+      - name: Create the private signing directory
+        env:
+          RELEASE_SIGNING_DIR: ${{ runner.temp }}/release-signing
+        run: |
+          set -euo pipefail
+          rm -rf "${RELEASE_SIGNING_DIR:?}"
+          mkdir -m 700 "${RELEASE_SIGNING_DIR}"
+          mkdir -m 700 "${RELEASE_SIGNING_DIR}/gnupg"
+          echo "GNUPGHOME=${RELEASE_SIGNING_DIR}/gnupg" >>"${GITHUB_ENV}"
+
       - name: Import GPG signing key
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
         run: |
-          # Import the GPG private key for repository signing
-          echo "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
+          set -euo pipefail
+          # Import the GPG private key for repository signing into GNUPGHOME
+          printf '%s' "$GPG_SIGNING_KEY" | base64 -d | gpg --batch --import
 
           # Verify the key was imported
           gpg --list-secret-keys --keyid-format long
@@ -2657,9 +2699,8 @@ jobs:
           # reprepro uses gpgme which talks to gpg-agent; loopback pinentry
           # doesn't work with gpgme, so we preset the passphrase in the
           # agent's cache instead.
-          mkdir -p ~/.gnupg
-          chmod 700 ~/.gnupg
-          echo "allow-preset-passphrase" >> ~/.gnupg/gpg-agent.conf
+          set -euo pipefail
+          echo "allow-preset-passphrase" >>"${GNUPGHOME}/gpg-agent.conf"
           gpgconf --kill gpg-agent
           gpg-connect-agent /bye  # restart agent with new config
 
@@ -2669,7 +2710,7 @@ jobs:
           PRESET_CMD=$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase
           for KEYGRIP in $(gpg --with-keygrip --list-secret-keys "${GPG_KEY_ID}" | grep "Keygrip" | sed 's/.*Keygrip = //'); do
             echo "Presetting passphrase for keygrip: ${KEYGRIP}"
-            echo "${GPG_PASSPHRASE}" | "${PRESET_CMD}" --preset "${KEYGRIP}"
+            printf '%s\n' "${GPG_PASSPHRASE}" | "${PRESET_CMD}" --preset "${KEYGRIP}"
           done
 
       - name: Build APT repository
@@ -2688,13 +2729,30 @@ jobs:
           # Build the YUM repository
           just build-yum-repo dist/packages dist/yum-repo
 
-      # Alpine and Arch repos are built without signing for now (GPG signing
-      # for these formats uses different mechanisms than APT/YUM).
+      # The Alpine repository is signed with infra's sealed RSA key
+      # (release-apk-signing): build-alpine-repo.sh refuses unless
+      # APK_KEY_NAME's public half is in packaging/keys/apk/ and is the key of
+      # APK_SIGNING_KEY, signs every .apk and each APKINDEX.tar.gz with
+      # RSA256, checks them against packaging/keys/apk/, and serves its keys
+      # at keys/<keyname>.rsa.pub (§ "Signed Arch and Alpine repositories").
+      # build-alpine-repo.sh decodes APK_SIGNING_KEY into a 0600 file in a
+      # 0700 mktemp directory; TMPDIR puts that directory in the signing
+      # directory, so the last step removes it even if the script is killed.
       - name: Build Alpine APK repository
-        run: just build-alpine-repo-unsigned dist/packages dist/apk-repo
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+          APK_KEY_NAME: ${{ secrets.APK_KEY_NAME }}
+          TMPDIR: ${{ runner.temp }}/release-signing
+        run: just build-alpine-repo dist/packages dist/apk-repo
 
+      # The Arch repository: each package's .sig and the database signed with
+      # the release key (repo-add --sign), the database signatures as regular
+      # files.
       - name: Build Arch Linux repository
-        run: just build-arch-repo-unsigned dist/packages dist/arch-repo
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: just build-arch-repo dist/packages dist/arch-repo
 
       - name: Verify APT repository installation
         run: ./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo
@@ -2702,21 +2760,22 @@ jobs:
       - name: Verify YUM repository installation
         run: ./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo
 
-      # Install from the Arch and Alpine repositories as a user would, and run
-      # `ah --version` and `oq --version` from the installed package
+      # Install from the Arch and Alpine repositories as a user would, with
+      # signature checking on (no SigLevel = Never, no --allow-untrusted), and
+      # run `ah --version` and `oq --version` from the installed package
       # (specs/Packaging.md, PKG-AREQ1, channels 6 and 7): agent-harbor, the
       # one Agent Harbor package, which pulls agent-harbor-fs and
-      # agent-harbor-ai-tools from the repository (BPP-M2p). On Arch its
-      # desktop stack is hard and the other soft dependencies are optdepends,
-      # which pacman does not install; the .apk declares none.
+      # agent-harbor-ai-tools from the repository (BPP-M2p), with the
+      # format's keyring package. Each script first checks every database,
+      # index and package signature against packaging/keys (Arch) or
+      # packaging/keys/apk (Alpine), and fails on a missing or invalid one
+      # (§ "Signed Arch and Alpine repositories"). On Arch the desktop stack
+      # is hard and the other soft dependencies are optdepends, which pacman
+      # does not install; the .apk declares none.
       - name: Verify Arch Linux repository installation
-        # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
-        # is fixed (IS-M4): with no gpg-key.asc the script sets SigLevel = Never.
         run: ./scripts/verify-arch-repo.sh --skip-gui --package agent-harbor dist/arch-repo
 
       - name: Verify Alpine APK repository installation
-        # Unsigned until issues/2026-11-12-the-arch-and-alpine-repositories-are-unsigned-x86-64-only-and-their-documented-key-urls-answer-404.org
-        # is fixed (IS-M4): with no keys/agent-harbor.rsa.pub the script uses --allow-untrusted.
         run: ./scripts/verify-alpine-repo.sh --skip-gui --package agent-harbor dist/apk-repo
 
       - name: Verify APT repository structure
@@ -2743,6 +2802,18 @@ jobs:
           test ! -e dist/yum-repo/gpg-key.asc
           echo "YUM repository structure verified"
 
+      - name: Verify Arch and Alpine repository structure
+        run: |
+          # The keys each root serves, and the Arch database signatures as
+          # regular files (object storage keeps no symlink).
+          test -f dist/arch-repo/agent-harbor-archive-keyring.asc
+          test ! -e dist/arch-repo/gpg-key.asc
+          for f in agent-harbor.db agent-harbor.db.sig agent-harbor.files agent-harbor.files.sig; do
+            test -f "dist/arch-repo/x86_64/${f}" && test ! -L "dist/arch-repo/x86_64/${f}"
+          done
+          ls dist/apk-repo/keys/*.rsa.pub
+          echo "Arch and Alpine repository structure verified"
+
       # Generate index.html landing pages for each repository domain.
       # These provide setup instructions when users visit the repo URL in a browser.
       - name: Generate repository index pages
@@ -2766,13 +2837,17 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: just upload-repos
 
-      - name: Clean up GPG keys
+      # The job's last step: stop the signing directory's gpg-agent (it holds
+      # the preset passphrase) and remove the directory with every key in it,
+      # on success, failure or cancellation. Nothing else may follow it.
+      - name: Remove the signing keys
         if: always()
         run: |
-          # Remove imported GPG keys to avoid key accumulation on self-hosted runners
-          gpg --batch --yes --delete-secret-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
-          gpg --batch --yes --delete-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
-          rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
+          signing_dir="${RUNNER_TEMP:?}/release-signing"
+          if [[ -d "${signing_dir}/gnupg" ]]; then
+            GNUPGHOME="${signing_dir}/gnupg" gpgconf --kill gpg-agent || true
+          fi
+          rm -rf "${RUNNER_TEMP:?}/release-signing"
 
   # --------------------------------------------------------------------------
   # Stage Public macOS CLI Tarballs in the Homebrew Tap
