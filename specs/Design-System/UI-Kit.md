@@ -10,7 +10,8 @@ last_updated: 2026-12-17
 
 ☐ Planned: approved 2026-12-17 by the operator (question
 q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr; operator-requests ledger
-R82); not built yet. Plan:
+R82). Built: the shared foundation (UIK-M1) and the Extension Page Kit with
+`ah-tui-kit` and palette parity (UIK-M3). Plan:
 [2026-12-16-Shared-UI-Kit.milestones.org](../../milestones/2026-12-16-Shared-UI-Kit.milestones.org).
 
 Two kinds of content are written by someone other than the WebUI's own
@@ -376,11 +377,19 @@ own styles. Nothing is injected per frame and nothing is fetched by the plugin.
   unaffected until they migrate. The contribution box itself carries no kit
   styles.
 - **`extension-kit.css`** holds what is particular to an extension page, all
-  under `.ah-kit`:
-  - `ah-panel`: the Analytics tile surface, with its header row
-    (`ah-panel-head`: the title, meta such as "refreshed 12:04", actions);
-  - the narrow-box layout through container queries on the panel (a web
-    panel receives no size, [Plugin-Framework.md → Box size](../Plugin-Framework.md#box-size)).
+  under `.ah-kit`. Its source (`assets/ui-kit/extension-kit.css`) is built
+  like the foundation's into `@layer ah-kit` under `:where(.ah-kit)`
+  (`assets/ui-kit/built/extension-kit.css`), reads `--ah-*` only and is held
+  to the same guards:
+  - `ah-panel`: the Analytics tile surface (the card surface, the quiet
+    hairline, the large radius, a 16 px inset), with its header row
+    (`ah-panel-head`: the title `h2`–`h4`, `ah-panel-meta` such as
+    "refreshed 12:04", `ah-panel-actions` at the end) and `ah-panel-section`
+    for the parts after the first, ruled by a quiet line, not a second card;
+  - the narrow-box layout through a container query on the panel (a web
+    panel receives no size, [Plugin-Framework.md → Box size](../Plugin-Framework.md#box-size)):
+    under 40 ch of panel width the header, `ah-split` and `ah-toolbar` stack,
+    `ah-kpi-strip` takes two columns, and `ah-hide-narrow` hides what can go.
 - **Runtime bindings** (`js-libs/plugin-host/src/client-runtime.ts`, host code):
   - `data-ah-action` and `data-ah-model`, unchanged;
   - after each morph, the runtime draws every `figure[data-ah-chart]` in the
@@ -413,10 +422,30 @@ stripping, width-aware truncation):
   (`SlotForm.style`).
 - **Output** is the 16-colour SGR indices of TCT-AREQ2's role mapping
   ([TUI-Color-Theme.md → TCT-AREQ2](../TUI-Color-Theme.md))
-  plus bold, dim and reverse, never a colour of the plugin's choosing.
-- **Helpers**: `seg(text, tone)`, `line(segments, width)` (display-width aware,
-  ellipsis), `columns(rows, widths)`, `stackedBar(parts, width)`, `kpis(items,
-width)`, and the glyph set (`unicode` or `ascii`).
+  plus bold, dim and reverse, never a colour of the plugin's choosing. A
+  state the TUI has no colour role for takes the nearest role and an
+  attribute:
+
+  | Tone                                   | SGR                       | TUI role (TCT-AREQ2) |
+  | -------------------------------------- | ------------------------- | -------------------- |
+  | `error`                                | 31                        | `error`              |
+  | `success`, `accent`                    | 32                        | `success`, `accent`  |
+  | `warning`                              | 33                        | `warning`            |
+  | `waiting`                              | 33, bold                  | `warning`            |
+  | `active`                               | 34                        | `primary`            |
+  | `queued`, `paused`, `skipped`, `muted` | 2 (dim)                   | `muted`              |
+  | `text`, `neutral`                      | none (default foreground) | `text`               |
+  | `heading`                              | 1 (bold)                  | `text`               |
+
+- **Helpers**: `seg(text, tone, attrs?)`, `line(segments, width)` (display-width
+  aware by grapheme cluster, ellipsis), `columns(rows, widths)` (a width or
+  `{ width, align }` per column), `stackedBar(parts, width)` (largest-remainder
+  shares; parts filled with the glyph set's fills in turn, so they differ by
+  shape where colour is dropped), `kpis(items, width)` (items that do not fit
+  are left out whole), and the glyph sets (`unicode`, `ascii`) with
+  `themeFromEvent(value)` reading the `theme` event. Every text is stripped of
+  control characters (C0, C1, DEL, the bidirectional controls and the line
+  separators) when it is placed, and each styled segment ends with a reset.
 
 **Palette parity.** The TUI's compositor maps the 16 indices of a plugin's frame
 to its theme's roles, by the same table read the other way: under a
@@ -426,6 +455,35 @@ is dropped and the attributes stay (TCT-AREQ4). The TUI tells the plugin its
 rung and glyph set with the existing `theme` contribution event,
 `value: { base, depth, glyphs }`, so the kit picks ASCII glyphs when asked. A
 plugin that ignores the event still renders, in Unicode.
+
+The table is TCT-AREQ2's mapping read the other way, dark or light by the
+theme's base (an RGB theme whose page colour's luminance is above one half is
+light). A bright index (9-14) takes its normal one's role; the two indices
+TCT-AREQ2 gives no TUI role take the nearest status role:
+
+| Index              | Dark theme                                  | Light theme                                 |
+| ------------------ | ------------------------------------------- | ------------------------------------------- |
+| 0 black            | `surface`                                   | `text`                                      |
+| 1, 9 red           | `error`                                     | `error`                                     |
+| 2, 10 green        | `success`                                   | `success`                                   |
+| 3, 11 yellow       | `warning`                                   | `warning`                                   |
+| 4, 12 blue         | `primary`                                   | `primary`                                   |
+| 5, 13 magenta      | `warning`                                   | `warning`                                   |
+| 6, 14 cyan         | `primary`                                   | `primary`                                   |
+| 7 white            | `text`                                      | `surface`                                   |
+| 8 bright black     | `muted` (foreground), `surface_raised` (bg) | `muted` (foreground), `surface_raised` (bg) |
+| 15 bright white    | `text`                                      | `surface_raised`                            |
+| default foreground | `text`                                      | `text`                                      |
+
+At `256` each of these colours, and any RGB colour of the frame, is reduced to
+the nearest index of the xterm cube or grey ramp (16-255, never the 16 system
+colours, which the terminal may redefine). At `none` the box's background
+is dropped too. Until the fallback ladder of TCT-AREQ4 is detected in
+`ah-tui`, the rung is `16` under a `terminal` theme and `truecolor` otherwise,
+and the glyph set is `unicode`; both are decided in one place
+(`crates/ah-tui/src/view/plugin_panel.rs`), where the ladder plugs in. The TUI
+sends the `theme` event to each panel after its first frame, again when the
+theme changes, and again on a new connection to the host.
 
 ## Authoring guide
 

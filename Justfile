@@ -4941,15 +4941,20 @@ ui-kit-build:
 ui-kit-build-check:
     cd webui/app && npx tsx scripts/build-ui-kit.ts --check
 
-# The UI kit's guards that need no browser (bridge, drift, tokens, contrast, chart).
+# The UI kit's guards that need no browser (bridge, drift, tokens, contrast,
+# chart; the Extension Page Kit's layer and the plugin host's tui-kit and
+# runtime charts).
 test-ui-kit:
     cd webui/app && npx vitest run --config vitest.ui-kit.config.ts
+    cd js-libs/plugin-host && ../../node_modules/.bin/vitest run tests/tui-kit.test.ts tests/client-runtime-charts.test.ts tests/client-runtime.test.ts
 
 # The UI kit's browser checks against a Storybook it starts (no leak; the
 # catalog in every theme; live theme switches). Captures and the log go to
-# target/ui-kit-visual/<timestamp>/.
-test-ui-kit-visual:
-    ./scripts/test-ui-kit-visual.sh
+# target/ui-kit-visual/<timestamp>/. Arguments go to the check, e.g.
+# `just test-ui-kit-visual --checks extension` (the Extension Page Kit's only).
+[positional-arguments]
+test-ui-kit-visual *args:
+    ./scripts/test-ui-kit-visual.sh "$@"
 
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""

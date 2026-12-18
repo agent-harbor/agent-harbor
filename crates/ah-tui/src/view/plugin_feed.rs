@@ -218,6 +218,7 @@ impl PluginSurfaceFeed {
                 FeedMsg::Connected => {
                     if let Some(surface) = vm.plugin_surface_mut() {
                         surface.panels.forget_box_reports();
+                        surface.panels.forget_theme_events();
                     }
                 }
                 // The session viewer's status row widgets are not the
@@ -249,12 +250,21 @@ impl PluginSurfaceFeed {
     /// whenever it changed (a terminal resize, a change of the band or of the
     /// tab strip). An unchanged box is not resent. Called after each frame;
     /// no-op when no surface is attached.
+    ///
+    /// It also sends each panel the `theme` contribution event
+    /// (`{ base, depth, glyphs }`, `specs/Design-System/UI-Kit.md`
+    /// § "`ah-tui-kit`: the TUI side") the screen last drew it with: once
+    /// after its first frame, again when the theme changes, and again on a
+    /// new connection.
     pub fn report_boxes(&self, vm: &mut AnalyticsViewModel) {
         let Some(surface) = vm.plugin_surface_mut() else {
             return;
         };
         for rz in surface.panels.take_box_reports() {
             self.post_resize(&rz);
+        }
+        for ev in surface.panels.take_theme_events() {
+            self.post_event(&ev);
         }
     }
 

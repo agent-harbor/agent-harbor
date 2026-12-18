@@ -1960,7 +1960,7 @@ Host → Core
 
 Core → Host
   contribution/open     { contributionId, surface, viewer, box: {w,h}, scope, timeRange, theme, session?, view? }  // session, view: a status row widget's viewer (1.4)
-  contribution/event    { contributionId, surface, event: { type: "action" | "input" | "key", name, value } }
+  contribution/event    { contributionId, surface, event: { type: "action" | "input" | "key", name, value } }   // type "theme" (TUI): value { base: "dark"|"light", depth: "truecolor"|"256"|"16"|"none", glyphs: "unicode"|"ascii" } (Design-System/UI-Kit.md)
   contribution/resize   { contributionId, box }
   contribution/close    { contributionId, viewer? }      // viewer: that viewer stopped showing the widget (1.4)
   plugin/options        { plugin, tenant, options: { <key>: <value> } }   // resolved option values changed

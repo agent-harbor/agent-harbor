@@ -39,6 +39,7 @@ import {
   KIT_ROOT,
   buildDocument,
   documentDefaults,
+  kitTokenViolations,
   parseNodes,
   resolveKitTokens,
   resolveVars,
@@ -169,23 +170,6 @@ describe('ui-kit defaults do not drift', () => {
     expect(buildDocument(SOURCE, mutated)).not.toBe(DOCUMENT_BUILD);
   });
 });
-
-/** Colour literals and WebUI tokens in kit CSS (data: URLs, such as the check mask, aside). */
-function kitTokenViolations(css: string): string[] {
-  const text = stripComments(css).replace(/url\(\s*(["'])data:[\s\S]*?\1\s*\)/g, 'url()');
-  const found: string[] = [];
-  for (const m of text.matchAll(/var\(\s*(--(?!ah-)[\w-]+)/g)) found.push(`WebUI token ${m[1]}`);
-  for (const m of text.matchAll(/#[0-9a-f]{3,8}\b/gi)) found.push(`colour ${m[0]}`);
-  for (const m of text.matchAll(/\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/gi)) {
-    found.push(`colour function ${m[0]}`);
-  }
-  for (const m of text.matchAll(
-    /:\s*(white|black|red|green|blue|gray|grey|silver|yellow|orange|purple|navy|teal)\b/gi,
-  )) {
-    found.push(`named colour ${m[1]}`);
-  }
-  return found;
-}
 
 describe('ui-kit kit css reads kit tokens only', () => {
   it('the source names no WebUI token and no colour literal', () => {

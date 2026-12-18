@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * The UI kit's guards on their own (`just test-ui-kit`): the foundation's
- * tests (src/__tests__/ui-kit-foundation.test.ts) and the feedback kit's,
+ * tests (src/__tests__/ui-kit-foundation.test.ts), the Extension Page Kit's
+ * (src/__tests__/extension-kit.test.ts) and the feedback kit's,
  * which read the same bridge. They are plain Node tests over files and
  * jsdom, so this config has none of the app config's plugins and no global
  * setup (that one records interactive sessions first, minutes of work these
@@ -20,6 +21,7 @@ export default defineConfig({
     environment: 'node',
     include: [
       'src/__tests__/ui-kit-foundation.test.ts',
+      'src/__tests__/extension-kit.test.ts',
       'src/__tests__/feedback-kit.test.ts',
       'src/__tests__/question-kit.test.ts',
     ],

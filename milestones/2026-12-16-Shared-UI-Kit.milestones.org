@@ -279,29 +279,66 @@
    :END:
 
 *** Deliverables
-    - [ ] The WebUI loads =ah-ui-kit.scoped.css= and =extension-kit.css= (=ah-panel=, =ah-panel-head=, container-query layouts); a fragment opts in with =class="ah-kit"=.
-    - [ ] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
-    - [ ] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
-    - [ ] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
-    - [ ] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
+    - [X] The WebUI loads =ah-ui-kit.scoped.css= and =extension-kit.css= (=ah-panel=, =ah-panel-head=, container-query layouts); a fragment opts in with =class="ah-kit"=.
+    - [X] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
+    - [X] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
+    - [X] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
+    - [X] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
 
 *** Verification
     - test_name: extension panel follows a theme switch
       description: A story mounting a kit fragment in PluginPanelGrid changes the computed colours of its table header, badge and primary button when the theme toolbar switches among Neon Cyan, Figma Clean and Fjord.
-      status: pending
+      status: passing 2026-12-18 (just test-ui-kit-visual --checks extension: 14 checks; story Design System/Extension Page Kit/In The Panel Grid, the fragment applied by the real client runtime; after dark → light → fjord with no reload the sorted header's text and fill, the success badge and the primary button take exactly each theme's --ah-heading, --ah-page, --ah-tone-success-text and --ah-action through the panel bridge, and all four change on each switch. The full run with the leak and catalog checks passed too: no WebUI story changes with the kit and its new layer loaded)
       vacuity_guard: the fragment contains the ah-kit root and at least one of each control
-      negative_control: a fragment without ah-kit renders identically with and without the kit loaded
+      negative_control: a fragment without ah-kit renders identically with and without the kit loaded (the same markup without ah-kit, 103 elements: identical capture and computed styles in dark, light and fjord, while the kit fragment beside it does change, so the switch is seen)
     - test_name: runtime chart drawing is inert
       description: A data-ah-chart spec containing markup in its labels draws text nodes only; an oversized or malformed spec leaves the figcaption.
-      status: pending
+      status: passing 2026-12-18 (js-libs/plugin-host/tests/client-runtime-charts.test.ts, 3 tests, in just test-ui-kit; the falsifying mutation applied to assets/ui-kit/ah-chart.js turned it red with 24 injected elements, then restored)
+      vacuity_guard: the chart is drawn (4 bars, a legend) and the raw labels carry <img>, <b> and <script>
+      negative_control: a valid spec in the same frame shape is drawn, while oversized (64 KiB+), non-JSON, markup, non-numeric, too many series and unknown-type specs leave only the figcaption
       falsifying_mutation: building the SVG with innerHTML makes the injected element appear and turns the test red
     - test_name: tui-kit output
       description: tui-kit emits only the 16-colour SGR indices of TCT-AREQ2's mapping and the bold, dim and reverse attributes; lines never exceed the width; control characters never pass.
-      status: pending
+      status: passing 2026-12-18 (js-libs/plugin-host/tests/tui-kit.test.ts, 8 tests, in just test-ui-kit: 3000 seeded random rounds of line, columns, stackedBar and kpis over control, escape, wide, combining and emoji text)
+      vacuity_guard: the random run cuts more than 100 lines with an ellipsis, feeds more than 100 inputs with wide or zero-width text, and sees every emitted SGR parameter (0, 1, 2, 7, 31-34)
+      negative_control: the hostile input does carry ESC, BEL, CSI, CR, LF and RLO before the kit strips them
+      falsifying_mutation: a control-character pattern that matches nothing turns 2 tests red; a tone written as cyan (36) turns 2 tests red; both restored
     - test_name: plugin frame palette parity
       description: A TestBackend test composites a plugin frame with SGR 32 under the account theme and draws the theme's success colour; under color_depth none no cell carries a colour.
-      status: pending
+      status: passing 2026-12-18 (crates/ah-tui/tests/tui_plugin_frame_palette_parity.rs, 4 tests, under solarized-dark, the theme made from WebUI tokens as the account theme will be; also ah-plugin-protocol 134 tests and ah-tui's plugin_ unit tests, 16; the falsifying mutation applied to palette.rs turned plugin_frame_palette_parity_draws_the_theme_success_colour red, then restored and green)
+      vacuity_guard: the theme's success is an RGB colour other than ANSI green, and the unremapped compositor draws Indexed(2) for the same frame (negative control)
       falsifying_mutation: skipping the remap draws ANSI green and turns the test red
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: The Extension Page Kit; ah-tui-kit: the TUI side (tone table, helpers, palette parity table)
+      summary: Records what the build settled within the approved design: the extension layer's classes (ah-panel-meta, ah-panel-actions, ah-panel-section, ah-hide-narrow) and its 40 ch container query; each tone's SGR and TUI role; the reverse table of palette parity (5 and 6 take the warning and primary roles, 8 is muted as a foreground and the raised surface as a background); the interim rung (16 under a terminal theme, else truecolor) and glyphs (unicode) until TCT-AREQ4's ladder is detected.
+      approval: within the approved design; no requirement changed
+    - spec: specs/Plugin-Framework.md
+      sections: The protocol (contribution/event)
+      summary: The theme event's TUI value { base, depth, glyphs }.
+      approval: within the approved design (UI-Kit.md § Palette parity already named the value)
+
+*** Implementation Details
+    - The extension layer's source is assets/ui-kit/extension-kit.css, built by just ui-kit-build into assets/ui-kit/built/extension-kit.css (@layer ah-kit, :where(.ah-kit) prefix, no bridge rule of its own). app.tsx imports the scoped build and the layer after app.css; Storybook injects both in the one #ah-ui-kit-scoped style the leak check switches.
+    - client-runtime.ts imports assets/ui-kit/ah-chart.js (typed by ah-chart.d.ts) and calls drawDeclaredCharts on the box after every morph, inside a try so a chart can never break a frame.
+    - The account theme of TCT-AREQ3 and the fallback ladder of TCT-AREQ4 are not built in ah-tui yet, so the palette-parity test uses solarized-dark, which is made from WebUI tokens exactly as account themes will be, and composites at each rung explicitly. plugin_color_depth and plugin_glyphs in plugin_panel.rs are the one place the ladder plugs in.
+    - The plugin compositor in ah-plugin-protocol keeps composite_ansi_into_rect unchanged (no remap) and adds composite_ansi_into_rect_with(…, &FramePalette); ah-tui's LivePluginPanels and composite_plugin_tui_frame use the latter. The theme event is sent per contribution through the dashboard feed, like box reports, and again after a reconnect.
+    - The package export @agent-harbor/plugin-host/tui-kit is not added here: a change to a workspace manifest needs a WebUI dependency repin (just repin-webui-deps, a Nix build of the Yarn cache), so it lands with UIK-M4, whose plugins are its first importers. The plugin host runs under tsx, so a first-party plugin can import the source module meanwhile.
+    - The browser checks must run outside the driving session's process group on bare-002 (systemd-run --user --wait): twice a SIGTERM at the end of a run killed the session and the browser.
+
+*** Key Source Files
+    - assets/ui-kit/extension-kit.css, assets/ui-kit/built/extension-kit.css - the Extension Page Kit layer and its build.
+    - assets/ui-kit/ah-chart.d.ts - types of the shared chart module.
+    - js-libs/plugin-host/src/client-runtime.ts - draws declared charts after each morph.
+    - js-libs/plugin-host/src/tui-kit.ts - ah-tui-kit (@agent-harbor/plugin-host/tui-kit).
+    - crates/ah-plugin-protocol/src/palette.rs, compositor.rs, container.rs - FramePalette, ColorDepth, PluginTheme, the remapping compositor.
+    - crates/ah-tui/src/view/plugin_panel.rs, analytics_view.rs, plugin_feed.rs - the reverse table, the rung, the theme event.
+    - webui/app/src/app.tsx, webui/app/.storybook/preview.tsx - load the kit.
+    - webui/app/src/stories/design-system/ExtensionPageKit.stories.tsx, extension-kit-fragment.ts - the story and fragment.
+    - webui/app/scripts/ui-kit-visual-check.ts (--checks extension) - the browser check.
+    - js-libs/plugin-host/tests/tui-kit.test.ts, client-runtime-charts.test.ts; webui/app/src/__tests__/extension-kit.test.ts; crates/ah-tui/tests/tui_plugin_frame_palette_parity.rs - the tests.
+    - ah-lib/guides/Authoring-Extension-Pages.md - the authoring guide.
 
 ** UIK-M4: Migrate the cloud-fit monitor and the promotion monitor to the Extension Page Kit
    :PROPERTIES:

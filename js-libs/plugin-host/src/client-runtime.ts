@@ -17,10 +17,20 @@
  * its own box's markup — it cannot execute script in the AH page or reach another
  * contribution's DOM.
  *
+ * Charts (the Extension Page Kit, specs/Design-System/UI-Kit.md § The Extension
+ * Page Kit): after each morph the runtime draws every `figure[data-ah-chart]` in
+ * the box with the UI kit's shared chart module (`assets/ui-kit/ah-chart.js`, the
+ * WebUI's own code). The spec is parsed as JSON under the module's size limits and
+ * drawn with DOM calls only (`createElementNS`, `setAttribute`, `textContent`),
+ * never by inserting a plugin string as markup; a spec that does not parse or
+ * validate leaves the figure as the plugin sent it, its `<figcaption>` saying
+ * what it shows.
+ *
  * The runtime is framework-agnostic (no SolidJS import) and runs identically under
  * jsdom (tests) and a real browser; the DOM it operates on is injected.
  */
 
+import { drawDeclaredCharts } from '../../../assets/ui-kit/ah-chart.js';
 import { morphChildren, morphNode, type MorphEnv } from './morph.js';
 import { panelSpan, type PanelSpan } from './panel-span.js';
 
@@ -146,6 +156,23 @@ export class ClientRuntime {
         box.textContent = '';
         box.appendChild(this.document.importNode(newRoot, true));
       }
+    }
+    this.drawCharts(box);
+  }
+
+  /**
+   * Draw the box's declarative charts (`figure[data-ah-chart]`) after a morph.
+   * The morph has just reconciled each figure against the plugin's fragment,
+   * which carries only the spec and the caption, so a chart is drawn afresh on
+   * every frame. A chart that fails to draw never breaks the frame: the figure
+   * keeps its caption.
+   */
+  private drawCharts(box: HTMLElement): void {
+    if (!box.querySelector('figure[data-ah-chart]')) return;
+    try {
+      drawDeclaredCharts(box);
+    } catch {
+      /* a spec the module rejects mid-draw leaves the figure's caption */
     }
   }
 

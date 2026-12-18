@@ -2100,7 +2100,7 @@ msgstr ""
 msgid "Capability policy"
 msgstr ""
 
-#: webui/app/src/app.tsx:82
+#: webui/app/src/app.tsx:89
 msgid "Create and manage AI agent coding sessions"
 msgstr ""
 
