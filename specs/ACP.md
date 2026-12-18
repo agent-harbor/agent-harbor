@@ -640,8 +640,7 @@ and `recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves
 
 _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The daemon's ACP host serves the conversations
 of every agent operated in the `journal` context-management strategy as ACP
-sessions, so any ACP client can talk to such an agent. ☐ Proposed 2026-12-18,
-approval pending: such an agent is a
+sessions, so any ACP client can talk to such an agent. _Approved 2026-12-18 by ZK (journaled sessions)._ Such an agent is a
 [journaled session](Journaled-Sessions.md#how-users-reach-a-journaled-session), and
 the host offers each journaled session the caller can see, an ad-hoc one included,
 as an agent named by its handle
@@ -651,6 +650,28 @@ The Manager is one of these agents. A voice app in `journal` mode is another.
 Each is offered as its own agent and selected by its name, as any downstream
 agent is (§ Session Creation & Workspace Preparation). Below, "the Manager"
 stands for any of them.
+
+**Two modes.** ☐ Pending (2026-12-18). `ah manager acp` runs in one of two
+modes, as the TUI has a pinned window and a manager window
+([TUI-PRD.md → Window Kinds](TUI-PRD.md#window-kinds-pinned-and-manager)):
+
+```text
+ah manager acp [--session <HANDLE>]
+```
+
+- **Pinned** (`--session <HANDLE>`): the command serves that one journaled
+  session. `session/list` lists its conversations, `session/new` starts one of
+  them, and the client's agent list shows that session alone.
+- **Manager** (no `--session`, the default): a control center. The command
+  serves every journaled session the caller may prompt. Each is selected as any
+  downstream agent is, by model prefix (§ Session Creation & Workspace
+  Preparation): its model is offered as `<handle>/<model>`, the Manager first
+  (`manager/<model>`), and `session/new` with a model starts a conversation of
+  that session. `session/list` lists the conversations of all of them, each
+  title prefixed with `@<handle>`.
+
+A `--session` naming a handle that is not a journaled session, or one the caller
+may not prompt, fails before the command speaks ACP, naming the reason.
 
 **Version.** _Approved 2026-12-11 by ZK (FM27 Manager conversations)._
 `ah manager acp` speaks ACP v1 at the schema version pinned in the workspace's

@@ -119,7 +119,7 @@ operator's ruling of 2026-11-27):
   approval pending): its persisted records seed a base context, and a short-lived fork of it
   answers each trigger. The app's `records` key names its records configuration, a file of its
   Extension ([Journaled-Sessions.md → The records configuration](Journaled-Sessions.md#the-records-configuration)),
-  and the app's `id` is the journaled session's handle. The strategy is specified there and not
+  and the app's `id` is the journaled session's handle (_Approved 2026-12-18 by ZK (journaled sessions)._). The strategy is specified there and not
   restated here.
 
 An app in `journal` mode is still not a Manager: it gets no Manager claim, its consent comes from

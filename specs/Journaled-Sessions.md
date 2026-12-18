@@ -1,6 +1,8 @@
 # Journaled Sessions
 
-> **Status:** ☐ Proposed (2026-12-18), approval pending. Not built. The Manager's
+> **Status:** _Approved 2026-12-18 by ZK (journaled sessions)._ Two passages are still ☐ pending, marked
+> where they stand: the Manager's standing state as a resource, and the ACP
+> entry point's two modes. Not built. The Manager's
 > journal machinery that this spec generalizes is specified and partly built in
 > [Manager-Agent.md](Manager-Agent.md); the delta between that machinery and this
 > spec is the work of
@@ -90,18 +92,14 @@ context reset threshold is reached." The name is the operator's.
 
 ## Authoritative Requirements
 
-Namespace `JS`. Every requirement is `[status:proposed]`, pending the
-operator's approval. Handles rest on Session-Handles.md SH-AREQ1, itself
-`[status:proposed]`.
-
-Beyond the operator's words of 2026-12-18, these parts are this spec's
-proposals and need his approval as such: the `charter`, `volatile`,
-`delta-order`, `delta-tag` and `distill-prompt` keys; the commands `ah session
-new --records`, `ah agent journaled show` and `ah agent journal add`; that the
-that a voice app's `id` is its
-handle; that a conversation other than the main one is a child session of the
-journaled session; and that ACP offers ad-hoc journaled sessions. The parts
-marked approved below are approved; the rest stays pending.
+Namespace `JS`. The requirements are approved (2026-12-18 by ZK, journaled
+sessions), and stay `[status:proposed]` as a status of delivery until FM32
+builds them. Handles rest on Session-Handles.md SH-AREQ1, itself
+`[status:proposed]`. Approved with them: the `charter`, `delta-order`,
+`delta-tag` and `distill-prompt` keys; `ah session new --records`, `ah agent
+journaled show` and `ah agent journal add`; a voice app's `id` as its handle; a
+conversation other than the main one as a child session of the journaled
+session; and ACP offering every journaled session the caller can see.
 
 ### JS-AREQ1: A journaled session is a session `[status:proposed]`
 
@@ -221,7 +219,6 @@ path = ".ah/journaled/release-watch/known-flakes.md"
 
 [[resources]]
 path = ".ah/journaled/release-watch/status.md"
-volatile = true          # rewritten in place: in each fork's input part only
 
 [[journals]]
 name = "journal"
@@ -248,10 +245,9 @@ busy-fork-policy = "new-fork"
   first resource loaded. The setup prompt has the session write it, so what the
   session decided while setting itself up survives every reset.
 - **`[[resources]]`**: each `path` is a file or a directory (its files by
-  path). `volatile = true` marks a file rewritten in place, such as the Manager's
-  `standing-state.org`: it is never in the base context and is read into each
-  fork's input part instead, since a diff per rewrite would grow the delta part
-  with no lasting value.
+  path). A file the session rewrites in place is either a resource, reloaded in
+  full at a reset with its changes delivered as diffs between resets, or not a
+  record at all: the agent reads it from the filesystem when it needs it.
 - **`[[journals]]`**: each has a `name`, a `dir` and a `tail-tokens` budget,
   and optionally a `scope`, the entry filter of the Manager's scoped seeds
   ([Manager-Agent.md → Scoped seeds](Manager-Agent.md#the-seed-fixed-order-append-only)).
@@ -289,8 +285,7 @@ fixed, the most stable parts first, so a provider's prefix cache serves it:
    (`ah-lib/agents/Manager-Agent.md` for the Manager,
    `ah-lib/agents/Journaled-Session.md` for any other), and where the records
    are.
-3. The watched resources, in the configured order, the charter first. Volatile
-   resources are left out.
+3. The watched resources, in the configured order, the charter first.
 4. Each journal's tail, journals in the configured order, each entry verbatim
    under its path, after one line stating the cut ("the last N of M entries;
    older ones in `<dir>`").
@@ -298,7 +293,7 @@ fixed, the most stable parts first, so a provider's prefix cache serves it:
 The **delta part** follows the seed and holds the delta notifications since the
 reset. The journals' tails (part 4) and the delta part together are the
 **journal part**, which the reset threshold counts. What changes on every fork is outside the base context, in the fork's
-**input part**: the volatile resources, in a git store the records' uncommitted
+**input part**: in a git store the records' uncommitted
 changes (new entries by file name, then each edited resource as one diff against
 the last commit), and the input itself.
 
@@ -570,7 +565,7 @@ into one pipeline:
 | A chat network or mailbox binding                                   | the sender's binding               | the binding's target: an execution profile (a task per message) or a journaled session's handle. A chat-style unit goes to that session's main conversation; a thread-style unit (an issue, a mail thread) gets a conversation of its own |
 | The WebUI and TUI new-conversation input                            | the person                         | the conversation-kind router: `manager` starts a conversation of the Manager, or of the journaled session the input names                                                                                                                 |
 | A conversation page, `ah manager tui`, `ah session attach <HANDLE>` | the person                         | that conversation, or the main conversation                                                                                                                                                                                               |
-| ACP (`session/new`, `session/prompt`)                               | the ACP client's daemon credential | the journaled session the client chose as its agent (by handle), and the ACP session's conversation                                                                                                                                       |
+| ACP (`session/new`, `session/prompt`)                               | the ACP client's daemon credential | the pinned journaled session, or in the manager mode the one the client chose by its handle's model prefix; and the ACP session's conversation                                                                                            |
 | `ah session prompt <HANDLE>`                                        | the caller                         | the main conversation                                                                                                                                                                                                                     |
 | `ah manager ask [--agent <HANDLE>]`                                 | the caller, or the asking session  | a new conversation (a thread), or `--thread`'s                                                                                                                                                                                            |
 
@@ -593,7 +588,7 @@ configuration is the [three-part context](Manager-Agent.md#the-managers-three-pa
 | ----------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | `manager-behavior-paths`                                                                              | `[[resources]]`, in order                 |
 | `workspace-index-path`                                                                                | `[[resources]]`, after the Behavior Files |
-| `<manager-journal-dir>/standing-state.org`                                                            | `[[resources]]` with `volatile = true`    |
+| `<manager-journal-dir>/standing-state.org`                                                            | `[[resources]]`, after the Index (☐)      |
 | `manager-journal-dir`, a role's seed scope                                                            | `[[journals]]` `dir`, `scope`             |
 | `manager-journal-retain-tokens`                                                                       | the journal's `tail-tokens`               |
 | `manager-journal-window-tokens`                                                                       | `[reset] threshold-tokens`                |
@@ -601,6 +596,12 @@ configuration is the [three-part context](Manager-Agent.md#the-managers-three-pa
 | `[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`                                                 | each resource's `delta-tag`               |
 | the FM-AREQ28 distillation prompt                                                                     | `distill-prompt`                          |
 | `conversation-stickiness-secs`, `manager.event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy` | `[answering]`                             |
+
+☐ Pending (2026-12-18): `standing-state.org` is a resource, after the
+Workspace Index, so its rewrites reach the base context as diffs. The Manager's
+seed holds it in each fork's input part (part 7 of
+[The seed](Manager-Agent.md#the-seed-fixed-order-append-only)) until this
+passage is approved.
 
 The Manager's strategy prompt is the Manager role prompt; it has no charter, its
 Behavior Files being its charter. Everything Manager-only (the Manager claim,
