@@ -4,7 +4,8 @@
 #
 # The UI kit's browser checks (milestones/2026-12-16-Shared-UI-Kit.milestones.org,
 # UIK-M1: "ui-kit scoped build does not leak", "ui-kit catalog visual
-# snapshots"; UIK-M3: "extension panel follows a theme switch"): starts a Storybook dev server on its own port, runs
+# snapshots"; UIK-M3: "extension panel follows a theme switch"; UIK-M4: the first-party
+# monitors, `--checks monitors`): starts a Storybook dev server on its own port, runs
 # webui/app/scripts/ui-kit-visual-check.ts against it, and stops the server it
 # started (only that process tree).
 #

@@ -164,11 +164,13 @@ const DEPTHS = ['truecolor', '256', '16', 'none'] as const;
  */
 export function themeFromEvent(value: unknown): TuiTheme {
   const v = value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
-  const depth = DEPTHS.find(d => d === v.depth) ?? 'truecolor';
+  // Bracket access: the WebUI's stricter tsconfig (noPropertyAccessFromIndexSignature)
+  // checks this module too, through the first-party plugins its stories render.
+  const depth = DEPTHS.find(d => d === v['depth']) ?? 'truecolor';
   return {
-    base: v.base === 'light' ? 'light' : 'dark',
+    base: v['base'] === 'light' ? 'light' : 'dark',
     depth,
-    glyphs: glyphSet(v.glyphs),
+    glyphs: glyphSet(v['glyphs']),
   };
 }
 

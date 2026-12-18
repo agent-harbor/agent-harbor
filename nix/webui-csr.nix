@@ -220,8 +220,10 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
-    # The UI kit (specs/UI-Kit.md): WebUI modules import its built stylesheets
-    # (`assets/ui-kit/built/*.css?raw|?inline`) and its chart module
+    # The UI kit (specs/Design-System/UI-Kit.md): WebUI modules import its built
+    # stylesheets (`assets/ui-kit/built/*.css?raw|?inline`, and app.tsx's
+    # side-effect imports) and the plugin host's client runtime, bundled
+    # through LivePluginPanels, imports its chart module
     # (`assets/ui-kit/ah-chart.js`). Copied as the whole directory, not file by
     # file, so a new kit file the WebUI starts importing is already present;
     # tests/webui-csr-assets-contract accepts a directory copy as covering

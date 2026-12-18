@@ -34,6 +34,7 @@ export default defineConfig({
       'src/__tests__/extension-kit.test.ts',
       'src/__tests__/feedback-kit.test.ts',
       'src/__tests__/question-kit.test.ts',
+      'src/__tests__/first-party-plugins-kit.test.ts',
       'src/__tests__/theme-contrast.test.ts',
     ],
     testTimeout: 60_000,

@@ -13,15 +13,19 @@
  * columns): the title and the counts per phase, wrapped over the remaining
  * lines.
  *
- * Colours are the standard 16-colour SGR indices (ECMA-48 § 8.3.117), never
- * truecolour, so the terminal's own palette (and the TUI's theme) decides the
- * shades. Every text taken from the state is stripped of control characters
- * before it is placed, so a repository or branch name cannot inject an escape
- * sequence. Lines are CRLF-separated and never wider than the box.
+ * Drawn with `ah-tui-kit` (specs/Design-System/UI-Kit.md § "`ah-tui-kit`: the
+ * TUI side"): every segment takes one of the kit's tones (the phase tones of
+ * `panel-state.mjs` are kit states, as on the web), which the kit writes as
+ * the 16-colour SGR indices the TUI's compositor maps to its theme, so the
+ * frame follows the TUI's theme and colour fallbacks. The kit strips control
+ * characters from every text it places, so a repository or branch name cannot
+ * inject an escape sequence, and cuts each line to the box's width by display
+ * width. Lines are CRLF-separated and never wider than the box.
  *
  * Pure: `renderTui(state, box)` returns a string and reads nothing else.
  */
 
+import { line as fitLine, seg, segmentsWidth, stripControls } from '../../src/tui-kit.ts';
 import {
   PHASE_SHORT,
   toneOf,
@@ -37,7 +41,8 @@ import {
 /** @typedef {import('./panel-state.mjs').PanelState} PanelState */
 /** @typedef {import('./panel-state.mjs').Row} Row */
 /** @typedef {{ cols: number, rows: number }} TuiBox */
-/** @typedef {{ text: string, sgr?: string }} Segment */
+/** @typedef {import('../../src/tui-kit.ts').Segment} Segment */
+/** @typedef {import('../../src/tui-kit.ts').TuiTone} TuiTone */
 
 /** Below this many columns a repository line does not fit; only counts are drawn. */
 export const WIDE_MIN_COLS = 60;
@@ -51,69 +56,8 @@ export const WIDE_MIN_COLS = 60;
  */
 export const DEFAULT_TUI_BOX = Object.freeze({ cols: 78, rows: 6 });
 
-const ESC = '\u001b';
-
-/** Each tone as an SGR foreground parameter (30-37 normal, 90 bright black). */
-const TONE_SGR = Object.freeze({
-  error: '31',
-  attention: '35',
-  warning: '33',
-  active: '36',
-  progress: '34',
-  success: '32',
-  plain: '39',
-  quiet: '90',
-});
-
-/** @param {string} key */
-function toneSgr(key) {
-  const tone = toneOf(key);
-  return TONE_SGR[/** @type {keyof typeof TONE_SGR} */ (tone)];
-}
-
-/**
- * Drop control characters (ESC included) from text placed in the frame.
- *
- * @param {unknown} s
- * @returns {string}
- */
-export function stripControls(s) {
-  // eslint-disable-next-line no-control-regex
-  return String(s).replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
-}
-
-/**
- * Lay segments out on one line of at most `cols` cells, cutting the last one
- * that does not fit and marking the cut with an ellipsis. Each coloured
- * segment is reset at its end, so no colour leaks into the next line.
- *
- * Widths are counted in code points: the texts are repository, branch, host
- * and window names plus this module's own ASCII, all one cell wide.
- *
- * @param {Segment[]} segments
- * @param {number} cols
- * @returns {string}
- */
-export function fitLine(segments, cols) {
-  let used = 0;
-  let out = '';
-  for (const seg of segments) {
-    const chars = [...stripControls(seg.text)];
-    if (chars.length === 0) continue;
-    let text = chars.join('');
-    let cut = false;
-    if (used + chars.length > cols) {
-      const room = cols - used;
-      if (room <= 0) break;
-      text = `${chars.slice(0, room - 1).join('')}…`;
-      cut = true;
-    }
-    out += seg.sgr ? `${ESC}[${seg.sgr}m${text}${ESC}[0m` : text;
-    used += [...text].length;
-    if (cut) break;
-  }
-  return out;
-}
+/** The tone of a phase key (a kit state, see `PHASE_TONE`). @param {string} key */
+const phaseTone = key => /** @type {TuiTone} */ (toneOf(key));
 
 /**
  * The title line: the repository count, the last refresh and the filter. The
@@ -145,11 +89,10 @@ function titleLine(state, cols) {
       ]
     : [[`${n} repos`, 'not refreshed yet', ...filter]];
   const line = (/** @type {string[]} */ meta) => [
-    { text: 'Promotions', sgr: '1' },
-    { text: `  ${meta.join(' · ')}`, sgr: '90' },
+    seg('Promotions', 'heading'),
+    seg(`  ${meta.join(' · ')}`, 'muted'),
   ];
-  const width = (/** @type {Segment[]} */ segs) => segs.reduce((w, x) => w + [...x.text].length, 0);
-  const fitting = forms.map(line).find(segs => width(segs) <= cols);
+  const fitting = forms.map(line).find(segs => segmentsWidth(segs) <= cols);
   return fitting ?? line(/** @type {string[]} */ (forms[forms.length - 1]));
 }
 
@@ -162,19 +105,14 @@ function titleLine(state, cols) {
 function bannerLines(state) {
   const out = [];
   if (state.status === 'loading') {
-    out.push([{ text: state.message ?? 'Reading GitHub and the hub…', sgr: TONE_SGR.active }]);
+    out.push([seg(state.message ?? 'Reading GitHub and the hub…', 'active')]);
   } else if (state.status === 'forge-error') {
-    out.push([{ text: state.message ?? 'Reading GitHub failed.', sgr: TONE_SGR.error }]);
+    out.push([seg(state.message ?? 'Reading GitHub failed.', 'error')]);
   } else if (state.message) {
-    out.push([{ text: state.message, sgr: TONE_SGR.quiet }]);
+    out.push([seg(state.message, 'muted')]);
   }
   if (state.hub === 'unreachable') {
-    out.push([
-      {
-        text: `Hub${state.hubName ? ` ${state.hubName}` : ''} unreachable: sessions unknown`,
-        sgr: TONE_SGR.warning,
-      },
-    ]);
+    out.push([seg(`Hub${state.hubName ? ` ${state.hubName}` : ''} unreachable: sessions unknown`, 'warning')]);
   }
   return out;
 }
@@ -187,8 +125,8 @@ function bannerLines(state) {
  */
 function countGroups(state) {
   return phaseCounts(state.rows).map(({ key, count }) => [
-    { text: PHASE_SHORT[/** @type {keyof typeof PHASE_SHORT} */ (key)] ?? key, sgr: toneSgr(key) },
-    { text: ` ${count}` },
+    seg(PHASE_SHORT[/** @type {keyof typeof PHASE_SHORT} */ (key)] ?? key, phaseTone(key)),
+    seg(` ${count}`),
   ]);
 }
 
@@ -208,9 +146,8 @@ function packGroups(groups, cols, maxLines) {
   /** @type {Segment[]} */
   let line = [];
   let width = 0;
-  const widthOf = (/** @type {Segment[]} */ g) => g.reduce((n, s) => n + [...s.text].length, 0);
   for (const g of groups) {
-    const w = widthOf(g);
+    const w = segmentsWidth(g);
     const sep = line.length > 0 ? 2 : 0;
     if (line.length > 0 && width + sep + w > cols) {
       lines.push(line);
@@ -218,7 +155,7 @@ function packGroups(groups, cols, maxLines) {
       width = 0;
     }
     if (line.length > 0) {
-      line.push({ text: '  ' });
+      line.push(seg('  '));
       width += 2;
     }
     line.push(...g);
@@ -227,7 +164,7 @@ function packGroups(groups, cols, maxLines) {
   if (line.length > 0) lines.push(line);
   if (lines.length > maxLines) {
     const kept = lines.slice(0, maxLines);
-    kept[maxLines - 1]?.push({ text: ' …' });
+    kept[maxLines - 1]?.push(seg(' …'));
     return kept;
   }
   return lines;
@@ -245,24 +182,25 @@ function rowLine(row, repoWidth) {
   const key = phaseKey(row);
   /** @type {Segment[]} */
   const segs = [
-    { text: key.padEnd(20), sgr: toneSgr(key) },
-    { text: ` ${stripControls(row.repo).padEnd(repoWidth)}` },
+    seg(key.padEnd(20), phaseTone(key)),
+    seg(` ${stripControls(row.repo).padEnd(repoWidth)}`),
   ];
   if (typeof row.agentsAhead === 'number') {
-    segs.push({ text: ` ahead ${String(row.agentsAhead).padStart(3)} dev ${String(row.devAhead ?? 0).padStart(2)}`, sgr: '90' });
+    segs.push(seg(` ahead ${String(row.agentsAhead).padStart(3)} dev ${String(row.devAhead ?? 0).padStart(2)}`, 'muted'));
   }
   if (row.pr) {
     const v = checksVerdict(row.pr.checks);
-    segs.push({ text: `  #${row.pr.number}` });
-    segs.push({ text: ` ${row.pr.state === 'OPEN' ? v.label : String(row.pr.state).toLowerCase()}`, sgr: TONE_SGR[/** @type {keyof typeof TONE_SGR} */ (v.tone)] });
+    segs.push(seg(`  #${row.pr.number}`));
+    segs.push(seg(` ${row.pr.state === 'OPEN' ? v.label : String(row.pr.state).toLowerCase()}`, /** @type {TuiTone} */ (v.tone)));
   } else {
     const age = stabilisationAgeHours(row);
-    if (age !== null) segs.push({ text: `  branch ${formatAge(age)}`, sgr: '90' });
+    if (age !== null) segs.push(seg(`  branch ${formatAge(age)}`, 'muted'));
   }
   const s = row.session;
   if (s) {
-    segs.push({ text: `  ${s.window}` });
-    if (s.awaitingInput) segs.push({ text: ' AWAITING INPUT', sgr: `1;${TONE_SGR.error}` });
+    segs.push(seg(`  ${s.window}`));
+    // The kit's `waiting` tone: the warning colour in bold, a state that asks for the reader.
+    if (s.awaitingInput) segs.push(seg(' AWAITING INPUT', 'waiting'));
   }
   return segs;
 }
@@ -293,7 +231,7 @@ export function renderTui(state, box = DEFAULT_TUI_BOX) {
       const repoWidth = Math.min(28, Math.max(0, ...shown.map(r => [...stripControls(r.repo)].length)));
       for (const r of shown) lines.push(rowLine(r, repoWidth));
       if (fits < rows.length) {
-        lines.push([{ text: `+${rows.length - fits} more; the web panel lists every repository`, sgr: '90' }]);
+        lines.push([seg(`+${rows.length - fits} more; the web panel lists every repository`, 'muted')]);
       }
     }
   }

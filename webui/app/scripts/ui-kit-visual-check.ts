@@ -22,9 +22,16 @@
  *    in its table header, badge and primary button when the toolbar switches
  *    among Neon Cyan, Figma Clean and Fjord (no reload); the same markup
  *    without `ah-kit` beside it renders identically with and without the kit.
+ * 4. The first-party monitors on the kit (UIK-M4, scripts/ui-kit/monitor-panels-check.ts):
+ *    "migrated panels keep their layout" (captures of the promotion and
+ *    cloud-fit panels in Neon Cyan and Figma Clean, compared with a baseline
+ *    run's) and "migrated panels follow a theme switch".
  *
  * Usage: npx tsx scripts/ui-kit-visual-check.ts --storybook-url <url> --out <dir>
- *          [--checks leak,catalog,extension]   (default: all three)
+ *          [--checks leak,catalog,extension,monitors]   (default: all four)
+ *          [--monitors-baseline <dir>]   the monitors/ directory of a run on the
+ *                                        tree before the migration: compare with it
+ *          [--monitors-before]           this run is that baseline (captures only)
  * Everything is logged to <dir>/ui-kit-visual-check.log; the console gets a
  * summary, and the log's path and size on failure.
  */
@@ -45,6 +52,7 @@ import { chromium, type Browser, type Page } from 'playwright';
 
 import { THEMES } from '../../shared/src/lib/themes';
 import { resolveKitTokens } from './ui-kit/build';
+import { monitorsCheck } from './ui-kit/monitor-panels-check';
 
 const here = resolve(fileURLToPath(import.meta.url), '..');
 const APP_CSS = readFileSync(resolve(here, '../src/app.css'), 'utf8');
@@ -64,7 +72,10 @@ const arg = (name: string): string | undefined => {
 const STORYBOOK = (arg('--storybook-url') ?? 'http://localhost:6098').replace(/\/$/, '');
 const OUT = resolve(arg('--out') ?? 'ui-kit-visual');
 const LOG = join(OUT, 'ui-kit-visual-check.log');
-const CHECKS = new Set((arg('--checks') ?? 'leak,catalog,extension').split(',').map(c => c.trim()));
+const CHECKS = new Set(
+  (arg('--checks') ?? 'leak,catalog,extension,monitors').split(',').map(c => c.trim()),
+);
+const MONITORS_BASELINE = arg('--monitors-baseline');
 
 function log(line: string): void {
   appendFileSync(LOG, `${new Date().toISOString()} ${line}\n`);
@@ -631,6 +642,25 @@ async function main(): Promise<void> {
     if (CHECKS.has('leak')) await leakCheck(page);
     if (CHECKS.has('catalog')) await catalogCheck(page);
     if (CHECKS.has('extension')) await extensionCheck(page);
+    if (CHECKS.has('monitors')) {
+      await monitorsCheck({
+        browser,
+        page,
+        out: OUT,
+        baseline: MONITORS_BASELINE ? resolve(MONITORS_BASELINE) : undefined,
+        before: process.argv.includes('--monitors-before'),
+        appCss: APP_CSS,
+        openStory: (p, id, theme) => openStory(p, id, theme),
+        switchTheme,
+        newPage: async () => {
+          const p = await browser.newPage({ deviceScaleFactor: 1 });
+          await p.addInitScript('globalThis.__name = globalThis.__name || (fn => fn);');
+          return p;
+        },
+        check,
+        log,
+      });
+    }
     check(CHECKS.size > 0, `checks run: ${[...CHECKS].join(', ')}`);
   } catch (error) {
     failures.push(`aborted: ${(error as Error).stack ?? error}`);

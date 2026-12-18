@@ -23,18 +23,23 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 nix_file="${root}/nix/webui-csr.nix"
 [ -f "${nix_file}" ] || { echo "webui-csr-assets-contract: ${nix_file} not found" >&2; exit 2; }
 
-# Source files importing a path that climbs out of webui/<pkg>/src/... to the
-# repo-root assets/ directory: resolve each import relative to its file and keep
-# those landing in <root>/assets/.
+# Source files importing a path that climbs out of their workspace member to
+# the repo-root assets/ directory: resolve each import relative to its file and
+# keep those landing in <root>/assets/. Both import forms count, `from '…'` and
+# a side-effect `import '…'` (webui/app/src/app.tsx loads the UI kit's
+# stylesheets that way), and any Vite query (`?raw`, `?inline`, `?url`) is
+# dropped. The js-libs members count too: the WebUI bundles some of them
+# (js-libs/plugin-host/src/client-runtime.ts imports assets/ui-kit/ah-chart.js
+# through LivePluginPanels).
 mapfile -t imports < <(
   cd "${root}"
-  git ls-files -z 'webui/*.ts' 'webui/*.tsx' |
-    xargs -0 grep -H -o -E "from '(\.\./)+assets/[^']+'" 2>/dev/null |
+  git ls-files -z 'webui/*.ts' 'webui/*.tsx' 'js-libs/*.ts' 'js-libs/*.tsx' 'js-libs/*.js' 'js-libs/*.mjs' |
+    xargs -0 grep -H -o -E "(from|import) ['\"](\.\./)+assets/[^'\"]+['\"]" 2>/dev/null |
     grep -v -E '(\.test\.|__tests__|/e2e/|\.spec\.)' |
     while IFS=: read -r file match; do
       # Drop the Vite query suffix (`?raw`, `?inline`, `?url`, ...): it names
       # how the file is loaded, not a different file.
-      rel="$(sed -E "s/^from '(.*)'$/\1/; s/\?[^?]*$//" <<<"${match}")"
+      rel="$(sed -E "s/^(from|import) ['\"](.*)['\"]$/\2/; s/\?[^?]*$//" <<<"${match}")"
       resolved="$(realpath -m "$(dirname "${root}/${file}")/${rel}")"
       case "${resolved}" in
         "${root}"/assets/*) printf '%s\n' "${resolved#"${root}"/}" ;;

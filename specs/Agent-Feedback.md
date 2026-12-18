@@ -140,6 +140,10 @@ within a second, with revision 2 shown and the draft in an unchanged field kept.
 
 The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-AREQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
 
+### AFB-AREQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
+
+The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `controls`, `preload`, `muted`, `loop`, `src`, `type`) so audio-review questions render without falling back to web-only, and admits a safe vector subset of SVG, inline `<svg>` and `<img>` whose source is an SVG file of the content directory or a `data:image/svg+xml` URL, rendered by an existing mature in-process SVG library. Audio, video and SVG are add-on modules of the FastHTML runtime: a client app compiles in only the ones it needs, and a client without one treats a form that uses it as it treats a non-portable form. Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to support audio. If it can support SVG with reasonable performance through existing mature libraries, this is on the table too" and "it can benefit from a modular implementation where audio, video and SVG are add-on modules that don't have to be compiled in all client apps". _Why:_ spoken notes, sound regressions and diagrams are often the shortest evidence for a decision, and a vector diagram stays sharp at every size and theme; keeping the media modular keeps small clients small. _Observed:_ `<audio>` and `<source>` with content-directory or `data:` sources, an inline `<svg>` diagram of the safe subset, and `<img src="diagram.svg">` pass `validatePortableForm`, while an external (`http:`, `https:`, `javascript:`) media source, `<script>`, `<foreignObject>`, animation elements, `<filter>`, an external `<image>` and any `on*` attribute inside `<svg>` each report a violation; the `notice-audio` and `inline-svg-diagram` fixtures validate as portable.
+
 ## Feedback types
 
 There are **five types**. The first four are _structured_: the WebUI
@@ -1091,8 +1095,8 @@ without starting a web view. Such a client translates a portable form into its
 own controls, so the form appears as fast as the rest of its screen and
 looks like the client.
 
-The subset is the feedback kit plus static content, `<video>` media, and
-optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
+The subset is the feedback kit plus static content, `<video>` and `<audio>`
+media, the safe vector subset of SVG (AFB-AREQ7), and optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
 declarative markup and declarative charts stay the default; author script is
 allowed when interactivity strongly improves the operator's decision, and
 external script URLs remain disallowed):
@@ -1133,6 +1137,24 @@ external script URLs remain disallowed):
   child combinations. There are no `@import` rules, animations, transitions,
   fixed or absolute positioning, or pseudo-elements.
 
+- **Media & vector graphics (AFB-AREQ7).** `audio`, with `source`, whose
+  source is a file of the content directory or a `data:` URL (`controls`,
+  `preload`, `muted`, `loop`, `src`, `type`). Inline `svg` limited to the
+  safe vector subset: the elements `svg`, `g`, `rect`, `line`, `polyline`,
+  `polygon`, `circle`, `ellipse`, `path`, `text`, `tspan`, `defs` and
+  `clipPath`; geometry, paint, stroke, text and transform presentation
+  attributes (`viewBox`, `preserveAspectRatio`, `clipPathUnits`, `xmlns`,
+  `x`, `y`, `x1`–`y2`, `cx`, `cy`, `r`, `rx`, `ry`, `d`, `points`, `dx`, `dy`,
+  `fill`, `stroke` and the `stroke-*` attributes, the opacities, `transform`,
+  `text-anchor`, `dominant-baseline`, the `font-*` attributes and
+  `clip-path`), plus `id`, `class`, `role`, `aria-label` and `aria-hidden`.
+  Inside `svg` there is no `script`, `foreignObject`, animation (`animate*`,
+  `set`), `filter`, `image`, other external reference, or `on*` attribute. An
+  `img` may show an SVG file of the content directory or a
+  `data:image/svg+xml` URL. A client renders these through add-on modules
+  (audio, video and a modular in-process SVG add-on built on a mature
+  library), compiled in only where needed; a client without the module shows
+  the form as it shows a non-portable one.
 - **Charts.** A chart is written declaratively, as
   `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
   with the spec of `AhFeedback.chart`, so a portable form needs no script to
@@ -1169,7 +1191,10 @@ allowed CSS/markup validate as portable; disallowed external script URLs,
 disallowed CSS properties or selectors, and unknown `ah-` classes report
 violations); a test form using each element, attribute and CSS property of the
 allowlist (including `<video>`/`<source>` and inline `<script>`) validates as
-portable.
+portable. Under AFB-AREQ7 the `notice-audio` and `inline-svg-diagram` fixtures
+validate as portable, while an external `<audio>` source and an `<svg>` holding
+`foreignObject`, `script`, `filter`, an external `image` or an `on*` attribute
+each report a violation.
 
 ### Who authors a custom form: a forked sub-agent
 
