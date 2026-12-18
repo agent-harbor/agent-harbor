@@ -1,0 +1,42 @@
+#+TITLE: The read-back fence strip misses variant and look-alike tags
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-12-17
+  :resolved: 2026-12-18
+  :observed_in: call-demo-review-fixes @ 461a49efb695; fleet-review-2's re-review, low 10 (security-relevant, low risk)
+  :area: PoC/voice-mode/conductor/call_mode.py (=_FENCE=, =read_back_item=)
+  :spec: specs/Voice-Read-Back.md
+  :owner: the call engine (call-demo)
+  :END:
+
+* Observed
+
+  =read_back_item= drops only tags matching =</?\s*read-back\s*>=, until none
+  is left. A verdict's text can still hold something the talker may take as
+  the closing tag:
+  - "< /read-back>" (a space after "<");
+  - attributes, "</read-back x>", and the self-closing "<read-back/>";
+  - zero-width characters inside the name;
+  - the entity form "&lt;/read-back&gt;";
+  - full-width, angle-quote and other look-alike brackets.
+
+* Expected
+
+  The verdict's words can't end the fence early. Matching tag spellings can't
+  cover every look-alike. The simpler fix is to drop "<", ">" and their
+  look-alikes (full-width, angle quotes, the entity forms) from the spoken
+  text. A read-back never needs to say them. The test feeds each form above,
+  written first, and fails before the fix.
+
+* Resolution
+
+  Resolved on branch call-demo-review-lows-2.
+  =read_back_item= no longer matches tag spellings. It HTML-decodes the
+  words until nothing changes, then turns every angle bracket and look-alike
+  (=call_mode.ANGLE_BRACKETS=) into a space, so no tag of any spelling can
+  form inside the fence. Test:
+  =test_no_angle_bracket_or_look_alike_reaches_the_fenced_words= (tests/test_call_mode.py),
+  one case per form above, written first. Decoding once, or leaving one
+  look-alike pair out, fails it.

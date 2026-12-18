@@ -16,7 +16,8 @@
   command: it is asked about ("Confirm, change or discard this one first?").
   - Spoken "skip", "go back" or "that's all" is parsed as an answer to the
     read-back, so it counts as doubt: "I didn't catch that."
-  - A =skip=, =back= or =end= frame from the hub is dropped silently.
+  - A =skip= or =back= frame from the hub is dropped silently. There is no
+    =end= frame: the hub ends a call with =hangup=, which is handled.
 
 * Expected
 

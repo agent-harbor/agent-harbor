@@ -312,3 +312,62 @@ def test_a_discarded_revision_restores_the_standing_verdicts_fields():
     assert ledger.fields(1) == high
     ledger.answer(1, "undo")
     assert ledger.fields(1) == low
+
+
+HIGH = {"confidence": {"level": "high", "turns": [1]}, "delegated": False}
+LOW = {"confidence": {"level": "low", "turns": []}, "delegated": False}
+
+
+def test_an_undone_confirm_of_a_revision_keeps_the_standing_verdicts_fields():
+    """fleet-review-2's re-review, low 8: confirm, undo, discard left the revision's fields."""
+    clock = Clock()
+    ledger = VerdictLedger(clock)
+    revision = VERDICT.replace("option B", "option A")
+    ledger.written(1, VERDICT, delegated=False, fields=HIGH)
+    ledger.answer(1, "confirm")
+    clock.t += UNDO_SECS + 1
+    ledger.reopen(1)
+    ledger.written(1, revision, delegated=False, fields=LOW)
+    ledger.answer(1, "confirm")
+    ledger.answer(1, "undo")
+    assert ledger.revising(1) and ledger.kept(1) == (VERDICT, revision)
+    assert ledger.answer(1, "discard")[0]["state"] == "revision_discarded"
+    assert ledger.kept(1) == (VERDICT, None) and ledger.fields(1) == HIGH
+
+
+@pytest.mark.parametrize("delegated", [True, False])
+def test_a_verdict_never_reopened_is_discarded_not_a_revision(delegated):
+    """fleet-review-2's re-review, low 9: a delegated (or confirmed) verdict that "back" never
+    reopened has no revision, so a discard after its undo window discards it."""
+    clock = Clock()
+    ledger = VerdictLedger(clock)
+    ledger.written(1, VERDICT, delegated=delegated, fields=HIGH)
+    if not delegated:
+        ledger.answer(1, "confirm")
+    clock.t += UNDO_SECS + 1
+    assert ledger.answer(1, "discard") == [{"type": "verdict_state", "n": 1, "state": "discarded"}]
+    assert ledger.state(1) == "discarded" and ledger.kept(1) == (VERDICT, None)
+
+
+@pytest.mark.parametrize("delegated", [True, False])
+def test_later_on_a_verdict_never_reopened_keeps_no_revision(delegated):
+    """Low 9: "later" on a standing verdict wrote a copy of it as the revision."""
+    clock = Clock()
+    ledger = VerdictLedger(clock)
+    ledger.written(1, VERDICT, delegated=delegated, fields=HIGH)
+    if not delegated:
+        ledger.answer(1, "confirm")
+    clock.t += UNDO_SECS + 1
+    ledger.answer(1, "later")
+    assert ledger.kept(1) == (VERDICT, None) and not ledger.revising(1)
+
+
+def test_a_reopened_item_with_no_new_verdict_has_no_revision_to_discard():
+    """"Back" alone writes no revision: a discard then discards the verdict itself."""
+    clock = Clock()
+    ledger = VerdictLedger(clock)
+    ledger.written(1, VERDICT, delegated=False)
+    ledger.answer(1, "confirm")
+    clock.t += UNDO_SECS + 1
+    ledger.reopen(1)
+    assert ledger.answer(1, "discard")[0]["state"] == "discarded"
