@@ -132,7 +132,7 @@
 *** Deliverables
     - [ ] D1 =ProcessTimeouts::resolve= under =mode = "auto"= follows the three cases of § "Interrupt only as a last resort", reading =native_foreground_timeout= from BG1's record.
     - [ ] D2 The late timer: a command still in the foreground =native_timeout_grace= (default 2 m, configurable, validated like the other durations) after the record's longest bound, counted from its start, is taken over as =auto_background= does.
-    - [ ] D3 A command the agent reports backgrounded (=AgentBackgroundLaunches=) is never taken over; its stall goes to the queue (fixes issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org if still open).
+    - [ ] D3 A command the agent reports backgrounded (=AgentBackgroundLaunches=) is never taken over; its stall goes to the queue. Fixes issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org and issues/2026-12-18-claude-codes-background-report-names-no-command-run-under-ah-command-relay.org: under the relay, Claude Code's output file is the relay's held descriptor, not the command's standard output, so the command is identified through the relay.
     - [ ] D4 The spec's ☐ marks and the stale in-band text (issues/2026-12-10-the-spec-still-says-the-in-band-takeover-has-not-landed-and-in-band-conclusions-go-to-the-queue.org) are brought to what is built; AAH-AREQ2's Observed line is filled from D-verification's real run.
 
 *** Verification

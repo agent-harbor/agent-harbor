@@ -1,0 +1,83 @@
+#+TITLE: Claude Code's background report names no command run under =ah-command-relay=, because its output file is no longer the command's standard output
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ 4e792f5b6a
+  :area: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs, crates/ah-command-relay/src/stdio.rs, specs/Agent-Anti-Halting.md
+  :END:
+
+* Observed
+
+  A Claude Code 2.1.322 session recorded by =ah claude= (agent-harbor-cli
+  0.6.26, gpu-server-002) ran =sleep 90; echo done= with =run_in_background=.
+  Claude Code answered "Command running in background with ID: b9hn4u8ge.
+  Output is being written to: <scratch>/tasks/b9hn4u8ge.output". The
+  descriptors of the processes two seconds later:
+
+  #+begin_example
+  -- sleep 90                        0 -> /dev/null  1 -> pipe:[75530210]  2 -> pipe:[75530210]
+  -- zsh -c source …snapshot… && eval '…'   0 -> /dev/null  1 -> pipe:[75530210]  2 -> pipe:[75530210]
+  -- ah-command-relay --exec zsh …   0 -> /dev/null  1 -> /dev/null  2 -> /dev/null
+                                     11 -> <scratch>/tasks/b9hn4u8ge.output
+                                     12 -> <scratch>/tasks/b9hn4u8ge.output
+  #+end_example
+
+  The output file Claude Code names is the standard output of no process:
+  the command's descriptors 1 and 2 are the keeper's pipe (by design,
+  =crates/ah-command-relay/src/stdio.rs=: "a regular file → a pipe"), and the
+  relay holds the file on descriptors 11 and 12, with its own 1 and 2 on
+  =/dev/null=.
+
+  =BackgroundLaunch::OutputFile::names= accepts a report only when
+  =standard_output_is(inspector, command.pid, path)=, which compares
+  descriptor 1 of the monitored command with the reported path. Under the
+  relay that comparison cannot succeed, so a Claude Code command that went to
+  the background (=run_in_background=, its timeout auto-background, Ctrl+B)
+  stays foreground in =AgentBackgroundLaunches= whatever its version, and the
+  in-band takeover can take it over.
+
+* Expected
+
+  specs/Agent-Anti-Halting.md § "How the table is resolved, and what a
+  reminder is", "Foreground or background": Claude Code's "Output is being
+  written to: =<path>=" "names the command whose standard output is that
+  file", and a command the agent reports backgrounded is not taken over as a
+  hung foreground command (AAH-AREQ2; § "Interrupt only as a last resort").
+  The relay's own section (§ "The transport: =ah-command-relay=") turns the
+  file into a pipe so that a kept command never writes into the agent's file
+  again; the identification of the command must survive that.
+
+* Evidence
+
+  - Observed in this session as above: =ls -l /proc/<pid>/fd= of the =sleep=,
+    its shell and the relay, while the background command ran.
+  - The match: =live_anti_halting.rs= =BackgroundLaunch::names= (=Self::OutputFile=)
+    and =standard_output_is= (descriptor 1 only).
+  - The relay's design: =crates/ah-command-relay/src/stdio.rs= module table,
+    and specs/Agent-Anti-Halting.md line "Standard output or error that was a
+    *regular file* (Claude Code's task output file) becomes a *pipe*".
+  - Inferred, not yet reproduced end to end: that a takeover follows. A
+    separate defect hides it today at the pinned version (the version range
+    ends at 2.1.312, see Related), and that one fails first.
+
+* Suggested direction
+
+  Identify the command through the relay, which knows both ends: the relay
+  (the agent's direct child) holds the agent's descriptors, so the matcher can
+  compare the reported path with the relay's held descriptors (or the relay
+  can report them on the takeover socket when it registers the command)
+  instead of the command's descriptor 1. Keeping the command off the file is
+  right and stays. A test with a real relay and a regular-file stdout, which
+  fails on today's code, belongs with BG1/BG2 of
+  milestones/2026-12-18-Agent-Backgrounding.milestones.org.
+
+* Related
+
+  - issues/2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org
+    (same symptom; its amendment of 2026-12-18 records that the version range
+    is stale again at 2.1.322).
+  - milestones/2026-12-18-Agent-Backgrounding.milestones.org, BG1 (the record
+    that replaces the inline version pin) and BG2 (native path first).
+  - specs/Agent-Anti-Halting.md AAH-AREQ2.

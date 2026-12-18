@@ -87,7 +87,7 @@
     minutes. Observed (inferred from the cases above): an exit-130 completion
     first.
 
-* Further evidence: Linux, a session that was not resumed (traffic-index, 2026-11-06)
+** Further evidence: Linux, a session that was not resumed (traffic-index, 2026-11-06)
 
   Recorded by the =traffic-index= session on nixos-ci-bare-003 (Linux),
   Claude Code 2.1.312, =ah 0.6.16-dev (channel release)=, launched with
@@ -236,3 +236,34 @@
   =.ah-wrapped= program name was not recognised, so it was never released.
   It is released now. One part is still open: the classifier reads an idle
   async runtime's futex waits as a deadlock.
+
+* Amendment 2026-12-18: the version range is stale again, and the relay hides the output file
+
+  The version pin named in the amendment of 2026-11-06 has been widened to
+  =("2.1.140", "2.1.312")= (=CLAUDE_CODE_BACKGROUND_REPORTS=,
+  =live_anti_halting.rs=, at 4e792f5b6a), and the dev shell now pins Claude
+  Code 2.1.322 (=nix/agent-versions.nix= =claude-code-default=). So at the
+  pinned version every Claude Code background report again resolves as
+  foreground. The 2.1.322 bundle still prints "Output is being written to:
+  <path>." on every way a command reaches the background (read from the
+  bundle; not yet probed on the binary).
+
+  Widening the range again would not be enough. Since the relay transport,
+  Claude Code's output file is no longer any monitored process's standard
+  output, so the match fails at every version:
+  issues/2026-12-18-claude-codes-background-report-names-no-command-run-under-ah-command-relay.org.
+
+  The plan milestones/2026-12-18-Agent-Backgrounding.milestones.org replaces
+  the inline version pin with a per-version record that probe scenarios
+  produce against the real binary (BG1, ACM-AREQ3), and makes the agent's own
+  background path the one used (BG2, AAH-AREQ2).
+
+  Seen in the session that writes this (Claude Code 2.1.322 under =ah claude=,
+  CLI 0.6.26, gpu-server-002): a foreground =repro run
+  check-bootstrap-families= was taken over with exit 119
+  (=cmd-18f275ad40566d52-e8=, classification =waiting_for_event=): the tool
+  call returned the takeover block, not Claude Code's own background notice,
+  so the takeover came before Claude Code's 120 s timeout. The session has a
+  monitor, so AAH-AREQ2
+  says the stall goes to the queue and Claude Code's timeout backgrounds the
+  command; § "Interrupt only as a last resort" is not built yet (BG2).
