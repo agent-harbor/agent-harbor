@@ -168,6 +168,25 @@ pub(crate) fn history_loads_of(session_id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whole-history reads by session, decoded into one list
+/// ([`load_session_history`]; tests only: the W1 guard).
+#[cfg(test)]
+static WHOLE_HISTORY_READS_BY_SESSION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How many times `session_id`'s whole history was decoded into one list
+/// ([`load_session_history`]) so far (tests only: the W1 guard).
+#[cfg(test)]
+pub(crate) fn whole_history_reads_of(session_id: &str) -> u64 {
+    WHOLE_HISTORY_READS_BY_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Count one read of `session_id`'s whole history ([`HISTORY_LOADS`]), and
 /// export it as `ah_hub_history_loads_total{source, caller}` (HHP audit X1).
 /// `source` names what was read (`session_events`, `wait_state`), `caller`
@@ -435,6 +454,14 @@ pub(crate) async fn load_session_history(
     session_id: &str,
     caller: &'static str,
 ) -> Vec<SessionEvent> {
+    #[cfg(test)]
+    {
+        *WHOLE_HISTORY_READS_BY_SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.to_string())
+            .or_default() += 1;
+    }
     load_session_events_from(store, recordings_dir, session_id, caller).await.events
 }
 

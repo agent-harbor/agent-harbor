@@ -2294,3 +2294,154 @@ async fn a_streamed_hydration_is_counted_as_a_history_load() {
         "the hydration was not counted as a history load"
     );
 }
+
+/// [`SessionHistorySource`] whose hydration reads the whole history and
+/// reduces it afterwards (the trait's default `warmth_history`): the W1
+/// guard's negative control.
+struct WholeHistorySource {
+    store: Arc<dyn SessionStore>,
+    recordings_dir: std::path::PathBuf,
+}
+
+#[async_trait]
+impl SessionHistorySource for WholeHistorySource {
+    async fn session(&self, _session_id: &str) -> Option<Session> {
+        None
+    }
+
+    async fn history(&self, session_id: &str) -> Vec<SessionEvent> {
+        crate::handlers::sessions::load_session_history(
+            self.store.as_ref(),
+            Some(&self.recordings_dir),
+            session_id,
+            "cache_warmth",
+        )
+        .await
+    }
+}
+
+/// Wait (at most 300 s: 200,000 events in a debug build) until `tracker`
+/// holds `session_id`'s estimate.
+async fn hydrated_within(tracker: &CacheWarmthTracker, session_id: &str, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    while tracker.hydrated_warmth(session_id).is_none() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// W1: a hydration's work scales with the estimate's inputs, not with the
+/// history's length. Over the server's own source
+/// ([`CacheWarmthTracker::watch_store`]: the store and the session's
+/// recording), a session whose recording holds 200,000 events, of which
+/// 1,000 are LLM requests and three are one agent activity, one model
+/// selection and one cache report, is hydrated without a whole-history read,
+/// folds exactly its 1,003 input events (the fold examines every input event
+/// and keeps at most [`MAX_REQUESTS_PER_SESSION`] requests; the 198,997 log
+/// lines are never folded), and holds one decoded event of the recording at a
+/// time. Negative controls: a source that reads the whole history before
+/// reducing it registers one whole-history read, and the tracker's
+/// per-event fold over the same 200,000 events examines every one of them.
+///
+/// Revert check: the server's source reads the whole history and reduces it
+/// afterwards (`StoreHistory::warmth_history` is the trait's default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hydration_of_200k_events_folds_the_estimates_inputs_not_the_history() {
+    use crate::handlers::sessions::{history_loads_of, reduced_read_held, whole_history_reads_of};
+    const EVENTS: usize = 200_000;
+    const EVERY: usize = 200;
+    const ID: &str = "w1-long";
+    let tmp = tempfile::tempdir().unwrap();
+    let events: Vec<SessionEvent> = (0..EVENTS)
+        .map(|index| {
+            let secs = i64::try_from(index).unwrap();
+            match index {
+                1 => activity(secs),
+                2 => model_selected(secs, "grok-4"),
+                3 => agent_cache_report(secs, true, Some(300)),
+                _ if index % EVERY == 0 => xai_request(secs, index % (2 * EVERY) == 0),
+                _ => SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    format!("line {index}"),
+                    None,
+                    u64::try_from((T0 + secs) * 1000).unwrap(),
+                ),
+            }
+        })
+        .collect();
+    let inputs = events.iter().filter(|event| warmth_input(event).is_some()).count();
+    assert_eq!(inputs, EVENTS / EVERY + 3, "the fixture's input events");
+    let path = recording_of(tmp.path(), ID, &events);
+    drop(events);
+
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("a database"));
+    let store: Arc<dyn SessionStore> =
+        Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));
+    let tracker = CacheWarmthTracker::builder()
+        .recordings_dir(Some(tmp.path().to_path_buf()))
+        .build();
+    tracker.watch_store(&store);
+    let mut session = xai_session(ID);
+    session.ended_at = None;
+    session.updated_at = Utc::now();
+
+    let loads_before = history_loads_of(ID);
+    let whole_before = whole_history_reads_of(ID);
+    reduced_read_held(true);
+    let steps_before = fold_steps();
+    let mut listed = vec![session.clone()];
+    tracker.attach_held(&mut listed, true);
+    hydrated_within(&tracker, ID, "the session is hydrated").await;
+    tracker.settled().await;
+    let steps = fold_steps() - steps_before;
+    assert_eq!(
+        whole_history_reads_of(ID) - whole_before,
+        0,
+        "the hydration read the whole history"
+    );
+    assert_eq!(
+        steps, inputs,
+        "the hydration folded {steps} steps for {EVENTS} events (inputs: {inputs})"
+    );
+    let held = reduced_read_held(false);
+    assert!(
+        held <= 1,
+        "the hydration held {held} events of the recording at once"
+    );
+    assert_eq!(
+        history_loads_of(ID) - loads_before,
+        1,
+        "the hydration is one history load"
+    );
+
+    // Negative control: the whole history read, then reduced.
+    let control = CacheWarmthTracker::builder().build();
+    control.set_history_source(Arc::new(WholeHistorySource {
+        store: Arc::clone(&store),
+        recordings_dir: tmp.path().to_path_buf(),
+    }));
+    let whole_before = whole_history_reads_of(ID);
+    let mut listed = vec![session];
+    control.attach_held(&mut listed, true);
+    hydrated_within(&control, ID, "the control session is hydrated").await;
+    control.settled().await;
+    assert_eq!(
+        whole_history_reads_of(ID) - whole_before,
+        1,
+        "the control's whole-history read is registered"
+    );
+    // Negative control: the tracker's per-event fold (`apply`) over the same
+    // events examines every one, far above the inputs.
+    let whole = crate::ahr_events::reconstruct_session_events(&path).expect("read back");
+    assert_eq!(whole.len(), EVENTS, "the recording reads back whole");
+    let steps_before = fold_steps();
+    let mut tracked = TrackedSession::default();
+    for event in &whole {
+        let _ = control.inner.apply(ID, &mut tracked, event);
+    }
+    let control_steps = fold_steps() - steps_before;
+    assert!(
+        control_steps >= EVENTS,
+        "the control's per-event fold registers every event: {control_steps} for {EVENTS}"
+    );
+}

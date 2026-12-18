@@ -4052,7 +4052,9 @@ pub(crate) use session_history::{
     load_session_history_reduced, session_ahr_events_path,
 };
 #[cfg(test)]
-pub(crate) use session_history::{merge_reduced_sources_of, reduced_read_held};
+pub(crate) use session_history::{
+    merge_reduced_sources_of, reduced_read_held, whole_history_reads_of,
+};
 
 pub(crate) fn merge_session_event_sources(
     sql_events: Vec<SessionEvent>,

@@ -1239,6 +1239,18 @@ pub(crate) struct RequestInput {
     observation: Option<CacheObservation>,
 }
 
+/// Events the tracker's fold has examined so far: every event `apply` is
+/// handed (the live path, one per event whatever its kind) and every input a
+/// hydration's install folds (tests only: the W1 guard).
+#[cfg(test)]
+static FOLD_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// [`FOLD_STEPS`] (tests only).
+#[cfg(test)]
+pub(crate) fn fold_steps() -> usize {
+    FOLD_STEPS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// What the estimate reads of `event`, if anything ([`WarmthInput`]).
 pub(crate) fn warmth_input(event: &SessionEvent) -> Option<WarmthInput> {
     if is_agent_activity(event) {
@@ -2192,6 +2204,8 @@ impl Inner {
         tracked: &mut TrackedSession,
         event: &SessionEvent,
     ) -> Option<NewSample> {
+        #[cfg(test)]
+        FOLD_STEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let input = warmth_input(event)?;
         self.apply_input(session_id, tracked, &input)
     }
@@ -2789,6 +2803,8 @@ impl Worker {
                 ..TrackedSession::default()
             };
             for input in &history.inputs {
+                #[cfg(test)]
+                FOLD_STEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(sample) = inner.apply_input(&session_id, &mut rebuilt, input) {
                     samples.push(sample);
                 }

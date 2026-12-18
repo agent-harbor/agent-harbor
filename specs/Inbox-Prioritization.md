@@ -500,7 +500,17 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   `model_selected` records the model the session selected at that time; a status
   change recomputes. A session the tracker has
   not seen is rebuilt from its history (the store's events and its recording)
-  on its first event or read. A session list does not wait for that
+  on its first event or read. A rebuild visits the recording a block at a time
+  and the store's events one at a time, and keeps only what the estimate reads
+  of each event: an agent activity's time, a model selection, an agent cache
+  report, and an LLM request's time, session tie, model, usage, provider host,
+  account and cache observation. It folds those inputs, merged in the history's
+  order with the history's duplicate check, and holds them, not the history,
+  with at most one decoded event of the recording at a time; so its memory and
+  its fold grow with the estimate's inputs, not with the history's length.
+  _Why:_ a rebuild that decoded the whole recording into one merged history
+  was 12 to 14 % of every CPU climb's profile on the hub on 2026-12-06, with
+  153 such decodes in the 30 minutes after a restart. A session list does not wait for that
   rebuild `[status:proposed]`: it carries the estimate of each listed session
   the tracker already holds, and lists one it does not hold yet without
   `cacheWarmth` while the tracker rebuilds it in the background, a few
@@ -508,7 +518,7 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   `cache_warmth` SSE frame announces it. A request for the whole list
   (`perPage=0`) starts no rebuilds, so it does not queue one per session in
   the store. A session's detail read still waits for its rebuild, and a live
-  event of a session waiting in that queue rebuilds it at once. _Why:_ a rebuild reads the session's whole history, so a
+  event of a session waiting in that queue rebuilds it at once. _Why:_ a rebuild reads every event of the session's history, so a
   page of sessions the server had not read since it started cost one history
   per row, read one after another: 7 to 20 s per page of 50 on a hub with
   4,000 sessions
