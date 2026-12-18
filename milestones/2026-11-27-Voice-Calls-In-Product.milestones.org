@@ -377,8 +377,8 @@
 
 *** Verification
     - test_name: vcp_m1j_verdict_answers
-      description: The answer parser over =say -o= fixtures: confirm, a correction, discard, later, undo within and after 10 s, doubt, and "next" while a read-back is pending
-      status: pending
+      description: The answer parser over =say -o= fixtures: confirm, a correction, discard, later, undo within and after 10 s, doubt, and "next" while a read-back is pending (=PoC/voice-mode/conductor/tests/test_verdict_answers_spoken.py=: 13 answers in two voices, transcribed by the cascade's speech service on 2026-12-18; transcripts and the results table in =tests/fixtures/verdict-answers/=, no audio; 26 of 26 as the spec says, and "Confirm." is doubt because "confirm" is not a confirm word)
+      status: passing
     - test_name: vcp_m1j_advance_modes
       description: Each =advance= mode over a scripted inbox of three items: auto opens the next item after 3 s unless held; command waits; both does either (the engine's side: =PoC/voice-mode/conductor/tests/test_engine_advance_modes.py=, against the call engine with the advance time shortened; the hub's =POST /api/v1/voice/inbox-mode/next= is not covered here)
       status: passing
