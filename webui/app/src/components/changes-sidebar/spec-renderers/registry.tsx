@@ -11,6 +11,8 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { FeatureCatalogRenderer } from './FeatureCatalogRenderer';
 import { MilestonesRenderer } from './MilestonesRenderer';
@@ -35,15 +37,15 @@ export interface SpecRenderContext {
    */
   actions?: UiActionsApi;
   /** Where a sent turn lands ("in this conversation"). */
-  sendDestination: string;
+  sendDestination: CommentDestination;
   /** Story and test hooks: the renderer's initial state. */
   initial?: Record<string, string>;
 }
 
 export interface SpecRenderer {
   kind: SpecKind;
-  /** The kind's name on the document's card and header ("Feature catalog"). */
-  label: string;
+  /** The kind's name on the document's card and header ("Feature catalog"), in the current locale. */
+  readonly label: string;
   render: (ctx: SpecRenderContext) => JSX.Element;
 }
 
@@ -52,7 +54,9 @@ function PlainRenderer(props: { ctx: SpecRenderContext; org: boolean }): JSX.Ele
   return (
     <Show
       when={file()?.head}
-      fallback={<p class="text-xs text-muted">The file was deleted by this session.</p>}
+      fallback={
+        <p class="text-xs text-muted">{format(t`The file was deleted by this session.`)}</p>
+      }
     >
       {text => (
         <div data-testid="spec-plain-view">
@@ -66,12 +70,17 @@ function PlainRenderer(props: { ctx: SpecRenderContext; org: boolean }): JSX.Ele
 export const SPEC_RENDERERS: Readonly<Partial<Record<SpecKind, SpecRenderer>>> = {
   'feature-catalog': {
     kind: 'feature-catalog',
-    label: 'Feature catalog',
+    // Getters: the label follows the locale, which is not known when this module loads.
+    get label() {
+      return format(t({ ctx: 'spec document kind' })`Feature catalog`);
+    },
     render: ctx => <FeatureCatalogRenderer ctx={ctx} />,
   },
   milestones: {
     kind: 'milestones',
-    label: 'Milestones',
+    get label() {
+      return format(t({ ctx: 'spec document kind' })`Milestones`);
+    },
     render: ctx => <MilestonesRenderer ctx={ctx} />,
   },
 };
@@ -79,13 +88,18 @@ export const SPEC_RENDERERS: Readonly<Partial<Record<SpecKind, SpecRenderer>>> =
 const PLAIN: Record<'markdown' | 'org' | 'text', SpecRenderer> = {
   markdown: {
     kind: 'markdown',
+    // Format names, the same in every language.
     label: 'Markdown',
+
     render: ctx => <PlainRenderer ctx={ctx} org={false} />,
   },
   org: { kind: 'org', label: 'Org', render: ctx => <PlainRenderer ctx={ctx} org /> },
   text: {
     kind: 'text',
-    label: 'Text',
+    get label() {
+      return format(t({ ctx: 'spec document kind' })`Text`);
+    },
+
     render: ctx => (
       <pre class="whitespace-pre-wrap font-mono text-xs text-secondary">
         {ctx.loaded.files[0]?.head ?? ''}

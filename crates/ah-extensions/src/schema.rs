@@ -1814,6 +1814,13 @@ pub struct ExtensionManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readme: Option<String>,
 
+    /// The optional `[setup]` table: a setup prompt the user may run after
+    /// installation, as a setup session under a narrow profile
+    /// (`specs/Extensions.md` § "`[setup]`: adapting an Extension after
+    /// installation"). It is not an install hook: nothing runs at install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupSection>,
+
     /// Optional author-side deprecation hint: a reference or URL of the
     /// replacement Extension. Complements the admin-side removal remediation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

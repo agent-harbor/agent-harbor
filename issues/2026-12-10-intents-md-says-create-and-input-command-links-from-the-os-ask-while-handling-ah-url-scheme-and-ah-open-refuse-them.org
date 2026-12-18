@@ -1,0 +1,49 @@
+#+TITLE: Intents.md says =create?spec== and =input-command/prepare= links from the OS ask, while Handling-AH-URL-Scheme.md and =ah open= refuse them
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Intents.md= (§ Deciding, § Refused from os), =specs/Handling-AH-URL-Scheme.md=, =crates/ah-cli/src/open.rs=, =crates/ah-url-handler/src/handoff.rs=
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =ah open= refuses =Intent::InputCommandPrepare= and =Intent::Create= with
+  ={"outcome":"refused","reason":"not-offered"}= (crates/ah-cli/src/open.rs:297-306@0abed1535a)
+  before trying =fall_back='s app hand-off, so an installed app never gets to show its
+  confirmation. =ah-url-handler= shows "Links that create a task or prepare a command are
+  not opened from other applications" (crates/ah-url-handler/src/handoff.rs:67-71@0abed1535a).
+
+* Expected
+
+  The specs disagree:
+  - specs/Intents.md@0abed1535a, § Deciding table :188-189: =os= column "asks" for Prepare
+    an input command and "its Create Flow Confirmation" for =create?spec==; :469 "From
+    =os=. Asks, showing the text exactly as it will be typed."; § Refused from =os=,
+    :473: "None of the first forms is refused from =os=".
+  - specs/Handling-AH-URL-Scheme.md:273-274@0abed1535a (operator decision 2026-12-04, M9i):
+    "Links to =create?spec== and =input-command/prepare= are refused by both, with a
+    notification (their confirmations target the app)."
+
+  The code follows Handling-AH-URL-Scheme.md. Proposed: amend Intents.md to say =ah open=
+  and =ah-url-handler= refuse these two forms, or hand them to the app when one is installed.
+
+* Evidence
+
+  Spec and code reading at 0abed1535a, re-checked at 61eecd26de, unchanged (code read, not run).
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show Intents.md § Deciding
+  (:188-189, :469, :473) saying both forms ask from =os=, while Handling-AH-URL-Scheme.md
+  :273-274 and =ah open= / =ah-url-handler= refuse them; expected: Intents.md states the
+  refusal the 2026-12-04 operator decision made. No program check can detect the
+  disagreement; the independent re-check upheld it.

@@ -8,6 +8,8 @@
  * lives with the phone's queue (`note-queue.ts`).
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { NOTES_ROUTE } from './note-queue';
 
 /** The statuses `GET /api/v1/voice/notes?status=` takes. */
@@ -67,16 +69,32 @@ export function createNotesApi(options: NotesApiOptions = {}): NotesApi {
   return {
     async list(status) {
       const response = await request(`${base}?status=${status}`);
-      if (!response.ok) throw new Error(`the notes: HTTP ${response.status}`);
+      // The page shows these after "Could not read the notes:".
+      const code = response.status;
+      if (!response.ok) {
+        throw new Error(
+          format(
+            t({ comment: 'code is an HTTP status code such as 500' })`the notes: HTTP ${code}`,
+          ),
+        );
+      }
       const body = (await response.json()) as { notes?: unknown };
-      if (!Array.isArray(body.notes)) throw new Error('the notes: the answer has no notes list');
+      if (!Array.isArray(body.notes)) {
+        throw new Error(format(t`the notes: the answer has no notes list`));
+      }
       return body.notes as NoteDraft[];
     },
     async remove(id) {
       const response = await request(noteUrl(id), 'DELETE');
       // Deleted meanwhile (another tab, the phone): the outcome the user asked for.
       if (response.status === 404) return;
-      if (!response.ok) throw new Error(`the note: HTTP ${response.status}`);
+      // The page shows this after "Could not delete this note:".
+      const code = response.status;
+      if (!response.ok) {
+        throw new Error(
+          format(t({ comment: 'code is an HTTP status code such as 500' })`the note: HTTP ${code}`),
+        );
+      }
     },
     audioUrl: id => `${noteUrl(id)}/audio`,
   };

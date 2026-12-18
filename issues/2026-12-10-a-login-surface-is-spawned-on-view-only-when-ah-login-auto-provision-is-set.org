@@ -1,0 +1,45 @@
+#+TITLE: A login request's browser surface is spawned on view only when AH_LOGIN_AUTO_PROVISION=1 is set, so by default the card's surface answers 503
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-rest-server/src/handlers/login.rs= (=auto_provision_enabled=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =auto_provision_enabled()= (handlers/login.rs:466-468@0abed1535a) is true only for
+  =AH_LOGIN_AUTO_PROVISION == "1"=; both the create path (:157-159) and the heartbeat
+  respawn (:867-871) are gated on it. The create path's own comment (:150-152) says
+  the =/novnc/{id}/= proxy "503s until an operator runs =ah desktop login-session= by
+  hand". Only =scripts/cred-login-webui-demo.sh:119= sets it; nothing in nix/,
+  deploy/ or the process-compose files does.
+
+* Expected
+
+  specs/Interactive-Login-Requests.md:166 (=Pending=: the browser surface is
+  available, spawned on view, decision 3), :274-278 (spawned when a viewer opens it,
+  reaped when no viewer has watched it), :373 (live for as long as the request is
+  =Pending=). No opt-in is specified.
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). The
+  =auto_provision_tests= cover argv building only.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-rest-server/tests=
+  that, on a default daemon with =AH_LOGIN_AUTO_PROVISION= unset, creates a login request
+  and opens its card, and asserts a login-session process is spawned and the
+  =/novnc/{id}/= iframe is served. It fails today: the iframe gets 503 and no
+  login-session process exists. Control: the same sequence with
+  =AH_LOGIN_AUTO_PROVISION=1= spawns the surface.

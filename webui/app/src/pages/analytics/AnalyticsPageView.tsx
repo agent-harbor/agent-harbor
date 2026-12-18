@@ -11,6 +11,7 @@ import { Show, type JSX } from 'solid-js';
 import { AnalyticsScreen } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
 import { CommercialAnalyticsSections } from '@agent-harbor/webui-shared/components/analytics/CommercialAnalyticsSections';
 import { PromptFeedSection } from '@agent-harbor/webui-shared/components/analytics/PromptFeedSection';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import LivePluginActivity from '../../components/plugins/LivePluginActivity';
 import LivePluginPanels from '../../components/plugins/LivePluginPanels';
@@ -24,14 +25,14 @@ export function AnalyticsPageView(props: { vm: AnalyticsPageVM }): JSX.Element {
         when={vm.view()}
         fallback={
           <div class="flex h-full items-center justify-center bg-surface-page text-sm text-muted">
-            Loading analytics…
+            {format(t`Loading analytics…`)}
           </div>
         }
       >
         <div class="flex h-full flex-col overflow-auto bg-surface-page">
           <AnalyticsScreen
             view={vm.view()!}
-            scopes={[{ tier: 'global', label: 'Global' }]}
+            scopes={[{ tier: 'global', label: format(t({ ctx: 'analytics scope' })`Global`) }]}
             onSelectScope={() => undefined}
           />
           <Show when={vm.commercialEnabled() && vm.commercialView()}>
@@ -53,7 +54,7 @@ export function AnalyticsPageView(props: { vm: AnalyticsPageVM }): JSX.Element {
             <LivePluginPanels
               framesUrl={vm.pluginFramesUrl()}
               eventsUrl={vm.pluginEventsUrl()}
-              scopes={[{ tier: 'global', label: 'Global' }]}
+              scopes={[{ tier: 'global', label: format(t({ ctx: 'analytics scope' })`Global`) }]}
               tenant={vm.pluginTenant()}
               {...(vm.pluginPanels ? { transport: vm.pluginPanels } : {})}
             />

@@ -1,0 +1,74 @@
+#+TITLE: A viewed launch's runner unit inherits the launcher's whole environment, so the preload, command-trace, spawn-route and session variables rule 4 drops reach the runner
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/detach.rs= (=launch_detached_run_in_user_unit=), =crates/ah-server/src/spawn.rs= (=write_systemd_environment_file=)
+  :severity: medium
+  :classification: DIFFERS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  A viewed launch (=AfterHandoff::BecomeViewer= with a reachable user manager,
+  detach.rs:1788-1789@0abed1535a) starts its runner through
+  =hand_off_to_a_user_unit= and =launch_detached_run_in_user_unit=
+  (detach.rs:715@0abed1535a). That function builds the unit's environment from
+  =std::env::vars_os()= (detach.rs:737-742@0abed1535a) and removes only
+  =AH_VIEWER_RESPAWN_SPEC= (=viewer_respawn::NATIVE_SPEC_ENV=). It then writes
+  the result with =ah_server::spawn::write_systemd_environment_file=
+  (detach.rs:746@0abed1535a), which (spawn.rs:422-470@0abed1535a) leaves out
+  only names systemd rejects, non-UTF-8 values and values with a line break.
+  Nothing on this path consults =ah_core::session_shim_environment=
+  (=SESSION_SHIM_VARIABLES=, =SESSION_SHIM_PREFIXES=,
+  session_shim_environment.rs:34-70@0abed1535a).
+
+  The other runner and daemon launch paths do filter: the =setsid= fallback
+  and the daemon spawn apply =sanitized_detached_daemon_env=
+  (spawn.rs:366-379@0abed1535a), and the successor unit applies it through
+  =user_unit_environment= (spawn.rs:550-557@0abed1535a).
+
+  So an =ah <agent>= viewed launch run inside another session (a sub-session,
+  or a pane opened from an agent's shell) gives its runner the outer
+  session's =LD_PRELOAD= command-trace shim, =AH_CMDTRACE_*=,
+  =AH_RECORDER_IPC_SOCKET=, =AH_SESSION_ID= and =AH_DAEMON_SPAWN_*=. Because
+  =advertise_recorder= (daemon_spawn_route.rs:55-65@0abed1535a) keeps an
+  inherited route, the new session's daemon spawns go to the outer recorder.
+
+* Expected
+
+  specs/Live-Upgrades.md:586-591@0abed1535a, § Who starts the runner, rule 4
+  "No spawn variables reach the runner": "The runner's environment drops
+  =AH_DAEMON_SPAWN_SOCKET=, =AH_DAEMON_SPAWN_OWNER_PID= and
+  =AH_DAEMON_SPAWN_PID_FILE=, the recorder-scoped variables
+  (=AH_RECORDER_IPC_SOCKET=, =AH_CMDTRACE_*=) and the preload variables, as a
+  daemon's environment does. The runner then advertises its own route to its
+  agent (=advertise_recorder=)."
+
+* Evidence
+
+  Code reading at 0abed1535a, re-checked at 455b516656, unchanged (code read, not run). The test at
+  crates/ah-cli/src/detach.rs:2925@0abed1535a covers the =setsid= spawn only;
+  no test covers the environment of the unit path.
+
+* Related
+
+  issues/2026-11-14-runner-units-pass-their-environment-and-name-against-rules-2-and-5.org
+  covers the same function's file format, file owner and unit name, not this
+  filtering. issues/2026-11-03-closing-the-viewer-of-an-ah-agent-launch-ends-its-agent.org
+  (the viewed launch is opt-in through =AH_FOREGROUND_VIEWER=1=).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a Linux test in =crates/ah-cli= that runs
+  =launch_detached_run_in_user_unit= with a fake =systemd-run= on =PATH= and
+  =LD_PRELOAD=, =AH_CMDTRACE_SOCKET=, =AH_DAEMON_SPAWN_SOCKET= and =AH_SESSION_ID= set,
+  and asserts that none of them appears in the written =runner.env=. It fails today
+  because the unit's environment is copied from =std::env::vars_os()= unfiltered.
+  Control: the same variables passed through the =setsid= fallback, which applies
+  =sanitized_detached_daemon_env=, are dropped (the existing test at detach.rs:2925).
+  End to end: inside a recorded agent session run =AH_FOREGROUND_VIEWER=1 ah claude= and
+  read =/proc/<runner pid>/environ=; once fixed it does not carry the outer session's
+  =LD_PRELOAD= or =AH_SESSION_ID=, which it carries today.

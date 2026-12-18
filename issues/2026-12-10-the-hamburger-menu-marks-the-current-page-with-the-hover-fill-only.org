@@ -1,0 +1,64 @@
+#+TITLE: The hamburger menu marks the current page with the hover fill only
+# cspell:ignore oklab
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/layout/HamburgerMenu.tsx= (the menu's =<A class="popup-item" aria-current>= rows), =webui/app/src/app.css= (=.popup-item= rules)
+  :spec: =specs/Design-System/WebUI/top-bar.md= TOP-8 (§ 2.3 Hamburger menu); =specs/Design-System/WebUI-Design-Brief.md= WUI-HF-10
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each entry is =<A href={item.href} class="popup-item" aria-current={props.isActive(item.href) ? 'page' : undefined}>=
+  (=webui/app/src/components/layout/HamburgerMenu.tsx:402-406@70a2eb2cae=).
+
+  =webui/app/src/app.css:2909-2915@70a2eb2cae= gives the current page exactly the hover fill:
+
+  #+begin_src css
+  .popup-item:not(:disabled, [aria-disabled='true']):hover,
+  .popup-item[data-highlighted],
+  .popup-item:is([aria-current='page'], [aria-current='true']),
+  .popup-item:focus-visible {
+    background-color: color-mix(in oklab, var(--text-primary) 9%, transparent);
+  }
+  #+end_src
+
+  There is no brand text colour, no leading indicator and no check for =aria-current=.
+
+  Severity: medium. The current page reads as a hovered row, so the menu does
+  not say where the operator is.
+
+* Expected
+
+  =specs/Design-System/WebUI/top-bar.md:194-195@70a2eb2cae= (TOP-8): "the current page marked
+  (=aria-current="page"=: brand text + a 2 px leading indicator or a check, not only a fill)".
+
+  Note: Design-System.md forbids left-edge accent bars ("No left-edge accent bars", quoted in the
+  comment at =app.css:2917-2918=), so the check or brand text is the safer choice; TOP-8's
+  "2 px leading indicator" may need rewording.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=.
+  - Inferred from source, not measured.
+  - Repro: Storybook =shell-top-bar--hamburger-open= on =/settings=: the Settings row looks like a
+    hovered row.
+
+* Related
+
+  - =specs/Design-System/WebUI/spec-audit.md:720= (PORT-100, TOP-8, TOP-11: PRD-side wording).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render =HamburgerMenu= with =isActive= true for one entry and expect that entry to
+    carry a check glyph or the brand text class that a hovered entry lacks.

@@ -12,7 +12,12 @@
  * layout: an 8-hex-digit offset, 16 bytes per line in two groups of 8, an
  * ASCII column with `.` for non-printable bytes). Both show the first
  * 4 KiB and say how many bytes are left.
+ *
+ * The unit symbols (`B`, `KB`, …) stay as they are in every locale; the
+ * tooltip's words are messages.
  */
+
+import { format, t, tn } from '../l10n';
 
 /** How much of a pipe a panel shows: 4 KiB (256 hex lines). */
 export const PIPE_PREVIEW_BYTES = 4096;
@@ -57,7 +62,8 @@ export function formatBytes(bytes: number): string {
 
 /** The exact byte count for a tooltip: `1 byte`, `1,234 bytes`. */
 export function exactBytes(bytes: number): string {
-  return `${bytes.toLocaleString('en-US')} byte${bytes === 1 ? '' : 's'}`;
+  const count = bytes;
+  return format(tn('{$count :number} byte', '{$count :number} bytes', { count }));
 }
 
 /**
@@ -70,17 +76,30 @@ export function pipeBytesTitle(facts: {
   binary?: boolean | undefined;
 }): string {
   const lines = facts.lines;
+  const count = estimateTokens(facts.bytes);
   return [
     exactBytes(facts.bytes),
-    `~${estimateTokens(facts.bytes).toLocaleString('en-US')} tokens`,
+    format(
+      tn(
+        '~{$count :number} tokens',
+        '~{$count :number} tokens',
+        { count },
+        { comment: 'count: an estimated token count; English says "tokens" even for one' },
+      ),
+    ),
     facts.binary
-      ? 'binary'
+      ? format(t({ ctx: 'what a pipe carries: not text' })`binary`)
       : lines !== undefined
-        ? `${lines.toLocaleString('en-US')} line${lines === 1 ? '' : 's'}`
+        ? lineCountLabel(lines)
         : '',
   ]
     .filter(Boolean)
     .join(' · ');
+}
+
+/** A line count, `1 line`, `1,234 lines`: the tooltips' and the facts' one wording. */
+export function lineCountLabel(count: number): string {
+  return format(tn('{$count :number} line', '{$count :number} lines', { count }));
 }
 
 /** Estimated tokens: the usual ~4 bytes a token (the PRD's tooltip "tokens"). */

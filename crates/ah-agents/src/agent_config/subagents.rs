@@ -17,10 +17,11 @@
 //!   the agent cannot restrict to is `unsupported`.
 //! - **Model**: `inherit` (or absent) names no model; a tier (`fast`,
 //!   `balanced`, `strongest`) resolves through
-//!   `agent-config.model-tiers.<tier>.<agent>`, and a tier with no model for
-//!   the agent is a `partial` loss (the subagent runs on the session's
-//!   model); anything else is an exact model passed through. The resolver
-//!   is the one commands use ([`super::model_tiers`]).
+//!   `agent-config.model-tiers.<tier>.<agent>`, else through ah-lib's world
+//!   data limited to the models the agent version can select, and a tier
+//!   with no model for the agent version is a `partial` loss (the subagent
+//!   runs on the session's model); anything else is an exact model passed
+//!   through. The resolver is the one commands use ([`super::model_tiers`]).
 //! - **Delivery**: Claude Code's subagents are one `--agents '<json>'` launch
 //!   argument (rule 1); every other form is a file under
 //!   [`subagent_sites`]. The subagents that used a tier are recorded for its
@@ -29,7 +30,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ah_config_types::agent_config::{AgentConfigResolution, Effort};
+use ah_config_types::agent_config::Effort;
 use ah_domain_types::AgentSoftware;
 use ah_scenario_format::agent_question::config_facet::{
     ConfigSupport, NativeForm, SUBAGENTS, SubagentFile, ToolRestriction,
@@ -37,7 +38,7 @@ use ah_scenario_format::agent_question::config_facet::{
 
 use super::commands::TemplateSource;
 use super::delivery::{DeliveryPlanner, NativeSites};
-use super::model_tiers::{ModelChoice, resolve_model, unmapped_tier_loss};
+use super::model_tiers::{ModelChoice, ModelTiers, TierUse, unresolved_tier_loss};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::tools::{NativeTools, ToolRequest, Wider, restrict};
 use super::{
@@ -412,8 +413,9 @@ pub enum Outcome {
         native: NativeSubagent,
         /// What the request lost.
         losses: Vec<String>,
-        /// The model tier the definition used, if any.
-        tier: Option<String>,
+        /// The model tier the definition used, if any (boxed to keep the
+        /// variant small).
+        tier: Option<Box<TierUse>>,
     },
     /// Not delivered.
     Refuse {
@@ -443,11 +445,7 @@ fn field_decision(support: ConfigSupport, feature: &str) -> (bool, Option<String
 /// Decide one subagent for `target`: support and form from the facet, the
 /// prompt, the never-wider tool restriction, the model tier and the optional
 /// fields.
-pub fn decide(
-    subagent: &SubagentItem,
-    target: &TargetAgent,
-    resolution: &AgentConfigResolution,
-) -> Outcome {
+pub fn decide(subagent: &SubagentItem, target: &TargetAgent, tiers: &ModelTiers<'_>) -> Outcome {
     let refuse = |result, detail: String| Outcome::Refuse { result, detail };
     let facet = target.facet(SUBAGENTS);
     let mut losses = Vec::new();
@@ -516,10 +514,15 @@ pub fn decide(
         ..SubagentFields::default()
     };
     let mut tier = None;
-    match resolve_model(subagent.model.as_deref(), target.agent, resolution) {
+    match tiers.resolve(subagent.model.as_deref()) {
         ModelChoice::Inherit => {}
-        ModelChoice::UnmappedTier(name) => {
-            losses.push(unmapped_tier_loss(&name, target.agent, "the subagent"));
+        ModelChoice::UnresolvedTier { tier, reason } => {
+            losses.push(unresolved_tier_loss(
+                tier,
+                target.agent,
+                &reason,
+                "the subagent",
+            ));
         }
         ModelChoice::Model {
             model,
@@ -529,7 +532,7 @@ pub fn decide(
             losses.extend(loss);
             if carry {
                 fields.model = Some(model);
-                tier = resolved_from;
+                tier = resolved_from.map(Box::new);
             }
         }
     }
@@ -590,6 +593,7 @@ impl ConceptEmitter for Subagents {
     ) {
         let subagents = shadow(collect(inputs), "subagent", "subagents", report);
         let sites = subagent_sites(target.agent);
+        let tiers = ModelTiers::new(inputs.resolution, target, delivery.launch());
         let mut lines: Vec<ReportLine> = Vec::new();
         // Entries of the one `--agents` argument, and the lines waiting for it.
         let mut agents_json: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -614,7 +618,7 @@ impl ConceptEmitter for Subagents {
                 lines.push(line);
                 continue;
             }
-            match decide(&subagent, target, inputs.resolution) {
+            match decide(&subagent, target, &tiers) {
                 Outcome::Refuse { result, detail } => {
                     line.result = result;
                     line.detail = detail;
@@ -674,5 +678,6 @@ impl ConceptEmitter for Subagents {
         for line in lines {
             report.push(line);
         }
+        tiers.record_refusals(report);
     }
 }

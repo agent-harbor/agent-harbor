@@ -24,7 +24,8 @@
  * - Login detection uses plan indicators (Max/Pro/Free) rather than email
  * - URL structure: /chat/{uuid} for conversations, /new for new chat
  *
- * @see milestones/Cloud-Automation.status.md - Milestone M-Live-Claude
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) - Milestone M-Live-Claude
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

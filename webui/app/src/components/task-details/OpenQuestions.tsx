@@ -18,6 +18,7 @@
 import { Show, untrack, type JSX } from 'solid-js';
 import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { linkDescription, type DescriptionLinkResolver } from '../../lib/description-links';
 
@@ -163,6 +164,14 @@ export function FeedbackQuestionForm(props: FeedbackQuestionFormProps): JSX.Elem
       ? disposition.reason
       : undefined;
   };
+  const sendError = () => {
+    const message = props.error?.message ?? '';
+    return format(
+      t({
+        comment: "An answer the server did not record; message is the server's reason",
+      })`The answer was not sent: ${message}`,
+    );
+  };
   return (
     <>
       <Show when={props.error?.id === item().id}>
@@ -171,7 +180,7 @@ export function FeedbackQuestionForm(props: FeedbackQuestionFormProps): JSX.Elem
           role="alert"
           data-testid="feedback-request-error"
         >
-          The answer was not sent: {props.error?.message}
+          {sendError()}
         </p>
       </Show>
       {/* A passed-on item: the Manager's note, one plain line above the
@@ -181,7 +190,7 @@ export function FeedbackQuestionForm(props: FeedbackQuestionFormProps): JSX.Elem
                   session (TDP-AREQ26). */}
       <Show when={item().reframes}>
         <ReframedOriginal
-          asker={original() ? props.asker(original()!) : 'The agent'}
+          asker={original() ? props.asker(original()!) : format(t`The agent`)}
           question={original()?.question ?? props.originalText?.(item()) ?? ''}
           options={original()?.options}
         />
@@ -218,10 +227,10 @@ export function FeedbackQuestionForm(props: FeedbackQuestionFormProps): JSX.Elem
             type="button"
             class="btn btn-secondary btn-sm"
             data-testid="manager-send-draft"
-            title="Send the Manager's proposed answer"
+            title={format(t`Send the Manager's proposed answer`)}
             onClick={() => void respond(item().id, state()!.proposal)}
           >
-            Send draft
+            {format(t`Send draft`)}
           </button>
         </div>
       </Show>

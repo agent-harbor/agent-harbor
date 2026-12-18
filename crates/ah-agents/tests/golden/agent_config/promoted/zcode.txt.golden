@@ -3,6 +3,7 @@ environment:
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | unsupported | unverified: never run: a ZCode probe may open its GUI
   checkpointing | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: unsupported
   compaction.threshold | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented
   compaction.auto | unsupported | unverified: ZCode is never run on the measuring host (running it may open its desktop application), so this key was not measured; documentation: no form documented

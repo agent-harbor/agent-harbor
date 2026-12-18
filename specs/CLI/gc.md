@@ -81,8 +81,11 @@ OPTIONS
                                 nothing is changed.
   --include-session-snapshots   Also select retained (time-travel) snapshots
                                 (`ah:lifecycle=retained-snapshot`).
-  --include-branch-clones       Deprecated; accepted and ignored. Clones are
-                                selected by `ah:lifecycle`, never by name.
+  --include-branch-clones       Also select branch workspaces
+                                (`ah:lifecycle=ephemeral-workspace` clones and
+                                their origin snapshots) whose branch the
+                                invoking user deleted (`ah branch rm`).
+                                Without it they are never selected.
   --min-age-hours <HOURS>       Only destroy resources at least this old
                                 (default: 24). 0 for immediate cleanup.
   --dataset-prefix <DATASET>    Restrict selection to this dataset prefix.
@@ -92,6 +95,18 @@ OPTIONS
 
 Behavior:
 
+- **Branch workspaces are kept unless asked for.** A branch's workspace clone
+  and its origin snapshot are never selected without `--include-branch-clones`,
+  whatever their lease and `--min-age-hours`: nothing on them tells a finished
+  session's workspace from a persistent branch that may hold unsaved work
+  ([Task-Resource-Management.md](../Task-Resource-Management.md), "Leases alone
+  never destroy a branch"). With the flag, one is selected only when the
+  invoking user's branch catalog (the `daemon.sqlite` `ah branch list` reads,
+  opened read-only and never created or migrated) records its branch as deleted
+  and not live: its owner's decision. A branch the catalog records live, one it
+  does not know (another user's, a session's), and every one when the catalog
+  cannot be read (no file, no catalog table, a run as root, which owns no
+  user's catalog) are kept. Each kept one is listed with the reason.
 - **Authority.** A resource is selected only by its locally-set `ah:owner`
   (this deployment), `ah:branch`, `ah:lease-id` and `ah:lifecycle`, never by
   its name, and every selected resource is re-validated against those

@@ -67,7 +67,14 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for the 0.6.19 version bump (the Linux-only v0.6.19 release,
+  # Moved for L10N.T6 (specs/Localization.md, L10N-AREQ4), which adds
+  # `messageformat` 4 (the MessageFormat 2 implementation) and `@fluent/langneg`
+  # 0.7 to webui/shared/package.json, and its `./l10n` export; then
+  # `magic-string` (already in yarn.lock through Vite) for the l10n plugin's
+  # source maps. The dependency SET changed and yarn.lock
+  # with it, so the fixed-output hash below moved too.
+  #
+  # Moved before that for the 0.6.19 version bump (the Linux-only v0.6.19 release,
   # operator 2026-12-07), which rewrites the `version` field of every
   # workspace member's package.json. No dependency changed and yarn.lock is
   # untouched, so the fixed-output hash below did not move. The platform input
@@ -124,7 +131,18 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "840dbb8df459df4fb7762ffaf934af7b161bc00d1b2669ab66c417f5185ad51c";
+  # Moved for the 0.6.29 version bump (the 0.6.29 clean public build,
+  # 2026-12-14), as for 0.6.28: the bump rewrites the `version` field of every
+  # workspace member's package.json, no dependency changed and yarn.lock is
+  # untouched, so the fixed-output hash below did not move. The platform input
+  # moved with it, to 9c906036, which changes only its Cargo.lock.
+  #
+  # Moved for the Infinite-Canvas Session Replay M0-M3 integration
+  # (2026-12-16): added workspace member `webui/canvas-replay` whose
+  # dependencies are already satisfied by the existing Yarn cache, so the
+  # fixed-output cache hash below did not move.
+  #
+  expectedDependencyManifestFingerprint = "a76bfe35eece30c31871d01d61f9f70113a4b749ecfba805363caaff37fb36ef";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -202,6 +220,13 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
+    # The WebUI's localization tree (specs/Localization.md § Namespaces): the
+    # l10n Vite plugin reads webui/l10n/namespaces.json when the WebUI's Vite
+    # config loads and compiles the PO catalogs under it, so a build without it
+    # fails at config load. It is data outside every workspace member, so
+    # `copyMemberSources` does not bring it in; tests/webui_csr_deps_contract.py
+    # requires this copy.
+    cp -a ${../webui/l10n} "$out/webui/l10n"
     # platform submodule workspace member (full source)
     cp -a ${inputs.platform} "$out/platform"
     chmod -R u+w "$out"
@@ -238,7 +263,7 @@ let
     # it with the fingerprint whenever yarn.lock or any workspace dependency set
     # changes: `just repin-webui-deps` does both (it builds this with
     # lib.fakeHash and pins the reported value).
-    outputHash = "sha256-RPoCQ1BpdZ0vEOyTFRqbou209Z4iSZgDRWTppkIMFDU=";
+    outputHash = "sha256-JEYOUV4LMbZcKC5mtNx6qiB+YlQlqmI/IHymJkG2F4c=";
   };
 
   # ---- The CSR bundle (offline build) ----------------------------------------

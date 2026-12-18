@@ -15,6 +15,7 @@
  */
 
 import { createEffect, createSignal, on, type Accessor } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** What a relayed panel shows. Reading any of it never suspends. */
 export interface RelayedPanel<T> {
@@ -105,6 +106,6 @@ export function createRelayedPanel<K, T>(
  * so the panel says to retry rather than repeat the server's own detail.
  */
 export function relayedPanelErrorText(status: number | undefined, fallback: string): string {
-  if (status === 503) return 'The machine running this session is not answering. Retry.';
+  if (status === 503) return format(t`The machine running this session is not answering. Retry.`);
   return fallback;
 }

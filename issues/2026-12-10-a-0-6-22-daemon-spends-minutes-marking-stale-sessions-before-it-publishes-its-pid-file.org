@@ -1,0 +1,167 @@
+#+TITLE: A 0.6.22 daemon spends minutes marking stale persisted sessions before it publishes its PID file
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (agent-harbor branch =daemon-startup=; the row-write fix landed in 112cf18c5d, the start-up fix lands with this file)
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor-cli 0.6.22 (pin/0.6.22 ee80ab75f9) on arch and high-mem-server, 2026-12-10; daemon.log and agent-harbor.log of each host
+  :area: =crates/ah-cli/src/daemon/runtime.rs= (=reconcile_persisted_sessions_at_startup=, startup step "marking stale persisted sessions interrupted")
+  :spec: =specs/Auto-Daemonization.md= § Foreground reconnection, "Adoption", step 1; =specs/Daemon-Hot-Upgrades.md= (a successor serves once it publishes its PID file), =specs/Auto-Daemonization.md= (a daemon a client starts serves it)
+  :END:
+
+* Observed
+
+  Every start of a 0.6.22 daemon on these hosts spent minutes in one
+  start-up step before publishing its PID file (=daemon startup step was
+  slow; it delays the PID file=):
+
+  | host     | time (UTC)  | "marking stale persisted sessions interrupted" | whole start |
+  |----------+-------------+------------------------------------------------+-------------|
+  | arch     | 05:54:54    | 277,516 ms                                     |             |
+  | arch     | 06:32:46    | 451,053 ms                                     |             |
+  | arch     | 07:16:00    | 253,256 ms                                     |             |
+  | arch     | 07:36:27    | 268,587 ms                                     |             |
+  | arch     | 07:57:52    | 232,321 ms                                     |             |
+  | high-mem | 07:19:12    | 150,045 ms                                     | 153,772 ms  |
+  | high-mem | 07:25:19    | 205,614 ms                                     | 215,943 ms  |
+  | high-mem | 07:42:36    | 773,004 ms                                     | 838,885 ms  |
+  | high-mem | 08:01:18    | 661,933 ms                                     | 709,975 ms  |
+
+  Until the PID file is published the daemon holds the instance lock, so no
+  other daemon starts and recorders are refused ("a daemon holds
+  .../server.pid.instance-lock but publishes no PID file; refusing to start
+  a second daemon beside it"): the host's sessions have no daemon for those
+  minutes. Both hosts keep many sessions and large recordings (arch 6.58 GB
+  and 2.0 GB). The 0.6.22 starts after 07:40 were infra's activation
+  reverting the hosts from 0.6.26 to 0.6.22, so each revert cost a host
+  4 to 14 minutes without a daemon.
+
+  A 0.6.26 start on high-mem (07:25:31) published its PID file after
+  52.5 s with no slow report for this step, and 0.6.26 starts on
+  gpu-server-002 and nixos-ci-bare-003 took 1.7 to 3 s.
+
+* Expected
+
+  A daemon publishes its PID file within seconds: the start-up
+  reconciliation of the sessions a previous daemon left does not read
+  their whole histories, and its cost does not grow with them.
+
+* Notes
+
+  Not investigated further, since 0.6.26 replaces 0.6.22 once infra's pin
+  moves. The step settles =running= rows against their event logs
+  (=settle_running_sessions_whose_events_ended=), marks the others
+  interrupted unless their recording awaits its recorder
+  (=mark_stale_persisted_running_sessions_interrupted=), and reopens or
+  revives earlier markings; which of them takes the minutes on 0.6.22 was
+  not measured. If it recurs on 0.6.26, time each of them.
+
+* Recurrence on m4
+
+  Reported from host m4, 2026-12-11. A daemon started with
+  =server start ... --at-startup= published its PID file after 16.6
+  minutes (daemon.log: =daemon startup complete; PID file published
+  elapsed_ms=995668=). Until then every =ah= client reported "no Agent
+  Harbor daemon is running", and =ah manager tui='s registration
+  (=crates/ah-cli/src/manager_seeded_launch.rs=
+  =register_with_local_daemon=) gave up. The slow step was again
+  "marking stale persisted sessions interrupted".
+
+  A stack sample of the starting daemon:
+  =ah_server::session_adoption::recording_awaits_its_recorder= ->
+  =RecordedLifecycle::read= -> =AhrReader::decompress_block=.
+
+* Cause
+
+  Since bfac0ed935 ("fix(daemon): adopt live sessions after a daemon
+  restart instead of stopping them") step 1 of the start's adoption
+  (=interrupt_persisted_running_sessions=, called by
+  =reconcile_persisted_sessions_at_startup= in
+  =crates/ah-cli/src/daemon/runtime.rs=) spares a =running= row whose
+  =events.ahr= still awaits its recorder. It learns that with
+  =RecordedLifecycle::read=, which decodes every block of the recording.
+  On m4 that was 8 recordings, 25.5 GB in all, the largest 17.8 GB, each
+  shaped as a long session leaves it: one =running= status near the start,
+  then output. =mark_sessions_interrupted_by_startup=, which also runs
+  before the PID file is published, read each interrupted row's whole
+  recording again.
+
+  The arch and high-mem-server starts above (6.58 GB and 2.0 GB
+  recordings) fit the same cause.
+
+* Fix (branch =daemon-startup=)
+
+  Step 1 reads each recording from its end, within 4 MiB read and 16 MiB
+  decoded. It stops at the first status it finds, noting any agent exit
+  after it. A recording whose deciding record lies further back is left
+  undecided: its row stays =running=, and step 2 decides it from the
+  whole recording after its grace, doing what step 1 would have done
+  when the session does not await its recorder. Test:
+  =crates/ah-server/tests/startup_reconciliation_large_recordings.rs=.
+
+  Why the start hands such a recording over instead of reading it: a
+  long session's recording holds one =running= status near its start and
+  then output, so no read from the end bounds the cost of finding that
+  status. Before the fix step 1 decoded the whole =events.ahr= of every
+  =running= row: on m4 that was 8 recordings of 25.5 GB in all, the
+  largest 17.8 GB, and the start published its PID file after 16.6
+  minutes. The pass that already reads every recording after the
+  endpoint is published reads these too.
+
+  A recording that already ends in =interrupted= is not marked or
+  interrupted again. Before the fix every start appended a new mark and
+  =interrupted= to the recording of every session already interrupted,
+  since =interrupted= is not terminal, and read each such recording
+  whole twice to do it. On m4 a 17.88 GB recording changed at every
+  daemon start. A second mark after an unmarked interruption of an
+  exited agent also made that session adoptable.
+
+  Spec: =specs/Auto-Daemonization.md= § Foreground reconnection,
+  "Adoption", steps 1 and 2, and =specs/ah-agent-record.md= § 5.1.4
+  "Reading from the end". _Approved 2026-12-16 by ZK (daemon start reads
+  recordings from the end)._
+
+* A row that stays =running= on every start (m4, 2026-12-12)
+
+  The 14:44:59Z start on m4 had not published its PID file 10 hours
+  later and was SIGTERMed at 00:38:25Z. The 00:38:28Z start then read
+  =recordings/061f6312-0649-414b-a4b9-c7ff06f3ee21/events.ahr= again
+  (17.88 GB). That row reads =running=, started 2026-12-03, and has no
+  =pid_agent=. The recording's mtime changed at every daemon stop and
+  start.
+
+  Step 1 spared the row, because its recording ends in a non-terminal
+  status, and left it to step 2. The likely reason the row stayed
+  =running= is that no start lived long enough for step 2 to interrupt
+  it: each was killed while it was still reading recordings. This was
+  not confirmed from m4's logs. Every
+  start also appended a mark and =interrupted= to that recording. With
+  the fix, step 1 reads the recording's last block, and step 2
+  interrupts the row and writes nothing more to its recording.
+  =a_start_does_not_interrupt_an_interrupted_session_again= covers this.
+
+  Why the 14:44 start ran for 10 hours was not established. Two whole
+  reads of each =interrupted= row's recording before the PID file
+  (=mark_sessions_interrupted_by_startup= under the adoption lock), plus
+  the background pass reading the same files, account for tens of
+  minutes, not hours. A client killing the starting daemon is being
+  examined under daemon-identity.
+
+* The start's =interrupted= row write is lost to =SQLITE_BUSY=
+
+  Found while testing the fix. =SessionStore::publish_terminal_status=
+  read the row's =started_at= before it wrote, in a deferred SQLite
+  transaction. When another connection committed while it waited for the
+  writer, the =UPDATE= failed at once with =database is locked=
+  (=SQLITE_BUSY_SNAPSHOT=), which no busy timeout waits out. The
+  recording aggregator only logs that failure ("could not update the
+  session's row"). Step 2 had written =interrupted= into the recording,
+  but the row stayed =running=, so every later start judged it again. In
+  =a_start_does_not_interrupt_an_interrupted_session_again= it happened
+  in 4 of 10 runs, and in =daemon_restart_adoption=
+  =a_live_runner_spares_only_its_own_session= in 2 of 10.
+  =specs/State-Persistence.md= ("A transaction that will write must write
+  first") already requires the fix: the publication now takes the writer
+  with a no-op write before its read. Test:
+  =publish_terminal_status_waits_for_a_concurrent_sqlite_writer= in
+  =crates/ah-local-db/src/models.rs=.

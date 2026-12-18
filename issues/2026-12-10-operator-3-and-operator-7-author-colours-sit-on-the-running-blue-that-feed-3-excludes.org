@@ -1,0 +1,90 @@
+#+TITLE: The operator-3 and operator-7 author colours sit on the running blue that FEED-3 excludes, because FST-3 places running at ~50°
+# cspell:ignore OKLCH oklch
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/activity-feed/tokens.css= (=--author-operator-3=, =--author-operator-7=, =--author-self=, header rules), =webui/app/src/app.css= (=--status-active= per theme)
+  :spec: =specs/Design-System/WebUI/activity-feed.md= FEED-3; =specs/Design-System/WebUI/activity-feed-gui.md= FST-3 (Hue plan); =specs/Design-System/Design-System.md= Status
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The hue plan places the running state at ~50° and the brand cyan at ~200, then puts operator-3 and
+  operator-7 at 235° and =self= at 262°:
+
+  - =tokens.css:20-22@70a2eb2cae=: "no author hue within ~35° of a status hue (error ~25, running ~50,
+    warning ~90, success ~145) or the brand cyan (~200): the chromatic authors live in 235..350".
+  - =tokens.css:83-86= =--author-operator-3: oklch(… 235)=; =:99= =--author-operator-7: oklch(… 235)=; =self=
+    is 262 (table at =:34=).
+
+  But =--status-active= ("Running, working, in progress (blue)") is blue or teal in every theme. OKLCH hues
+  computed from =app.css@70a2eb2cae= (sRGB → OKLab), with the distance to 235 (operator-3/7) and to 262
+  (=self=):
+
+  | Theme (app.css line)       | =--status-active= | hue   | to 235 | to 262 |
+  |----------------------------+-------------------+-------+--------+--------|
+  | Neon Cyan, default (=:312=)  | =#38bdf8=           | 232.7 |    2.3 |   29.3 |
+  | Figma Clean (=:523=)         | =#0891b2=           | 221.7 |   13.3 |   40.3 |
+  | Nocturne (=:666=)            | =#8be9fd=           | 212.8 |   22.2 |   49.2 |
+  | Fjord (=:786=)               | =#58a3e6=           | 247.6 |   12.6 |   14.4 |
+  | Onyx (=:906=)                | =#47c6bf=           | 189.9 |   45.1 |   72.1 |
+  | Graphite (=:1027=)           | =#3cc6c0=           | 190.7 |   44.3 |   71.3 |
+  | Charcoal (=:1148=)           | =#3fc1c9=           | 201.0 |   34.0 |   61.0 |
+  | Dusk (=:1269=)               | =#3fd0c6=           | 188.2 |   46.8 |   73.8 |
+  | Solar Dark (=:1389=)         | =#268bd2=           | 244.9 |    9.9 |   17.1 |
+  | Solar Light (=:1509=)        | =#2888dd=           | 250.1 |   15.1 |   11.9 |
+  | Daylight (=:1629=)           | =#054a9c=           | 257.3 |   22.3 |    4.7 |
+
+  So operator-3 and operator-7 are within 35° of the running colour in 8 of 11 themes (2.3° in the default
+  dark theme), and =self= in 5 of 11 (4.7° in Daylight). Nothing near 50° is a status hue: 50° is orange.
+
+  Severity: medium. An operator's name and bubble can read as "running" in the
+  default dark theme, the confusion FEED-3 exists to prevent; the spec's own
+  rule is built on a wrong status hue.
+
+* Expected
+
+  - =specs/Design-System/WebUI/activity-feed.md:109-114@70a2eb2cae= (FEED-3): "no author hue is the success
+    green, the error red, the waiting amber, the warning orange or the running blue (=--status-active=) of
+    Design-System.md → Status."
+  - =specs/Design-System/Design-System.md:185@70a2eb2cae=: "=--status-active= | Running, working, in progress
+    (blue)".
+  - =specs/Design-System/WebUI/activity-feed.md:625-626= (FEED-81): the brand cyan is "reserved for links,
+    focus and the running state".
+
+  These contradict =specs/Design-System/WebUI/activity-feed-gui.md:55-58@70a2eb2cae= (FST-3): "no author hue
+  is a status hue (FEED-3: success ~145, running/active ~50, warning ~90, error ~25)", and =:67-71=:
+  "=operator-0..3=: rose 350, orchid 317, lilac 296 …, steel blue 235 … Every author hue is ≥ 35° from the
+  status hues and brand cyan".
+
+  Proposed: correct FST-3's running hue to the blue/teal band the themes use, and move operator-3/7 (and
+  check =self=) at least 35° away from every theme's =--status-active=, or narrow FEED-3 if the operator
+  accepts the overlap.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Hues were computed
+  from the theme hex values, not measured in a browser.
+
+  Hex values read from =app.css= at =70a2eb2cae=; OKLCH hue computed with the standard OKLab matrices (a
+  short Python script). Author hues read from =tokens.css=. Not checked in a rendered browser.
+
+* Related
+
+  - =issues/2026-12-10-a-second-operator-whose-hash-collides-on-operator-3-takes-a-second-tier-colour-while-first-tier-hues-are-free.org=
+    (audit ah-ds-a, FST-4, the same tokens).
+  - The dashboard brief's status colours are filed separately by this audit (dashboard.md names an orange
+    =--status-active=); the same stale "orange running" assumption may be the source of FST-3's ~50°.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a token test that resolves each theme's =--status-*= hex values and the =--author-*= hues
+  and asserts every chromatic author hue is at least 35° from each status hue in every theme.

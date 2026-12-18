@@ -1,0 +1,54 @@
+#+TITLE: Agent-Safety-Prompts marks "A person's answer from the browser" as ☐ Proposed, though the recorder and the WebUI card implement it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Agent-Safety-Prompts.md, crates/ah-tui/src/native_tui_question_pipe.rs, crates/ah-recorder/src/safety_prompt_gate.rs, webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Agent-Safety-Prompts.md vs native-TUI safety prompt delivery
+  :END:
+
+* Observed
+  specs/Agent-Safety-Prompts.md § A person's answer from the browser, line 1129@0abed1535a, opens with "☐ Proposed
+  (2026-12-03, AQA-AREQ4)". The section goes on to describe the behaviour in detail: request
+  `<session>:safety-prompt:<n>`; answers by label, `opt-<n>` or yes/no; the Manager can refuse but not approve;
+  logged before typed; confirmed when the prompt leaves the screen; the card's second "run it" button.
+
+  The code at 0abed1535a does all of this:
+  - crates/ah-tui/src/native_tui_question_pipe.rs: the request is `format!("{}:safety-prompt:{}", self.session_id,
+    self.request_seq)` (line 605). `deliver_safety_answer` (line 1142) takes a person's answer to the parked prompt.
+  - crates/ah-recorder/src/safety_prompt_gate.rs: `SafetyPromptGate::log_answer` (line 1035) writes the answer and
+    `answered_by` to the decision log before any keystrokes.
+  - webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx: the confirmation step's "{label}, run it"
+    button (line 764), next to "Keep it stopped".
+  - Commit a9c276a44 (2026-12-09), "fix(ah-tui): deliver a person's answer to a parked safety prompt", built it and
+    edited this same section, but left the ☐ Proposed marker in place.
+  - specs/Agent-Prompt-Parity.md E8 already records the feature as built ("A parked safety prompt takes a delivered
+    answer (`deliver_safety_answer`, native_tui_question_pipe.rs) ...").
+
+* Expected
+  The status marker matches the code: built (with its known limits, such as the answer route reporting `accepted`
+  before the agent takes the answer, Agent-Prompt-Parity E6/E8), or "partly built" with what is missing named.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: specs/Agent-Safety-Prompts.md lines 1127-1153,
+  `deliver_safety_answer` and the safety park in native_tui_question_pipe.rs, `SafetyPromptGate::log_answer`,
+  AgentQuestionCard.tsx, and `git show --stat a9c276a44`. The section has the same text at the GitHub tip f358c1fb7f
+  (the tip diff of this spec touches only § "Coverage gaps", around line 1007).
+
+* Suggested direction
+  Replace "☐ Proposed (2026-12-03 ...)" with the built status and the commit, and link the remaining gap
+  (confirmation in the answer route) to Agent-Question-Automation.
+
+* Related
+  - specs/Agent-Prompt-Parity.md E6, E8.
+  - 2026-12-10-agent-prompt-parity-still-says-opencode-and-goose-gates-lose-their-options-and-options-carry-no-id.org.
+  - milestones/2026-10-17-Agent-Safety-Prompts.milestones.org has no milestone for the browser answer.
+
+* Confirmation
+  Not yet confirmed. The existing tests of the pipe (the a9c276a44 tests "a person answers a parked safety prompt",
+  7ba550f66) pass on the feature, which shows the spec status is the side to change. A documentation check could
+  assert that no "☐ Proposed" heading of this spec names a section whose symbols (`deliver_safety_answer`,
+  `log_answer`) exist in the tree. Exact; any platform.

@@ -471,6 +471,45 @@ a year of hardware use. It is the measurement behind the decision to buy, rent
 or retire capacity, which [Fleet-Economics.md](Fleet-Economics.md) prices and
 turns into recommendations.
 
+_Choices made in implementation, 2026-12-11 (decided by agent-upgrades for
+FBAL-M4; ☐ not yet approved by the operator):_
+
+- A step longer than the sample interval aggregates its samples: each number
+  is the mean of the known values (null when none is known) and `state` the
+  most frequent, ties to the latest. Hourly rollups aggregate the same way.
+  A step shorter than the interval returns the raw samples, and
+  `step_seconds` reports the interval.
+- `pool` defaults to `any`, and a response holds one pool. A pool with no
+  samples returns `samples: []`.
+- `from` and `to` default to the last 24 hours. `from` not before `to`, a
+  malformed `step`, or more than 10 000 steps is a `400`.
+- `backlog_starved` and `operator_bound` hold while the pool's reported
+  state is exactly `backlog` or exactly `operator`. One event per pool and
+  UTC hour, at the hour's end, with `hours` = the samples in that state ×
+  the sample interval and `subject` the pool; `operator_bound` carries
+  `tag`, `away` when the operator verdict is `away`, else `present`.
+- `quota_expired` counts the windows Loss-Metrics.md's rollover detector
+  judges a loss: `at` is the window's end, `session_hours` the unspent share
+  over the window's burn prior, `subject` the account. Each window is
+  recorded once.
+- _2026-12-14 (agent-upgrades; ☐ not yet approved by the operator):_
+  `quota_expired` is an upper bound on the Loss-Metrics loss. The hub has
+  no account-health records, so it cannot exclude a window that ended while
+  the account was suspended, which Loss-Metrics.md counts as unreachable,
+  not wasted (LOSS-INV5). Follow-up FBAL-M4-FAULTS brings the proxy's
+  health episodes to the hub so that the two agree.
+- At most one sample per pool is stored per sample interval: a sample taken
+  less than 95% of an interval after the pool's last stored sample is not
+  stored.
+- A sample also carries `operator` and `operator_verdict`; `spare_compute`
+  and `I_away` wait for their sources (FBAL-M7). `running` and `ready` are
+  fleet-wide: the pool `any` carries them, other pools `null`.
+- Once an hour, samples older than 7 days are rolled up into hours, and
+  rollups and waste older than `fleet.balance.retention` (default 400 days)
+  are removed.
+- The route is a read data endpoint of the `account-limits` source, with
+  the balance's visibility; it is not tray traffic.
+
 ## Interfaces
 
 - **REST.** `GET /api/v1/fleet/balance` returns the current snapshot.
@@ -500,6 +539,40 @@ turns into recommendations.
   table of balance and operator-capacity metrics, with types, labels, units
   and HELP text, is
   [Fleet-Observability.md §5.2](../Fleet-Observability.md#52-fleet-balance-and-operator-capacity-metrics).
+  _Choices made in implementation, 2026-12-13 (decided by agent-upgrades for
+  FBAL-M4; ☐ not yet approved by the operator):_
+  - The hub exports the first four of this list: `ah_fleet_balance_sessions`,
+    `ah_fleet_balance_binding`, `ah_fleet_balance_waiting_on_operator`
+    (labelled `{pool}`, the sum of the kinds) and
+    `ah_fleet_quota_expired_session_hours_total`. `ah_executor_idle_seconds_total`
+    waits for its source (FBAL-M9).
+  - The gauges are reset on every snapshot, so a pool that disappears reads
+    0 rather than its last value. _Superseded 2026-12-16, see below: a pool
+    that disappears has no series._
+  - They are exported only by a single-user hub, on its `--metrics-listen`,
+    until the metrics carry an organization label: on a multi-tenant hub two
+    organizations' pools would share series.
+  - `quota_expired`'s `provider` is the account's agent and its `plan` the
+    account's plan tier, or `unknown`.
+
+  _Choice made in implementation, 2026-12-15 (decided by agent-upgrades
+  2026-12-15, ☐ awaiting the operator):_
+  - Absent = unknown. A supply the snapshot does not know (an unknown
+    backlog or operator supply) has no `ah_fleet_balance_sessions` series,
+    never 0. A supply known in one snapshot and unknown in the next loses its
+    series, rather than reading 0 sustainable sessions, which would look like
+    a starved backlog or an operator with no capacity.
+
+  _Design choice, agent-upgrades 2026-12-16, reversing 2026-12-13; the
+  operator may overrule (☐):_
+  - A pool that disappears has no series. When a pool that one snapshot
+    reported is absent from the next, its `ah_fleet_balance_sessions`,
+    `ah_fleet_balance_binding` and `ah_fleet_balance_waiting_on_operator`
+    series are removed, as an unknown supply's already are, instead of
+    reading 0. A 0 says the pool has no capacity, which is false and stays
+    on dashboards for as long as the hub runs; no series says there is no
+    such pool, or it is not known, which is true.
+
 - **CLI.** [CLI/fleet.md → `ah fleet balance`](../CLI/fleet.md#ah-fleet-balance).
 - **The fleet event stream** (proposed 2026-11-25, approved 2026-11-26). The stream
   this section and [Remedies.md](Remedies.md#rest) call "the fleet event

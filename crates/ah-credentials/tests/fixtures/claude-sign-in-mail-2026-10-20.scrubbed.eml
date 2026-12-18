@@ -1,0 +1,331 @@
+Delivered-To: shared-inbox@example.net
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=mail.anthropic.com;
+	h=content-transfer-encoding:content-type:date:from:mime-version:subject:
+	reply-to:to:cc:content-type:date:from:subject:to;
+	s=s1; t=1792456472;
+	bh=SCRUBBEDBODYHASH=;
+	b=SCRUBBEDSIGNATURE
+Content-Transfer-Encoding: quoted-printable
+Content-Type: text/html; charset=iso-8859-1
+Date: Tue, 20 Oct 2026 00:34:32 +0000 (UTC)
+From: Anthropic <no-reply-SCRUBBED@mail.anthropic.com>
+Mime-Version: 1.0
+Message-ID: <SCRUBBED@geopod-ismtpd-0>
+Subject: Your secure link to Claude is here | 2026-10-20 03:34:31
+Reply-To: Anthropic <no-reply-SCRUBBED@mail.anthropic.com>
+To: account-a@example.com
+X-Gm-Original-To: account-a@example.com
+
+
+
+<!doctype html><html lang=3D"und" dir=3D"auto" xmlns=3D"http://www.w3.org/1=
+999/xhtml" xmlns:v=3D"urn:schemas-microsoft-com:vml" xmlns:o=3D"urn:schemas=
+-microsoft-com:office:office"><head><title></title><!--[if !mso]><!--><meta=
+ http-equiv=3D"X-UA-Compatible" content=3D"IE=3Dedge"><!--<![endif]--><meta=
+ http-equiv=3D"Content-Type" content=3D"text/html; charset=3DUTF-8"><meta n=
+ame=3D"viewport" content=3D"width=3Ddevice-width,initial-scale=3D1"><style =
+type=3D"text/css">#outlook a { padding:0; }
+      body { margin:0;padding:0;-webkit-text-size-adjust:100%;-ms-text-size=
+-adjust:100%; }
+      table, td { border-collapse:collapse;mso-table-lspace:0pt;mso-table-r=
+space:0pt; }
+      img { border:0;height:auto;line-height:100%; outline:none;text-decora=
+tion:none;-ms-interpolation-mode:bicubic; }
+      p { display:block;margin:13px 0; }</style><!--[if mso]>
+    <noscript>
+    <xml>
+    <o:OfficeDocumentSettings>
+      <o:AllowPNG/>
+      <o:PixelsPerInch>96</o:PixelsPerInch>
+    </o:OfficeDocumentSettings>
+    </xml>
+    </noscript>
+    <![endif]--><!--[if lte mso 11]>
+    <style type=3D"text/css">
+      .mj-outlook-group-fix { width:100% !important; }
+    </style>
+    <![endif]--><!--[if !mso]><!--><link href=3D"https://fonts.googleapis.c=
+om/css?family=3DRoboto:300,400,500,700" rel=3D"stylesheet" type=3D"text/css=
+"><style type=3D"text/css">@import url(https://fonts.googleapis.com/css?fam=
+ily=3DRoboto:300,400,500,700);</style><!--<![endif]--><style type=3D"text/c=
+ss">@media only screen and (min-width:480px) {
+        .mj-column-per-100 { width:100% !important; max-width: 100%; }
+.mj-column-per-65 { width:65% !important; max-width: 65%; }
+.mj-column-per-35 { width:35% !important; max-width: 35%; }
+      }</style><style media=3D"screen and (min-width:480px)">.moz-text-html=
+ .mj-column-per-100 { width:100% !important; max-width: 100%; }
+.moz-text-html .mj-column-per-65 { width:65% !important; max-width: 65%; }
+.moz-text-html .mj-column-per-35 { width:35% !important; max-width: 35%; }<=
+/style><style type=3D"text/css">@media only screen and (max-width:479px) {
+      table.mj-full-width-mobile { width: 100% !important; }
+      td.mj-full-width-mobile { width: auto !important; }
+    }</style><style type=3D"text/css">@media only screen and (max-width: 48=
+0px) {
+            .layout-feature-card {
+              max-width: 265px !important;
+              margin: 0 auto 16px !important;
+            }
+          }</style><meta name=3D"color-scheme" content=3D"light"><meta name=
+=3D"supported-color-schemes" content=3D"light"><!--[if !mso]><!--><style ty=
+pe=3D"text/css">@font-face {
+                font-family: 'Anthropic Sans';
+                src: url('https://assets.claude.ai/Fonts/AnthropicSans-Text=
+-Regular-Static.otf') format('opentype');
+                font-weight: 400;
+                font-style: normal;
+              }
+              @font-face {
+                font-family: 'Anthropic Sans';
+                src: url('https://assets.claude.ai/Fonts/AnthropicSans-Text=
+-Bold-Static.otf') format('opentype');
+                font-weight: 700;
+                font-style: normal;
+              }</style><!--<![endif]--></head><body style=3D"word-spacing:n=
+ormal;background-color:#FFFFFF;"><div style=3D"background-color:#FFFFFF;" l=
+ang=3D"und" dir=3D"auto"><!--[if mso | IE]><table align=3D"center" border=
+=3D"0" cellpadding=3D"0" cellspacing=3D"0" class=3D"" role=3D"presentation"=
+ style=3D"width:640px;" width=3D"640" ><tr><td style=3D"line-height:0px;fon=
+t-size:0px;mso-line-height-rule:exactly;"><![endif]--><div style=3D"margin:=
+0px auto;max-width:640px;"><table align=3D"center" border=3D"0" cellpadding=
+=3D"0" cellspacing=3D"0" role=3D"presentation" style=3D"width:100%;"><tbody=
+><tr><td style=3D"direction:ltr;font-size:0px;padding:20px 0;padding-bottom=
+:0;padding-top:40px;text-align:center;"><!--[if mso | IE]><table role=3D"pr=
+esentation" border=3D"0" cellpadding=3D"0" cellspacing=3D"0"><tr><td class=
+=3D"" style=3D"vertical-align:top;width:640px;" ><![endif]--><div class=3D"=
+mj-column-per-100 mj-outlook-group-fix" style=3D"font-size:0px;text-align:l=
+eft;direction:ltr;display:inline-block;vertical-align:top;width:100%;"><tab=
+le border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentation" s=
+tyle=3D"vertical-align:top;" width=3D"100%"><tbody><tr><td align=3D"center"=
+ style=3D"font-size:0px;padding:10px 25px;padding-top:0;padding-right:8px;p=
+adding-left:0;word-break:break-word;"><table border=3D"0" cellpadding=3D"0"=
+ cellspacing=3D"0" role=3D"presentation" style=3D"border-collapse:collapse;=
+border-spacing:0px;"><tbody><tr><td style=3D"width:112px;"><img alt=3D"Clau=
+de" src=3D"https://claude.ai/images/email/claude_logo_chip.png" style=3D"bo=
+rder:0;display:block;outline:none;text-decoration:none;height:33px;width:10=
+0%;font-size:13px;" width=3D"112" height=3D"33"></td></tr></tbody></table><=
+/td></tr></tbody></table></div><!--[if mso | IE]></td></tr></table><![endif=
+]--></td></tr></tbody></table></div><!--[if mso | IE]></td></tr></table><ta=
+ble align=3D"center" border=3D"0" cellpadding=3D"0" cellspacing=3D"0" class=
+=3D"" role=3D"presentation" style=3D"width:640px;" width=3D"640" ><tr><td s=
+tyle=3D"line-height:0px;font-size:0px;mso-line-height-rule:exactly;"><![end=
+if]--><div style=3D"margin:0px auto;max-width:640px;"><table align=3D"cente=
+r" border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentation" s=
+tyle=3D"width:100%;"><tbody><tr><td style=3D"direction:ltr;font-size:0px;pa=
+dding:20px 0;padding-bottom:0;padding-top:48px;text-align:center;"><!--[if =
+mso | IE]><table role=3D"presentation" border=3D"0" cellpadding=3D"0" cells=
+pacing=3D"0"><tr><td class=3D"" style=3D"vertical-align:top;width:640px;" >=
+<![endif]--><div class=3D"mj-column-per-100 mj-outlook-group-fix" style=3D"=
+font-size:0px;text-align:left;direction:ltr;display:inline-block;vertical-a=
+lign:top;width:100%;"><table border=3D"0" cellpadding=3D"0" cellspacing=3D"=
+0" role=3D"presentation" style=3D"vertical-align:top;" width=3D"100%"><tbod=
+y><tr><td align=3D"left" style=3D"font-size:0px;padding:0;word-break:break-=
+word;"><div style=3D"font-family:Arial;font-size:13px;line-height:1;text-al=
+ign:left;color:#000000;"><div aria-hidden=3D"true" style=3D"width:146px;hei=
+ght:146px;margin:0 auto;background:url('https://claude.ai/images/email/hand=
+_wave.gif') center / contain no-repeat, url('https://claude.ai/images/email=
+/hand_wave_poster.png') center / contain no-repeat;border-radius:20px;overf=
+low:hidden"></div></div></td></tr></tbody></table></div><!--[if mso | IE]><=
+/td></tr></table><![endif]--></td></tr></tbody></table></div><!--[if mso | =
+IE]></td></tr></table><table align=3D"center" border=3D"0" cellpadding=3D"0=
+" cellspacing=3D"0" class=3D"" role=3D"presentation" style=3D"width:640px;"=
+ width=3D"640" ><tr><td style=3D"line-height:0px;font-size:0px;mso-line-hei=
+ght-rule:exactly;"><![endif]--><div style=3D"margin:0px auto;max-width:640p=
+x;"><table align=3D"center" border=3D"0" cellpadding=3D"0" cellspacing=3D"0=
+" role=3D"presentation" style=3D"width:100%;"><tbody><tr><td style=3D"direc=
+tion:ltr;font-size:0px;padding:20px 0;padding-bottom:0;padding-top:32px;tex=
+t-align:center;"><!--[if mso | IE]><table role=3D"presentation" border=3D"0=
+" cellpadding=3D"0" cellspacing=3D"0"><tr><td class=3D"layout-content-outlo=
+ok" style=3D"vertical-align:top;width:640px;" ><![endif]--><div class=3D"mj=
+-column-per-100 mj-outlook-group-fix layout-content" style=3D"font-size:0px=
+;text-align:left;direction:ltr;display:inline-block;vertical-align:top;widt=
+h:100%;"><table border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"pr=
+esentation" style=3D"vertical-align:top;" width=3D"100%"><tbody><tr><td ali=
+gn=3D"center" style=3D"font-size:0px;padding:10px 25px;padding-top:0;paddin=
+g-bottom:12px;word-break:break-word;"><div style=3D"font-family: Anthropic =
+Sans, system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-size:=
+ 28px; font-weight: bold; line-height: 34px; color: #141413; text-align: ce=
+nter;">Sign in to Claude</div></td></tr><tr><td align=3D"center" style=3D"f=
+ont-size:0px;padding:10px 25px;padding-top:0;padding-right:80px;padding-bot=
+tom:24px;padding-left:80px;word-break:break-word;"><div style=3D"font-famil=
+y: Anthropic Sans, system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-seri=
+f; font-size: 18px; line-height: 24px; color: #141413; text-align: center;"=
+>Click the button below to finish signing in. This link expires in 10 minut=
+es.</div></td></tr><tr><td align=3D"center" class=3D"layout-btn" style=3D"f=
+ont-size:0px;padding:10px 25px;padding-top:0;padding-bottom:32px;word-break=
+:break-word;"><table border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=
+=3D"presentation" style=3D"border-collapse:separate;line-height:100%;"><tbo=
+dy><tr><td align=3D"center" bgcolor=3D"#141413" role=3D"presentation" style=
+=3D"border:none;border-radius:10px;cursor:auto;mso-padding-alt:14px 36px;ba=
+ckground:#141413;" valign=3D"middle"><p style=3D"display: inline-block; bac=
+kground: #141413; color: #ffffff; font-family: Anthropic Sans, system-ui, S=
+egoe UI, Roboto, Helvetica, Arial, sans-serif; font-size: 13px; font-weight=
+: bold; line-height: 120%; margin: 0; text-decoration: none; text-transform=
+: none; mso-padding-alt: 0px; border-radius: 10px; padding: 0;"><a clicktra=
+cking=3D"off" href=3D"https://claude.ai/magic-link#SSSSSSSSSSSSSSSSSSSSSSSS=
+SSSSSSSS:YWNjb3VudC1hQGV4YW1wbGUuY29t" style=3D"text-decoration: none; line=
+-height: 20px; color: white; font-size: 18px; display: inline-block; paddin=
+g: 14px 36px;">Sign in</a></p></td></tr></tbody></table></td></tr><tr><td a=
+lign=3D"center" style=3D"font-size:0px;padding:10px 25px;padding-right:48px=
+;padding-left:48px;word-break:break-word;"><div style=3D"font-family: Anthr=
+opic Sans, system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-serif; font-=
+size: 14px; line-height: 24px; color: #7B7974; text-align: center;">If you =
+didn't request this email, you can safely ignore it.<br>Need a hand? Contac=
+t <a href=3D"https://url8792.mail.anthropic.com/ls/click?upn=3DXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" =
+style=3D"color: inherit;">Anthropic Support</a>.</div></td></tr></tbody></t=
+able></div><!--[if mso | IE]></td></tr></table><![endif]--></td></tr></tbod=
+y></table></div><!--[if mso | IE]></td></tr></table><table align=3D"center"=
+ border=3D"0" cellpadding=3D"0" cellspacing=3D"0" class=3D"" role=3D"presen=
+tation" style=3D"width:640px;" width=3D"640" ><tr><td style=3D"line-height:=
+0px;font-size:0px;mso-line-height-rule:exactly;"><![endif]--><div style=3D"=
+margin:0px auto;max-width:640px;"><table align=3D"center" border=3D"0" cell=
+padding=3D"0" cellspacing=3D"0" role=3D"presentation" style=3D"width:100%;"=
+><tbody><tr><td style=3D"direction:ltr;font-size:0px;padding:20px 0;padding=
+-bottom:0;padding-top:48px;text-align:center;"><!--[if mso | IE]><table rol=
+e=3D"presentation" border=3D"0" cellpadding=3D"0" cellspacing=3D"0"><tr><td=
+ class=3D"" style=3D"vertical-align:top;width:640px;" ><![endif]--><div cla=
+ss=3D"mj-column-per-100 mj-outlook-group-fix" style=3D"font-size:0px;text-a=
+lign:left;direction:ltr;display:inline-block;vertical-align:top;width:100%;=
+"><table border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentat=
+ion" style=3D"vertical-align:top;" width=3D"100%"><tbody><tr><td align=3D"c=
+enter" style=3D"font-size:0px;padding:0 25px;word-break:break-word;"><p sty=
+le=3D"border-top:solid 1px #DDDDDD;font-size:1px;margin:0px auto;width:100%=
+;"></p><!--[if mso | IE]><table align=3D"center" border=3D"0" cellpadding=
+=3D"0" cellspacing=3D"0" style=3D"border-top:solid 1px #DDDDDD;font-size:1p=
+x;margin:0px auto;width:590px;" role=3D"presentation" width=3D"590px" ><tr>=
+<td style=3D"height:0;line-height:0;"> =A0
+</td></tr></table><![endif]--></td></tr></tbody></table></div><!--[if mso |=
+ IE]></td></tr></table><![endif]--></td></tr></tbody></table></div><!--[if =
+mso | IE]></td></tr></table><table align=3D"center" border=3D"0" cellpaddin=
+g=3D"0" cellspacing=3D"0" class=3D"" role=3D"presentation" style=3D"width:6=
+40px;" width=3D"640" ><tr><td style=3D"line-height:0px;font-size:0px;mso-li=
+ne-height-rule:exactly;"><![endif]--><div style=3D"margin:0px auto;max-widt=
+h:640px;"><table align=3D"center" border=3D"0" cellpadding=3D"0" cellspacin=
+g=3D"0" role=3D"presentation" style=3D"width:100%;"><tbody><tr><td style=3D=
+"direction:ltr;font-size:0px;padding:20px 0;padding-top:24px;text-align:cen=
+ter;"><!--[if mso | IE]><table role=3D"presentation" border=3D"0" cellpaddi=
+ng=3D"0" cellspacing=3D"0"><tr><td class=3D"" style=3D"vertical-align:top;w=
+idth:416px;" ><![endif]--><div class=3D"mj-column-per-65 mj-outlook-group-f=
+ix" style=3D"font-size:0px;text-align:left;direction:ltr;display:inline-blo=
+ck;vertical-align:top;width:100%;"><table border=3D"0" cellpadding=3D"0" ce=
+llspacing=3D"0" role=3D"presentation" style=3D"vertical-align:top;" width=
+=3D"100%"><tbody><tr><td align=3D"left" style=3D"font-size:0px;padding:10px=
+ 25px;padding-bottom:4px;word-break:break-word;"><div style=3D"font-family:=
+Anthropic Sans, system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-serif;f=
+ont-size:14px;line-height:24px;text-align:left;color:#7B7974;">Anthropic, P=
+BC</div></td></tr><tr><td align=3D"left" style=3D"font-size:0px;padding:10p=
+x 25px;padding-top:0;word-break:break-word;"><div style=3D"font-family:Anth=
+ropic Sans, system-ui, Segoe UI, Roboto, Helvetica, Arial, sans-serif;font-=
+size:14px;line-height:24px;text-align:left;color:#7B7974;">548 Market St, P=
+MB 90375, San Francisco, CA 94104</div></td></tr><tr><td align=3D"left" sty=
+le=3D"font-size:0px;padding:10px 25px;padding-top:8px;word-break:break-word=
+;"><div style=3D"font-family:Anthropic Sans, system-ui, Segoe UI, Roboto, H=
+elvetica, Arial, sans-serif;font-size:14px;line-height:24px;text-align:left=
+;color:#7B7974;"><a href=3D"https://url8792.mail.anthropic.com/ls/click?upn=
+=3DXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXX" style=3D"color: inherit;">Help</a> =B7 <a href=
+=3D"https://url8792.mail.anthropic.com/ls/click?upn=3DXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXX" style=3D"color: inherit;">Privacy</a></div></td></tr></t=
+body></table></div><!--[if mso | IE]></td><td class=3D"" style=3D"vertical-=
+align:top;width:224px;" ><![endif]--><div class=3D"mj-column-per-35 mj-outl=
+ook-group-fix" style=3D"font-size:0px;text-align:left;direction:ltr;display=
+:inline-block;vertical-align:top;width:100%;"><table border=3D"0" cellpaddi=
+ng=3D"0" cellspacing=3D"0" role=3D"presentation" style=3D"vertical-align:to=
+p;" width=3D"100%"><tbody><tr><td align=3D"right" style=3D"font-size:0px;pa=
+dding:10px 25px;word-break:break-word;"><!--[if mso | IE]><table align=3D"r=
+ight" border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentation=
+" ><tr><td><![endif]--><table align=3D"right" border=3D"0" cellpadding=3D"0=
+" cellspacing=3D"0" role=3D"presentation" style=3D"float:none;display:inlin=
+e-table;"><tbody><tr><td style=3D"padding:0 6px;vertical-align:middle;"><ta=
+ble border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentation" =
+style=3D"background:transparent;border-radius:3px;width:20px;"><tbody><tr><=
+td style=3D"font-size:0;height:20px;vertical-align:middle;width:20px;"><a h=
+ref=3D"https://url8792.mail.anthropic.com/ls/click?upn=3DXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" target=3D"_blank" styl=
+e=3D"color: inherit;"><img alt height=3D"20" src=3D"https://claude.ai/image=
+s/email/social_x.png" style=3D"border-radius:3px;display:block;" width=3D"2=
+0"></a></td></tr></tbody></table></td></tr></tbody></table><!--[if mso | IE=
+]></td><td><![endif]--><table align=3D"right" border=3D"0" cellpadding=3D"0=
+" cellspacing=3D"0" role=3D"presentation" style=3D"float:none;display:inlin=
+e-table;"><tbody><tr><td style=3D"padding:0 6px;vertical-align:middle;"><ta=
+ble border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentation" =
+style=3D"background:transparent;border-radius:3px;width:20px;"><tbody><tr><=
+td style=3D"font-size:0;height:20px;vertical-align:middle;width:20px;"><a h=
+ref=3D"https://url8792.mail.anthropic.com/ls/click?upn=3DXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXX" target=3D"_blank" style=3D"color: inherit;"><img alt heig=
+ht=3D"20" src=3D"https://claude.ai/images/email/social_linkedin.png" style=
+=3D"border-radius:3px;display:block;" width=3D"20"></a></td></tr></tbody></=
+table></td></tr></tbody></table><!--[if mso | IE]></td><td><![endif]--><tab=
+le align=3D"right" border=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D=
+"presentation" style=3D"float:none;display:inline-table;"><tbody><tr><td st=
+yle=3D"padding:0 6px;vertical-align:middle;"><table border=3D"0" cellpaddin=
+g=3D"0" cellspacing=3D"0" role=3D"presentation" style=3D"background:transpa=
+rent;border-radius:3px;width:20px;"><tbody><tr><td style=3D"font-size:0;hei=
+ght:20px;vertical-align:middle;width:20px;"><a href=3D"https://url8792.mail=
+.anthropic.com/ls/click?upn=3DXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" target=3D"_blank" style=3D"color: inh=
+erit;"><img alt height=3D"20" src=3D"https://claude.ai/images/email/social_=
+youtube.png" style=3D"border-radius:3px;display:block;" width=3D"20"></a></=
+td></tr></tbody></table></td></tr></tbody></table><!--[if mso | IE]></td><t=
+d><![endif]--><table align=3D"right" border=3D"0" cellpadding=3D"0" cellspa=
+cing=3D"0" role=3D"presentation" style=3D"float:none;display:inline-table;"=
+><tbody><tr><td style=3D"padding:0 6px;vertical-align:middle;"><table borde=
+r=3D"0" cellpadding=3D"0" cellspacing=3D"0" role=3D"presentation" style=3D"=
+background:transparent;border-radius:3px;width:20px;"><tbody><tr><td style=
+=3D"font-size:0;height:20px;vertical-align:middle;width:20px;"><a href=3D"h=
+ttps://url8792.mail.anthropic.com/ls/click?upn=3DXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" target=
+=3D"_blank" style=3D"color: inherit;"><img alt height=3D"20" src=3D"https:/=
+/claude.ai/images/email/social_instagram.png" style=3D"border-radius:3px;di=
+splay:block;" width=3D"20"></a></td></tr></tbody></table></td></tr></tbody>=
+</table><!--[if mso | IE]></td></tr></table><![endif]--></td></tr></tbody><=
+/table></div><!--[if mso | IE]></td></tr></table><![endif]--></td></tr></tb=
+ody></table></div><!--[if mso | IE]></td></tr></table><![endif]--></div><im=
+g src=3D"https://url8792.mail.anthropic.com/wf/open?upn=3DXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX=
+XXXXXXXXXXXXXXXXXXXXXXX" alt=3D"" width=3D"1" height=3D"1" border=3D"0" sty=
+le=3D"height:1px !important;width:1px !important;border-width:0 !important;=
+margin-top:0 !important;margin-bottom:0 !important;margin-right:0 !importan=
+t;margin-left:0 !important;padding-top:0 !important;padding-bottom:0 !impor=
+tant;padding-right:0 !important;padding-left:0 !important;"/></body></html>

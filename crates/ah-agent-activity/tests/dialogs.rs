@@ -42,6 +42,9 @@ const DIALOGS: &[(&str, &str, &str)] = &[
     ),
     ("agy", "agy-permission", dialog!("agy-permission")),
     ("agy", "agy-trust", dialog!("agy-trust")),
+    // Cursor CLI 2026.11.10-731fb78's workspace-trust dialog, captured by the
+    // SAC-M8 harness on 2026-12-10.
+    ("cursor-cli", "cursor-trust", dialog!("cursor-trust")),
 ];
 
 fn classify(agent: &str, screen: &str) -> Ui {

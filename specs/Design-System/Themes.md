@@ -379,14 +379,15 @@ and the Desktop App's onboarding wizard
 - **THM-8i Signing out.** The device keeps its copy; nothing is cleared.
   The next account to sign in on the device wins (THM-8b, 3): a pending
   mark made under the previous account is never sent to it (THM-8b, 2).
-- **THM-8j The TUI.** The TUI has its own palette
-  ([TUI-Color-Theme.md](../TUI-Color-Theme.md): the Catppuccin Mocha
-  default, `high-contrast`, and a TOML override file named by
-  `tui-theme`), not the WebUI's themes, and it draws on the terminal's own
-  background. It neither reads nor writes the account's `theme`, and
-  `ah onboard` (the TUI wizard) has no theme step. If the TUI gains named
-  palettes, a mapping from the WebUI ids (or at least their dark/light
-  base) is specified then.
+- **THM-8j The TUI.** By default the TUI follows the account's `theme`
+  ([TUI-Color-Theme.md → TCT-AREQ3](../TUI-Color-Theme.md#tct-areq3-the-tui-follows-the-accounts-theme-in-true-colour-by-default)):
+  it paints the same theme as the GUI in true colour, the terminal's
+  background included. The `[tui]` `theme` setting overrides it for the TUI
+  only, with any of the TUI's named themes, `terminal` (the terminal's own
+  palette) or a TOML file
+  ([TCT-AREQ1](../TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+  The TUI reads the account's `theme` and never writes it; `ah onboard` (the
+  TUI wizard) has no theme step.
 - **THM-8k Implementation.** The rules above are not the theme's own: they
   are `webui/app/src/lib/account-preference-sync.ts`, generic over a `ui.*`
   setting (`createAccountPreferenceSync<T>`: a service that reads and writes
@@ -406,8 +407,9 @@ and the Desktop App's onboarding wizard
   have a knob for animation speed I guess"). Both are account preferences
   by the same rules, THM-8a to THM-8i word for word with "motion" (or
   "motion speed") for "theme": their account fields are `motion` (`system`,
-  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), both ☐
-  planned on the server ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
+  `on`, `off`) and `motion_speed` (`slow`, `normal`, `fast`), kept by the
+  server as opaque strings it checks only for shape, so a new value needs no
+  server change ([API.md § User Preferences](../REST-Service/API.md#user-preferences));
   their device copies are `ah.ui.motion` and `ah.ui.motionSpeed`, their
   pending marks `ah.ui.motion.pending` and `ah.ui.motionSpeed.pending`;
   `?motion=` / `?motionSpeed=` pins that setting on a page; and `system`

@@ -1,0 +1,80 @@
+#+TITLE: A static agent's rename under the H5 interpose prefix runs on the local file system, though the spec says it is forwarded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor agents 56b0a9b1b7 (code reading, spec-implementation audit audit/ah-top-9-1210; not run)
+  :area: =crates/ah-static-inject/csrc/h1_installer.c= and =csrc/h1_installer_aarch64.c= (=ah_h5_file_policy=)
+  :spec: =specs/Static-Binary-Command-Interception.md= "Hybrid mode (adopted direction): body-patch primary + kernel-boundary backstop" (SBI-H5)
+  :severity: medium
+  :class: security
+  :END:
+
+* Observed
+  =crates/ah-static-inject/csrc/h1_installer.c:680-760@56b0a9b1b7=
+  (=ah_h5_file_policy=, x86_64):
+  - The body-patch dispatcher sends =openat=, =unlinkat=, =mkdirat=,
+    =renameat= and =renameat2= to this policy (lines 1281-1283).
+  - A write-intent =openat= under =AH_H5_FS_INTERPOSE_PREFIX= is forwarded to
+    the AgentHarborFS socket (=fsc_openat_forward=), and the agent gets a
+    synthetic memfd; =mkdirat= and =unlinkat= become =FsRequest::Mkdir= /
+    =Unlink=.
+  - =renameat= / =renameat2=, lines 733-736:
+    =/* No FsRequest rename verb exists in agentharborfs-proto; a prefix-scoped
+    rename is passed through to the local FS (documented deferral). */
+    return pass;=
+  - The function comment (lines 675-679) still says the local syscall is
+    skipped with "rc=0 success for openat/mkdirat/unlinkat/renameat".
+  The aarch64 policy does the same (=csrc/h1_installer_aarch64.c:603-604=:
+  "no rename verb: local FS (deferral)").
+
+  Consequences for a static agent on the hybrid path
+  (=--static-syscall-interception-method hybrid=, or the
+  =agentharborfs_static_preload_guard= in
+  =crates/ah-agents/src/pty_running_agent.rs:1100-1175=):
+  - A rename of a file under the prefix changes the host's real file system,
+    outside the AgentHarborFS branch or remote session the other operations
+    go to.
+  - The common atomic save (write =x.tmp=, then =rename(x.tmp, x)=) splits:
+    =x.tmp='s bytes go to the daemon, but the rename runs on the host, where
+    =x.tmp= does not exist (the agent holds a memfd), so it fails with
+    =ENOENT=, or it renames an unrelated host file of that name.
+
+* Expected
+  =specs/Static-Binary-Command-Interception.md:207-215@56b0a9b1b7= (SBI-H5):
+  "**=ah_h5_file_policy=** — a body-patched file-MUTATING syscall (=openat=
+  with =O_WRONLY=/=O_RDWR=/=O_CREAT=, =unlinkat=, =mkdirat=,
+  =renameat=/=renameat2=) whose target path is under an env-configured
+  interpose PREFIX (=AH_H5_FS_INTERPOSE_PREFIX=) is REDIRECTED: the op is
+  forwarded to a remote-FS / AgentHarborFS interpose socket ... and the LOCAL
+  syscall is SKIPPED". The same section says H5 gives static agents "the
+  =--agentharborfs= overlay ... parity" (lines 239-240) and is "DONE"
+  (line 203).
+
+  =milestones/Static-Binary-Command-Interception.milestones.org:98@56b0a9b1b7=
+  (M5 notes) calls the rename pass-through "a documented PASSTHROUGH deferral on
+  BOTH arches", but no milestone plans the fix and the spec does not mention
+  it. At least the spec should say renames are not interposed. Failing the
+  rename closed (=EXDEV=, which makes most tools fall back to copy+unlink
+  through the forwarded ops) would keep the host untouched until a rename verb
+  exists.
+
+* Evidence
+  Inferred from code reading. Test idea, extending
+  =crates/ah-static-inject/tests/hybrid_h5_interpose.rs=: give the static-pie
+  musl fixture a =renameat(AT_FDCWD, "<prefix>/a", AT_FDCWD, "<prefix>/b")=
+  site after creating =<prefix>/a= on the host. Expected per the spec: the
+  host keeps =a= and the mock interpose server sees a forwarded rename. By the
+  code: the host has =b=, not =a=, and the server sees nothing. A second case:
+  write =<prefix>/t.tmp= then rename it to =<prefix>/t=; by the code the
+  rename returns =ENOENT= to the fixture.
+
+* Related
+  - =issues/2026-12-11-in-place-ah-ssh-preloads-the-fd-less-fs-shim-into-the-agent-but-the-in-place-daemon-refuses-its-metadata-requests-and-re-roots-its-paths.org=
+    (the FD-less =FsRequest= protocol also lacks rename for the dynamic shim's
+    remote path).
+  - =issues/2026-12-10-grok-recording-notes-say-static-grok-fs-interposition-is-not-wired.org=
+    (the H5 path's wiring, not its coverage).
+  - Searched =issues/= for "renameat" and the audit ledger for rename with
+    H5/static/hybrid. Only an unrelated FUSE =renameat2= flags issue.

@@ -1,0 +1,83 @@
+#+TITLE: A known verdict whose detector failed to fire files no defect against that detector
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-tui/src/silence_investigation.rs (=investigation_prompt=)
+  :spec: specs/Halt-Discovery.md § "Investigation of silent sessions" → "Verdict" and "Bug reports" (HD-AREQ4)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The investigating agent files issues only because its task tells it to.
+  No other code files an issue. =investigation_prompt= asks for filing in
+  one case only: "On `novel`, file a bug report in `<repository>` …". For
+  =known=, the task offers the single command line
+  =ah agent silence-verdict --verdict known --mechanism <id-from-the-catalogue>=,
+  without =--issue=. It does not ask the agent to say why the catalogued
+  detector did not fire, and it does not ask the agent to file anything
+  against that detector.
+
+  The verdict file can carry an issue name on a =known= verdict
+  (=VerdictReport::validate= accepts =issue= on any verdict word). The
+  recorder stores the catalogue's =detector= for the mechanism. That is the
+  detector's name, not the reason it missed.
+
+  The result: a stall that a catalogued detector should have caught and did
+  not is recorded as =known:<id>= with nothing after it. The detector's
+  failure is never filed.
+
+* Expected
+
+  Halt-Discovery.md § "Bug reports": "A `known:` verdict whose detector
+  failed to fire is filed as a defect against that detector, not as a new
+  mechanism."
+
+  § "Verdict": "`known:<mechanism-id>`: a catalogued mechanism. It names the
+  detector that should have caught it and says why that detector did not."
+  The same section keeps the investigator's reasoning out of the recorded
+  fields: it "belongs in the issue file". So the defect filing is the only
+  place the "why" can go, and the task never asks for it.
+
+* Evidence
+
+  - specs/Halt-Discovery.md at agents 180492580f: lines 490-491 (=known=
+    "says why that detector did not"), lines 483-487 (reasoning belongs in
+    the issue file), lines 505-506 (filed as a defect against that detector).
+  - crates/ah-tui/src/silence_investigation.rs at agents 180492580f: lines
+    932-943 (the four verdict command lines; =known= without =--issue=),
+    lines 948-958 (filing instructions, on =novel= only), and
+    =VerdictReport::validate= at lines 264-370 (=issue= accepted for any
+    verdict).
+  - =rg -n -i 'detector' crates/ah-tui/src/silence_investigation.rs= shows
+    "detector", outside the tests, only in the catalogue lookup, its refusal hint and the
+    =ValidatedVerdict= field, never in the task text.
+  - crates/ah-cli/tests/silence_investigation.rs has no =known= cell that
+    files an issue.
+
+* Related
+
+  specs/Halt-Mechanisms.md (each entry's detector link);
+  milestones/2026-10-23-Halt-Discovery.milestones.org H4.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Setup: an =InvestigationBrief= of class =awaiting_tool= and settings with
+  =issue_repository= set. Build the task with =investigation_prompt=.
+
+  Check: the task contains no instruction to file an issue on a =known=
+  verdict and no request for the reason the detector did not fire. A
+  gated real-agent cell can show the effect: a stall that matches a
+  catalogued =prompt.*= family on a screen the detector's matcher misses
+  ends with =known:prompt.…= and no new or appended file under =issues/=.
+
+  Negative control: the same cell with a synthetic screen that matches no
+  family files one issue (the existing
+  =a_real_agent_investigating_an_uncatalogued_halt_files_exactly_one_issue=).

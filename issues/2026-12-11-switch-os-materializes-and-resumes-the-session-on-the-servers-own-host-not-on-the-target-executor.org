@@ -1,0 +1,84 @@
+#+TITLE: switch-os materializes and resumes the session on the server's own host, not on the target executor
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/switch_os.rs (switch_os_session, materialize, continue_on_target)
+  :spec: =specs/Session-Leadership-Migration.md= "Migration Flow" (steps 4 to 6)
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The handler provisions a target executor through the orchestrator. It then
+  ignores that target for the rest of the migration.
+
+  - =crates/ah-rest-server/src/handlers/switch_os.rs:198@421bab188b=
+    (=switch_os_session=): =let workspace = wiring.workspace_for(&session_id);=
+  - =crates/ah-rest-server/src/switch_os_wiring.rs:179@421bab188b=
+    (=SwitchOsWiring::workspace_for=): =self.workspaces_root.join(session_id)=,
+    a path on the server's filesystem.
+  - =crates/ah-rest-server/src/handlers/switch_os.rs:360@421bab188b=
+    (=materialize=) opens the server's own CAS (=wiring.open_cas()=) and
+    clean-clones and applies the delta into that local path in a
+    =spawn_blocking= task.
+  - =crates/ah-rest-server/src/handlers/switch_os.rs:407@421bab188b=
+    (=continue_on_target=) resumes the agent through
+    =BridgeLauncher::new(controller)= over =state.task_controller= (line 434),
+    the server's own task controller, with =ctx.workspace_path= set to the
+    local path.
+
+  =outcome.target_executor= is used only in a log line (208) and in the
+  response (218). Nothing passes it to the materializer, the CAS, or the
+  launcher. The target lease (=intend_target_lease=,
+  =crates/ah-rest-server/src/switch_os.rs:968@421bab188b=) records the
+  executor id but no process runs there.
+
+* Expected
+  =specs/Session-Leadership-Migration.md:134@421bab188b= (§ Migration Flow,
+  step 4): "provision or select a target-OS executor".
+  Step 5 (line 138): the working tree is materialized and "Content the target
+  **already holds** is a cache hit".
+  Step 6 (lines 149-150): "The server resumes the session on the target
+  executor through the Session continuation path ... The new process is the
+  session's new live handle."
+  Summary (line 22): "launch a fresh agent to continue the session on the
+  target executor."
+
+  The point of the command is to run the agent on another operating system.
+  Running it on the hub host, in a tree materialized there, does not do that.
+  The presence-skip also checks the server's CAS, not the target's.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+  =e2e_switch_os_rest_migrates_session_to_target=
+  (=crates/ah-rest-server/tests/switch_os_rest_e2e.rs=) runs source and
+  target in one process, so it cannot see the difference.
+
+* Related
+  - =milestones/Session-Leadership-Migration.milestones.org= § "Open gaps
+    found while wiring": gap 1 (no production =TargetExecutorProvisioner=,
+    route answers =501=) and gaps 2 and 3 (fence capture inert). None of them
+    says the materialization and continuation ignore the target executor.
+  - M4 (planned): execution-epoch fence.
+  - =issues/2026-11-29-switch-os-finalizes-the-recording-of-a-session-that-continues-under-the-same-id-so-the-server-refuses-every-event-after-the-handoff.org=
+    (a different defect on the same path).
+  - Searched =issues/= for =switch-os=, =switch_os=, =target executor=; the
+    audit claim ledger for =switch_os=.
+
+* Confirmation
+  Not yet confirmed. Test idea: install a =SwitchOsWiring= whose
+  =TargetExecutorProvisioner= returns =executor_id = "win-builder-3"= on a
+  Linux hub, POST =/api/v1/sessions/{id}/switch-os= with a fence. Expected: the
+  working tree and the resumed agent are on =win-builder-3=. Actual: the tree
+  is written under =workspaces_root/<id>= on the hub and the hub's
+  =TaskController= spawns the agent; =win-builder-3= receives nothing.
+  Control: the response's =target_executor= names =win-builder-3= and the
+  target lease records it, so the provisioner is wired and the failure is the
+  materializer and launcher ignoring it; the existing single-process
+  =e2e_switch_os_rest_migrates_session_to_target= keeps passing.

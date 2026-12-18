@@ -553,14 +553,28 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
         agent: "grok",
         boundary: InjectionBoundary::NextTurn,
         first: "1.0.40",
-        last: "1.0.52",
+        last: "1.0.77",
         evidence: "the hook documentation embedded in the installed grok 1.0.40, 1.0.41 and \
                    1.0.52 binaries: Claude-compatible hooks in `~/.grok/hooks/*.json`, global \
                    hooks always trusted, and the documented busy/idle recipe — \
                    `UserPromptSubmit` busy, `Stop` / `StopFailure` / `StopCancelled` idle; \
                    bracketed paste observed (ESC [ ? 2004 h) from the real 1.0.41 and 1.0.52 \
                    under a PTY; Enter during a turn queues the text by default \
-                   (`follow_up_behavior = \"queue\"`)",
+                   (`follow_up_behavior = \"queue\"`). Extended to 1.0.77 (SAC-M8, \
+                   2026-12-09): its embedded hook guide (docs/user-guide/10-hooks.md) keeps \
+                   the same events, file location and handler fields, and the same \
+                   five-registration busy/idle recipe, but global hooks now load only in a \
+                   trusted folder (`~/.grok/trusted_folders.toml`); the real 1.0.77 in its TUI \
+                   under Agent Harbor's recorder, launched with a command line as its \
+                   interactive prompt against the llm-api-proxy scenario stand-in in a \
+                   trusted workspace: its first turn carried the session preamble alone, the \
+                   recorder saw it end through the installed hooks and typed the line as a \
+                   turn of its own, which Grok Build expanded (milestones/\
+                   2026-12-04-Shared-Agent-Configuration.milestones.org, SAC-M8 \
+                   Verification). An earlier measurement that saw no typed line was held by \
+                   the trust dialog's answer key, which the recorder's composer model counted \
+                   as unsent text, not by a missed turn end. The builds between 1.0.52 and \
+                   1.0.77 were not inspected",
         hooks: TuiTurnSignal::Install(TurnHookFormat::Grok),
     },
     VerifiedTuiInjection {

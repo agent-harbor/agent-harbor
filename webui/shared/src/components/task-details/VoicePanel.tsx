@@ -10,6 +10,8 @@
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
+
+import { format, t } from '../../l10n';
 import {
   buildVoiceCallStateVM,
   buildVoiceLeaderPhraseVM,
@@ -217,6 +219,35 @@ function findingToneClass(status: AssistantFinding['status']): string {
 }
 
 // =============================================================================
+// Labels
+// =============================================================================
+
+/** A TTS engine with its status, as its option and the select's tooltip show it. */
+function engineWithStatus(engine: string, status: string): string {
+  return format(
+    t({
+      comment: 'engine: a speech synthesis engine name; status: its status, such as ready',
+    })`${engine} (${status})`,
+  );
+}
+
+/** A finding's status as its tag shows it (drawn in capitals); an unknown one as given. */
+function findingStatusLabel(status: string): string {
+  switch (status) {
+    case 'queued':
+      return format(t({ ctx: 'assistant finding status' })`queued`);
+    case 'running':
+      return format(t({ ctx: 'assistant finding status' })`running`);
+    case 'reported':
+      return format(t({ ctx: 'assistant finding status' })`reported`);
+    case 'blocked':
+      return format(t({ ctx: 'assistant finding status' })`blocked`);
+    default:
+      return status;
+  }
+}
+
+// =============================================================================
 // Sub-components
 // =============================================================================
 
@@ -330,7 +361,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
   // The engine's full name and status, for a window narrow enough to cut it.
   const selectedEngineTitle = () => {
     const engine = ttsSelection().engineOptions.find(option => option.selected);
-    return engine ? `${engine.label} (${engine.statusLabel})` : undefined;
+    return engine ? engineWithStatus(engine.label, engine.statusLabel) : undefined;
   };
   const permissionPrompts = () =>
     buildVoicePermissionPrompts(microphonePermission(), screenContextPermission());
@@ -348,7 +379,11 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
   const hasTranscript = () => (props.transcript?.length ?? 0) > 0;
 
   return (
-    <section class="w-full space-y-3" data-testid="voice-panel" aria-label="Manager voice controls">
+    <section
+      class="w-full space-y-3"
+      data-testid="voice-panel"
+      aria-label={format(t`Manager voice controls`)}
+    >
       <div class={`flex items-center gap-3 rounded-lg border ${SESSION_CARD_SURFACE} p-3`}>
         <MicrophoneIcon status={connectionStatus()} />
 
@@ -359,7 +394,11 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             </span>
           </div>
           <Show when={props.transcription}>
-            <div class="mt-1 truncate text-xs text-primary" data-testid="live-transcription">
+            <div
+              class="mt-1 truncate text-xs text-primary"
+              dir="auto"
+              data-testid="live-transcription"
+            >
               {props.transcription}
             </div>
           </Show>
@@ -385,13 +424,17 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="audio-mode-controls"
         >
-          <div class="mb-2 text-xs font-medium text-secondary">Audio mode</div>
-          <div class="grid grid-cols-3 gap-2" role="group" aria-label="Audio capture mode">
+          <div class="mb-2 text-xs font-medium text-secondary">{format(t`Audio mode`)}</div>
+          <div
+            class="grid grid-cols-3 gap-2"
+            role="group"
+            aria-label={format(t`Audio capture mode`)}
+          >
             <For each={['push-to-talk', 'hold-to-talk', 'always-on'] as const}>
               {mode => (
                 <button
                   type="button"
-                  class={`min-h-10 rounded-md border px-2 py-2 text-left text-xs transition-colors focus-ring ${
+                  class={`min-h-10 rounded-md border px-2 py-2 text-start text-xs transition-colors focus-ring ${
                     audioMode() === mode
                       ? 'border-brand-primary bg-brand-primary/10 text-primary'
                       : 'border-bdr-interactive bg-surface-input text-primary hover:border-brand-primary/50'
@@ -412,7 +455,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           <Show when={audioMode() === 'always-on'}>
             <div class="mt-3 grid gap-2 sm:grid-cols-2" data-testid="leader-phrase-controls">
               <label class="text-xs text-secondary">
-                Leader
+                {format(t({ ctx: 'the always-on leader phrase' })`Leader`)}
                 <input
                   class="input mt-1 w-full px-2 text-xs"
                   data-testid="leader-phrase-input"
@@ -422,7 +465,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                 />
               </label>
               <label class="text-xs text-secondary">
-                Wake
+                {format(t({ ctx: 'the always-on wake phrase' })`Wake`)}
                 <input
                   class="input mt-1 w-full px-2 text-xs"
                   data-testid="wake-phrase-input"
@@ -447,7 +490,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               data-testid="start-audio-button"
               onClick={() => props.onStartAudio?.()}
             >
-              Start call
+              {format(t`Start call`)}
             </button>
             <button
               type="button"
@@ -456,7 +499,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               data-testid="stop-audio-button"
               onClick={() => props.onStopAudio?.()}
             >
-              Stop call
+              {format(t`Stop call`)}
             </button>
             <Show when={callState().canInterrupt || connectionStatus() === 'assistant-speaking'}>
               <button
@@ -465,14 +508,14 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                 data-testid="interrupt-playback-button"
                 onClick={() => props.onInterruptPlayback?.()}
               >
-                Interrupt reply
+                {format(t`Interrupt reply`)}
               </button>
             </Show>
           </div>
         </div>
 
         <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`} data-testid="tts-selection">
-          <div class="mb-2 text-xs font-medium text-secondary">TTS output</div>
+          <div class="mb-2 text-xs font-medium text-secondary">{format(t`TTS output`)}</div>
           {/* The warning on its own row, wrapping: its whole text is the remedy. */}
           <Show when={ttsSelection().degraded}>
             <p
@@ -500,7 +543,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           {/* Engine and Voice stacked: an engine's name and status fit in full. */}
           <div class="grid gap-2">
             <label class="text-xs text-secondary">
-              Engine
+              {format(t({ ctx: 'speech synthesis engine' })`Engine`)}
               <select
                 class="mt-1 w-full"
                 data-testid="tts-engine-select"
@@ -511,14 +554,14 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                 <For each={ttsSelection().engineOptions}>
                   {engine => (
                     <option value={engine.id} selected={engine.selected}>
-                      {engine.label} ({engine.statusLabel})
+                      {engineWithStatus(engine.label, engine.statusLabel)}
                     </option>
                   )}
                 </For>
               </select>
             </label>
             <label class="text-xs text-secondary">
-              Voice
+              {format(t({ ctx: 'speech synthesis voice' })`Voice`)}
               <select
                 class="mt-1 w-full"
                 data-testid="tts-voice-select"
@@ -547,7 +590,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               data-testid="tts-preview-button"
               onClick={() => props.onPreviewTtsVoice?.()}
             >
-              {props.ttsPreviewLoading ? 'Previewing...' : 'Preview voice'}
+              {props.ttsPreviewLoading ? format(t`Previewing...`) : format(t`Preview voice`)}
             </button>
             <Show when={props.ttsPreviewError}>
               <span
@@ -566,7 +609,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}
           data-testid="permission-prompts"
         >
-          <div class="mb-2 text-xs font-medium text-secondary">Permissions</div>
+          <div class="mb-2 text-xs font-medium text-secondary">{format(t`Permissions`)}</div>
           <div class="space-y-2">
             <For each={permissionPrompts()}>
               {prompt => (
@@ -607,7 +650,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
           data-testid="screen-context-controls"
         >
           <div class="mb-2 flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-secondary">Screen context</span>
+            <span class="text-xs font-medium text-secondary">{format(t`Screen context`)}</span>
             <button
               type="button"
               class="btn btn-secondary"
@@ -615,7 +658,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
               data-testid="stop-screen-context-button"
               onClick={() => props.onStopScreenContext?.()}
             >
-              Stop screen
+              {format(t`Stop screen`)}
             </button>
           </div>
           <div class="grid grid-cols-2 gap-2">
@@ -641,7 +684,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
       </div>
 
       <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-3`}>
-        <div class="segmented mb-3" role="tablist" aria-label="Voice conversation panes">
+        <div class="segmented mb-3" role="tablist" aria-label={format(t`Voice conversation panes`)}>
           <button
             type="button"
             role="tab"
@@ -650,7 +693,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             data-testid="voice-pane-transcript"
             onClick={() => setActivePane('transcript')}
           >
-            Transcript
+            {format(t`Transcript`)}
           </button>
           <button
             type="button"
@@ -660,7 +703,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             data-testid="voice-pane-assistants"
             onClick={() => setActivePane('assistants')}
           >
-            Assistant findings
+            {format(t`Assistant findings`)}
           </button>
         </div>
 
@@ -669,7 +712,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             when={hasTranscript()}
             fallback={
               <div class="text-sm text-muted" data-testid="transcript-empty">
-                No transcript yet
+                {format(t`No transcript yet`)}
               </div>
             }
           >
@@ -689,7 +732,9 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                           {formatVoiceDuration(segment.timestamp)}
                         </span>
                       </div>
-                      <div class="text-primary">{segment.text}</div>
+                      <div class="text-primary" dir="auto">
+                        {segment.text}
+                      </div>
                     </div>
                   )}
                 </For>
@@ -703,7 +748,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
             when={hasAssistantFindings()}
             fallback={
               <div class="text-sm text-muted" data-testid="assistant-findings-empty">
-                No assistant findings yet
+                {format(t`No assistant findings yet`)}
               </div>
             }
           >
@@ -719,11 +764,13 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
                       <span class="font-mono text-[11px] text-secondary">
                         {formatVoiceDuration(finding.timestamp)}
                       </span>
-                      <span class="ml-auto text-[11px] font-semibold uppercase">
-                        {finding.status}
+                      <span class="ms-auto text-[11px] font-semibold uppercase">
+                        {findingStatusLabel(finding.status)}
                       </span>
                     </div>
-                    <div class="text-primary">{finding.summary}</div>
+                    <div class="text-primary" dir="auto">
+                      {finding.summary}
+                    </div>
                   </div>
                 )}
               </For>

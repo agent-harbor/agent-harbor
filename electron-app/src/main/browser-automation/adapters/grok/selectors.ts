@@ -15,7 +15,8 @@
  * - Real-time X/Twitter data integration
  * - URL structure: /chat/{id} for conversations, /imagine for image generation
  *
- * @see Grok.status.md for the full selector specification
+ * @see ../docs/Grok.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 import { selector } from '../selector.js';
@@ -384,7 +385,7 @@ export const grokFeatureSelectors = {
 export const grokVoiceModeSelectors = {
   /** Candidates for the button that starts voice mode, tried in order. */
   start: [
-    // Observed 2026-11-15 (m1-mini, headless): the composer's icon button,
+    // Observed 2026-11-15 (headless): the composer's icon button,
     // aria-label="Voice mode" (no shortcut in the label; aria-keyshortcuts
     // "Meta+Shift+O") with data-composer-action="voice". The label is matched
     // exactly, so "Exit voice mode" never matches.
@@ -409,7 +410,7 @@ export const grokVoiceModeSelectors = {
    * 2026-11-03; the composer "Ask Grok anything" is hidden while voice is on).
    */
   composer: [
-    // Observed 2026-11-15 (m1-mini): while voice is on, the text box is a
+    // Observed 2026-11-15: while voice is on, the text box is a
     // textarea labelled "Ask, create images, or build anything…" (the composer
     // "Message Grok", a contenteditable, is replaced).
     'textarea[aria-label^="Ask, create images"]',

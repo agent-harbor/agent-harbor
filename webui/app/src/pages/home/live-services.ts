@@ -25,10 +25,11 @@ import { modelNames } from '../dashboard/dashboard-page-vm';
 import { HOME_POLL_MS } from './config';
 import { createHomeChangesApi } from './changes-slot';
 import type { RestHomeApi } from './rest-api';
-import type { HomeLaunchServices, HomeServices } from './services';
+import type { HomeFleetServices, HomeLaunchServices, HomeServices } from './services';
 import type { AgentType, FleetServer, RepositoryItem } from '@agent-harbor/rest-client';
 import { ScheduledTasksClient } from '@agent-harbor/webui-shared/services/scheduled-tasks-client';
 import { API_BASE_URL } from '../../lib/scheduled-tasks-base-url';
+import { POLL_IDLE_MS } from '../../lib/backed-off-poll';
 
 interface Shared {
   api: RestHomeApi;
@@ -141,6 +142,23 @@ function sharedServices(): Shared {
 /** The deployment's note for the page (a demo's ledger, for one), from the build's environment. */
 const DEPLOYMENT_NOTE = (import.meta.env['VITE_HOME_DEMO_NOTE'] as string | undefined)?.trim();
 
+function createLiveHomeFleetServices(): HomeFleetServices {
+  return {
+    listServers: async () => (await apiClient.listFleetServers()).servers ?? [],
+    listAccountLimits: () => apiClient.listAccountLimits(),
+    subscribeAccountLimits: onEvent => {
+      if (typeof EventSource === 'undefined') return undefined;
+      try {
+        const source = apiClient.subscribeAccountLimits(onEvent);
+        return { close: () => source.close() };
+      } catch {
+        return undefined;
+      }
+    },
+    pollMs: POLL_IDLE_MS,
+  };
+}
+
 export function createLiveHomeServices(
   navigate: (path: string, state?: Record<string, unknown>) => void,
 ): HomeServices {
@@ -168,6 +186,7 @@ export function createLiveHomeServices(
     autocomplete,
     launch,
     changes,
+    fleet: createLiveHomeFleetServices(),
     // Sign out too when the browser is signed in to a hub (WSIGN-AREQ3), as the Navbar's menu.
     menuSections: () =>
       getAppMenuSections(capabilities(), { signedInToHub: webSession() !== null }),

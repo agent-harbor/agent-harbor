@@ -17,6 +17,7 @@ import type { JSX } from 'solid-js';
 import { Show } from 'solid-js';
 
 import { AgentHarborMark } from './AgentHarborMark.js';
+import { format, verbatim } from '../../l10n';
 import { SESSION_CARD_SURFACE } from '../task-feed/session/SessionCardView.js';
 
 export interface SignInShellProps {
@@ -41,7 +42,7 @@ export function SignInShell(props: SignInShellProps): JSX.Element {
         <div class="mb-6 flex items-center justify-center gap-2.5">
           <AgentHarborMark class="h-9 w-9" />
           <span class="font-headline text-lg font-semibold tracking-tight text-text-heading">
-            Agent Harbor
+            {format(verbatim('Agent Harbor'))}
           </span>
         </div>
         <section
@@ -56,7 +57,11 @@ export function SignInShell(props: SignInShellProps): JSX.Element {
             {props.heading}
           </h1>
           <Show when={props.context}>
-            {context => <p class="mt-1 text-sm text-text-secondary">{context()}</p>}
+            {context => (
+              <p class="mt-1 text-sm text-text-secondary" dir="auto">
+                {context()}
+              </p>
+            )}
           </Show>
           <div class="mt-6 flex flex-col gap-4">{props.children}</div>
           <Show when={props.footer}>

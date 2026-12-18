@@ -50,8 +50,14 @@ import type {
   LaunchAccountSource,
   LaunchSchedulingSource,
 } from '../components/task-feed/draft/LaunchOptionsModal.js';
+import { format, t, tn } from '../l10n';
 import type { DraftSaveState } from '../state/types/index.js';
 import type { SpecSuggestionItem } from './spec-suggestions-vm.js';
+
+/** `Prompt is required`: the validation message of an empty prompt (both forms). */
+function promptRequiredLabel(): string {
+  return format(t`Prompt is required`);
+}
 
 // =============================================================================
 // Spec Suggestions Props (sub-interface for DraftCardViewProps)
@@ -125,17 +131,38 @@ export const countTotalAgentInstances = (selections: AgentSelection[]): number =
  */
 export const formatAgentSummary = (selections: AgentSelection[]): string => {
   if (selections.length === 0) {
-    return 'No agents selected';
+    return format(t`No agents selected`);
   }
 
   const totalInstances = countTotalAgentInstances(selections);
 
   if (selections.length === 1) {
     const sel = selections[0]!;
-    return totalInstances > 1 ? `${sel.model} (\u00D7${sel.instances})` : sel.model;
+    if (totalInstances <= 1) return sel.model;
+    const model = sel.model;
+    const instances = String(sel.instances);
+    return format(
+      t({
+        comment: 'model: the model name; instances: how many instances of it run',
+      })`${model} (×${instances})`,
+    );
   }
 
-  return `${selections.length} models, ${totalInstances} instances`;
+  // Both counts are at least 2 here. The plural follows the instances; a
+  // language whose "models" also inflects by count needs a two-selector typed ID.
+  const count = totalInstances;
+  const models = selections.length;
+  return format(
+    tn(
+      '{$models} models, {$count} instance',
+      '{$models} models, {$count} instances',
+      { count, models },
+      {
+        comment:
+          'models: how many models are selected (2 or more); count: their instances in total',
+      },
+    ),
+  );
 };
 
 export type DraftTaskEntryMode = 'timeline' | 'task-entry' | 'reply-active';
@@ -184,19 +211,19 @@ function normalizedAgentCount(value: number): number {
 export function draftTaskEntryValidationErrors(state: DraftTaskEntryFormState): string[] {
   const errors: string[] = [];
   if (state.prompt.trim().length === 0) {
-    errors.push('Prompt is required');
+    errors.push(promptRequiredLabel());
   }
   if (state.workspacePath.trim().length === 0) {
-    errors.push('Workspace is required');
+    errors.push(format(t`Workspace is required`));
   }
   if (state.agentType.trim().length === 0) {
-    errors.push('Agent is required');
+    errors.push(format(t`Agent is required`));
   }
   if (state.model.trim().length === 0) {
-    errors.push('Model is required');
+    errors.push(format(t`Model is required`));
   }
   if (!Number.isFinite(state.agentCount) || state.agentCount < 1) {
-    errors.push('Agent count must be at least 1');
+    errors.push(format(t`Agent count must be at least 1`));
   }
   return errors;
 }
@@ -290,7 +317,7 @@ export class DraftTaskEntryVM {
   }
 
   get submitButtonText(): string {
-    return this.config.isSubmitting ? 'Creating...' : 'Create Task';
+    return this.config.isSubmitting ? format(t`Creating...`) : format(t`Create Task`);
   }
 
   get payload(): CreateTaskRequest {
@@ -638,7 +665,7 @@ export class DraftCardVM {
 
   /** Placeholder text for the prompt textarea. */
   get promptPlaceholder(): string {
-    return 'Describe what you want the agent to do...';
+    return format(t`Describe what you want the agent to do...`);
   }
 
   // -- Save status --
@@ -713,7 +740,7 @@ export class DraftCardVM {
 
   /** Submit button display text. */
   get submitButtonText(): string {
-    return this.config.isSubmitting ? '...' : 'Go';
+    return this.config.isSubmitting ? '...' : format(t({ ctx: 'verb: launch the draft' })`Go`);
   }
 
   // -- Validation --
@@ -734,13 +761,13 @@ export class DraftCardVM {
     }
     const errors: string[] = [];
     if (this.isPromptEmpty) {
-      errors.push('Prompt is required');
+      errors.push(promptRequiredLabel());
     }
     if (!this.hasAgentsSelected) {
-      errors.push('Select at least one model');
+      errors.push(format(t`Select at least one model`));
     }
     if (!this.selectedRepository) {
-      errors.push('Select a repository');
+      errors.push(format(t`Select a repository`));
     }
     return errors;
   }

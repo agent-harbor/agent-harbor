@@ -31,6 +31,12 @@ import '../../shared/src/components/activity-feed/sticky-message.css';
 import '../src/components/task-details/gui-style-control.css';
 import '../src/styles/tom-select.css';
 import '../src/app.css';
+// The UI kit's scoped build (specs/Design-System/UI-Kit.md § The Extension
+// Page Kit): kit content (an `.ah-kit` root) in any story follows the
+// toolbar's theme. Injected as one <style id> after app.css, so its
+// `@layer ah-kit` comes after Tailwind's layers, and so the leak check
+// (webui/app/scripts/ui-kit-visual-check.ts) can switch it off to compare.
+import uiKitScopedCss from '../../../assets/ui-kit/built/ah-ui-kit.scoped.css?inline';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -44,11 +50,21 @@ import {
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+import { TUI_THEMES } from '../src/stories/tui/types';
+import { SESSION_UIS } from '../src/stories/tui/session-uis';
+import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
 // The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
 // as in the app: `data-motion` and `--motion-scale`, following the OS's
 // reduced-motion preference while the choice is `system`.
 startMotion();
+
+if (typeof document !== 'undefined' && !document.getElementById('ah-ui-kit-scoped')) {
+  const kitStyle = document.createElement('style');
+  kitStyle.id = 'ah-ui-kit-scoped';
+  kitStyle.textContent = uiKitScopedCss;
+  document.head.appendChild(kitStyle);
+}
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -231,6 +247,50 @@ export const globalTypes = {
           ? `${profile.latencyMs} ms · ${profile.bandwidthKbps >= 1000 ? `${profile.bandwidthKbps / 1000} Mbps` : `${profile.bandwidthKbps} kbps`}`
           : 'no delay',
       })),
+    },
+  },
+  // The TUI stories (WTA-AREQ15): the card style and TUI theme a capture is
+  // drawn in, and the terminal palette the screen is shown with (it repaints only what the TUI
+  // paints with ANSI colours: the `terminal` themes). Other stories ignore both.
+  tuiUi: {
+    name: 'UI',
+    description:
+      "What the TUI/Sessions stories play: the agent's own TUI or the Agent Harbor TUI (WebUI-Testing-Architecture.md WTA-AREQ16)",
+    defaultValue: 'native',
+    toolbar: {
+      title: 'UI',
+      icon: 'browser',
+      dynamicTitle: true,
+      items: SESSION_UIS.map(ui => ({ value: ui.value, title: ui.title })),
+    },
+  },
+  tuiTheme: {
+    name: 'TUI theme',
+    description: 'The TUI theme the TUI stories are captured in (TUI-Color-Theme.md TCT-AREQ1)',
+    defaultValue: 'catppuccin-mocha',
+    toolbar: {
+      title: 'TUI theme',
+      icon: 'contrast',
+      dynamicTitle: true,
+      items: TUI_THEMES.map(theme => ({ value: theme, title: theme })),
+    },
+  },
+  terminalPalette: {
+    name: 'Terminal palette',
+    description: 'The terminal palette the TUI stories are shown with (TCT-AREQ2)',
+    defaultValue: 'auto',
+    toolbar: {
+      title: 'Palette',
+      icon: 'grid',
+      dynamicTitle: true,
+      items: [
+        { value: 'auto', title: 'Auto', right: 'by the TUI theme' },
+        ...Object.entries(TERMINAL_PALETTES).map(([value, palette]) => ({
+          value,
+          title: palette.label,
+          right: palette.light ? 'light' : 'dark',
+        })),
+      ],
     },
   },
 };

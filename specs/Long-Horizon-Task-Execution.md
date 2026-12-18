@@ -1609,7 +1609,7 @@ for reviewer in selected_reviewers {
 }
 ```
 
-The `_ah/branch_create` method (documented in [ACP.extensions.md](../ACP.extensions.md))
+The `_ah/branch_create` method (documented in [ACP.extensions.md](ACP.extensions.md))
 combines branch creation and session creation for ACP-based flows. Newer
 orchestrators should keep the conceptual split explicit: prepare or branch the
 workspace first, then start the agent in the returned `exec_path`. Each reviewer

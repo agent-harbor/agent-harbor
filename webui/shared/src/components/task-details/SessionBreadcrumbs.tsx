@@ -19,6 +19,7 @@ import {
   type AnchoredPopupPosition,
 } from '../../lib/popup-position.js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
+import { format, t, tn } from '../../l10n';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
 import { ManagerAskerPair, type ManagerAskerPairProps } from './ManagerAskerPair.js';
@@ -95,13 +96,36 @@ export interface SessionBreadcrumbsProps {
  * The current crumb's dropdown: the task's session graph (the operator,
  * 2026-11-19, kept for now with a clearer name).
  */
-export const SESSIONS_OF_THIS_TASK = 'Sessions of this task';
+export const sessionsOfThisTaskLabel = () => format(t`Sessions of this task`);
+
+/** The current crumb's accessible name: the session's name, then what the button opens. */
+function currentCrumbLabel(session: string): string {
+  return format(
+    t({ comment: 'session: the name of the session on screen' })`${session}: sessions of this task`,
+  );
+}
+
+/** The workspace crumb's tooltip and accessible name. */
+const goToWorkspaceLabel = () => format(t`Go to workspace`);
+
+/** The Manager chevron's accessible name, and its popup's. */
+const messageManagerLabel = () => format(t`Message Manager`);
+
+/** An agent as the live-agents pill lists it: its role, then its own label. */
+function roleAndAgent(role: string, agent: string): string {
+  return format(
+    t({
+      comment:
+        'role: the agent role, such as Reviewer; agent: the agent label, often the task prompt',
+    })`${role}: ${agent}`,
+  );
+}
 
 function ChevronSeparator(): JSX.Element {
   return (
     <svg
       data-testid="breadcrumb-separator"
-      class="w-3 h-3 text-muted flex-shrink-0"
+      class="w-3 h-3 text-muted flex-shrink-0 rtl:-scale-x-100"
       fill="none"
       stroke="currentColor"
       viewBox="0 0 24 24"
@@ -159,7 +183,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
   return (
     <nav
       class="flex min-w-0 max-w-full items-center gap-1 overflow-x-clip text-sm"
-      aria-label="Session navigation"
+      aria-label={format(t`Session navigation`)}
       data-testid="session-breadcrumbs"
     >
       {/* Workspace link */}
@@ -170,8 +194,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
             props.onWorkspaceClick?.();
           }}
           class="hidden min-w-0 flex-none items-center gap-1.5 rounded px-2 py-1 text-secondary transition-colors hover:bg-surface-hover hover:text-heading sm:flex"
-          title="Go to workspace"
-          aria-label="Go to workspace"
+          title={goToWorkspaceLabel()}
+          aria-label={goToWorkspaceLabel()}
           data-testid="workspace-link"
         >
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -182,7 +206,9 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
               d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
             />
           </svg>
-          <span class="min-w-0 truncate text-xs sm:max-w-[120px]">{props.workspaceName}</span>
+          <span class="min-w-0 truncate text-xs sm:max-w-[120px]" dir="auto">
+            {props.workspaceName}
+          </span>
         </button>
       </Show>
 
@@ -232,6 +258,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                   }}
                   class="px-1.5 py-1 rounded truncate max-w-[120px] text-xs text-secondary hover:text-heading hover:bg-surface-hover transition-colors"
                   title={session.name}
+                  dir="auto"
                   data-testid={`breadcrumb-${session.id}`}
                 >
                   {session.name}
@@ -267,14 +294,18 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                       hover:bg-surface-hover cursor-pointer aria-expanded:bg-brand/15
                       ${BAR_ICON_TONE_CLASS}
                     `}
-                    title={SESSIONS_OF_THIS_TASK}
-                    aria-label={`${session.name}: ${SESSIONS_OF_THIS_TASK.toLowerCase()}`}
+                    title={sessionsOfThisTaskLabel()}
+                    aria-label={currentCrumbLabel(session.name)}
                     aria-expanded={isDropdownOpen()}
                     aria-haspopup="true"
                     data-testid={`breadcrumb-dropdown-${session.id}`}
                   >
                     {/* The name's own tooltip is the whole name, when truncated. */}
-                    <span class="min-w-0 flex-1 truncate" title={session.tooltip ?? session.name}>
+                    <span
+                      class="min-w-0 flex-1 truncate"
+                      title={session.tooltip ?? session.name}
+                      dir="auto"
+                    >
                       {session.name}
                     </span>
 
@@ -293,7 +324,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     <div
                       ref={navigator}
                       class={`z-50 flex flex-col overflow-hidden popup-surface ${
-                        navigatorAt() ? 'fixed' : 'absolute top-full left-0 mt-1 w-[360px]'
+                        navigatorAt() ? 'fixed' : 'absolute top-full start-0 mt-1 w-[360px]'
                       }`}
                       style={navigatorAt() ? anchoredPopupStyle(navigatorAt()!) : undefined}
                       data-testid="session-navigator"
@@ -323,12 +354,12 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Depth indicator */}
       <Show when={props.sessionPath.length > 1}>
         <div
-          class="ml-1 flex-shrink-0 px-1 py-0.5 rounded bg-surface-hover/50 text-[11px] text-muted"
-          title="Session depth"
+          class="ms-1 flex-shrink-0 px-1 py-0.5 rounded bg-surface-hover/50 text-[11px] text-muted"
+          title={format(t`Session depth`)}
           aria-hidden="true"
           data-testid="depth-indicator"
         >
-          L{props.sessionPath.length}
+          {depthLabel(props.sessionPath.length)}
         </div>
       </Show>
 
@@ -336,8 +367,8 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       <Show when={props.sessionGraph && props.sessionGraph.totalCount > 1}>
         <div
           // Yields first below 1024 px, so the title keeps its room (TOP-37).
-          class="ml-1 hidden flex-shrink-0 rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-secondary lg:block"
-          title={`${props.sessionGraph!.totalCount} sessions in this task`}
+          class="ms-1 hidden flex-shrink-0 rounded bg-surface-hover px-1.5 py-0.5 font-mono text-[11px] text-secondary lg:block"
+          title={sessionCountTitle(props.sessionGraph!.totalCount)}
           data-testid="session-count-badge"
         >
           {props.sessionGraph!.totalCount}
@@ -361,6 +392,20 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       </Show>
     </nav>
   );
+}
+
+/** The depth badge: the current session's level in the path (`L3`). */
+function depthLabel(depth: number): string {
+  return format(
+    t({
+      comment: 'depth: the session level in the task, a number; L abbreviates level',
+    })`L${depth}`,
+  );
+}
+
+/** The session count badge's tooltip. */
+function sessionCountTitle(count: number): string {
+  return format(tn('{$count} session in this task', '{$count} sessions in this task', { count }));
 }
 
 export interface ActiveAgentsPillProps {
@@ -389,7 +434,7 @@ export interface ActiveAgentsPillProps {
  * "avatars, then how many more" (the Manager follows in its own group).
  */
 const MORE_AGENTS_CLASS =
-  'ml-0.5 inline-flex h-5 min-w-5 flex-none items-center justify-center rounded-full border border-bdr-interactive bg-surface-hover px-1 font-sans text-[11px] font-semibold leading-none tabular-nums text-secondary';
+  'ms-0.5 inline-flex h-5 min-w-5 flex-none items-center justify-center rounded-full border border-bdr-interactive bg-surface-hover px-1 font-sans text-[11px] font-semibold leading-none tabular-nums text-secondary';
 
 /** How many agents' avatars the live-agents pill shows before a "+N". */
 export const LIVE_AGENTS_SHOWN = 3;
@@ -439,16 +484,33 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
     return focused && !first.includes(focused) ? [...first.slice(0, -1), focused] : first;
   };
   const hiddenLeaves = () => leafAgents().filter(a => !shownLeaves().includes(a));
+  const showHiddenTitle = () => {
+    const agents = hiddenLeaves()
+      .map(a => roleAndAgent(ROLE_LABEL[a.role] ?? a.role, a.label))
+      .join(', ');
+    return format(
+      t({
+        comment: 'agents: the comma-separated agents the button shows, each as role: label',
+      })`Show ${agents}`,
+    );
+  };
   const name = () => {
-    const n = props.agents.length;
+    const count = props.agents.length;
     // By role: an agent's own label (often the task's prompt) is its avatar's tooltip.
-    const roles = props.agents.map(a => ROLE_LABEL[a.role] ?? a.role);
-    return `${n} live agent${n === 1 ? '' : 's'}: ${roles.join(', ')}`;
+    const roles = props.agents.map(a => ROLE_LABEL[a.role] ?? a.role).join(', ');
+    return format(
+      tn(
+        '{$count} live agent: {$roles}',
+        '{$count} live agents: {$roles}',
+        { count, roles },
+        { comment: 'roles: the comma-separated roles of the agents, such as Manager, Reviewer' },
+      ),
+    );
   };
 
   return (
     <div
-      class="ml-1 inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-md px-1"
+      class="ms-1 inline-flex h-6 flex-shrink-0 items-center gap-1 rounded-md px-1"
       role="group"
       data-testid="active-agents-row"
       aria-label={name()}
@@ -492,13 +554,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
           type="button"
           class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-ring `}
           aria-expanded={showAll()}
-          title={
-            showAll()
-              ? 'Show fewer agents'
-              : `Show ${hiddenLeaves()
-                  .map(a => `${ROLE_LABEL[a.role] ?? a.role}: ${a.label}`)
-                  .join(', ')}`
-          }
+          title={showAll() ? format(t`Show fewer agents`) : showHiddenTitle()}
           data-testid="active-agents-more"
           onClick={() => setShowAll(v => !v)}
         >
@@ -512,11 +568,11 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
             ref={el => {
               managerChevronRef = el;
             }}
-            class="relative ml-1 flex-shrink-0"
+            class="relative ms-1 flex-shrink-0"
             data-testid="manager-chevron-group"
           >
             <div
-              class={`flex h-5 items-center rounded-full pl-0.5 transition-colors ${
+              class={`flex h-5 items-center rounded-full ps-0.5 transition-colors ${
                 props.isManagerPopupOpen ? 'bg-[var(--lane-7)]/15' : 'hover:bg-[var(--lane-7)]/10'
               }`}
             >
@@ -535,10 +591,10 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                   props.onToggleManagerPopup?.();
                 }}
                 class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-ring"
-                aria-label="Message Manager"
+                aria-label={messageManagerLabel()}
                 aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
                 aria-haspopup="dialog"
-                title="Message Manager (Ctrl+M)"
+                title={format(t`Message Manager (Ctrl+M)`)}
                 data-testid="manager-chevron-button"
               >
                 <svg
@@ -565,9 +621,9 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                 ref={el => {
                   managerPopupRef = el;
                 }}
-                class="popup-surface absolute right-0 top-full z-50 mt-1 w-[640px] max-w-[calc(100vw-1rem)]"
+                class="popup-surface absolute end-0 top-full z-50 mt-1 w-[640px] max-w-[calc(100vw-1rem)]"
                 role="dialog"
-                aria-label="Message Manager"
+                aria-label={messageManagerLabel()}
                 data-testid="manager-popover"
               >
                 {props.renderManagerPopup?.()}

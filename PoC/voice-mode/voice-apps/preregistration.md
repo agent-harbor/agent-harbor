@@ -35,6 +35,13 @@ U is a seeded sample (seed 20261127) of Common Voice's CC0 Bulgarian sentences
 (`server/data/bg/more-sentences.txt` at commit `0962d724d8b5179ea3067fa9cb2f81b41c49a56f`, its
 sha256 in the manifest), with every sentence containing a sound-alike stem removed.
 
+**Revised 2026-12-12.** At the operator's request, a first name in four U sentences (U0228,
+U0714, U0762, U0849) that is also a real person's is replaced by "Стоян" in the sample, and
+those four WAVs are re-rendered on the same macOS build. The pinned source, the sample and its
+order are unchanged. The manifest's `revisions` records it, with the corpus hash it replaces
+(`34c7134b…`), which is the one the runs of 2026-11-29 and 2026-11-30 used. Those results stay
+as they were recorded.
+
 **Noise conditions,** made by the bench, not stored: each P, I, W and S item is also mixed with
 "television" babble at SNR 10, 5 and 0 dB. The babble is U sentences concatenated in a seeded
 order, never the item's own text. The mixing seed is 20261127.

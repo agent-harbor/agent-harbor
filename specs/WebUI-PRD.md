@@ -262,10 +262,13 @@ The TUI's matching layout is [TUI-PRD.md → Home](TUI-PRD.md#home-the-conversat
 
 Opening the WebUI or the Agent Harbor GUI shows the **new-conversation page**
 at `/` (the GUI's window loads the WebUI's root):
-the left tree sidebar, an empty activity-feed column with the input box focused, and the
-changes sidebar on the right. Sending the first message turns the page into
-that conversation's page (`/c/<id>`, its task-details page in the GUI view;
-[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar));
+the left tree sidebar, an empty activity-feed column headed **"What should your
+fleet work on?"** with the normal composer (`InstructionsCard`) focused, and
+the live **Fleet** sidebar on the right (WHOME-AREQ6). Sending the first message
+turns the page into that conversation's page (`/c/<id>`, its task-details page
+in the GUI view;
+[WebUI-Task-Details-Page.md → TDP-AREQ17](WebUI-Task-Details-Page.md#tdp-areq17-a-manager-conversation-is-a-chat-with-the-changes-sidebar)),
+where the right sidebar switches back to **Changes**;
 a session's page stays `/tasks/<id>`. The home, the conversation page and the
 task-details page are one shell: the same top bar, status bar and sidebars
 (WHOME-AREQ7).
@@ -506,9 +509,22 @@ The page shows which way the message went and a one-click **Send to … instead*
 that re-sends it the other way (decided 2026-11-19). A message typed in an existing conversation goes
 to that conversation; the router runs only for new conversations.
 
-### WHOME-AREQ6: The changes sidebar is managed by the system
+### WHOME-AREQ6: The right sidebar shows live Fleet state on a new conversation, and Changes inside a conversation
 
-The right column is the changes sidebar
+✓ Amended (operator, 2026-12-17). On the **new-conversation page** (`/`), instead
+of an empty Changes placeholder, the right column displays the live **Fleet**
+sidebar (`HomeFleetSidebar`): moment-to-moment operational state wired to the
+real live services — active/waiting/queued sessions, live token throughput and
+fleet balance/remedies (sharing the left sidebar's `FleetPulseVM`), connected
+fleet machines/executors (`GET /api/v1/fleet/servers` + live executor CPU and
+per-machine activity), and live subscription/account-pool headroom
+(`GET /api/v1/account-limits` + SSE stream, degrading gracefully when
+unavailable). It contains only live operational metrics (no feature-ad or
+marketing copy) and uses the same top-bar right toggle ("Toggle the fleet
+sidebar"), resize handle, and double-click maximize controls of WHOME-AREQ3.
+
+Once inside an existing conversation (`/c/<id>`) or session (`/tasks/<id>`),
+the right column switches back to the **Changes** sidebar
 ([Task-Details-Review-Sidebar.md → RS-AREQ9..RS-AREQ14](Task-Details-Review-Sidebar.md#rs-areq9-requirements-are-a-tab-of-their-own-and-come-first)):
 in a Manager conversation it shows the requirements to approve and the changes
 of the branches the Manager created; in a branch session it shows that branch.
@@ -693,11 +709,15 @@ conversations/tasks".
   (`POST /api/v1/tasks`, or `POST /api/v1/scheduled-tasks`); otherwise it
   starts a Manager conversation.
 - Each message sent this way gets a row in a **Sent from this page** list
-  under the input, newest first: a spinner and "Starting…" while it is sent,
+  under the input (hidden until at least one backgrounded session is sent),
+  newest first: a spinner and "Starting…" while it is sent,
   then a check, a link to what it started (the conversation's title, or the
-  task's page) and "Conversation started", "Task started" or "Task
-  scheduled", or an alert glyph, "Not sent", **Retry** and, on its own line,
-  the server's reason when it failed.
+  task's page) and its live updating status ("Conversation started", "Task
+  started", "Task scheduled", then live session/conversation state as work
+  progresses), or an alert glyph, "Not sent", **Retry** and, on its own line,
+  the server's reason when it failed. Sending in the background also inserts
+  the new conversation or session into the left sidebar right away and keeps
+  its status live.
   A message's destination and options are fixed when it is sent: **Retry**
   resends the row's own message with the Send to choice, agent, repository,
   branch, account, server and schedule it was sent with, whatever the dialog
@@ -713,10 +733,12 @@ conversations/tasks".
   does: there is no page to leave.
 - With a completion menu open (WAC-AREQ4), Enter takes the highlighted
   completion; Ctrl+Enter still sends and stays.
-- The status bar lists the shortcut while the input has the focus ("Send and
-  stay"), and the All shortcuts panel lists it under Composer
-  ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)). It
-  conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
+- `InstructionsCard` stays the normal composer with no extra inline "Send &
+  stay" button. Instead, the right side of the status bar displays the
+  contextual shortcut (`Ctrl+Enter` / `⌘Enter` **"Send in background"**) on
+  the new-conversation page only, and the All shortcuts panel lists it under
+  Composer ([Task Launch Keyboard Shortcuts](#task-launch-keyboard-shortcuts)).
+  It conflicts with no other shortcut: the other Ctrl+Enter bindings (saving an
   AREQ card's edit, the comment and suggestion composers, the arena prompt)
   act only in their own fields.
 - _Observed by:_ `webui/app/src/pages/home/__tests__/home-page.test.tsx`
@@ -801,7 +823,7 @@ a simple, task-focused design with two main areas:
   Next skip it. It needs input once that work has ended and the agent has
   ended its turn with nothing left running.
 
-  Proposed reading, not stated by the operator and pending their decision
+  Decided by the operator, 2026-12-11
   ([NI-OD4](Session-Activity-States.md#ni-od4-a-question-while-sub-agents-run)):
   a session needs input as soon as it asks the operator a question, a
   permission or a login, whatever runs at that time.
@@ -831,6 +853,38 @@ a simple, task-focused design with two main areas:
     matches the expected states at any time."
   - _Observed by:_ `tests/scenarios/session-state/*.yaml` and the tests that
     play them (milestones NI-M1 and NI-M3).
+
+  ###### NI-AREQ3: A session whose agent's login expired waits on the operator, and its wait goes to credential rotation
+
+  _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr.
+
+  A turn that ends because the agent's login expired puts the session in
+  `waiting_on_operator` with the wait reason `login_expired`. It is shown as
+  "Needs your input", it is an inbox item of kind `login_expired`, and Prev /
+  Next stop on it, as for the other wait reasons (a question, a permission
+  gate, a login request, an ended turn). It is never shown as `idle`, and it is
+  not answered by typing a reply: its item is routed to credential rotation,
+  which renews or replaces the session's login and then resumes the session
+  by itself with a continuation prompt. A Manager may run the whole rotation.
+  The detector recognises the expiry from the agent's own expired-login
+  message and from the `401` the LLM proxy passed to the agent
+  ([Session-Activity-States.md § An expired login](Session-Activity-States.md#an-expired-login)).
+  - _Rationale:_ on 2026-12-08 four Claude Code sessions on home-pc ended
+    their turns on "Login reached its time limit · Please run /login" and were
+    reported as IDLE, so nothing showed that they needed the operator or that
+    a credential had to be renewed.
+  - _Consistency:_ `login_expired` is the agent's own login lapsing mid-session.
+    It differs from `login_request`, a login Agent Harbor itself needs
+    ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), and from
+    a sign-in dialog the agent shows on its screen, which is an
+    [AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`
+    (`promptKind: login`). Credential rotation can raise a `login_request`, and
+    `/login` can make the agent show its `login` prompt. Each is then its own
+    wait, and the `login_expired` wait stays open until the session is resumed.
+  - _Observed by:_ a scenario of NI-AREQ2 that plays Claude Code's
+    expired-login transcript line and a proxy-passed `401`, and expects
+    `waiting_on_operator` / `login_expired` after the turn end and `working`
+    after the resume.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     ☐ Amended (operator, 2026-11-19): on the home, Manager conversation and task-details pages the search box opens no full-screen overlay; completion results appear in a popup anchored below it as the operator types ([TDP-AREQ20](WebUI-Task-Details-Page.md#tdp-areq20-the-search-box-completes-in-a-dropdown-below-it)).
     The completion popup searches across (the full-screen `GlobalSearchPanel` it replaced was removed, 2026-11-24):
@@ -1673,7 +1727,7 @@ and the All shortcuts panel lists them under Composer):
 | Action                      | Shortcut                                                                                |
 | --------------------------- | --------------------------------------------------------------------------------------- |
 | Send / launch task          | Enter (in the text area; Go)                                                            |
-| Send and stay on the page   | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
+| Send in background          | Ctrl+Enter / ⌘+Enter (new-conversation page, WHOME-AREQ10; elsewhere it sends as Enter) |
 | New line                    | Shift+Enter                                                                             |
 | Completion: choose / insert | ↑ ↓ / Tab, Enter (WAC-AREQ4)                                                            |
 | Dismiss the completion menu | Escape                                                                                  |
@@ -3782,7 +3836,9 @@ assistant's confidence with the turns it cites. A low confidence is shown first.
 - **Edit** opens the verdict's text; **Confirm** then relays the edited text.
 - **Discard** keeps the record and relays nothing.
 - A decision the user has delegated shows as "Recorded as decided", without
-  Confirm.
+  Confirm. ☐ With **Undo** for 10 s, before the Manager relays it
+  ([Voice-Channel.md → Moving between items](Voice-Channel.md#moving-between-items)).
+  _Approved 2026-12-12 by ZK (call-demo's read-back questions)._
 
 A verdict not yet confirmed or discarded is also an inbox item, "A verdict to
 confirm", and is listed under its call in the call history (WCALL-AREQ7).
@@ -3793,7 +3849,11 @@ Confirming it twice relays it once.
 **Inbox by voice** is a toggle in the header of the bell's dropdown and in the
 status bar beside the bell
 ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox)).
-It is disabled when nothing waits. Turning it on is the answer: the microphone
+It is disabled when nothing waits, but only for turning the mode on: while the mode is on it stays
+enabled, so it can always end the mode, even after the last item is answered. While on, both
+toggles show as pressed (`aria-pressed="true"`), in the on style of the status bar's other
+toggles, labelled or titled "Inbox by voice: on", and the bell dropdown's toggle mirrors the
+status bar's (☐ proposed by ux-home, 2026-12-14). Turning it on is the answer: the microphone
 is asked for then (WCALL-AREQ3), and the call opens at "Item 1 of N" with the
 item's title
 ([Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)).
@@ -3885,8 +3945,12 @@ page with `?display=large`. A surface in it declares `screen = "large"`
   ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)), the page
   shows the call held on another of the user's surfaces, with no audio of its own.
   - **Show on…** in the call panel lists the user's online surfaces that have a screen, and
-    sends the call to the one chosen.
-  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ☐ The hub tells it
+    sends the call to the one chosen. ✓ The list leaves out the surface carrying the call's audio,
+    shows each surface by its label, and says "No other screen is open" when it is empty. It is
+    read when **Show on…** opens. Online is as the hub reports it
+    ([Voice-Channel.md → Surface capabilities](Voice-Channel.md#surface-capabilities)).
+    _Approved 2026-12-12 by ZK (online surfaces)._
+  - That surface opens `/calls/{id}?display=large` (WCALL-AREQ7). ✓ The hub tells it
     on the ring stream, which each page subscribes to as its surface; a page that is not
     open on that surface then misses it, and **Show on…** can be chosen again.
     _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
@@ -4085,7 +4149,10 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 ### Accessibility and i18n
 
 - WCAG AA color contrast; keyboard navigation; ARIA landmarks.
-- Strings externalized for localization; LTR/RTL aware layouts.
+- Strings externalized for localization and layouts right-to-left ready, as
+  [Localization.md](Localization.md) specifies (L10N-AREQ1; runtime in
+  [§ WebUI](Localization.md#webui), right to left in
+  [§ Right-to-left layouts](Localization.md#right-to-left-layouts)).
 - **Keyboard navigation**: Full keyboard control of timeline and dialogs
 - **Screen reader support**: ARIA labels for activity cards and controls
 - **Focus management**: Logical focus order through components
@@ -4610,7 +4677,7 @@ Standard ELO calculation tracks model performance across categories.
 
 ### Implementation Plan
 
-Planning and status tracking for this WebUI implementation live in [WebUI.status.md](../milestones/WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+Planning and status tracking for this WebUI implementation live in [WebUI E2E plan](../milestones/WebUI-E2E-Testing.plan.org). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
 
 ### Local Mode (--local)
 

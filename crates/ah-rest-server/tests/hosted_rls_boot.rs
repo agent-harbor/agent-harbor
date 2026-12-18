@@ -1634,6 +1634,89 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 sec = names.sec_schema
             ),
         ),
+        // FBAL-M4: the fleet balance history.
+        (
+            "fleet_balance_samples",
+            "ALTER TABLE public.fleet_balance_samples NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_balance_samples FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "fleet_balance_samples",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_balance_samples TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_balance_samples FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_balance_rollups",
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_balance_rollups FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_balance_rollups TO {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_balance_waste",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_balance_waste TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_balance_waste FROM {}",
+                names.request
+            ),
+        ),
+        // FBAL-M4: the Fleet Balance remedies, their snoozes and rules.
+        (
+            "fleet_remedies",
+            "ALTER TABLE public.fleet_remedies NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_remedies FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "fleet_remedies",
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_remedies TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_remedies FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_remedy_snoozes",
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_remedy_snoozes TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_remedy_snoozes FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_remedy_rules",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_remedy_rules TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_remedy_rules FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_remedy_rules",
+            "ALTER TABLE public.fleet_remedy_rules NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_remedy_rules FORCE ROW LEVEL SECURITY".to_string(),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (

@@ -70,14 +70,23 @@ An inbound agent policy is a tenant-scoped rule:
 
 Match dimensions (all optional; unspecified = wildcard):
 
-| Dimension           | Values                                                                                                | Source                                                 |
-| ------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `channel_type`      | `email`, `slack`, `telegram`, `github`, `voice`, ...                                                  | AMPA adapter class                                     |
-| `install_id`        | a specific `chat_org_installs` row                                                                    | routing layer                                          |
-| `conversation_kind` | `private`, `room`, `project_feed`                                                                     | routing mode                                           |
-| `binding_state`     | `bound_user`, `bound_room`, `unbound`                                                                 | binding resolution                                     |
-| `grant_tier`        | highest matching org-context request category of the sender, e.g. `task.create`, `task.steer`, `none` | [Organizational-Context.md](Organizational-Context.md) |
-| `message_kind`      | `new_task`, `follow_up`, `feedback_answer`, `conversation`                                            | inbound classifier                                     |
+| Dimension           | Values                                                                                                | Source                                                                |
+| ------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `channel_type`      | `email`, `slack`, `telegram`, `github`, `voice`, ...                                                  | AMPA adapter class                                                    |
+| `install_id`        | a specific `chat_org_installs` row                                                                    | routing layer                                                         |
+| `conversation_kind` | `private`, `room`, `project_feed`                                                                     | routing mode                                                          |
+| `binding_state`     | `bound_user`, `bound_room`, `unbound`                                                                 | binding resolution                                                    |
+| `grant_tier`        | highest matching org-context request category of the sender, e.g. `task.create`, `task.steer`, `none` | [Organizational-Context.md](Organizational-Context.md)                |
+| `message_kind`      | `new_task`, `follow_up`, `feedback_answer`, `conversation`                                            | inbound classifier                                                    |
+| `input_mode`        | `explicit`, `ambient`                                                                                 | [Voice-Apps.md](Voice-Apps.md#ambient-and-explicit-input); voice only |
+| `speaker_state`     | `verified:<speaker>`, `unverified`                                                                    | the [speaker gate](Voice-Apps.md#speaker-gating); voice only          |
+| `endpoint`          | a paired voice endpoint's id                                                                          | the [endpoint registry](Voice-Apps.md#voice-endpoints); voice only    |
+
+A voice event always carries `input_mode`. A policy that leaves `input_mode` unset never matches an
+`ambient` voice event, and `speaker_state` never selects a policy weaker than `voice-ambient`: a
+matched voice is a signal, not authentication
+([Voice-Apps.md → Authority levels and escalation](Voice-Apps.md#authority-levels-and-escalation)).
+_Approved 2026-12-16 by ZK (VA-S4 voice dimensions and built-in policies)._
 
 Session template fields:
 
@@ -117,8 +126,24 @@ Session template fields:
    and starting point, `delivery_rights` up to `push` per workspace
    settings, standard caps.
 
+4. **`voice-ambient`:** the default for `channel_type = voice` with
+   `input_mode = ambient`, the authority levels V0 and V1 of
+   [Voice-Apps.md](Voice-Apps.md#authority-levels-and-escalation):
+   `workspace: none` unless the voice app's execution profile names a
+   read-only one, `credential_scope` limited to the app's install
+   grant, `delivery_rights: reply_only`, no `task.create` or
+   `task.steer`, and tight caps. A request for fleet work becomes a
+   V1 proposal that runs only when the user taps it on a trusted
+   device; at V0, and for a child-audience app, there is none.
+5. **`voice-explicit`:** `input_mode = explicit` from a trusted
+   device, the level V2: the signed-in user's own posture, as
+   `trusted-task` gives a bound user, after the read-back of
+   [Voice-Activation.md](Voice-Activation.md#activation-modes).
+
+_Approved 2026-12-16 by ZK (VA-S4 voice dimensions and built-in policies)._
+
 Operators refine from these; they cannot delete the `quarantine`
-fallback, only strengthen it.
+or `voice-ambient` fallbacks, only strengthen them.
 
 ### Resolution
 
@@ -150,6 +175,9 @@ CREATE TABLE inbound_agent_policies (
     binding_state TEXT,
     grant_tier TEXT,
     message_kind TEXT,
+    input_mode TEXT,      -- voice only: 'explicit' | 'ambient'
+    speaker_state TEXT,   -- voice only: 'verified:<speaker>' | 'unverified'
+    endpoint_id TEXT,     -- voice only: a paired voice endpoint
     priority INTEGER NOT NULL DEFAULT 0,
     -- session template (validated against the JSON schema below)
     template JSONB NOT NULL,

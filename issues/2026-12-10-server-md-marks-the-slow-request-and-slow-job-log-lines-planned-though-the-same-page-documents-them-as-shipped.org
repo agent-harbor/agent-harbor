@@ -1,0 +1,56 @@
+#+TITLE: server.md marks the slow-request and slow-job log lines "Planned (HHP-M1)" though the same page documents them as shipped
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =specs/CLI/server.md= § ah server start (Performance paragraph); =crates/ah-logging/src/hub_perf.rs=, =crates/ah-rest-server/src/perf.rs=
+  :spec: =specs/CLI/server.md= § ah server start, BEHAVIOR "Timing lines on standard error" (lines 669-678 @70a2eb2cae) vs "Performance." (lines 746-753 @70a2eb2cae)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The timing lines exist: HHP-M1 landed in =d2e71681a= (2026-11-24, "time
+  every request and job, watch the runtime, export Prometheus metrics"), and
+  =main= copies the =ah_hub_perf= target to stderr as well as the log file
+  (=crates/ah-cli/src/main.rs:794@0abed1535a=,
+  =ah_logging::hub_perf::copy_perf_lines_to_stderr=).
+
+* Expected
+
+  The page says both things:
+
+  - =specs/CLI/server.md:669-678@70a2eb2cae= (BEHAVIOR): "The operational
+    timing lines go to standard error as well as to the log file … one INFO
+    line per request slower than its route's target … one INFO line per
+    background job slower than 1 s …"
+  - =specs/CLI/server.md:751-753@0abed1535a= (Performance): "☐ Planned
+    (HHP-M1): every request slower than its target and every slow background
+    job is logged there with its duration."
+
+  The second is stale; it should drop the "☐ Planned" marker (or point to
+  the BEHAVIOR bullet).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading and =git log -- crates/ah-logging/src/hub_perf.rs=
+  (=d2e71681a=, =8a484d66d=); =grep -n 'HHP-M1' specs/CLI/server.md=.
+
+* Related
+
+  - =milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org= (HHP-M1)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Docs only: read the two paragraphs side by side. Behaviour: run a hub,
+  make a request slower than 250 ms, and see the =ah_hub_perf= line on
+  stderr and in =acp-access-point.log=.

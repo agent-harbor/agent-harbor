@@ -16,7 +16,7 @@
 //!   path:
 //!   - [`fetch_unseen_uids`] opens an IMAP connection, SELECTs INBOX,
 //!     runs `UID SEARCH UNSEEN` and returns the UID list.
-//!   - [`fetch_uid`] runs `UID FETCH <uid> BODY[]` and returns the raw
+//!   - [`fetch_uid`] runs `UID FETCH <uid> BODY.PEEK[]` and returns the raw
 //!     RFC 5322 bytes.
 //!   - [`mark_uid_seen`] runs `UID STORE <uid> +FLAGS (\Seen)`.
 //!   - [`move_uid_to_folder`] runs `UID COPY <uid> <folder>` + STORE
@@ -151,8 +151,12 @@ pub async fn fetch_uid(
             .select("INBOX")
             .await
             .map_err(|e| EmailError::Imap(format!("SELECT INBOX: {e}")))?;
+        // `BODY.PEEK[]`, not `BODY[]`: a plain `BODY[]` fetch sets `\Seen`
+        // (RFC 3501 §6.4.5), and a message the caller leaves for a later
+        // pass — a DKIM key lookup that failed transiently — must stay
+        // unseen. The caller marks each message it is done with.
         let mut stream = session
-            .uid_fetch(uid.to_string(), "BODY[]")
+            .uid_fetch(uid.to_string(), "BODY.PEEK[]")
             .await
             .map_err(|e| EmailError::Imap(format!("UID FETCH: {e}")))?;
         let mut raw = Vec::new();

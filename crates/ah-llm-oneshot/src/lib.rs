@@ -26,11 +26,16 @@ pub mod schema;
 pub mod table;
 pub mod warm;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ah_agents::agent_config::model_tiers::ModelTiers;
+use ah_agents::agent_config::{LaunchFacts, TargetAgent};
+use ah_config_types::agent_config::AgentConfigResolution;
 use ah_domain_types::AgentSoftware;
+use ah_lib_loader::AhLib;
+use ah_world_data::ModelTier;
 use serde_json::Value;
 
 pub use failure::OneShotFailure;
@@ -45,28 +50,42 @@ use warm::{TurnEnd, WarmKey, WarmSession};
 
 pub use warm::WarmSettings;
 
-/// The models of each tier, per agent: the caller's resolved
-/// `agent-config.model-tiers` (Session-Settings.md § Model and reasoning
-/// effort), shipped defaults and the user's own entries merged. Keys are the
-/// agents as configured (any spelling `AgentSoftware::from_str_flexible`
-/// accepts).
-#[derive(Debug, Clone, Default)]
-pub struct TierModels {
-    tiers: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-impl TierModels {
-    /// From `tier → agent → model`.
-    pub fn new(tiers: BTreeMap<String, BTreeMap<String, String>>) -> Self {
-        Self { tiers }
-    }
-
-    /// The tier's model for `agent`, if the tier names one.
-    pub fn model(&self, tier: &str, agent: AgentSoftware) -> Option<&str> {
-        self.tiers.get(tier)?.iter().find_map(|(spelling, model)| {
-            (AgentSoftware::from_str_flexible(spelling) == Some(agent)).then_some(model.as_str())
-        })
-    }
+/// The model `tier` names for `agent` at `version` (SAC-M14,
+/// `specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
+/// reasoning effort): the operator's `agent-config.model-tiers` in `config`
+/// when it sets the tier, otherwise the tier's models in `world`'s provider
+/// catalog for the agent's provider, limited to the models that version of
+/// the agent offers. One resolver decides it for every caller
+/// ([`ah_agents::agent_config::model_tiers::ModelTiers`]); this only turns
+/// its refusal into the call's failure, `no_fast_model` for `fast` and
+/// `no_tier_model` otherwise, carrying the resolver's reason. Every LLM
+/// provider has a fast model, so that refusal is a gap in the world data or
+/// in the agent's own catalog, not a missing model.
+pub fn tier_model(
+    config: &AgentConfigResolution,
+    world: &AhLib,
+    tier: &str,
+    agent: AgentSoftware,
+    version: Option<&str>,
+) -> Result<String, OneShotFailure> {
+    let refused = |message: String| OneShotFailure::NoTierModel {
+        tier: tier.to_string(),
+        message,
+    };
+    let parsed = ModelTier::parse(tier).ok_or_else(|| {
+        refused(format!(
+            "`{tier}` is not a model tier (fast, balanced or strongest)"
+        ))
+    })?;
+    let target = TargetAgent::new(agent, version.map(str::to_string));
+    let launch = LaunchFacts {
+        world_data: Some(world.clone()),
+        ..LaunchFacts::default()
+    };
+    ModelTiers::new(config, &target, &launch)
+        .resolve_tier(parsed)
+        .map(|used| used.model)
+        .map_err(refused)
 }
 
 /// A call's answer.
@@ -108,11 +127,13 @@ const NO_ACCOUNT_MARKERS: &[&str] = &[
     "account can take another session now",
 ];
 
-/// The one-shot caller: the table, the tiers, how `ah` is run, the agents'
+/// The one-shot caller: the table, the operator's agent configuration and
+/// the world data its tiers resolve through, how `ah` is run, the agents'
 /// versions as probed once, and the warm sessions it keeps.
 pub struct OneShot {
     table: OneShotTable,
-    tiers: TierModels,
+    config: AgentConfigResolution,
+    world: AhLib,
     launcher: Launcher,
     versions: Mutex<HashMap<AgentSoftware, String>>,
     warm: Option<WarmSettings>,
@@ -120,15 +141,40 @@ pub struct OneShot {
 }
 
 impl OneShot {
-    /// A caller that makes cold calls only.
-    pub fn new(table: OneShotTable, tiers: TierModels, launcher: Launcher) -> Self {
+    /// A caller that makes cold calls only, resolving tiers through `config`
+    /// (the operator's resolved agent configuration) and the world data
+    /// embedded in this build.
+    pub fn new(table: OneShotTable, config: AgentConfigResolution, launcher: Launcher) -> Self {
         Self {
             table,
-            tiers,
+            config,
+            world: AhLib::embedded(),
             launcher,
             versions: Mutex::new(HashMap::new()),
             warm: None,
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Read world data through `world`, the ah-lib overlay chain the
+    /// operator's trusted configuration selects, instead of the embedded copy.
+    pub fn with_world_data(mut self, world: AhLib) -> Self {
+        self.world = world;
+        self
+    }
+
+    /// The model `choice` names for `agent` at its installed `version`.
+    fn model_for(
+        &self,
+        choice: &ModelChoice,
+        agent: AgentSoftware,
+        version: &str,
+    ) -> Result<String, OneShotFailure> {
+        match choice {
+            ModelChoice::Named(model) => Ok(model.clone()),
+            ModelChoice::Tier(tier) => {
+                tier_model(&self.config, &self.world, tier, agent, Some(version))
+            }
         }
     }
 
@@ -144,25 +190,14 @@ impl OneShot {
         let start = Instant::now();
         let deadline = start + request.deadline;
         let agent_name = request.agent.cli_arg();
-        let model = match &request.model {
-            ModelChoice::Named(model) => model.clone(),
-            ModelChoice::Tier(tier) => self
-                .tiers
-                .model(tier, request.agent)
-                .ok_or_else(|| OneShotFailure::NoTierModel {
-                    tier: tier.clone(),
-                    message: format!(
-                        "agent-config.model-tiers.{tier} names no model for {agent_name}; configure one"
-                    ),
-                })?
-                .to_string(),
-        };
         if !self.table.knows(agent_name) {
             return Err(OneShotFailure::NoOneShotMode(format!(
                 "{agent_name} has no row in the one-shot table"
             )));
         }
         let version = self.agent_version(request.agent, deadline).await?;
+        // The tier resolves for the version installed (SAC-M14), so after the probe.
+        let model = self.model_for(&request.model, request.agent, &version)?;
         let row = self.table.row(agent_name, &version).ok_or_else(|| {
             OneShotFailure::NoOneShotMode(format!(
                 "the one-shot table has no row for {agent_name} {version}"
@@ -347,19 +382,13 @@ impl OneShot {
             return Ok(());
         }
         let agent_name = agent.cli_arg();
-        let model = match model {
-            ModelChoice::Named(model) => model.clone(),
-            ModelChoice::Tier(tier) => self.tiers.model(tier, agent).map(str::to_string).ok_or_else(|| OneShotFailure::NoTierModel {
-                tier: tier.clone(),
-                message: format!("agent-config.model-tiers.{tier} names no model for {agent_name}; configure one"),
-            })?,
-        };
         let version = self
             .agent_version(
                 agent,
                 Instant::now() + ah_agents::installed_version::VERSION_PROBE_TIMEOUT,
             )
             .await?;
+        let model = self.model_for(model, agent, &version)?;
         let Some(row) =
             self.table.row(agent_name, &version).filter(|row| !row.warm_args.is_empty())
         else {
@@ -527,30 +556,119 @@ fn last_line(text: &str) -> String {
 mod tests {
     use super::*;
 
-    fn tiers() -> TierModels {
-        let mut fast = BTreeMap::new();
-        fast.insert("claude".to_string(), "haiku".to_string());
-        fast.insert(
-            "anti-gravity".to_string(),
-            "gemini-4-hydrogen-low".to_string(),
-        );
-        let mut tiers = BTreeMap::new();
-        tiers.insert("fast".to_string(), fast);
-        TierModels::new(tiers)
+    /// The operator's agent configuration from literal layer documents,
+    /// resolved by the real resolver (as SAC-M14's own tests build theirs).
+    fn configuration(layers: &[(&str, &str)]) -> AgentConfigResolution {
+        use ah_config_types::agent_config::{NoConsent, resolve_agent_config};
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
+        use ah_config_types::sandbox_profiles::ConfigLayerView;
+        let views: Vec<ConfigLayerView> = layers
+            .iter()
+            .map(|(tag, text)| ConfigLayerView {
+                scope: ScopeRef::new(*tag, ConfigScopeTier::Configured),
+                origin: None,
+                document: serde_json::to_value(toml::from_str::<toml::Value>(text).unwrap())
+                    .unwrap(),
+            })
+            .collect();
+        resolve_agent_config(&views, SessionPolicy::UNRESTRICTED, &NoConsent)
     }
 
-    /// A tier is looked up by the agent, whatever spelling configured it.
+    /// What SAC-M14's resolver itself makes of `tier` for this agent
+    /// version, so these tests name no model the world data may change.
+    fn resolver_says(
+        config: &AgentConfigResolution,
+        tier: &str,
+        agent: AgentSoftware,
+        version: &str,
+    ) -> Result<String, String> {
+        let target = TargetAgent::new(agent, Some(version.to_string()));
+        ModelTiers::new(config, &target, &LaunchFacts::default())
+            .resolve_tier(ModelTier::parse(tier).expect("a tier"))
+            .map(|used| used.model)
+    }
+
+    /// With nothing configured, a tier resolves from ah-lib's world data for
+    /// the agent's installed version (SAC-M14): Codex and Claude Code both
+    /// have a fast model, so `no_fast_model` is not the answer for them.
     #[test]
     #[serial_test::parallel(env)]
-    fn tier_models_match_any_agent_spelling() {
-        let tiers = tiers();
-        assert_eq!(tiers.model("fast", AgentSoftware::Claude), Some("haiku"));
+    fn an_unconfigured_tier_resolves_from_the_world_data() {
+        let config = configuration(&[]);
+        let world = ah_lib_loader::AhLib::embedded();
+        for (agent, version) in [
+            (AgentSoftware::Codex, "0.169.0"),
+            (AgentSoftware::Codex, "0.167.1"),
+            (AgentSoftware::Claude, "2.1.322"),
+        ] {
+            let expected = resolver_says(&config, "fast", agent, version)
+                .unwrap_or_else(|reason| panic!("{agent:?} {version}: {reason}"));
+            assert!(!expected.is_empty());
+            assert_eq!(
+                tier_model(&config, &world, "fast", agent, Some(version)).expect("a fast model"),
+                expected,
+                "{agent:?} {version}"
+            );
+        }
+    }
+
+    /// The operator's `agent-config.model-tiers` wins over the world data.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_operators_tier_overrides_the_world_data() {
+        let config = configuration(&[(
+            "user",
+            "[agent-config.model-tiers.fast]\ncodex = \"the-operators-fast-model\"\n",
+        )]);
+        let world = ah_lib_loader::AhLib::embedded();
         assert_eq!(
-            tiers.model("fast", AgentSoftware::AntiGravity),
-            Some("gemini-4-hydrogen-low")
+            tier_model(
+                &config,
+                &world,
+                "fast",
+                AgentSoftware::Codex,
+                Some("0.169.0")
+            )
+            .expect("the configured model"),
+            "the-operators-fast-model"
         );
-        assert_eq!(tiers.model("fast", AgentSoftware::Codex), None);
-        assert_eq!(tiers.model("strongest", AgentSoftware::Claude), None);
+    }
+
+    /// A tier the resolver cannot fill fails with the resolver's reason:
+    /// `no_fast_model` for `fast`, `no_tier_model` for another tier, and a
+    /// name that is not a tier is refused the same way.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn an_unresolved_tier_fails_with_the_resolvers_reason() {
+        let config = configuration(&[]);
+        let world = ah_lib_loader::AhLib::embedded();
+        let reason = resolver_says(&config, "fast", AgentSoftware::Grok, "1.0.77")
+            .expect_err("grok records no catalog");
+        let fast = tier_model(&config, &world, "fast", AgentSoftware::Grok, Some("1.0.77"))
+            .expect_err("no fast model for grok");
+        assert_eq!(fast.code(), "no_fast_model");
+        assert!(fast.to_string().contains(&reason), "{fast}");
+        let unknown = tier_model(&config, &world, "fast", AgentSoftware::Codex, None)
+            .expect_err("an unknown codex version has no catalog");
+        assert_eq!(unknown.code(), "no_fast_model");
+        let other = tier_model(
+            &config,
+            &world,
+            "strongest",
+            AgentSoftware::Grok,
+            Some("1.0.77"),
+        )
+        .expect_err("no strongest model for grok");
+        assert_eq!(other.code(), "no_tier_model");
+        let not_a_tier = tier_model(
+            &config,
+            &world,
+            "quick",
+            AgentSoftware::Claude,
+            Some("2.1.322"),
+        )
+        .expect_err("not a tier");
+        assert_eq!(not_a_tier.code(), "no_tier_model");
     }
 
     fn request(agent: AgentSoftware, model: ModelChoice) -> OneShotRequest {
@@ -570,8 +688,12 @@ mod tests {
         }
     }
 
-    /// A tier with no model for the agent fails before anything is launched:
-    /// `no_fast_model` for `fast`, `no_tier_model` for another tier.
+    /// A call whose tier resolves to no model fails before anything is
+    /// launched (the launcher points at no program, so a launch would fail
+    /// with another code). The agent has a row and the version is the one
+    /// the caller probed (seeded here at the row's minimum, so no agent
+    /// binary is run); the tier is a name the resolver cannot fill for any
+    /// agent, so the failure does not depend on the world data's contents.
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_missing_tier_model_fails_without_a_launch() {
@@ -580,20 +702,20 @@ mod tests {
             ..Launcher::default()
         };
         let table = OneShotTable::load(&ah_lib_loader::AhLib::embedded()).expect("table");
-        let one_shot = OneShot::new(table, tiers(), launcher);
-        let fast = one_shot
-            .call(&request(AgentSoftware::Codex, ModelChoice::default()))
-            .await
-            .expect_err("codex has no fast model here");
-        assert_eq!(fast.code(), "no_fast_model");
-        let strongest = one_shot
+        let one_shot = OneShot::new(table, configuration(&[]), launcher);
+        one_shot
+            .versions
+            .lock()
+            .expect("versions")
+            .insert(AgentSoftware::Claude, "2.1.322".into());
+        let failure = one_shot
             .call(&request(
                 AgentSoftware::Claude,
-                ModelChoice::Tier("strongest".into()),
+                ModelChoice::Tier("quick".into()),
             ))
             .await
-            .expect_err("no strongest tier here");
-        assert_eq!(strongest.code(), "no_tier_model");
+            .expect_err("no model for a tier the resolver cannot fill");
+        assert_eq!(failure.code(), "no_tier_model");
     }
 
     /// An agent with no row fails with `no_one_shot_mode`, before its
@@ -602,7 +724,7 @@ mod tests {
     #[serial_test::parallel(env)]
     async fn an_agent_without_a_row_has_no_one_shot_mode() {
         let table = OneShotTable::load(&ah_lib_loader::AhLib::embedded()).expect("table");
-        let one_shot = OneShot::new(table, tiers(), Launcher::default());
+        let one_shot = OneShot::new(table, configuration(&[]), Launcher::default());
         let failure = one_shot
             .call(&request(AgentSoftware::Amp, ModelChoice::Named("m".into())))
             .await

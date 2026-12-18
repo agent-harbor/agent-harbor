@@ -18,6 +18,7 @@ import {
 import type { ChangeStatus, FileChange } from '../changes-api';
 import { addedFileFromPatch, deletedFileFromPatch, reversePatch } from './patch';
 import type { SpecDocument } from './spec-kinds';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** Reads one file of a session's workspace as text. */
 export type SpecFileRead = (sessionId: string, path: string) => Promise<string>;
@@ -62,10 +63,11 @@ async function loadChanged(
   if (read && sessionId) head = await read(sessionId, file.path);
   if (file.status === 'added') {
     head ??= addedFileFromPatch(patch);
-    if (head === undefined) throw new Error('not readable and the record has no patch');
+    if (head === undefined) throw new Error(format(t`not readable and the record has no patch`));
     return { ...base, head, baseKnown: true };
   }
-  if (head === undefined) throw new Error('the session file route is not available');
+  if (head === undefined) throw new Error(format(t`the session file route is not available`));
+
   const before = patch ? reversePatch(head, patch) : undefined;
   return before !== undefined
     ? { ...base, head, base: before, baseKnown: true }

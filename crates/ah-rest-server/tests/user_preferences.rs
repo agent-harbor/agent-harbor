@@ -4,11 +4,12 @@
 // Test code may print the path of its log on failure (Logging Guidelines).
 #![allow(clippy::disallowed_methods)]
 
-//! `show_real_cost` in `GET`/`PUT /api/v1/user/preferences`
-//! (`specs/REST-Service/API.md` § User Preferences; milestone M12a of
-//! `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`): the
+//! `GET`/`PUT /api/v1/user/preferences` (`specs/REST-Service/API.md` § User
+//! Preferences): `show_real_cost` (milestone M12a of
+//! `milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org`), the
 //! WebUI's **Show real cost** choice, absent until set, merged like the other
-//! fields, a non-boolean value refused.
+//! fields, a non-boolean value refused; and the WebUI's motion settings,
+//! `motion` and `motion_speed`, stored as opaque tokens checked for shape.
 //!
 //! Nothing is mocked. The real server runs on a loopback port in multi-tenant
 //! mode, whose preferences document lives under the configured recordings
@@ -222,5 +223,66 @@ async fn a_non_boolean_show_real_cost_is_refused() {
     assert!(
         preferences.get("theme").is_none(),
         "a refused request changed nothing: {preferences}"
+    );
+}
+
+/// The WebUI's motion settings (`ui.motion`, `ui.motionSpeed`) are stored and
+/// merged like the other fields; before they were in the contract, the server
+/// dropped them and the account preference never persisted
+/// (issues/2026-12-12-the-motion-account-preferences-are-dropped-by-the-server.org).
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_preferences_are_stored_merged_and_validated() {
+    let fixture = Fixture::start().await;
+    let (status, body) = fixture.put(&json!({"motion": "off", "motion_speed": "slow"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preferences = fixture.get().await;
+    assert_eq!(preferences["motion"], json!("off"), "{preferences}");
+    assert_eq!(preferences["motion_speed"], json!("slow"), "{preferences}");
+
+    // Merged: a PUT of another field leaves them; a PUT of one changes only it.
+    let (status, _) = fixture.put(&json!({"theme": "dark"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = fixture.put(&json!({"motion_speed": "fast"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let preferences = fixture.get().await;
+    assert_eq!(preferences["motion"], json!("off"), "{preferences}");
+    assert_eq!(preferences["motion_speed"], json!("fast"), "{preferences}");
+
+    // A value a newer client adds is stored as it is (opaque, like theme).
+    let (status, body) = fixture.put(&json!({"motion": "reduced"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.get().await["motion"], json!("reduced"));
+    let (status, _) = fixture.put(&json!({"motion": "off"})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A value that is not 1-64 characters of [a-z0-9-] is refused and changes
+    // nothing, the other fields of the same PUT included.
+    let too_long = "a".repeat(65);
+    for bad in [
+        json!({"motion": ""}),
+        json!({"motion": "Off"}),
+        json!({"motion": "on off"}),
+        json!({"motion": too_long}),
+        json!({"motion_speed": "schnell-ü"}),
+        json!({"theme": "light", "motion": "BAD"}),
+    ] {
+        let (status, body) = fixture.put(&bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    let preferences = fixture.get().await;
+    assert_eq!(
+        preferences["motion"],
+        json!("off"),
+        "unchanged: {preferences}"
+    );
+    assert_eq!(
+        preferences["motion_speed"],
+        json!("fast"),
+        "unchanged: {preferences}"
+    );
+    assert_eq!(
+        preferences["theme"],
+        json!("dark"),
+        "the mixed PUT changed nothing: {preferences}"
     );
 }

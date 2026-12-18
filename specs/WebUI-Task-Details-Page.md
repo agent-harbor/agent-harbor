@@ -5,6 +5,11 @@
 > **Status:** Operator decisions of 2026-11-05, ☐ not yet implemented.
 > Milestone ledger: [`2026-11-05-WebUI-Task-Details-Page.milestones.org`](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org).
 > Parent spec: [WebUI-PRD.md § Operator Design Decisions](WebUI-PRD.md#operator-design-decisions-2026-11-05).
+> Terminal counterpart: the TUI's manager window mirrors this page, and where
+> the TUI specs are silent the TUI follows it
+> ([TUI-PRD.md → TWK-AREQ4, TWK-AREQ5](TUI-PRD.md#twk-areq5), with the element
+> map there); the pinned window is its session column without the sessions
+> sidebar. Nothing in the TUI specs changes this page.
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
@@ -928,9 +933,13 @@ fetched again by a switch.
 Decided (operator, 2026-11-18: "The UI I imagine is mostly a chat window with
 the sidebar being cleverly managed by the system"). The page of a Manager
 conversation is this page in the **GUI** view, as a chat: the
-conversation's turns, oldest first, whichever session served each (the
-conversation's own session during a back-and-forth, a fresh fork after it went
-quiet; [Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)),
+conversation's fused stream, which this page reads as it reads any session's
+events
+([Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session)).
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._
+The stream holds whichever session served each turn: the conversation's own
+session during a back-and-forth, or a fresh fork after it went quiet
+([Manager-Agent.md → FM-AREQ47](Manager-Agent.md#fm-areq47-a-continued-conversation-starts-from-the-fresh-journal-and-is-told-where-its-history-is)).
 with the Instructions Card at the bottom and no model or repository selector
 ([WebUI-PRD.md → WHOME-AREQ4](WebUI-PRD.md#whome-areq4-the-input-names-no-model-or-repository-settings-open-the-advanced-launch-task-dialog)).
 The left sidebar is the home tree (WHOME-AREQ2) and the right sidebar is the
@@ -1105,7 +1114,13 @@ below, which replaced the three groups of the reference design's footer,
   ([WebUI-PRD.md → WCALL-AREQ6](WebUI-PRD.md#wcall-areq6-inbox-by-voice-turns-the-inbox-voice-mode-on-and-off-statusproposed)),
   disabled when nothing waits, as Next in inbox is (proposed: call-surfaces
   question 1, D3 (a), approved 2026-11-27 by Zahary Karadjov; reviewed by
-  ux-home);
+  ux-home). ☐ _Proposed (ux-home, 2026-12-14, relayed by voice-mgr):_ being
+  disabled when nothing waits applies only to turning the mode on; while the
+  mode is on, the toggle stays enabled, so it can always end the mode, even
+  after the last item is answered. While on, it shows as pressed
+  (`aria-pressed="true"`), in the on style of the status bar's other toggles,
+  and its label or tooltip reads "Inbox by voice: on". The toggle in the bell
+  dropdown's header mirrors it: the same state and the same action;
   `⌘N New conversation` (it replaces "New task"); `⌘? All shortcuts` (the existing
   shortcut-help key), which opens the list of every shortcut. Ctrl replaces ⌘
   and Alt replaces ⌥ on Linux and Windows. With no waiting item the bell has
@@ -1244,6 +1259,20 @@ opened feedback request/question item."
 - **Inbox navigation.** When Next in inbox (or Alt+[ back) lands on a feedback
   request, the page shows it in the central column with its row opened, the
   strip paged to it.
+- ✓ **A request with no session** (built 3b9b134366; operator, 2026-12-04, ah-manager-questions
+  q6: "the agent activity feed may be displayed empty, with no instructions
+  composer"). A request that names no session, such as a human-response wait's,
+  is a row of its task's page. The page opens for a task with no session: the
+  rows and the open form work as above, while the parts that need a session
+  are empty or absent. The activity feed is shown empty, and there is no
+  Instructions Card, no terminal, no live-agents pill, no TDP-AREQ26 glyphs
+  and no running-items line; the right sidebar opens on the first of its tabs
+  that has content, as always (RS-AREQ1). The empty feed says why in one line:
+  "No session yet. This task waits for your answer." Once answered, the row
+  goes; when the task then starts a session, the page shows that session as
+  usual. Until then, Next in inbox moves on. The page is the task's own URL;
+  it needs no session id.
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - **Rich agent-written content.** The form renders the request as
   [Agent-Feedback.md](Agent-Feedback.md) specifies: its type and options, and
   the agent-prepared HTML, images and videos from the request's content
@@ -1264,7 +1293,11 @@ opened feedback request/question item."
 - _Observed by:_ a component test that opening a row leaves the feed's and the
   card's bounding boxes unchanged; a component test of the lightbox keys; a
   story per rich-content example; a component test that Next onto a feedback
-  request opens its row and pages the strip to it.
+  request opens its row and pages the strip to it; ✓ a component test that a
+  task with no session renders the rows and the open form, the empty feed's
+  line, and no card, terminal, pill or glyphs
+  (`webui/app/src/pages/__tests__/task-details-sessionless-task.test.tsx`).
+  _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 - ✓ Amended (operator, 2026-11-19, later; built):
   - **Wording from the user's side.** "The "FEEDBACK" label feels a bit
     strange to me. We describe the feature as "feedback requests", but this is

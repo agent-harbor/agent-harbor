@@ -25,16 +25,29 @@ import {
   type SignInNotice,
 } from './SignInParts.js';
 import { SignInShell } from './SignInShell.js';
+import { format, t } from '../../l10n';
 
 /** The plain-HTTP warning, word for word as the page has always said it. */
-export const INSECURE_ORIGIN_WARNING =
-  'This page is not encrypted. The password would cross the network unprotected. Open the hub over HTTPS, or on this computer at localhost.';
+export const insecureOriginWarning = (): string =>
+  format(
+    t`This page is not encrypted. The password would cross the network unprotected. Open the hub over HTTPS, or on this computer at localhost.`,
+  );
 
 /** The message region's id: the refused field names it as its description. */
 const MESSAGE_ID = 'sign-in-message';
 
 /** The default context line under the heading. */
-export const SIGN_IN_CONTEXT = 'to the Agent Harbor hub';
+export const signInContext = (): string =>
+  format(t({ comment: 'the line under the "Sign in" heading' })`to the Agent Harbor hub`);
+
+/** The sign-in pages' heading and the password page's button: "Sign in". */
+export const signInLabel = (): string => format(t({ ctx: 'verb' })`Sign in`);
+
+/** The passkey page's heading and its button, and the password page's passkey-only link. */
+export const signInWithPasskeyLabel = (): string => format(t`Sign in with a passkey`);
+
+/** A sign-in button's label while the browser shows its passkey prompt. */
+export const waitingForPasskeyLabel = (): string => format(t`Waiting for your passkey…`);
 
 export interface PasswordSignInViewProps {
   password: string;
@@ -84,12 +97,12 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
   };
 
   return (
-    <SignInShell heading="Sign in" context={props.context ?? SIGN_IN_CONTEXT}>
+    <SignInShell heading={signInLabel()} context={props.context ?? signInContext()}>
       {/* No password set: the first thing under the heading, the form below it. */}
       <Show when={props.notSet}>{notSet => <SetPasswordCommand {...notSet()} />}</Show>
       <Show when={props.insecureOrigin}>
         <SignInMessage tone="warning" testId="sign-in-insecure-origin">
-          {INSECURE_ORIGIN_WARNING}
+          {insecureOriginWarning()}
         </SignInMessage>
       </Show>
       <Show
@@ -97,10 +110,10 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
         fallback={
           <>
             <SignInMessage tone="info" role="status" testId="sign-in-passkey-only">
-              This hub signs in with a passkey.
+              {format(t`This hub signs in with a passkey.`)}
             </SignInMessage>
             <a href={props.passkeyHref ?? '/auth/passkey'} class="btn btn-primary h-10 w-full">
-              Sign in with a passkey
+              {signInWithPasskeyLabel()}
             </a>
           </>
         }
@@ -108,7 +121,7 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
         <form class="flex flex-col gap-4" onSubmit={onSubmit}>
           <PasswordField
             id="webui-password"
-            label="Password"
+            label={format(t`Password`)}
             value={props.password}
             disabled={props.busy}
             invalid={props.message?.field === true}
@@ -124,8 +137,8 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
             onChange={checked => props.onKeepSignedInChange(checked)}
           />
           <SignInButton
-            label="Sign in"
-            busyLabel={props.passkeyPending ? 'Waiting for your passkey…' : 'Signing in…'}
+            label={signInLabel()}
+            busyLabel={props.passkeyPending ? waitingForPasskeyLabel() : format(t`Signing in…`)}
             busy={props.busy}
             disabled={waiting()}
           />
@@ -138,13 +151,13 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
             class={SIGN_IN_LINK_CLASS}
             data-testid="sign-in-passkey-alternative"
           >
-            Use a passkey instead
+            {format(t`Use a passkey instead`)}
           </a>
         </p>
       </Show>
       <Show when={props.passkeyPending}>
         <SignInMessage tone="info" role="status" testId="sign-in-passkey-pending">
-          Password accepted. Confirm with your passkey to finish signing in.
+          {format(t`Password accepted. Confirm with your passkey to finish signing in.`)}
         </SignInMessage>
       </Show>
       <Show when={props.message}>

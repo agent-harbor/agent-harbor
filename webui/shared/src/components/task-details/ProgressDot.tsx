@@ -20,6 +20,7 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import { STATUS_ICON_CLASS, statusTone, type StatusTone } from '../common/status-tone.js';
 
 /** The state a dot shows, which picks its colour. */
@@ -65,17 +66,29 @@ const TONE_OF_STATUS: Record<StatusTone, ProgressDotTone> = {
   neutral: 'idle',
 };
 
-const TONE_LABEL: Record<ProgressDotTone, string> = {
-  running: 'Running',
-  waiting: 'Waiting',
-  paused: 'Paused',
-  stuck: 'Stuck',
-  failed: 'Failed',
-  idle: 'Planned',
-  done: 'Done',
-  cancelled: 'Cancelled',
-  starting: 'Starting',
-};
+/** The state a dot tone names, in the current locale (its tooltip and accessible name). */
+export function toneLabel(tone: ProgressDotTone): string {
+  switch (tone) {
+    case 'running':
+      return format(t({ ctx: 'session state' })`Running`);
+    case 'waiting':
+      return format(t({ ctx: 'session state' })`Waiting`);
+    case 'paused':
+      return format(t({ ctx: 'session state' })`Paused`);
+    case 'stuck':
+      return format(t({ ctx: 'session state' })`Stuck`);
+    case 'failed':
+      return format(t({ ctx: 'session state' })`Failed`);
+    case 'idle':
+      return format(t({ ctx: 'session state' })`Planned`);
+    case 'done':
+      return format(t({ ctx: 'session state' })`Done`);
+    case 'cancelled':
+      return format(t({ ctx: 'session state' })`Cancelled`);
+    case 'starting':
+      return format(t({ ctx: 'session state' })`Starting`);
+  }
+}
 
 export interface ProgressDotProps {
   tone: ProgressDotTone;
@@ -94,6 +107,18 @@ export interface ProgressDotProps {
 /** The tone of a session or campaign status (the task page's crumb, the tree's rows). */
 export function progressDotTone(status: string | null | undefined): ProgressDotTone {
   return TONE_OF_STATUS[statusTone(status)];
+}
+
+/**
+ * A dot's default tooltip with progress: the state's label and the
+ * percentage done (`Running · 40% done`); the task list's rows share it.
+ */
+export function stateWithPercentDone(state: string, done: number): string {
+  return format(
+    t({
+      comment: 'state: a session state such as Running; done: the percentage done, a whole number',
+    })`${state} · ${done}% done`,
+  );
 }
 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
@@ -151,11 +176,12 @@ export function ProgressDot(props: ProgressDotProps): JSX.Element {
     const f = fraction();
     return f === undefined ? undefined : Math.round(f * 100);
   };
-  const title = () =>
-    props.title ??
-    (percent() === undefined
-      ? TONE_LABEL[props.tone]
-      : `${TONE_LABEL[props.tone]} · ${percent()}% done`);
+  const title = () => {
+    if (props.title !== undefined) return props.title;
+    const state = toneLabel(props.tone);
+    const done = percent();
+    return done === undefined ? state : stateWithPercentDone(state, done);
+  };
   return (
     <span
       class={`inline-flex flex-none ${STATUS_ICON_CLASS[STATUS_OF_TONE[props.tone]]} ${props.class ?? ''}`}

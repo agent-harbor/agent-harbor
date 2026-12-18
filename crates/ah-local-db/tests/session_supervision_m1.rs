@@ -2260,6 +2260,112 @@ async fn test_session_supervision_workspace_intent_capsule_binds_once_before_any
     result.with_context(|| log.hint())
 }
 
+/// Agent Session Supervision SS-17, "Write-once": a recorded native session
+/// id is never replaced. On both backends: an obligation admitted with no
+/// native session id records the first one offered; the same id again changes
+/// nothing (and does not advance `revision`); a different id is refused as a
+/// conflict and the recorded one stays; an id admitted with the obligation is
+/// held the same way; a session with no obligation records nothing.
+#[tokio::test]
+async fn test_session_supervision_native_session_id_is_write_once() -> Result<()> {
+    let log = TestLog::new("test_session_supervision_native_session_id_is_write_once");
+    let result: Result<()> = async {
+        for (backend, db) in databases(&log).await? {
+            let store = SessionObligationStore::new(db.pool(), &TenantContext::default());
+            let session_id = unique(&format!("native-id-{backend}"));
+            let state = nonterminal_state(
+                &session_id,
+                1,
+                DesiredProgress::Progressing,
+                ObservedExecution::Absent,
+            );
+            let mut unnamed = admission(&session_id, state);
+            unnamed.native_identities.native_session_id = None;
+            let admitted = store.admit_start(&unnamed).await?;
+            assert_eq!(
+                admitted.native_identities.native_session_id, None,
+                "{backend}"
+            );
+
+            let first = "0b5f3c1e-8d2a-4c47-9e61-2f7a9d4b8c10";
+            let second = "7d4e2a90-1c3b-4f58-a6d7-e9b0c1f2a3d4";
+            assert_eq!(
+                store.record_native_session_id(&session_id, first).await?,
+                ah_local_db::NativeSessionIdRecording::Recorded,
+                "{backend}: the first id is recorded"
+            );
+            let recorded = store.get(&session_id).await?.context("the obligation")?;
+            assert_eq!(
+                recorded.native_identities.native_session_id.as_deref(),
+                Some(first)
+            );
+            assert!(
+                recorded.revision > admitted.revision,
+                "{backend}: recording advances revision"
+            );
+
+            assert_eq!(
+                store.record_native_session_id(&session_id, first).await?,
+                ah_local_db::NativeSessionIdRecording::AlreadyRecorded,
+                "{backend}: the same id again is idempotent"
+            );
+            let again = store.get(&session_id).await?.context("the obligation")?;
+            assert_eq!(
+                again.revision, recorded.revision,
+                "{backend}: nothing changed"
+            );
+
+            let refused = store.record_native_session_id(&session_id, second).await;
+            assert!(
+                matches!(refused, Err(ah_local_db::Error::Conflict(_))),
+                "{backend}: a different id must be refused as a conflict: {refused:?}"
+            );
+            let kept = store.get(&session_id).await?.context("the obligation")?;
+            assert_eq!(
+                kept.native_identities.native_session_id.as_deref(),
+                Some(first),
+                "{backend}: the recorded id stays"
+            );
+            assert_eq!(
+                kept.revision, recorded.revision,
+                "{backend}: a refusal writes nothing"
+            );
+
+            // An id admitted with the obligation is recorded the same way.
+            let admitted_id = unique(&format!("native-id-admitted-{backend}"));
+            let named = store
+                .admit_start(&admission(
+                    &admitted_id,
+                    nonterminal_state(
+                        &admitted_id,
+                        1,
+                        DesiredProgress::Progressing,
+                        ObservedExecution::Absent,
+                    ),
+                ))
+                .await?;
+            let named_id = named.native_identities.native_session_id.clone().context("named")?;
+            assert_eq!(
+                store.record_native_session_id(&admitted_id, &named_id).await?,
+                ah_local_db::NativeSessionIdRecording::AlreadyRecorded
+            );
+            assert!(matches!(
+                store.record_native_session_id(&admitted_id, second).await,
+                Err(ah_local_db::Error::Conflict(_))
+            ));
+
+            assert!(store.record_native_session_id(&session_id, "").await.is_err());
+            assert!(
+                store.record_native_session_id(&unique("no-obligation"), first).await.is_err(),
+                "{backend}: a session with no obligation records nothing"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    result.with_context(|| log.hint())
+}
+
 #[tokio::test]
 async fn test_session_supervision_obligation_store_round_trip() -> Result<()> {
     let log = TestLog::new("test_session_supervision_obligation_store_round_trip");

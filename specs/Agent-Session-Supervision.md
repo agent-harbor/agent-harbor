@@ -347,7 +347,8 @@ different boot or executor to recover it without relying on lost memory:
 - agent software, integration kind, exact version or version constraint, and
   selected recovery-capability revision;
 - native session, ACP session, remote thread, conversation, or job identity;
-- redacted launch capsule: executable/runtime identity, working directory,
+- the reference to its current redacted launch capsule ("Launch capsules"
+  below): executable/runtime identity, working directory,
   arguments and policy settings, environment allowlist, sandbox and approval
   policy, model selection, workspace provider, and activation payload identity;
 - process or remote-execution identity, process-tree containment identity,
@@ -362,6 +363,42 @@ different boot or executor to recover it without relying on lost memory:
 
 Secrets are stored only as references to the existing secret system. Logs,
 events, API projections, and recovery messages never expose secret values.
+
+**Launch capsules.** _Manager decision 2026-12-10, pending the operator's
+review._ A launch capsule is a record of its own, one per profile generation
+and execution epoch of the obligation, immutable once written; the
+obligation names its current capsule, and "the launch capsule" elsewhere in
+this specification means that one. A target launch writes the capsule of its
+generation and epoch before it spawns (SS-1); no capsule is rewritten. The
+one replacement is the first launch's: its provisional capsule is replaced
+by the final one exactly once (§3.1 rule 7).
+
+**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, pending the
+operator's review._ What a target launch consumes: a recovery relaunch (crash,
+OOM, host reboot, maintenance, dormant resume) and the target launch of an
+admitted profile or version transition (§7.5). It is read from the ledger,
+never from the launching process's configuration:
+
+- For an automatic relaunch it is the obligation's current capsule: agent
+  software, integration, exact version, the recorded agent executable (its
+  `sha256:` digest and canonical path, recorded at admission, SS-7), model
+  selection, provider account and credential references, policy digests,
+  AHR import mode and context policy, workspace provider, bound workspace
+  and working directory.
+- For a transition it is the admitted, open operation's target profile
+  (§7.3) at the next profile generation; its executable is the one the
+  target's own probe selects within the target's version constraint.
+- Not pinned: the Agent Harbor runner of an automatic relaunch, which
+  [Live-Upgrades.md](Live-Upgrades.md) OD-10 decides (the current runner,
+  the recorded one when the current capability revision does not admit the
+  recorded agent version); the capability revision, which SS-8 re-resolves;
+  argv and environment names, rendered from the selected registry entry.
+
+Before it spawns, a target launch compares the capsule projection of its
+prepared launch with the spec (`ContinuationLaunchSpec::check`) and starts
+nothing when any pinned field differs. Only an admitted profile transition,
+or a `version_transition` for a newer executable of the same agent (§7.5),
+changes the agent's identity; ambient drift is refused, not followed.
 
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
@@ -407,19 +444,49 @@ so no adapter invents its own:
    vault as an entry associated with the session, and the capsule records the
    variable name and a `vault://` reference to the entry, never the value,
    because §3 allows a secret to be stored only as a reference. Recovery of
-   the session reads the entry through the reference. The entry is deleted
-   automatically when the session is cleaned up, so no key outlives its
-   session. A launch with a one-off key is refused, before anything starts,
-   when the vault is locked; the error asks the owner to unlock it. Retaining
-   a one-off key for recovery needs its own permit, separate from the checks
-   that govern the launch, which an organisation can switch off. When the
-   permit is off, the launch proceeds without retention and prints a warning
-   that the session cannot recover unattended; its recovery then reports the
-   missing-credential cause below. When the
+   the session reads the entry through the reference. _Operator decisions
+   2026-12-10 (this wording pending the operator's review):_
+   - **Deletion.** The entry is deleted when the session's obligation becomes
+     terminal (SS-2) or the session is removed, so no key outlives its
+     session. A REST status of `Failed` or `Cancelled` does not delete it: a
+     session that looks failed may still hold an open obligation (SS-3), and
+     its recovery needs the key.
+   - **A key from the environment.** A provider key the user has already
+     exported in the launching environment, one of the variables listed in
+     [Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)
+     item 2 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and the others named
+     there), is carried to the daemon by a supervised launch and held in the
+     vault under this rule like an explicit key. This settles, for provider
+     keys, the §3.2 amendment of 2026-12-03 ("a setting the launch resolves
+     from its environment ... is not dropped silently"). Whether that list's
+     subscription tokens (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`)
+     and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) count as provider keys
+     here is open (milestone M4, Outstanding Tasks).
+   - **The permit.** Retaining a one-off key for recovery needs its own
+     permit, separate from the checks that govern the launch: the
+     configuration key `supervision.retain-one-off-keys`
+     ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)),
+     on by default, which an administrator can pin off. When the permit is
+     off, the launch proceeds without retention and warns that the session
+     cannot recover unattended; its recovery then reports the
+     missing-credential cause below.
+   - **No vault.** On a device with no vault the launch proceeds without
+     retention, as with the permit off, and warns that the session cannot
+     recover unattended: on stderr for the CLI, in the task-creation response
+     for REST ([REST-Service/API.md § Create Task / Session: a one-off provider key](REST-Service/API.md#create-task--session-a-one-off-provider-key)).
+
+   A launch with a one-off key is refused, before anything starts, when the
+   vault is locked; the error asks the owner to unlock it. _Manager decision
+   2026-12-10, pending the operator's review:_ the daemon checks the vault
+   before the task row is written, so a refused creation leaves no task,
+   session, obligation, workspace or process; over REST the refusal is
+   `423 Locked` with the error code `vault-locked` and the unlock message in
+   its body. When the
    entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The
    obligation stays open, and the owner can supply the key again.
+
 4. **Order.** The adapter commits the obligation and capsule (for a launch that
    allocates its own workspace, the obligation first and the final capsule once
    the workspace exists: rule 7) and pins the runtime payload; commits the
@@ -480,7 +547,9 @@ so no adapter invents its own:
      probing the agent binary in the environment the launcher is handed, which
      does not exist before the workspace does, so the provisional capsule
      records that nothing was probed and recovery never relaunches from it. An
-     exact replay returns the stored obligation.
+     exact replay returns the stored obligation. This is the only replacement
+     of a capsule; a later generation or epoch writes a capsule of its own
+     (§3 "Launch capsules").
    - An obligation that names a branch protects it for as long as the
      obligation is open, against two reapers. The death of the process that
      created or owned the workspace, a launcher or the daemon that ran the
@@ -510,6 +579,49 @@ so no adapter invents its own:
    development/source runtime. A process with an installed marker and an
    incomplete installation (a loaded runtime root and no activation store, or an
    activation store with no usable runtime) launches nothing.
+
+**Account.** _Manager decision 2026-12-10, pending the operator's review._
+The daemon resolves the session's account at admission, whether the launch
+named it (`--account`, or `settings.account` over REST) or the selection
+chose it, and pins it as an `AccountCredentialReference` bound to the
+account's creation (`ah-credentials`). It passes the pinned reference to the
+runner; nothing after admission resolves the account again. An account
+replaced or recreated since, and a locked or malformed account registry,
+refuse the launch before any allocation. A supervised direct launch can name
+an account once the request carries `--account`, which §3.2 "The CLI" still
+refuses (milestone M4, deliverable 2).
+
+### SS-17: A native launch fixes and records its native session id before the spawn
+
+_Operator decision 2026-12-09 (milestone M5a, Q2); this text approved by the
+operator on 2026-12-09._ When a supervised session runs a native CLI whose
+selected capability entry declares a launch option that fixes the native
+session id (`DiscoveryMethod::FixedAtLaunch`, section 6), the daemon chooses
+that id itself and records it before anything starts. Rationale: §3 requires
+the obligation to hold the native session identity, and SS-4 requires
+recovery to reuse a proven one; an id that only the lost process knew cannot
+be resumed, and one AH chose and recorded first can. Satisfaction is observed
+in the obligation of a supervised native launch, which names the native
+session id before its launch fence is consumed, and in the argv the agent
+was started with, which passes that same id.
+
+- **Chosen by the daemon.** The daemon generates a fresh random UUID for the
+  launch, in the format the entry's identity accepts.
+- **Recorded before the spawn.** The id is committed as the obligation's
+  native session id (`native_session_id`) before the one-shot launch fence is
+  consumed (§3.1 rule 4, SS-1), so a crash at any later point leaves the id
+  with the recoverable intent.
+- **Passed with the entry's option.** The launch passes the recorded id with
+  the option the entry declares (`claude --session-id <uuid>` for Claude
+  Code). The capsule's arguments are the arguments actually passed, so they
+  name the same id.
+- **Write-once.** A recorded native session id is never replaced. Recording
+  the same value again changes nothing; recording a different value is
+  refused, and the recorded value stays.
+- **No fixed-id option, no recorded-id resume.** An entry that declares no
+  such option is not recoverable by resuming a recorded native id. Learning
+  the id after the launch (from a hook, the native store or an output
+  stream) is not specified here.
 
 ### 3.2 The daemon launches supervised sessions
 
@@ -652,7 +764,9 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   treated as `ambiguous`: only the codes listed above as starting nothing
   may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
   resolves from its environment and configuration as well as from a flag is
-  not dropped silently either, since the daemon's task sees neither. A grant
+  not dropped silently either, since the daemon's task sees neither. A
+  provider key exported in the environment is carried and held in the vault
+  (§3.1 rule 3, operator decision 2026-12-10). A grant
   to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
   before anything starts, as `--auto-answer` does (the review found it was
   dropped, so the session ran without the question automation the launch
@@ -804,9 +918,23 @@ The details below were settled in implementing these requirements (M4 P3,
   larger than the cap is still kept, alone, so the cap never costs the latest
   report. A runner that starts finds its session's spool and replays its
   latest report first. A spool whose last report was delivered is gone when
-  the runner exits; one whose last report never reached a daemon stays, for
-  the session's next runner. _Amendments (M4 P3 review, 2026-11-25): the
+  the runner exits; one whose last report never reached a daemon stays, as
+  evidence only (next paragraph). _Amendments (M4 P3 review, 2026-11-25): the
   encoded name, the single-report case and the undelivered spool._
+  **What the spool is for.** _Operator decision 2026-12-09; this text is
+  pending the operator's review of this edit._ The spool covers only the
+  daemon's absences while the runner is alive: a runner that is still running
+  when a daemon comes back delivers its kept report through Replay. It is not
+  the path by which the end record of a runner that has exited reaches the
+  daemon: a later runner runs under a later epoch and stores nothing of an
+  earlier one. The end record of a gone runner is the `ExecutionEndRecord` the
+  runner writes in its manifest (§3.4), which recovery (milestone M5) reads
+  from there. An undelivered spool that outlives its runner is evidence only,
+  removed by the spool cleanup below. Rationale: the manifest already holds
+  that record, and a second store of it would have to agree with the first.
+  Observation: an agent that ends while no daemon runs leaves its end record
+  in the manifest, and a daemon that returns while the runner is still alive
+  stores the runner's kept report.
 - **Spool cleanup.** _Manager decision 2026-11-26, not yet seen by the
   operator._ Rehydration removes the spool of a session whose obligation is
   terminal when the file holds no report or its latest report was delivered
@@ -897,6 +1025,29 @@ sequence:
 12. **Verify and adopt.** Confirm the recovered actor represents the expected
     session identity and current epoch, persist the new execution identity, and
     only then report the session as live.
+
+**When the supervisor runs.** _Operator decision 2026-12-09 (milestone M5a,
+Q6); this text approved by the operator on 2026-12-09._ Besides its pass at
+startup, the daemon runs a supervisor pass whenever it stores an `ended`
+runner report (§3.3), and a periodic pass every `supervision.reconcile-interval`
+([Configuration.md § `[supervision]` Section](Configuration.md#supervision-section);
+default 30 s, from 5 s to 10 min). The triggers of §10 that start an
+immediate eligible reconciliation are additional to these.
+
+**No snapshot restore after a confirmed local loss.** _Operator decision
+2026-12-09 (milestone M5a, Q4); this text approved by the operator on
+2026-12-09._ Step 8's restore of the last fenced branch snapshot is not
+required when step 6 confirmed the old execution gone through the
+session-cgroup tier (§3.4 rule 3) and the session's workspace is a local
+working copy on the host where that confirmation was made. Recovery then
+resumes on the workspace as it is, with the durable session history.
+Rationale: after that confirmation no process of the old execution exists to
+write to the workspace, so there is no stale write after the fence to
+discard. Any other confirmation tier, and any workspace that is not such a
+local working copy (on another host or inside a VM, for example), still
+restores as step 8 states. Satisfaction is
+observed in a recovery after a session-cgroup confirmation, whose relaunch
+runs on the unchanged workspace with no snapshot selected or restored.
 
 A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
@@ -1042,6 +1193,34 @@ No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
 
+### SS-18: A relaunched execution is verified as the expected session before it is live
+
+_Operator decision 2026-12-09 (milestone M5a, Q3); this text approved by the
+operator on 2026-12-09._ Step 12's "the recovered actor represents the
+expected session identity and current epoch" is established, for a native
+CLI execution that resumed a recorded native session id (SS-17), by all of
+the following:
+
+- the runner's verified process identity (§3.1 rule 5) is reported at the new
+  execution epoch the recovery claim advanced to;
+- the argv rendered for the relaunch, from the entry recovery selected (SS-8),
+  names the recorded native session id in the entry's resume operation; and
+- where the capability entry declares a hook that reports the agent's own
+  session id, that report, received from the relaunched execution, names the
+  recorded id. Whether an entry declares such a hook is recorded per entry in
+  the capability registry (section 6). Where it declares none, the first two
+  suffice.
+
+Until all that apply hold, the execution identity is not persisted as the
+obligation's and the session is not reported live; a check that fails is a
+failed recovery attempt (SS-19). Rationale: a process at the right epoch
+running the right argv may still have started a fresh native session (for
+example when the native store of the id was missing), and only the agent's
+own report can show that; an entry without such a report gives no stronger
+evidence than its argv. Satisfaction is observed in a relaunch whose hook
+report names another id, which is refused and never reported live, and in
+one whose checks all hold, which is.
+
 ## 5. Recovery classification and continuation input
 
 The supervisor selects one action from durable and substrate evidence.
@@ -1068,6 +1247,14 @@ reboot, maintenance) resumes with the binaries
 selects: the recorded agent executable under `new-sessions`, the current one
 under `eager`. A planned daemon upgrade with a surviving execution changes no
 binary in the runner.
+
+**The OOM row's resource policy is the backoff.** _Operator decision
+2026-12-09 (milestone M5a, Q9); this text approved by the operator on
+2026-12-09._ "Apply resource/backoff policy" in the OOM row means the
+recovery backoff of SS-19 and nothing else: the relaunch keeps the launch
+capsule as recorded, its resource settings included. Giving a relaunch other
+resources (a memory limit, for example) changes the capsule, and needs a
+requirement of its own before any recovery does it.
 
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
@@ -1246,6 +1433,14 @@ safe-checkpoint definition are specified once, for upgrades and recoveries
 alike, in
 [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
 (LU-AREQ8, LU-AREQ9).
+
+**Known gap: no restart capture yet.** _Operator decision 2026-12-09
+(milestone M5a, Q8); this text approved by the operator on 2026-12-09._ No
+producer of the capture exists until Live-Upgrades' capture (LU-AREQ8) is
+implemented. Until then recovery passes no restart capture to the recovery
+decision (`decide_recovery`), so no capture forces an instruction or adds a
+summary to one. The requirement above is unchanged: it is unmet until the
+capture exists, and every recovery then passes it.
 
 ### SS-10: A recovery instruction is a typed, versioned, system-attributed record
 
@@ -1511,6 +1706,8 @@ Resume support is a property of the exact agent integration and version, not a
 timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
 
 - durable identity kind and discovery method;
+- whether a hook of the agent reports its own session id, which recovery
+  verification checks (SS-18);
 - native-state export/import or provider-query method;
 - resume, attach, and request-status operations;
 - `WakeBehavior`: `AttachOnly`, `NativeAutoContinue`,
@@ -1671,22 +1868,22 @@ catalog is the baseline established by current vendor interfaces; every entry
 still requires a real version probe and integration proof before being marked
 supported.
 
-| Family                                  | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                               |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Claude Code                             | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                      |
-| Codex                                   | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                                 |
-| Goose                                   | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                                   |
-| OpenCode                                | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                                |
-| Gemini CLI                              | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                          |
-| Qwen Code                               | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                                 |
-| Grok Build                              | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                                  |
-| AntiGravity CLI                         | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.                 |
-| GitHub Copilot CLI                      | Local session identifier and native continuation.                                                             | Resume the recorded id natively only (SS-9); prove prompt delivery through the actual supported interface. |
-| Cursor Agent CLI                        | Chat identifier and native resume.                                                                            | Resume the recorded chat id natively only (SS-9); prove interrupted continuation.                          |
-| Amp                                     | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication.       |
-| ACP adapter                             | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                             |
-| Cursor and AntiGravity GUI              | Provider conversation identity, sometimes importable into a CLI.                                              | Attach only to the recorded conversation (SS-9); an import or clone into a CLI is a fork, labelled as one. |
-| Cloud Codex, Copilot, Cursor, and Jules | Remote job/session identifier and provider state.                                                             | Attach only (SS-9): reconnect while active; never retry or create a job in place of the recorded one.      |
+| Family                          | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                               |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Claude Code                     | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                      |
+| Codex                           | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                                 |
+| Goose                           | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                                   |
+| OpenCode                        | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                                |
+| Gemini CLI                      | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                          |
+| Qwen Code                       | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                                 |
+| Grok Build                      | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                                  |
+| AntiGravity CLI                 | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.                 |
+| GitHub Copilot CLI              | Local session identifier and native continuation.                                                             | Resume the recorded id natively only (SS-9); prove prompt delivery through the actual supported interface. |
+| Cursor Agent CLI                | Chat identifier and native resume.                                                                            | Resume the recorded chat id natively only (SS-9); prove interrupted continuation.                          |
+| Amp                             | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication.       |
+| ACP adapter                     | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                             |
+| Cursor and AntiGravity GUI      | Provider conversation identity, sometimes importable into a CLI.                                              | Attach only to the recorded conversation (SS-9); an import or clone into a CLI is a fork, labelled as one. |
+| Cloud Codex, Copilot and Cursor | Remote job/session identifier and provider state.                                                             | Attach only (SS-9): reconnect while active; never retry or create a job in place of the recorded one.      |
 
 Unknown software, unrecognized aliases, and capability-probe failures fail
 closed for supervised launch. Canonicalization must ensure `Opencode` versus
@@ -2613,6 +2810,42 @@ AH exposes, without secrets:
 - current attempt, next retry, blocking reason, and message disposition; and
 - an append-only timeline of claim, fence, stop, restore, attach/launch,
   instruction, adoption, completion, and terminal actions.
+
+### SS-19: Automatic recovery attempts are limited per session and backed off
+
+_Operator decision 2026-12-09 (milestone M5a, Q5); this text approved by the
+operator on 2026-12-09._ The bounded exponential backoff with jitter above
+has these numbers, each a `host` configuration key of
+[Configuration.md § `[supervision]` Section](Configuration.md#supervision-section):
+
+- **Attempt limit.** A session makes at most
+  `supervision.recovery-max-attempts` automatic recovery attempts in a row
+  (default 3).
+- **Delay.** After the n-th failed attempt in a row, the next attempt is
+  scheduled no earlier than a delay drawn uniformly from zero to
+  min(`supervision.recovery-backoff-max`,
+  `supervision.recovery-backoff-initial` × 2^(n−1)): doubling from the
+  initial delay (default 5 s), capped at the maximum (default 5 min), with
+  full jitter
+  ([Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)).
+  The scheduled time is the decision's `backoff_not_before_ms`.
+- **Failed attempt.** An attempt fails when its launch fails, when its
+  relaunched execution is not verified as the expected session (SS-18), or
+  when that execution is lost again before the count resets.
+- **Reset.** The count returns to zero once a recovered execution has stayed
+  live for `supervision.recovery-backoff-max`. It counts attempts for the
+  backoff only: the recovery generation (SS-12) never resets.
+- **Exhaustion.** When an attempt fails and no attempt remains, the
+  supervisor records `recovery_blocked` with the cause of the failure and
+  `automatic_attempts_exhausted` set, and schedules no further automatic
+  attempt. The obligation stays open and non-terminal (SS-3).
+
+Rationale: a session whose recovery keeps failing, for example one that
+exhausts its memory again on every resume, must not relaunch in a tight
+loop, and it must not close either: SS-3 makes an exhausted budget a visible
+block, not an end. Satisfaction is observed in the scheduled times of
+successive failed attempts, which stay within the bounds above, and in the
+block recorded after the last attempt with the obligation still open.
 
 ### 10.1 Canonical product events
 

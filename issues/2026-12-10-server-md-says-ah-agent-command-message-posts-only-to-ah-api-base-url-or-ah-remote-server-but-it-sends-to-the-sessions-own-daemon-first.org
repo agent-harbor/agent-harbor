@@ -1,0 +1,65 @@
+#+TITLE: server.md says =ah agent command message= posts only to =AH_API_BASE_URL= or =AH_REMOTE_SERVER= and fails without them; it sends to the session's own daemon first (ANC-AREQ7)
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/command.rs= (=MessageArgs::run=, =message_route=)
+  :spec: =specs/CLI/server.md= § ah agent command message, "Server and credential", lines 1717-1724 @0abed1535a; =specs/Agent-Notification-Channel.md= ANC-AREQ7 (heading line 175), lines 262-273 @70a2eb2cae
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =MessageArgs::run= (crates/ah-cli/src/agent/command.rs:913@0abed1535a) uses
+  the parent endpoint when there is one. Otherwise it calls =message_route=
+  (line 840), which prefers =MessageRoute::OwnSession=: the session's own daemon
+  listener and =AH_SESSION_TOKEN= from =session_credentials_from_env()=, sent as
+  =AuthMethod::SessionToken=. Only without those does it use =message_target=
+  (=AH_API_BASE_URL=, else =AH_REMOTE_SERVER=). On that path the body opens with the
+  =agent_message_claim_tag=. With neither server variable set, a session that
+  holds its listener and token still sends the message.
+
+* Expected
+
+  specs/CLI/server.md:1717-1724@0abed1535a: "unless the launch carries a parent
+  endpoint for a message to its parent, the request is a =POST
+  /api/v1/sessions/<AH_SESSION_ID>/messages= … to =AH_API_BASE_URL=, else to
+  =AH_REMOTE_SERVER=, with the credential the other REST commands present …; with
+  neither server set the command fails."
+
+  specs/Agent-Notification-Channel.md:262-273@70a2eb2cae (under ANC-AREQ7,
+  =[status:approved]=) says the opposite: a server authenticates a sending session by
+  =AH_SESSION_TOKEN= "presented on … the messages route of the daemon that
+  launched it", and "=ah session prompt= and =ah agent command message= present
+  it when they run inside a session and send to that daemon." The code follows
+  ANC-AREQ7. server.md was not updated, and it also leaves out the claim tag added to
+  messages sent to a named server.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from code reading: =message_route= returns =OwnSession= first, and its
+  doc comment says "The session's own daemon comes first: there the sender is
+  authenticated." Test =a_message_goes_as_the_session_at_home_and_as_a_claim_elsewhere=
+  (command.rs:1140) asserts that order.
+
+* Related
+
+  milestones/2026-09-26-Agent-Notification-Channel.milestones.org (line ~4037,
+  "=ah session prompt= and =ah agent command message= present the …").
+  milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org step 4a, the
+  source of the server.md paragraph.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Inside a launched session with no =AH_API_BASE_URL=/=AH_REMOTE_SERVER=, run
+  =ah agent command message id:<peer> --message hi=. server.md says it fails, but it
+  posts to the own daemon with =AhSessionToken=.

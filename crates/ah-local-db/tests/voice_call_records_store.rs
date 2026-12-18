@@ -93,6 +93,11 @@ fn ringing(org: &str, record: &str, rang_at_ms: i64) -> StoredCallRecord {
         origin_json: Some(r#"{"conversation":"conv_1"}"#.into()),
         decisions_json: "[]".into(),
         verdicts_json: "[]".into(),
+        details_json:
+            r#"{"situation":"A session is about to force-push dev.","reason":"irreversible_soon"}"#
+                .into(),
+        urgent_mark: None,
+        transcript_json: "[]".into(),
         rang_at_ms,
         answered_at_ms: None,
         ended_at_ms: None,
@@ -121,6 +126,9 @@ async fn exercise(log: &mut TestLog, db: &Database) {
     record.end_reason = Some("user_requested".into());
     record.decisions_json = r#"[{"option":"stop"}]"#.into();
     record.verdicts_json = r#"[{"n":1,"state":"confirmed","text":"Hold the branch."}]"#.into();
+    record.transcript_json =
+        r#"[{"role":"assistant","turn":0,"text":"This is Harbor."},{"role":"user","turn":1,"text":"Stop it."}]"#
+            .into();
     record.updated_at_ms = 95_000;
     store.upsert(&record).await.expect("rewritten");
     assert_eq!(
@@ -162,6 +170,41 @@ async fn exercise(log: &mut TestLog, db: &Database) {
     );
     assert_eq!(store.get(&other, "ring-1").await.expect("get"), None);
     log.record("the history lists one organization's records since a time, newest first");
+
+    // An urgent call's mark: set by itself, kept through whole-record writes,
+    // and only on an urgent call of this organization.
+    assert!(store.set_urgent_mark(&org, "ring-1", "no").await.expect("mark"));
+    let mut newer = store.get(&org, "ring-1").await.expect("get").expect("ring-1");
+    assert_eq!(newer.urgent_mark.as_deref(), Some("no"));
+    newer.urgent_mark = None;
+    newer.updated_at_ms = 99_000;
+    store.upsert(&newer).await.expect("a whole write after the mark");
+    assert_eq!(
+        store.get(&org, "ring-1").await.expect("get").and_then(|r| r.urgent_mark),
+        Some("no".to_string()),
+        "a whole-record write never erases the mark"
+    );
+    let mut request = ringing(&org, "request-1", 7_000);
+    request.kind = "call_request".into();
+    store.upsert(&request).await.expect("a call request");
+    assert!(
+        !store.set_urgent_mark(&org, "request-1", "yes").await.expect("mark"),
+        "not urgent"
+    );
+    assert!(
+        !store.set_urgent_mark(&other, "ring-1", "yes").await.expect("mark"),
+        "another org's"
+    );
+    assert!(
+        !store.set_urgent_mark(&org, "ring-404", "yes").await.expect("mark"),
+        "no such record"
+    );
+    assert_eq!(
+        store.get(&org, "ring-1").await.expect("get").map(|r| r.details_json),
+        Some(newer.details_json.clone()),
+        "the ring's details read back"
+    );
+    log.record("an urgent call's mark is kept apart from the record's whole writes");
 }
 
 #[tokio::test]

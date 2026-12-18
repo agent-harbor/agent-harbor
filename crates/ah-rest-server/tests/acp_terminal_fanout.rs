@@ -80,6 +80,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         ahr_event_writers: None,
         tray_metrics: None,
         fleet_balance: None,
+        fleet_remedy_events: Default::default(),
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
@@ -110,6 +111,9 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+        voice_endpoints: std::sync::Arc::new(
+            ah_rest_server::voice_endpoints::VoiceEndpoints::default(),
+        ),
         voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
             &ah_rest_server::config::VoiceCallServerConfig::default(),
         ),

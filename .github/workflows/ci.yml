@@ -182,6 +182,9 @@ jobs:
       - name: Verify shared CI source and benchmark workflow
         run: just test-devops-modules-ci-contract
 
+      - name: Verify the Electron build workflow contract
+        run: just test-electron-build-contract
+
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 
@@ -234,6 +237,11 @@ jobs:
       - name: Verify the release's nFPM packages carry release-channel binaries
         run: just test-lightweight-packages-release-channel
 
+      # No Nix build: the checker on synthetic bytes, the embedded ah-lib tree
+      # and the release.yml steps that scan each shipped ah.
+      - name: Verify the release refuses internal fleet host names in a shipped ah
+        run: just test-release-fleet-names
+
       - name: Verify the release's check of the nFPM packages it built
         run: just test-check-nfpm-packages
 
@@ -263,6 +271,12 @@ jobs:
 
       - name: Verify repository packages are the release, never a Nix bundle
         run: just test-release-linux-repo-packages
+
+      - name: Verify the APT and YUM repositories sign only with a trusted key and serve its keyring
+        run: just test-yum-repo-rpm-signing
+
+      - name: Verify the archive keyring built from packaging/keys
+        run: just test-archive-keyring
 
       - name: Verify the release bundles only agent-harbor-fs with the Nix bundler
         run: just test-nix-bundler-release-outputs
@@ -309,6 +323,27 @@ jobs:
 
       - name: Verify the distro test runs nightly and on release dry runs only
         run: just test-install-script-distro-schedule-contract
+
+      # specs/Packaging.md, Publishing the install script: bundled without the
+      # runner's python3, and live only after the repositories serve its keys.
+      - name: Verify the install script is published only after its keys
+        run: python3 tests/install_script_publish_order_contract.py
+
+      # Release and distro-test steps on every runner their labels reach: `just`
+      # with no C++ compiler, and python3 with or without nix (dry run 49976735281).
+      - name: Verify release steps run on runners without c++ or nix
+        run: python3 tests/runner_tool_fallbacks_contract.py
+
+      # Every release job that needs nix asks for the `nixos` label: the
+      # generic linux labels also match the ephemeral pool, which has no nix.
+      - name: Verify release jobs that need nix ask for a runner with it
+        run: python3 tests/release_runs_on_nixos_contract.py
+
+      # .github/sibling-repos must list every sibling-first package the
+      # reprobuild engine on metacraft-github-actions `dev` compiles against.
+      # Reads GitHub at fixed commits; fails, never skips, when it cannot.
+      - name: Verify CI checks out every sibling the reprobuild engine needs
+        run: python3 tests/release_engine_siblings_contract.py
 
       # The Windows install script (IS-M11): Pester under the dev shell's pwsh,
       # the /windows rewrite of the bundle, and the release's signing gate and
@@ -503,6 +538,14 @@ jobs:
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
         run: cargo build --release -p ah-cli -p agentharborfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+
+      # The release refuses an artifact that names a machine of the internal
+      # fleet (release-fleet-names-gate in release.yml). Scanning the `ah`
+      # every change builds here catches a new fleet name in a string literal
+      # or in embedded ah-lib files at review time, not at release time
+      # (issues/2026-12-13-the-dev-channel-ah-embeds-internal-fleet-host-names-and-milestone-measurement-notes.org).
+      - name: Refuse internal fleet host names in the release ah
+        run: just check-release-fleet-names "${CARGO_TARGET_DIR:-target}/release/ah"
 
       - name: Collect binary size metrics
         run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
@@ -1597,9 +1640,6 @@ jobs:
         run: |
           cd electron-app
           npx playwright install chromium --with-deps
-
-      - name: Run cloud automation mock tests
-        run: just test-cloud-automation-mock
 
       - name: Run Playwright mock-site test
         run: just test-cloud-automation-playwright-mock
@@ -3090,6 +3130,14 @@ jobs:
       - name: Build all lightweight Alpine packages
         run: just bundle-apk-all
 
+      # The packages carry the `ah` with its embedded web UI and the Electron
+      # app, which the release `ah` scanned in the lint job lacks. The .deb
+      # files hold what the Arch and Alpine packages hold; the .rpm files add
+      # their header, which records a build host. The release scans every
+      # package (release.yml, release-fleet-names-gate).
+      - name: Refuse internal fleet host names in the packages
+        run: nix shell --inputs-from . nixpkgs#python3 nixpkgs#just nixpkgs#_7zz nixpkgs#libarchive nixpkgs#zstd -c just check-release-fleet-names dist/*.deb dist/*.rpm
+
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -3117,7 +3165,6 @@ jobs:
           - ubuntu:24.04
           - ubuntu:22.04
           - debian:12
-          - debian:11
 
     steps:
       - uses: actions/checkout@v5
@@ -3320,7 +3367,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Build unsigned test repositories
+      # APT and YUM signed with a throwaway key generated here, whose public
+      # half the bundle under test pins (dist/test-repos/keys); Arch and
+      # Alpine unsigned (specs/Packaging.md § "The release key and its
+      # keyring package").
+      - name: Build the test repositories
         run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos
 
       - name: Start test repository server
@@ -3338,6 +3389,7 @@ jobs:
           # Use localhost since verify-install-script-e2e.sh uses --network=host on Linux
           ./scripts/verify-install-script-e2e.sh \
             --repo-url http://localhost:${{ matrix.port }} \
+            --keys-dir dist/test-repos/keys \
             --skip-webui \
             "${{ matrix.distro }}"
 

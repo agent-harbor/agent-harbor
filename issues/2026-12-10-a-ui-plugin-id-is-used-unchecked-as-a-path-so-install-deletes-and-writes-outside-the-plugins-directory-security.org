@@ -1,0 +1,90 @@
+#+TITLE: A UI plugin's id is used unchecked as a path, so install, update and uninstall delete and write outside the plugins directory
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ c6725f1631
+  :area: crates/ah-rest-server/src/extension_install.rs, crates/ah-extensions/src/payload.rs, crates/ah-plugin-protocol/src/marketplace.rs
+  :kind: divergence
+  :severity: medium
+  :class: security
+  :source: tm-ah-supply, threat-model audit, 2026-12-10
+  :spec: specs/Plugin-Framework.md § Extensions install, docs/Security-Review-Threat-Model.md § Local Credential Storage (canonical identifiers)
+  :END:
+
+* Observed
+
+  - The id of each =[[ui_plugins]]= entry comes from the publisher's
+    =ah-plugin.json=. It is checked only to be non-empty and unique
+    (=crates/ah-extensions/src/payload.rs:594-614=). =plan_install= does
+    not validate its shape (=crates/ah-plugin-protocol/src/marketplace.rs:222-227=),
+    and =part_id= validates the plugin's =dir=, not its id
+    (=crates/ah-extensions/src/part_requests.rs:210-211=). The signature
+    covers the bytes, so any id survives verification.
+  - =stage_ui_plugins= builds =plugins_dir.join(plugin_id)=, runs
+    =remove_dir_all= on it if it exists, then =copy_tree=s the plugin's
+    files into it (=crates/ah-rest-server/src/extension_install.rs:833-842=).
+    The same join drives =remove_dir_all= for an id an update dropped
+    (=:613=) and on uninstall (=:892=).
+  - =Path::join= does not confine its argument to the base, so an id that
+    is not a single normal path component makes the server recursively
+    delete a directory outside the plugins directory and write the
+    publisher's files there, as the server user. This happens at install
+    time, before any grant decision, even when the plugin is grant-blocked
+    or never enabled.
+  - =taken_plugin_ids= compares raw strings, so two spellings of the same
+    path do not collide, and it runs only on install, not on update.
+
+  Actor: a malicious publisher, a hostile update to a trusted Extension,
+  or anyone who controls the registry content an owner installs from. It
+  is triggered by an org owner's or operator's install, update or
+  uninstall. Latent: a plugins directory exists only when
+  =experimental.plugins= and =AH_PLUGIN_HOST_PLUGINS_DIR= are both set
+  (=crates/ah-rest-server/src/handlers/extension_install.rs:186-190=;
+  =extension_install.rs:136-138=).
+
+* Expected
+
+  - specs/Plugin-Framework.md:307-310: each =[[ui_plugins]]= directory is
+    staged "into the Plugin Host under its =ah-plugin.json= id", that is,
+    inside the plugin host directory. Plugin-Framework.md:1237-1238 also
+    constrains plugin ids.
+  - docs/Security-Review-Threat-Model.md:107-109: identifiers "must be
+    canonical before path construction"; dot segments and separators must
+    not escape.
+  - specs/Extensions.md:1926-1927: names are "safe single components
+    before registry path construction". The plugin id is the same kind of
+    identifier and gets no such check.
+
+* Evidence
+
+  Found by reading code at c6725f1631; nothing was run.
+  - payload.rs:594-614; marketplace.rs:222-227; part_requests.rs:210-211.
+  - extension_install.rs:136-138, 575-626, 826-845, 892.
+  - handlers/extension_install.rs:186-190.
+  - Confirmed by an independent second reader at the same sha.
+
+* Suggested direction
+
+  Validate the id at manifest parse time in =payload.rs=, with the same
+  single-component rule used for Extension names.
+  Plugin-Framework's id grammar should be the authority. Check it again in
+  =stage_ui_plugins= and the remove paths, as a second guard. Canonicalize
+  before the collision check, and run that check on update too.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test (fails today, passes when fixed): build Extensions whose
+  =ah-plugin.json= ids are not single normal path components, and a temp
+  directory outside a temp =plugins_dir= holding a sentinel file. Run the
+  payload check, and the install activation with that =plugins_dir=.
+  Assert each manifest is refused and that nothing outside =plugins_dir=
+  is removed or written. Control: an id that is a single normal component
+  stages at =plugins_dir/<id>=.

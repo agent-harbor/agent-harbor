@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-11-27
+last_updated: 2026-12-11
 ---
 
 # Communication Channels
@@ -489,6 +489,51 @@ the author.
   exactly one mailbox, and a `DKIM-Signature` whose `d=` is aligned with that
   domain verifies. The authenticated identity is the `From:` domain — the value
   `email_link` allowlists check.
+- A message with a header field name that is not an RFC 5322 field name
+  (whitespace or a control character in it, as in `From :` or `To :`;
+  [RFC 5322 §3.6.8](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.8)) is
+  unauthenticated (`malformed_header_field`) and no signature is evaluated:
+  the verifier does not see such a field, while `mail-parser`, which the
+  handlers read the message with, takes it for the field it names (a `To:`
+  the signature did not cover, say). Because the syntax may be legitimate
+  (the obsolete syntax of RFC 5322 §4.5), a `p=reject` is lowered to
+  `quarantine` for it, as below.
+- _Proposed 2026-12-11 (security fix)_: a message whose header section holds
+  a line ending other than CRLF (a bare LF or a bare CR), or does not end
+  where the DKIM body hash starts, is unauthenticated
+  (`header_body_separator_mismatch`) and no signature is evaluated. `cfdkim`
+  hashes as the body everything after the first CRLFCRLF of the message,
+  while `mailparse` and `mail-parser` end the header section at the first
+  blank line, which they accept terminated by a bare LF: a signed message
+  rewritten as `<header section> LF <text> CRLF CRLF <body>` keeps its header
+  section, its signature and its hashed body, while every handler reads a
+  body that starts with `<text>` — a login link of anyone's choosing, say. So
+  the header section must use CRLF line endings throughout (RFC 5322 §2.1,
+  §2.2), and the offsets at which `mailparse` and `mail-parser` each start the
+  body must equal the one `cfdkim` hashes from (the parsers are asked, not
+  assumed to agree). Mail stored with bare-LF line endings is broken in
+  transit rather than forged, so a `p=reject` is lowered to `quarantine` for
+  it, as for a malformed field name.
+- _Proposed 2026-12-11 (security fix)_: a message whose header fields
+  `mail-parser` reads differently from `mailparse` — a different number of
+  fields, or a different name at any position, names compared
+  case-insensitively — is unauthenticated (`header_fields_disagree`) and no
+  signature is evaluated. Both parsers end a field at a line break not
+  followed by whitespace, but `mail-parser` reads each value with a parser for
+  its kind of field, and one that reads past the line break hides the next
+  field from the handlers alone: `mail-parser` 0.11's date parser takes a
+  letter in the time-zone position of a `Date:` or `Resent-Date:` (`+A`, or
+  the obsolete military zone `Z` ending the line) for the start of an
+  obsolete zone name and consumes the next two bytes unchecked, the line's
+  CRLF, so the field below is read as more of the date. Put between a `To:`
+  of someone's choosing and the signed `To:`, it leaves the signature
+  covering the original while the handlers read the added one. The parsers
+  are compared rather than that defect patched, so any value either misreads
+  that way is refused. The rule is checked after the field-name rule, so
+  every name compared is printable US-ASCII, which `mail-parser` keeps as
+  written or spells canonically. A message that dates itself with a
+  single-letter zone is refused with the forged ones; as for a malformed
+  field name, a `p=reject` is lowered to `quarantine` for it.
 - Alignment follows the domain's DMARC `adkim=`: relaxed when it publishes no
   policy, strict when the policy lookup failed transiently. Relaxed alignment
   is approximated without a public-suffix list, by the subset that cannot let
@@ -512,7 +557,10 @@ the author.
   signatures than are evaluated. Such a message is delivered with disposition
   `quarantine` instead. Every other unauthenticated message is delivered
   marked unauthenticated, with the policy's disposition (`quarantine` / none);
-  handlers that act on mail refuse unauthenticated messages.
+  handlers that act on mail refuse unauthenticated messages. A `pct=` below
+  100 applies the policy to that share of failing messages and the next-lower
+  policy (reject → quarantine, quarantine → none) to the rest (RFC 7489
+  §6.6.4); sampling never authenticates a message.
 - A transient DNS failure while fetching an aligned signature's key, with no
   aligned signature passing, is `503` so the adapter retries. A key record
   that cannot be used (including the empty `p=` of a revoked key) is a
@@ -567,6 +615,32 @@ that fails or panics costs only its own recipient:
   are dropped for every purpose. Handlers add their own sender checks — the
   login purpose accepts only the sender domains the pending login expects (for
   Claude, `mail.anthropic.com`), the Email Channel only bound senders.
+- **Email Channel handoff.** _Proposed 2026-12-11 (security fix)_: the gate
+  vouches for the `From:` domain only, as `mailparse`
+  reads it and with relaxed alignment, while the Email Channel acts for the
+  `From:` mailbox it reads with `mail-parser`. So the named-purpose handler
+  (`EmailChannelHandler`) does not hand the dispatcher a `Pass` taken from the
+  gate: it verifies the message again for that mailbox, over the
+  authenticator's DNS (`InboundMailAuthenticator::verify_sender`), and hands
+  over that verdict, which is the one every other path into the Email Channel
+  computes ([Inbound authentication](#inbound-authentication), "Bound
+  senders"): a `Pass` needs a verifying signature whose `d=` equals the
+  sender's domain and the message's one `From:` mailbox, as the verifier reads
+  it, to be the sender. A message whose `From:` the two parsers read as
+  different mailboxes — `From: "alice@example.com" (<mallory@attacker.com>`
+  is mallory's to `mailparse` and alice's to `mail-parser` — is therefore not
+  a pass for either, and acts for nobody bound. A transient key failure on
+  this second verification fails the handler (`handler_failed`): the message
+  was already accepted. _Proposed 2026-12-11 (security fix)_: the handler
+  runs after the inbound API has answered `202` (the message is queued for
+  purpose dispatch), so it has no status to make the adapter retry with; the
+  message is then not dispatched to the Email Channel at all — lost for that
+  recipient, never dispatched twice — and the `handler_failed` audit record
+  is what an operator sees. The gate fetched the same key moments earlier, so
+  this needs DNS to fail between the two lookups. The handoff deduplicates as
+  the relay webhook does ("Delivery dedup"), and takes commands from the
+  `Subject:` and the body by the same rules ("Commands from the `Subject:`",
+  "Commands from the body").
 - **Unknown mailboxes.** A well-formed address with nothing behind it — an
   unknown purpose or slug (no install claims it; two claiming one mailbox is
   refused as ambiguous), a login token nobody registered — is dropped.
@@ -744,8 +818,17 @@ providers add parsed copies), the raw message itself at most
 `max-message-bytes` (`413`). Audit records name the source
 (`adapter_key_id` `relay:mailgun` / `relay:sendgrid` / `relay:postmark`) and a
 random delivery id. Retries are not deduplicated at the door; login mail is
-single-use and the Email Channel deduplicates by `Message-ID`. These routes are
-separate from the Email Channel's per-install relay webhook.
+single-use, and the Email Channel deduplicates by the message's bytes and by
+the `Message-ID` its sender's domain signed, scoped by the verified sender
+([Inbound authentication](#inbound-authentication), "Delivery dedup").
+_Proposed 2026-12-11 (security fix)_: a Mailgun
+request's token is single-use here as well — spent for the signing key that
+verified it, and charged to the deployment's own share of the server's token
+store ([Inbound authentication](#inbound-authentication), "Mailgun tokens") —
+and a reused token is refused `401` (a full share `503`) before anything in
+the payload is used: Mailgun's signature does not cover the body, so a captured
+request must not be replayed with another body and another `Message-ID`. These
+routes are separate from the Email Channel's per-install relay webhook.
 
 **IMAP source.** A self-hosted deployment can have the server poll one
 **dedicated catch-all mailbox** of its mail domain over IMAPS
@@ -856,6 +939,368 @@ trigger). The operator's interim tool, a per-request register of recipients
 with `sent` and `replies_read_until` marks read from the local mail store, is
 the usage pattern this replaces.
 
+#### Inbound authentication
+
+_Proposed 2026-12-11 (security fix)_: every rule of
+this section — the credential rule, single-use Mailgun tokens, the
+bound-sender DKIM rule (its opt-out disabled, below), transient verdicts,
+bounces and the delivery dedup — was added by the email-relay security fix
+and is implemented
+(`handlers::email_relay`, `inbound_email::relay`, `ProductionEmailDispatcher`,
+`dispatch_raw_email`, and the agent-mailbox handoff
+`inbound_email::handlers::EmailChannelHandler`), but has not been approved. The one exception is the
+binding-command rule ("Binding commands" below), _decided 2026-12-11 by
+landing-mgr, pending operator review (item 108), which may loosen it_.
+
+An Email Channel install in relay mode receives its inbound mail from
+SendGrid, Mailgun or Postmark as webhooks to
+`POST /api/v1/chat/email/relay-webhook/{secret}`, where `{secret}` is the
+install's `install_metadata.webhook_secret`. This per-install relay is
+separate from the deployment-level relay webhooks of the agent mailboxes.
+
+**Relay credentials.** `install_metadata.relay_provider` names the provider
+(`sendgrid`, `mailgun` or `postmark`). Its credentials are
+`relay_signing_secret`, the HMAC-SHA256 key of SendGrid and Mailgun requests,
+and `postmark_basic_user` and `postmark_basic_password`, the HTTP Basic
+credentials Postmark sends.
+
+- `relay_signing_secret` and `postmark_basic_password` are each at least 16
+  printable ASCII characters without spaces, the rule the deployment-level
+  relay secrets (`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY` and the others)
+  follow.
+- `postmark_basic_user` is non-empty printable ASCII without spaces and
+  contains no `:`, which a Basic user-id cannot contain
+  ([RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2)).
+- The webhook reads the install's relay configuration on every request and
+  validates it before anything in the request is used
+  (`RelayCredentials::from_install_metadata`); the verifiers receive only the
+  validated credentials, never the raw metadata values. An unknown
+  `relay_provider` is answered `400`; missing, empty, blank or too-short
+  credentials `503`, so the provider keeps the message and retries while the
+  operator rotates the secret. Either is logged with an error that names the
+  provider and the `install_metadata` field, never the value. An install whose
+  shorter secret was accepted before this rule is refused from then on. No
+  install API writes relay credentials at this revision, so the request is
+  where the rule is enforced; in addition, the server logs every active
+  relay-mode install (one naming a `relay_provider`, or a `transport` other
+  than `imap`) that the rule refuses once at start-up, at warn level.
+- No request is authenticated against an empty key or empty Basic
+  credentials: with an empty `relay_signing_secret` every SendGrid and Mailgun
+  request is refused, and with an empty Postmark user or password
+  `Authorization: Basic Og==` (the encoding of `:`) is refused.
+
+**Mailgun tokens.** A Mailgun webhook signature is the HMAC-SHA256, keyed
+with the webhook signing key, of `timestamp + token` only; the form or
+multipart body of the request is not signed
+([Mailgun: Securing Webhooks](https://documentation.mailgun.com/docs/mailgun/user-manual/webhooks/securing-webhooks)).
+A captured signature would therefore authenticate any body, so each verified
+token is single-use:
+
+- a timestamp more than 300 seconds from the server clock, either way, is
+  refused, and so is an empty token or one longer than 256 bytes;
+- a verified token is remembered, with the SHA-256 of its request body, until
+  its timestamp leaves the ±300-second window. It is spent for the **signing
+  key** that verified it (recorded by the key's SHA-256): a second request
+  with the same token verified by the same key is refused `401` as a replay,
+  whether or not its body differs, on whichever Mailgun route and for
+  whichever tenant — two key holders that verify with one key (an
+  organization using the deployment's Mailgun account, two organizations
+  under one account) cannot replay each other's requests. The same token
+  verified by another key is another request;
+- the **bound** is per key holder: at most 10,000 live tokens are charged to
+  each tenant, the tenant being the `org_id` of the install row the request's
+  `{secret}` resolves to — never a tenant the request names; all of a
+  tenant's installs draw on one share, and the deployment-level Mailgun route
+  has a share of its own. While a share is full, its holder's new Mailgun
+  requests are answered `503` (fail closed, logged as a full store, not as a
+  replay) until its tokens age out; other holders are unaffected;
+- the store is held in memory, in the server process: a restart empties it
+  (a request captured just before a restart can be replayed once within its
+  window), and servers behind one webhook URL each refuse only the replays
+  they see themselves.
+
+**Bound senders.** Mail from an address with an active user binding or
+project binding is dispatched to the agent only when it carries an aligned
+DKIM pass (`DkimResult::Pass`: a verifying signature whose `d=` is the From
+domain, and which covers the whole body — a signature with a body-length tag,
+`l=`, covers only a prefix and anyone holding the message can append to it,
+so it counts as `Fail`). From a bound address, unsigned mail (`None`), mail
+signed only by another domain (`Neutral`) and mail with a failing signature
+(`Fail`) is dropped: logged at warn level, marked seen, not dispatched and not
+answered (an answer would go to an address the message may have forged). The
+relay webhook answers such a delivery `200`, since a retry cannot change it.
+`/unbind` follows the same rule: only DKIM-pass mail revokes a binding.
+
+The verdict is for the sender the message is handled as being from: the
+`From:` address the dispatcher reads (`ParsedEmail::from`, parsed with
+`mail-parser`) is passed to the verifier, which verifies the signatures of
+its domain. The verdict is not `Pass` — it is `Fail` — when:
+
+- a header field name of the message is not an RFC 5322 field name, one or
+  more printable US-ASCII characters other than `:`
+  ([RFC 5322 §3.6.8](https://www.rfc-editor.org/rfc/rfc5322#section-3.6.8)):
+  any whitespace or control character in it, as in `From :` (the obsolete
+  syntax of RFC 5322 §4.5), or a header line without a colon. The verifier
+  (`mailparse`, `cfdkim`) keeps such a name as written and does not take
+  `From :` for a `From:` field, while `mail-parser`, which the dispatcher
+  reads the sender, `Subject:` and `Message-ID` with, strips the whitespace
+  and reads the last instance: a `From :` added to any signed message of a
+  shared domain would otherwise make it another user's. No signature is
+  evaluated. (A message without any `DKIM-Signature` field stays `None`,
+  which is never a pass either.)
+- the header section does not have exactly one `From:` field naming exactly
+  one mailbox, or that mailbox is not the sender the message is handled as
+  being from — compared as `local@domain`, the local part case-insensitively
+  and the domain case-insensitively without a trailing dot. With two fields a
+  signature may cover one while the other is shown
+  ([RFC 7489 §6.6.1](https://www.rfc-editor.org/rfc/rfc7489#section-6.6.1));
+  with another mailbox of the same domain, the signature vouches for another
+  user of a shared domain. Local parts are compared lowercased here, and so
+  are the bindings' addresses and the delivery-dedup key's mailbox, although
+  RFC 5321 §2.4 lets a domain treat them as case-sensitive: two mailboxes that
+  differ only in case are one identity to the Email Channel.
+- the message has more than one `Message-ID` field (RFC 5322 §3.6 allows
+  one): a signature covers the last instance (RFC 6376 §5.4.2) while a parser
+  may report another, so a field added above the signed one would change the
+  message's identity without failing the signature ("Delivery dedup" below).
+- the message carries more than 8 `DKIM-Signature` fields
+  (`MAX_DKIM_SIGNATURES`; none is evaluated, since each costs a key lookup
+  and a body hash, as the inbound-mail authenticator bounds them).
+- _Proposed 2026-12-11 (security fix)_: the header section holds a line
+  ending other than CRLF, or does not end where the DKIM body hash starts
+  (the rule and its reason are the inbound-mail authenticator's, "Sender
+  verification" above: text put between a bare-LF blank line and the next
+  CRLFCRLF is body to `mail-parser` — so the first line a command is read
+  from, and the text an agent is given — and header to `cfdkim`). No
+  signature is evaluated.
+- _Proposed 2026-12-11 (security fix)_: `mail-parser` reads other header
+  fields than `mailparse` does, by name and in order (the rule and its reason
+  are the inbound-mail authenticator's, "Sender verification" above: a
+  `Resent-Date:` with a letter for its time zone hides the field below it
+  from `mail-parser`, which the dispatcher reads the `From:`, `To:`,
+  `Subject:` and `Message-ID` with). No signature is evaluated.
+
+One message's verification, its key lookups included, is bounded to 20
+seconds (`DKIM_VERIFICATION_DEADLINE`); one that runs longer is `TempError`
+("Transient verdicts" below). The inbound-mail authenticator of the agent
+mailboxes applies the field-name rule too: such a message is
+unauthenticated (`malformed_header_field`), with a `p=reject` lowered to
+`quarantine`, since the syntax may be legitimate; and the header-section
+rule (`header_body_separator_mismatch`, likewise lowered); and the
+header-field agreement rule (`header_fields_disagree`, likewise lowered).
+
+_Not in effect (disabled 2026-12-11 by landing-mgr until binding lookups are
+organization-scoped)_: an operator is meant to opt specific addresses out of
+this rule for unsigned mail with `install_metadata.dkim_unsigned_opt_out`: a
+JSON array of exact addresses (`local@domain`, compared case-insensitively;
+no wildcards, display names, angle brackets or whitespace), for which `None`
+and `Neutral` mail would be admitted, each admitted message logged at warn
+level, `Fail` never. At this revision the setting is parsed — a malformed one
+(not an array, or an entry that is not a plain address) is reported with a
+warning, and a configuration carrying one still loads — but **not
+honoured**: every bound sender needs a DKIM pass, for `/unbind` too, and an
+install that lists addresses is logged once at warn level saying the setting
+is ignored. The reason: user- and project-binding lookups and `/unbind`'s
+revocation are not yet scoped by organization, so an opt-out on one
+organization's install would let unsigned mail act on — or revoke — the
+binding the address has in another organization. It is re-enabled once those
+lookups are organization-scoped; what must land first, and how to re-enable
+it, is
+`issues/2026-12-11-the-email-dkim-opt-out-is-disabled-until-binding-lookups-are-organization-scoped.org`.
+
+**Binding commands** (_decided 2026-12-11 by landing-mgr, pending operator
+review (item 108), which may loosen it_). `/bind` and `/bind-project` act only
+on DKIM-pass mail, whatever the opt-out says (once it is in effect): they decide whom an address acts
+for, and a start token proves who minted it, not who sent the mail, so
+without the pass anyone could bind any address to their own account. A
+refused binding command — whatever its verdict: unsigned, `Neutral`, `Fail`
+or `l=` — is refused before any other handling of failing mail (DMARC
+included) and is not answered, since the only address to answer is the
+unauthenticated `From:`.
+Its token is **burned** — consumed without binding — because the message may
+be a forgery carrying a leaked token. The refusal is logged at warn level
+with a notice that names the address, the message's DKIM verdict, the AH
+user who minted the token, and the remedy (enable DKIM signing for the
+address's domain, mint a new token and send the command again).
+
+**Commands from the `Subject:`** (_proposed 2026-12-11, security fix_). A slash
+command is read from the `Subject:` and the first
+line of the body. The `Subject:` is covered by a passing signature only when
+the signature's `h=` lists it; otherwise anyone holding
+a signed message can put `Subject: /unbind` (or a `/bind` with their own
+token) on it without failing the signature, and the command would act for
+the signed sender. So the `Subject:` of a `Pass` message counts for commands
+only when a verifying signature of the sender's domain lists `Subject` in
+`h=` and the message has exactly one `Subject:` field (a signature covers the
+last instance, RFC 6376 §5.4.2, while a parser may read another) —
+`DkimVerification::subject_signed`, answered as for the `Message-ID` ("Delivery
+dedup" below: when only some of the domain's signatures list it, those are
+verified again on their own). Otherwise the `Subject:` is ignored for commands
+and the message is handled as ordinary mail of its sender; its `Subject:`
+still reaches the agent as part of that mail (only commands are gated). A
+message without a pass acts for nobody — its
+binding commands are refused with their tokens burned, its `/unbind` dropped
+— and its `Subject:` is read as before. The rule holds on every path: the
+relay webhook, the mailbox poll loops and the agent-mailbox handoff.
+
+**Commands from the body** (_Proposed 2026-12-11 (security fix)_). A passing
+signature covers the body's bytes (the header-section rule above makes them
+the bytes the dispatcher reads), but not how they are read as MIME: a
+`Content-Type:` or `Content-Transfer-Encoding:` the signature's `h=` leaves
+out can be added or rewritten by anyone holding the message without failing
+it. A top-level `Content-Type: multipart/mixed; boundary=X`, with `X`
+matching a line of the signed text (text the sender forwarded or quoted,
+which someone else may have written), makes `mail-parser` — which reads the
+last `Content-Type:` — read the text after that line as the body, so its
+first line is whatever that someone chose; a `Content-Transfer-Encoding:`
+re-encodes it likewise. So the body of a `Pass` message counts for commands
+only when the message has exactly one `Content-Type:` field and at most one
+`Content-Transfer-Encoding:` field, and a verifying signature of the sender's
+domain lists both `Content-Type` and `Content-Transfer-Encoding` in `h=` —
+the latter even when the message has no such field: listing an absent field
+covers its absence (RFC 6376 §5.4), and without it one could be added. This
+is `DkimVerification::body_structure_signed`, answered as `subject_signed`
+is.
+
+_Proposed 2026-12-11 (security fix)_: signing the two fields binds how the
+top-level body is read, but not how the parts beneath it are when the
+signature canonicalizes the body `relaxed` (`c=…/relaxed`, as Gmail, Fastmail
+and Outlook.com sign): that canonicalization ignores whitespace within and at
+the end of lines (RFC 6376 §3.4.4), so whoever holds the message can turn an
+empty line into one of spaces without failing it. To `mail-parser` a
+whitespace-only line right after a nested part's header fields continues the
+last of them instead of ending them, so the part's first lines are read as
+more header fields (those without a colon are dropped) and its body starts at
+the next empty line. Below an inline forwarded message — Thunderbird's
+`-------- Forwarded Message --------` with its `Subject:` and `From:` lines,
+Apple Mail's `Begin forwarded message:` — that is the forwarded text, whose
+first line its author chose. (At the top level such a line would move the
+CRLFCRLF the body hash starts after, and fail the signature.) So the body
+structure counts as signed only when, in addition, the text body
+`mail-parser` reads from the message is the one it reads once the body's
+whitespace is canonicalized as the `relaxed` canonicalization does — tabs
+made spaces, runs of spaces made one, a space before a CRLF dropped —
+compared line by line up to whitespace within the lines and trailing empty
+lines. Every message a relaxed signature verifies on has the same canonical
+body, so the body read is the canonical body's whatever whitespace was
+changed; whitespace that only changes the text (a `format=flowed` line's
+trailing space, an indentation-only line of HTML) is not a difference. The
+check applies whatever the signature's `c=`: under `simple` it can fail only
+when the sender's own MIME structure depends on such whitespace, and then only
+the message's body commands are lost — its `Subject:` commands are not, nor
+is its handling as ordinary mail.
+
+Otherwise the body is ignored for commands, and the message is handled as
+ordinary mail of its sender: its text still reaches the agent as it would
+without a command, since only commands are gated (the agent is given the body
+as `mail-parser` reads it, so its first part may be chosen as above; that
+residual is recorded with the other unsigned fields below). Signers that do
+not list `Content-Type` — Gmail's `h=` does not — can still send commands in
+the `Subject:`, which they sign. A message without a pass reads its body as
+before. The rule holds on every path: the relay webhook, the mailbox poll
+loops and the agent-mailbox handoff.
+
+The other fields the Email Channel acts on are not yet held to their
+signature's `h=`: thread routing by `In-Reply-To:` / `References:`
+(EML-AREQ1) and the `To:` / `Cc:` the dispatcher reads trust the fields as
+parsed, signed or not; and no path checks that a message is addressed to the
+bot at all, so a message a bound sender's domain signed for any other
+recipient can be forwarded unchanged to the bot and is dispatched as that
+sender's. That is open:
+`issues/2026-12-11-email-thread-routing-and-addressing-trust-header-fields-the-signature-does-not-cover.org`.
+
+Limitation: an address whose mail carries no DKIM signature aligned with its
+own domain — for example a Microsoft 365 custom domain without custom DKIM
+signing, or a distribution list that rewrites or re-signs `From:` — cannot be
+bound by email, opt-out or not, and there is no non-email bind path at this
+revision (`POST /api/v1/chat/start-tokens` mints a token; only mail redeems
+an email token). The token's minter is not notified of a refusal either;
+both are tracked as an issue.
+
+**Transient verdicts.** When the sender domain's key cannot be fetched for a
+transient reason (`DkimResult::TempError`, RFC 6376 §6.1.2 TEMPFAIL), the
+message is neither trusted nor dropped: the relay webhook answers `503` and
+records nothing, so the provider's retry is verified afresh (the provider's
+own retry limit bounds it). The mailbox poll fetches with `BODY.PEEK[]`,
+which leaves `\Seen` unset (RFC 3501 §6.4.5), and leaves such a message
+unseen for a later pass. It does not verify it again on every pass: it waits
+a minute (`DKIM_TEMP_ERROR_FIRST_RETRY`), then twice as long after each
+further transient verdict (1, 2, 4, … minutes), and one pass verifies at most
+16 such waiting messages again (`DKIM_TEMP_ERROR_RETRIES_PER_PASS`; the rest
+that are due wait for the next pass). A message whose lookup has kept failing
+for an hour (`DKIM_TEMP_ERROR_GIVE_UP`) is then processed as `Fail`: its last
+retry falls on the hour. The hour and the backoff are counted in memory by
+the poll task, per message (by its SHA-256, not its UID), from its first
+transient failure: a restart starts them again, and a message gone from the
+mailbox is forgotten after the next pass. A message the poll cannot parse as
+MIME is marked seen and logged at warn level, not processed: left unseen, it
+would be fetched again on every pass.
+
+**Bounces.** A hard bounce marks the failed recipient's binding
+delivery-failed — which suppresses every reply to it — only when it is proven
+to concern mail sent to that address. A DKIM pass alone proves only the
+report's sender domain (anyone with a signing mailbox can send a report naming
+any address), so the report must either name the `Message-ID` of a message
+this mailbox sent to the address (the agent-thread proof: the report
+suppresses the address for the organization too), or come with a DKIM pass
+from a domain's bounce mailbox (`MAILER-DAEMON` or `postmaster`, names an
+ordinary user of a shared provider cannot register) whose domain is aligned
+(equal, parent or child) with the failed recipient's domain or the bot's own.
+Reports that prove neither — unsigned ones included — mark nothing and are
+logged at warn level. A proven report marks only the binding of the tenant
+whose mailbox received it (`install.org_id`), and replies are suppressed by
+that tenant's binding only: a bounce is evidence about one tenant's mail, and
+an organization that controls its own bot domain's DKIM must not be able to
+silence another organization's binding of the same address.
+
+**Delivery dedup.** The relay webhook deduplicates a delivery by the SHA-256
+of the raw message, scoped by install: a provider's retry of the same message
+is acknowledged without a second dispatch, a message delivered to two
+installs reaches both, and a forged message reusing another's `Message-ID`
+cannot suppress it. When the message's DKIM verdict is `Pass` (so it has
+one `From:` mailbox, the sender, and at most one `Message-ID` field), it has
+a `Message-ID` field, and a verifying signature of its From domain lists
+`Message-ID` in `h=`, it is also deduplicated by that `Message-ID`, scoped by
+install and by the verified `From:` mailbox (lowercased); it is a duplicate
+when either key was dispatched before. Both parts of the key come from the
+verifier's own parse of the message — the `Message-ID` value the signature
+covers and the `From:` mailbox it matched against the sender — never from
+the dispatcher's `mail-parser` reading. The byte key alone would let anyone
+holding a signed message — a `/unbind` — replay it with a header added (DKIM
+still passes, the bytes differ); a replay with a second `Message-ID` added is
+not a pass at all ("Bound senders" above). A key can be claimed only by a
+passing message from the same mailbox carrying the same signed
+`Message-ID`, which only that mailbox's domain can sign: another domain, or
+another user of a shared domain, signing their own message with a copied
+`Message-ID` claims only their own key. Unsigned mail, and mail whose
+signature does not cover `Message-ID`, has the byte key only. Mail an agent
+mailbox hands to the Email Channel is deduplicated by the same two keys
+(`raw_email_dedup_keys`), from its own verification (Purpose dispatch,
+"Email Channel handoff"); a message delivered to the same install through
+both paths is dispatched once. Because
+the verifier reports only that _a_ signature of the domain verified, when
+only some of the domain's signatures list `Message-ID` those are verified
+again on their own. The claim is pending while the message is dispatched: a
+duplicate that arrives meanwhile is answered `503` (retryable), never
+acknowledged, because the first dispatch may still fail. A successful
+dispatch completes the claim; a failed one releases it, so the provider's
+retry is processed. A pending claim older than ten minutes (its process died
+mid-dispatch) is taken over; each claim carries its own token (the time it
+was written), and completing or releasing a claim acts only while the row is
+still that claim's, so a claimant that was taken over can neither delete nor
+complete its successor's. The dispatch of a claimed delivery is bounded to
+eight minutes (`CLAIMED_DISPATCH_TIMEOUT`, two below the takeover time): one
+that runs longer is cancelled and its claims released, so a delivery is never
+dispatched by two claimants at once; whatever the cancelled dispatch had
+already done (a reply sent) may be done again on the retry. The claim, the dispatch and the settling run in a
+task of their own, so a provider that stops waiting does not abandon the
+claim: the dispatch finishes and settles, and the provider's retry finds it
+done (or released). A dispatch that failed after sending a command's reply
+(`/help`, `/unbind`) sends that reply again on the retry.
+
+Mail to an agent mailbox reaches an install only through the authentication
+gate of purpose dispatch above, which the opt-out does not relax.
+
 ### Voice Channel
 
 Voice serves channels in two ways. **Prepared calls** — an agent calls the user about a specific situation — are the [Voice Channel](Voice-Channel.md). **Voice memos and voice messages** are voice input on a channel, below.
@@ -934,6 +1379,21 @@ unreviewed notes, into proposals the user reviews.
   [Voice-Transcription.md](Voice-Transcription.md#real-use-data-collection)'s directory modes
   and redaction; its audio is deleted after `retention_days`, while the transcript stays until the
   user reviews or deletes the note.
+- **Ownership:** _Approved 2026-12-10 by ZK (mobile-pwa: serverOrigin, caller-own notes, notes as drafts)._ Notes are drafts, with the same sharing as
+  other drafts. A note draft is a draft of its capturer's personal profile, and
+  [Organizations-and-Teams.md § Resource Ownership](Organizations-and-Teams.md#resource-ownership)
+  says who reaches it: its capturer, and organization operators. Any other member would reach it
+  only through a share, and notes have no share action, so no other member reaches one.
+  - The standard listings (the Notes page and the inbox) show only the caller's own notes.
+  - An organization operator finds another member's notes on that member's profile, which lists
+    them with an explicit owner filter, as that section's lists do. Not built yet: the owner
+    filter and the operator's access to another member's notes.
+  - An operator may read those notes and play their audio. Deleting, distilling and reviewing a
+    note stay its capturer's alone.
+  - On a single-user hub every note is the local owner's, so nothing is hidden.
+  - On a hub with users, a credential that names no user has no notes. A note stored before the
+    hub kept its user waits, `placement_pending`, for an organization owner to place it, and is
+    listed to no one until then ([API.md](REST-Service/API.md#voice-input-tts-and-calls)).
 - **Listing:** the WebUI's Notes page, and one inbox item per unreviewed note
   ([Inbox-Prioritization.md](Inbox-Prioritization.md#inbox-items);
   _Approved 2026-12-07 by ZK (mobile-pwa, unreviewed_note inbox item)._),

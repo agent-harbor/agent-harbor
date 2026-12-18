@@ -269,6 +269,26 @@ impl HandoffHosts {
         })
     }
 
+    /// The organization and session of the daemon-started helper `id`
+    /// (never a person's terminal registration) when `mac_hex` is its key's
+    /// HMAC over `message` ([`host_attestation_matches`], with `message` in
+    /// place of the view URL), compared in constant time. The captcha ledger's
+    /// helper routes authenticate a helper this way
+    /// (`crate::captcha_ledger`); their messages carry their own prefix, so
+    /// one never verifies as the other's or as a handoff's.
+    pub fn helper_attesting(
+        &self,
+        id: &str,
+        message: &str,
+        mac_hex: &str,
+    ) -> Option<(String, String)> {
+        let helpers = self.helpers.lock().unwrap_or_else(PoisonError::into_inner);
+        let helper = helpers.get(id)?;
+        let session = helper.session.as_deref()?;
+        host_attestation_matches(&*helper.key, &helper.org, session, message, mac_hex)
+            .then(|| (helper.org.clone(), session.to_string()))
+    }
+
     /// A one-time ticket for the WebSocket of notification `notification_id`
     /// of `org` (module docs).
     pub fn issue_ticket(&self, org: &str, notification_id: &str) -> String {

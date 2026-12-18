@@ -32,6 +32,8 @@ import type {
   SudoDecision,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -276,7 +278,7 @@ export class SudoApprovalVM {
     if (!this.canSubmit(requestId, action)) return false;
     if (!this._resolver) {
       this._states.set(requestId, 'error');
-      this._errors.set(requestId, 'No sudo approval resolver configured');
+      this._errors.set(requestId, format(t`No sudo approval resolver configured`));
       return false;
     }
 

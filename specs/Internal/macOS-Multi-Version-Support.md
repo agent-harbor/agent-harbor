@@ -625,7 +625,7 @@ If `fetch-installassistant.py` fails to find version:
   - OpenCore bootloader for QEMU
   - `fetch-macOS-v2.py` for BaseSystem downloads
 
-- **NixThePlanet**: <https://github.com/tpwrules/nixos-apple-silicon>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>n>
+- **NixThePlanet**: <https://github.com/MatthewCroughan/NixThePlanet>
   - Inspiration for Nix-based macOS VM builds
   - Similar YAML automation approach
 
@@ -637,7 +637,7 @@ If `fetch-installassistant.py` fails to find version:
 
 - [ADR-macOS-Installation-Images.md](./ADR-macOS-Installation-Images.md) - IPSW vs Catalog decision
 - `YAML-AUTOMATION-SCHEMA.md` - Automation format spec
-- [VM-Recipes-for-Multi-OS-Testing.status.md](../../milestones/VM-Recipes-for-Multi-OS-Testing.status.md) - Implementation status
+- [VM-Recipes-for-Multi-OS-Testing.status.md](../../docs/archive/milestone-status/VM-Recipes-for-Multi-OS-Testing.md) - Implementation status
 
 ## Changelog
 

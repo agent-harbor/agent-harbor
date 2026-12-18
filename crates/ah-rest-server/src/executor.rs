@@ -1180,6 +1180,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -1468,6 +1470,32 @@ fn manager_feed_launch_env(session: &Session) -> anyhow::Result<Vec<(String, Str
         .launch_env()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect())
+}
+
+/// The variable an unseeded Manager session's `settings.modelFallback =
+/// false` stands for (`manager.model-fallback`): Claude Code fails a turn
+/// whose model is refused rather than continue on another. Honoured only on
+/// the Manager's own launches, as `managerFeed` is; empty for every other
+/// launch.
+fn manager_model_fallback_env(
+    session: &Session,
+    launched_by_manager: bool,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use ah_domain_types::manager_feed_launch::{MODEL_FALLBACK_SETTING, NO_MODEL_FALLBACK_ENV};
+    match session.agent.settings.get(MODEL_FALLBACK_SETTING) {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(true)) => {
+            Ok(Vec::new())
+        }
+        Some(serde_json::Value::Bool(false)) => {
+            if !launched_by_manager {
+                anyhow::bail!(
+                    "settings.modelFallback is honoured only on the Manager's own launches"
+                );
+            }
+            Ok(vec![(NO_MODEL_FALLBACK_ENV.to_string(), "1".to_string())])
+        }
+        Some(_) => anyhow::bail!("settings.modelFallback must be a boolean"),
+    }
 }
 
 /// The words that resume Claude Code conversation `conversation`, as an
@@ -2106,8 +2134,7 @@ fn rest_provider_credential_transport(
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => RestProviderCredentialTransport::CompatibilityArgv,
+        | AgentSoftware::CloudCursor => RestProviderCredentialTransport::CompatibilityArgv,
     }
 }
 
@@ -2782,6 +2809,12 @@ pub struct TaskExecutor {
     /// session listener) for every session this executor launches locally.
     /// `None` for executors built without a token issuer (tests, embedders).
     session_capabilities: Option<crate::data_auth::SessionCapabilities>,
+    /// The base URL (`…/api/v1`) at which the launchers of the sessions this
+    /// executor places reach this server to register their session connector
+    /// record ([`Self::with_session_registration_url`]). `None`: no
+    /// registration token is minted, so a launch under a third-party grant is
+    /// refused by its launcher.
+    session_registration_url: Option<String>,
     /// Whether the proxy -> AHR tool-event bridge is enabled
     /// (Agent-Test-Matrix-Completion M4).
     ///
@@ -2950,6 +2983,16 @@ impl TaskExecutor {
         capabilities: crate::data_auth::SessionCapabilities,
     ) -> Self {
         self.session_capabilities = Some(capabilities);
+        self
+    }
+
+    /// Hand every session this executor launches a single-use registration
+    /// token for its connector record, to be presented at `url` (this
+    /// server's `…/api/v1` base) by the session's launcher before the agent
+    /// starts (platform TPWI connector hosts rule 5, decision 21;
+    /// [`crate::session_connector_record`]). `None` mints none.
+    pub fn with_session_registration_url(mut self, url: Option<String>) -> Self {
+        self.session_registration_url = url;
         self
     }
 
@@ -3142,6 +3185,26 @@ impl TaskExecutor {
         }
         if !self.campaign_telemetry.claim(&session.id) {
             return;
+        }
+        // FHA-M8 (G5): once per campaign across hub replicas, not only in
+        // this process. One replica may stop the root while another observes
+        // its end; the shared claim decides which one emits. A claim that
+        // cannot be written emits nothing, since a missing span is better
+        // than a duplicate root.
+        match ah_local_db::EffectClaimStore::new(self.db.pool())
+            .claim(ah_local_db::EffectClaimStore::CAMPAIGN_SPAN, &session.id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session.id,
+                    %error,
+                    "could not claim the campaign span; emitting none"
+                );
+                return;
+            }
         }
         let span = crate::campaign_telemetry::campaign_span(
             &session,
@@ -3367,6 +3430,7 @@ impl TaskExecutor {
             expected_events_socket_path,
             agent_env_overrides: Vec::new(),
             session_capabilities: None,
+            session_registration_url: None,
             enable_proxy_ahr_tool_bridge: false,
             proxy_tool_event_buffers: Arc::new(Mutex::new(HashMap::new())),
             // Fail-closed default: an empty in-memory source refuses every paid
@@ -3838,6 +3902,7 @@ impl TaskExecutor {
             expected_events_socket_path: self.expected_events_socket_path.clone(),
             agent_env_overrides: self.agent_env_overrides.clone(),
             session_capabilities: self.session_capabilities.clone(),
+            session_registration_url: self.session_registration_url.clone(),
             enable_proxy_ahr_tool_bridge: self.enable_proxy_ahr_tool_bridge,
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
@@ -4950,6 +5015,12 @@ impl TaskExecutor {
             return Ok(());
         }
 
+        // FHA-M8 (G1): the replica that relaunches a session owns it, as the
+        // one that claims a queued session does. (A supervised session thawed
+        // above is this daemon's own already.) Taken before the status
+        // moves, so no replica starting meanwhile sees the session resuming
+        // without an owner and adopts it.
+        self.session_store.take_ownership(session_id).await?;
         self.transition_session_status(session_id, SessionStatus::Resuming, None)
             .await?;
 
@@ -5996,6 +6067,42 @@ impl TaskExecutor {
             return LaunchSecrets::default();
         };
         LaunchSecrets::from_server_environment(needs)
+    }
+
+    /// `secrets` with `session`'s single-use registration token added, when
+    /// this executor hands one out ([`Self::with_session_registration_url`]):
+    /// minted here, in the session's organization, for this launch's launcher
+    /// to register the session's connector record with before the agent starts
+    /// (platform TPWI connector hosts rule 5, decision 21). The token reaches
+    /// the launcher only over the launch-secrets descriptor; this server keeps
+    /// only its hash ([`crate::session_connector_record::mint_registration_token`]).
+    ///
+    /// # Errors
+    ///
+    /// The session's organization is not a valid tenant id, or the token
+    /// cannot be minted.
+    async fn with_session_registration(
+        &self,
+        session: &Session,
+        mut secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
+    ) -> Result<ah_proc_contain::launch_secrets::LaunchSecrets> {
+        let Some(server_url) = self.session_registration_url.clone() else {
+            return Ok(secrets);
+        };
+        let tenant = tenant_context_for_launch(session)?;
+        let token = crate::session_connector_record::mint_registration_token(
+            &self.db,
+            tenant.org_id().as_str(),
+            &session.id,
+        )
+        .await
+        .context("minting the session's registration token")?;
+        secrets.session_registration = Some(ah_proc_contain::launch_secrets::SessionRegistration {
+            session_id: session.id.clone(),
+            server_url,
+            token,
+        });
+        Ok(secrets)
     }
 
     /// The configuration inputs of `internal_session`'s task, gathered now from
@@ -7964,6 +8071,10 @@ impl TaskExecutor {
         // The Manager's baseline conversation (`manager_feed_cli_args`):
         // after every other launcher argument, since it ends them with `--`.
         let launched_by_manager = contract_is_manager_launch(launch_context.contract.as_ref());
+        env_vars.extend(
+            manager_model_fallback_env(&internal_session.session, launched_by_manager)
+                .with_context(|| format!("refusing to launch session {session_id}"))?,
+        );
         extra_cli_args.extend(
             manager_feed_cli_args(
                 &internal_session.session,
@@ -8003,11 +8114,24 @@ impl TaskExecutor {
                 &env_vars,
             )
             .await;
+        let launch_secrets = self
+            .with_session_registration(&internal_session.session, launch_secrets)
+            .await
+            .with_context(|| format!("refusing to launch session {session_id}"))?;
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         // The only start of the agent launcher: the redacted launch capsule is
         // committed and the one-shot launch fence consumed before the process
         // exists (`managed_launch`, Agent Session Supervision SS-1).
         let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
+        // The vault entry of the task's one-off provider key, which the
+        // capsule names instead of the value (Agent Session Supervision §3.1
+        // rule 3).
+        let credential_references = self
+            .session_store
+            .session_llm_credential_reference(&internal_session.session.id)
+            .await
+            .into_iter()
+            .collect();
         let managed = managed_launch::ManagedSpawn {
             session: internal_session.session.clone(),
             task_id,
@@ -8023,6 +8147,7 @@ impl TaskExecutor {
             extra_cli_args, // Pass sandbox and ACP configuration as CLI args
             headless: true, // REST API execution has no terminal
             secrets: launch_secrets,
+            credential_references,
         };
         // From the spawn until the process is registered in `running_tasks` the
         // launch is not cancellable: it runs in a task of its own, which
@@ -8426,6 +8551,7 @@ impl TaskExecutor {
                 dispatcher,
                 &tenant,
                 &task_id,
+                source_session_id,
                 target_rest_url,
                 remote_task_id,
             )
@@ -10953,6 +11079,13 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::LlmUsageTiming(_))
                             | Ok(ExpectedEventRequest::SpendSignal(_))
+                            | Ok(ExpectedEventRequest::OverloadHold(_))
+                            // Never returned: `recv_request` hands a probe's
+                            // answer to the probe that asked.
+                            | Ok(ExpectedEventRequest::OverloadProbeResult(_))
+                            // Applied to the session's activity by the
+                            // recorder (NI-AREQ3).
+                            | Ok(ExpectedEventRequest::LoginRejected(_))
                             // Folded into the episode it precedes by the
                             // client; never returned (Session-Analytics M7 D2).
                             | Ok(ExpectedEventRequest::RateLimitAbsorbedReason(_))

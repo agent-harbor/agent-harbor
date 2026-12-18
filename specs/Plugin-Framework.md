@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-11-24
+last_updated: 2026-12-17
 ---
 
 # Plugin Framework
@@ -76,8 +76,10 @@ mechanism, one composition mechanism, and a short catalog of extension points.
   also route an item to other channels via Notification Routing, but that
   plumbing is not redefined here.
 - **Not** the environment-setup component installer (the `EXTRAS="nix,direnv"`
-  mechanism, now documented as [Cloud Setup Mixins](Cloud-Setup-Mixins.md)).
-  That is an unrelated build/provisioning subsystem that formerly held the
+  mechanism, later called Cloud Setup Mixins and since retired: a cloud
+  environment's tools come from a Reprobuild bundle,
+  [Cloud-Environments.md](Cloud-Environments.md) § What this replaces).
+  That was an unrelated build/provisioning subsystem that formerly held the
   "Extras" name; see [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
 ## Authoritative requirements
@@ -89,7 +91,16 @@ PMON-P1 "Operator review, round 2") (PF-AREQ1 to PF-AREQ3), and the operator's
 decisions of 2026-11-22 on how a plugin reads the session list (PF-AREQ4,
 approved 2026-11-22 by the operator, relayed by the promotions manager; same
 file, PMON-M3) and how it reads GitHub (PF-AREQ5, approved the same way; same
-file, PMON-M4). The contracts specified before 2026-11-11 carry no areq ids.
+file, PMON-M4), and the operator's decision of 2026-12-16 on where a plugin
+keeps its data (PF-AREQ6 and PF-AREQ7, approved 2026-12-16 by ZK in the
+cloud-fit monitor's planning,
+[2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org](../milestones/2026-12-15-Workspace-Cloud-Fit-Panel.milestones.org),
+CFM-M1). PF-AREQ8 records the operator's requirement of 2026-12-17 that the
+promotions page be reachable from every machine logged in to the central hub,
+quoted from the session in which the operator stated it; the design that serves it
+([Deployment: a packaged server runs plugins](#deployment-a-packaged-server-runs-plugins))
+is proposed, not yet approved. The contracts specified before 2026-11-11 carry
+no areq ids.
 
 <a id="pf-areq1"></a>
 
@@ -169,6 +180,75 @@ phase on a server whose GitHub token is configured; the token appears in
 neither the plugin host's environment nor any line between the server and the
 host. Design: [Core providers](#core-providers),
 [Forge & CI Provider Contracts](Forge-CI-Provider-Contracts.md#refs-comparisons-and-pull-request-checks-11).
+
+<a id="pf-areq6"></a>
+
+### PF-AREQ6: A plugin keeps time series without a database of its own
+
+A plugin granted `timeseries` appends points to series it names, and reads
+them back by time range and labels, including the newest points of each label
+group. The host keeps the points across plugin and host restarts and owns
+their retention. A plugin never sees another plugin's series, nor another
+tenant's. The operator, verbatim (2026-12-16, choosing how the cloud-fit
+monitor stores its measurements): "I think you should build the timeseries
+abstraction." _Why:_ every monitoring plugin needs history (the latest value
+per repository, a regression against the previous one), and one store owned
+by the host beats a database per plugin. _Observed:_ the cloud-fit monitor
+appends a measurement and reads it back as the newest point for its
+repository after the plugin host restarts. A plugin whose manifest does not
+declare `"timeseries": true` is refused with `not-granted`, and tenant B's
+worker of the same plugin reads none of tenant A's points. Design:
+[Time series](#time-series).
+
+<a id="pf-areq7"></a>
+
+### PF-AREQ7: A plugin can be given a private directory
+
+A plugin granted `storage` gets a directory of its own on the server's disk,
+per tenant, that persists across restarts. It can build any storage it needs
+there. The operator, verbatim (2026-12-16): "Extensions can also be given a
+directory they can use to implement arbitrary storage solutions". _Why:_ a
+fixed set of host stores cannot anticipate every plugin, and an extension's
+own tools (a CLI, a CI step) need somewhere to hand data to its plugin.
+_Observed:_ the cloud-fit monitor, whose manifest declares
+`"storage": ["dir"]`, reads the measurement files its CLI wrote into that
+directory. Two tenants get two directories, and a plugin without the
+declaration is refused with `not-granted`. Design:
+[Plugin storage](#plugin-storage).
+
+<a id="pf-areq8"></a>
+
+### PF-AREQ8: The promotions page is reachable from every machine logged in to the central hub
+
+The operator opens the up-to-date promotions page from any of their computers
+that is logged in to the central hub.
+
+The operator, verbatim, 2026-12-17, in the promotions manager's session on m4
+(`/Users/zahary/.claude/projects/-Users-zahary-dotfiles/a84781b6-7386-4d9c-8b63-37116d1e084e.jsonl`):
+
+- line 137921: "I'd like to be able to look at the up-to-date promotions page
+  within agent harbor on m1-mini."
+- line 138130, the operator's free-text answer to a question about where the
+  page should run: "The architecture should be such that I can access the
+  promotion page from any of my computers where I'm logged in with the
+  central hub".
+
+_Why:_ the monitor runs only where a source checkout starts its plugin host,
+so the promotions page exists on one machine and not on the others.
+
+_Observed:_ on a second machine logged in to the hub (m1-mini), the WebUI
+Analytics screen shows the promotions table. Every column of every repository
+equals `promotion-status --json` taken at the same time on m4, the owning
+session included. Verified by PMON-M4.
+
+☐ _Proposed, not the operator's words (2026-12-17, pending the operator):_
+the hub itself serves the page, from the hub's own sessions and
+configuration, so that no laptop or manager host has to be up for it. The hub
+runs no source checkout: its plugin host and the monitor come from the Agent
+Harbor package. The campaign map it uses is the one published to the hub, not
+a file on m4.
+
+Design: [Deployment: a packaged server runs plugins](#deployment-a-packaged-server-runs-plugins).
 
 ## Status and Stability
 
@@ -1112,6 +1192,12 @@ first-party server-driven-UI story, the host provides a small client runtime.
   HTML + declarative bindings, never plugin JavaScript. A buggy plugin can
   corrupt its own box's HTML but cannot execute script in the AH page, read
   another contribution's DOM, or crash the WebUI.
+- **Styling.** ☐ Planned, approved 2026-12-17: a fragment built with the Extension Page Kit
+  (`class="ah-kit"` on its root) gets the WebUI's controls and follows every
+  theme live, with no `<style>` of its own; its `renderTui` uses `ah-tui-kit`
+  ([Design-System/UI-Kit.md](Design-System/UI-Kit.md)). The kit is the
+  WebUI's own stylesheet and runtime code, so the trust boundary above is
+  unchanged.
 
 **TUI (ANSI terminal frame).**
 
@@ -1203,7 +1289,6 @@ enforced at the boundary.
   hands the consumer a **registry handle** (`forges.detect(repo) → [provider…]`)
   — the same "registry of typed provider adapters with runtime detection"
   idiom the Rust core already uses in
-  [`cloud-providers`](../crates/cloud-providers) (`ProviderRegistry`) and
   [`ah-agents`](../crates/ah-agents) (`AgentExecutor`), lifted into the
   plugin layer.
 - **Brokering + credential ownership.** Cross-plugin calls route through the
@@ -1281,11 +1366,12 @@ granted at install; "trusted-ish" still means _scoped_.
 | Capability                                                                                                                      | Grants                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Backed by                                                                                                                                              |
 | ------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `data.read`                                                                                                                     | Scoped, tenant-safe read of the `ah-analytics` rollup + event stream, honoring the host's current scope + time range                                                                                                                                                                                                                                                                                                                                                                                               | [`ah-analytics`](../crates/ah-analytics) views                                                                                                         |
-| `timeseries`                                                                                                                    | A plugin-namespaced append/query time-series store; host owns retention + rollup                                                                                                                                                                                                                                                                                                                                                                                                                                   | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
+| `timeseries`                                                                                                                    | A plugin-namespaced append/query time-series store; host owns retention + rollup (◐ served by the JavaScript plugin host from its own store, CFM-M1; [Time series](#time-series))                                                                                                                                                                                                                                                                                                                                  | `ah-analytics` substrate (plugin-namespaced series)                                                                                                    |
 | `secrets`                                                                                                                       | Named secrets from the host secret store (e.g. `github_token`)                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Host secret store                                                                                                                                      |
 | `network`                                                                                                                       | Egress to an allow-listed host set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Host egress proxy                                                                                                                                      |
 | `webhook`                                                                                                                       | An inbound, signature-verified route `POST /extensions/{plugin}/webhook`                                                                                                                                                                                                                                                                                                                                                                                                                                           | `ah-rest-server`                                                                                                                                       |
 | `poll`                                                                                                                          | A managed poll scheduler with durable cursors (watermark resume)                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Host scheduler                                                                                                                                         |
+| `storage` (◐ CFM-M1, [PF-AREQ7](#pf-areq7))                                                                                     | A private directory per `(tenant, plugin)` on the server's disk, persisting across restarts ([Plugin storage](#plugin-storage))                                                                                                                                                                                                                                                                                                                                                                                    | The plugin host's state root                                                                                                                           |
 | `sessions.read`                                                                                                                 | Read-only, tenant-scoped visibility of the server's sessions (id, description, status, awaiting input, last change, host); never their content                                                                                                                                                                                                                                                                                                                                                                     | `ah-rest-server` session store                                                                                                                         |
 | `repositories.read` (◐ implemented, protocol 1.7, RSF-M3; _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._) | Read-only, tenant-scoped Git-visible facts of repositories the tenant's model holds (branches, tips, default branch, freshness, ahead/behind, containment), and interest registration by forge URL for the repositories the plugin's own options name in fields marked `format: repository-url`, at most 200 per plugin per tenant (_Approved 2026-11-30 by ZK (option fields that name repositories are marked format: repository-url)._ _Approved 2026-11-30 by ZK (the 200-repository cap counts per tenant)._) | `ah-repository-fetcher` model ([Repository-State-Fetcher.md](Repository-State-Fetcher.md#promotion-monitor-plugin-capability-repositoriesread-rsf-m3)) |
 
@@ -1444,6 +1530,87 @@ the repositories its own options name.
   whose model changed, and only for a plugin holding a live interest in
   that canonical form for that tenant and granted the capability. The host
   refuses a malformed prefix or comparison `invalid` itself.
+
+### Time series
+
+◐ Implemented in the JavaScript plugin host (CFM-M1; serves
+[PF-AREQ6](#pf-areq6); approved 2026-12-16 by ZK). A plugin granted
+`timeseries` (`"capabilities": { "timeseries": true }`) gets
+`ctx.timeseries`:
+
+- **`append(series, points)`** stores up to 1000 points per call. A point is
+  `{ ts, value, unit?, labels? }`. `ts` is milliseconds since the epoch or an
+  RFC 3339 time. `value` is a finite number. `labels` holds at most 32 string
+  pairs, each key matching `[A-Za-z0-9_.-]{1,64}` and each value at most 256
+  bytes. `unit` is at most 32 bytes. The series name matches
+  `[A-Za-z0-9_.:-]{1,128}`. The call resolves `{ appended }` only after the
+  points are on disk. A malformed call is refused `invalid` and stores
+  nothing.
+- **`query(series, { from?, to?, labels?, latestBy?, perGroup?, limit? })`**
+  returns `{ points, truncated }`, oldest first. `from` and `to` bound `ts`,
+  inclusive. `labels` keeps the points whose labels include every pair
+  given. `latestBy` (an array of label keys) groups the points by those
+  labels' values and keeps the newest `perGroup` (default 1, at most 100) of
+  each group. `limit` (default and maximum 10,000) caps the answer, keeping
+  the newest, and sets `truncated` when points were dropped. Points with
+  equal `ts`, `value`, `unit` and labels are returned once.
+- **Isolation.** Every series is keyed by `(tenant, plugin, series)`: no
+  parameter names another plugin or tenant. A shared-tier worker is refused
+  (`shared-tier`), and a plugin that did not declare the capability is
+  refused (`not-granted`), before anything is read.
+- **Retention (host-owned).** The host keeps at most 50,000 points per series
+  and drops points older than 400 days. It compacts a series when its file
+  has grown a quarter past that cap. A deployment may lower both with
+  `AH_PLUGIN_HOST_TIMESERIES_MAX_POINTS` and
+  `AH_PLUGIN_HOST_TIMESERIES_MAX_AGE_DAYS`.
+- **Where it lives.** One append-only JSON Lines file per series under
+  `<state root>/tenants/<tenant>/plugins/<plugin>/timeseries/`. The state
+  root is the plugin host's, as for [Plugin storage](#plugin-storage). The
+  files are the host's, not the plugin's: the plugin reaches them only
+  through `ctx.timeseries`, and they are not inside its storage directory.
+  Writes to one series are serialized in the host, and compaction replaces
+  the file atomically (written beside it, then renamed).
+- **Refusals.** `not-granted`, `shared-tier`, `invalid`, `unavailable` (a host
+  with no state root; the in-process batch host and live session host keep
+  none and answer every such call `unavailable` at once) and `failed` (the
+  disk write or read failed; the reason goes to the host's stderr). A plugin
+  treats a code it does not know as `failed`.
+- **The wire.** The calls are answered inside the JavaScript host: no line
+  goes to the core, so the frozen Host→Core `timeseries/append` and
+  `timeseries/query` lines stay as specified and unused. Moving the store
+  into `ah-analytics`, so that plugin series can be correlated with core
+  metrics, is a later step: it would use those lines and add a reply method
+  as a new additive minor.
+
+### Plugin storage
+
+◐ Implemented in the JavaScript plugin host (CFM-M1; serves
+[PF-AREQ7](#pf-areq7); approved 2026-12-16 by ZK). A plugin that declares
+`"capabilities": { "storage": ["dir"] }` gets
+`ctx.storage.dir()`, which resolves to the absolute path of its private
+directory and creates it (mode `0700`) on first use.
+
+- **Per tenant and plugin.** The directory is
+  `<state root>/tenants/<tenant>/plugins/<plugin>/storage/`. Each path
+  segment is percent-encoded, with `.` encoded too, so no tenant or plugin
+  id can name another directory. A shared-tier worker is refused
+  (`shared-tier`), and a plugin without the declaration is refused
+  (`not-granted`).
+- **The state root** is `AH_PLUGIN_HOST_STATE_DIR` when set, else
+  `$XDG_STATE_HOME/agent-harbor/plugin-host`, else
+  `~/.local/state/agent-harbor/plugin-host`. A host with no usable state
+  root (a relative `AH_PLUGIN_HOST_STATE_DIR`, no home directory, or an
+  in-process batch host or live session host) refuses `unavailable`. The layout under
+  the root is a contract: an Extension's own tools, such as a CLI that hands
+  files to its plugin, compute the same path for the same tenant and plugin.
+- **What the host does not do.** It sets no quota and does not clean the
+  directory. It does not stop plugin code from reaching other paths: like
+  every other grant, the capability is a declaration that install prompts
+  for, and a marketplace review checks, within the trusted-ish tier
+  ([Trust and Security Model](#trust-and-security-model)).
+- **Install prompt.** `storage.dir` is prompted for on its own line. ☐ The
+  Rust install planner (`ah_plugin_protocol::marketplace::requested_capabilities`)
+  does not list it yet (CFM-M6); the JavaScript host's planner does.
 
 ## Plugin Options
 
@@ -2041,6 +2208,283 @@ The goal is thorough golden coverage **without ballooning the git repo**.
   so packets are stable across runs — a prerequisite for byte-exact goldens and
   cheap diffs.
 
+## Deployment: a packaged server runs plugins
+
+> **Status:** ☐ Proposed 2026-12-17 (PMON-M7 to PMON-M9 in
+> [2026-11-04-Promotion-Monitor.milestones.org](../milestones/2026-11-04-Promotion-Monitor.milestones.org)).
+> Serves [PF-AREQ8](#pf-areq8). Until it is built, the supervisor starts the
+> JavaScript host only from a source checkout (`tsx` and `serve.ts`, found
+> upward from the working directory or named in the environment), and no Nix
+> output ships the host or a plugin.
+
+The JavaScript plugin host and the plugins Agent Harbor bundles ship in the
+Agent Harbor package. A server installed from that package runs plugins
+with nothing else on the machine.
+
+### The packaged plugin host
+
+Serves [PF-AREQ8](#pf-areq8).
+
+- **One Nix output,** `agent-harbor-plugin-host`
+  (`nix/plugin-host.nix`, to be added by PMON-M7). It holds:
+  - `share/agent-harbor/plugin-host/serve.mjs`: `serve.ts` and the host
+    modules it imports, compiled to JavaScript at build time, with their
+    runtime dependencies (`ajv`, `re2js`) bundled in. `worker.mjs` sits beside
+    it, because the host starts each worker from the file next to its own
+    module.
+  - `share/agent-harbor/plugins/<id>/`: each bundled plugin package, a
+    directory holding `ah-plugin.json`, copied as it is in
+    `js-libs/plugin-host/plugins/`. Today that is `promotion-monitor` and
+    `cloud-fit-monitor`. The test sample `hello-panel` is not shipped.
+  - `bin/ah-plugin-host`: a launcher that runs `serve.mjs` with the Node.js
+    the package was built with (a Nix store path, so the host never takes a
+    `node` from `PATH`). By default the host speaks the protocol on its
+    stdin and stdout, as a child of the supervisor. With `--listen-fd` it
+    speaks it on the one connection it accepts from a socket that systemd
+    passes (fd 3), and exits when that connection closes
+    ([The fleet hub](#the-fleet-hub)).
+- **Narrow source.** The derivation's source is `js-libs/plugin-host` (its
+  `src/`, `plugins/`, `package.json`) and the workspace's lockfile entries for
+  its dependencies, and nothing else, so an edit elsewhere in the tree (a
+  spec, a crate) does not rebuild it.
+- **The server package names it** as `passthru.pluginHost`, so a deployment
+  takes the host that was built from the same revision as the server.
+- **How the supervisor finds it.**
+  - `AH_PLUGIN_HOST_RUNNER`, when set, is the program that runs the serve
+    entry: `bin/ah-plugin-host`, or `node`. `AH_PLUGIN_HOST_TSX_BIN`, the
+    variable used before, keeps working as a synonym.
+  - `AH_PLUGIN_HOST_SERVE_ENTRY` is the entry: `serve.mjs` in a package,
+    `serve.ts` in a source checkout. The launcher needs no entry; when the
+    runner is `bin/ah-plugin-host` the supervisor passes none.
+  - Neither set: the source-checkout search, as before (`node_modules/.bin/tsx`
+    and `js-libs/plugin-host/src/serve.ts`, upward from the working directory).
+  - `AH_PLUGIN_HOST_PLUGINS_DIR` stays required: no plugins directory, no
+    host. A packaged deployment points it at the package's
+    `share/agent-harbor/plugins`.
+  - When the variables name a file that does not exist, the server logs
+    `plugin_host_unavailable reason=<variable> path=<path>` once and starts
+    without plugins, as it does with the gate off. It does not crash-loop the
+    host.
+- **A read-only plugins directory.** The package's plugins directory is in the
+  Nix store. A server whose plugins directory is not writable, or that runs in
+  socket mode, changes no plugin package. It refuses with
+  `plugins-dir-read-only`, naming the directory, and writes nothing:
+  - an Extension install that would stage a `[[ui_plugins]]` part;
+  - an Extension update that would replace one (`POST /api/v1/extensions/update`);
+  - an automatic update, which it does not attempt. Its auto-update pass
+    skips such an Extension and logs `plugins-dir-read-only` once.
+
+  Its bundled plugins are enabled and configured as usual
+  ([Shared and Tenant Tiers](#shared-and-tenant-tiers-experimental),
+  [Plugin Options](#plugin-options)). A new plugin version reaches it only
+  with a new package.
+
+### The fleet hub
+
+Serves [PF-AREQ8](#pf-areq8).
+
+On the fleet hub the plugin host runs as **its own systemd service, as a
+different user from the hub**, and the hub never runs plugin code itself.
+_audit-mgr's security requirement (2026-12-17, review of 96a73375f4), pending
+the operator's approval, before plugins are enabled on a server that holds
+key material:_ the hub's executor CA, token-signing key and enrollment
+database are files, and only a different user keeps plugin code from reading
+them. An environment allowlist does not.
+
+The NixOS module `ah-fleet-hub`
+([`nix/nixos-modules/ah-fleet-hub.nix`](../nix/nixos-modules/ah-fleet-hub.nix))
+has a `plugins` option set. `plugins.enable` (default off) adds what
+follows.
+
+**The shared directory and socket.** `/run/ah-plugin-host/` is created by
+`systemd-tmpfiles`, owned by the hub's user, group `ah-plugin-host`, mode
+`2750` (setgid, so what the hub writes there belongs to the group). It holds
+two things and nothing else:
+
+- `host.sock`, the listening socket of `ah-plugin-host.socket`, created by
+  systemd, owned by `root:ah-plugin-host`, mode `0660`;
+- `enablement.json`, the enablement and options projection the hub writes
+  (`AH_PLUGIN_HOST_ENABLEMENT_FILE`), owned by the hub's user, group
+  `ah-plugin-host`, mode `0640`. The host reads it on every connection, and
+  `plugin/options` still carries option changes in-band.
+
+The hub's service gets `SupplementaryGroups=ah-plugin-host`. Nothing else of
+the hub's is shared with the host.
+
+**`ah-plugin-host.service`.** It is socket-activated (`Accept=no`). Its
+`ExecStart` is `bin/ah-plugin-host --listen-fd` from `plugins.package`
+(default: the server package's `passthru.pluginHost`), a Nix store path, and
+its plugins directory is that package's `share/agent-harbor/plugins`. Nothing
+is installed, updated or fetched at run time. The service runs with:
+
+- `DynamicUser=yes` and `SupplementaryGroups=ah-plugin-host`;
+- `StateDirectory=ah-plugin-host`, which is the host's state root
+  (`AH_PLUGIN_HOST_STATE_DIR`). Plugin [storage](#plugin-storage) and
+  [time series](#time-series) live there, not under the hub's state;
+- filesystem: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`,
+  `PrivateDevices=yes`, `TemporaryFileSystem=/run`, with only
+  `/run/ah-plugin-host/enablement.json` bound back read-only
+  (`BindReadOnlyPaths=`). Also `InaccessiblePaths=` over the hub's state
+  directory and over `/nix/var/nix/daemon-socket` (the Nix daemon can fetch
+  and build). `/run` being empty also hides `/run/agenix`, D-Bus
+  (`/run/dbus`), systemd-resolved and the systemd private sockets
+  (`/run/systemd`), and the hub's runtime directory;
+- **no network of any kind:** `PrivateNetwork=yes`, which also leaves the
+  host no abstract unix socket outside its own namespace,
+  `RestrictAddressFamilies=AF_UNIX`, and `IPAddressDeny=any`. The listening
+  socket systemd passes still works, because a passed descriptor does not
+  depend on the namespace. The plugin host needs no network. A plugin reaches
+  GitHub only through the server's [`core:github`](#core-providers), and the
+  packaged plugins declare no `network` capability. A plugin that declares
+  `network` cannot work on the hub, and the host logs
+  `plugin_network_unavailable plugin=<id>` once;
+- process: `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=` and
+  `AmbientCapabilities=`, `ProtectKernelTunables=yes`,
+  `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`,
+  `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`,
+  `ProtectProc=invisible`, `ProcSubset=pid`, `RestrictNamespaces=yes`,
+  `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`,
+  `SystemCallArchitectures=native`, `SystemCallFilter=@system-service`
+  and `~@privileged @resources`, `UMask=0077`. `MemoryDenyWriteExecute=` is
+  not set, because V8's JIT compiler needs writable executable memory;
+- no credential at all: no `LoadCredential=`, and no token in its
+  environment.
+
+**The hub connects instead of spawning.** `AH_PLUGIN_HOST_SOCKET=<path>`
+puts the supervisor in socket mode. It connects to the socket and speaks the
+same NDJSON [Plugin Protocol](#plugin-protocol) it speaks over a child's
+stdio. It never starts a host process, and it refuses to start in socket mode
+when `AH_PLUGIN_HOST_RUNNER`, `AH_PLUGIN_HOST_TSX_BIN` or
+`AH_PLUGIN_HOST_SERVE_ENTRY` is also set. What each supervision action
+becomes:
+
+- spawn: connect;
+- stop, and the stop of a reload: close the connection. The host stops its
+  workers and exits when its connection closes, and the next connection
+  starts it again;
+- a crash: the connection ends, and the supervisor reconnects with the same
+  backoff it uses for restarts.
+
+The supervisor's pid slot stays empty in socket mode, because systemd owns
+the process.
+
+**Who may use the plugin routes on the hub.** The hub's `/api/v1/plugin/*`
+routes (the frame and inbox streams, events, resize, enable, disable) need a
+**user login**. On the hub the fallback that takes the tenant from the request
+(`X-AH-Tenant`, `?tenant=`, the default `t1`;
+[Shared and Tenant Tiers](#shared-and-tenant-tiers-experimental)) is off:
+the tenant is always the logged-in user's organization, and a request without
+a user login is refused `401`. Machine, fleet and executor credentials
+(executor SVIDs, enrollment and bootstrap tokens, fleet API keys) are refused
+`403` on these routes. `POST /api/v1/plugin/enable` and `.../disable` need the
+**Organization owner or operator** role of the user's organization, the same
+role as the [options write](#publishing-options-to-a-server).
+
+**The GitHub token** stays with the server:
+
+- `plugins.githubTokenFile` is passed to `ah-fleet-hub.service` only, through
+  `LoadCredential=`. The server accepts a credential file only when it is
+  `0600` and owned by its own user, and a `LoadCredential=` file is
+  neither. So the hub's start script copies it, running as the hub's user,
+  into the hub's `0700` runtime directory as a `0600` file, as it already
+  does for the API keys. It then sets `AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE` to
+  the copy. The server makes the GitHub calls for `core:github` with it
+  ([PF-AREQ5](#pf-areq5)).
+- **Which tenants may use it:** `plugins.githubTokenTenants`, a non-empty
+  list, passed as `AH_PLUGIN_FORGE_GITHUB_TENANTS`. The server offers
+  `core:github` only to plugins enabled for one of these tenants. Any other
+  tenant is offered no core provider, even when it enables the monitor, so a
+  tenant cannot read the token's organization through the hub. The module
+  refuses a token without the list. On this hub the list is the one tenant of
+  the operator's organization.
+- **What the hub may do with it on a plugin's behalf** (audit-mgr's
+  requirement, 2026-12-17): only the read-only calls on this allowlist, which
+  lives in `CoreGithubProvider::invoke`
+  ([`plugin_forge_github.rs`](../crates/ah-rest-server/src/plugin_forge_github.rs)).
+  The `forge.provider@1.1` methods are `id` and `capabilities` (answered
+  without a request), and `getBranches`, `listBranches`, `compareRefs` and
+  `listPullRequestHeads`. Each is one GraphQL **query** that the server
+  builds from the method's validated arguments (an `owner/name`, ref names, a
+  branch prefix), sent to one endpoint, `POST` to the configured GraphQL URL
+  (`https://api.github.com/graphql` by default). A plugin never supplies
+  query text, a URL, a REST path or headers. The server sends no GraphQL
+  mutation and no REST request. Any other method is refused `unsupported`,
+  and a repository on another forge is refused `invalid`. Adding a method to
+  the allowlist is a spec change.
+- **What the token is:** a fine-grained personal access token whose resource
+  owner is the one organization the monitor reads, with access to that
+  organization's repositories only, and read-only repository permissions:
+  Metadata, Contents, Pull requests and Commit statuses, all Read; no
+  organization or account permission, and no write. If minting it shows that
+  the check rollup needs one more read permission, that one is added, read
+  only, and recorded here. Its expiry is at most 90 days.
+- **Rotation:** a new token is minted before the old one expires (the
+  operator, or an agent under the operator's minting rule, audited). It is
+  re-encrypted as the same agenix secret, and it takes effect at the hub's
+  next system switch, which restarts the hub. The old token is revoked once
+  the hub runs with the new one.
+- **Revocation:** revoking the token on GitHub (the operator's token
+  settings, or the organization's personal access token settings) cuts it
+  off at once. The server then gets `401` from GitHub, and the monitor shows
+  that reading GitHub failed. Nothing on the hub has to change for the
+  revocation to take effect.
+
+Enabling a plugin for a tenant, and its options, are tenant configuration
+that the hub keeps in its database (`POST /api/v1/plugin/enable`,
+[Publishing options](#publishing-options-to-a-server)). None of it is in the
+NixOS module, so changing it needs no rebuild and no restart.
+
+**How this is checked.** `systemd-analyze security ah-plugin-host.service`
+rates the unit `OK` or better. A NixOS VM test runs the unit next to the hub
+and checks, from inside the unit's sandbox (a probe plugin, or `systemd-run`
+with the unit's properties), that it:
+
+- cannot read the hub's state directory, its key files or `/run/agenix`
+  (`EACCES` or `ENOENT`);
+- cannot open an `AF_INET` or `AF_INET6` socket;
+- cannot connect to the Nix daemon's socket, D-Bus, systemd-resolved, the
+  systemd private socket, or an abstract unix socket that the hub's side
+  listens on;
+- has no token in its environment.
+
+The same test checks that the hub still gets the monitor's frames over the
+socket, that `/api/v1/plugin/*` refuses an unauthenticated request and an
+executor credential, and that a tenant outside
+`plugins.githubTokenTenants` is offered no `core:github`.
+
+The hub's sessions are the fleet's sessions, so the monitor's
+[`sessions.read`](#sessions-read) on the hub sees every fleet session of
+its tenant. It needs no other source to find the session that owns a
+repository.
+
+### Publishing options to a server
+
+Serves [PF-AREQ8](#pf-areq8) and [PF-AREQ2](#pf-areq2).
+
+The promotion monitor's campaign map changes whenever the promotions manager
+starts or ends a campaign. It is a plugin option (`campaigns`,
+[Plugin Options](#plugin-options)), so it belongs to the server that runs
+the plugin, and whoever runs the campaigns publishes it there:
+
+- `PUT /api/v1/extensions/{name}/options?scope=tenant`
+  ([REST API](REST-Service/API.md) § Extensions), for a plugin's declared
+  options. The server validates each value against the plugin's manifest
+  (type, and a `json` option's `schema`, [Extensions](Extensions.md)). A value
+  that fails is refused, `400` with the key and the schema error, and nothing
+  is written. A valid request writes the keys into the caller's tenant's
+  `extensions` fragment and sends the running host `plugin/options` at once,
+  as a configuration reload does. The caller needs the **Organization owner or
+  operator** role of the tenant's organization.
+  Only the `tenant` scope is served for plugin options; the other scopes are
+  refused `400 scope-unsupported` until a plugin reads them.
+- `ah extensions options <NAME> --set KEY=VALUE … [--api-base-url <hub>]`
+  ([CLI](CLI/extensions.md)) uses that endpoint in Remote Mode, with the
+  caller's login to that server. `--set campaigns=@<file>` reads a `json`
+  value from a file.
+- The promotions manager runs that command whenever its map changes. Its
+  `~/.local/state/promotions/campaigns.json` stays its working copy; the hub
+  never reads it.
+
 ## Trust and Security Model
 
 - **Two tiers under one marketplace.** The Plugin Framework is the _lighter_
@@ -2055,7 +2499,9 @@ The goal is thorough golden coverage **without ballooning the git repo**.
   host.
 - **Data isolation.** `data.read` and `timeseries` are scope-checked against the
   viewer's tenant and the host's current scope. A plugin cannot read outside its
-  granted scopes or another plugin's namespaced series. `sessions.read` returns
+  granted scopes or another plugin's namespaced series. A plugin's `storage`
+  directory and its series are keyed by `(tenant, plugin)`
+  ([Time series](#time-series), [Plugin storage](#plugin-storage)). `sessions.read` returns
   only the asking worker's tenant's sessions, only their identifying fields,
   and only to a plugin that declared it ([Sessions read](#sessions-read)).
 - **Credential isolation.** Secrets are held by the provider that declares them,
@@ -2066,6 +2512,51 @@ The goal is thorough golden coverage **without ballooning the git repo**.
 - **Resource budgets.** Per-frame size and per-contribution frame-rate budgets
   prevent a plugin from wedging the render loop; workers are killed and
   restarted with backoff on crash or budget breach.
+- **Plugins on a server that holds key material** (the fleet hub holds the
+  executor CA, the token-signing key and the enrollment database). Before
+  plugins are enabled on such a server, all of the following must hold
+  (audit-mgr's security requirements and fleet-review-2's review, 2026-12-17,
+  pending the operator's approval):
+  - the plugin host runs as a different user from the server, in its own
+    hardened systemd unit that cannot read the server's state or secrets, has
+    no network and no other local socket, and the server never runs plugin
+    code ([The fleet hub](#the-fleet-hub));
+  - only packaged plugins run, pinned by Nix store path. The plugins
+    directory is the package's, read-only, nothing is fetched at run time, and
+    Extension installs, updates and automatic updates are refused
+    (`plugins-dir-read-only`);
+  - no credential reaches the plugin host. The GitHub token is fine-grained,
+    read-only, limited to one organization, readable only by the server's
+    service, offered only to the tenants on its list, and used only for the
+    allowlisted read-only calls;
+  - the plugin routes need a user login, take the tenant from that login
+    only, and refuse machine credentials. Enabling a plugin and writing its
+    options need the Organization owner or operator role;
+  - `sessions.read` gives the monitor only session identity fields, never
+    content ([Sessions read](#sessions-read)).
+- **The tenant of each request is the host's to say, and the core's to
+  check.** The host tags every line it sends the core (`sessions/query`,
+  `repositories/*`, `service/invoke`) with the tenant of the worker that asked.
+  A plugin cannot name another tenant. The core answers only within that
+  tenant and only for a plugin enabled and granted there, whether the host
+  runs as a child or as a separate service.
+- **The plugin host's environment** carries no credential and no variable
+  naming a key file or the server's state, on every server and not only the
+  hub. Today the supervisor passes the server's environment on, minus the
+  server secrets (`ah_core::server_secrets`) and `GH_TOKEN`/`GITHUB_TOKEN`.
+  A host the supervisor starts is started from an explicit allowlist
+  instead: `PATH`, `HOME`, `TMPDIR`, `TZ`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+  `XDG_STATE_HOME`, `AH_EXPERIMENTAL_PLUGINS`, `AH_PLUGIN_COMMERCIAL`, and
+  the host's own settings `AH_PLUGIN_HOST_PLUGINS_DIR`,
+  `AH_PLUGIN_HOST_ENABLEMENT_FILE`, `AH_PLUGIN_HOST_STATE_DIR`,
+  `AH_PLUGIN_HOST_CORE_PROVIDERS`, `AH_PLUGIN_HOST_SERVICE_TIMEOUT_MS`,
+  `AH_PLUGIN_HOST_SESSIONS_TIMEOUT_MS`, `AH_PLUGIN_HOST_TIMESERIES_MAX_POINTS`
+  and `AH_PLUGIN_HOST_TIMESERIES_MAX_AGE_DAYS`. On Windows the variables
+  Node.js needs to start are added. A debug build (the test suites) also
+  passes `AH_PLUGIN_HTTP_FIXTURES`. A release build never does. Anything else
+  the server has, such as `AH_HOME` or a key file's path, does not reach it.
+  Where the host shares the server's user, this hides paths but does not
+  protect files. That is why the hub runs the host as a different user.
 
 ## Relationship to Existing Systems
 
@@ -2095,11 +2586,11 @@ The goal is thorough golden coverage **without ballooning the git repo**.
 (see [Packaging](#packaging-plugins-and-extensions)). The **Plugin Framework** (this
 spec) is the technical contract for the plugin part of an extension. The former
 "Extras Framework" document — the `EXTRAS="nix,direnv"` environment installer —
-has been renamed to [Cloud Setup Mixins](Cloud-Setup-Mixins.md) to free the name,
-and the stale [Notification Routing](Notification-Routing.md) reference to it as
-"the AH plugin loader" now points here. (The `EXTRAS` environment variable is
-retained in that subsystem for backward compatibility and is unrelated to the
-marketplace.)
+was renamed to Cloud Setup Mixins to free the name, and the stale
+[Notification Routing](Notification-Routing.md) reference to it as "the AH plugin
+loader" now points here. That installer and its `EXTRAS` environment variable are
+retired ([Cloud-Environments.md](Cloud-Environments.md) § What this replaces); neither
+was related to the marketplace.
 
 ## Open Questions
 
@@ -2137,7 +2628,7 @@ item is called out at the end.
    **OSS dashboard Input-Required inbox** as _actionable_ items alongside agent
    tasks.
 7. **Naming.** _Resolved:_ "Extensions" is the marketplace; the old installer doc is
-   now [Cloud Setup Mixins](Cloud-Setup-Mixins.md); this spec is the Plugin
+   became Cloud Setup Mixins, since retired; this spec is the Plugin
    Framework. See [Naming](#naming-extensions-plugins-and-cloud-setup-mixins).
 
 **Resolved in X3 (was the last open item — the `inbox-item` UX design).**
@@ -2172,3 +2663,11 @@ item is called out at the end.
 
   Both are implemented + tested in `crates/ah-plugin-protocol`
   (`inbox.rs::InboxModel`, `tests/inbox_item.rs`).
+
+**A separate user for the plugin host on a key-holding server
+(2026-12-17).** audit-mgr's security requirement, pending the operator's
+approval: it is required before plugins are enabled on such a server, and it
+is built as the hub's own systemd unit ([The fleet hub](#the-fleet-hub)).
+It does not wait for a general sandboxed spawner (SEC-869). Recorded from
+audit-mgr's review of 96a73375f4
+(`high-mem-server:~/audit-mgr/findings/pmon-hub-plugin-host-clearance.md`).

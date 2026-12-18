@@ -116,12 +116,16 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // Its handler authorizes it itself — single-user servers only, and only
     // the session's recorded origin may register it again
     // (`handlers::direct_sessions`).
+    // A launcher's registration of its session's connector record (M8 E2b)
+    // is authorized by its registration token, which names the session and
+    // its organization (`handlers::session_connector_records`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
             | "/api/v1/sessions/:id/direct"
+            | "/api/v1/sessions/:id/connector-record"
     ) {
         return false;
     }
@@ -1746,6 +1750,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
@@ -2004,6 +2010,22 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::ProxyOverloadHold(event) => format!(
+            "Provider overload {}{}: {} hand-offs, held {} ms",
+            String::from_utf8_lossy(&event.phase),
+            if event.outcome.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", String::from_utf8_lossy(&event.outcome))
+            },
+            event.handoffs,
+            event.held_ms
+        ),
+        SessionEvent::OverloadResume(event) => format!(
+            "Overload resume {}: {}",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.reason)
+        ),
         SessionEvent::SessionSupervision(event) => {
             format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
         }

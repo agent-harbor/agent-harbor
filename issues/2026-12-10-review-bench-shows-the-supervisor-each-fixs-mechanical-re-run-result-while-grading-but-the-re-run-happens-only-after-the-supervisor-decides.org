@@ -1,0 +1,59 @@
+#+TITLE: Review-bench shows the supervisor each fix's mechanical re-run result while grading, but the re-run happens only after the supervisor decides
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Match-Ratings.md § Controls on the comparisons; specs/Review-Bench/Supervisor-Checks.md § 2; specs/Review-Bench/Security-and-Privacy.md; specs/Review-Bench/Data-Sources.md (=record= mode)
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Match-Ratings.md:113-115, a control on fix comparisons: "The supervisor sees,
+  for each fix, the mechanical re-run result, the verification result and the
+  diff size, so a longer fix is not mistaken for a better one."
+
+* Expected
+
+  The other pages place the re-run after the decision, or nowhere:
+  - Supervisor-Checks.md:40-41: "After the supervisor decides, the substrate
+    re-runs each finding's demonstrating test".
+  - Security-and-Privacy.md:10-12: the checks re-run tests "after the reviewed
+    run has finished".
+  - Data-Sources.md:72-74: =record= mode has no mechanical re-run at all; only
+    =check= adds it, "which can also run afterwards".
+  The supervisor grades fixes in the same session as it decides, so the result
+  cannot be in front of it. Moving the re-run before the decision instead would
+  delay every measured merge, change the supervisor's inputs (which measurement
+  must not do), and stop "accepted without evidence" (Supervisor-Checks § 2)
+  being an independent check of the decision. One page must change: either
+  drop the re-run result from the grading inputs, or move the re-run earlier and
+  say what that costs.
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Match-Ratings.md:113-115.
+  - specs/Review-Bench/Supervisor-Checks.md:38-46.
+  - specs/Review-Bench/Security-and-Privacy.md:10-14.
+  - specs/Review-Bench/Data-Sources.md:64-74.
+
+* Related
+
+  - issues/2026-12-10-review-bench-re-runs-each-findings-demonstrating-test-but-the-review-harness-records-no-test-and-blocking-issues-have-no-commit.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Once implemented: in =record= mode, inspect the fix-comparison prompt the
+  supervisor receives. It cannot contain a re-run result. Spec check: the three
+  pages give the re-run the same time.

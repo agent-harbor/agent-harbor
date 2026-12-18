@@ -14,8 +14,14 @@
  * or DOM.
  */
 
+import { format, t, tn } from '../l10n';
 import type { MilestoneProgressResponse, MilestoneFileProgress, MilestoneDetail } from '../api.js';
-import { progressPercent, progressText as bothRatios, type PlanProgress } from './milestone-vm.js';
+import {
+  milestoneRatioText,
+  progressPercent,
+  progressText as bothRatios,
+  type PlanProgress,
+} from './milestone-vm.js';
 
 // =============================================================================
 // Pure helper functions
@@ -71,8 +77,32 @@ export const getStatusColor = (status: string): string => {
  * @returns Formatted string like "3/7 deliverables"
  */
 export const formatDeliverableCounts = (done: number, total: number): string => {
-  return `${done}/${total} deliverables`;
+  // English uses the plural for every count here ("1/1 deliverables"); the
+  // plural helper still lets a translation choose its own form.
+  return format(
+    tn(
+      '{$done}/{$total} deliverables',
+      '{$done}/{$total} deliverables',
+      { total, done },
+      {
+        comment: 'Compact count. done: deliverables checked; total: deliverables listed',
+      },
+    ),
+  );
 };
+
+/** The compact milestone count, "2/5 milestones" (plural for every count in English). */
+const formatMilestoneCounts = (done: number, total: number): string =>
+  format(
+    tn(
+      '{$done}/{$total} milestones',
+      '{$done}/{$total} milestones',
+      { total, done },
+      {
+        comment: 'Compact count. done: milestones completed; total: milestones in the plan',
+      },
+    ),
+  );
 
 /**
  * Formats verification counts into a compact display string.
@@ -87,11 +117,48 @@ export const formatVerificationCounts = (
   failing: number,
   pending: number,
 ): string => {
+  // Each count is its own message; the parts form a comma-separated list.
   const parts: string[] = [];
-  if (passing > 0) parts.push(`${passing} passing`);
-  if (failing > 0) parts.push(`${failing} failing`);
-  if (pending > 0) parts.push(`${pending} pending`);
-  if (parts.length === 0) return 'no tests';
+  if (passing > 0)
+    parts.push(
+      format(
+        tn(
+          '{$passing} passing',
+          '{$passing} passing',
+          { passing },
+          {
+            comment: 'passing: number of passing verification tests',
+          },
+        ),
+      ),
+    );
+  if (failing > 0)
+    parts.push(
+      format(
+        tn(
+          '{$failing} failing',
+          '{$failing} failing',
+          { failing },
+          {
+            comment: 'failing: number of failing verification tests',
+          },
+        ),
+      ),
+    );
+  if (pending > 0)
+    parts.push(
+      format(
+        tn(
+          '{$pending} pending',
+          '{$pending} pending',
+          { pending },
+          {
+            comment: 'pending: number of verification tests not yet run',
+          },
+        ),
+      ),
+    );
+  if (parts.length === 0) return format(t`no tests`);
   return parts.join(', ');
 };
 
@@ -199,10 +266,10 @@ export class MilestoneProgressVM {
    */
   get progressText(): string {
     const progress = this.planProgress;
-    if (!progress) return '0/0 milestones';
+    if (!progress) return formatMilestoneCounts(0, 0);
     const d = progress.deliverables;
-    if (d && d.total > 0) return `${d.done}/${d.total} deliverables`;
-    return `${progress.milestones.done}/${progress.milestones.total} milestones`;
+    if (d && d.total > 0) return formatDeliverableCounts(d.done, d.total);
+    return formatMilestoneCounts(progress.milestones.done, progress.milestones.total);
   }
 
   /**
@@ -211,7 +278,7 @@ export class MilestoneProgressVM {
    */
   get progressSummary(): string {
     const progress = this.planProgress;
-    return progress ? bothRatios(progress) : '0 of 0 milestones';
+    return progress ? bothRatios(progress) : milestoneRatioText({ done: 0, total: 0 });
   }
 
   /**
@@ -225,12 +292,29 @@ export class MilestoneProgressVM {
     const currentMs = file.milestones.find(m => m.id === file.currentMilestone);
     if (!currentMs) {
       // Fallback: just show the ID and summary title
-      return file.summary.currentMilestoneTitle
-        ? `${file.currentMilestone}: ${file.summary.currentMilestoneTitle}`
-        : file.currentMilestone;
+      const id = file.currentMilestone;
+      const title = file.summary.currentMilestoneTitle;
+      return title
+        ? format(
+            t({
+              comment: 'id: milestone ID such as M1; title: the milestone title',
+            })`${id}: ${title}`,
+          )
+        : id;
     }
 
-    return `${currentMs.id}: ${currentMs.title} (${formatDeliverableCounts(currentMs.deliverables.done, currentMs.deliverables.total)})`;
+    const id = currentMs.id;
+    const title = currentMs.title;
+    const counts = formatDeliverableCounts(
+      currentMs.deliverables.done,
+      currentMs.deliverables.total,
+    );
+    return format(
+      t({
+        comment:
+          'id: milestone ID such as M1; title: the milestone title; counts: a compact count such as "3/7 deliverables"',
+      })`${id}: ${title} (${counts})`,
+    );
   }
 
   /**

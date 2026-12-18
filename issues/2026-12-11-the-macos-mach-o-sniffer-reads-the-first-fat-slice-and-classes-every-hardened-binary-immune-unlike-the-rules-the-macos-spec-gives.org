@@ -1,0 +1,75 @@
+#+TITLE: The macOS Mach-O sniffer reads the first fat slice and classes every hardened binary immune, unlike the rules the macOS spec gives
+# cspell:ignore DYLINKER dylinker
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-static-inject/src/macho_sniff.rs (parse_macho_info, MachoInfo::is_dyld_immune)
+  :spec: =specs/Static-Binary-Command-Interception.macOS.md= "Mach-O DYLD-immunity sniffer (Tier 1 mechanism)"
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =crates/ah-static-inject/src/macho_sniff.rs@56b0a9b1b7=:
+  - =parse_macho_info= (lines 92-117): for a fat/universal file it parses the
+    FIRST slice: "Use the FIRST slice's offset (any slice suffices for the
+    dylinker/hardened decision ...)". It does not look for the slice of the
+    running architecture.
+  - =MachoInfo::is_dyld_immune= (lines 77-79) is
+    =!self.has_dylinker || self.hardened_runtime=. The module doc (lines 24-28)
+    says a hardened binary is immune "**without** further parsing the
+    entitlements blob", so a hardened binary that carries
+    =com.apple.security.cs.allow-dyld-environment-variables= is immune too.
+  - The hardened bit is read from the CodeDirectory flags (=CS_RUNTIME=,
+    =code_signature_is_hardened=, lines 167-197), not from the Mach-O header
+    flags.
+
+* Expected
+  =specs/Static-Binary-Command-Interception.macOS.md:426-434@56b0a9b1b7=:
+  - "fat binaries (=0xCAFEBABE=/=0xBEBAFECA=) are walked to the native slice";
+  - "a dynamic binary whose =MH_FLAGS= carry the hardened bit but **not**
+    =allow-dyld-environment-variables= is treated as DYLD-injection-immune".
+
+  =milestones/Static-Binary-Command-Interception.milestones.org= M8 marks the
+  sniffer deliverable done ([X]) with the same rule: "immune iff a Mach-O has
+  no =LC_LOAD_DYLINKER= (static) or is hardened without
+  =allow-dyld-environment-variables=; fat-binary aware".
+
+  The parent spec agrees with the code instead:
+  =specs/Static-Binary-Command-Interception.md:271-273@56b0a9b1b7= "flags a
+  DYLD-immune agent (static / no =LC_LOAD_DYLINKER=, or hardened-runtime
+  =CS_RUNTIME=)", with no entitlement exception.
+
+  Effect of the difference: an agent signed with hardened runtime plus
+  =allow-dyld-environment-variables= (which keeps =DYLD_INSERT_LIBRARIES=
+  working) is refused by the Tier-1 guard on the macOS remote and AgentHarborFS
+  paths, though the macOS spec says it should run with the shim. A universal
+  binary whose slices differ is judged by whichever slice comes first. The
+  over-report is the safe side, so either the spec should state it (as the
+  code comment does) or the sniffer should read the entitlements and the
+  native slice.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - Searched =issues/= and the audit ledger for "Mach-O", "macho",
+    "allow-dyld", "native slice". Only an unrelated codetracer entitlement
+    record.
+
+* Confirmation
+  Not yet confirmed. Unit-test idea for =macho_sniff=
+  (=crates/ah-static-inject=): (1) a fat binary whose first slice is a static
+  x86_64 image and second a dynamic arm64 image; on an arm64 host the spec
+  says not immune, the code says immune. (2) A thin dynamic image whose
+  CodeDirectory sets =CS_RUNTIME= and whose entitlements blob grants
+  =allow-dyld-environment-variables=; the spec says not immune, the code says
+  immune. Control: a thin static image (no =LC_LOAD_DYLINKER=) is immune and a
+  thin dynamic image without =CS_RUNTIME= is not, under both the code and
+  the spec.

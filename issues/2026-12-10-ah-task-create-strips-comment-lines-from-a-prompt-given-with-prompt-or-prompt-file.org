@@ -1,0 +1,54 @@
+#+TITLE: =ah task create= strips =#= lines and blank lines from a =--prompt= or =--prompt-file= prompt, which the spec says is used verbatim
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=TaskCreateArgs::run=, =process_prompt=)
+  :spec: =specs/CLI/task.md= § "4.1 ah task", Input Handling, lines 780-781 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Whatever the prompt source, the local route runs
+  =Self::process_prompt(&task_content, &comment_prefix)=
+  (=crates/ah-cli/src/task.rs:1870-1871@0abed1535a=), and the =--schedule=
+  route does the same (=:2440-2441=). =process_prompt= (=:3418-3448=) drops
+  every line whose trimmed start begins with the comment prefix (=#=, or
+  git's =core.commentString=), trims trailing whitespace, and collapses
+  blank lines. A Markdown prompt loses its headings
+  (=# Goal=, =## Steps=), and a prompt consisting only of headings aborts
+  as empty. The comment-stripping is meant for the editor's hint block.
+
+* Expected
+
+  =specs/CLI/task.md:780@0abed1535a=: "=--prompt <TEXT>=: The CLI MUST use
+  =<TEXT>= verbatim as the task content." Line 781: "=--prompt-file
+  <FILE>=: The CLI MUST read the entire file contents as task content."
+  Comment stripping is specified only for the interactive editor (lines
+  626, 797).
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading: =get_prompt_content= returns the flag/file
+  text (=:3065-3072=), then =process_prompt= is applied unconditionally.
+
+* Related
+
+  =ah repo init= passes its composed prompt through =--prompt=
+  (=crates/ah-cli/src/repo.rs:526=), so a =repo-init.md= override with
+  Markdown headings loses them too.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah task create t1 --prompt $'# Goal\nFix the parser\n\n\n# Notes\nkeep API' --dry-run=
+  (or inspect the recorded task description): the =# Goal= and =# Notes=
+  lines are gone and the blank lines collapsed.

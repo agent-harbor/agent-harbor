@@ -35,6 +35,7 @@ environment:
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   disabled-tools web-fetch | unsupported | weakening: the bare `deny` rule web-fetch the removal falls back to: bare-tool rules: Codex's rules match shell command prefixes only
   checkpointing | unsupported | `features.undo` was removed and `ghost_snapshot` is a legacy no-op
   compaction.threshold | unsupported | the agent takes it as tokens of the launch model's context window, and that window is not recorded for this launch's model

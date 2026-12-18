@@ -136,6 +136,15 @@ pub fn session_event_to_notification(
         // A runner's report to its daemon, never stored or served (Agent
         // Session Supervision §3.3); one that reaches a client is only noted.
         ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
+        ApiSessionEvent::ProxyOverloadHold(evt) => agent_chunk(&format!(
+            "[provider overload {}] {} hand-offs, held {} ms",
+            bytes_to_string(&evt.phase),
+            evt.handoffs,
+            evt.held_ms
+        )),
+        ApiSessionEvent::OverloadResume(evt) => {
+            agent_chunk(&format!("[overload resume] {}", evt.summary()))
+        }
         // A supervision record (Agent Session Supervision §10.1): noted.
         ApiSessionEvent::SessionSupervision(evt) => {
             agent_chunk(&format!("[supervision] {}", bytes_to_string(&evt.phase)))
@@ -1407,6 +1416,27 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "runner_report",
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::ProxyOverloadHold(evt) => json!({
+            "type": "proxy_overload_hold",
+            "sequenceId": bytes_to_string(&evt.sequence_id),
+            "phase": bytes_to_string(&evt.phase),
+            "outcome": bytes_to_string(&evt.outcome),
+            "handoffs": evt.handoffs,
+            "heldMs": evt.held_ms,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::OverloadResume(evt) => json!({
+            "type": "overload_resume",
+            "episodeId": bytes_to_string(&evt.episode_id),
+            "state": bytes_to_string(&evt.state),
+            "reason": bytes_to_string(&evt.reason),
+            "sequenceId": bytes_to_string(&evt.sequence_id),
+            "attempt": evt.attempt,
+            "probe": bytes_to_string(&evt.probe),
+            "prompted": evt.prompted,
+            "attempts": evt.attempts,
+            "timestamp": evt.timestamp,
+        }),
         // The two hand-over events' own wire form is the metadata: it is what
         // the inbox reads, and none of it is withheld.
         ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => {
@@ -1970,6 +2000,82 @@ mod tests {
             }
             _ => panic!("expected status event"),
         }
+    }
+
+    /// The text an overload-resume event shows as an agent chunk, and the
+    /// fields its meta carries (HD-AREQ6). A `wake` has no reason, so it
+    /// shows its attempt and what the probe found instead of an empty
+    /// reason; a close shows how many wakes the episode took.
+    #[test]
+    fn an_overload_resume_wake_shows_its_attempt_and_probe() {
+        let chunk_text =
+            |event: &ApiSessionEvent| match session_event_to_notification("s", event).update {
+                SessionUpdate::AgentMessageChunk {
+                    content: ContentBlock::Text(text),
+                } => text.text,
+                other => panic!("expected an agent chunk, got {other:?}"),
+            };
+        let event = |state: &str, reason: &str| {
+            ApiSessionEvent::overload_resume(
+                "seq#1".to_string(),
+                state,
+                reason,
+                "seq".to_string(),
+                1,
+                50,
+                7,
+            )
+        };
+        let with =
+            |mut event: ApiSessionEvent,
+             edit: &dyn Fn(&mut ah_rest_api_contract::SessionOverloadResumeEvent)| {
+                if let ApiSessionEvent::OverloadResume(resume) = &mut event {
+                    edit(resume);
+                }
+                event
+            };
+
+        let wake = with(event("wake", ""), &|wake| {
+            wake.attempt = 2;
+            wake.probe = b"overloaded".to_vec();
+        });
+        assert_eq!(
+            chunk_text(&wake),
+            "[overload resume] wake 2: probe overloaded"
+        );
+        let prompted = with(event("wake", ""), &|wake| {
+            wake.attempt = 3;
+            wake.probe = b"recovered".to_vec();
+            wake.prompted = true;
+        });
+        assert_eq!(
+            chunk_text(&prompted),
+            "[overload resume] wake 3: probe recovered, typing the prompt"
+        );
+        let opened = event("opened", "turn_ended_after_handoff");
+        assert_eq!(
+            chunk_text(&opened),
+            "[overload resume] opened: turn_ended_after_handoff"
+        );
+        let closed = with(event("closed", "attempts_exhausted"), &|closed| {
+            closed.attempts = 3;
+        });
+        assert_eq!(
+            chunk_text(&closed),
+            "[overload resume] closed: attempts_exhausted after 3 wakes"
+        );
+
+        let meta = session_event_to_notification("s", &prompted).meta.expect("meta");
+        assert_eq!(
+            (
+                meta.get("attempt").and_then(Value::as_u64),
+                meta.get("probe").and_then(Value::as_str),
+                meta.get("prompted").and_then(Value::as_bool),
+            ),
+            (Some(3), Some("recovered"), Some(true))
+        );
+        let meta = session_event_to_notification("s", &closed).meta.expect("meta");
+        assert_eq!(meta.get("attempts").and_then(Value::as_u64), Some(3));
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

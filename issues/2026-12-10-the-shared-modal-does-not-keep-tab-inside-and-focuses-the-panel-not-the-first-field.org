@@ -1,0 +1,65 @@
+#+TITLE: The shared Modal does not keep Tab inside the dialog and focuses the panel, not the first field
+# cspell:ignore lightbox tabindex
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/common/Modal.tsx= (=Modal=); =webui/app/src/test/__tests__/accessibility.test.tsx= (=test_a11y_focus_trap_in_modals=)
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-17 (Dialogs)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =webui/shared/src/components/common/Modal.tsx@70a2eb2cae=:
+
+  - On mount it focuses the panel itself: =if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true })=
+    (=:151-153=). The panel is =tabindex="-1"= (=:216=). Focus does not go to the first field or to the primary action.
+  - The only key handler is Escape (=onKey=, =:140-145=). There is no Tab or Shift+Tab handling, and the page
+    behind is not made =inert= (=git grep -n -E "Tab'|inert|focusTrap" origin/agents -- …/Modal.tsx= finds none).
+
+  Every dialog built on =Modal= is affected: Advanced Launch (=LaunchOptionsModal=), Output inspection, the
+  Workspace template picker, =StepUpPrompt=, =AccountPickerDialog=, =ApiKeyManager=, =PortalApiKeyManager=, the
+  =LiveSessionCard= confirm and =FleetDialog=. Some components trap Tab on their own
+  (=AccountPickerDialog.tsx:119=, =StatusRowChips.tsx:810=, =TaskDetailsShell.tsx:625=); the shared component does not.
+
+  The test that is said to cover this is a placeholder.
+  =webui/app/src/test/__tests__/accessibility.test.tsx:606-625@70a2eb2cae=, =test_a11y_focus_trap_in_modals=, says
+  "Modals not yet implemented in current UI" and ends with =expect(true).toBe(true)=.
+  =milestones/WebUI-E2E-Testing.plan.org:1691-1694@70a2eb2cae= lists it as =status: passing=.
+  =LaunchOptionsModal.dialog.test.tsx= tests Escape only.
+
+  Severity: medium. Accessibility: in every modal, Tab walks out into the
+  dimmed page behind it; WCAG 2.4.3.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:167-172@70a2eb2cae= (POP-17): "Dialogs (=role="dialog"= +
+  =aria-modal="true"=, labelled by their title): focus moves into the dialog (the first field, or the primary action
+  when there is no field), Tab/Shift+Tab cycle inside, Escape closes …, focus returns to the trigger."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the lines above.
+  - Inferred from source, not exercised.
+  - Repro: open Advanced Launch from the home page and press Tab past Apply. Focus moves to the page under the backdrop.
+
+* Related
+
+  - =issues/2026-12-10-the-feedback-lightbox-does-not-trap-focus.org= (ah-ds-a, FB-51; the lightbox does not use =Modal=).
+  - =issues/2026-12-10-the-model-dialog-does-not-take-focus-trap-tab-or-return-focus-to-the-model-chip.org= (ah-ds-a, CARD-21; =ModelSwitchDialog= does not use =Modal=).
+  - =issues/2026-12-10-the-recorded-changes-overlay-and-its-confirms-are-not-dialogs.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: replace the placeholder with a real test: render a =Modal= with two inputs and a button
+    outside it; assert the first input has focus on open; Tab from the last control lands on the first;
+    Shift+Tab from the first lands on the last; the outside button never receives focus.

@@ -8,6 +8,7 @@
  * renderers that ignore `guiStyle` still read.
  */
 
+import { format, t } from '../../l10n';
 import type { Verbosity } from '../activity-presentation.js';
 
 export type GuiStyle = 'executive' | 'compact' | 'detailed' | 'full';
@@ -25,31 +26,58 @@ export interface GuiStyleInfo {
   description: string;
 }
 
+/** The styles; `initial`, `label`, `qualifier` and `description` are getters, read in the current locale. */
 export const GUI_STYLES: Record<GuiStyle, GuiStyleInfo> = {
   executive: {
     id: 'executive',
-    initial: 'E',
-    label: 'Executive',
-    description: 'A summary per finished turn; its work on demand',
+    get initial() {
+      return format(t({ ctx: 'the one-letter mark of the Executive activity feed style' })`E`);
+    },
+    get label() {
+      return format(t({ ctx: 'activity feed style' })`Executive`);
+    },
+    get description() {
+      return format(t`A summary per finished turn; its work on demand`);
+    },
   },
   compact: {
     id: 'compact',
-    initial: 'C',
-    label: 'Compact',
-    qualifier: 'cross-event coalescing',
-    description: 'Messages; each run of tool work in one row',
+    get initial() {
+      return format(t({ ctx: 'the one-letter mark of the Compact activity feed style' })`C`);
+    },
+    get label() {
+      return format(t({ ctx: 'activity feed style' })`Compact`);
+    },
+    get qualifier() {
+      return format(t`cross-event coalescing`);
+    },
+    get description() {
+      return format(t`Messages; each run of tool work in one row`);
+    },
   },
   detailed: {
     id: 'detailed',
-    initial: 'D',
-    label: 'Detailed',
-    description: 'Every tool call on its own row, longer outputs',
+    get initial() {
+      return format(t({ ctx: 'the one-letter mark of the Detailed activity feed style' })`D`);
+    },
+    get label() {
+      return format(t({ ctx: 'activity feed style' })`Detailed`);
+    },
+    get description() {
+      return format(t`Every tool call on its own row, longer outputs`);
+    },
   },
   full: {
     id: 'full',
-    initial: 'F',
-    label: 'Full',
-    description: 'Detailed, plus technical events, full outputs',
+    get initial() {
+      return format(t({ ctx: 'the one-letter mark of the Full activity feed style' })`F`);
+    },
+    get label() {
+      return format(t({ ctx: 'activity feed style' })`Full`);
+    },
+    get description() {
+      return format(t`Detailed, plus technical events, full outputs`);
+    },
   },
 };
 

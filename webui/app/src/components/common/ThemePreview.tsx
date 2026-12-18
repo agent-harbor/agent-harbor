@@ -20,16 +20,18 @@
  * theme).
  */
 
+import { format, t, verbatim } from '@agent-harbor/webui-shared/l10n';
 import { themeInfo, type ThemeId } from '@agent-harbor/webui-shared/lib/themes';
 
 /** The sample's width in a menu item, px (the menu's grid columns are sized from it). */
 export const THEME_PREVIEW_WIDTH_PX = 176;
 
+/** The sample chips: one short status word per tone (a sample, so the words only need to fit). */
 const CHIPS = [
-  ['chip-active', 'Run'],
-  ['chip-success', 'Ok'],
-  ['chip-waiting', 'Wait'],
-  ['chip-error', 'Fail'],
+  ['chip-active', t({ comment: 'A sample status chip in a theme preview: running' })`Run`],
+  ['chip-success', t({ comment: 'A sample status chip in a theme preview: succeeded' })`Ok`],
+  ['chip-waiting', t({ comment: 'A sample status chip in a theme preview: waiting' })`Wait`],
+  ['chip-error', t({ comment: 'A sample status chip in a theme preview: failed' })`Fail`],
 ] as const;
 
 /** One code token in its syntax colour. */
@@ -58,7 +60,7 @@ export function ThemePreview(props: { theme: ThemeId; class?: string }) {
             class="btn btn-primary"
             style={{ height: '18px', padding: '0 6px', 'font-size': '11px' }}
           >
-            Run
+            {format(t({ ctx: 'verb' })`Run`)}
           </span>
           <span
             class="input flex flex-1 items-center"
@@ -69,23 +71,25 @@ export function ThemePreview(props: { theme: ThemeId; class?: string }) {
               color: 'var(--text-muted)',
             }}
           >
-            Search…
+            {format(t`Search…`)}
           </span>
         </div>
         <div class="flex gap-1">
           {CHIPS.map(([tone, label]) => (
             <span class={`chip ${tone}`} style={{ height: '15px', padding: '0 4px' }}>
-              {label}
+              {format(label)}
             </span>
           ))}
         </div>
       </div>
       <div
         class="font-mono whitespace-pre text-[11px] leading-[15px]"
+        dir="ltr"
         style={{ color: 'var(--syntax-foreground)' }}
       >
         {tok('keyword', 'const ')}
-        {'id = '}
+        {/* Sample code: never translated. */}
+        {format(verbatim('id = '))}
         {tok('function', 'load')}
         {tok('punctuation', '(')}
         {tok('string', "'ok'")}
@@ -93,6 +97,7 @@ export function ThemePreview(props: { theme: ThemeId; class?: string }) {
       </div>
       <div
         class="font-mono whitespace-pre rounded-sm text-[11px] leading-[15px]"
+        dir="ltr"
         style={{ 'background-color': 'var(--diff-add-bg)' }}
       >
         <span style={{ color: 'var(--status-success-text)' }}>{'+ '}</span>

@@ -453,6 +453,15 @@ longer supported.
     the failure arrives before any output. Other clients get the HTTP error.
     Over the Responses WebSocket an HTTP-status error is sent as the wrapped
     `{"type": "error", "status": …, "error": {…}}` event.
+  - `repeatForMs`: Optional milliseconds (default: none). Without it the error
+    answers one request and the next request gets the following step. With
+    it the step keeps answering every request with the same error until
+    `repeatForMs` after the step first matched one, and the first request
+    after that gets the following step: a provider that stays overloaded
+    until a set time, however often the client, or a proxy retrying in front
+    of it, asks. The requests answered inside the window do not count toward
+    the mock's runaway-session bound (three requests per timeline event plus
+    ten). `0` is the same as omitting it.
 - `usage`: What this turn COST, as a **directive** to the mocked provider rather
   than an assertion about what the agent reports. The `LlmMockServer` emits
   exactly these numbers in the `usage` block of the response it serves, in
@@ -848,7 +857,7 @@ actual work the agent does in response to LLM instructions.
 - Tool-specific events (mapped to `agentToolUse` internally):
   - `runCmd`: Execute terminal/shell commands. Handled by the **Mock ACP Server** as ACP client terminal methods (`terminal/create`, `terminal/output`, `terminal/wait_for_exit`, `terminal/kill`). Fields: `cmd` (command string; `command` is accepted as an alias, and a `runCmd` with neither is refused rather than run as an empty shell),
     `cwd` (optional working directory), `timeout` (optional milliseconds),
-    `description` (optional description), `run_in_background` (optional boolean). In passthrough mode (see `milestones/ACP.server.status.md`), the Mock ACP Server instructs the client to run a `show-sandbox-execution` command instead of executing directly, so the client’s sandbox/recorder performs the command while streaming output back via ACP terminal notifications.
+    `description` (optional description), `run_in_background` (optional boolean). In passthrough mode (see `docs/archive/milestone-status/ACP.server.md`), the Mock ACP Server instructs the client to run a `show-sandbox-execution` command instead of executing directly, so the client’s sandbox/recorder performs the command while streaming output back via ACP terminal notifications.
   - `grep`: Search for patterns in files. Fields: `pattern`, `path`, `glob`
     (optional glob pattern), `output_mode` (optional:
     content/files_with_matches/count), `-B` (optional before context), `-A`
@@ -1207,6 +1216,23 @@ given `--model` for a model its catalog did not list ran another one
 The server also answers MiniMax's Anthropic-compatible Messages path,
 `POST /anthropic/v1/messages`, as `POST /v1/messages`, so MiniMax Code on a
 Token Plan key reaches it through the capture's redirect of the MiniMax hosts.
+
+#### Antigravity CLI's experiment flags
+
+For `--agent-type agy` the server answers Antigravity CLI's
+`POST /v1internal:listExperiments` with one flag,
+`{"experimentIds": [], "flags": [{"name": "enable-customization-kind-rule",
+"boolValue": true}]}`. Antigravity CLI loads its rules and instruction files
+(`AGENTS.md`, `~/.gemini/config/rules/*.md`, `.agents/rules/*.md`) only when
+the answer turns that flag on: answered `{"experimentIds": []}`, agy 1.5.18
+sent neither, and with the flag alone it sent both in its system instruction's
+`<user_rules>` section, as it does on a Google sign-in (measured 2026-12-12 on
+arch; Google's answer that day held 101 experiment ids and 784 flags, the
+other `enable-customization-kind-*` flags among them). No other flag is sent,
+so the server changes nothing else in what the agent does. Whether Agent
+Harbor sets the flag itself in a real Google session is an open design point
+of [Shared Agent Configuration](Shared-Agent-Configuration/README.md#open-design-points)
+(SAC-AREQ6).
 
 #### Tool Execution Details (`toolExecution`)
 
@@ -1971,7 +1997,7 @@ fleet:
 - Terminal config format: [Terminal-Config.md](Terminal-Config.md)
 - Existing example scenario: `tests/scenarios/realistic/realistic_development_scenario.yaml` (comprehensive timeline-based scenario with ~30-second execution)
 - REST API behavior: [REST-Service/API.md](REST-Service/API.md)
-- Shared playback crate: [`crates/ah-scenario-format`](../../crates/ah-scenario-format)
+- Shared playback crate: [`crates/ah-scenario-format`](../crates/ah-scenario-format)
 
 ### Reference Implementations
 
@@ -1987,7 +2013,7 @@ fleet:
   **Mock ACP Server (ACP client test mode):**
 
 - Translates scenario events into ACP messages sent to the client under test.
-- For `runCmd` tool events, issues ACP terminal method calls so the client executes the command in its sandbox. In passthrough mode (see `milestones/ACP.server.status.md`), it asks the client to invoke a `show-sandbox-execution` command so the client’s sandbox/recorder performs the command and streams output back via ACP terminal notifications.
+- For `runCmd` tool events, issues ACP terminal method calls so the client executes the command in its sandbox. In passthrough mode (see `docs/archive/milestone-status/ACP.server.md`), it asks the client to invoke a `show-sandbox-execution` command so the client’s sandbox/recorder performs the command and streams output back via ACP terminal notifications.
 - Handles `agentPermissionRequest` by sending `session/request_permission` and returning the scripted user decision.
 - Handles `agentFileReads` by issuing ACP filesystem client calls (potentially multiple calls depending on tool profile).
 - Uses `sessionStart.sessionId` and `expectedPromptResponse` to craft the `session/new` (or `session/load`) response and validate the first prompt turn after the boundary.

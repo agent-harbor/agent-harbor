@@ -575,6 +575,11 @@ pub fn supervise_command(
     // starts in turn must not read (and so take) its requests.
     let requests = StopRequests::from_env();
     command.env_remove(STOP_CHANNEL_ENV);
+    // A recorded launch fed from a pipe hands that pipe to its command: the
+    // supervisor keeps the terminal as its own fd 0 (its controlling terminal
+    // and its hangup watch), and the command reads the caller's stream
+    // (`crate::stdin_handoff`).
+    crate::stdin_handoff::give_to(&mut command)?;
     let mut hangup = Hangup::watch();
     let inherited = Inherited::save()?;
     // An inherited SIG_IGN would auto-reap the root and lose its status; it

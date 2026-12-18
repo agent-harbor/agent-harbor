@@ -24,6 +24,7 @@
  */
 
 import { For, createEffect, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 import { isTypingTarget, type KeyOutcome } from './card-list-keys';
@@ -34,7 +35,7 @@ export const cardDomId = (prefix: string, key: string) =>
 
 /** A card: the one card surface (the session cards'), in both themes; the focused one marked. */
 export const cardClass = (selected: boolean) =>
-  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border p-inset-card text-left transition-colors ${
+  `flex min-w-0 cursor-pointer flex-col gap-1 rounded-md border p-inset-card text-start transition-colors ${
     selected
       ? 'border-brand-primary bg-surface-hover'
       : `${SESSION_CARD_SURFACE} hover:bg-surface-hover`
@@ -240,7 +241,7 @@ export function CardListSkeleton(props: {
     <div
       class={props.layout === 'column' ? COLUMN_CLASS : GRID_CLASS}
       aria-busy="true"
-      aria-label="Loading"
+      aria-label={format(t`Loading`)}
       data-testid={props.testId}
     >
       <For each={[0, 1, 2, 3, 4, 5]}>

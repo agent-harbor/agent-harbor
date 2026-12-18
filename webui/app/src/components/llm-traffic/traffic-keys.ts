@@ -7,6 +7,8 @@
  * All shortcuts lists, so the two never disagree.
  */
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 export type TrafficKeyAction =
   | 'next'
   | 'previous'
@@ -34,44 +36,64 @@ export interface TrafficKey {
   /** As All shortcuts shows them. */
   label: string;
   action: TrafficKeyAction;
-  help: string;
+  /** What the key does, in the current locale. */
+  readonly help: string;
+}
+
+/**
+ * One entry of the table. `help` is formatted on each read, so All shortcuts
+ * (layout/Footer.tsx, which reads it as a string) shows it in the current
+ * locale. The key labels are key names and stay as they are.
+ */
+function key(
+  keys: readonly string[],
+  label: string,
+  action: TrafficKeyAction,
+  help: Msg,
+): TrafficKey {
+  return {
+    keys,
+    label,
+    action,
+    get help() {
+      return format(help);
+    },
+  };
 }
 
 export const TRAFFIC_KEYS: readonly TrafficKey[] = [
-  { keys: ['j', 'ArrowDown'], label: 'j / ↓', action: 'next', help: 'Next exchange' },
-  { keys: ['k', 'ArrowUp'], label: 'k / ↑', action: 'previous', help: 'Previous exchange' },
-  { keys: ['J'], label: 'J', action: 'next-in-thread', help: 'Next exchange of the thread' },
-  {
-    keys: ['K'],
-    label: 'K',
-    action: 'previous-in-thread',
-    help: 'Previous exchange of the thread',
-  },
-  { keys: ['n'], label: 'n', action: 'next-error', help: 'Next error' },
-  { keys: ['N'], label: 'N', action: 'previous-error', help: 'Previous error' },
-  { keys: ['Enter'], label: 'Enter', action: 'focus-detail', help: 'Into the detail' },
-  { keys: ['Escape'], label: 'Esc', action: 'focus-list', help: 'Back to the list' },
-  {
-    keys: ['1', '2', '3', '4', '5', '6'],
-    label: '1 – 6',
-    action: 'tab',
-    help: 'Turn, Conversation, Request, Response, Timing, Diff',
-  },
-  { keys: ['/'], label: '/', action: 'filter', help: 'Filter' },
-  { keys: ['e'], label: 'e', action: 'toggle-errors', help: 'Errors only (!error)' },
-  { keys: ['a'], label: 'a', action: 'toggle-other', help: 'Non-inference traffic (kind:other)' },
-  { keys: ['t'], label: 't', action: 'cycle-thread', help: 'Cycle the thread filter' },
-  { keys: ['f'], label: 'f', action: 'follow', help: 'Follow the live session' },
-  { keys: ['g'], label: 'g', action: 'gui', help: 'This moment in the GUI' },
-  { keys: ['T'], label: 'T', action: 'tui', help: 'This moment in the TUI' },
-  { keys: ['c'], label: 'c', action: 'copy', help: 'Copy menu' },
-  {
-    keys: ['ContextMenu'],
-    label: 'Menu / ⇧F10',
-    action: 'row-menu',
-    help: "The exchange's menu: this moment in the GUI feed or the TUI",
-  },
-  { keys: ['z'], label: 'z', action: 'maximize', help: 'Maximize the detail' },
+  key(['j', 'ArrowDown'], 'j / ↓', 'next', t`Next exchange`),
+  key(['k', 'ArrowUp'], 'k / ↑', 'previous', t`Previous exchange`),
+  key(['J'], 'J', 'next-in-thread', t`Next exchange of the thread`),
+  key(['K'], 'K', 'previous-in-thread', t`Previous exchange of the thread`),
+  key(['n'], 'n', 'next-error', t`Next error`),
+  key(['N'], 'N', 'previous-error', t`Previous error`),
+  key(['Enter'], 'Enter', 'focus-detail', t`Into the detail`),
+  key(['Escape'], 'Esc', 'focus-list', t`Back to the list`),
+  key(
+    ['1', '2', '3', '4', '5', '6'],
+    '1 – 6',
+    'tab',
+    t({
+      comment: 'the detail tab names, in order',
+    })`Turn, Conversation, Request, Response, Timing, Diff`,
+  ),
+  key(['/'], '/', 'filter', t({ ctx: 'verb' })`Filter`),
+  // `!error` and `kind:other` are filter syntax: they stay as typed.
+  key(['e'], 'e', 'toggle-errors', t`Errors only (!error)`),
+  key(['a'], 'a', 'toggle-other', t`Non-inference traffic (kind:other)`),
+  key(['t'], 't', 'cycle-thread', t`Cycle the thread filter`),
+  key(['f'], 'f', 'follow', t`Follow the live session`),
+  key(['g'], 'g', 'gui', t`This moment in the GUI`),
+  key(['T'], 'T', 'tui', t`This moment in the TUI`),
+  key(['c'], 'c', 'copy', t`Copy menu`),
+  key(
+    ['ContextMenu'],
+    'Menu / ⇧F10',
+    'row-menu',
+    t`The exchange's menu: this moment in the GUI feed or the TUI`,
+  ),
+  key(['z'], 'z', 'maximize', t`Maximize the detail`),
 ];
 
 /** The action of a key press, ignoring presses with Ctrl, Alt or Meta. */

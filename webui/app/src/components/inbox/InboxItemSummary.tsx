@@ -12,6 +12,7 @@
 
 import { Show, type JSX } from 'solid-js';
 import type { InboxItem } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import {
   inboxItemExplanation,
   inboxItemTitle,
@@ -33,33 +34,44 @@ export function InboxItemSummary(props: InboxItemSummaryProps): JSX.Element {
   return (
     <>
       <span class="flex w-full min-w-0 items-baseline gap-2">
-        <span class="w-5 shrink-0 text-right tabular-nums text-secondary">
+        <span class="w-5 shrink-0 text-end tabular-nums text-secondary">
           {props.item.position}.
         </span>
         <span
           class="min-w-0 truncate"
           title={inboxItemTooltip(props.item)}
+          dir="auto"
           data-testid="inbox-list-item-label"
         >
           {props.label ?? inboxItemTitle(props.item)}
         </span>
         <Show when={props.item.server}>
-          {server => (
+          {serverName => (
             <span
               class="shrink-0 font-mono text-xs text-muted"
               data-testid="inbox-list-item-server"
             >
-              on {server()}
+              {(() => {
+                const server = serverName();
+                return format(
+                  t({
+                    comment: 'server is the name of a connected Agent Harbor server',
+                  })`on ${server}`,
+                );
+              })()}
             </span>
           )}
         </Show>
       </span>
-      <span class="self-stretch pl-7 pr-1 text-xs text-secondary">
+      <span class="self-stretch ps-7 pe-1 text-xs text-secondary">
         {inboxItemExplanation(props.item, props.serverNowMs)}
       </span>
       <Show when={props.item.question}>
         {question => (
-          <span class="line-clamp-2 self-stretch pl-7 pr-1 text-xs text-muted [overflow-wrap:anywhere]">
+          <span
+            class="line-clamp-2 self-stretch ps-7 pe-1 text-xs text-muted [overflow-wrap:anywhere]"
+            dir="auto"
+          >
             {question()}
           </span>
         )}

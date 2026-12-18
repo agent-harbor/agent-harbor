@@ -52,7 +52,7 @@ type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcError
 // Provider URLs (mirrored from automation-rpc.ts for testing)
 // ============================================================================
 
-type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor' | 'jules';
+type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor';
 
 const PROVIDER_URLS: Record<ProviderType, string> = {
   chatgpt: 'https://chatgpt.com',
@@ -61,7 +61,6 @@ const PROVIDER_URLS: Record<ProviderType, string> = {
   grok: 'https://x.com/i/grok',
   copilot: 'https://copilot.microsoft.com',
   cursor: 'https://cursor.com',
-  jules: 'https://jules.ai',
 };
 
 // ============================================================================
@@ -210,6 +209,13 @@ interface AutomationRpcTestState {
   // When set, a page script (`webContents.executeJavaScript` of a page
   // window) matching the pattern never settles: a hung renderer.
   hangPageScriptPattern?: RegExp;
+  // Service worker scopes the session's `serviceWorkers` reports as
+  // registered as soon as a listener subscribes: workers a run registers.
+  serviceWorkerScopes?: string[];
+  // Each `clearStorageData` call of a profile session, with what
+  // `onClearStorageData` (when set) returned at that moment.
+  clearStorageDataCalls?: Array<{ options: unknown; probe: unknown }>;
+  onClearStorageData?: () => unknown;
 }
 
 declare global {
@@ -383,6 +389,22 @@ export const session = {
         onCompleted: () => undefined,
         onErrorOccurred: () => undefined,
       },
+      serviceWorkers: {
+        on: (event, listener) => {
+          if (event !== 'registration-completed') return;
+          for (const scope of state().serviceWorkerScopes ?? []) listener({}, { scope });
+        },
+        off: () => undefined,
+        getInfoFromVersionID: () => {
+          throw new Error('no such version');
+        },
+      },
+      clearStorageData: async options => {
+        (state().clearStorageDataCalls ??= []).push({
+          options,
+          probe: state().onClearStorageData?.(),
+        });
+      },
     };
     state().fromPathCalls.push(path);
     state().sessions.push(profileSession);
@@ -468,6 +490,11 @@ export class BrowserWindow {
             listener(...args);
           };
           this.paintListeners.push(onceListener);
+        }
+      },
+      off: (event, listener) => {
+        if (event === 'paint') {
+          this.paintListeners = this.paintListeners.filter(candidate => candidate !== listener);
         }
       },
       removeListener: (event, listener) => {
@@ -565,6 +592,10 @@ export class BrowserWindow {
   }
 
   close() {
+    this.closed = true;
+  }
+
+  destroy() {
     this.closed = true;
   }
 
@@ -2604,6 +2635,179 @@ test.describe('modern browser automation path', () => {
         );
         expect(timedOut.run.result).toMatchObject({ result: null, error: { code: 'TIMEOUT' } });
         expect(timedOut.after.result).toEqual(expect.any(String));
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // SP5: what a pack's run started ends before its policy is cleared
+  // (`endSitePackRun`). The real-host test is `browser_site_packs.rs`'s
+  // `pack_policy_outlives_timers_and_workers_left_by_the_run`.
+  test("a site pack's run ends its pages and service workers before its policy clears", async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('pack-teardown-profile');
+      const instances = (
+        server as unknown as {
+          browserInstances: Map<string, { sitePackPolicy?: unknown }>;
+        }
+      ).browserInstances;
+      try {
+        const opened = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            331,
+          ),
+          331,
+        );
+        const instanceId = opened.result as string;
+        // Workers registered in the run: one inside the pack's domains, one
+        // outside (a profile's own worker the run must not touch).
+        state.serviceWorkerScopes = ['https://shop.example/app/', 'https://other.example/'];
+        state.clearStorageDataCalls = [];
+        state.onClearStorageData = () => instances.get(instanceId)?.sitePackPolicy !== undefined;
+        const run = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: instanceId,
+              profile: { name: 'pack-teardown-profile', root: profilePath },
+              script: 'return "done";',
+              options: {
+                timeoutMs: 5000,
+                sitePack: { name: 'tools/shop', domains: ['shop.example'], defaultMode: 'agent' },
+              },
+            },
+            332,
+          ),
+          332,
+        );
+        expect(run.result).toMatchObject({ result: 'done' });
+        // The page went to about:blank, and only the pack's origin had its
+        // service workers unregistered, while the policy still held.
+        expect(state.browserWindows[0].loadedUrls.at(-1)).toBe('about:blank');
+        expect(state.clearStorageDataCalls).toEqual([
+          {
+            options: { origin: 'https://shop.example', storages: ['serviceworkers'] },
+            probe: true,
+          },
+        ]);
+        expect(instances.get(instanceId)?.sitePackPolicy).toBeUndefined();
+
+        // A run that is not a pack's touches neither.
+        state.clearStorageDataCalls = [];
+        const loadsBefore = state.browserWindows[0].loadedUrls.length;
+        const plain = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: instanceId,
+              profile: { name: 'pack-teardown-profile', root: profilePath },
+              script: 'return "plain";',
+              options: { timeoutMs: 5000 },
+            },
+            333,
+          ),
+          333,
+        );
+        expect(plain.result).toMatchObject({ result: 'plain' });
+        expect(state.clearStorageDataCalls).toEqual([]);
+        expect(state.browserWindows[0].loadedUrls).toHaveLength(loadsBefore);
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // The real-site suite judges the page a pack's script leaves inside the
+  // pack's run (`options.sitePackAfter`), since the run's end clears it.
+  test("a site pack's run reports its after-script's verdict and keeps its own result", async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('pack-after-profile');
+      const pack = { name: 'tools/shop', domains: ['shop.example'], defaultMode: 'agent' };
+      let nextId = 350;
+      const evalScript = async (options: Record<string, unknown>, script: string) => {
+        nextId += 1;
+        return rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: instanceId,
+              profile: { name: 'pack-after-profile', root: profilePath },
+              script,
+              options: { timeoutMs: 5000, ...options },
+            },
+            nextId,
+          ),
+          nextId,
+        );
+      };
+      let instanceId = '';
+      try {
+        const opened = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            349,
+          ),
+          349,
+        );
+        instanceId = opened.result as string;
+        type Run = {
+          result: unknown;
+          error?: { code: string };
+          events: Array<Record<string, unknown>>;
+        };
+        const afterEvents = (run: Run) =>
+          run.events.filter(event => event.type === 'site_pack_after');
+
+        const passed = (
+          await evalScript(
+            { sitePack: pack, sitePackAfter: 'return { outcome: "pass" };' },
+            'return "packed";',
+          )
+        ).result as Run;
+        expect(passed.result).toBe('packed');
+        expect(afterEvents(passed)).toEqual([
+          expect.objectContaining({ type: 'site_pack_after', result: { outcome: 'pass' } }),
+        ]);
+
+        // The pack's failure stays the run's; the judgement still runs.
+        const failed = (
+          await evalScript(
+            { sitePack: pack, sitePackAfter: 'return { outcome: "challenge" };' },
+            'throw new Error("no items");',
+          )
+        ).result as Run;
+        expect(failed.result).toBeNull();
+        expect(failed.error).toBeTruthy();
+        expect(afterEvents(failed)).toEqual([
+          expect.objectContaining({ result: { outcome: 'challenge' } }),
+        ]);
+
+        // A judgement that throws is reported as its error, nothing more.
+        const broken = (
+          await evalScript(
+            { sitePack: pack, sitePackAfter: 'throw new Error("judge failed");' },
+            'return 1;',
+          )
+        ).result as Run;
+        expect(broken.result).toBe(1);
+        expect(afterEvents(broken)).toEqual([
+          expect.objectContaining({ error: expect.anything() }),
+        ]);
+
+        // Only a pack's run takes one.
+        const refused = await evalScript({ sitePackAfter: 'return 1;' }, 'return 1;');
+        expect(refused.error).toMatchObject({ message: expect.stringContaining('sitePackAfter') });
       } finally {
         await shutdownServer(server);
       }
@@ -5184,7 +5388,7 @@ test.describe('modern browser automation path', () => {
         expect(response.error).toMatchObject({
           code: JsonRpcErrorCode.InvalidParams,
           message:
-            'Invalid provider: __proto__. Valid providers: chatgpt, claude, gemini, grok, copilot, cursor, jules',
+            'Invalid provider: __proto__. Valid providers: chatgpt, claude, gemini, grok, copilot, cursor',
         });
       } finally {
         await shutdownServer(server);
@@ -5749,7 +5953,6 @@ test.describe('Provider configuration', () => {
       'grok',
       'copilot',
       'cursor',
-      'jules',
     ];
 
     for (const provider of expectedProviders) {
@@ -5766,7 +5969,6 @@ test.describe('Provider configuration', () => {
     expect(PROVIDER_URLS.grok).toBe('https://x.com/i/grok');
     expect(PROVIDER_URLS.copilot).toBe('https://copilot.microsoft.com');
     expect(PROVIDER_URLS.cursor).toBe('https://cursor.com');
-    expect(PROVIDER_URLS.jules).toBe('https://jules.ai');
   });
 });
 
@@ -6251,7 +6453,7 @@ test.describe('Parameter validation patterns', () => {
       }
 
       // Validate provider is a known type
-      const validProviders = ['chatgpt', 'claude', 'gemini', 'grok', 'copilot', 'cursor', 'jules'];
+      const validProviders = ['chatgpt', 'claude', 'gemini', 'grok', 'copilot', 'cursor'];
       if (!validProviders.includes(obj.provider)) {
         return null;
       }
@@ -6544,7 +6746,7 @@ test.describe('SubmitResearchBriefRequest parameter validation', () => {
   });
 
   test('should reject unsupported providers for research brief', () => {
-    // copilot, cursor, and jules don't have adapters implemented
+    // copilot and cursor don't have adapters implemented
     expect(
       validateSubmitResearchBriefRequest({
         provider: 'copilot',

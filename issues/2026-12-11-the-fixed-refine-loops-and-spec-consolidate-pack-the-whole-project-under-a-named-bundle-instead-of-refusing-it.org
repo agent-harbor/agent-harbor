@@ -1,0 +1,81 @@
+#+TITLE: =ah spec refine --loop rigid|smart= and =ah spec consolidate= pack the whole project under a named bundle instead of refusing it, because their =ah spec bundle= calls never carry =--repo=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/spec.rs (SpecBundleArgs::run, resolve_refinement_bundles, SpecRefineArgs::fixed_loop_exec_args, SpecConsolidateArgs::run_via_engine), ah-lib/loops/refinement.ts (resolveBundles, bundleSubsystem)
+  :spec: =specs/Spec-Writing.md= "Round artifacts and the decision record"; "ah spec — command architecture" / "Subcommands"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  The fixed loops and the consolidation pass resolve every subsystem through the
+  hidden =ah spec bundle= sub-tool:
+  =resolveBundles= runs
+  =['spec', 'bundle', `--project-dir=${ctx.projectDir}`, `--out-dir=${outDir}`]=
+  plus the bundle name (ah-lib/loops/refinement.ts:186-201@56b0a9b1b7), and
+  =bundleSubsystem= calls it once per round (:204-215). =runAh= spawns
+  =ah <args>= with nothing added (ah-lib/loops/ask.ts:101-107@56b0a9b1b7).
+
+  No =--repo= reaches that child:
+  - =SpecArgs::with_repo_flag= stores the operator's =--repo= only on
+    =Refine= and =BootstrapIndex= (crates/ah-cli/src/spec.rs:103-112@56b0a9b1b7);
+    =fixed_loop_exec_args= (:1684-1771) and =SpecConsolidateArgs::run_via_engine=
+    (:749-807) never put it on the =ah exec spec ...= command line, and
+    =ah exec= exports no repository to the loop.
+  - Repository configuration layers are loaded only from =--repo=:
+    =config::load_config(cli.repo.as_deref(), ...)= (crates/ah-cli/src/main.rs:601-605)
+    and =discover_paths(None)= gives no repo layers
+    (crates/config-core/src/paths.rs:19-29).
+
+  So the child sees no repository-scope =[bundles.*]=. =SpecBundleArgs::run=
+  (spec.rs:987-1010) then calls =resolve_refinement_bundles=, which on an empty
+  bundle set only prints a warning and packs every =.md= of the project
+  directory under the requested name (spec.rs:4415-4425):
+  =bundle_glob.unwrap_or("full-spec").to_string(), synthesize_project_bundle(project_dir)?=.
+
+  The refusal exists only in the native =--review-only= path
+  (=run_review_only_with_query=, spec.rs:2291-2299). The agentic supervisor is
+  handed that command with the operator's =--repo= repeated in front
+  (=review_only_command=, spec.rs:528-538).
+
+* Expected
+  specs/Spec-Writing.md:190-193@56b0a9b1b7: "A bundle selector that names a
+  bundle while no bundle configuration is visible is refused rather than resolved
+  to the whole project directory, and a bundle whose =include= or =primer=
+  pattern matches no file is refused rather than packed without that document."
+
+  :66-70: "Refinement operates over *named bundles* ... Each subsystem is a
+  bundle declared in =[bundles.*]= config ... =<subsystem-glob>= selects bundles
+  by name."
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - Commit 6641b7ebe2 (2026-10-20) fixed the same symptom for the agentic
+    supervisor's =--review-only= command only.
+  - issues/2026-11-25-ah-bundle-resolves-its-patterns-against-the-current-directory-and-ignores-repo.org
+    and issues/2026-11-26-ah-research-ignores-repo-for-its-workspace-and-attached-bundles.org
+    (=--repo= handling in =ah bundle= and =ah research=; different code paths).
+  - Searched issues/ for "spec bundle", "full-spec", "resolve_refinement_bundles":
+    none.
+
+* Confirmation
+  Not yet confirmed. Repro idea: in a repository whose
+  =.agents/config.toml= declares =[bundles.auth]= (two of the project's five
+  specs, plus a primer), run
+  =ah --repo . spec refine auth --project-name P --loop rigid --rounds 1=.
+  Expected: the round reviews the =auth= bundle, or the command refuses.
+  Actual (by the code path above): stderr prints "No [bundles.*] are configured;
+  packing every .md file in specs/P as bundle \"auth\"", the reviewers get all five
+  specs and no primer, and the ledger records the round under =auth=. The same
+  happens for =ah --repo . spec consolidate auth --project-name P=. Control:
+  the native =--review-only= path in the same repository, which is handed the
+  operator's =--repo=, resolves =auth= to its two specs and primer.

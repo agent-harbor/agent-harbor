@@ -51,3 +51,24 @@
 
   - =issues/2026-11-05-fleet-manager-config-default-hard-codes-the-opus-model-outside-model-defaults.org=
     is the same guard's earlier failure. =c60fbc2d609= allowlisted it.
+
+* Additional evidence, 2026-12-17 (fd7f40eeac / 79d12d6a)
+
+  Still failing at agents =fd7f40eeac= (nixos-ci-bare-002, =just
+  test-rust-package ah-domain-types=: 478 of 479 passed). The current
+  hits, with the ones new since this issue was recorded marked NEW:
+
+  - =crates/ah-llm-cost/src/plan_priors.rs=: =claude-pro=, =claude-max=,
+    =claude-ultra=
+  - =crates/ah-llm-cost/src/plan_worth.rs=: =opus=, =gpt-6-sol=,
+    =gemini-pro=, =grok-build=, =sonnet= (NEW)
+  - =crates/ah-command-trace-e2e-tests/src/bin/proxied_http_client.rs=:
+    =gpt-5.5= (NEW)
+  - =crates/ah-agents/src/agent_config/commands.rs=: =claude-add-dir= (NEW)
+  - =crates/ah-agents/src/agent_config/lsp.rs=: =claude-lsp-plugin= (NEW)
+  - =crates/ah-agents/src/agent_config/permissions.rs=: =gemini-policies=,
+    =gemini-allow-policies= (NEW)
+
+  =crates/ah-rest-server/src/account_limits/plan_worth.rs= is no longer
+  reported. The new =ah-agents= hits are option keys that only share a
+  prefix with model ids, the same kind as the plan names above.

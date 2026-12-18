@@ -1,0 +1,78 @@
+#+TITLE: The silence investigator is given no process tree of the stalled session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 180492580f (spec-vs-implementation audit, code reading; not run)
+  :area: crates/ah-tui/src/silence_investigation.rs (=InvestigationBrief=, =investigation_prompt=), crates/ah-tui/src/record.rs (the brief the recorder builds)
+  :spec: specs/Halt-Discovery.md § "Investigation of silent sessions" → "What it can see"
+  :kind: gap
+  :severity: low
+  :source: audit-ah-top-4b, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =InvestigationBrief= holds the session id, the incident id, the class and
+  detail, the silent time, a linked intervention id, the AHR path, the
+  hang-diagnosis evidence directory and the workspace. Nothing in it
+  describes the stalled session's processes: no pid, no process-tree
+  snapshot, no path to one. The recorder builds the brief from those fields
+  only.
+
+  =investigation_prompt= lists the AHR file, the hang diagnoses
+  (=<workspace>/.ah/diagnostics=, from =DEFAULT_EVIDENCE_DIR=), the
+  workspace, the catalogue and the issues. It never mentions processes. The
+  investigator runs in a static-mode sandbox. On Linux that sandbox is a new
+  PID namespace, so it cannot list the live tree itself.
+
+  A hang-diagnosis bundle exists only for a command the Anti-Halting Monitor
+  diagnosed. For the classes where no command is involved
+  (=awaiting_upstream=, =error_returned=, =turn_ended=), the investigation
+  has no view of the session's processes at all. The verdict vocabulary
+  still lists =process_tree= among the evidence an =inconclusive= verdict
+  can say was missing (=INVESTIGATION_MISSING_EVIDENCE=). The contract
+  expects the process tree as an input, and the launch never supplies it.
+
+* Expected
+
+  Halt-Discovery.md § "What it can see": "The investigator gets read access
+  to: … its process tree and the hang diagnosis (Agent-Anti-Halting.md
+  § Hang diagnosis)". The spec lists these as two separate items.
+
+* Evidence
+
+  - specs/Halt-Discovery.md at agents 180492580f: line 331.
+  - crates/ah-tui/src/silence_investigation.rs at agents 180492580f: lines
+    844-864 (=InvestigationBrief= fields), lines 871-966
+    (=investigation_prompt=; the evidence list at 891-925).
+  - crates/ah-tui/src/record.rs at agents 180492580f: lines 12217-12222 (the
+    inputs resolved for the brief) and 12530-12543 (the brief).
+  - crates/ah-rest-api-contract/src/types.rs at agents 180492580f: line 6412
+    (="process_tree"= in the missing-evidence vocabulary).
+  - =rg -n -i 'process.tree|pid' crates/ah-tui/src/silence_investigation.rs=
+    finds only the process group the recorder kills on budget overrun
+    (lines 470-473) and the module documentation's note on PID-namespace
+    attestation (line 47).
+
+* Related
+
+  issues/2026-10-30-the-silence-investigator-cannot-see-a-session-screen-with-pty-snapshot.org
+  (the screen item in the same list, settled by rendering it from the AHR).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Setup: a recorded session whose agent runs a long =sleep= child. The
+  silence is classified =turn_ended= or =error_returned=, and no
+  hang-diagnosis bundle exists. =on_silence = "investigate"=, with a
+  scripted investigator that copies its task and runs =ps -e= inside its
+  sandbox.
+
+  Check: the task names no process tree or pid, and =ps= inside the sandbox
+  does not show the =sleep= child.
+
+  Negative control: =ps -e= run by the recorder (unsandboxed) shows it, so
+  the information exists and is not handed over.

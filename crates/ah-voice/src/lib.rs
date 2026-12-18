@@ -4,8 +4,10 @@
 //! Voice processing for Agent Harbor.
 //!
 //! Provides audio recording, transcription, and domain error correction.
-//! See `specs/Voice-Channel.md` for the full specification.
+//! The crate serves every voice surface; `specs/Voice-Backend-System.md`
+//! § Crate Architecture (`ah-voice`) describes it.
 
+pub mod ambient_commit;
 pub mod artifacts;
 pub mod backend;
 pub mod benchmark;
@@ -21,6 +23,7 @@ pub mod fixtures;
 /// audio server (Voice-Backend-System.md § Self-Hosted Server Backends).
 #[cfg(feature = "openai-audio-http")]
 pub mod http_backends;
+pub mod kokoro_speakers;
 pub mod leader;
 pub mod manager_call;
 pub mod manager_voice;
@@ -44,6 +47,15 @@ pub mod tts;
 pub mod vad;
 pub mod whisper_local;
 
+pub use ambient_commit::{
+    AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AMBIENT_VOICE_READ_BACKS_IN_A_ROW,
+    AmbientCommitGate, AmbientCommitRefusal, AmbientConfirmPolicy, AmbientConfirmation,
+    AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError, ConfirmInputProof,
+    ConfirmedAmbientCommit, DisplayServer, InputOrigin, OnDeviceAction, OnDeviceConfirmControl,
+    OnDeviceConfirmSurface, PeerProcess, PeerSandbox, PendingAmbientCommit, PersonInput,
+    PersonInputSource, PlatformInputReport, READ_BACK_TAIL_GUARD, ReadBackNonce,
+    ReadBackPlaybackError, SpeakerVerdict, is_confirm_utterance,
+};
 pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
 pub use backend::{
     AsrBackend, AsrCapabilities, AsrStreamEvent, AsrStreamOptions, AsrStreamTranscriptEvent,
@@ -78,6 +90,7 @@ pub use config::{NoteInboxPriority, VoiceConfig, VoiceNotesConfig};
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
+pub use kokoro_speakers::{KOKORO_RELEASES, KokoroRelease};
 pub use leader::{
     LeaderPhraseConfig, LeaderPhraseRejectReason, LeaderPhraseResult, strip_leader_phrase,
 };

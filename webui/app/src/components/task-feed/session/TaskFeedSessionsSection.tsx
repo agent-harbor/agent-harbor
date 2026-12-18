@@ -4,6 +4,7 @@
  */
 
 import { For, Show, createMemo } from 'solid-js';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 import type { Session } from '../../../lib/api.js';
 import type { SessionsResponse } from '../../../lib/server-data.js';
 
@@ -104,7 +105,18 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
       <Show when={(sessionsInfo().total ?? 0) > sessionsInfo().items.length}>
         <div class="mt-4 flex items-center justify-center gap-3 text-sm text-muted">
           <span role="status">
-            Loaded the newest {sessionsInfo().items.length} of {sessionsInfo().total ?? 0} sessions
+            {(() => {
+              const loaded = sessionsInfo().items.length;
+              const count = sessionsInfo().total ?? 0;
+              return format(
+                tn(
+                  'Loaded the newest {$loaded} of {$count} session',
+                  'Loaded the newest {$loaded} of {$count} sessions',
+                  { count, loaded },
+                  { comment: 'loaded: the sessions shown so far; count: every session' },
+                ),
+              );
+            })()}
           </span>
           <Show when={sessionsInfo().items.length < SESSIONS_MAX_LOADED}>
             <button
@@ -113,7 +125,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
               class="btn btn-secondary btn-sm"
               onClick={() => loadMoreSessions()}
             >
-              Show more
+              {format(t`Show more`)}
             </button>
           </Show>
         </div>
@@ -125,7 +137,7 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
         }
       >
         <div class="py-8 text-center text-sm text-muted" role="status">
-          No sessions match the selected filter.
+          {format(t`No sessions match the selected filter.`)}
         </div>
       </Show>
 
@@ -146,15 +158,17 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
               d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
             />
           </svg>
-          <h3 class="mt-2 text-sm font-semibold text-heading">No tasks</h3>
-          <p class="mt-1 text-sm text-secondary">Get started by creating a new task.</p>
+          <h3 class="mt-2 text-sm font-semibold text-heading">{format(t`No tasks`)}</h3>
+          <p class="mt-1 text-sm text-secondary">
+            {format(t`Get started by creating a new task.`)}
+          </p>
           <button
             type="button"
             class="btn btn-primary mt-4"
             data-testid="dashboard-empty-new"
             onClick={() => void createDraft(BLANK_DRAFT)}
           >
-            New conversation
+            {format(t`New conversation`)}
           </button>
         </div>
       </Show>

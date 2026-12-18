@@ -25,6 +25,7 @@ import type {
   WorkspaceIssueStatus,
 } from '@agent-harbor/rest-client';
 import { emptyHistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import { BrowsePageFrame } from '../../components/browse-page/BrowsePageFrame';
 import { CardList, CardListSkeleton } from '../../components/browse-page/CardList';
@@ -54,7 +55,7 @@ const TONE_CLASS: Record<StatusTone, string> = {
   skipped: 'chip-skipped',
 };
 
-const TAB_TITLES: Record<WorkspaceIndexTab, string> = { issues: 'Issues', areqs: 'AREQs' };
+const TAB_TITLES: Record<WorkspaceIndexTab, Msg> = { issues: t`Issues`, areqs: t`AREQs` };
 const NO_FACETS = emptyHistoryFacets();
 
 /** The status word in the shared `.chip`; `nonconforming` (a file that should not exist) is outlined. */
@@ -98,15 +99,15 @@ function IssueCard(props: { issue: WorkspaceIssue }) {
     <>
       <div class="flex items-center gap-2">
         <StatusPill status={props.issue.status} />
-        <span class="ml-auto flex-none font-mono text-[11px] text-muted">
+        <span class="ms-auto flex-none font-mono text-[11px] text-muted">
           {props.issue.recorded ?? ''}
         </span>
       </div>
-      <div class="line-clamp-2 text-[13px] leading-snug text-heading" title={title()}>
+      <div class="line-clamp-2 text-[13px] leading-snug text-heading" dir="auto" title={title()}>
         {title()}
       </div>
       <Show when={area()}>
-        <div class="truncate font-mono text-[11px] text-muted" title={area()}>
+        <div class="truncate font-mono text-[11px] text-muted" dir="auto" title={area()}>
           {area()}
         </div>
       </Show>
@@ -122,16 +123,16 @@ function AreqCard(props: { areq: WorkspaceAreq }) {
         <StatusPill status={props.areq.status} />
         <span class="font-mono text-[11px] font-semibold text-secondary">{props.areq.id}</span>
       </div>
-      <div class="text-[13px] font-medium leading-snug text-heading">
+      <div class="text-[13px] font-medium leading-snug text-heading" dir="auto">
         {props.areq.title || props.areq.id}
       </div>
       <Show when={props.areq.text}>
-        <div class="line-clamp-4 text-[12px] leading-snug text-secondary">
+        <div class="line-clamp-4 text-[12px] leading-snug text-secondary" dir="auto">
           {plainProse(props.areq.text)}
         </div>
       </Show>
       <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 pt-0.5">
-        <span class="min-w-0 truncate font-mono text-[11px] text-muted">
+        <span class="min-w-0 truncate font-mono text-[11px] text-muted" dir="ltr">
           {props.areq.specPath}:{props.areq.line}
         </span>
         <For each={props.areq.milestones}>
@@ -156,7 +157,10 @@ function Field(props: { label: string; children: JSX.Element }): JSX.Element {
     // for the value); a path breaks anywhere, not one segment per line (WSI-31).
     <div class="flex min-w-0 flex-wrap gap-x-2 gap-y-0.5 text-xs">
       <dt class="w-24 flex-none text-muted">{props.label}</dt>
-      <dd class="min-w-0 flex-1 basis-40 font-mono text-secondary [overflow-wrap:anywhere]">
+      <dd
+        class="min-w-0 flex-1 basis-40 font-mono text-secondary [overflow-wrap:anywhere]"
+        dir="ltr"
+      >
         {props.children}
       </dd>
     </div>
@@ -170,14 +174,16 @@ function IssueContents(props: { issue: WorkspaceIssueDetail }): JSX.Element {
         <div class="flex flex-wrap items-center gap-2">
           <StatusPill status={props.issue.status} />
           <Show when={props.issue.statusText && props.issue.statusText !== props.issue.status}>
-            <span class="text-xs text-muted">{props.issue.statusText}</span>
+            <span class="text-xs text-muted" dir="auto">
+              {props.issue.statusText}
+            </span>
           </Show>
         </div>
-        <h2 class="text-base font-semibold leading-snug text-heading">
+        <h2 class="text-base font-semibold leading-snug text-heading" dir="auto">
           {orgInlineText(props.issue.title)}
         </h2>
         <dl class="flex flex-col gap-1">
-          <Field label="File">{props.issue.path}</Field>
+          <Field label={format(t`File`)}>{props.issue.path}</Field>
         </dl>
       </header>
       <div class="border-t border-bdr-subtle pt-3">
@@ -188,7 +194,7 @@ function IssueContents(props: { issue: WorkspaceIssueDetail }): JSX.Element {
         />
         <Show when={props.issue.truncated}>
           <p class="mt-2 text-xs text-muted">
-            The file is longer than the server sends; open it in the checkout.
+            {format(t`The file is longer than the server sends; open it in the checkout.`)}
           </p>
         </Show>
       </div>
@@ -204,31 +210,39 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
           <StatusPill status={props.areq.status} />
           <span class="font-mono text-xs font-semibold text-secondary">{props.areq.id}</span>
         </div>
-        <h2 class="text-base font-semibold leading-snug text-heading">{props.areq.title}</h2>
+        <h2 class="text-base font-semibold leading-snug text-heading" dir="auto">
+          {props.areq.title}
+        </h2>
         <dl class="flex flex-col gap-1">
-          <Field label="Spec">
+          <Field label={format(t({ ctx: 'specification file' })`Spec`)}>
             {props.areq.specPath}:{props.areq.line}
           </Field>
         </dl>
       </header>
 
       <Markdown
-        source={prepareProse(withoutStatusTags(props.areq.text)) || '_No text under the heading._'}
+        source={
+          prepareProse(withoutStatusTags(props.areq.text)) ||
+          // Italic in Markdown, as the text under a heading would be.
+          `_${format(t`No text under the heading.`)}_`
+        }
         class="text-sm"
       />
 
       <Show when={props.areq.milestones.length > 0}>
         <section class="flex flex-col gap-1.5">
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-muted">Milestones</h3>
+          <h3 class="text-xs font-semibold uppercase tracking-wide text-muted">
+            {format(t`Milestones`)}
+          </h3>
           <ul class="flex flex-col gap-1">
             <For each={props.areq.milestones}>
               {m => (
                 <li class="flex min-w-0 items-baseline gap-2 text-xs">
                   <span class="flex-none font-mono text-secondary">{m.id}</span>
-                  <span class="min-w-0 truncate text-primary" title={m.file}>
+                  <span class="min-w-0 truncate text-primary" dir="auto" title={m.file}>
                     {m.title}
                   </span>
-                  <span class="ml-auto flex-none font-mono text-muted">{m.status}</span>
+                  <span class="ms-auto flex-none font-mono text-muted">{m.status}</span>
                 </li>
               )}
             </For>
@@ -240,8 +254,24 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
           rule above, as the issue's text, and the body under its summary. */}
       <details class="border-t border-bdr-subtle pt-3" open>
         <summary class="cursor-pointer select-none text-xs text-secondary">
-          Spec section: {props.areq.section.heading.replace(TRAILING_TAG, '')}{' '}
-          <span class="font-mono text-muted">(line {props.areq.section.startLine})</span>
+          {(() => {
+            const heading = props.areq.section.heading.replace(TRAILING_TAG, '');
+            return format(
+              t({
+                comment: 'heading is the heading of the spec section',
+              })`Spec section: ${heading}`,
+            );
+          })()}{' '}
+          <span class="font-mono text-muted">
+            {(() => {
+              const line = props.areq.section.startLine;
+              return format(
+                t({
+                  comment: 'Follows the spec section heading; line is its line number',
+                })`(line ${line})`,
+              );
+            })()}
+          </span>
         </summary>
         <div class="pt-2">
           <Markdown
@@ -249,7 +279,9 @@ function AreqContents(props: { areq: WorkspaceAreqDetail }): JSX.Element {
             class="text-sm"
           />
           <Show when={props.areq.section.truncated}>
-            <p class="mt-2 text-xs text-muted">The section continues in the spec file.</p>
+            <p class="mt-2 text-xs text-muted">
+              {format(t`The section continues in the spec file.`)}
+            </p>
           </Show>
         </div>
       </details>
@@ -264,14 +296,32 @@ function Contents(props: { vm: WorkspaceIndexPageVM }): JSX.Element {
       fallback={
         <Show when={!vm.error() && !vm.loading()}>
           <p class="py-2 text-xs text-secondary">
-            Select {vm.tab() === 'issues' ? 'an issue' : 'an AREQ'}, or move with j and k.
+            {vm.tab() === 'issues'
+              ? format(
+                  t({
+                    comment: 'j and k are keyboard keys and stay as they are',
+                  })`Select an issue, or move with j and k.`,
+                )
+              : format(
+                  t({
+                    comment: 'j and k are keyboard keys and stay as they are',
+                  })`Select an AREQ, or move with j and k.`,
+                )}
           </p>
         </Show>
       }
     >
       <Match when={vm.selected() && vm.detailError()}>
         <p class="py-10 text-center text-xs text-muted">
-          {vm.selected()} could not be read: {vm.detailError()}
+          {(() => {
+            const item = vm.selected() ?? '';
+            const reason = vm.detailError() ?? '';
+            return format(
+              t({
+                comment: 'item is an issue name or an AREQ id; reason is why it could not be read',
+              })`${item} could not be read: ${reason}`,
+            );
+          })()}
         </p>
       </Match>
       <Match
@@ -310,12 +360,19 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
     vm.tab() === 'issues'
       ? (vm.issueList()?.items.length ?? 0)
       : (vm.areqList()?.items.length ?? 0);
-  const noun = () => (vm.tab() === 'issues' ? 'issue' : 'AREQ');
+  /** The count's noun after "3 of 12", which yields below 1024 px (the tab names it). */
+  const countNoun = () => {
+    const count = total();
+    return vm.tab() === 'issues'
+      ? format(tn('issue', 'issues', { count }))
+      : format(tn('AREQ', 'AREQs', { count }));
+  };
+  const tabTitle = () => format(TAB_TITLES[vm.tab()]);
 
   const listing = (
     <section
       class="flex min-h-0 min-w-0 flex-1 flex-col"
-      aria-label={TAB_TITLES[vm.tab()]}
+      aria-label={tabTitle()}
       data-testid="workspace-index-center"
     >
       {/*
@@ -329,7 +386,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
       <div class="flex flex-col gap-2 border-b border-bdr-subtle p-inset-panel">
         <div class="flex min-w-0 items-center gap-3">
           {/* The page-level switch: the app's one underline tab (`.tab`). */}
-          <div role="tablist" aria-label="Index" class="flex flex-none gap-1">
+          <div role="tablist" aria-label={format(t`Index`)} class="flex flex-none gap-1">
             <For each={['issues', 'areqs'] as const}>
               {tab => (
                 <button
@@ -340,7 +397,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                   onClick={() => vm.setTab(tab)}
                   data-testid={`workspace-index-tab-${tab}`}
                 >
-                  {TAB_TITLES[tab]}
+                  {format(TAB_TITLES[tab])}
                 </button>
               )}
             </For>
@@ -348,17 +405,25 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
           {/* No count while the listing loads or failed (WSI-12): never `0 of 0`.
               Never truncated: below 1024 px the noun yields, the tab names it. */}
           <span
-            class="ml-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
+            class="ms-auto flex-none whitespace-nowrap font-mono text-[11px] tabular-nums text-secondary"
             aria-live="polite"
             data-testid="workspace-index-count"
           >
             <Show when={!vm.loading() && !vm.error()}>
-              {shown()} of {total()}
-              <span class="max-lg:sr-only"> {total() === 1 ? noun() : `${noun()}s`}</span>
+              {(() => {
+                const count = shown();
+                const all = total();
+                return format(
+                  t({
+                    comment: 'count items are listed of all; a noun may follow',
+                  })`${count} of ${all}`,
+                );
+              })()}
+              <span class="max-lg:sr-only"> {countNoun()}</span>
             </Show>
           </span>
           <label class="flex flex-none items-center gap-1.5 text-xs text-secondary">
-            Sort
+            {format(t({ ctx: 'noun' })`Sort`)}
             <Show
               when={vm.tab() === 'issues'}
               fallback={
@@ -392,8 +457,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             value={vm.filter()}
             onChange={vm.setFilter}
             facets={NO_FACETS}
-            placeholder={`Filter ${vm.tab() === 'issues' ? 'issues' : 'AREQs'}… Type ? for help`}
-            inputLabel={`Filter the ${vm.tab() === 'issues' ? 'issues' : 'AREQs'}`}
+            placeholder={
+              vm.tab() === 'issues'
+                ? format(t`Filter issues… Type ? for help`)
+                : format(t`Filter AREQs… Type ? for help`)
+            }
+            inputLabel={
+              vm.tab() === 'issues' ? format(t`Filter the issues`) : format(t`Filter the AREQs`)
+            }
             noAdvanced
             inputRef={input => (filterInput = input)}
             testId="workspace-index-filter"
@@ -427,14 +498,37 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                   />
                 </svg>
                 <h2 class="text-sm font-semibold text-heading">
-                  {kind() === 'not-hosted'
-                    ? `${vm.workspaceName()} has no index here`
-                    : `The ${noun()} list could not be loaded`}
+                  {(() => {
+                    const workspace = vm.workspaceName();
+                    if (kind() === 'not-hosted') {
+                      return format(
+                        t({
+                          comment: 'workspace is the name of a workspace',
+                        })`${workspace} has no index here`,
+                      );
+                    }
+                    return vm.tab() === 'issues'
+                      ? format(t`The issue list could not be loaded`)
+                      : format(t`The AREQ list could not be loaded`);
+                  })()}
                 </h2>
                 <p class="text-xs leading-relaxed text-secondary">
-                  {kind() === 'not-hosted'
-                    ? `This server does not host the checkout of ${vm.workspaceName()}, so its issues and AREQs cannot be listed. Open the workspace on the machine that hosts it, or pick another workspace in the top bar.`
-                    : `The request failed: ${vm.error()}`}
+                  {(() => {
+                    if (kind() === 'not-hosted') {
+                      const workspace = vm.workspaceName();
+                      return format(
+                        t({
+                          comment: 'workspace is the name of a workspace',
+                        })`This server does not host the checkout of ${workspace}, so its issues and AREQs cannot be listed. Open the workspace on the machine that hosts it, or pick another workspace in the top bar.`,
+                      );
+                    }
+                    const reason = vm.error() ?? '';
+                    return format(
+                      t({
+                        comment: 'reason is why the read failed',
+                      })`The request failed: ${reason}`,
+                    );
+                  })()}
                 </p>
                 <Show when={kind() === 'failed'}>
                   <button
@@ -443,7 +537,7 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
                     onClick={() => vm.retry()}
                     data-testid="workspace-index-retry"
                   >
-                    Retry
+                    {format(t`Retry`)}
                   </button>
                 </Show>
               </div>
@@ -453,14 +547,18 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
             <CardListSkeleton testId="workspace-index-loading" />
           </Match>
           <Match when={shown() === 0}>
-            <p class="py-6 text-center text-xs text-secondary">No {noun()} matches the filter.</p>
+            <p class="py-6 text-center text-xs text-secondary">
+              {vm.tab() === 'issues'
+                ? format(t`No issue matches the filter.`)
+                : format(t`No AREQ matches the filter.`)}
+            </p>
           </Match>
         </Switch>
         <CardList
           keys={vm.keys()}
           selected={vm.selected()}
           idPrefix="wsix"
-          label={TAB_TITLES[vm.tab()]}
+          label={tabTitle()}
           testId="workspace-index-list"
           cardTestId="workspace-index-row"
           hidden={!!vm.error() || shown() === 0}
@@ -486,14 +584,14 @@ export function WorkspaceIndexPageView(props: { vm: WorkspaceIndexPageVM }): JSX
   return (
     <BrowsePageFrame
       shell={vm}
-      title={TAB_TITLES[vm.tab()]}
+      title={tabTitle()}
       testId="workspace-index"
-      rightToggleLabel="Toggle the contents sidebar"
+      rightToggleLabel={format(t`Toggle the contents sidebar`)}
       center={listing}
       contents={
         <section
           class="h-full min-h-0 overflow-y-auto px-4 py-3"
-          aria-label="Contents"
+          aria-label={format(t`Contents`)}
           data-testid="workspace-index-detail"
         >
           <Contents vm={vm} />

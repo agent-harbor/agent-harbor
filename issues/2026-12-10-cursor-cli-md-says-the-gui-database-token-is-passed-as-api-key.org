@@ -1,0 +1,53 @@
+#+TITLE: Cursor-CLI.md says the launcher passes the Cursor GUI database's access token as --api-key; it never does, and its state.vscdb copy needs a template that is not in the repository
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading in a spec-vs-implementation audit; not measured)
+  :area: crates/ah-agents/src/cursor.rs (`CursorAgent::setup_auth_config`, `CursorAgent::prepare_launch`)
+  :spec: specs/3rd-Party-Agents/Cursor-CLI.md § Credentials, "Agent Harbor credential handling"
+  :severity: low -- the documented credential path does not exist; the code reads the user's GUI tokens and discards them
+  :END:
+
+* Observed
+
+  On an isolated launch with `copy_credentials`, `setup_auth_config`
+  (crates/ah-agents/src/cursor.rs:431-532@0abed1535a, called at :711-714) copies
+  `cli-config.json`/`agent-cli-state.json` (`credential_paths`, :1152-1158), then,
+  without an API key, reads every `cursorAuth/*` record from the real
+  `$HOME/.../state.vscdb` (:463-482) and copies a template
+  `CARGO_MANIFEST_DIR/../resources/cursor/minimal-auth-db.vscdb` (:487-491) into
+  the session, populating it with the records. That path is
+  `crates/resources/cursor/minimal-auth-db.vscdb`, which does not exist at
+  0abed1535a, so the branch only logs "template not found" (:522-526).
+
+  `--api-key` is passed only for a configured `config.api_key` without an
+  endpoint (`cmd.arg("--api-key").arg(api_key)`, :831-832). The extracted token
+  is never put on the command line or in the environment.
+
+* Expected
+
+  specs/3rd-Party-Agents/Cursor-CLI.md:369@0abed1535a: "Agent Harbor
+  automatically extracts the access token from the system Cursor database and
+  passes it via `--api-key` flag, avoiding the need to copy the entire SQLite
+  database."
+
+  The same spec, :388-391, says the CLI's own store is
+  `AGENT_CLI_CREDENTIAL_STORE` (`$XDG_CONFIG_HOME/cursor/auth.json` / Keychain)
+  and "is not the GUI's `state.vscdb`", so a GUI access token in a session
+  `state.vscdb` would not authenticate `cursor-agent` either.
+
+* Evidence
+
+  Code reading; `ls crates/resources` fails at 0abed1535a. Test idea: isolated
+  `ah cursor` launch with a scratch real home holding a `state.vscdb` with
+  `cursorAuth/accessToken` and no key: the child argv has no `--api-key`, and
+  the session home has no `state.vscdb`. Fix the spec to describe what the
+  launcher does (CLI files, Keychain projection, `CURSOR_API_KEY`), and drop
+  or repair the dead `state.vscdb` branch.
+
+* Related
+
+  - issues/2026-11-17-launch-argv-still-carries-credentials-for-agents-without-a-supported-recovery-entry.org
+    (the `--api-key`/`--auth-token` argv exposure; not this claim)
