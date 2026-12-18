@@ -169,7 +169,7 @@
 
 ** UIK-M2: The Question Kit on the shared foundation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M1
    :complexity: medium
    :END:
