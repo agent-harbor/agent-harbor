@@ -651,7 +651,7 @@ Each is offered as its own agent and selected by its name, as any downstream
 agent is (§ Session Creation & Workspace Preparation). Below, "the Manager"
 stands for any of them.
 
-**Two modes.** ☐ Pending (2026-12-18). `ah manager acp` runs in one of two
+**Two modes.** _Approved 2026-12-18 by ZK (journaled sessions)._ `ah manager acp` runs in one of two
 modes, as the TUI has a pinned window and a manager window
 ([TUI-PRD.md → Window Kinds](TUI-PRD.md#window-kinds-pinned-and-manager)):
 

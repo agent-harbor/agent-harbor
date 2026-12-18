@@ -36,7 +36,7 @@ fleet manager, which the server maintains under `[fleet_manager]`, and
 | **Accumulating**                    | the history of a feed the agent consumed                                                      | delivering new events as ordinary turns                                  | compaction at a token budget                                                                                              | Ad-hoc feed-consuming oracles                                                                                                                                                        |
 | **Materialized**                    | a synthetic session that read one artifact, plus an edit log                                  | appending synthetic edits of the artifact                                | a size budget on the artifact and periodic rebuild                                                                        | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                                                                          |
 
-A **journaled** session (☐ proposed 2026-12-18, approval pending;
+A **journaled** session (_Approved 2026-12-18 by ZK (journaled sessions)._;
 [Journaled-Sessions.md](Journaled-Sessions.md)) keeps all durable state on disk as
 its persisted records. Its base context learns of changes to them through delta
 notifications, each input is answered by a fork of that base, and at the reset
