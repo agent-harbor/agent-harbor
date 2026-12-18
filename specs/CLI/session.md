@@ -2747,7 +2747,7 @@ options) accepts:
   --records <FILE>            Start a journaled session from this records configuration (`ah session new` only)
 ```
 
-☐ **Journaled sessions** (proposed 2026-12-18, approval pending;
+**Journaled sessions** (_Approved 2026-12-18 by ZK (journaled sessions)._;
 [Journaled-Sessions.md → Becoming a journaled session](../Journaled-Sessions.md#becoming-a-journaled-session)).
 `--journaled` launches a session that sets up its own persisted records and turns
 itself into a journaled session with `ah agent journaled enter`; `PROMPT` says what
