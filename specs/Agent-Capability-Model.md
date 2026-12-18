@@ -51,6 +51,38 @@ Code; an agy session's native view has no model widget while a Claude Code
 session's has one; a release whose screen gains or loses one of these facts
 gets a facet-diff line from the upkeep check.
 
+<a id="acm-areq3"></a>
+
+### ACM-AREQ3: The model records each agent version's own support for background commands, probed by scenario files `[status:approved]`
+
+Approved by the operator on 2026-12-07 (the backgrounding campaign, item B1),
+choosing "Launch B1-B7" for the item put as: "probe each agent version's own
+background-command support with scenario files, and record it per version (in
+the agent capability model)". Earlier (2026-12-02) the operator asked for
+background-command experiments per agent as scenario files.
+
+For each supported agent and version, the capability model records what the
+agent's own tools do with a command that runs long: whether the agent can run a
+command in the background on request, whether and after how long it moves a
+foreground command to the background on its own (its default and its longest
+foreground bound), how it tells its model a command went to the background,
+whether it tells the model when a background command prints or ends, whether a
+background command gets a terminal, and whether the agent acts on notifications
+while a foreground command runs. Each fact is the result of a scenario file run
+against the real agent binary, never a value read from documentation, and a
+version no probe has covered is treated as having no native background path.
+The upkeep workflow of ACM-AREQ1 runs the probes on each new release.
+
+Rationale: Agent Harbor uses the agent's own background path and takes a
+command over only where that path is missing
+([Agent-Anti-Halting.md → AAH-AREQ2](Agent-Anti-Halting.md#aah-areq2-a-stalled-command-is-reported-through-ah-agent-notifications-and-interrupted-only-as-a-last-resort-statusapproved)),
+and that path changes between releases.
+
+Observed when it holds: the probe scenarios run against Claude Code, Codex,
+Gemini CLI, opencode and Goose at the versions the dev shell pins, and each
+produces the record row the model holds for that version; a probe result that
+disagrees with the row fails.
+
 ## Summary
 
 Agent Harbor drives many different third-party coding agents (Codex, Claude Code,

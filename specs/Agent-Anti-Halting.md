@@ -44,6 +44,10 @@ a Claude Code session whose foreground command stalls gets the stall on its moni
 command is backgrounded by Claude Code's own timeout, not by Agent Harbor. Design:
 § "Interrupt only as a last resort".
 
+Restated by the operator (2026-12-07, the backgrounding campaign, item B2): "use the agent's
+native background path, and take over only when it is missing". What each agent version's
+native path is comes from the capability model (ACM-AREQ3).
+
 #### AAH-AREQ3: A process tree that is working is never concluded hung `[status:approved]`
 
 Operator requirement (2026-11-13), choosing to specify the fix of the misclassification of a
@@ -153,6 +157,70 @@ a model through the host's remote LLM proxy, which a test run may not use (it re
 off the host; [#724](https://github.com/agent-harbor/agent-harbor/issues/724) proposes the
 opt-in), so the run is `scripts/real-agent-sudo-handover.py`, outside any test harness, rather
 than the gated test `real_agent_sudo_handover`.
+
+#### AAH-AREQ6: A command that runs long or goes silent is put to the agent as a question `[status:approved]`
+
+Approved by the operator, 2026-12-07 (the backgrounding campaign, item B3).
+
+Operator decision (2026-12-07), choosing "Launch B1-B7" for the item put as: "reminders like
+'this command has been running for too long, is this expected?', plus silence findings,
+delivered to the agent".
+
+Stated as an outcome: while a command the agent started is still running, whether in the
+foreground, in the agent's own background or taken over by Agent Harbor, the agent is asked
+through `ah agent notifications` whether that is expected: when the command has run long, and
+when it has printed nothing for long. Each reminder names the command and how long it has run
+or been silent, quotes what it printed last (as data, not instructions) and says what the
+monitor found it waiting on. Reminders repeat on a backoff schedule while the condition holds,
+and they stop when the command ends or the agent says it is expected. A reminder never
+interrupts or kills a command. Rationale: an agent that backgrounded a command, or waits on
+one, does not notice on its own that it has hung, and a question costs the agent a glance when
+the command is healthy, whereas a verdict acted on would cut off a healthy command. Observed
+(☐ not yet): a real Claude Code session whose `run_in_background` command stops printing
+receives the reminder on its `Monitor` and either kills the command or answers that it is
+expected, after which no further reminder for it arrives. Design: § "Process Timeout Delivery
+and Periodic Backoff", "How the table is resolved, and what a reminder is";
+plan `milestones/2026-12-18-Agent-Backgrounding.milestones.org` (BG3).
+
+#### AAH-AREQ7: A command stuck at an interactive prompt is reported to the agent with what to do `[status:approved]`
+
+Approved by the operator, 2026-12-07 (the backgrounding campaign, item B4).
+
+Operator decision (2026-12-07), choosing "Launch B1-B7" for the item put as: "notifications
+and guidance for commands stuck on an interactive screen".
+
+Stated as an outcome: a command that waits at an interactive prompt (a question, a menu, a
+password or confirmation screen) and that Agent Harbor did not take over, because the agent
+backgrounded it itself (AAH-AREQ2) or because the agent can act on notifications during a
+foreground command, is reported to the agent through `ah agent notifications` as waiting for
+input. The report quotes the screen as data, and gives the same choices the `[AH-ANTI-HALT]`
+block gives a taken-over command: answer it (`ah agent send-keys`), hand it to a person
+(`ah agent ask-user`, AAH-AREQ5, never typing a secret itself), kill it, or re-run it in a
+non-interactive form. Rationale: once the agent's own background path is used instead of a
+takeover, the block no longer reaches the agent, and the guidance must reach it some other
+way. Observed (☐ not yet): a real agent whose background command stops at a prompt receives
+the report and answers the prompt or hands it to a person. Design: plan
+`milestones/2026-12-18-Agent-Backgrounding.milestones.org` (BG4).
+
+#### AAH-AREQ8: A person can bring a background command's terminal to the screen and type into it, in the TUI and in the WebUI `[status:approved]`
+
+Approved by the operator, 2026-12-07 (the backgrounding campaign, items B6 and B7).
+
+Operator decision (2026-12-07), choosing "Launch B1-B7" for the items put as: "a TUI view, and
+B7 a WebUI view, to bring a background PTY to screen and type into it".
+
+Stated as an outcome: from a session's view in the TUI and in the WebUI, a person sees the
+commands running in the background of that session (taken over, handed to a person, or
+backgrounded by the agent itself), opens any of them as a live terminal showing its current
+screen, and types into it, sends Ctrl+C, kills it or returns to the session. Keys typed there
+are handled as AAH-AREQ5 handles a person's keys, and are never recorded in the session's
+transcript. Rationale: a command running in the background is invisible to a person today
+unless it was handed to them, and the person is often the fastest way to unblock it.
+Observed (☐ not yet): in a real agent session with a background command waiting at a prompt,
+the person opens it from the TUI and, separately, from the WebUI Task Details page, answers
+the prompt, and the command continues. Design: § "Session Timeline Projection and WebUI
+Interactive Subprocess Terminal"; plan `milestones/2026-12-18-Agent-Backgrounding.milestones.org`
+(BG6, BG7).
 
 ### Safety Invariants
 
