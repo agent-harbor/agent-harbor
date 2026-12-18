@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: UIK-M0 approved 2026-12-17. Start UIK-M1 (foundation, bridge, catalog). UIK-M2 and UIK-M3 start in parallel once UIK-M1 lands; UIK-M4 follows UIK-M3.
+  :next_steps: UIK-M3 built 2026-12-18 (a6f852c41e); its UI-Kit.md entry awaits the operator (q-20261218T030327-a45e72), then ah milestone complete UIK-M3. UIK-M2 built (b184594cda), its spec entry likewise pending. UIK-M4 (migrate the two monitors, add the tui-kit package export with a WebUI deps repin) follows UIK-M3.
   :last_updated: 2026-12-17
   :current_milestone: UIK-M1
   :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
@@ -313,11 +313,13 @@
     - spec: specs/Design-System/UI-Kit.md
       sections: The Extension Page Kit; ah-tui-kit: the TUI side (tone table, helpers, palette parity table)
       summary: Records what the build settled within the approved design: the extension layer's classes (ah-panel-meta, ah-panel-actions, ah-panel-section, ah-hide-narrow) and its 40 ch container query; each tone's SGR and TUI role; the reverse table of palette parity (5 and 6 take the warning and primary roles, 8 is muted as a foreground and the raised surface as a background); the interim rung (16 under a terminal theme, else truecolor) and glyphs (unicode) until TCT-AREQ4's ladder is detected.
-      approval: within the approved design; no requirement changed
+      commits: a6f852c41e
+      approval: pending
     - spec: specs/Plugin-Framework.md
       sections: The protocol (contribution/event)
       summary: The theme event's TUI value { base, depth, glyphs }.
-      approval: within the approved design (UI-Kit.md § Palette parity already named the value)
+      commits: a6f852c41e
+      approval: editorial
 
 *** Implementation Details
     - The extension layer's source is assets/ui-kit/extension-kit.css, built by just ui-kit-build into assets/ui-kit/built/extension-kit.css (@layer ah-kit, :where(.ah-kit) prefix, no bridge rule of its own). app.tsx imports the scoped build and the layer after app.css; Storybook injects both in the one #ah-ui-kit-scoped style the leak check switches.
