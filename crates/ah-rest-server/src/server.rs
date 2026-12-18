@@ -1291,9 +1291,9 @@ impl Server {
         );
         let compression = compression_layer();
         // CORS answers only the origins the Origin check accepts from another
-        // origin (crate::host_guard::origin_policy: the configured and
-        // development origins, and any loopback one with `enable_cors`), so
-        // no preflight from a foreign page succeeds.
+        // origin (crate::host_guard::origin_policy: the configured origins,
+        // and any loopback one with `enable_cors`), so no preflight from a
+        // foreign page succeeds.
         let cors_origins = std::sync::Arc::new(crate::host_guard::origin_policy(config));
         let allowed_origin = tower_http::cors::AllowOrigin::predicate(move |origin, _parts| {
             origin.to_str().is_ok_and(|origin| cors_origins.accepts_listed(origin))

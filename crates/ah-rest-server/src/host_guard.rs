@@ -22,10 +22,10 @@
 //! each): a browser request that changes state, upgrades to a WebSocket,
 //! streams, or is a listed side-effecting GET is refused `403` when it comes
 //! from another origin than the request host's own, the configured public
-//! origins, the origins in [`ah_http_guard::ALLOWED_ORIGINS_ENV`] and the
-//! WebUI development origins ([`DEVELOPMENT_ORIGINS`]); a server with
-//! `enable_cors` (a development and test switch) also accepts any loopback
-//! origin. Exempt: the routes that authenticate a cross-site browser caller
+//! origins and the origins in [`ah_http_guard::ALLOWED_ORIGINS_ENV`]; a
+//! server with `enable_cors` (a development and test switch: the WebUI
+//! development server, `just webui-dev`) also accepts any loopback origin.
+//! Exempt: the routes that authenticate a cross-site browser caller
 //! themselves ([`EXEMPT_PATHS`]).
 
 use crate::config::ServerConfig;
@@ -35,11 +35,6 @@ pub use ah_http_guard::{ALLOWED_HOSTS_ENV, GuardLayer, HostAllowList, OriginPoli
 /// The names and addresses a hub's certificate covers (comma-separated), as
 /// the hub's first start reads them; a server answers the names among them.
 pub const TLS_SANS_ENV: &str = "AH_TLS_SANS";
-
-/// The WebUI development server's origins (`just webui-dev`), which proxy
-/// to the daemon passing the browser's `Origin` through; also the default
-/// CORS origins (`Server::build_app`).
-pub const DEVELOPMENT_ORIGINS: [&str; 2] = ["http://localhost:3000", "http://127.0.0.1:3000"];
 
 /// Routes that authenticate a cross-site browser caller themselves, so the
 /// Origin check does not apply: the handoff remote view's WebSocket (its
@@ -109,7 +104,6 @@ pub fn origin_policy(config: &ServerConfig) -> OriginPolicy {
     .collect::<Vec<_>>();
     let mut policy = OriginPolicy::new()
         .with_origins(configured)
-        .with_origins(DEVELOPMENT_ORIGINS)
         .with_origins_from_env(ah_http_guard::ALLOWED_ORIGINS_ENV)
         .accepting_loopback_origins(config.enable_cors);
     for path in EXEMPT_PATHS {

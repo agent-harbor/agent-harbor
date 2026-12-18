@@ -202,18 +202,18 @@ async fn every_json_body_route_refuses_a_body_that_is_not_json() {
         assert_eq!(status, 415, "POST {path}: {body:.300}");
         assert!(body.contains(MEDIA_TYPE), "POST {path}: {body:.300}");
     }
-    let (status, body) = exchange(
-        server.rest,
-        http(
-            "PATCH",
-            "/api/v1/voice/endpoints/x",
-            port,
-            &["Content-Type: text/plain"],
-            TASK,
-        ),
-    )
-    .await;
-    assert_eq!(status, 415, "PATCH: {body:.300}");
+    for (method, path) in [
+        ("PATCH", "/api/v1/voice/endpoints/x"),
+        ("PATCH", "/api/v1/capability-policy/x"),
+        ("DELETE", "/api/v1/sessions/x"),
+    ] {
+        let (status, body) = exchange(
+            server.rest,
+            http(method, path, port, &["Content-Type: text/plain"], TASK),
+        )
+        .await;
+        assert_eq!(status, 415, "{method} {path}: {body:.300}");
+    }
     // No body, no media type to check: the handler decides.
     let (status, body) = exchange(
         server.rest,
@@ -224,6 +224,28 @@ async fn every_json_body_route_refuses_a_body_that_is_not_json() {
         status, 415,
         "an empty body reaches the handler: {body:.300}"
     );
+}
+
+/// The ACP gateway is a plain listener: a request naming this machine's own
+/// host name is refused there even when it carries the TLS marker the
+/// server's own TLS listener sets (the name is answered only over TLS;
+/// specs/REST-Service/API.md § Security and Tenancy, **Host**).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_acp_gateway_ignores_a_client_supplied_tls_marker() {
+    let Some(own) = gethostname::gethostname().into_string().ok().filter(|name| {
+        !name.is_empty()
+            && !name.eq_ignore_ascii_case("localhost")
+            && name.parse::<std::net::IpAddr>().is_err()
+    }) else {
+        return;
+    };
+    let server = start(false).await;
+    let port = server.acp.port();
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {own}:{port}\r\nx-ah-direct-tls: 1\r\nConnection: close\r\n\r\n"
+    );
+    let (status, body) = exchange(server.acp, request).await;
+    assert_eq!(status, 421, "{body:.300}");
 }
 
 /// A WebSocket a page opens with `Origin: null` (a sandboxed frame, a
@@ -347,19 +369,15 @@ async fn an_event_stream_from_another_origin_is_refused() {
     assert!(!body.contains(CROSS_ORIGIN), "{body:.300}");
 }
 
-/// The request host's own origin, over either scheme, and the WebUI
-/// development origin are not refused for their origin.
+/// The request host's own origin, over either scheme, is not refused for its
+/// origin. A WebUI development server's origin (another loopback port) is
+/// accepted only by a server started with `--cors`.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_own_and_development_origins_are_accepted() {
-    let server = start(false).await;
-    let port = server.rest.port();
-    for origin in [
-        format!("http://127.0.0.1:{port}"),
-        format!("https://127.0.0.1:{port}"),
-        "http://localhost:3000".to_string(),
-    ] {
-        let (status, body) = exchange(
-            server.rest,
+async fn the_own_origin_is_accepted_and_a_development_origin_only_with_cors() {
+    for enable_cors in [false, true] {
+        let server = start(enable_cors).await;
+        let port = server.rest.port();
+        let create = |origin: &str| {
             http(
                 "POST",
                 "/api/v1/tasks",
@@ -369,13 +387,30 @@ async fn the_own_and_development_origins_are_accepted() {
                     "Content-Type: application/json",
                 ],
                 TASK,
-            ),
-        )
-        .await;
-        assert!(
-            !body.contains(CROSS_ORIGIN),
-            "{origin}: {status} {body:.300}"
-        );
+            )
+        };
+        for origin in [
+            format!("http://127.0.0.1:{port}"),
+            format!("https://127.0.0.1:{port}"),
+        ] {
+            let (status, body) = exchange(server.rest, create(&origin)).await;
+            assert!(
+                !body.contains(CROSS_ORIGIN),
+                "cors={enable_cors} {origin}: {status} {body:.300}"
+            );
+        }
+        for origin in ["http://localhost:3000", "http://127.0.0.1:3000"] {
+            let (status, body) = exchange(server.rest, create(origin)).await;
+            if enable_cors {
+                assert!(
+                    !body.contains(CROSS_ORIGIN),
+                    "cors=true {origin}: {status} {body:.300}"
+                );
+            } else {
+                assert_eq!(status, 403, "cors=false {origin}: {body:.300}");
+                assert!(body.contains(CROSS_ORIGIN), "{origin}: {body:.300}");
+            }
+        }
     }
 }
 
@@ -404,11 +439,14 @@ async fn cors_answers_no_preflight_from_another_origin() {
             !head.to_ascii_lowercase().contains("access-control-allow-origin"),
             "cors={enable_cors}: no CORS answer for another origin: {head:.400}"
         );
+        // A development server's origin (another loopback port): answered
+        // only with `--cors`.
         let (_, head) = exchange(server.rest, preflight("http://localhost:3000")).await;
-        assert!(
+        assert_eq!(
             head.to_ascii_lowercase()
                 .contains("access-control-allow-origin: http://localhost:3000"),
-            "cors={enable_cors}: the development origin is answered: {head:.400}"
+            enable_cors,
+            "cors={enable_cors}: the development origin: {head:.400}"
         );
     }
 }

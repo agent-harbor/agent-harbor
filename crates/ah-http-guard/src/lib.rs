@@ -354,8 +354,12 @@ impl OriginPolicy {
             || self.side_effecting_gets.iter().any(|get| {
                 get.path.matches(uri.path())
                     && get.query_key.as_deref().is_none_or(|key| {
+                        // Decoded as the handlers' query extractors decode it
+                        // (application/x-www-form-urlencoded), so no spelling
+                        // of the key the handler reads escapes the check.
                         uri.query().is_some_and(|query| {
-                            query.split('&').any(|pair| pair.split('=').next() == Some(key))
+                            url::form_urlencoded::parse(query.as_bytes())
+                                .any(|(name, _)| name == key)
                         })
                     })
             })
@@ -616,6 +620,17 @@ mod tests {
             (
                 Method::GET,
                 "/api/v1/areqs?refresh=true",
+                vec![host, ("sec-fetch-site", "cross-site")],
+            ),
+            // The key in any spelling the handler's query extractor decodes.
+            (
+                Method::GET,
+                "/api/v1/areqs?re%66resh=true",
+                vec![host, ("sec-fetch-site", "cross-site")],
+            ),
+            (
+                Method::GET,
+                "/api/v1/areqs?limit=5&%72efresh",
                 vec![host, ("sec-fetch-site", "cross-site")],
             ),
             (

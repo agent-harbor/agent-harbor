@@ -22,6 +22,7 @@
 //! an OTLP export) does not.
 
 use ah_http_guard::PathPattern;
+use axum::body::HttpBody as _;
 use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -29,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 
 /// The routes whose handler parses a raw body as JSON (`*`: one path
 /// segment).
-pub const JSON_BODY_ROUTES: [&str; 28] = [
+pub const JSON_BODY_ROUTES: [&str; 35] = [
     "/api/v1/tasks",
     "/api/v1/sandbox-jobs",
     "/api/v1/sandbox-jobs/cleanup",
@@ -59,6 +60,16 @@ pub const JSON_BODY_ROUTES: [&str; 28] = [
     "/api/v1/session-snapshot-intents/*/*",
     "/api/v1/extensions/*/setup/plans",
     "/api/v1/extensions/*/setup/plans/*/apply",
+    "/api/v1/account-limits/refresh",
+    "/api/v1/account-limits/*/refresh",
+    // An account's observations, `observations:batch` among them.
+    "/api/v1/account-limits/*",
+    "/api/v1/breakage-reports/outbox",
+    // `PATCH`.
+    "/api/v1/capability-policy/*",
+    // `DELETE` with a reason.
+    "/api/v1/sessions/*",
+    "/api/onboard/complete",
 ];
 
 /// Whether `value` names JSON: `application/json` or `application/<x>+json`,
@@ -74,17 +85,12 @@ fn is_json(value: &HeaderValue) -> bool {
             .is_some_and(|subtype| subtype.ends_with("+json"))
 }
 
-/// Whether the request declares a body: a non-zero `Content-Length` or a
-/// `Transfer-Encoding` (an empty body needs no media type; several of these
-/// routes take an optional one).
+/// Whether the request has a body: anything but a body known to be empty
+/// (an empty body needs no media type; several of these routes take an
+/// optional one). Read from the body itself, not from `Content-Length` or
+/// `Transfer-Encoding`: an HTTP/2 request streams its body with neither.
 fn has_body(request: &Request) -> bool {
-    let headers = request.headers();
-    headers.contains_key(header::TRANSFER_ENCODING)
-        || headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .is_some_and(|length| length > 0)
+    request.body().size_hint().exact() != Some(0)
 }
 
 /// Refuse a body that is not JSON on [`JSON_BODY_ROUTES`] (module docs).
@@ -115,4 +121,34 @@ pub async fn json_body_guard(request: Request, next: Next) -> Response {
         return response;
     }
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn request(body: Body, headers: &[(&str, &str)]) -> Request {
+        let mut builder = axum::http::Request::builder().method(Method::POST).uri("/api/v1/tasks");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(body).unwrap()
+    }
+
+    /// A body counts whatever the headers say: a streamed body (an HTTP/2
+    /// request's, with no `Content-Length`) is a body; an empty one is not.
+    #[test]
+    fn a_body_is_read_from_the_body_not_its_headers() {
+        let streamed = Body::from_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+            axum::body::Bytes::from_static(b"{}"),
+        )]));
+        assert!(has_body(&request(streamed, &[])));
+        assert!(has_body(&request(Body::from("{}"), &[])));
+        assert!(!has_body(&request(Body::empty(), &[])));
+        assert!(!has_body(&request(
+            Body::empty(),
+            &[("content-length", "0")]
+        )));
+    }
 }
