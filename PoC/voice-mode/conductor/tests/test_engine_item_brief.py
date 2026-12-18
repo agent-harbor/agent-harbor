@@ -1,10 +1,8 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 """The hub's `item_brief` frame: a later brief for an inbox call's item
-(specs/Voice-Channel.md § The Inbox Voice Mode → Briefs, approved 2026-12-17 by ZK,
-recorded by call-surfaces; the approval is in voice-mgr's transcript,
-m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl;
-call-surfaces' ask relayed by voice-mgr, 2026-12-17).
+(specs/Voice-Channel.md § The Inbox Voice Mode → Briefs; operator decision,
+2026-12-17).
 
 "The hub passes each brief to the call engine as it is written, so an item opens
 with its brief whenever the brief is written before the item becomes current; an
