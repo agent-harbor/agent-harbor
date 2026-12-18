@@ -3540,16 +3540,132 @@ fn the_history_cursor_pages_past_a_seconds_era_trip_without_skipping() {
 }
 
 /// Events other than the two budget events are ordered by their own
-/// `timestamp`, unchanged, and a millisecond trip by its timestamp.
+/// millisecond `timestamp`, unchanged, and a millisecond trip by its
+/// timestamp. (A `timestamp` in whole seconds is keyed at its served
+/// millisecond time: `seconds_dated_events_are_keyed_by_their_served_milliseconds`.)
 #[test]
 fn chronological_keys_leave_other_events_and_millisecond_trips_alone() {
-    let status = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+    let status = SessionEvent::status(SessionStatus::Running, 1_794_968_480_000);
     let trip = budget_trip_event(CAP, 1_794_968_486_400, 1_794_968_486_400);
     let approval = budget_approval_event(1_794_968_486_500);
     assert_eq!(
         chronological_keys(&[status, trip, approval]),
-        vec![1_700_000_000, 1_794_968_486_400, 1_794_968_486_500]
+        vec![1_794_968_480_000, 1_794_968_486_400, 1_794_968_486_500]
     );
+}
+
+/// The badge and deep-research events dated in whole seconds
+/// (`SessionRepoInventorySample`, `SessionDeepResearchCompleted`, …; their
+/// specs keep that unit) are ordered by the millisecond time the history
+/// serves them with (`session_event_timestamp_ms`: the start of their
+/// second), not by the raw seconds, which are smaller than every
+/// millisecond time and sorted them ahead of the whole session
+/// (`specs/REST-Service/API.md` § "Paginated Event History": newest first
+/// by the served millisecond time).
+#[test]
+fn seconds_dated_events_are_keyed_by_their_served_milliseconds() {
+    let queued = SessionEvent::status(SessionStatus::Queued, 1_796_766_178_611);
+    let sample = ah_badge_attribution::inventory_event(
+        "s-inventory",
+        &"a".repeat(64),
+        &ah_badge_attribution::Inventory {
+            code_loc: 10,
+            doc_loc: 2,
+            test_count: None,
+        },
+        1_796_766_195,
+    );
+    let research = SessionEvent::session_deep_research_completed(
+        "s-inventory",
+        ah_rest_api_contract::DeepResearchProvider::Perplexity,
+        "brief-1",
+        1_796_766_196,
+    );
+    assert_eq!(
+        chronological_keys(&[queued, sample.clone(), research.clone()]),
+        vec![1_796_766_178_611, 1_796_766_195_000, 1_796_766_196_000]
+    );
+    for event in [&sample, &research] {
+        assert_eq!(
+            chronological_keys(std::slice::from_ref(event))[0],
+            session_event_timestamp_ms(event),
+            "the sort key is the served time of {event:?}"
+        );
+    }
+}
+
+/// A seconds-era approval takes the key of the event stored next only when
+/// that key is a millisecond time of its own. A seconds-dated event stored
+/// next in the same second is keyed at the start of that second, which says
+/// nothing about when within it the approval came: taking it would sort
+/// the approval before the trip of that second that it released (see
+/// `a_seconds_era_approval_sorts_at_the_end_of_its_second`), so the
+/// approval stays at the end of its second.
+#[test]
+fn a_seconds_era_approval_is_not_keyed_by_a_seconds_dated_event_stored_after_it() {
+    let trip = budget_trip_event(CAP, 1_794_968_486_400, 1_794_968_486);
+    let approval = budget_approval_event(1_794_968_486);
+    let sample = ah_badge_attribution::inventory_event(
+        "s-approval",
+        &"c".repeat(64),
+        &ah_badge_attribution::Inventory {
+            code_loc: 1,
+            doc_loc: 0,
+            test_count: None,
+        },
+        1_794_968_486,
+    );
+    let stored = vec![trip.clone(), approval.clone(), sample.clone()];
+    assert_eq!(
+        chronological_keys(&stored),
+        vec![1_794_968_486_400, 1_794_968_486_999, 1_794_968_486_000]
+    );
+    assert_eq!(
+        chronologically_sorted_session_events(stored),
+        vec![sample, trip, approval],
+        "the approval stays after the trip it released"
+    );
+}
+
+/// `issues/2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-
+/// millisecond-event-in-the-history.org`: a probe session's SQL
+/// rows hold its statuses, and its recording holds them and the
+/// repository inventory sample taken 16 s later, dated in whole seconds.
+/// The merged history puts the sample after the statuses it follows, and
+/// `GET …/events/history` serves it newest first with served timestamps
+/// that never increase down the page.
+#[test]
+fn a_seconds_dated_inventory_sample_is_ordered_after_the_events_it_follows() {
+    let queued = SessionEvent::status(SessionStatus::Queued, 1_796_766_178_611);
+    let failed = SessionEvent::status(SessionStatus::Failed, 1_796_766_179_389);
+    let sample = ah_badge_attribution::inventory_event(
+        "s-probe",
+        &"b".repeat(64),
+        &ah_badge_attribution::Inventory {
+            code_loc: 1,
+            doc_loc: 0,
+            test_count: None,
+        },
+        1_796_766_195,
+    );
+    let merged = merge_session_event_sources(
+        vec![queued.clone(), failed.clone()],
+        vec![queued.clone(), failed.clone(), sample.clone()],
+    );
+    assert_eq!(
+        merged,
+        vec![queued, failed, sample.clone()],
+        "the sample follows the statuses it was taken after"
+    );
+
+    let HistoryPage { page, .. } = session_history_page(merged, None, 200);
+    let served_newest_first: Vec<u64> = page.iter().rev().map(session_event_timestamp_ms).collect();
+    assert_eq!(
+        served_newest_first,
+        vec![1_796_766_195_000, 1_796_766_179_389, 1_796_766_178_611],
+        "the history is newest first by the served time"
+    );
+    assert_eq!(page.last(), Some(&sample));
 }
 
 /// A log line the agent wrote that only its recording holds (no SQL row),

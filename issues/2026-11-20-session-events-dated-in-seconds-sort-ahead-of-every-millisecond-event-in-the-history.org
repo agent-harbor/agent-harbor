@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-18
   :recorded: 2026-11-20
   :observed_in: agent-harbor spend-otel @ 8de5eeec541 (with the uncommitted Spend-Circuit-Breakers M5 round E tree)
   :area: crates/ah-rest-server/src/handlers/sessions.rs (chronologically_sorted_session_events, chronological_keys), crates/ah-llm-usage, crates/ah-badge-attribution, crates/ah-recorder
@@ -86,6 +87,25 @@
     events should move to milliseconds, as the lifecycle events did, is for
     the owners of those specs to decide. Not specified. Proposed: keep their
     unit and order them by their millisecond time.
+
+* Fix
+
+  =handlers::sessions::chronological_keys= keys every event other than the
+  seconds-era budget events by the millisecond time the history serves it
+  with (=session_event_timestamp_ms=): an event dated in whole seconds sorts
+  at the start of its second, among the millisecond events, and its wire
+  unit is unchanged, as proposed above. The paginated history's cursor
+  (=session_history_page=) and the reduced history (=session_history.rs=)
+  use the same keys, which are now milliseconds throughout. A seconds-era
+  approval or warning still takes the key of the event stored next only
+  when that key is a millisecond time of that event's own, so a
+  seconds-dated event of the same second does not move it ahead of the
+  trip it released. =LlmUsage= is ordered at the start of its second
+  rather than at its =completed_at_ms=, so the order agrees with the time
+  it is served with. Tests (=crates/ah-rest-server/src/handlers/sessions_tests.rs=):
+  =seconds_dated_events_are_keyed_by_their_served_milliseconds=,
+  =a_seconds_dated_inventory_sample_is_ordered_after_the_events_it_follows=,
+  =a_seconds_era_approval_is_not_keyed_by_a_seconds_dated_event_stored_after_it=.
 
 * Suggested direction
 
