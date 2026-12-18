@@ -316,9 +316,9 @@ mechanism (§ How a Manager Session Is Made), with the event's prompt after
 the seed. The events are:
 
 - an inbox item coming due for evaluation;
-- ☐ an inbox item's brief needed for the inbox voice mode
-  (`inbox_item_brief_needed`, raised by the hub; proposed, fm-mgr's answer of
-  2026-12-14 relayed by voice-mgr). The hub raises it for the first item when
+- an inbox item's brief needed for the inbox voice mode
+  (`inbox_item_brief_needed`, raised by the hub; _Approved 2026-12-17 by
+  ZK (inbox voice brief event and toggle)._). The hub raises it for the first item when
   the mode starts, and for the next item each time an item becomes current.
   Its fields: `item_id` (the inbox item), `call_id` (the inbox voice mode's
   call), `position` and `of` (the item's place, "Item k of N"),
