@@ -406,6 +406,9 @@ fn item(
         cache_warmth,
         budget: None,
         server: None,
+        server_origin: None,
+        task_id: None,
+        task_title: None,
         request_id: None,
         manager: None,
         manager_role: None,
@@ -417,6 +420,9 @@ fn item(
         note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
+        rotation: None,
     }
 }
 

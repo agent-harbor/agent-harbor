@@ -34,6 +34,8 @@ import {
   type Setter,
 } from 'solid-js';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -477,21 +479,49 @@ export function generateCardAriaLabel(
   index: number,
   total: number,
 ): string {
-  const typeLabels: Record<string, string> = {
-    thought: 'Agent thinking',
-    message: 'Agent message',
-    ran: 'Command execution',
-    edited: 'File edited',
-    read: 'File read',
-    deleted: 'File deleted',
-    plan: 'Plan',
-    user: 'User message',
-    completed: 'Task completed',
-  };
-
-  const typeLabel = typeLabels[cardType] ?? 'Activity';
-  return `${typeLabel}: ${title}. ${timestamp}. Item ${index} of ${total}.`;
+  const typeLabel = cardTypeLabel(cardType);
+  return format(
+    t({
+      comment:
+        'A screen-reader label of an activity card. typeLabel: what the card is ("File edited"); title: its title; timestamp: its time; index, total: its position in the timeline',
+    })`${typeLabel}: ${title}. ${timestamp}. Item ${index} of ${total}.`,
+  );
 }
+
+/** What an activity card is, as its accessible label says it. */
+function cardTypeLabel(cardType: string): string {
+  switch (cardType) {
+    case 'thought':
+      return format(t`Agent thinking`);
+    case 'message':
+      return format(t`Agent message`);
+    case 'ran':
+      return format(t`Command execution`);
+    case 'edited':
+      return fileEditedLabel();
+    case 'read':
+      return fileReadLabel();
+    case 'deleted':
+      return fileDeletedLabel();
+    case 'plan':
+      return format(t({ ctx: 'activity card type' })`Plan`);
+    case 'user':
+      return format(t`User message`);
+    case 'completed':
+      return taskCompletedLabel();
+    default:
+      return format(t({ ctx: 'activity card type' })`Activity`);
+  }
+}
+
+/** "File edited": a card type both the card label and the announcement name. */
+const fileEditedLabel = () => format(t`File edited`);
+/** "File read". */
+const fileReadLabel = () => format(t`File read`);
+/** "File deleted". */
+const fileDeletedLabel = () => format(t`File deleted`);
+/** "Task completed". */
+const taskCompletedLabel = () => format(t`Task completed`);
 
 /**
  * Generates an announcement message for a new activity.
@@ -504,17 +534,35 @@ export function generateCardAriaLabel(
  * @returns Announcement message
  */
 export function generateNewActivityAnnouncement(cardType: string, summary: string): string {
-  const typeLabels: Record<string, string> = {
-    thought: 'Agent is thinking',
-    ran: 'Running command',
-    edited: 'File edited',
-    read: 'File read',
-    deleted: 'File deleted',
-    plan: 'New plan',
-    user: 'User message sent',
-    completed: 'Task completed',
-  };
+  const typeLabel = announcementTypeLabel(cardType);
+  return format(
+    t({
+      comment:
+        'A screen-reader announcement of a new activity. typeLabel: what happened ("Running command"); summary: a brief summary of it',
+    })`${typeLabel}: ${summary}`,
+  );
+}
 
-  const typeLabel = typeLabels[cardType] ?? 'New activity';
-  return `${typeLabel}: ${summary}`;
+/** What a new activity is, as its announcement says it. */
+function announcementTypeLabel(cardType: string): string {
+  switch (cardType) {
+    case 'thought':
+      return format(t`Agent is thinking`);
+    case 'ran':
+      return format(t`Running command`);
+    case 'edited':
+      return fileEditedLabel();
+    case 'read':
+      return fileReadLabel();
+    case 'deleted':
+      return fileDeletedLabel();
+    case 'plan':
+      return format(t`New plan`);
+    case 'user':
+      return format(t`User message sent`);
+    case 'completed':
+      return taskCompletedLabel();
+    default:
+      return format(t`New activity`);
+  }
 }

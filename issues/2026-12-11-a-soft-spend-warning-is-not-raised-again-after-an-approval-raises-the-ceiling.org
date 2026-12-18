@@ -1,0 +1,81 @@
+#+TITLE: A soft spend warning is not raised again after an approval raises the ceiling
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-local-db/src/spend_ledger.rs (SpendLedgerStore::mark_warned, SpendLedgerStore::approve_budget, disarm_breaker); crates/ah-spend-gate/src/lib.rs (SpendGate::settle)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Boundary 1: llm-api-proxy and ah-active-proxy Turn Gate" (item 3, "Post-turn settlement")
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =SpendGate::settle= (=crates/ah-spend-gate/src/lib.rs:241-248@56b0a9b1b7=)
+  emits a =SpendWarning= only when =mark_warned= moves the window's rollup
+  row. =mark_warned= (=crates/ah-local-db/src/spend_ledger.rs:826-851@56b0a9b1b7=)
+  is one guarded update:
+
+  #+begin_example
+  UPDATE spend_window_rollups SET last_warned_percent = ?
+   WHERE ... AND window_start_ms = ? AND last_warned_percent < ?
+  #+end_example
+
+  An approval (=approve_budget=, line 1086) calls =disarm_breaker= for the
+  raised windows (lines 1383-1386). =disarm_breaker= (line 1613) sets only
+  =breaker_tripped_at_ms = NULL=. Nothing writes =last_warned_percent= back:
+  =mark_warned= is its only writer in =crates/ah-local-db/src/=.
+
+  So after an approval raises a ceiling inside the same window instance, the
+  row still holds =last_warned_percent = soft_warn_percent=. When the spend
+  later reaches the soft threshold of the raised ceiling, =mark_warned=
+  returns =false= and no =SpendWarning= is written. The breaker does re-arm,
+  so the next signal the session and the Manager get is the hard trip.
+
+* Expected
+  =specs/Spend-Circuit-Breakers.md:550-553@56b0a9b1b7= (§ "Boundary 1",
+  item 3): "If utilization crosses =soft_warn_percent= (e.g., 80%) for the
+  first time in the current window/override epoch, emit
+  =SessionEvent::SpendWarning= and queue a soft-warning notification."
+
+  An approval starts a new override epoch. The approval text re-arms the
+  breaker for it (lines 1888-1890: "On success the window's
+  =breaker_tripped_at_ms= is cleared, so a later turn that reaches the raised
+  ceiling arms the breaker and signals again"). The warning gets no reset.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  Latent today, because no production proxy has a gate installed.
+
+* Related
+  - =issues/2026-12-07-no-production-session-has-a-spend-gate-installed-in-its-proxy.org=
+    (open).
+  - =milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org= M10,
+    Implementation Details "Open": a warning is per rollup row, so with a
+    task ceiling and a policy =per_campaign= cap on one row only the first
+    one warns. That is a different case.
+  - =test_a_re_trip_after_an_approval_pauses_the_session_again=
+    (=crates/ah-rest-server/tests/sdk_budget.rs:4398=) covers the breaker
+    after an approval, not the warning.
+  - Searched =issues/= for =last_warned_percent=, =mark_warned= and "override
+    epoch". Searched the audit claim ledger for =last_warned|soft.warn=.
+
+* Confirmation
+  Not yet confirmed. Test idea, next to
+  =settle_warns_once_arms_once_and_refuses_the_next_turn=
+  (=crates/ah-spend-gate/tests/spend_gate.rs:103=): use a 1,000-token cap
+  with =soft_warn_percent= 80. Settle turns to 1,000 tokens (one warning,
+  one breaker). Approve +1,000 tokens through
+  =SpendLedgerStore::approve_budget=. Then settle 600 more tokens (1,600 of
+  2,000, 80 %).
+  - Expected: one =SpendWarning= for the new epoch.
+  - Actual: none. =Settlement.warnings= is empty.
+  Control: the first epoch's warning is emitted in the same test, and the
+  breaker re-arms after the approval (as
+  =test_a_re_trip_after_an_approval_pauses_the_session_again= shows), so only
+  the warning reset is missing.

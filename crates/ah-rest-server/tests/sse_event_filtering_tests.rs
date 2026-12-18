@@ -117,6 +117,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         ahr_event_writers: None,
         tray_metrics: None,
         fleet_balance: None,
+        fleet_remedy_events: Default::default(),
         multi_server_tray: None,
         servers_catalog_observer: None,
         task_context_files: std::sync::Arc::new(
@@ -147,6 +148,9 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         inbox: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+        voice_endpoints: std::sync::Arc::new(
+            ah_rest_server::voice_endpoints::VoiceEndpoints::default(),
+        ),
         voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
             &ah_rest_server::config::VoiceCallServerConfig::default(),
         ),
@@ -290,6 +294,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
         vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
         sandbox_jobs: Default::default(),
+        cloud_capture: Default::default(),
         ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
         ask_accounting: std::sync::Arc::new(ah_rest_server::ask_service::AskAccounting::default()),
         graph_admission: std::sync::Arc::new(ah_rest_server::task_graph::AlwaysFunded),
@@ -647,10 +652,13 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         // The derived prevented-halts level the hub publishes (PHM-AREQ1).
         SessionEvent::PreventedHalts(_) => "PreventedHalts",
         SessionEvent::RunnerReport(_) => "RunnerReport",
+        SessionEvent::ProxyOverloadHold(_) => "ProxyOverloadHold",
+        SessionEvent::OverloadResume(_) => "OverloadResume",
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
         SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
         SessionEvent::CommandReturned(_) => "CommandReturned",
         SessionEvent::SessionSupervision(_) => "SessionSupervision",
+        SessionEvent::AntiHalting(_) => "AntiHalting",
     }
 }
 

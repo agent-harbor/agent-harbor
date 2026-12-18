@@ -45,7 +45,8 @@ import {
   type HistoryFacets,
 } from '../../lib/history-completion.js';
 import { type HistoryQueryParseOptions } from '../../lib/history-query.js';
-import { HistoryAdvancedSearchPanel } from './HistoryAdvancedSearchPanel.js';
+import { advancedSearchLabel, HistoryAdvancedSearchPanel } from './HistoryAdvancedSearchPanel.js';
+import { format, t } from '../../l10n';
 
 export interface HistorySearchProps {
   /** The query text. */
@@ -153,10 +154,11 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
   const popupOpen = () =>
     focused() && popupWanted() && (completion().items.length > 0 || shownError() !== null);
   const activeItem = () => completion().items[activeIndex()];
+  const advancedLabel = () => props.advancedLabel ?? advancedSearchLabel();
   createEffect(() => props.onPopupChange?.(popupOpen()));
   // The text's padding: the mirror and the input must have the same, so the
   // chips stay under the caret.
-  const padding = () => (props.density === 'bar' ? 'py-[3px] pr-8 pl-2.5' : 'py-1.5 pr-8 pl-2.5');
+  const padding = () => (props.density === 'bar' ? 'py-[3px] pe-8 ps-2.5' : 'py-1.5 pe-8 ps-2.5');
 
   /** Re-reads caret and scroll position from the input. */
   const syncFromInput = () => {
@@ -234,8 +236,11 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
       <div class="relative">
         {/* The one sidebar input (WUI-HF-5, RSB-7): the input fill and the >= 3:1
             interactive boundary, the brand edge on focus. */}
+        {/* Left to right in every locale: the query is the filter language,
+            and the mirror follows the input's scroll in its physical axis. */}
         <div
           class={`relative ${props.density === 'bar' ? 'input h-auto rounded-md p-0' : SIDEBAR_INPUT_FRAME}`}
+          dir="ltr"
         >
           {/* Mirror layer: draws the chips and underlines under the input's caret. */}
           <div
@@ -306,12 +311,12 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             aria-activedescendant={
               popupOpen() && activeItem() ? `${listboxId}-${activeIndex()}` : undefined
             }
-            aria-label={props.inputLabel ?? 'Search coding and chat history'}
+            aria-label={props.inputLabel ?? format(t`Search coding and chat history`)}
             aria-keyshortcuts={props.ariaKeyShortcuts}
             autocomplete="off"
             spellcheck={false}
             value={props.value}
-            placeholder={props.placeholder ?? 'Search or filter… Type ? for help'}
+            placeholder={props.placeholder ?? format(t`Search or filter… Type ? for help`)}
             data-testid={props.inputTestId ?? 'sidebar-session-search-input'}
             class={`relative w-full rounded-lg border border-transparent bg-transparent ${padding()} font-mono text-xs leading-5 text-transparent caret-brand placeholder:font-manrope placeholder:text-text-muted focus:outline-none`}
             onInput={event => {
@@ -343,13 +348,13 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
               type="button"
               // Open: a brand glyph on a brand tint with a 1 px edge; the 2 px
               // brand ring is the keyboard focus only (no browser ring).
-              class={`absolute top-1/2 right-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-ring ${
+              class={`absolute top-1/2 end-0.5 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md border transition-colors focus:outline-none focus-ring ${
                 panelOpen()
                   ? 'border-bdr-interactive bg-brand/10 text-brand'
                   : 'border-transparent text-muted hover:bg-surface-hover hover:text-primary'
               }`}
-              aria-label={props.advancedLabel ?? 'Advanced search'}
-              title={props.advancedLabel ?? 'Advanced search'}
+              aria-label={advancedLabel()}
+              title={advancedLabel()}
               aria-expanded={panelOpen()}
               aria-controls={panelId}
               data-testid={props.toggleTestId ?? 'history-advanced-toggle'}
@@ -368,7 +373,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
         </div>
         <Show when={popupOpen()}>
           <div
-            class="popup-surface absolute top-full left-0 z-50 mt-1 w-full overflow-hidden"
+            class="popup-surface absolute top-full start-0 z-50 mt-1 w-full overflow-hidden"
             data-testid="history-completion-popup"
           >
             <Present when={shownError()}>
@@ -384,7 +389,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             <ul
               id={listboxId}
               role="listbox"
-              aria-label="Completions"
+              aria-label={format(t`Completions`)}
               class="popup-list max-h-60 overflow-y-auto"
             >
               <For each={completion().items}>
@@ -405,12 +410,14 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                     }}
                     onMouseEnter={() => setActiveIndex(index())}
                   >
-                    <span class="truncate font-mono text-xs">{item.label}</span>
+                    <span class="truncate font-mono text-xs" dir="ltr">
+                      {item.label}
+                    </span>
                     <Show when={item.detail}>
                       <span class="popup-item-meta truncate">{item.detail}</span>
                     </Show>
                     <Show when={item.count !== undefined && item.count > 0}>
-                      <span class="popup-item-meta ml-auto flex-shrink-0 tabular-nums">
+                      <span class="popup-item-meta ms-auto flex-shrink-0 tabular-nums">
                         {item.count}
                       </span>
                     </Show>

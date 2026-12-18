@@ -5,6 +5,7 @@ pub mod account_cache;
 pub mod account_cache_simulator;
 pub mod account_limits;
 pub mod admin;
+pub mod agent_config_delivery;
 pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;
@@ -59,12 +60,15 @@ pub mod openai_responses_types;
 /// their shielded content (`specs/OpenTelemetry-Observability-Export.md`).
 pub mod otel;
 pub mod overload;
+pub mod overload_probe;
+pub mod overload_sequence;
 pub mod pattern_backstop;
 /// The Manager forks' prefix-normalization stage (`FM-AREQ37`): a production
 /// part of the proxy, off unless a launch enables it.
 pub mod prefix_normalization;
 pub mod proxy;
 pub mod proxy_admin;
+pub mod question_rewrite;
 pub mod rate_limit_wait;
 pub mod remote;
 pub mod request_log;

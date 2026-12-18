@@ -1,0 +1,70 @@
+#+TITLE: Codex Cloud Environment Management Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Automate the two verification scenarios as a gated test on a host holding both the built ah and the Codex CLI login; map the onboarding-thread flow that runs an install script; install the Codex connector on the agent-harbor org (operator) to use the canary.
+  :last_updated: 2026-12-16
+  :current_milestone: CODEX-M1
+  :executive_summary: Codex Cloud environment creation and editing are planned. Verification will launch sessions with the published settings.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Deliver the Codex Cloud environment management required by CODEX-AREQ1 and CODEX-AREQ2.
+  :related_specs: [[file:../specs/Browser-Automation/Codex.md::### Authoritative requirements][Codex automation requirements]]
+  :END:
+
+** Executor table
+   | Milestone | Executor   | Workspace | Depends on |
+   |-----------+------------+-----------+------------|
+   | CODEX-M1  | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | CENV-M0 (the Codex probe) |
+
+* Milestones
+
+** CODEX-M1: Automate reusable environment creation and editing
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Discovery notes (2026-12-15, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
+    - Codex's own client (openai/codex =74d685f14c=, =codex-rs/cloud-client=) reads environments from =GET /v2/environment-configs?scope=user|workspace&limit=100&omitDraft=true= with the ChatGPT login's headers and =x-openai-product-sku: codex=. Entries are versioned (=versionRevision=, =latestReadyVersionId=, =status= =ready= / =pending= / =failed=); drafts exist and are omitted. =asenvcfg_base= is the base environment.
+    - The CLI has no environment write. Create, edit and publish are the web app's (=chatgpt.com/codex= settings). The expected shape, a draft version written and then published into a new ready version, is unverified until the web app's requests are captured.
+    - Tasks: =codex cloud= and =codex apply= were removed on 2026-12-02 (=21e643d32e=). A cloud thread is started by =codex exec --cloud --env <ENV_ID>= or by ThreadService =Prewarm= with =environment_config_id= on =https://codex-cloud-backend.chatgpt.com=. A thread without a saved environment uses =asenvcfg_base= with repository overrides, so a launch needs no saved environment unless it needs a setup script or secrets.
+    - Agent Harbor code to reuse: none. =crates/cloud-providers/src/codex.rs= holds only a start URL, and nothing depends on that crate. Electron's =adapters/chatgpt= drives ChatGPT chat, not Codex settings.
+    - Steps 8 and 9 of specs/Browser-Automation/Codex.md (=--codex-workspace=, =ah agent follow-cloud-task=) name a launch path the CLI no longer has. That belongs to CENV's replacement of =ah task='s =cloud-*= types and needs no change to CODEX-AREQ1 or CODEX-AREQ2.
+    - Next: capture, read-only, the requests the environment settings page sends, in a ChatGPT browser profile. Then create and edit one test environment in a test workspace. Prefer replaying those requests with the Codex login, as =ah-claude-cloud= does for Claude Code. Drive the page through the Electron host only where the requests are refused. Both steps need an account and profile the manager assigns.
+
+*** Operations, verified live (2026-12-16, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
+    Read from the =chatgpt.com/codex= web bundles (=/v1/environment-configs= client and its zod schemas), then run against =https://codex-cloud-backend.chatgpt.com= with the Codex CLI login on m1-mini (personal Pro account; headers =Authorization: Bearer=, =chatgpt-account-id=, =x-openai-product-sku: codex=). No browser is needed.
+    - Create: =POST /v1/environment-configs= with ={name, description?, repositories: [{repository_id, ref, github_link_id?, mount_path?, depth?}], repository_access?: default|selected_only|checkout_only, install_script?, cwd?, start_skill?, network_policy: {type: disabled|unrestricted} or {type: restricted, presets?: [package_managers], egress_rules: [{host}]}, share_settings: private|workspace}=. Answers the config at =version_revision= 1, =status= =ready=. Ids are =<uuid>~asenvcfg_<hex>=, versions =<uuid>~cecfgver_<hex>=.
+    - Edit: =PATCH /v1/environment-configs/{id}/draft= with =base_version_id= (the current =version_id=) and the changed fields only (also =runtime_requirements=, =secrets: [{name, source: environment|user_provided, target: {environment_variable} or {http_header}}]=, =tcp_network_access=). Answers the config with its =draft= (=id=, =revision=, =base_version_id=). Unchanged fields carry over: a draft changing =install_script= kept =cwd=. =PATCH /{id}= without =base_version_id= edits name, description and sharing.
+    - Publish: =POST /v1/environment-configs/{id}/draft/approve= with ={expected_revision: <draft revision>}= (required). Answers the config at the next =version_revision=, =status= =ready= at once. The web app also has =approve/begin=, =approve/complete= (=operation_id=) and =GET /v1/environment-operations/{op}= for approvals tied to an onboarding thread.
+    - Also present, not exercised: =DELETE /{id}=, =/{id}/drafts= (named drafts), =/{id}/vpn=, =/{id}/outbound-identity-connections=, =/v1/environment-values=, =/v1/personal-secrets=, and the gRPC =applyConfigSettings= / =discardConfigDraft= the in-thread onboarding uses. =update_container: true= on a plain draft is refused ("applying saved settings requires an editable draft").
+    - Selection: the CLI's picker (=GET /v2/environment-configs=, =omitDraft=true=) lists a config only from =versionRevision= 2, so a created config is selectable after its first approve. =codex exec --cloud --env <id>= (codex-cli 0.177.4) started threads on it.
+    - Observed in those threads: the published =network_policy= =disabled= arrives as =/etc/codex/network-policy.json= ={type: restricted, egress_rules: []}= and egress gets 403 from the proxy; =cwd= =/workspace= holds. The published =install_script= left no trace in three threads (revisions 2 and 3, writing to =/tmp=, =$HOME= and =/workspace=). Whether it runs only with a repository attached, or only through the onboarding thread, is open.
+    - Install script, with a repository (2026-12-16, operator request): =agent-harbor/ah-cloud-canary= (=github-1490519412=) was accepted into the config (revision 4), but the thread failed with =repository_access_denied=: the account's Codex GitHub connector is installed only on =zah= and reaches =zah=, =metacraft-labs= and =nim-lang=, not =agent-harbor=. With the reachable =zah/pprb= instead (revision 5) the repository was checked out at =/workspace/pprb= and the =install_script= still did not run. A config published by =draft/approve= stores its =install_script= without running it. =approve/begin= (with =idempotency_key=) answers "asynchronous approval requires an onboarding environment": the web app runs setup in an onboarding thread and promotes that thread's container snapshot, through the gRPC =applyConfigSettings=. Driving that flow is not yet mapped.
+    - The legacy store, =chatgpt.com/backend-api/wham/environments= (=POST= create, =PATCH /{id}=, =GET /{id}/with-creator-and-machine=; =setup=, =env_vars=, =secrets=, =etag=), still answers and holds the account's 11 older environments. They do not appear in =/v1= or =/v2/environment-configs=, so =--env= cannot select them.
+    - Access: the web profiles on this host and m1-mini were signed out (the =lim-codex-*= session JWTs get "Could not parse your authentication token"); copying cookies into a new profile over ssh hit issues/2026-11-12-import-cookies-on-macos-copies-keychain-encrypted-cookies-unchanged-when-the-keychain-cannot-prompt.org. The Codex CLI login needed one =codex exec= turn to refresh its access token.
+    - Test environment kept: =ah-codex-m1-probe= (=2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_6f4cd7f3c4ac8191a694acbf49f60def=, private, revision 5 with =zah/pprb=, an unpublished draft at revision 5).
+
+*** Verification runs (2026-12-16, nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr)
+    =ah= built on arch from =0102212bf1=; the Codex login of m1-mini (access token and account id only, deleted after use); threads started on m1-mini with codex-cli 0.177.4.
+    - Create and use: =ah cloud codex env create --name ah-codex-m1-verify --cwd /workspace/scratch --network disabled= answered =2cec88f4-0d33-44c6-b455-d2eb20c95229~asenvcfg_9be7712bd74c8191a0e966fb8cb5ca2d= at revision 2, =ready=, and =ah cloud codex env list= listed it. Thread =6b228234-6c14-83ed-94cb-f46c9d472045= (=codex exec --cloud --env <id>=) printed =PWD=/workspace/scratch=, network policy ={type: restricted, egress_rules: []}= and =example.com http=000=.
+    - Republish: =ah cloud codex env update <id> --network restricted --allow-host example.com= answered revision 3, =ready=; =show --json= kept =cwd= =/workspace/scratch=. Thread =6b228263-c494-83ed-9565-c8ab43544077= printed =PWD=/workspace/scratch= (the setting outside the edit), egress rules =example.com= and =www.example.com= (Codex adds the =www.= host), =https://example.com http=200= and =https://openai.com http=000=.
+    - Both scenarios were run by hand, so their entries stay =pending=: =passing= needs a test file. Automating them needs one host holding both the built =ah= and the Codex CLI login.
+
+*** Deliverables
+    - [X] Identify and verify the provider operations for creating, publishing, editing, and republishing an environment.
+      Operations identified and run on 2026-12-16 (notes above). An API-published install_script never runs; running it needs the onboarding-thread flow, not yet mapped.
+    - [X] Implement CODEX-AREQ1 and CODEX-AREQ2 in Agent Harbor's Codex Cloud automation layer.
+      2026-12-16: =crates/ah-codex-cloud= (client, typed errors, login read and never refreshed; specs/Browser-Automation/Codex.md § Environment operations) and =ah cloud codex env list|show|create|update= (=crates/ah-cli/src/cloud/codex.rs=). Fixture-server tests pass (23); two falsifying mutations (no pending-draft check, a draft that rewrites =cwd=) each fail their test. The gated live test (=tests/live.rs=, =AH_TEST_REQUIRE_REAL_CODEX_CLOUD=1=) passed against Codex Cloud: create, publish to revision 2, list, edit the network policy, republish, other settings kept, delete. On arch (2026-12-16, =0102212bf1=): =ah-codex-cloud= 23 passed, 1 skipped (the gated live test); =ah-cli= =cloud::codex= unit tests 4 passed; the built =ah= ran both verification scenarios (below).
+    - [X] Run both verification scenarios against Codex Cloud using a test environment. (Run by hand on 2026-12-16, see Verification runs; the entries below stay pending until a test file drives them.)
+
+*** Verification
+    - test_name: codex_cloud_creates_and_uses_a_published_environment
+      description: Create and publish an environment through Agent Harbor with a test setting. Launch a Codex Cloud session using that environment and verify the setting inside the session.
+      status: pending
+    - test_name: codex_cloud_republishes_changes_to_an_existing_environment
+      description: Start with a published environment that has two test settings. Edit one setting and republish through Agent Harbor. Launch a new Codex Cloud session using that environment and verify both values.
+      status: pending

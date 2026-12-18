@@ -1,0 +1,31 @@
+#+TITLE: The feedback lightbox appears and disappears without a fade
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackFullScreen.tsx= (=FeedbackFullScreen=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-52
+  :severity: low -- motion
+  :END:
+
+* Observed
+
+  The overlay =<div class="fixed inset-0 z-[70] flex flex-col bg-overlay-scrim ...">= (webui/app/src/components/task-details/FeedbackFullScreen.tsx:311@0abed1535a) has no transition or animation class; it mounts and unmounts at once.
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:364@0abed1535a (FB-52): "the lightbox fades ≤ 150 ms".
+
+* Evidence
+
+  Read of webui/app/src/components/task-details/FeedbackFullScreen.tsx:308-320@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: the dialog has an opacity transition at the motion token, none under motion Off.
+
+* Related
+
+  —

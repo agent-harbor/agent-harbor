@@ -1,0 +1,31 @@
+#+TITLE: The server's dependency-task tests miss the call recorder
+#+DATE: 2026-12-11
+#+STATUS: open
+
+* Observed
+
+=server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop=
+(crates/ah-rest-server/src/server.rs) fails on =agents= since f5d5c97288
+("feat(rest): record every call and list the call history", 2026-12-10):
+
+#+begin_example
+assertion `left == right` failed: local Server::new must own exactly these dependency tasks
+  left: [..., "budget-pause coordinator", "call recorder", "dependency construction" ×7, ...]
+ right: [..., "budget-pause coordinator", "dependency construction" ×6, ...]
+#+end_example
+
+=Server::new= now pushes =task_names::CALL_RECORDER= (server.rs, "The call
+records"), but neither expected list in the server's tests names it, and the
+seventh "dependency construction" appears with it.
+
+* Expected
+
+The test states every dependency task a local server owns, as it did before
+(issues/2026-11-18-server-dependency-task-name-tests-miss-the-areq-ledger-refresher.org
+is the same defect for the AREQ ledger refresher).
+
+* Found by
+
+needs-input@agent-upgrades, running =ah-rest-server --lib= for the
+login_expired rotation slice (NI-AREQ3), which adds "login rotation" to both
+lists.

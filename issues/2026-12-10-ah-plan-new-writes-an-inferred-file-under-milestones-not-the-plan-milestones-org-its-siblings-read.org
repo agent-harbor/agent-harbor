@@ -1,0 +1,83 @@
+#+TITLE: =ah plan new= writes =milestones/<inferred>.milestones.org=, not =plan.milestones.org=, which =ah plan refine=, =ah plan status= and =ah implement= still read by default
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/loops/rigid/plan.ts= (=resolveOutputPath=), =crates/ah-cli/src/plan.rs= (=PlanNewArgs=, =PlanRefineArgs::plan_path=, =PlanStatusArgs::plan_path=), =crates/ah-cli/src/implement.rs= (=DEFAULT_MILESTONE_FILE=)
+  :spec: =specs/CLI/ai-workflow.md= "ah plan (milestone plan lifecycle)", OPTIONS (new) =--output=, OUTPUT FILES
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Without =--output=, the generation loop infers the file name from the goal
+  and puts it under =--directory= (default =milestones=)
+  (ah-lib/loops/rigid/plan.ts:113-137@0abed1535a, =resolveOutputPath=):
+
+  #+begin_src ts
+  const explicit = flagOptional(args, 'output');
+  if (explicit) return path.resolve(explicit);
+  // Same default as `ah plan --directory` (crates/ah-cli/src/plan.rs): plans
+  // live in the repository's milestones/ directory.
+  const directory = path.resolve(flagString(args, 'directory', 'milestones'));
+  ...
+  for (const candidate of collisionCandidates(goal)) {
+    const target = path.join(directory, candidate);
+  #+end_src
+
+  =PlanNewArgs::output= has no default (crates/ah-cli/src/plan.rs:151-154@0abed1535a)
+  and =--directory= defaults to =milestones= (plan.rs:258-261). Its test
+  =ah-lib/tests/plan-pipeline.test.ts:91= ("writes the plan ... to the
+  inferred path") pins this.
+
+  The siblings still default to =plan.milestones.org=:
+  - =PlanRefineArgs::plan_path= (plan.rs:1014-1017@0abed1535a):
+    =self.output.clone().unwrap_or_else(|| PathBuf::from("plan.milestones.org"))=
+  - =PlanStatusArgs::plan_path= (plan.rs:1119-1121@0abed1535a), the same.
+  - =ah implement -f= default =DEFAULT_MILESTONE_FILE = "plan.milestones.org"=
+    (crates/ah-cli/src/implement.rs:1268@0abed1535a).
+
+  =ah plan new='s own =after_help= also claims "=plan.milestones.org= (default)
+  or the path given by --output" (plan.rs:133-135), which the loop does not do.
+
+  So the documented pipeline =ah plan new ...= then =ah plan refine= (or
+  =ah implement=) with defaults refines/implements a file the generation step
+  never wrote.
+
+* Expected
+
+  specs/CLI/ai-workflow.md:570@0abed1535a (OPTIONS (new)):
+  "=--output <FILE>= Output file (default: plan.milestones.org)", and OUTPUT
+  FILES (ai-workflow.md:604-605): "=plan.milestones.org= Milestone plan with
+  deliverables and verification". =ah implement='s =-f, --file= default is
+  =plan.milestones.org= too (ai-workflow.md:706-707). The EXAMPLES
+  (ai-workflow.md:613-621) run =ah plan --from-spec ...= then
+  =ah plan refine --until-converged= with no path, which only works if both
+  default to the same file.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured. =--directory= and =--force= (the
+  inference and its collision handling) are not in the spec's OPTIONS block
+  either.
+
+* Related
+
+  - milestones/ah-workflow-commands.milestones.org (the =ah plan= generation
+    deliverable, checked =[X]= against the inferred-path test).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In an empty git repo with a mocked provider: =ah plan new "Build a task app"=
+  then =ah plan status=. Expected (spec): status reads the generated plan.
+  Today: the plan lands at =milestones/<slug>.milestones.org= and status/refine
+  look for =./plan.milestones.org=. A test can assert that the path =plan new=
+  writes equals =PlanRefineArgs { output: None, .. }.plan_path()=.

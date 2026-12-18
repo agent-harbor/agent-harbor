@@ -1,0 +1,54 @@
+#+TITLE: A session-events follower can lose the live event that carries a new topic epoch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ origin/agents 109b91b6b2 plus the CACP-M1 working tree (cloud capture), on a heavily loaded Linux host
+  :area: =crates/ah-rest-server/src/active_session.rs= (=Subscription::recv=), =crates/ah-rest-server/src/handlers/topic_event_stream.rs= (the =lagged= resume)
+  :spec: =specs/REST-Service/API.md= § Hot-path performance architecture ("Every event frame carries its id, so a reconnect resumes exactly")
+  :END:
+
+* Observed
+
+  =cacp_degraded_fidelity_emits_explicit_observation= (=crates/ah-rest-server/tests/cloud_capture.rs=)
+  follows =GET /api/v1/sessions/{id}/events= of a session the store created a
+  moment earlier and appends seven events to it through
+  =SessionStore::add_session_event=. One run's SSE stream read, in order:
+
+  #+begin_example
+  log, session_activity_observation (fidelity_degraded), login_required,
+  status running,
+  lagged {"after": "4"},
+  status completed,
+  lagged {"after": "5"},
+  status completed,                       <- the same event again
+  session_activity_observation (status completed)
+  #+end_example
+
+  The observation appended right after =status running= (the 5th event)
+  never reached the follower, although =events.ahr= holds it. The second
+  =status completed= is a re-send of the first.
+
+* Suspected cause
+
+  =Subscription::recv= returns =Delivery::Lagged= when it receives an event
+  whose =epoch= differs from the subscription's (the topic was renumbered),
+  after setting the new epoch, without delivering that event. The stream
+  then resumes "after" the old cursor under the new numbering, where ids do
+  not line up with the old ones, so one event is skipped and another
+  repeated.
+
+* Expected
+
+  A follower receives every event of the session exactly once, in order,
+  across a renumbering (the spec's resume guarantee).
+
+* Reproduction
+
+  Under load, run =just test-rust-package-focused ah-rest-server --test cloud_capture=
+  with the SSE-only form of the degraded test's coarse_poll assertion (two
+  =cloud.capture.status= observations after the degraded one); it fails
+  intermittently. The test now checks the full sequence against
+  =events.ahr= and only the presence of the degraded observation, the
+  =LoginRequired= and a coarse_poll status on SSE.

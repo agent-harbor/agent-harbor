@@ -10,6 +10,7 @@
  */
 
 import { createResource, createSignal, For, Show } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { ExecutorSummaryResponse } from '~/lib/api';
 import { usePlatform } from '~/contexts/PlatformContext';
@@ -57,23 +58,35 @@ export const ExecutorSummary = (props: { read: ExecutorSummaryService }) => {
         onClick={() => setOpen(prev => !prev)}
         aria-expanded={open()}
         aria-haspopup="true"
-        aria-label={`Executor fleet: ${vm().hasData ? vm().countText : 'loading'}`}
+        aria-label={(() => {
+          if (!vm().hasData) return format(t`Executor fleet: loading`);
+          const counts = vm().countText;
+          return format(
+            t({
+              comment: 'counts: the executors available and in total, e.g. 3/5 executors',
+            })`Executor fleet: ${counts}`,
+          );
+        })()}
       >
         <span class={`text-[11px] ${vm().statusColor}`} aria-hidden="true">
           {vm().isEmpty ? '\u25CB' : '\u25CF'}
         </span>
-        <span class="hidden sm:inline">{vm().hasData ? vm().countText : 'Loading...'}</span>
+        <span class="hidden sm:inline">
+          {vm().hasData ? vm().countText : format(t`Loading...`)}
+        </span>
       </button>
 
       <Show when={open()}>
-        <div class="absolute right-0 top-full z-50 mt-2 min-w-[200px] popup-surface p-3">
+        <div class="absolute end-0 top-full z-50 mt-2 min-w-[200px] popup-surface p-3">
           <h3 class="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-secondary">
-            Executor Fleet
+            {format(t`Executor Fleet`)}
           </h3>
 
           <Show
             when={vm().hasData && !vm().isEmpty}
-            fallback={<p class="py-2 text-center font-mono text-sm text-muted">No executors</p>}
+            fallback={
+              <p class="py-2 text-center font-mono text-sm text-muted">{format(t`No executors`)}</p>
+            }
           >
             <div class="space-y-1.5">
               <For each={vm().osBadges}>
@@ -89,7 +102,9 @@ export const ExecutorSummary = (props: { read: ExecutorSummaryService }) => {
 
               <div class="mt-2 border-t border-bdr pt-2">
                 <div class="flex items-center justify-between px-2">
-                  <span class="font-mono text-sm font-semibold text-primary">Total</span>
+                  <span class="font-mono text-sm font-semibold text-primary">
+                    {format(t`Total`)}
+                  </span>
                   <span class={`font-mono text-sm font-bold ${vm().statusColor}`}>
                     {vm().countText}
                   </span>

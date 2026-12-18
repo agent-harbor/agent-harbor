@@ -986,6 +986,7 @@ async fn llm_traffic_reports_a_relay_session_from_the_daemons_upload() {
         response_bytes: 20,
         latency_ms: 300,
         account: "work".to_string(),
+        login_rejected: false,
     };
     let sources = [
         TrafficSourceEvent::Monitoring(serde_json::json!({

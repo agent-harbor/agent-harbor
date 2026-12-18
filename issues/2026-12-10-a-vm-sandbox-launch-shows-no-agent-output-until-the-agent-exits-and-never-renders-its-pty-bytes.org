@@ -1,0 +1,66 @@
+#+TITLE: A VM-sandbox launch shows no agent output until the agent exits, and never renders the recorded PTY bytes
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/vm_sessions.rs (dispatch_execute_agent), crates/ah-cli/src/agent/start.rs (render_host_sse_session_events)
+  :spec: =specs/SC8-In-VM-Recording.md= "CLI rendering"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The launch handler does not return after dispatch. It awaits the whole
+  =ExecuteAgent= RPC (=vm_sessions.rs:820@421bab188b=, =let mut response =
+  dispatch_execute_agent(...).await=) and answers =status: "agent_exited"=
+  with the exit code (=vm_sessions.rs:2740@421bab188b=). It never answers
+  =ready= on this path.
+
+  The guest returns almost no output. =InVmLocalServices::execute_agent= sets
+  stdout to one summary line, =[SC8 in-VM recording] uploaded ...=, and
+  stderr is empty on exit 0
+  (=crates/ah-cli/src/server/in_vm_local_services.rs:6594@421bab188b=).
+
+  Only after the POST returns does the CLI (=start.rs:19836@421bab188b=,
+  ="agent_exited"= arm) print that line, then call
+  =render_host_sse_session_events= (=start.rs:19878=). That function reads
+  the events stream for at most 5 s (=start.rs:20691=) and prints each raw
+  =data:= JSON line. Its own doc says "PTY byte streams captured by the
+  recorder do NOT travel through this endpoint" (=start.rs:20640-20645=).
+
+  So =ah codex --sandbox-type vm= is silent for the whole run, then prints
+  a summary line and some JSON. The agent's terminal output never reaches the
+  user's terminal.
+
+* Expected
+  specs/SC8-In-VM-Recording.md:114-132@421bab188b, "CLI rendering": "The
+  handler returns =status=ready= immediately after dispatching
+  =ExecuteAgent= over pull-RPC", the CLI subscribes to
+  =GET /api/v1/sessions/{session_id}/events?follow=true=, "PTY data events
+  render to the host terminal verbatim", and the CLI exits when the session
+  turns =Completed=/=Failed=. "This is identical to how =ah codex= renders a
+  local session." The gap table (line 141) marks "Host SSE subscription" as
+  SC8 done.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  =issues/2026-11-30-no-record-never-reaches-a-vm-launch-so-the-guest-records-and-uploads-an-opted-out-session.org=
+  (same launch path, different defect). Searched issues/ and milestones/ for
+  "SSE", "agent_exited", "render_host_sse_session_events"; no other hit.
+
+* Confirmation
+  Not yet confirmed. Run =ah codex --sandbox-type vm "print 1..20
+  slowly"= against a VM executor. Expected: output appears while the agent
+  runs, with its ANSI rendering. Actual (inferred): nothing until exit, then
+  =[SC8 in-VM recording] uploaded local final AHR sequence ...= and at most
+  5 s of raw JSON event lines. An automated form asserts that the launch
+  handler in =vm_sessions.rs= answers =status=ready= before =ExecuteAgent=
+  completes and that PTY data reaches the terminal before exit. Control: the
+  same prompt through a local (non-VM) =ah codex= renders output as it runs.

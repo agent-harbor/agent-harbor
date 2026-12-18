@@ -101,13 +101,16 @@ Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 > [§ Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
 > when an account has credentials on several devices, selection also reads
 > the merged limits of the other devices (the limit view the custodian's sync
-> writes for the proxy: a limited window with a future reset excludes the
-> account in selection, in the switch's alternates and in the wait-out's
-> earliest release), live load counts the sessions every device reports for
-> the account (while the view is fresh), and switching and wait-out never
-> treat another credential of the same account as an alternate: the
-> candidates are accounts. Affinity stays to the account. Not yet: a
-> workstation's own `load` reports.
+> writes for the proxy: account-wide plan windows are reconciled symmetrically
+> per `(window_kind, "")` between the proxy's limit book and the limit view so
+> the strictly later observation wins — a limited window with a future reset
+> excludes the account in selection, in the switch's alternates and in the
+> wait-out's earliest release, and a strictly newer non-limiting reading from
+> either source clears a stale hold on that window), live load counts the
+> sessions every device reports for the account (while the view is fresh), and
+> switching and wait-out never treat another credential of the same account as
+> an alternate: the candidates are accounts. Affinity stays to the account.
+> Not yet: a workstation's own `load` reports.
 
 In order; the first that applies wins:
 
@@ -136,7 +139,19 @@ In order; the first that applies wins:
    on that account (open and used within the last 30 minutes: a relay that
    reopens it, crash restore, `switch-os`), which continues that session
    rather than starting one (the new capture session still counts as live
-   load while it is used). A hint that starts a new session is honoured only when its
+   load while it is used). Only the opening AH session's own record continues
+   a session: the parent's record that a fork child names in `forked_from`
+   starts a new session on its account, however live the parent is. This is
+   a deliberate tightening the operator sees: a fork of a parent whose
+   account is at its bound, or refused by the 5-hour or weekly gate, does not
+   continue on the parent's account, but spills to the scored selection and
+   starts without the parent's prompt cache, and as step 4's live window
+   lengthens (MAS-AREQ10) such spills grow more frequent. A device or proxy
+   older than `forked_from` degrades to the behaviour before it, with no
+   error: an older device sends no `forked_from` (its fork is answered by the
+   device hint), and an older proxy refuses the field as unknown, so the
+   device opens once more without it, as for `continues_native_session`. A hint
+   that starts a new session is honoured only when its
    account is below its concurrency bound (the bound of
    [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission),
    "Every binding path": the configured `max-concurrent-per-account` while the
@@ -688,17 +703,43 @@ accounts stayed healthy and selected while refusing every request
 Serves: RLP-AREQ1.
 
 - The **limit book** (in memory, per proxy process) keeps, per account, the
-  latest windows parsed from the limit headers of every response the proxy
-  serves (the AL2 header table, `ah_account_limits::parse_limit_headers`).
-  It is the selection's `LimitSnapshotSource` (`five_hour_risk`,
+  latest windows parsed from the limit headers of every non-refused response
+  the proxy serves (the AL2 header table, `ah_account_limits::parse_limit_headers`),
+  together with per-window timestamped holds (keyed by account-wide plan window
+  plus a windowless back-off slot, each carrying its observation time and
+  `until_ms`). It is the selection's `LimitSnapshotSource` (`five_hour_risk`,
   `weekly_pressure`, `new_window_bonus`) and the switcher's cached reset.
-- A time-bounded limit marks the account **limited** until its reset; a
-  limit without reset and an account-level `403` (the body names a
-  suspension, billing or the subscription) mark it backed off for five
-  minutes. Selection treats both as a hard exclusion (step 4). A `401` marks
-  nothing here: it is evidence for account health, and only an
-  **unhealthy** account is excluded, until it recovers
-  ([§ Account health](#account-health)).
+- An account's active hold (`limited_until`) is the maximum active `until_ms`
+  across its hold slots, reconciled as later observations arrive:
+  - A time-bounded limit from window headers holds each exhausted account-wide
+    plan window (`scope == ""` and `ah_account_limits::is_plan_limit`) in its
+    own slot; non-plan (`overage`) and model-scoped windows never hold the
+    account. A body-only or `Retry-After`-only limit, a limit without reset,
+    and an account-level `403` (the body names a suspension, billing or the
+    subscription; five-minute back-off) hold the windowless slot.
+  - On any non-refused response (not `401` or `403`), each account-wide plan
+    window reading whose upstream request started strictly after that window
+    slot's recorded time clears the slot when `status != limited` (or its reset
+    has already passed), or supersedes its `until_ms` when `status == limited`
+    with a future reset (shortening or extending the window independently
+    without clearing sibling plan windows that remain limited). An out-of-order
+    in-flight response whose request started at or before a newer hold was
+    recorded neither clears the hold nor overwrites newer window readings.
+  - Only a `2xx` answer from a known LLM inference endpoint whose request
+    started strictly after a windowless hold was recorded clears that
+    windowless slot; `200` answers without limit headers on non-inference
+    endpoints (such as `/api/event_logging/v2/batch`, `/api/oauth/profile`, or
+    `/v1/models`) clear no hold.
+  - In `account_limited_until`, each account-wide plan window compares the
+    limit book's hold against the custodian's synced `LimitView` symmetrically
+    by observation timestamp (Q86), so a strictly newer `LimitView` reading
+    clears or updates a stale local per-window hold just as a strictly newer
+    local reading overrides a stale `LimitView` limit.
+  - Selection treats both limit holds and back-offs as a hard exclusion
+    (step 4). A `401` marks nothing here: it is evidence for account health,
+    and only an **unhealthy** account is excluded, until it recovers
+    ([§ Account health](#account-health)); account health remains independent
+    of quota-limit clearing.
 - The registry's health telemetry (`next_verify_after`, `expires_at`,
   `consecutive_failures`) applies through `score_account` unchanged.
 - The book is not persisted: a restarted proxy starts empty. Reporting it to

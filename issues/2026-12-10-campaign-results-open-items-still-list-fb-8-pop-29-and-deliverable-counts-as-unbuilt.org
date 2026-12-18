@@ -1,0 +1,57 @@
+#+TITLE: campaign-results.md still lists FB-8, POP-29's sections, the deliverable counts and the fleet-dialog pick as open, which their specs record as built or settled
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/campaign-results.md= (§ Later operator directions, § Open items, § Not WebUI design work)
+  :spec: =specs/Design-System/WebUI/campaign-results.md= § Open items vs feedback.md FB-8, modals-and-popups.md POP-29, REST-Service/API.md (active-branches), Fleet-Balance/Fleet-Summary.md § The dialog
+  :severity: low -- a record contradicts the current specs and code; a reader triaging open work is sent after finished items
+  :END:
+
+* Observed
+
+  campaign-results.md states as open:
+
+  - "The live =active-branches= response still lacks deliverable counts (proposed API fields)." (=campaign-results.md:103-104@0abed1535a=)
+  - "Needs data or a server change, not craft: the Manager conversation's question strip (FB-8) and the event-started
+    conversation's event row; deliverable counts on =GET /api/v1/active-branches= (proposed fields in API.md, Rust
+    follow-up); POP-29's Account, Fleet and Scheduling sections (deferred)." (=campaign-results.md:169-172@0abed1535a=)
+  - "*The fleet dialog under redesign* ... concepts A, B and C wait for the operator's pick." (=:139-140@0abed1535a=) and
+    "the operator picks concept A, B or C (=Experiments/FleetDialogConcepts=), the agent wires it and deletes the experiment stories (#52)" (=:300-301@0abed1535a=)
+  - "six editor-inspired themes (...; reviewed 6–8, round 2 in progress)" (=:58-59@0abed1535a=), while =:100= of the same file says "Reviews: round 1 6–8, round 2 8–9".
+
+* Expected
+
+  The current specs and code say these are done:
+
+  - FB-8: "Built (branch =ux-gaps=, 2026-11-24): =HomePageView= draws the task page's strip and form (one component, =OpenQuestions=)"
+    (=specs/Design-System/WebUI/feedback.md:88-91@0abed1535a=); code: =webui/app/src/pages/home/HomePageView.tsx:33,498@0abed1535a=.
+  - POP-29: "Deferred by the design campaign (2026-11-24) and then built on branch =ux-gaps= ...: Account ..., Fleet ... and Scheduling"
+    (=specs/Design-System/WebUI/modals-and-popups.md:268-273@0abed1535a=); code: =LaunchOptionsModal.tsx:13,166,201@0abed1535a=.
+  - Deliverable counts: "=deliverablesCompleted= and =deliverablesTotal= ... Built (=ah-areq-ledger= =milestones.rs=, =active_branches.rs=)."
+    (=specs/REST-Service/API.md:8054-8061@0abed1535a=); code: =crates/ah-areq-ledger/src/active_branches.rs:148-149@0abed1535a=.
+  - The fleet dialog: "_Settled 2026-11-25._ The operator chose among the three concepts of the redesign"
+    (=specs/Fleet-Balance/Fleet-Summary.md:1353@0abed1535a=); no =FleetDialogConcepts= / =Experiments/= story remains under =webui/app/src=.
+
+  Proposed: mark these Open items resolved (with the date and where they landed) or move them to a "Resolved since" list;
+  fix the themes sentence at =:59=.
+
+* Evidence
+
+  Inferred from code reading: the spec quotes above; =grep -rln "deliverablesTotal\|deliverables_total" crates webui/shared/src webui/app/src=;
+  =grep -rn "FleetDialogConcepts" webui/app/src= (no hit).
+
+* Reproduction / test idea
+
+  Read campaign-results.md § Open items beside feedback.md FB-8, modals-and-popups.md POP-29, API.md § active-branches and
+  Fleet-Summary.md § The dialog; every item above is marked built/settled there.
+
+* Related
+
+  - Still genuinely open in the same section (verified at 0abed1535a): the skipped =Model Selector (ModelsDropdown)= block
+    (=webui/e2e-tests/tests/tom-select-components.spec.ts:496=), no =platform-contract/admin= alias in
+    =webui/app/.storybook/main.ts= (=:94-120=), VIEW-27 (milestones/2026-11-30-WebUI-Brief-Gaps.milestones.org), raw
+    backticks in question rows (=QuestionStrip.tsx:275= renders ={props.item.question}= as text).
+  - Fleet-Summary.md itself still says "under redesign" (draft 2026-12-10-fleet-summary-and-fleet-popup-still-call-the-dialog-under-redesign-after-it-was-settled.org).

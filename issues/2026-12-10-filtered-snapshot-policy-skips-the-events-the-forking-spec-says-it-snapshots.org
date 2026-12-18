@@ -1,0 +1,72 @@
+#+TITLE: FilteredSnapshotPolicy skips the events the forking spec says it snapshots, and has no rate limit
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md= (§ Snapshot Creation Policy / FilteredSnapshotPolicy); =FilteredSnapshotPolicy::should_snapshot= in =crates/ah-core/src/filtered_snapshot_policy.rs=; its use in =crates/ah-rest-server/src/executor.rs=
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec's =should_snapshot= (§ FilteredSnapshotPolicy) decides:
+
+  - rate-limited by =min_interval_ms= since the last snapshot;
+  - an observed event matching an expected event that may modify the
+    filesystem → Create, High;
+  - an observed event /not/ in the expected timeline → "snapshot only for
+    safety", Create, Low;
+  - no expected timeline → every filesystem-modifying event is Create,
+    Normal; otherwise Skip.
+
+  =FilteredSnapshotPolicy::should_snapshot= at 0abed1535a29 decides almost
+  the opposite:
+
+  - no rate limiting at all (the struct has no interval field);
+  - an unmatched event → =Skip { NoMatchingExpected }=;
+  - an empty expected timeline → every event skipped (=NoMatchingExpected=),
+    filesystem-modifying or not;
+  - a matched read-only event → Create, Normal (the spec skips it);
+  - filtering disabled → Create, Low for a filesystem-modifying event, else Skip (the spec's no-timeline case is Normal).
+
+  The executor uses it when =enable_filtered_snapshot_policy= is set
+  (=executor.rs=, the =policy.should_snapshot(&observed)= call), so with no
+  expected events yet a session gets no snapshots, and so (§ Fork points:
+  "an event whose snapshot the policy skipped is not a fork point") no fork
+  points.
+
+* Expected
+
+  The spec's decision table. Its "snapshot only for safety" rule is what
+  keeps a write the proxy did not predict forkable. If the code's
+  stricter rule is the intended design, the spec section must say so,
+  including what happens before the first expected event arrives;
+  =milestones/3rd-Party-Agent-Snapshots-Support.plan.org= already
+  describes the code's "only for tool executions that match" behaviour, so
+  the spec and the plan disagree too.
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =sed -n '/^### FilteredSnapshotPolicy/,/^## /p' specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=
+  - =grep -n -A60 'pub fn should_snapshot' crates/ah-core/src/filtered_snapshot_policy.rs=
+
+  Severity: medium. Unpredicted writes leave no snapshot and no fork point.
+
+* Related
+
+  - =milestones/3rd-Party-Agent-Snapshots-Support.plan.org= (snapshot
+    filtering).
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a unit test of =should_snapshot= on an =ObservedEvent= of
+  kind =FileModification= with no expected timeline (spec: Create Normal; code with an empty timeline: Skip), and on an unmatched write against a non-empty
+  timeline (spec: Create Low; code: Skip).

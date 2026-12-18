@@ -10,7 +10,8 @@ release checked no `oq`, no format parity, no upgrade hook and no build
 channel in what it shipped
 (issues/2026-11-19-the-release-never-checks-oq-in-the-packages-it-ships-and-never-installs-from-the-arch-and-alpine-repositories.org).
 
-A dist/ of real nFPM packages, the three configs in the four formats, named
+A dist/ of real nFPM packages, the configs in their formats (the three in
+the four formats, the keyring package as .deb and .rpm), named
 as nFPM names them, must pass; each defect the check exists for, put into
 that directory, must fail it and be named:
 
@@ -51,10 +52,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
-from nfpm_packages import (CONFIGS, ELECTRON_CLI, PACKAGERS, ROOT, build, config_text, require_tools,  # noqa: E402
+from nfpm_packages import (CONFIGS, ELECTRON_CLI, FORMATS, PACKAGERS, ROOT, build, config_text, require_tools,  # noqa: E402
                            stage)
 
 import check_nfpm_packages  # noqa: E402  (tests/lib/nfpm_packages.py puts scripts/ on the path)
+from gnupg_tools import tool  # noqa: E402
 
 SCRIPT = ROOT / "scripts/check_nfpm_packages.py"
 SUFFIX = {"deb": ".deb", "rpm": ".rpm", "apk": ".apk", "archlinux": ".pkg.tar.zst"}
@@ -80,7 +82,7 @@ class ReleasePackageCheckTest(unittest.TestCase):
         cls.dist = cls.work / "dist"
         cls.dist.mkdir()
         for name in CONFIGS:
-            for packager in PACKAGERS:
+            for packager in FORMATS[name]:
                 package = build(config_text(name, cls.release), packager, cls.work / "build" / name / packager)
                 shutil.copy2(package, cls.dist / package.name)
 
@@ -106,10 +108,47 @@ class ReleasePackageCheckTest(unittest.TestCase):
         return dist
 
     def test_the_built_packages_pass(self) -> None:
-        self.assertEqual(len(list(self.dist.iterdir())), 12, "vacuity guard: 3 packages x 4 formats")
+        self.assertEqual(len(list(self.dist.iterdir())), 14, "vacuity guard: 3 packages x 4 formats + the keyring x 2")
         result = self.check(self.dist, "--ah-channel", "release")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("four formats each", result.stdout)
+        self.assertIn("each in its formats", result.stdout)
+
+    def test_a_keyring_package_in_arch_or_apk_is_refused(self) -> None:
+        dist = self.work / "dist-keyring-apk"
+        shutil.copytree(self.dist, dist)
+        package = build(config_text("agent-harbor-archive-keyring", self.release), "apk",
+                        self.work / "build" / "keyring-apk")
+        shutil.copy2(package, dist / package.name)
+        result = self.check(dist)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(f"{package.name}: not a package of packaging/nfpm", result.stderr)
+
+    def test_a_keyring_package_with_another_key_is_refused(self) -> None:
+        # The keyring package built from another keys directory: a key the
+        # repository does not trust.
+        other_keys = self.work / "other-keys"
+        other_keys.mkdir()
+        gnupg = self.work / "other-gnupg"
+        gnupg.mkdir(mode=0o700)
+        gpg = [tool("gpg"), "--homedir", str(gnupg), "--batch", "--quiet"]
+        subprocess.run([*gpg, "--passphrase", "", "--quick-gen-key", "other <other@test.invalid>", "ed25519", "sign",
+                        "1d"], check=True, capture_output=True)
+        listing = subprocess.run([*gpg, "--with-colons", "--list-keys"], check=True, capture_output=True,
+                                 text=True).stdout
+        fpr = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+        (other_keys / f"{fpr}.asc").write_bytes(subprocess.run([*gpg, "--armor", "--export", fpr], check=True,
+                                                               capture_output=True).stdout)
+        subprocess.run([tool("gpgconf"), "--homedir", str(gnupg), "--kill", "gpg-agent"], capture_output=True)
+        variables = dict(self.release)
+        check_nfpm_packages.archive_keyring.build(other_keys, self.work / "other-keyring")
+        variables["KEYRING_DIR"] = str(self.work / "other-keyring")
+        dist = self.variant("keyring-other-key", "agent-harbor-archive-keyring", "deb",
+                            config_text("agent-harbor-archive-keyring", variables))
+        result = self.check(dist)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertRegex(result.stderr, r"agent-harbor-archive-keyring_[^ ]*\.deb: usr/share/keyrings/"
+                                        r"agent-harbor-archive-keyring\.pgp is not the keyring of")
+        self.assertNotIn(".rpm:", result.stderr, "only the changed package is named")
 
     def test_a_missing_or_doubled_format_is_refused(self) -> None:
         dist = self.work / "dist-missing"
@@ -299,7 +338,7 @@ class ElectronCliLinksCheckTest(unittest.TestCase):
         variables = stage(self.work / "stage-dist", ah_script=version_ah("release"))
         copy_back(Path(variables["ELECTRON_DIR"]), Path(variables["BINDIR"]))
         for name in CONFIGS:
-            for packager in PACKAGERS:
+            for packager in FORMATS[name]:
                 package = build(config_text(name, variables), packager, self.work / "build" / "dist" / name / packager)
                 shutil.copy2(package, dist / package.name)
         result = subprocess.run([sys.executable, "-I", str(SCRIPT), str(dist)], capture_output=True, text=True,
@@ -345,7 +384,7 @@ class StrippedAhCheckTest(unittest.TestCase):
         dist = cls.work / f"dist-{label}"
         dist.mkdir()
         for name in CONFIGS:
-            for packager in PACKAGERS:
+            for packager in FORMATS[name]:
                 package = build(config_text(name, variables), packager, cls.work / "build" / label / name / packager)
                 shutil.copy2(package, dist / package.name)
         return dist
@@ -477,7 +516,7 @@ class ElectronLibrariesCheckTest(unittest.TestCase):
         dist.mkdir()
         variables = stage(self.work / "stage-stand-in", ah_script=version_ah("release"))
         for name in CONFIGS:
-            for packager in PACKAGERS:
+            for packager in FORMATS[name]:
                 package = build(config_text(name, variables), packager, self.work / "build" / "stand-in" / name / packager)
                 shutil.copy2(package, dist / package.name)
         result = subprocess.run([sys.executable, "-I", str(SCRIPT), "--electron-libraries", str(dist)],

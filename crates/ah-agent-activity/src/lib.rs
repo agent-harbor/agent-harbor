@@ -118,11 +118,10 @@ pub use snapshot::{
     record_from_snapshot, recovery_capture, snapshot_json,
 };
 pub use state::{
-    NATIVE_QUESTION_SOURCE, STATE_EVENT, SessionState, StatePublisher, StateSource, StateUpdate,
-    has_self_resuming_work, session_state,
+    LOGIN_EXPIRED_REASON, NATIVE_QUESTION_SOURCE, STATE_EVENT, SessionState, StatePublisher,
+    StateSource, StateUpdate, has_self_resuming_work, session_state,
 };
 pub use subagent::{AGENT_TOOL, tool_use_id_for_agent};
 pub use tracker::{
-    ActivityTracker, BACKGROUND_PRESUMED_ENDED_AFTER_MS, Observability, ParkKind,
-    QUEUED_INPUT_TAKEN_AFTER_STOP_MS, Signal,
+    ActivityTracker, Observability, ParkKind, QUEUED_INPUT_TAKEN_AFTER_STOP_MS, Signal,
 };

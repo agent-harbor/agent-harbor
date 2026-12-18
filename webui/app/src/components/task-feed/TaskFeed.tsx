@@ -5,6 +5,7 @@
 
 import { Show, createEffect, onCleanup, onMount } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import type { RepositoryCatalog } from '@agent-harbor/webui-shared/state/repository-catalog';
 
 import { useFocus } from '../../contexts/FocusContext';
@@ -106,14 +107,18 @@ export const TaskFeed = (props: TaskFeedProps) => {
     const idx = keyboardSelectedIndex();
     const draftList = drafts();
     if (idx >= 0 && idx < draftList.length) {
-      const draft = draftList[idx];
-      return `Selected draft: ${draft?.prompt || 'New task'}`;
+      const prompt = draftList[idx]?.prompt;
+      // The draft's prompt is the person's own text: shown as written.
+      return prompt
+        ? format(t({ comment: 'prompt: the draft task prompt' })`Selected draft: ${prompt}`)
+        : format(t`Selected draft: New task`);
     }
     if (idx >= draftList.length) {
       const sessionIndex = idx - draftList.length;
       const session = filteredSessions()[sessionIndex];
       if (session) {
-        return `Selected task: ${session.prompt}`;
+        const prompt = session.prompt;
+        return format(t({ comment: 'prompt: the task prompt' })`Selected task: ${prompt}`);
       }
     }
     return '';
@@ -168,7 +173,7 @@ export const TaskFeed = (props: TaskFeedProps) => {
       data-testid="task-feed"
       class="flex h-full flex-col"
       role="region"
-      aria-label="Task feed"
+      aria-label={format(t`Task feed`)}
     >
       {/* ARIA live region for screen reader announcements of keyboard navigation */}
       <div
@@ -186,7 +191,9 @@ export const TaskFeed = (props: TaskFeedProps) => {
         role="region"
         tabindex="0"
         aria-activedescendant={getActiveDescendantId()}
-        aria-label="Task list navigation"
+        aria-label={format(t`Task list navigation`)}
+        // FocusContext finds the region by this, not by its localized label.
+        data-task-list-navigation
         onKeyDown={event => {
           handleKeyboardNavigation(event);
           if (event.key === 'Enter') {

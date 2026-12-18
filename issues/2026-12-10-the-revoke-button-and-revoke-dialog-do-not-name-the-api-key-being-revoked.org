@@ -1,0 +1,57 @@
+#+TITLE: The Revoke button and the Revoke dialog do not name the API key being revoked
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/components/portal/PortalApiKeyManager.tsx= (row Revoke button, Revoke confirmation =Modal=)
+  :spec: =specs/Design-System/WebUI/portal-and-admin.md= PORT-13 (Row action), PORT-16 (Revoke modal)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - Each active row's button is =<button onClick={() => setKeyToRevoke(key.id)} type="button" class="btn btn-danger btn-sm">Revoke</button>=
+    (=PortalApiKeyManager.tsx:504-511=): no =aria-label=, so every row's
+    accessible name is "Revoke".
+  - The confirmation (=:389-420=) is titled "Revoke API Key", its body is
+    "Are you sure you want to revoke this API key? Any applications using
+    this key will immediately lose access." and its button "Revoke Key" /
+    "Revoking...". It holds only =keyToRevoke()= (an id) and shows neither
+    the key's prefix nor its description.
+
+  Severity: medium. An irreversible action whose confirmation does not say
+  which key it acts on; screen-reader users hear a list of identical "Revoke"
+  buttons.
+
+* Expected
+
+  =portal-and-admin.md:145-146= PORT-13: "'Revoke' as a danger ghost button
+  visible at rest, 24 px tall minimum, with the key's name in its accessible
+  name."
+
+  =portal-and-admin.md:162-164= PORT-16: "Danger confirmation: title "Revoke
+  API key", the key's prefix and description named, consequence in one
+  sentence, Cancel and a danger "Revoke key" button (busy "Revoking…")."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/app/src/components/portal/PortalApiKeyManager.tsx | sed -n 389,420p= and =sed -n 504,511p=.
+
+* Related
+
+  - The PORT-12 row dimming and expired-key Revoke: WBG-M3.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea (inferred from source, not run): with two keys, assert
+    =getByRole('button', { name: /Revoke .*ah_live_ab12/ })=; click it and
+    assert the dialog contains the prefix =ah_live_ab12= and the key's
+    description, and its button reads "Revoke key".

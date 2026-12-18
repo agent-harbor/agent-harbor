@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Next is PMON-M4's field-check rerun with sessions and the live GitHub path: a server with experimental.plugins on, its GitHub token configured for the core provider core:github (the server's environment: AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE or AH_PLUGIN_FORGE_GITHUB_TOKEN; there is no configuration key), the monitor over the campaign map, compared with promotion-status --json for every column including the owning session (the operator's step for the server; PMON-M4 stays partially completed until then). Decision (2) of 2026-11-22 (Approved, operator, 2026-11-22) is built (2026-11-23): forge.provider@1.1 with branch, compare and pull-request-check reads (specs/Forge-CI-Provider-Contracts.md), the server's own GitHub provider making the GitHub calls with its own token, offered to plugins as a core provider through the host broker as the additive protocol minor 1.6 (specs/Plugin-Framework.md PF-AREQ5, § Core providers); the monitor declares consumes forge.provider 1.1 and no network or secrets; issues/2026-11-21-the-plugin-host-gives-the-promotion-monitor-no-github-token-so-the-live-panel-never-reads-github.org is resolved. Its two Spec Changes entries under PMON-M4 are approved with commits pending (an independent review lands them through the queue). PMON-M3's sessions.read is committed (0eb4889a62). PMON-M2 closing note still applies: when it is closed with =ah milestone complete --diff-base=, use a base before b592d78c2. Still open from framework change (2) of 2026-11-11: the options write paths (=ah extensions options --set=, the settings dialog, REST) do not yet validate a plugin's options against its manifest, and an Extension's =[[ui_plugins]]= are not merged into its option schema. Left from the hardening: an untagged =contribution/event= still reaches any worker of the plugin, and the session viewer's =StatusWidgetFeed= does not reconnect. PMON-P1 open question (8) (should rows whose session awaits input come first?) is still open for the operator. PMON-M0's spec entries still go to the operator.
+  :next_steps: PF-AREQ8 (2026-12-17): the fleet hub serves the monitor, through PMON-M7 (packaged plugin host), PMON-M8 (campaign map published to the hub) and PMON-M9 (hub deployment), then PMON-M4's rerun from a second machine. Before that: Next is PMON-M4's field-check rerun with sessions and the live GitHub path: a server with experimental.plugins on, its GitHub token configured for the core provider core:github (the server's environment: AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE or AH_PLUGIN_FORGE_GITHUB_TOKEN; there is no configuration key), the monitor over the campaign map, compared with promotion-status --json for every column including the owning session (the operator's step for the server; PMON-M4 stays partially completed until then). Decision (2) of 2026-11-22 (Approved, operator, 2026-11-22) is built (2026-11-23): forge.provider@1.1 with branch, compare and pull-request-check reads (specs/Forge-CI-Provider-Contracts.md), the server's own GitHub provider making the GitHub calls with its own token, offered to plugins as a core provider through the host broker as the additive protocol minor 1.6 (specs/Plugin-Framework.md PF-AREQ5, § Core providers); the monitor declares consumes forge.provider 1.1 and no network or secrets; issues/2026-11-21-the-plugin-host-gives-the-promotion-monitor-no-github-token-so-the-live-panel-never-reads-github.org is resolved. Its two Spec Changes entries under PMON-M4 are approved with commits pending (an independent review lands them through the queue). PMON-M3's sessions.read is committed (0eb4889a62). PMON-M2 closing note still applies: when it is closed with =ah milestone complete --diff-base=, use a base before b592d78c2. Still open from framework change (2) of 2026-11-11: the options write paths (=ah extensions options --set=, the settings dialog, REST) do not yet validate a plugin's options against its manifest, and an Extension's =[[ui_plugins]]= are not merged into its option schema. Left from the hardening: an untagged =contribution/event= still reaches any worker of the plugin, and the session viewer's =StatusWidgetFeed= does not reconnect. PMON-P1 open question (8) (should rows whose session awaits input come first?) is still open for the operator. PMON-M0's spec entries still go to the operator.
   :last_updated: 2026-11-23
   :current_milestone: PMON-M4
   :executive_summary: PMON-M1, PMON-P1, PMON-M2 and PMON-M3 done: the operator approved the full-width table and three plugin-framework changes on 2026-11-11 (built in PMON-M2), and on 2026-11-22 a dedicated sessions.read capability (protocol 1.3), with which the live panel names each repository's owning session and raises inbox items for all six conditions. PMON-M4 is partially completed: live, the panel matched promotion-status on all 83 campaign repositories for every field but the session; the GitHub token blocker is resolved by the operator's decision (2) of 2026-11-22, built as forge.provider@1.1 and the server's own GitHub provider offered through the broker (protocol 1.6), so the monitor holds no token; the field-check rerun with sessions and the live GitHub path is next.
@@ -703,11 +703,12 @@
 ** PMON-M4: Field check against the live campaign
    :PROPERTIES:
    :status: partially_completed
-   :depends_on: PMON-M3
+   :depends_on: PMON-M3 PMON-M9
    :complexity: small
    :END:
 
 *** Deliverables
+    - [ ] (PF-AREQ8, 2026-12-17) The rerun is done on the fleet hub, from a second machine logged in to it (m1-mini). The hub runs the packaged plugin host (PMON-M7) with the campaign map published to it (PMON-M8). The WebUI Analytics page there shows the promotions table, and it equals =promotion-status --json= taken at the same time on m4 for every column, including the owning session.
     - [-] Run the plugin against the 2026-11-04 promotion campaign (its campaign map from =~/.local/state/promotions/campaigns.json= on m4) and compare every repository with =promotion-status --json= taken at the same time. Done 2026-11-21 for every column but the owning session (83 of 83 repositories, see Implementation Details). The session comparison is still to run: the operator decided the plugin sessions read on 2026-11-22 (=sessions.read=, built in PMON-M3), so it needs a run of the panel on a server with =experimental.plugins= on and the hub's sessions.
     - [-] Every difference is either explained by a race (a push between the two reads, shown by re-running both) or filed as an issue in the repository whose behaviour is wrong. No compared field differed, so there was nothing to explain; the one defect the check found (the live host gives the monitor no GitHub token) is filed in this repository. Open until sessions are compared.
 
@@ -1126,3 +1127,132 @@
       file: crates/ah-extensions/tests/ (practice ui_plugins enablement)
       description: Enabling agents-branch-workflow at a scope installs and enables promotion-monitor there; disabling the practice removes it.
       status: pending
+
+** PMON-M7: The plugin host and the bundled plugins ship in the Agent Harbor package
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M3
+   :complexity: medium
+   :END:
+
+   Serves PF-AREQ8 (=specs/Plugin-Framework.md= § Deployment: a packaged
+   server runs plugins > The packaged plugin host). Proposed 2026-12-17 by
+   home-pc:pmon-hub@promotions for the operator's requirement of that day.
+   The work is coordinated with agent-upgrades, which owns Agent Harbor
+   packaging. Agreed 2026-12-17: a new =nix/plugin-host.nix=, one attribute
+   and a passthru in =nix/packages.nix=, no version bump and no deployment
+   pin change. It ships in the first release after 0.6.29, and its source
+   filter is narrow.
+
+*** Deliverables
+    - [ ] =nix/plugin-host.nix=: the =agent-harbor-plugin-host= output (=share/agent-harbor/plugin-host/serve.mjs= and =worker.mjs=, =share/agent-harbor/plugins/{promotion-monitor,cloud-fit-monitor}=, =bin/ah-plugin-host= running the store's Node.js). Its source is only =js-libs/plugin-host= and its locked dependencies.
+    - [ ] =nix/packages.nix=: =packages.agent-harbor-plugin-host=, and =passthru.pluginHost= on the server package.
+    - [ ] =crates/ah-rest-server/src/plugin_host_supervisor.rs=: =AH_PLUGIN_HOST_RUNNER= (=AH_PLUGIN_HOST_TSX_BIN= kept as a synonym), no entry argument for the launcher, =plugin_host_unavailable= logged once for a missing file. The host's environment is built from the allowlist in Trust and Security Model, not the server's.
+    - [ ] A server whose plugins directory is read-only, or that runs in socket mode, refuses a =[[ui_plugins]]= install and update with =plugins-dir-read-only= (=409= over REST) and writes nothing, and its auto-update pass skips such an Extension.
+    - [ ] The host environment allowlist is the explicit list in Trust and Security Model (no =AH_PLUGIN_HOST_*= wildcard); =AH_PLUGIN_HTTP_FIXTURES= passes only in a debug build.
+    - [ ] =bin/ah-plugin-host --listen-fd=: serve the one connection accepted on fd 3 and exit when it closes. The supervisor's socket mode (=AH_PLUGIN_HOST_SOCKET=): connect instead of spawn, close the connection to stop or reload, reconnect with backoff, and refuse to start when a runner or entry variable is also set.
+
+*** Spec Changes
+    - spec: specs/Plugin-Framework.md
+      sections: Authoritative requirements (PF-AREQ8); Deployment: a packaged server runs plugins (The packaged plugin host; The fleet hub; Publishing options to a server); Trust and Security Model (plugins on a server that holds key material); Open Questions (a separate user for the plugin host)
+      summary: PF-AREQ8 quotes the operator's two statements of 2026-12-17 (m4 session file, lines 137921 and 138130). The design proposes the agent-harbor-plugin-host Nix output and the supervisor's packaged lookup, an allowlisted host environment, the hub module's plugins options, and tenant options published over REST and the CLI.
+      commits: 7548cfd517, 80a159045f, 985547950d
+      approval: pending
+    - spec: specs/REST-Service/API.md, specs/CLI/extensions.md
+      sections: PUT /api/v1/extensions/{name}/options; ah extensions options
+      summary: plugin options are tenant scope only, validated against the manifest, and sent to the running host. Remote Mode for the CLI, and KEY=@file.
+      commits: 7548cfd517, 985547950d
+      approval: pending
+
+*** Verification
+    - test_name: the packaged host serves the promotion monitor with no source checkout
+      file: crates/ah-rest-server/tests/plugin_host_packaged.rs
+      description: The real =PluginHostSupervisor= starts =bin/ah-plugin-host= from the built =agent-harbor-plugin-host= output (path from =AH_TEST_PLUGIN_HOST_PACKAGE=), with the working directory a fresh temporary directory outside any checkout and =PATH= holding no =node= or =tsx=. The host says =hello= with the =promotion-monitor= manifest and the monitor's first web frame arrives over the recorded =core:github= capture.
+      status: pending
+      vacuity_guard: The test asserts that the working directory has no =js-libs= above it and that =PATH= resolves no =node=, so a host found by the source-checkout search cannot pass.
+      negative_control: With =AH_PLUGIN_HOST_RUNNER= naming a missing file, the server starts, logs =plugin_host_unavailable reason=AH_PLUGIN_HOST_RUNNER= once, and no child runs.
+      falsifying_mutation: To apply when built: the derivation leaving =worker.mjs= out of the output turns it red (no worker starts, no frame).
+    - test_name: the plugin host's environment is the allowlist
+      file: crates/ah-rest-server/tests/plugin_host_packaged.rs
+      description: The server runs with =AH_HOME=, a variable naming a key file, =GITHUB_TOKEN= and =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE= set. A stand-in host prints its environment, and it holds exactly the allowlisted names.
+      status: pending
+      falsifying_mutation: To apply when built: passing the server's environment through (the allowlist removed) turns it red, naming =AH_HOME=.
+    - test_name: nix build .#agent-harbor-plugin-host
+      description: Builds through heavy-slot. The output's tree is exactly the listed files. The derivation's input hash does not change when a file outside =js-libs/plugin-host= changes (checked by editing =specs/Plugin-Framework.md= in a scratch tree and comparing =nix eval .#agent-harbor-plugin-host.drvPath=).
+      status: pending
+
+** PMON-M8: The campaign map is published to the hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M3
+   :complexity: medium
+   :END:
+
+   Serves PF-AREQ8 and PF-AREQ2 (=specs/Plugin-Framework.md= § Publishing
+   options to a server; =specs/REST-Service/API.md= =PUT
+   /api/v1/extensions/{name}/options=; =specs/CLI/extensions.md= ah
+   extensions options). The monitor reads the hub's own sessions
+   (=sessions.read=) and gets its campaign map from the hub's tenant
+   options. Today the map is passed from =~/.local/state/promotions/campaigns.json=
+   on m4. After this milestone the promotions manager publishes it.
+
+*** Deliverables
+    - [ ] =PUT /api/v1/extensions/{name}/options?scope=tenant= for a plugin's declared options: manifest validation (a =json= option against its =schema=), a =400= naming the key on a refusal with nothing written, the tenant admin role, a write to the tenant's =extensions= fragment and =plugin/options= sent to the running host.
+    - [ ] =ah extensions options= in Remote Mode (=--api-base-url=) through that endpoint, with =KEY=@<file>=.
+    - [ ] dotfiles: the promotions manager's tooling publishes =campaigns.json= to the hub whenever it changes (a =promotion-status --publish-map= or a separate script; owned by promotions).
+
+*** Verification
+    - test_name: a published campaign map reaches the running monitor
+      file: crates/ah-rest-server/tests/plugin_options_publish.rs
+      description: A server with the real =serve.ts= and the monitor enabled for org A. =PUT= a campaign map for org A. The host receives =plugin/options= with that map, and the monitor's next frame names the owning session from =sessions.read= for a mapped repository. Org B's options are unchanged.
+      status: pending
+      vacuity_guard: Before the =PUT= the frame shows "—" for that repository's session, so a monitor that already had the map cannot pass.
+      negative_control: A map whose value is not an array (=schema= mismatch) is refused =400= naming =campaigns=, and the host receives no =plugin/options=.
+      falsifying_mutation: To apply when built: skipping the schema validation turns the negative control red.
+    - test_name: a caller without the tenant admin role is refused
+      file: crates/ah-rest-server/tests/plugin_options_publish.rs
+      description: A member of org A without the admin role gets =403=, and nothing is written.
+      status: pending
+
+** PMON-M9: The fleet hub runs the monitor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: PMON-M7 PMON-M8
+   :complexity: small
+   :END:
+
+   Serves PF-AREQ8 (=specs/Plugin-Framework.md= § Deployment > The fleet
+   hub; § Trust and Security Model, plugins on a server that holds key
+   material). Plugins on the hub are new attack surface on a host that holds
+   the executor CA and the signing key. audit-mgr reviewed the spec on
+   2026-12-17 (96a73375f4) and cleared it with changes: the plugin host runs
+   as its own hardened systemd unit under a different user before it is
+   enabled on the hub, without waiting for SEC-869's spawner. fleet-review-2
+   reviewed 6acffde9c6 the same day (LAND-WITH-FIXES: route authentication,
+   the token's tenants, permissions and lifecycle, its staging, local
+   sockets, update refusal). Those fixes are in the spec. The infra step of
+   this milestone (metacraft-labs/infra) is under the INFRA HOLD
+   (#574 to #576) until that hold is lifted.
+
+*** Deliverables
+    - [ ] =nix/nixos-modules/ah-fleet-hub.nix=: =plugins.enable= (default off) and =plugins.package= (default: the server's =passthru.pluginHost=). =ah-plugin-host.socket= and =ah-plugin-host.service= are added (DynamicUser, =StateDirectory=ah-plugin-host=, ProtectSystem=strict, ProtectHome, PrivateTmp, NoNewPrivileges, an empty CapabilityBoundingSet, InaccessiblePaths= over the hub's state and runtime directories and =/run/agenix=, =RestrictAddressFamilies=AF_UNIX=, =IPAddressDeny=any=, no credential). The group =ah-plugin-host= holds the socket and =/run/ah-plugin-host/enablement.json=. The hub runs in socket mode (=AH_PLUGIN_HOST_SOCKET=). =plugins.githubTokenFile= goes only to =ah-fleet-hub.service=, via =LoadCredential==, copied by its start script into its =0700= runtime directory as a =0600= file it owns, and named by =AH_PLUGIN_FORGE_GITHUB_TOKEN_FILE=. =plugins.githubTokenTenants= (required with a token) becomes =AH_PLUGIN_FORGE_GITHUB_TENANTS=. =/run/ah-plugin-host= is created by tmpfiles (the hub's user, group =ah-plugin-host=, =2750=). The service gets =TemporaryFileSystem=/run= with only =enablement.json= bound back read-only, =PrivateNetwork=yes=, =InaccessiblePaths== over the Nix daemon socket, and the full hardening list of the spec. Required by audit-mgr and fleet-review-2, 2026-12-17.
+    - [ ] The server: on the hub, the =/api/v1/plugin/*= routes need a user login, take the tenant from it only (no =X-AH-Tenant=, =?tenant== or =t1= fallback) and refuse machine, fleet and executor credentials. Enable and disable need the Organization owner or operator role. =core:github= is offered only to the tenants in =AH_PLUGIN_FORGE_GITHUB_TENANTS=, and serves only its allowlisted read-only calls.
+    - [ ] The hub host's configuration (macbook-2012: metacraft-labs/infra, =machines/server/macbook-2012/=): =plugins.enable= and the agenix secret for the org-scoped, read-only GitHub token (minted by the operator, or by an agent under the operator's minting rule, audited by audit-mgr).
+    - [ ] After the switch (a root step with the operator present, SEC-878; main-manager queues it), =POST /api/v1/plugin/enable= for the org's tenant, and the campaign map published (PMON-M8).
+
+*** Verification
+    - test_name: hub module plugin options
+      file: nix/nixos-modules/tests/ah-fleet-hub-plugins.nix
+      description: A NixOS VM test with =plugins.enable= and a token file. The plugin host runs as a user other than the hub's. As that unit (=systemd-run --pty -p ...= with the unit's sandbox, or a probe plugin inside it) it fails to read the hub's state directory, its key files and =/run/agenix= (=EACCES= or =ENOENT=), fails to open an =AF_INET= or =AF_INET6= socket, fails to connect to the Nix daemon socket, D-Bus, systemd-resolved, the systemd private socket and an abstract unix socket the test listens on from the hub's side, and its =/proc/self/environ= holds no token and no =AH_HOME=. =/api/v1/plugin/frames= refuses an unauthenticated request (=401=) and an executor credential (=403=). A second tenant that enables the monitor is offered no =core:github=. The token file is readable by the hub's service only. The hub never forks a node process. =GET /api/v1/plugin/frames= streams a frame from the monitor once it is enabled.
+      status: pending
+      vacuity_guard: Before the denied reads, the test checks that the probe reads its own =StateDirectory= and that the hub's user reads the same hub files, so a probe that cannot read anything at all fails.
+      negative_control: With =plugins.enable= off, neither unit exists, the hub has none of the variables and the plugin routes answer =404=.
+      falsifying_mutation: To apply when built: dropping =InaccessiblePaths== and =DynamicUser== from the unit turns the denied-read assertions red.
+    - test_name: systemd-analyze security ah-plugin-host.service
+      file: nix/nixos-modules/tests/ah-fleet-hub-plugins.nix
+      description: In the same VM, =systemd-analyze security ah-plugin-host.service= reports an exposure level of =OK= or lower.
+      status: pending
+
+*** Manual steps required
+    - The operator, or an agent under the operator's minting rule, mints the read-only org-scoped GitHub token. It goes in as an agenix secret. audit-mgr audits it. The request goes through =fleet-ask=.
+    - The hub switch and restart, in the root pane with the operator present (SEC-878), queued by main-manager.

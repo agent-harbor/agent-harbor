@@ -69,19 +69,20 @@ pub fn hold_upgraded(activity: Option<axum::Extension<UpgradeActivity>>) -> Opti
 /// The tag is a plain header any local process can send, so it is honoured only
 /// where honouring it hides nothing: a `GET` (never a mutation) of exactly the
 /// tray's activity stream, its feedback poll (`channel=tray`), the balance
-/// snapshot or the fleet event stream, that is not a WebSocket upgrade, with
+/// snapshot, the fleet event stream or the offered remedies
+/// (`/api/v1/fleet/remedies?status=offered`, FBAL-M4), that is not a
+/// WebSocket upgrade, with
 /// the exact tag value. Everything else is an ordinary request however it is
 /// labelled. The fleet event stream is Server-Sent Events: an ordinary `GET`
 /// whose response stays open, with no `Upgrade` header, so the WebSocket
 /// exclusion does not apply to it.
 pub fn is_tray_traffic(request: &Request) -> bool {
     use ah_rest_api_contract::tray_traffic::{
-        TRAY_ACTIVITY_PATH, TRAY_CLIENT_HEADER, TRAY_CLIENT_VALUE, TRAY_FEEDBACK_PATH,
-        TRAY_FLEET_BALANCE_PATH, TRAY_FLEET_EVENTS_PATH,
+        TRAY_ACTIVITY_PATH, TRAY_FEEDBACK_PATH, TRAY_FLEET_BALANCE_PATH, TRAY_FLEET_EVENTS_PATH,
+        TRAY_FLEET_REMEDIES_PATH,
     };
     let headers = request.headers();
-    let tagged = headers.get_all(TRAY_CLIENT_HEADER).iter().count() == 1
-        && headers.get(TRAY_CLIENT_HEADER).is_some_and(|value| value == TRAY_CLIENT_VALUE);
+    let tagged = is_tray_tagged(headers);
     if !tagged
         || request.method() != axum::http::Method::GET
         || headers.contains_key(axum::http::header::UPGRADE)
@@ -91,11 +92,28 @@ pub fn is_tray_traffic(request: &Request) -> bool {
     let uri = request.uri();
     match uri.path() {
         TRAY_ACTIVITY_PATH | TRAY_FLEET_BALANCE_PATH | TRAY_FLEET_EVENTS_PATH => true,
+        // The offered remedies only: the projection the popup reads.
+        TRAY_FLEET_REMEDIES_PATH => uri
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == "status=offered")),
         TRAY_FEEDBACK_PATH => uri
             .query()
             .is_some_and(|query| query.split('&').any(|pair| pair == "channel=tray")),
         _ => false,
     }
+}
+
+/// Whether `headers` carry the tray's tag: exactly one
+/// [`TRAY_CLIENT_HEADER`](ah_rest_api_contract::tray_traffic::TRAY_CLIENT_HEADER)
+/// with exactly the value
+/// [`TRAY_CLIENT_VALUE`](ah_rest_api_contract::tray_traffic::TRAY_CLIENT_VALUE).
+/// The tag only says who asks; what it is honoured for is
+/// [`is_tray_traffic`]'s decision, and the fleet event stream uses it to send
+/// the tray the remedies' projection (FBAL-M4).
+pub fn is_tray_tagged(headers: &axum::http::HeaderMap) -> bool {
+    use ah_rest_api_contract::tray_traffic::{TRAY_CLIENT_HEADER, TRAY_CLIENT_VALUE};
+    headers.get_all(TRAY_CLIENT_HEADER).iter().count() == 1
+        && headers.get(TRAY_CLIENT_HEADER).is_some_and(|value| value == TRAY_CLIENT_VALUE)
 }
 
 /// Middleware: begin activity at arrival, and tie its end to the response body.
@@ -236,6 +254,9 @@ mod tests {
             .route("/api/v1/fleet/balance/history", any(|| async { "{}" }))
             .route("/api/v1/fleet/events", any(|| async { "frame" }))
             .route("/api/v1/fleet/eventsx", any(|| async { "frame" }))
+            .route("/api/v1/fleet/remedies", any(|| async { "{}" }))
+            .route("/api/v1/fleet/remedies/:id", any(|| async { "{}" }))
+            .route("/api/v1/fleet/remedies/:id/dismiss", any(|| async { "{}" }))
             .route("/api/v1/sessions", any(|| async { "[]" }))
             .route("/api/v1/tasks", any(|| async { "{}" }))
             .layer(axum::middleware::from_fn_with_state(
@@ -317,6 +338,41 @@ mod tests {
                 open_during("GET", uri, None).await,
                 1,
                 "GET {uri} without the tag is activity"
+            );
+        }
+    }
+
+    /// FBAL-M4: the popup's read of the offered remedies (the projection,
+    /// which carries no price) is not activity when the tray tags it, and is
+    /// from any other client. The other remedies reads (the full records,
+    /// one record) and the dismissal are activity, tag or not.
+    #[tokio::test]
+    async fn test_tray_offered_remedies_read_does_not_hold_the_daemon_awake() {
+        let uri = "/api/v1/fleet/remedies?status=offered";
+        assert_eq!(
+            open_during("GET", uri, TRAY).await,
+            0,
+            "the tray's GET {uri}"
+        );
+        assert_eq!(open_during("GET", uri, None).await, 1, "GET {uri} untagged");
+        for (method, uri) in [
+            ("GET", "/api/v1/fleet/remedies"),
+            ("GET", "/api/v1/fleet/remedies?status=proposed"),
+            ("GET", "/api/v1/fleet/remedies?status=offeredx"),
+            (
+                "GET",
+                "/api/v1/fleet/remedies/rem_01JD0000000000000000000004",
+            ),
+            ("POST", "/api/v1/fleet/remedies?status=offered"),
+            (
+                "POST",
+                "/api/v1/fleet/remedies/rem_01JD0000000000000000000004/dismiss",
+            ),
+        ] {
+            assert_eq!(
+                open_during(method, uri, TRAY).await,
+                1,
+                "{method} {uri} with the tray tag still counts"
             );
         }
     }

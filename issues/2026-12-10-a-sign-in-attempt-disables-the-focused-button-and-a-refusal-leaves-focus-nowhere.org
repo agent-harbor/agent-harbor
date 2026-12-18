@@ -1,0 +1,41 @@
+#+TITLE: A sign-in attempt disables the focused button and field, and a refusal does not move focus to the message or the field
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/shared/src/components/sign-in/SignInParts.tsx= (=SignInButton=), =webui/shared/src/components/sign-in/PasswordSignInView.tsx=, =webui/app/src/pages/sign-in/password-sign-in-page-vm.ts=
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-111, § 6 Interaction states
+  :severity: medium -- keyboard and screen-reader users lose their place after every attempt
+  :END:
+
+* Observed
+
+  =SignInButton= (webui/shared/src/components/sign-in/SignInParts.tsx:265-278@0abed1535a) sets
+  =disabled={props.busy || props.disabled}= as well as =aria-busy=, and =PasswordSignInView= disables the
+  password field while busy (=disabled={props.busy}=, PasswordSignInView.tsx:113). A focused element that
+  becomes =disabled= loses focus (to =body=). When the attempt ends with a refusal,
+  =createPasswordSignInPageVM.submit= (password-sign-in-page-vm.ts:39-81) only sets the message; nothing
+  focuses the message or the field. The only focus call in the sign-in Views is =onMount(() => field?.focus())=
+  (PasswordSignInView.tsx:76). The message has =role="alert"= (SignInParts.tsx:107), so it is announced.
+
+* Expected
+
+  specs/Design-System/WebUI/auth.md:292-294@0abed1535a (AUTH-111): "Busy states block double submission and keep
+  focus on the pressed button; after an error, focus moves to the message or back to the field, and the message
+  is announced (`role="alert"`)." app.css already styles =.btn-primary[aria-busy='true']= as a non-faded busy
+  primary, so =aria-busy= plus an =onClick= guard (the VM already ignores a second submit) would keep the button
+  focusable.
+
+* Evidence
+
+  =grep -rn "focus()" webui/shared/src/components/sign-in webui/app/src/pages/sign-in= returns only PasswordSignInView.tsx:76. Inferred from code reading; not run.
+
+* Reproduction / test idea
+
+  vitest + @solidjs/testing-library: render =PasswordSignInPageView= with services whose =submitPassword= resolves =refused=; focus the button, press Enter; assert =document.activeElement= is the button while pending and the password field (or the message) after the refusal.
+
+* Related
+
+  AUTH-110 (initial focus), WSIGN-AREQ2.

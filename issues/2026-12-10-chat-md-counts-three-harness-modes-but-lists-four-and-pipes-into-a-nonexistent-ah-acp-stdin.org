@@ -1,0 +1,74 @@
+#+TITLE: specs/CLI/chat.md says "Three harness modes" but lists four, and its example pipes into =ah acp --stdin=, a flag =ah acp= does not have
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/CLI/chat.md= (=ah cloud-agent=); =crates/ah-cli/src/acp.rs= (=AcpServerArgs=)
+  :spec: =specs/CLI/chat.md= § "ah cloud-agent"; =specs/CLI/completion.md= § "ah acp"
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  specs/CLI/chat.md:79-87@0abed1535a:
+
+  #+begin_example
+    Three harness modes are available:
+
+    - coding:      ...
+    - delegating:  ...
+    - manager:     ...
+    - chat:        Plain ACP chat mode (no harness, just message exchange).
+  #+end_example
+
+  and chat.md:95-96 lists =--harness <MODE>= as "coding, delegating, manager,
+  chat" (four).
+
+  specs/CLI/chat.md:122-123@0abed1535a:
+
+  #+begin_example
+  # Use as an ACP server for other tools
+  ah cloud-agent --service claude | ah acp --stdin
+  #+end_example
+
+  =ah acp= has no =--stdin= option in its spec (specs/CLI/completion.md:173-185,
+  § "ah acp" OPTIONS) or in the code (=AcpServerArgs=,
+  crates/ah-cli/src/acp.rs:149-185@0abed1535a: =endpoint=, =ws=, =uds=,
+  =remote-server=, =session=, =daemonize=, =idle-timeout=, hidden
+  =daemon-child=). =ah cloud-agent= is itself described as an ACP server over
+  stdio (chat.md:74-76), and piping one ACP server's stdout into another ACP
+  bridge's stdin is not a working composition in either direction.
+
+* Expected
+
+  The spec is self-consistent: the count matches the list ("Four harness
+  modes", or =chat= described as "no harness" outside the list), and the
+  example uses a documented interface (for instance an ACP client such as
+  =ah acp client --acp-agent-cmd "ah cloud-agent --service claude"=, which is
+  how acp.rs bridges an external ACP agent).
+
+* Evidence
+
+  Found by reading the specifications at 0abed1535a; nothing was run.
+
+  Spec reading; =grep -rn -- '--stdin' specs/CLI/*.md= finds only chat.md:123;
+  =grep -n 'stdin' crates/ah-cli/src/acp.rs= finds no such flag.
+  =ah chat= and =ah cloud-agent= themselves are not implemented (recorded as
+  future work, milestones/Harness-Types.milestones.org:5, and in
+  =DOCUMENTED_BUT_UNIMPLEMENTED=, crates/ah-cli/tests/cli_doc_flag_parity.rs:552-555),
+  so this is a documentation defect only.
+
+* Related
+
+  - 2026-12-10-ah-acp-requires-a-server-or-client-subcommand-that-its-cli-spec-does-not-document.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah acp --stdin= → clap error. Fix the wording and the example when the
+  commands are specified for implementation.

@@ -35,6 +35,8 @@ import {
   followAnchor,
   type AnchoredPopupPosition,
 } from '../../lib/popup-position.js';
+import { currentLocalizer, format, t, tn, useProvidedLocalizer } from '../../l10n';
+import { MESSAGE_SLOT, aroundSlot } from '../common/message-slot.js';
 import { barIconButtonClass } from './bar-icon-button.js';
 import type {
   ShareMode,
@@ -141,24 +143,123 @@ export interface ShareControlProps {
 
 const SCOPE_ORDER: ShareScope[] = ['org_members', 'signed_in', 'anyone_with_link'];
 
-const SCOPE_LABEL: Record<ShareScope, string> = {
-  org_members: 'People in your org',
-  signed_in: 'Signed-in users',
-  anyone_with_link: 'Anyone with the link',
-};
+/** Who can open a link of a scope, as the menu and the links list say it. */
+function scopeLabel(scope: ShareScope): string {
+  switch (scope) {
+    case 'org_members':
+      return format(t`People in your org`);
+    case 'signed_in':
+      return format(t`Signed-in users`);
+    case 'anyone_with_link':
+      return format(t`Anyone with the link`);
+  }
+}
 
-const MODE_LABEL: Record<ShareMode, string> = {
-  view: 'View only',
-  suggest: 'Can suggest',
-  drive: 'Can drive',
-};
+/** What a share mode lets its holder do. */
+function modeLabel(mode: ShareMode): string {
+  switch (mode) {
+    case 'view':
+      return format(t`View only`);
+    case 'suggest':
+      return format(t`Can suggest`);
+    case 'drive':
+      return format(t`Can drive`);
+  }
+}
 
-const TTL_LABEL: Record<ShareTtl, string> = {
-  '1h': '1 hour',
-  '24h': '24 hours',
-  '7d': '7 days',
-  none: 'No expiry',
-};
+/** A link that never expires (the TTL choice, a listed link). */
+const noExpiryLabel = () => format(t`No expiry`);
+
+/** A time-to-live of whole hours. */
+function hoursLabel(count: number): string {
+  return format(tn('{$count} hour', '{$count} hours', { count }));
+}
+
+/** A dialog's dismiss button (the confirmation here, the snapshot browser's dialogs). */
+export const cancelLabel = () => format(t({ ctx: 'dismiss a dialog' })`Cancel`);
+
+/** A time-to-live choice as the menu lists it. */
+function ttlLabel(ttl: ShareTtl): string {
+  switch (ttl) {
+    case '1h':
+      return hoursLabel(1);
+    case '24h':
+      return hoursLabel(24);
+    case '7d': {
+      const count = 7;
+      return format(tn('{$count} day', '{$count} days', { count }));
+    }
+    case 'none':
+      return noExpiryLabel();
+  }
+}
+
+/** The TTL choices, in the menu's order. */
+const TTL_ORDER: readonly ShareTtl[] = ['1h', '24h', '7d', 'none'];
+
+/**
+ * A roster participant's kind as the roster shows it: the server's word,
+ * which a translation may say in its own words.
+ */
+function participantKindLabel(kind: string): string {
+  switch (kind) {
+    case 'owner':
+      return format(t({ ctx: 'session participant kind' })`owner`);
+    case 'collaborator':
+      return format(t({ ctx: 'session participant kind' })`collaborator`);
+    case 'manager':
+      return format(t({ ctx: 'session participant kind' })`manager`);
+    case 'channel_participant':
+      return format(
+        t({
+          ctx: 'session participant kind',
+          comment:
+            'A participant who joined through a chat channel; shown as the identifier in English',
+        })`channel_participant`,
+      );
+    case 'peer_agent':
+      return format(
+        t({
+          ctx: 'session participant kind',
+          comment: 'Another agent taking part; shown as the identifier in English',
+        })`peer_agent`,
+      );
+    case 'system':
+      return format(t({ ctx: 'session participant kind' })`system`);
+    default:
+      return kind;
+  }
+}
+
+/** A roster participant's liveness as the roster shows it. */
+function participantStateLabel(state: string): string {
+  switch (state) {
+    case 'active':
+      return format(t({ ctx: 'session participant state' })`active`);
+    case 'idle':
+      return format(t({ ctx: 'session participant state' })`idle`);
+    case 'left':
+      return format(t({ ctx: 'session participant state' })`left`);
+    default:
+      return state;
+  }
+}
+
+/** The share button's name and tooltip. */
+const shareThisSessionLabel = () => format(t`Share this session`);
+/** The target switch's heading and group name. */
+const whatToShareLabel = () => format(t`What to share`);
+/** The mode switch's heading and group name. */
+const shareModeLabel = () => format(t`Share mode`);
+/** The TTL select's label. */
+const expiryLabel = () => format(t`Expiry`);
+/** A copy button after its link was copied. */
+const linkCopiedLabel = () => format(t`Link copied`);
+/** The downloads section's heading and name. */
+const downloadLabel = () => format(t({ ctx: 'noun' })`Download`);
+/** The branch target is offered with nothing to share. */
+const noBranchToShare = () =>
+  format(t`This session has no AgentHarborFS branch or snapshot to share.`);
 
 const TTL_SECONDS: Record<ShareTtl, number | null> = {
   '1h': 60 * 60,
@@ -218,9 +319,10 @@ function isActiveGrant(grant: ShareGrant, nowSecs: number): boolean {
 }
 
 function formatExpiry(grant: ShareGrant): string {
-  if (grant.expiresAt == null) return 'No expiry';
-  const date = new Date(grant.expiresAt * 1000);
-  return `Expires ${date.toLocaleString()}`;
+  if (grant.expiresAt == null) return noExpiryLabel();
+  const locale = (useProvidedLocalizer() ?? currentLocalizer()).locale;
+  const date = new Date(grant.expiresAt * 1000).toLocaleString(locale);
+  return format(t({ comment: 'date: the date and time the link expires' })`Expires ${date}`);
 }
 
 async function defaultClipboard(text: string): Promise<void> {
@@ -228,7 +330,8 @@ async function defaultClipboard(text: string): Promise<void> {
     await navigator.clipboard.writeText(text);
     return;
   }
-  throw new Error('clipboard unavailable');
+  // Shown in the menu as the copy's error.
+  throw new Error(format(t`clipboard unavailable`));
 }
 
 // =============================================================================
@@ -288,7 +391,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   );
   const hasBranchShare = createMemo(() => branchTargets().length > 0);
   const selectedBranchTarget = createMemo(
-    () => branchTargets().find(t => t.scope === branchScope()) ?? branchTargets()[0],
+    () => branchTargets().find(target => target.scope === branchScope()) ?? branchTargets()[0],
   );
 
   let rootRef: HTMLDivElement | undefined;
@@ -351,6 +454,21 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   });
 
   const hasActiveShare = createMemo(() => activeShares().length > 0);
+  const activeViewersLabel = () => {
+    const count = activeViewerCount();
+    return format(tn('{$count} active viewer', '{$count} active viewers', { count }));
+  };
+  // The first-time confirmation, one sentence with its audience in bold.
+  const anyoneConfirmText = () => {
+    const audience = MESSAGE_SLOT;
+    return aroundSlot(
+      format(
+        t({
+          comment: 'audience: "anyone with the link", drawn in bold (translated on its own)',
+        })`This publishes session content to ${audience}, beyond your organization. Secrets and credentials are redacted. Continue?`,
+      ),
+    );
+  };
 
   async function refreshManage(): Promise<void> {
     try {
@@ -430,12 +548,12 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
   }
 
   // AgentHarborFS branch shares are short-lived; there is no "no expiry" option.
-  const branchTtlString = (t: ShareTtl): string => (t === 'none' ? '7d' : t);
+  const branchTtlString = (choice: ShareTtl): string => (choice === 'none' ? '7d' : choice);
 
   async function doBranchMintAndCopy(): Promise<void> {
     const target = selectedBranchTarget();
     if (!target) {
-      setBranchError('This session has no AgentHarborFS branch or snapshot to share.');
+      setBranchError(noBranchToShare());
       return;
     }
     setBranchBusy(true);
@@ -526,10 +644,10 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                   : 'border-bdr bg-surface-hover text-secondary hover:text-heading hover:bg-surface-card'
               }`
         }
-        aria-label={props.compact ? 'Share this session' : undefined}
+        aria-label={props.compact ? shareThisSessionLabel() : undefined}
         aria-haspopup="dialog"
         aria-expanded={menuOpen() ? 'true' : 'false'}
-        title="Share this session"
+        title={shareThisSessionLabel()}
         data-testid="share-button"
       >
         <svg
@@ -547,13 +665,13 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           />
         </svg>
         <Show when={!props.compact}>
-          <span>Share</span>
+          <span>{format(t({ ctx: 'verb' })`Share`)}</span>
         </Show>
         <Show when={hasActiveShare()}>
           <span
-            class={`${props.compact ? 'absolute -right-1 -top-1 h-4 min-w-4' : 'ml-0.5 h-4 min-w-4'} inline-flex items-center justify-center rounded-full bg-brand-primary px-1 text-[11px] font-semibold leading-none tabular-nums text-inverse`}
+            class={`${props.compact ? 'absolute -end-1 -top-1 h-4 min-w-4' : 'ms-0.5 h-4 min-w-4'} inline-flex items-center justify-center rounded-full bg-brand-primary px-1 text-[11px] font-semibold leading-none tabular-nums text-inverse`}
             data-testid="share-badge"
-            aria-label={`${activeViewerCount()} active viewers`}
+            aria-label={activeViewersLabel()}
           >
             {activeViewerCount()}
           </span>
@@ -569,21 +687,21 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           // on a phone it spans the viewport under the bar); until it is
           // measured, under the trigger.
           class={`z-50 overflow-y-auto popup-surface p-3 ${
-            menuAt() ? 'fixed' : `absolute top-full mt-1 w-80 ${props.small ? 'left-0' : 'right-0'}`
+            menuAt() ? 'fixed' : `absolute top-full mt-1 w-80 ${props.small ? 'start-0' : 'end-0'}`
           }`}
           style={menuAt() ? anchoredPopupStyle(menuAt()!) : undefined}
           role="dialog"
-          aria-label="Share session"
+          aria-label={format(t`Share session`)}
           data-testid="share-menu"
         >
           {/* What to share: the session vs. the code/branch — two distinct
               entries producing distinct links (Session-Sharing M10). */}
           <div class="mb-3">
-            <div class="popup-section-label mb-1 px-0 pt-0">What to share</div>
+            <div class="popup-section-label mb-1 px-0 pt-0">{whatToShareLabel()}</div>
             <div
               class="segmented flex w-full"
               role="group"
-              aria-label="What to share"
+              aria-label={whatToShareLabel()}
               data-testid="share-target-group"
             >
               <button
@@ -593,7 +711,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 aria-pressed={shareTarget() === 'session' ? 'true' : 'false'}
                 data-testid="share-target-session"
               >
-                Share the session
+                {format(t`Share the session`)}
               </button>
               <button
                 type="button"
@@ -603,21 +721,24 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 aria-pressed={shareTarget() === 'branch' ? 'true' : 'false'}
                 title={
                   hasBranchShare()
-                    ? 'Share the code / branch (filesystem state)'
-                    : 'This session has no AgentHarborFS branch or snapshot to share'
+                    ? format(t`Share the code / branch (filesystem state)`)
+                    : format(t`This session has no AgentHarborFS branch or snapshot to share`)
                 }
                 data-testid="share-target-branch"
               >
-                Share the code / branch
+                {format(t`Share the code / branch`)}
               </button>
             </div>
             <p class="popup-item-meta mt-1" data-testid="share-target-help">
               <Show
                 when={shareTarget() === 'session'}
-                fallback="Shares the code / branch — the filesystem state — so another machine can materialize it. This is a separate link from the session share."
+                fallback={format(
+                  t`Shares the code / branch — the filesystem state — so another machine can materialize it. This is a separate link from the session share.`,
+                )}
               >
-                Shares the live run and its conversation. Use "Share the code / branch" to hand out
-                the filesystem state instead.
+                {format(
+                  t`Shares the live run and its conversation. Use "Share the code / branch" to hand out the filesystem state instead.`,
+                )}
               </Show>
             </p>
           </div>
@@ -627,7 +748,9 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               {/* Branch/snapshot scope */}
               <Show when={branchTargets().length > 1}>
                 <div class="mb-3">
-                  <label class="popup-section-label mb-1 px-0 pt-0 block">What code state</label>
+                  <label class="popup-section-label mb-1 px-0 pt-0 block">
+                    {format(t`What code state`)}
+                  </label>
                   <select
                     class="w-full"
                     value={branchScope()}
@@ -635,9 +758,11 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                     data-testid="share-branch-scope-select"
                   >
                     <For each={branchTargets()}>
-                      {t => (
-                        <option value={t.scope}>
-                          {t.scope === 'branch' ? 'Branch' : 'Snapshot'}
+                      {target => (
+                        <option value={target.scope}>
+                          {target.scope === 'branch'
+                            ? format(t({ ctx: 'code state to share' })`Branch`)
+                            : format(t({ ctx: 'code state to share' })`Snapshot`)}
                         </option>
                       )}
                     </For>
@@ -647,7 +772,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
 
               {/* Branch TTL */}
               <div class="mb-3">
-                <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
+                <label class="popup-section-label mb-1 px-0 pt-0 block">{expiryLabel()}</label>
                 <select
                   class="w-full"
                   value={branchTtl()}
@@ -655,7 +780,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                   data-testid="share-branch-ttl-select"
                 >
                   <For each={['1h', '24h', '7d'] as ShareTtl[]}>
-                    {t => <option value={t}>{TTL_LABEL[t]}</option>}
+                    {choice => <option value={choice}>{ttlLabel(choice)}</option>}
                   </For>
                 </select>
               </div>
@@ -667,7 +792,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 class="btn btn-primary w-full"
                 data-testid="share-branch-copy-link"
               >
-                {branchCopied() ? 'Link copied' : 'Copy code / branch link'}
+                {branchCopied() ? linkCopiedLabel() : format(t`Copy code / branch link`)}
               </button>
 
               <Show when={branchError()}>
@@ -681,11 +806,11 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           <Show when={shareTarget() === 'session'}>
             {/* Share mode */}
             <div class="mb-3">
-              <div class="popup-section-label mb-1 px-0 pt-0">Share mode</div>
+              <div class="popup-section-label mb-1 px-0 pt-0">{shareModeLabel()}</div>
               <div
                 class="segmented flex w-full"
                 role="group"
-                aria-label="Share mode"
+                aria-label={shareModeLabel()}
                 data-testid="share-mode-group"
               >
                 <For each={availableModes()}>
@@ -697,21 +822,23 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                       aria-pressed={mode() === m ? 'true' : 'false'}
                       data-testid={`share-mode-${m}`}
                     >
-                      {MODE_LABEL[m]}
+                      {modeLabel(m)}
                     </button>
                   )}
                 </For>
               </div>
               <Show when={completed()}>
                 <p class="popup-item-meta mt-1" data-testid="share-run-ended-note">
-                  The run has ended — viewers replay the recording.
+                  {format(t`The run has ended — viewers replay the recording.`)}
                 </p>
               </Show>
             </div>
 
             {/* Scope */}
             <div class="mb-3">
-              <label class="popup-section-label mb-1 px-0 pt-0 block">Who can open the link</label>
+              <label class="popup-section-label mb-1 px-0 pt-0 block">
+                {format(t`Who can open the link`)}
+              </label>
               <select
                 class="w-full"
                 value={scope()}
@@ -722,22 +849,22 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 data-testid="share-scope-select"
               >
                 <For each={allowedScopes(policy())}>
-                  {s => <option value={s}>{SCOPE_LABEL[s]}</option>}
+                  {s => <option value={s}>{scopeLabel(s)}</option>}
                 </For>
               </select>
             </div>
 
             {/* TTL */}
             <div class="mb-3">
-              <label class="popup-section-label mb-1 px-0 pt-0 block">Expiry</label>
+              <label class="popup-section-label mb-1 px-0 pt-0 block">{expiryLabel()}</label>
               <select
                 class="w-full"
                 value={ttl()}
                 onInput={e => setTtl(e.currentTarget.value as ShareTtl)}
                 data-testid="share-ttl-select"
               >
-                <For each={Object.keys(TTL_LABEL) as ShareTtl[]}>
-                  {t => <option value={t}>{TTL_LABEL[t]}</option>}
+                <For each={TTL_ORDER}>
+                  {choice => <option value={choice}>{ttlLabel(choice)}</option>}
                 </For>
               </select>
             </div>
@@ -749,8 +876,11 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 data-testid="share-anyone-confirm"
               >
                 <p class="text-xs text-primary">
-                  This publishes session content to <strong>anyone with the link</strong>, beyond
-                  your organization. Secrets and credentials are redacted. Continue?
+                  {anyoneConfirmText()[0]}
+                  <strong>
+                    {format(t({ ctx: 'share audience, inside a sentence' })`anyone with the link`)}
+                  </strong>
+                  {anyoneConfirmText()[1]}
                 </p>
                 <div class="mt-2 flex justify-end gap-1">
                   <button
@@ -759,7 +889,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                     class="btn btn-secondary btn-sm"
                     data-testid="share-anyone-cancel"
                   >
-                    Cancel
+                    {cancelLabel()}
                   </button>
                   <button
                     type="button"
@@ -767,7 +897,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                     class="btn btn-danger btn-sm"
                     data-testid="share-anyone-continue"
                   >
-                    Share anyway
+                    {format(t`Share anyway`)}
                   </button>
                 </div>
               </div>
@@ -781,7 +911,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               class="btn btn-primary w-full"
               data-testid="share-copy-link"
             >
-              {copied() ? 'Link copied' : 'Copy link'}
+              {copied() ? linkCopiedLabel() : format(t`Copy link`)}
             </button>
 
             <Show when={error()}>
@@ -798,7 +928,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
               aria-expanded={manageOpen()}
               data-testid="share-manage-toggle"
             >
-              <span>Manage participants &amp; links</span>
+              <span>{format(t`Manage participants & links`)}</span>
               <svg
                 class={`h-3.5 w-3.5 flex-none text-muted transition-transform ${manageOpen() ? 'rotate-180' : ''}`}
                 fill="none"
@@ -814,10 +944,10 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
             <Show when={manageOpen()}>
               <div class="mt-1 border-t border-bdr-subtle pt-2" data-testid="share-manage-panel">
                 {/* Active links */}
-                <div class="popup-section-label mb-1 px-0 pt-0">Active links</div>
+                <div class="popup-section-label mb-1 px-0 pt-0">{format(t`Active links`)}</div>
                 <Show
                   when={activeShares().length > 0}
-                  fallback={<p class="popup-item-meta">No active links.</p>}
+                  fallback={<p class="popup-item-meta">{format(t`No active links.`)}</p>}
                 >
                   <ul class="space-y-1" data-testid="share-links-list">
                     <For each={activeShares()}>
@@ -828,7 +958,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                         >
                           <div class="min-w-0">
                             <div class="truncate text-xs text-secondary">
-                              {MODE_LABEL[grant.mode]} · {SCOPE_LABEL[grant.scope]}
+                              {modeLabel(grant.mode)} · {scopeLabel(grant.scope)}
                             </div>
                             <div class="popup-item-meta truncate text-[11px]">
                               {formatExpiry(grant)}
@@ -841,7 +971,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                             class="btn btn-danger btn-sm flex-shrink-0"
                             data-testid={`share-revoke-${grant.id}`}
                           >
-                            Revoke
+                            {format(t`Revoke`)}
                           </button>
                         </li>
                       )}
@@ -850,10 +980,10 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                 </Show>
 
                 {/* Participants */}
-                <div class="popup-section-label mb-1 mt-3 px-0 pt-0">Participants</div>
+                <div class="popup-section-label mb-1 mt-3 px-0 pt-0">{format(t`Participants`)}</div>
                 <Show
                   when={participants().length > 0}
-                  fallback={<p class="popup-item-meta">No participants yet.</p>}
+                  fallback={<p class="popup-item-meta">{format(t`No participants yet.`)}</p>}
                 >
                   <ul class="space-y-1" data-testid="share-participants-list">
                     <For each={participants()}>
@@ -863,10 +993,14 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                           data-testid={`share-participant-${p.participant_id}`}
                         >
                           <div class="min-w-0">
-                            <div class="truncate text-xs text-secondary">{p.display_name}</div>
+                            <div class="truncate text-xs text-secondary" dir="auto">
+                              {p.display_name}
+                            </div>
                             <div class="popup-item-meta truncate text-[11px]">
-                              {p.kind} · {p.state}
-                              {p.trust === 'untrusted' ? ' · view' : ''}
+                              {participantKindLabel(p.kind)} · {participantStateLabel(p.state)}
+                              {p.trust === 'untrusted'
+                                ? ` · ${format(t({ ctx: 'an untrusted participant can only view' })`view`)}`
+                                : ''}
                             </div>
                           </div>
                           <Show when={p.kind !== 'owner' && p.state !== 'left'}>
@@ -879,7 +1013,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                                   class="btn btn-secondary btn-sm"
                                   data-testid={`share-downgrade-${p.participant_id}`}
                                 >
-                                  Downgrade
+                                  {format(t({ ctx: 'verb' })`Downgrade`)}
                                 </button>
                               </Show>
                               <button
@@ -889,7 +1023,7 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
                                 class="btn btn-danger btn-sm"
                                 data-testid={`share-remove-${p.participant_id}`}
                               >
-                                Remove
+                                {format(t({ ctx: 'verb' })`Remove`)}
                               </button>
                             </div>
                           </Show>
@@ -906,10 +1040,10 @@ export function ShareControl(props: ShareControlProps): JSX.Element {
           <Show when={props.downloads}>
             <section
               class="mt-3 border-t border-bdr-subtle pt-2"
-              aria-label="Download"
+              aria-label={downloadLabel()}
               data-testid="share-downloads"
             >
-              <div class="popup-section-label mb-1 px-0 pt-0">Download</div>
+              <div class="popup-section-label mb-1 px-0 pt-0">{downloadLabel()}</div>
               <div class="flex flex-wrap items-center gap-1">{props.downloads}</div>
             </section>
           </Show>

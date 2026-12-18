@@ -16,6 +16,8 @@
 
 import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t } from '../../l10n';
+
 export interface CodeLinesProps {
   /** The lines to show (already sliced to what is visible). */
   lines: string[];
@@ -42,6 +44,14 @@ export interface CodeLinesProps {
   wrap?: boolean;
 }
 
+/** "stderr", the standard error stream's name: the gutter mark's tooltip, the stage panel's fact. */
+export const stderrLabel = () =>
+  format(
+    t({
+      comment: 'the standard error stream of a command; usually kept as the technical term',
+    })`stderr`,
+  );
+
 /** Digit count of a line number (≥ 1). */
 export function digitsOf(n: number): number {
   return String(Math.max(1, Math.floor(n))).length;
@@ -54,6 +64,8 @@ function WrappedLines(props: CodeLinesProps) {
   return (
     <div
       class={`af-code${props.class ? ` ${props.class}` : ''}`}
+      // Code, output and diffs read left to right in every locale.
+      dir="ltr"
       data-code-lines=""
       data-wrap=""
       data-tone={props.tone ?? 'open'}
@@ -64,7 +76,11 @@ function WrappedLines(props: CodeLinesProps) {
         <For each={props.lines}>
           {(line, i) => (
             <div class="af-code-row" data-stderr={err(i()) ? '' : undefined}>
-              <span class="af-code-mark" aria-hidden="true" title={err(i()) ? 'stderr' : undefined}>
+              <span
+                class="af-code-mark"
+                aria-hidden="true"
+                title={err(i()) ? stderrLabel() : undefined}
+              >
                 {err(i()) ? '!' : ''}
               </span>
               <span class="af-code-ln" data-ln={first() + i()} aria-hidden="true">
@@ -111,6 +127,8 @@ export function CodeLines(props: CodeLinesProps) {
   return (
     <div
       class={`af-code${props.class ? ` ${props.class}` : ''}`}
+      // Code, output and diffs read left to right in every locale.
+      dir="ltr"
       data-code-lines=""
       data-tone={props.tone ?? 'open'}
       data-has-stderr={anyStderr() ? '' : undefined}
@@ -124,7 +142,7 @@ export function CodeLines(props: CodeLinesProps) {
         <For each={props.lines}>
           {(_, i) => (
             <div class="af-code-g" data-stderr={err(i()) ? '' : undefined} data-type={kind(i())}>
-              <span class="af-code-mark" title={err(i()) ? 'stderr' : undefined}>
+              <span class="af-code-mark" title={err(i()) ? stderrLabel() : undefined}>
                 {err(i()) ? '!' : ''}
               </span>
               <span class="af-code-ln" data-ln={first() + i()}>
@@ -143,7 +161,9 @@ export function CodeLines(props: CodeLinesProps) {
         ref={scroller}
         class="af-code-scroll"
         tabindex={edges().left || edges().right ? 0 : -1}
-        aria-label={edges().left || edges().right ? 'Output (scrolls sideways)' : undefined}
+        aria-label={
+          edges().left || edges().right ? format(t`Output (scrolls sideways)`) : undefined
+        }
         onScroll={measure}
       >
         <div class="af-code-body">

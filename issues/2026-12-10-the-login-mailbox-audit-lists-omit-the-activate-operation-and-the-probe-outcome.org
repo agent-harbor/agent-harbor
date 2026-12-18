@@ -1,0 +1,53 @@
+#+TITLE: The login-mailbox § Audit lists omit the =activate= operation and the =probe= outcome the handlers write
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Email-Login-Link-Forwarding.md, crates/ah-rest-server/src/handlers/login_mailboxes.rs
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =activate_login_mailbox=
+  (=crates/ah-rest-server/src/handlers/login_mailboxes.rs:1447@3f2dea326c=)
+  writes operation =activate=; =take_pending_login= (:1021, the probe
+  branch at :1157) writes outcome =probe= for a Tier-2 delivery probe.
+  Both arrived with part T2A.
+
+  Severity: low. The audit's verdict: unspecified.
+
+* Expected
+
+  =specs/Email-Login-Link-Forwarding.md:2751-2754@3f2dea326c= (§ Audit)
+  enumerates operations (=register=, =rotate=, =unregister=, =open=,
+  =superseded=, =close=, =take=) and outcomes (=ok=, =empty=, =gone=,
+  =refused:<code>=, =unavailable=, =key_mismatch=, =forbidden=); operators
+  filter on these, so the lists should include the two values.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item ELF-3 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test, beside =crates/ah-rest-server/tests/login_mailboxes_api.rs=: run a
+  Tier-2 activation and a probe take, collect the distinct =audit_events=
+  operation and outcome values, and assert each is in the lists of
+  § Audit (read from the spec, so the test follows the document). It fails
+  today on =activate= and =probe= and passes once the lists name them.
+  Control: a plain register / take / close sequence writes only listed
+  values.

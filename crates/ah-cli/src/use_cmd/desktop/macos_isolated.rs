@@ -161,6 +161,7 @@ use ah_domain_types::desktop_artifacts::ArtifactManifest;
 use ah_domain_types::desktop_protocol::AccessibilityNode;
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::isolated_dispatch_files as files;
 use super::macos_substrate::{MacAppSummary, WindowInfo};
 
 /// Set in the dispatched LaunchAgent's environment. Its presence means "this
@@ -225,7 +226,9 @@ const DESIGNATED_REQUIREMENT_PREFIX: &str =
 /// whose `PATH` is launchd's, not a login shell's.
 const CODESIGN: &str = "/usr/bin/codesign";
 
-/// Scratch directory for dispatched jobs' plists and captured output.
+/// Shared (1777) directory isolated captures are written into. Each dispatch's
+/// own plist and stdout/stderr live in a private root-owned subdirectory of it
+/// (see [`super::isolated_dispatch_files`]).
 const DISPATCH_DIR: &str = "/var/tmp/agent-harbor/isolated";
 
 /// How long a dispatched job may take before the dispatch is declared failed.
@@ -935,36 +938,39 @@ impl IsolatedSession {
             "dev.agentharbor.desktop-isolated.{}",
             uuid::Uuid::new_v4().simple()
         );
-        let dir = PathBuf::from(DISPATCH_DIR);
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("create the dispatch directory {}", dir.display()))?;
-        // The session's account has to be able to write into it, and the
-        // dispatching leg may be root or the admin account.
-        let _ = std::process::Command::new("/bin/chmod").arg("1777").arg(&dir).status();
-
-        let plist_path = dir.join(format!("{label}.plist"));
-        let out_path = dir.join(format!("{label}.out"));
-        let err_path = dir.join(format!("{label}.err"));
+        // The shared directory stays 1777 (`--output` captures land there and
+        // the session's account writes them), so nothing the dispatch itself
+        // needs lives in it directly: each dispatch gets a private, root-owned
+        // directory inside it, and every file is created exclusively and
+        // without following links, with owner and mode set on the descriptor.
+        // See `isolated_dispatch_files` for what the by-path version allowed.
+        let shared = files::prepare_shared_dir(Path::new(DISPATCH_DIR))
+            .with_context(|| format!("prepare the dispatch directory {DISPATCH_DIR}"))?;
+        let dir = files::create_private_dir(&shared, &label).with_context(|| {
+            format!(
+                "create the private dispatch directory {}/{label}",
+                shared.display()
+            )
+        })?;
 
         // launchd creates StandardOutPath/StandardErrorPath as *root*; a job
         // running as another user then cannot open them and dies with
         // `EX_CONFIG` (78) and no message anywhere. Create them first and hand
         // them to the account. (Same trap the M0.d doctor job documents.)
-        std::fs::write(&out_path, b"")?;
-        std::fs::write(&err_path, b"")?;
-        for path in [&out_path, &err_path] {
-            let _ = std::process::Command::new("/usr/sbin/chown")
-                .arg(format!("{}:staff", self.account))
-                .arg(path)
-                .status();
-            let _ = std::process::Command::new("/bin/chmod").arg("666").arg(path).status();
-        }
+        let job_output = |name: &str| {
+            files::create_job_output(&dir, name, self.uid, None)
+                .with_context(|| format!("create {name} for {} in {}", self.account, dir.display()))
+        };
+        let out_path = job_output("job.out")?;
+        let err_path = job_output("job.err")?;
 
-        std::fs::write(
-            &plist_path,
-            self.job_plist(&label, args, &out_path, &err_path),
+        let plist_path = files::write_new_file(
+            &dir,
+            &format!("{label}.plist"),
+            self.job_plist(&label, args, &out_path, &err_path).as_bytes(),
+            files::PLIST_MODE,
         )
-        .with_context(|| format!("write the dispatch job {}", plist_path.display()))?;
+        .with_context(|| format!("write the dispatch job into {}", dir.display()))?;
 
         let domain = format!("gui/{}", self.uid);
         // A previous run of the same label cannot exist (the label carries a
@@ -993,6 +999,7 @@ impl IsolatedSession {
                 let _ = std::fs::remove_file(&plist_path);
                 let _ = std::fs::remove_file(&out_path);
                 let _ = std::fs::remove_file(&err_path);
+                let _ = std::fs::remove_dir(&dir);
                 Ok(stdout)
             }
             Ok(code) => bail!(

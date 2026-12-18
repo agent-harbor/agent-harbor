@@ -1,0 +1,55 @@
+#+TITLE: The =ah server install= section points Linux users at systemd units under =packaging/linux/= that do not exist
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =packaging/linux/=, =crates/ah-cli/src/server/install.rs= (=InstallArgs::run=)
+  :spec: =specs/CLI/server.md= § ah server install (macOS only), BEHAVIOR, lines 1343-1345 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =packaging/linux/= holds only =postinstall.sh= and =polkit/= (two polkit
+  policies). No =.service= unit has ever been committed there
+  (=git log -- 'packaging/linux/*.service'= is empty). The Linux units for the
+  server come from elsewhere: the per-user startup service that
+  =ah server autostart enable= writes, the Nix modules
+  (=nix/nixos-modules/ah-user-daemon.nix=, =nix/home-manager-module.nix=), and
+  image units such as =packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service=.
+
+  The same pointer appears in =InstallArgs::run=
+  (crates/ah-cli/src/server/install.rs:66-70@0abed1535a). That module is
+  compiled only on macOS (=#[cfg(target_os = "macos")]= in server/mod.rs), so
+  the error is unreachable and only the spec misleads anyone.
+
+* Expected
+
+  specs/CLI/server.md:1343-1345@0abed1535a: "Linux installations use the systemd
+  units shipped under =packaging/linux/=; =ah server install= is currently a
+  macOS-only helper." The section should name where Linux actually gets its units
+  (=ah server autostart=, the Nix modules, Packaging.md).
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. First seen at
+  0abed1535a; the cited paths are unchanged since.
+
+  Inferred from repository reading: =ls -R packaging/linux=;
+  =find . -name '*.service'= lists units only under =packaging/systemd/=,
+  =packaging/sc27-base-images/=, =packaging/cloud-launchers/=, =scripts/= (land
+  queue) and tests, and none of them is an =ah server start= unit.
+
+* Related
+
+  - specs/Packaging.md (installed services vs activated modes)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ls packaging/linux/= on agents.

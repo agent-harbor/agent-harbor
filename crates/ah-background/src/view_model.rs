@@ -1723,6 +1723,23 @@ impl LauncherViewModel {
             AudioEntryEvent::Transcript { text } => {
                 self.append_dictation(text);
             }
+            AudioEntryEvent::NotStarted { reason } => {
+                self.push_desktop_capture_event(
+                    "Voice request not started",
+                    trim_for_disclosure(reason, 72),
+                    "error",
+                );
+            }
+            AudioEntryEvent::EditRequested { text } => {
+                self.place_edit_request(text);
+            }
+            AudioEntryEvent::Starting { .. } => {
+                self.push_desktop_capture_event(
+                    "Voice request confirmed",
+                    "Starting the task it read back",
+                    "success",
+                );
+            }
             AudioEntryEvent::Sent { wav_path } => {
                 let label = wav_path
                     .file_name()
@@ -1743,6 +1760,30 @@ impl LauncherViewModel {
                 );
             }
         }
+    }
+
+    /// Put the text of an always-on request the person chose to edit into
+    /// the composer, only when the composer is empty, and return whether it
+    /// was placed. It never appends to a draft: ambient text joined to the
+    /// person's own words could be sent by an Enter meant for them. Showing
+    /// and focusing the launcher is left to the person.
+    pub fn place_edit_request(&mut self, text: &str) -> bool {
+        if !self.prompt.trim().is_empty() {
+            self.push_desktop_capture_event(
+                "Voice request not placed",
+                "The composer already holds a draft",
+                "error",
+            );
+            return false;
+        }
+        self.update_prompt_autocomplete(text);
+        self.active_autocomplete = None;
+        self.push_desktop_capture_event(
+            "Voice request in the composer",
+            "Open the launcher to edit and send it",
+            "success",
+        );
+        true
     }
 
     /// Append dictated text to the prompt, separated from what is already
@@ -3943,6 +3984,31 @@ kind = "fixture"
             "ggml-tiny.bin present",
         );
         assert!(!model.voice_backend_degraded());
+    }
+
+    /// "Edit" on an always-on read-back places the text only into an empty
+    /// composer and never appends it to a draft.
+    /// Falsifying mutation: handle `EditRequested` with `append_dictation`
+    /// (the draft would become "my draft run the tests").
+    #[test]
+    fn an_edit_request_never_appends_to_a_draft() {
+        let mut log = TestLog::new("an_edit_request_never_appends_to_a_draft");
+        let edit = AudioEntryEvent::EditRequested {
+            text: "run the tests".to_owned(),
+        };
+        let mut drafted = LauncherViewModel::fixture();
+        drafted.update_prompt_autocomplete("my draft");
+        drafted.apply_audio_entry_event(&edit);
+        let mut empty = LauncherViewModel::fixture();
+        empty.update_prompt_autocomplete("");
+        empty.apply_audio_entry_event(&edit);
+        log.record(format!(
+            "drafted={:?} empty={:?}",
+            drafted.prompt(),
+            empty.prompt()
+        ));
+        assert_eq!(drafted.prompt(), "my draft", "{}", log.hint());
+        assert_eq!(empty.prompt(), "run the tests", "{}", log.hint());
     }
 
     #[test]

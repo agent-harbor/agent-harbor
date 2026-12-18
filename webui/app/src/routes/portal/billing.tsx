@@ -22,6 +22,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { BillingPageView } from '~/pages/portal/BillingPageView';
@@ -36,7 +37,7 @@ export default function BillingRoute() {
   });
   return (
     <>
-      <Title>Billing &amp; Invoices - Agent Harbor</Title>
+      <Title>{format(t`Billing & Invoices - Agent Harbor`)}</Title>
       <BillingPageView vm={vm} />
     </>
   );

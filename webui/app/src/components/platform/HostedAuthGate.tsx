@@ -6,6 +6,8 @@
 import { A } from '@solidjs/router';
 import { createEffect, Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { usePlatform } from '~/contexts/PlatformContext';
 import { getLoginRoute, redirectToLogin } from '~/lib/auth-redirect';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
@@ -23,8 +25,8 @@ function AccessCheckLoading() {
       role="status"
     >
       <div class="flex items-center text-sm text-secondary">
-        <div class="mr-3 h-5 w-5 animate-spin rounded-full border-2 border-brand border-t-transparent" />
-        Checking access...
+        <div class="me-3 h-5 w-5 animate-spin rounded-full border-2 border-brand border-t-transparent" />
+        {format(t`Checking access...`)}
       </div>
     </div>
   );
@@ -33,14 +35,15 @@ function AccessCheckLoading() {
 function HostedAuthDenied(props: { authenticated: boolean; requireAdmin: boolean }) {
   const title = () =>
     props.authenticated && props.requireAdmin
-      ? 'Administrator access required'
-      : 'Authentication required';
+      ? format(t`Administrator access required`)
+      : format(t`Authentication required`);
   const description = () =>
     props.authenticated && props.requireAdmin
-      ? 'Your current account does not have permission to view the admin area.'
-      : 'Sign in with an authorized account to continue.';
+      ? format(t`Your current account does not have permission to view the admin area.`)
+      : format(t`Sign in with an authorized account to continue.`);
   const linkHref = () => (props.authenticated ? '/' : getLoginRoute());
-  const linkText = () => (props.authenticated ? 'Back to Agent Harbor' : 'Sign in');
+  const linkText = () =>
+    props.authenticated ? format(t`Back to Agent Harbor`) : format(t`Sign in`);
 
   return (
     <div class="flex min-h-screen items-center justify-center bg-surface-page p-6">

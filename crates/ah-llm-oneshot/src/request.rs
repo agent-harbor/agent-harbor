@@ -22,7 +22,8 @@ pub struct Principal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelChoice {
     /// `fast`, `balanced` or `strongest`, resolved through the caller's
-    /// `agent-config.model-tiers` ([`crate::TierModels`]).
+    /// `agent-config.model-tiers`, else ah-lib's world data for the
+    /// installed agent version ([`crate::tier_model`]).
     Tier(String),
     /// A model name the agent understands, passed as it is.
     Named(String),

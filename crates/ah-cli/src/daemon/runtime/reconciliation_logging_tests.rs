@@ -105,7 +105,7 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
     )
     .await
     .expect("mark the stale sessions stopped");
-    assert_eq!(stopped.len(), 2);
+    assert_eq!(stopped.interrupted.len(), 2);
 
     let text = log.text();
     let lines: Vec<&str> = text

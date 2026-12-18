@@ -209,7 +209,7 @@ ah claude \
 | :--- | :--- | :---: | :---: |
 | `ah claude [PROMPT]` | Anthropic Claude Code (`claude`) | Yes | No |
 | `ah codex [PROMPT]` | OpenAI Codex CLI (`codex`) | Yes | Yes (Cloud Codex) |
-| `ah agy [PROMPT]` | Google Gemini CLI (`gemini`) | No | Yes (Google Jules) |
+| `ah agy [PROMPT]` | Google Gemini CLI (`gemini`) | No | No |
 | `ah grok [PROMPT]` | xAI Grok Build (`grok`) | Yes | No |
 | `ah copilot [PROMPT]` | GitHub Copilot CLI (`copilot`) | No | Yes (Cloud Copilot) |
 | `ah amp [PROMPT]` | Sourcegraph Amp (`amp`) | No | No |

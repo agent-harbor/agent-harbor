@@ -318,6 +318,11 @@ pub fn publisher_allowlist() -> AdmissionAllowlist {
     // way: without this line every silence incident fails closed at
     // admission and the halt stays invisible.
     register_proxy_silence_producer(&mut allowlist);
+    // HD-AREQ6 (H7 D6): the recorder's overload-resume rule gives up on a
+    // session after `max_attempts` wakes, and that halt is a class-1 line
+    // (`specs/Halt-Discovery.md` → Stop). Its own registrar, following its
+    // own detector; without it the line fails closed at admission.
+    ah_notification_routing::register_overload_resume_producer(&mut allowlist);
     // AAH-AREQ5 (ICH1 D5): the recorder in this binary owns the session's
     // background manager, whose hand-over observer is the detector of a
     // command coming back from a person — class 3, `command.returned`.
@@ -548,6 +553,15 @@ impl ProgressChannel {
                 recipient_session = %recipient_session,
                 "no session database at the resolved path; publishing no notifications"
             );
+            return None;
+        }
+        // Under `AH_DAEMON_DB_DIRECT_OPEN=refuse` the run publishes nothing:
+        // the writes go through the daemon, but the retraction lookup, the
+        // feed and a write the daemon declined would still open the file
+        // directly (`crate::daemon::direct_db_open`).
+        if crate::daemon::direct_db_open::skip_direct_daemon_db_open(
+            "publishing this run's notifications (the queue and the workspace feed)",
+        ) {
             return None;
         }
         let url = format!("sqlite:{}", database.display());
@@ -1331,6 +1345,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, a run publishes no progress notifications instead of
+    /// opening the daemon's database for the queue pool and the feed (which
+    /// ends a recording of that daemon). The channel is optional for the run.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_a_running_daemons_database_opens_no_progress_channel() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let channel = ProgressChannel::open(
+            daemon.database(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            "recipient-session",
+        )
+        .await;
+        daemon.assert_untouched("ProgressChannel::open");
+        assert!(channel.is_none(), "the run publishes no notifications");
+    }
 
     #[test]
     #[serial_test::parallel(env)]

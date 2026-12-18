@@ -1,0 +1,48 @@
+#+TITLE: The Nix WebUI CSR build cannot resolve =@agent-harbor/webui-shared/l10n=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-12
+  :observed_in: agent-harbor =origin/agents= @ 112cf18c5d (with the daemon-startup branch, which changes no WebUI file) on nixos-ci-bare-001
+  :area: =nix/webui-csr.nix= (=ah-webui-csr=); =webui/shared/package.json= export ="./l10n"=
+  :kind: bug
+  :severity: high
+  :END:
+
+* Observed
+
+  =fleet-nix-build -- .#ah= fails in =ah-webui-csr=. The CSR bundle cannot
+  resolve the shared package's =l10n= export:
+
+  #+begin_example
+  text: 'Could not resolve "@agent-harbor/webui-shared/l10n"'
+  text: 'The module "./dist/client/l10n/index.js" was not found on the file system:'
+  error: Cannot build '/nix/store/70dz2h4gvj5yd8gbglnxn6czmwr0l6rg-ah-rust-workspace-src.drv'.
+         Reason: 1 dependency failed.
+  error: Cannot build '/nix/store/p26bgjlk7j32wcw8zkrgwk91f6z0gd7m-agent-harbor-cli-0.6.19.drv'.
+  #+end_example
+
+  =agent-harbor-cli= depends on the CSR bundle (through
+  =ah-rust-workspace-src=), so no Nix package build of =ah= succeeds.
+  That blocks the Nix package build the fleet requires before landing
+  any change that adds a file.
+
+* Expected
+
+  =webui/shared/package.json= exports ="./l10n"= as
+  =./dist/client/l10n/index.js= (and its types and server builds). The
+  Nix build of the shared package produces that entry point before the
+  CSR bundle imports it, as the development build does.
+
+* Notes
+
+  - The failure does not depend on the branch built. =ah-webui-csr='s
+    source (=webuiBuildSrc= in =nix/webui-csr.nix=) holds only the WebUI
+    workspace members and the root JavaScript files, and the
+    daemon-startup branch changes none of them. Its derivation is the
+    one =origin/agents= builds.
+  - It came in with the WebUI l10n work (L10N.T6, =83061739c8= "extract
+    the WebUI's literals into PO catalogs", merged through =l10n-web/cdef=).
+    Compare =2026-12-12-the-webui-l10n-tooling-landed-uncommitted-because-build-directories-are-ignored.org=,
+    a different gap in the same landing.

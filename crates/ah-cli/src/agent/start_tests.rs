@@ -4249,6 +4249,36 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
     );
 }
 
+/// HD-AREQ7: the recorder's cap on one turn's total overload hold reaches
+/// the capture proxy inside the Linux sandbox, beside its declaration that
+/// it reads the overload notices.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn sandbox_environment_keeps_the_recorders_overload_declarations() {
+    let parent = [
+        (
+            ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV,
+            "3600000",
+        ),
+        ("AH_NOTIFICATION_OVERLOAD_HOLD", "/run/notify/events.sock"),
+        ("AH_NOTIFICATION_LOGIN_REJECTED", "/run/notify/events.sock"),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()));
+    let environment: HashMap<String, String> =
+        build_sandbox_process_environment(parent, std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        environment
+            .get(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+            .map(String::as_str),
+        Some("3600000")
+    );
+    assert!(environment.contains_key("AH_NOTIFICATION_OVERLOAD_HOLD"));
+    assert!(environment.contains_key("AH_NOTIFICATION_LOGIN_REJECTED"));
+}
+
 /// Exercise launch resolution, not just the native-policy helper.
 #[tokio::test]
 #[serial_test::serial(env, custom_llm_api_env)]
@@ -7398,6 +7428,7 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
         (AgentSoftware::Grok, ".grok/auth.json"),
         (AgentSoftware::Gemini, ".credentials/gemini.json"),
         (AgentSoftware::Goose, ".credentials/goose.json"),
+        (AgentSoftware::Muse, ".config/muse/auth.json"),
     ] {
         assert_eq!(
             AgentStartArgs::agent_home_credential_relative_path(agent),
@@ -7409,6 +7440,83 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
             "{agent:?} must not gain a mirror"
         );
     }
+}
+
+/// SAC-M15 (CRED-AREQ14): Muse's projection target is the adapter's own
+/// credential path, the file wraps the stored Meta entry and unwraps to it,
+/// a logged-out or foreign file is never re-imported, and a launch never
+/// reads the operator's own Muse login.
+#[test]
+#[serial_test::parallel(env)]
+fn muse_projection_wraps_the_stored_entry_in_muses_document() {
+    let _log = create_test_log("muse-projection-document");
+    assert_eq!(
+        vec![AgentStartArgs::agent_home_credential_relative_path(
+            AgentSoftware::Muse
+        )],
+        ah_agents::muse::credential_paths()
+    );
+    let entry = serde_json::json!({"api_key": "k"});
+    let file = AgentStartArgs::agent_home_file_from_stored(AgentSoftware::Muse, &entry)
+        .expect("Muse's file is a document of its own");
+    assert_eq!(
+        file,
+        serde_json::json!({"schema_version": 1, "providers": {"meta": {"api_key": "k"}}})
+    );
+    assert_eq!(
+        AgentStartArgs::stored_from_agent_home_file(
+            AgentSoftware::Muse,
+            file,
+            Path::new("auth.json")
+        ),
+        Some(entry.clone())
+    );
+    for unusable in [
+        serde_json::json!({"schema_version": 1, "providers": {}}),
+        serde_json::json!({"schema_version": 2, "providers": {"meta": {"api_key": "k"}}}),
+        serde_json::json!({"api_key": "k"}),
+    ] {
+        assert_eq!(
+            AgentStartArgs::stored_from_agent_home_file(
+                AgentSoftware::Muse,
+                unusable.clone(),
+                Path::new("auth.json")
+            ),
+            None,
+            "{unusable}"
+        );
+    }
+    // Other agents' files are their stored payloads.
+    assert!(AgentStartArgs::agent_home_file_from_stored(AgentSoftware::Grok, &entry).is_none());
+    assert_eq!(
+        AgentStartArgs::stored_from_agent_home_file(
+            AgentSoftware::Grok,
+            entry.clone(),
+            Path::new("auth.json")
+        ),
+        Some(entry)
+    );
+    assert!(
+        AgentStartArgs::external_host_credential_candidate_paths(AgentSoftware::Muse).is_empty()
+    );
+    // An API-key account never takes a login from its home, nor the reverse.
+    let login = serde_json::json!({"mechanism": "oauth", "obtained_via": "x", "access_token": "a"});
+    let key = serde_json::json!({"api_key": "k"});
+    assert!(!AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &key,
+        &login
+    ));
+    assert!(!AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &login,
+        &key
+    ));
+    assert!(AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &login,
+        &login
+    ));
 }
 
 /// A remote agy launch receives the projected login under both of agy's
@@ -8536,6 +8644,8 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
@@ -8695,6 +8805,8 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
@@ -12549,6 +12661,8 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
@@ -16131,6 +16245,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         agent_version: Some("2.1.272".into()),
         boundary: Some(InjectionBoundary::NextTurn),
         reason: None,
+        idle_backstop: None,
     };
     let recorder = tokio::spawn(async move {
         let mut seen = Vec::new();
@@ -20309,4 +20424,44 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
         None
     );
     assert_eq!(first_turn_without_launch_prompt("BASE\n\n", ""), None);
+}
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the launch does not probe the daemon's database for writes (a
+/// `BEGIN IMMEDIATE` on it): the agent's own monitor is taken as unable to
+/// record, so the Active Proxy note is withheld, as when the probe fails.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_write_probe_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let can_record = own_monitor_can_record(false, daemon.database()).await;
+    daemon.assert_untouched("own_monitor_can_record");
+    assert!(
+        !can_record,
+        "the agent's monitor may not write the daemon's database"
+    );
+}
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the check before the monitor bootstrap does not open the daemon's
+/// database (the key probe, then a read-write pool): it cannot tell, and
+/// leaves the bootstrap armed, as for a database this process cannot read.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_bootstrap_check_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let binding = notification_hook_binding(
+        Some("ses_unregistered"),
+        Ok(daemon.database().to_path_buf()),
+        "org_a",
+    )
+    .expect("bindable");
+    let declined = bootstrapped_monitor_cannot_resolve(&binding).await;
+    daemon.assert_untouched("bootstrapped_monitor_cannot_resolve");
+    assert!(
+        declined.is_none(),
+        "the check cannot tell, so the bootstrap stays armed: {declined:?}"
+    );
 }

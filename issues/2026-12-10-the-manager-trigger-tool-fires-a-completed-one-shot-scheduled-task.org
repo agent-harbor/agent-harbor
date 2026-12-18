@@ -1,0 +1,56 @@
+#+TITLE: The manager trigger tool fires a Completed one-shot scheduled task that REST refuses to trigger
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs (ScheduledTaskTools::trigger)
+  :spec: =specs/Scheduled-Tasks.md= "One-shot trigger: =at=" (AQ5)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =ScheduledTaskTools::pause= and =::resume= call =refuse_completed(&task)?=
+  (=crates/ah-scheduled-tasks-tools/src/lib.rs:444= and =:461@421bab188b=).
+  =ScheduledTaskTools::trigger= (line 486) loads the task and goes straight to
+  the concurrency policy. It never checks for =Completed=, so it inserts a
+  =Pending= run for a finished one-shot. The Runner's =dispatch_pending_runs=
+  then dispatches that run.
+
+  The REST handler refuses the same request: =trigger_scheduled_task= returns
+  =completed_refusal(&task, "triggered")=
+  (=crates/ah-rest-server/src/handlers/scheduled_tasks.rs:1180@421bab188b=),
+  which is =409 scheduled_task_completed=.
+
+  This is latent today. Nothing registers the tools with a manager agent; see
+  =issues/2026-12-10-no-manager-agent-can-call-the-manager-scheduled-task-tools-because-nothing-registers-them.org=.
+
+* Expected
+  =specs/Scheduled-Tasks.md:250-257@421bab188b= ("One-shot trigger: =at="): "A
+  =Completed= task ... cannot be paused, resumed, triggered or have its
+  schedule, target or status edited (=409 scheduled_task_completed=)" and
+  "the manager-agent tools apply the same checks."
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - =issues/2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org=
+    records other checks the tools skip, not this one.
+  - =issues/2026-11-08-a-manager-tool-trigger-under-replace-leaves-the-replaced-runs-task-running.org=
+    records another gap in the same tool.
+
+* Confirmation
+  Not yet confirmed. A test in =crates/ah-scheduled-tasks-tools=: create an
+  =at= task, let it fire so
+  it becomes =Completed=, then call
+  =ScheduledTaskTools::trigger(id, TriggerInput::default())=. Expected: an
+  error naming the completed task. Actual: =Ok= with a =Pending= run, and the
+  one-shot's target runs a second time. Control: =ScheduledTaskTools::pause=
+  on the same task is refused today, and the REST trigger answers
+  =409 scheduled_task_completed=.

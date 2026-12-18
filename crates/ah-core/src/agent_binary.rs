@@ -41,7 +41,6 @@ impl AgentBinary {
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
             | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules
             | AgentSoftware::Antigravity
             | AgentSoftware::Cursor => return None,
         };
@@ -94,7 +93,6 @@ impl AgentBinary {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
             AgentSoftware::Cursor => "cursor",
         }
     }

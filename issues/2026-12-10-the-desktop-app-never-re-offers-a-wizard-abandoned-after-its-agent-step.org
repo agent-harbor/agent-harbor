@@ -1,0 +1,99 @@
+#+TITLE: The Desktop App never re-offers an onboarding wizard abandoned after its agent step, because it treats any saved agent list as a finished run
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f0
+  :area: electron-app/src/main/onboarding-wizard/wizard-state.ts (=shouldShowWizard=)
+  :spec: specs/User-Onboarding.md § First-Use Detection Rule, § Automatic Desktop App & WebUI Trigger, § GUI Design Principles 4 (Resumable)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The GUI wizard saves the agent selection in the middle of the run: Agent
+  Setup's "Continue" calls =wizard:save-agents=, which posts
+  =POST /api/onboard/select-tools=
+  (=electron-app/src/main/onboarding-wizard/wizard-window.ts:335-359@3ea0520f0=).
+  That save writes =[general].agents= and, on a file with no completion record,
+  =[onboarding].completed = false=, so the run does not count as complete
+  (=crates/ah-core/src/onboard/config.rs:329-349@3ea0520f0=). The server's
+  =GET /api/onboard/status= then reports =onboarding_completed: false=, as the
+  spec requires.
+
+  The Desktop App decides whether to open the wizard with
+  =WizardStateManager.shouldShowWizard=
+  (=electron-app/src/main/onboarding-wizard/wizard-state.ts:410-442@3ea0520f0=),
+  both at launch (=shouldShowWizardOnLaunch=, =wizard-window.ts:118-126=) and
+  in =showWizard= (=wizard-window.ts:85-104=). After the two right checks
+  (local =completed=, then the server's =onboarding_completed=) it applies a
+  third one of its own:
+
+  #+begin_example
+  // If API shows a config exists with agents, onboarding was likely completed
+  // even if the completed flag isn't set
+  if (status.current_config && status.current_config.agents.length > 0) {
+    ...
+    return false;
+  }
+  #+end_example
+
+  =current_config.agents= is exactly what the mid-wizard save wrote. So a user
+  who closes the wizard (or quits the app) on the Browser Migration or
+  Completion step, after Agent Setup, is never shown the wizard again by the
+  Desktop App. Their electron-store state keeps =currentStep= and
+  =completed: false=, and =config.toml= keeps =completed = false=; nothing
+  reads them. A terminal =ah= on the same machine still runs the TUI wizard,
+  because the CLI reads the record correctly.
+
+  The server's =onboarding_completed= already applies the one legacy rule the
+  spec allows (agents present and no =completed= key at all,
+  =config.rs:175-189=), so the extra client-side check only ever changes the
+  answer when the record says =false=.
+
+* Expected
+
+  =specs/User-Onboarding.md:97-103@3ea0520f0=: "=POST /api/onboard/select-tools=
+  saves selections mid-wizard without recording completion, so a wizard
+  abandoned after that save is offered again on the next launch. Such a save
+  writes =[onboarding].completed = false= when the file has no completion
+  record and was not already onboarded: otherwise the backwards-compatibility
+  rule above would read the agents it just wrote as a finished run."
+
+  =specs/User-Onboarding.md:136-138@3ea0520f0=: "When =onboarding_completed= is
+  =false=, the app automatically presents the GUI onboarding wizard".
+
+  =specs/User-Onboarding.md:2022-2024@3ea0520f0= (Resumable): "User can close
+  wizard and resume later; Progress preserved across app restarts".
+
+* Evidence
+
+  Found by reading code at 3ea0520f0; nothing was run.
+
+  - Code read: =shouldShowWizard=, =showWizard=, =shouldShowWizardOnLaunch=, the
+    =wizard:save-agents= handler, =persist_selections_at= with
+    =mark_completed = false=, =get_status=.
+  - The e2e =should persist wizard state across restarts=
+    (=electron-app/tests/e2e/onboarding-wizard.spec.ts:259-325=) closes the app
+    on the Agent Setup screen before pressing Continue, so the save never
+    happens and the case is not covered.
+  - Inferred from code, not measured.
+
+* Related
+
+  - issues/2026-12-10-help-run-setup-wizard-does-nothing-once-onboarding-is-complete.org (same function, the manual trigger)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Reproduction: start the Desktop App on a home with no =config.toml=, go
+  through Agent Setup and press Continue, then quit on the next step. Relaunch:
+  no wizard opens, while =config.toml= holds =[onboarding] completed = false=
+  and =GET /api/onboard/status= answers =onboarding_completed: false=.
+
+  Test idea: extend that e2e to press Continue on Agent Setup before the
+  restart, and assert the wizard reopens on the step after it.

@@ -65,6 +65,13 @@ export interface CapabilityGrants {
    * declaration; nothing else implies it.
    */
   repositoriesRead: boolean;
+  /**
+   * `capabilities.storage` contains `"dir"`: a private directory per
+   * `(tenant, plugin)` under the host's state root (PF-AREQ7,
+   * specs/Plugin-Framework.md § Plugin storage). Granted only by that explicit
+   * declaration; nothing else implies it.
+   */
+  storageDir: boolean;
 }
 
 /** Parse grants from a manifest `capabilities` object. Missing keys → not granted. */
@@ -79,6 +86,7 @@ export function grantsFromManifest(capabilities: unknown): CapabilityGrants {
     poll: false,
     sessionsRead: false,
     repositoriesRead: false,
+    storageDir: false,
   };
   if (!capabilities || typeof capabilities !== 'object') return g;
   const caps = capabilities as Record<string, unknown>;
@@ -98,6 +106,9 @@ export function grantsFromManifest(capabilities: unknown): CapabilityGrants {
   // repositories: ["read"] — its own capability, never implied.
   const repositories = caps['repositories'];
   g.repositoriesRead = Array.isArray(repositories) && repositories.includes('read');
+  // storage: ["dir"] — a private directory (PF-AREQ7), never implied.
+  const storage = caps['storage'];
+  g.storageDir = Array.isArray(storage) && storage.includes('dir');
   g.timeseries = caps['timeseries'] === true;
   g.webhook = caps['webhook'] === true;
   g.poll = caps['poll'] === true;
@@ -123,7 +134,8 @@ export type Capability =
   | { kind: 'webhook' }
   | { kind: 'poll' }
   | { kind: 'sessions.read' }
-  | { kind: 'repositories.read' };
+  | { kind: 'repositories.read' }
+  | { kind: 'storage.dir' };
 
 /**
  * A resolved call context binding a request to a **tier** and a plugin (X9b).
@@ -192,6 +204,8 @@ function capabilityLabel(capability: Capability): string {
       return 'sessions.read';
     case 'repositories.read':
       return 'repositories.read';
+    case 'storage.dir':
+      return 'storage.dir';
   }
 }
 
@@ -352,6 +366,9 @@ export class CapabilityBroker {
         break;
       case 'repositories.read':
         if (!grants.repositoriesRead) return notGranted(ctx, 'repositories.read');
+        break;
+      case 'storage.dir':
+        if (!grants.storageDir) return notGranted(ctx, 'storage.dir');
         break;
     }
     return { ok: true, grants };

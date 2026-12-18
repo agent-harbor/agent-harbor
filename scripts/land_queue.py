@@ -81,6 +81,48 @@ except ImportError:  # pragma: no cover - exercised on Windows only
 #: whole-workspace gate still runs for on a session's host (§1).
 TARGET = "agents"
 REPO = "agent-harbor"
+#: Branches no registration may name (#506): the push hooks exempt a
+#: registered branch from the whole-workspace lint (rule 0), so registering
+#: one of these would lift the lint from direct pushes to it. The hooks'
+#: ``gated`` (scripts/hooks/push_scope.py, clippy-push-gate.py) refuses the
+#: same names whatever the store says.
+PROTECTED_BRANCHES = frozenset({TARGET, "dev", "main", "master", "stable", "live"})
+PROTECTED_PREFIXES = ("release/",)
+#: The characters a registered branch name may use (#505): it is typed into
+#: sessions' panes in every notice, and names files in the record store.
+_BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+
+
+#: What a handle (a session, manager, registrant or reviewer) may be (#492):
+#: it is typed into panes and compared as a principal.
+_HANDLE = re.compile(r"[A-Za-z0-9._@:-]{1,128}")
+#: How far in the future a review's time may lie, for clocks that disagree.
+CLOCK_SKEW_SECONDS = 10 * 60
+
+
+def _principal(handle: str) -> str:
+    """A handle as compared for review separation: without surrounding space, case-folded."""
+
+    return handle.strip().casefold()
+
+
+def handle_problem(**handles: str) -> str | None:
+    """Why one of ``handles`` (name=value; empty is allowed) is not a handle, or None."""
+
+    for name, value in handles.items():
+        if value and not _HANDLE.fullmatch(value):
+            return f"--{name.replace('_', '-')} {value[:40]!r} is not a handle (letters, digits, '._@:-', at most 128)"
+    return None
+
+
+def branch_name_problem(branch: str) -> str | None:
+    """Why ``branch`` may not be registered (#505, #506), or None."""
+
+    if branch.lower() in PROTECTED_BRANCHES or branch.lower().startswith(PROTECTED_PREFIXES):
+        return f"{branch} is a protected branch; it is never registered with the landing queue"
+    if not _BRANCH_NAME.fullmatch(branch) or ".." in branch or "//" in branch or branch.endswith((".", "/", ".lock")):
+        return f"{branch!r} is not a branch name the queue registers: letters, digits, '.', '_', '-', '/'"
+    return None
 
 # -- reasons a snapshot bounces (§5) -------------------------------------------
 CONFLICT = "conflict"
@@ -90,6 +132,11 @@ UNPUBLISHED_PIN = "unpublished-pin"
 #: The snapshot adds a database migration whose version is not after the
 #: highest one the target already has (issue 2026-11-30, back-dated migration).
 MIGRATION_ORDER = "migration-order"
+#: The snapshot adds a submodule whose URL is not one the queue fetches from (#508).
+SUBMODULE_URL = "submodule-url"
+#: The queue's merge of the snapshot is not the merge of its parents (#492):
+#: something changed it between the merge and the push.
+UNVERIFIED_MERGE = "unverified-merge"
 R1 = "R1"
 R2 = "R2"
 R3 = "R3"
@@ -173,6 +220,26 @@ def gate_lease_prefix(runquota: str = "runquota", memory: str = GATE_LEASE_MEMOR
 
 class LandQueueError(Exception):
     """A step that cannot go on (a git command failed, a record is malformed)."""
+
+
+class MergeTreeFailed(LandQueueError):
+    """``git merge-tree`` gave no verdict on a merge (#492): the queue's error, not the candidate's."""
+
+
+#: The oldest git whose ``merge-tree --write-tree`` takes ``--attr-source`` (#492).
+GIT_MIN_VERSION = (2, 40)
+
+
+def git_version_problem(version: str) -> str | None:
+    """Why ``git version`` output ``version`` is too old for the queue's merge verification, or None."""
+
+    match = re.search(r"git version (\d+)\.(\d+)", version)
+    if match is None:
+        return f"cannot read the git version from {version.strip()!r}"
+    if (int(match.group(1)), int(match.group(2))) < GIT_MIN_VERSION:
+        return (f"{version.strip()} is older than {GIT_MIN_VERSION[0]}.{GIT_MIN_VERSION[1]}: its merge-tree "
+                "cannot take --attr-source, which the queue's merge verification needs")
+    return None
 
 
 # ==============================================================================
@@ -282,6 +349,13 @@ def dump_toml(table: dict[str, object]) -> str:
     return "".join(f"{key} = {_toml_value(value)}\n" for key, value in table.items() if value is not None)
 
 
+#: A record's ``state``. Only "active" is ever landed. "pending" holds a
+#: binding a reviewer made before the branch was registered (``review`` of an
+#: unregistered branch), for ``register`` to keep when the remote tip is that
+#: sha; "closed" and "expired" are ended registrations.
+REGISTRATION_STATES = ("active", "pending", "closed", "expired")
+
+
 @dataclass
 class Registration:
     """One registered branch (§1). ``last_landed*`` are written by the queue only."""
@@ -299,9 +373,165 @@ class Registration:
     last_landed_snapshot: str | None = None
     last_landed_merge: str | None = None
     last_landed_at: str | None = None
+    #: The one commit the queue may land for this registration (#492): its
+    #: full sha, the reviewer's handle, when it was reviewed, until when the
+    #: review holds, and who recorded it (``$USER@host``). None: no review.
+    reviewed_sha: str | None = None
+    reviewed_by: str | None = None
+    reviewed_at: str | None = None
+    review_expires: str | None = None
+    review_recorded_by: str | None = None
+    #: A binding a re-registration dropped (a takeover, a re-activation, a
+    #: change of manager or registrant): its sha, its reviewer and when it was
+    #: dropped. While review is not required it still guards: only that sha
+    #: lands until a new ``review`` binds one, which clears it.
+    kept_binding_sha: str | None = None
+    kept_binding_by: str | None = None
+    kept_binding_at: str | None = None
+    #: The kept binding failed the separation check: its reviewer (or "no
+    #: one") was a principal of a registration it guarded, as ``register``
+    #: found. Such a guard still narrows what lands but never binds, whoever
+    #: registers the branch later; only a new ``review`` clears it (SEC-492).
+    kept_binding_failed_separation_by: str | None = None
+    #: A registration that replaced another session's (``--takeover``): whose
+    #: it was, who took it over, when.
+    taken_over_from: str | None = None
+    taken_over_by: str | None = None
+    taken_over_at: str | None = None
+    #: ``state = "expired"``: who expired it and when (``registrations --expire``).
+    expired_by: str | None = None
+    expired_at: str | None = None
+    #: The handle of whoever registered the branch (``register --as``; by
+    #: default its manager, else its session): the principal a review must
+    #: not come from (#492). ``registered_by`` is ``$USER@host``, which every
+    #: session on a host shares, so it identifies no one.
+    registered_as: str | None = None
+    #: A registration made with ``register --allow-unbound`` although the
+    #: branch's remote tip was not bound (the 2026-12-12 cdef landing): who
+    #: (``$USER@host``), when, and the remote tip then (None: the branch was
+    #: not on the remote). Cleared by a registration of a bound tip.
+    registered_unbound_by: str | None = None
+    registered_unbound_at: str | None = None
+    registered_unbound_tip: str | None = None
+
+    def registrant(self) -> str:
+        return self.registered_as or self.manager or self.session
+
+    def not_reviewers(self) -> set[str]:
+        """The principals that may not review this registration (#492): its session, its manager, its registrant."""
+
+        return {_principal(h) for h in (self.session, self.manager, self.registrant()) if h}
 
     def to_toml(self) -> str:
         return dump_toml({"schema": "agent-harbor.landing.branch.v1", **dataclasses.asdict(self)})
+
+    def review_problem(self, sha: str, now: float) -> str | None:
+        """Why ``sha`` may not land under this registration's review (#492), or None.
+
+        Only the reviewed sha lands, and only before the review expires: a
+        fast-forward past it, however small, is a commit no reviewer saw.
+        """
+
+        if not self.reviewed_sha:
+            return "no reviewed sha is bound to its registration"
+        if sha != self.reviewed_sha:
+            return f"its tip {sha[:12]} is not the reviewed {self.reviewed_sha[:12]} (reviewed by {self.reviewed_by or '?'})"
+        expires, reviewed = _parse_iso(self.review_expires), _parse_iso(self.reviewed_at)
+        if expires is None or now >= expires:
+            return f"the review of {sha[:12]} by {self.reviewed_by or '?'} expired ({self.review_expires or 'no expiry recorded'})"
+        # What ``review`` refuses to write, checked on what the store holds (#492):
+        # any writer of the store could have written the record by hand.
+        if reviewed is None or expires - reviewed > REVIEW_TTL_MAX_SECONDS:
+            return f"its review holds from {self.reviewed_at or '?'} to {self.review_expires}, longer than {REVIEW_TTL_MAX_SECONDS // 3600} h"
+        if reviewed > now + CLOCK_SKEW_SECONDS:
+            # A review dated in the future would never expire on the clock above.
+            return f"its review is dated {self.reviewed_at}, in the future"
+        if not self.reviewed_by or _principal(self.reviewed_by) in self.not_reviewers():
+            return f"it is reviewed by {self.reviewed_by or 'no one'}, who is its session, its manager or its registrant"
+        return None
+
+    def landing_problem(self, sha: str, now: float, require_review: bool,
+                        enforce_unbound_since: float | None = None) -> str | None:
+        """Why the queue may not land ``sha`` for this registration now, or None.
+
+        With review required, ``review_problem``. In the transition
+        (``--no-require-review``) a binding is still a guard: only the bound
+        sha lands, even after its review expired (the expiry matters only when
+        review is required). A registration with no binding lands any tip,
+        except one registered at or after ``enforce_unbound_since`` (epoch
+        seconds; ``-inf``: all; None: none, ``run --enforce-unbound-since``):
+        that lands only the tip it was registered unbound at (``register
+        --allow-unbound``), and nothing if it was not so registered.
+        """
+
+        if require_review:
+            return self.review_problem(sha, now)
+        if self.reviewed_sha and sha != self.reviewed_sha:
+            return (f"its tip {sha[:12]} is not the bound {self.reviewed_sha[:12]} (reviewed by "
+                    f"{self.reviewed_by or '?'}); a binding guards even while review is not required")
+        if not self.reviewed_sha and self.kept_binding_sha and sha != self.kept_binding_sha:
+            return (f"its tip {sha[:12]} is not {self.kept_binding_sha[:12]}, the binding by "
+                    f"{self.kept_binding_by or '?'} kept across a re-registration; only it lands until a new review")
+        # A binding by the registration's own session, manager or registrant
+        # binds nothing (an old copy's ``register`` turns a self-review of a
+        # new branch into a kept guard); it still narrows, by the checks above.
+        bound = self.reviewed_sha or self.kept_binding_sha
+        bound_by = self.reviewed_by if self.reviewed_sha else self.kept_binding_by
+        self_bound = bool(bound) and (not bound_by or _principal(bound_by) in self.not_reviewers()
+                                      or (not self.reviewed_sha and bool(self.kept_binding_failed_separation_by)))
+        if (not bound or self_bound) and self.unbound_enforced(enforce_unbound_since):
+            # Enforced here too, not only by ``register``: an older copy of
+            # this script registers an unbound tip without refusing or
+            # recording it (the unbound landing of 2026-12-12).
+            if not self.registered_unbound_by:
+                return ("no review binds it, and it was not registered with --allow-unbound; nothing unbound lands "
+                        "until a reviewer binds a sha")
+            if sha != self.registered_unbound_tip:
+                return (f"its tip {sha[:12]} is not {(self.registered_unbound_tip or 'none')[:12]}, the tip it was "
+                        f"registered unbound at (by {self.registered_unbound_by}); only that one lands unbound")
+        return None
+
+    def unbound_enforced(self, since: float | None) -> bool:
+        """Whether the queue holds this registration to its recorded unbound tip (``run --enforce-unbound-since``).
+
+        A ``registered_at`` that does not parse counts as after any cutoff.
+        """
+
+        if since is None:
+            return False
+        registered = _parse_iso(self.registered_at)
+        return registered is None or registered >= since
+
+    def kept_binding_note(self) -> str:
+        """What ``register`` and ``status`` say of a kept binding."""
+
+        return f"kept binding {self.kept_binding_sha} by {self.kept_binding_by or '?'}: only it lands until a new review"
+
+    def problem(self) -> str | None:
+        """What makes this record unusable (#492, #502): a field of the wrong type or form, or None."""
+
+        for f in dataclasses.fields(self):
+            value = getattr(self, f.name)
+            required = f.name in ("repo", "branch", "session")
+            if (value is None and not required) or isinstance(value, str):
+                continue
+            return f"{f.name} = {value!r} is not a string"
+        if self.state not in REGISTRATION_STATES:
+            return f"state = {self.state!r} is not one of {', '.join(REGISTRATION_STATES)}"
+        for name in ("reviewed_sha", "kept_binding_sha", "registered_unbound_tip"):
+            value = getattr(self, name)
+            if value is not None and not _FULL_SHA.fullmatch(value):
+                return f"{name} = {value!r} is not a full commit id"
+        for name in ("reviewed_at", "review_expires", "registered_at", "last_landed_at", "expired_at", "taken_over_at",
+                     "kept_binding_at", "registered_unbound_at"):
+            value = getattr(self, name)
+            if value and _parse_iso(value) is None:
+                return f"{name} = {value!r} is not a UTC time"
+        for name in ("session", "manager", "registered_as", "reviewed_by", "kept_binding_by"):
+            value = getattr(self, name)
+            if value and not _HANDLE.fullmatch(value):
+                return f"{name} = {value[:40]!r} is not a handle (letters, digits, '._@:-', at most 128)"
+        return branch_name_problem(self.branch)
 
     @classmethod
     def from_toml(cls, text: str) -> "Registration":
@@ -309,9 +539,13 @@ class Registration:
         data.pop("schema", None)
         known = {f.name for f in dataclasses.fields(cls)}
         try:
-            return cls(**{k: v for k, v in data.items() if k in known})
+            reg = cls(**{k: v for k, v in data.items() if k in known})
         except TypeError as error:
             raise LandQueueError(f"malformed registration: {error}") from error
+        problem = reg.problem()
+        if problem:
+            raise LandQueueError(f"malformed registration: {problem}")
+        return reg
 
 
 #: The hold refs (§3.9): ``<prefix><instance>/<started>-<expires>``, Unix seconds.
@@ -327,6 +561,15 @@ class GateTime:
     last: float  # the gate run of the push that landed
     total: float  # every gate run of the batch, lost races included
     lost: int  # pushes lost to a moved agents before it landed
+
+
+_UNTYPEABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _typed(line: str) -> str:
+    """``line`` as it may be typed into a session's pane (#505): no control, escape or bidi characters."""
+
+    return _UNTYPEABLE.sub("?", line)
 
 
 def landing_message(m: Merged, tip: str, gate: GateTime | None) -> str:
@@ -393,6 +636,8 @@ class Bounce:
             RED: "Fix the failure on your branch and push again.",
             GATE_TIMEOUT: "The gate did not finish twice; check the log, then push again.",
             UNPUBLISHED_PIN: "Push the submodule commit your branch pins, then push your branch again.",
+            SUBMODULE_URL: "The queue fetches a new submodule only from a URL its operator allows; ask for it, then push again.",
+            UNVERIFIED_MERGE: "The queue's merge of it changed before its push; the operator is looking. Push again later.",
             # The detail is one line that names the version to move past; the
             # one-line notice must carry it, so it is the advice itself.
             MIGRATION_ORDER: f"{self.detail.strip()} Then push again.",
@@ -506,6 +751,15 @@ class Store:
             return []
         displaced = []
         for name in filter(None, added.split("\0")):
+            # A record is never reached through a symlinked directory (#502):
+            # a store commit can leave a link to anywhere in the checkout, and
+            # a later one add a file under it, which this loop would otherwise
+            # delete or move wherever the link points. git's rebase replaces
+            # the link itself.
+            if any((self.path / parent).is_symlink() for parent in Path(name).parents if parent != Path(".")):
+                print(f"land-queue: {name} is under a symlinked directory of the record store; not touched",
+                      file=sys.stderr)
+                continue
             draft = self.path / name
             if not draft.is_file() or draft.is_symlink():
                 continue  # absent, or not a file git would write over; the rebase says so
@@ -532,33 +786,96 @@ class Store:
         with self.locked():
             self._sync(self.branch())
 
-    def registrations(self) -> list[Registration]:
+    def registrations(self, problems: list[str] | None = None) -> list[Registration]:
+        """Every registration record, walked without following a symlink (#502).
+
+        A record that does not parse, a symlink, or a directory reached
+        through one is left out; with ``problems`` it is named there instead
+        of raising, so one bad record cannot stop every round.
+        """
+
         base = self.root / "branches"
-        if not base.is_dir():
+        if not base.is_dir() or self.through_symlink(base):
             return []
         found = []
-        for path in sorted(base.rglob("*.toml")):
-            found.append(Registration.from_toml(path.read_text(encoding="utf-8")))
+        paths = []
+        for directory, dirs, files in os.walk(base, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not (Path(directory) / d).is_symlink())
+            paths.extend(Path(directory) / f for f in files if f.endswith(".toml"))
+        for path in sorted(paths):
+            try:
+                if path.is_symlink():
+                    raise LandQueueError("a symlink, not a record")
+                found.append(Registration.from_toml(path.read_text(encoding="utf-8")))
+            except (LandQueueError, OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+                if problems is None:
+                    raise LandQueueError(f"{path}: {error}") from error
+                problems.append(f"{path.relative_to(self.path)}: {error}")
         return found
 
+    def through_symlink(self, path: Path) -> bool:
+        """Whether ``path``, or a directory between the checkout and it, is a symlink (#502)."""
+
+        rel = path.relative_to(self.path)
+        return any((self.path / part).is_symlink() for part in (rel, *rel.parents) if part != Path("."))
+
+    def checked(self, path: Path) -> Path:
+        """``path``, for a write: refused when it would go through a symlink a store commit left (#502)."""
+
+        if self.through_symlink(path):
+            raise LandQueueError(f"{path} is reached through a symlink in the record store; not written")
+        return path
+
     def registration(self, branch: str) -> Registration | None:
+        """``branch``'s record; None when there is none, or it is reached through a symlink (#502)."""
+
         path = self.root / "branches" / _branch_file(branch)
+        if self.through_symlink(path):
+            print(f"land-queue: {path} is reached through a symlink in the record store; not read", file=sys.stderr)
+            return None
         if not path.is_file():
             return None
-        return Registration.from_toml(path.read_text(encoding="utf-8"))
+        try:
+            return Registration.from_toml(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise LandQueueError(f"{path}: {error}") from error
 
     def bounce_path(self, branch: str, snapshot: str) -> Path:
         return self.root / "bounces" / branch / f"{snapshot}.toml"
 
     def mode(self) -> str:
-        """``queue`` or ``direct`` (§4); a missing or unreadable setting is ``direct`` (fail open)."""
+        """``queue`` or ``direct`` (§4).
+
+        A missing, unreadable or unknown setting is ``direct`` (fail open)
+        only in a store that was never in queue mode. In one whose history
+        ever set ``mode = "queue"`` it is ``queue`` (#507): deleting or
+        breaking ``config.toml`` does not lift the refusal of direct pushes;
+        ``mode = "direct"``, written, does.
+        """
 
         path = self.root / "config.toml"
         try:
-            mode = tomllib.loads(path.read_text(encoding="utf-8")).get("mode", "direct")
-        except (OSError, tomllib.TOMLDecodeError):
-            return "direct"
-        return mode if mode in ("queue", "direct") else "direct"
+            mode = tomllib.loads(path.read_text(encoding="utf-8")).get("mode")
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            mode = None
+        if mode in ("queue", "direct"):
+            return mode
+        if self._was_ever_queue(path):
+            print(f"land-queue: {path} is missing or names no mode, and this store was in queue mode: queue",
+                  file=sys.stderr)
+            return "queue"
+        return "direct"
+
+    def _was_ever_queue(self, path: Path) -> bool:
+        """Whether the store's history ever set queue mode; a shallow history, which may not show it, counts as yes."""
+
+        shallow = git(self.path, "rev-parse", "--is-shallow-repository", check=False, timeout=30).stdout.strip()
+        if shallow != "false":
+            return True
+        rel = path.relative_to(self.path).as_posix()
+        found = git(self.path, "log", "-1", "--format=%H", "-G", r"""^[[:space:]]*mode[[:space:]]*=[[:space:]]*["']queue["']""",
+                    "--", rel, check=False, timeout=30)
+        return found.returncode == 0 and bool(found.stdout.strip())
 
     def public_history(self) -> bool:
         """Whether the target's history is public: ``public_history = true`` in ``config.toml``.
@@ -633,7 +950,7 @@ class Store:
 
     def put_registration(self, reg: Registration, message: str) -> None:
         def apply() -> list[Path]:
-            path = self.root / "branches" / _branch_file(reg.branch)
+            path = self.checked(self.root / "branches" / _branch_file(reg.branch))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(reg.to_toml(), encoding="utf-8")
             return [path]
@@ -646,25 +963,402 @@ class Store:
 # ==============================================================================
 
 
-def register(store: Store, branch: str, session: str, by: str, now: float | None = None,
-             manager: str = "") -> Registration:
-    """Registers ``branch`` (or re-activates it), keeping the queue's ``last_landed`` fields."""
+#: How long a review binds a registration to its sha by default, and at most (#492).
+REVIEW_TTL_SECONDS = 24 * 3600
+REVIEW_TTL_MAX_SECONDS = 72 * 3600
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
 
-    existing = store.registration(branch)
-    reg = existing or Registration(repo=store.repo, branch=branch, session=session)
-    reg.session, reg.state, reg.manager = session, "active", manager
-    reg.registered_at = _iso(now if now is not None else _now())
-    reg.registered_by = by
-    store.put_registration(reg, f"landing: register {store.repo} {branch}")
+
+def update_registration(store: Store, branch: str, change: Callable[[Registration | None], Registration | None],
+                        message: str) -> Registration | None:
+    """Applies ``change`` to ``branch``'s record inside the store's compare-and-swap.
+
+    ``change`` gets the record as the remote has it now, re-read on every
+    retry, so a field another writer (the queue's ``last_landed_*``) wrote
+    meanwhile is never reverted. It returns the record to write, or None to
+    write nothing; a ``LandQueueError`` it raises refuses the write.
+    """
+
+    result: dict[str, Registration | None] = {"reg": None}
+
+    def apply() -> list[Path]:
+        reg = change(store.registration(branch))
+        result["reg"] = reg
+        if reg is None:
+            return []
+        path = store.checked(store.root / "branches" / _branch_file(branch))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(reg.to_toml(), encoding="utf-8")
+        return [path]
+
+    store.write(apply, message)
+    return result["reg"]
+
+
+def _clear_review(reg: Registration, stamp: float) -> None:
+    """Drops ``reg``'s review; its binding is kept as a guard for the transition (``kept_binding_*``)."""
+
+    if reg.reviewed_sha:
+        reg.kept_binding_sha, reg.kept_binding_by, reg.kept_binding_at = reg.reviewed_sha, reg.reviewed_by, _iso(stamp)
+        reg.kept_binding_failed_separation_by = None
+    reg.reviewed_sha = reg.reviewed_by = reg.reviewed_at = reg.review_expires = reg.review_recorded_by = None
+
+
+def remote_tip(checkout: Path, remote: str, branch: str, timeout: float = 120) -> str | None:
+    """``branch``'s current tip on ``remote`` as ``checkout`` reaches it; None when the remote has no such branch."""
+
+    return remote_heads(checkout, remote, [branch], timeout).get(branch)
+
+
+def review_command(branch: str, sha: str) -> str:
+    """The command that binds ``sha`` to ``branch``, as refusals print it."""
+
+    return f"python3 scripts/land_queue.py review --branch {branch} --sha {sha} --reviewer <handle>"
+
+
+def unbound_tip_problem(branch: str, tip: str | None, existing: Registration | None, remote: str = "origin") -> str | None:
+    """Why ``register`` refuses ``branch`` whose remote tip is ``tip`` (None: not on the remote), or None.
+
+    The tip must be the sha the branch's record binds: its review, else the
+    binding a re-registration kept. Registering anything else let the queue
+    land it unreviewed while review was not required (the 2026-12-12 cdef
+    landing), and makes it wait for a review when it is.
+    """
+
+    binding = None
+    if existing is not None:
+        # A kept guard that once failed the separation check binds nothing.
+        kept = None if existing.kept_binding_failed_separation_by else existing.kept_binding_sha
+        binding = existing.reviewed_sha or kept
+    if tip is not None and tip == binding:
+        return None
+    advice = (f"Push work in progress to an unregistered `{branch}-wip` branch first; register {branch} once its "
+              f"pushed tip is reviewed. `--allow-unbound` registers it anyway, which is recorded.")
+    if tip is None:
+        return (f"{branch} is not on {remote}: there is no tip to bind, so nothing a reviewer saw would be what lands. "
+                f"Push it, have it reviewed ({review_command(branch, '<its tip>')}), then register. " + advice)
+    if binding is None:
+        return (f"{branch}'s tip on {remote}, {tip}, is bound by no review: registered, it would land unreviewed "
+                f"while review is not required. Bind it first: {review_command(branch, tip)} (the reviewer is not "
+                f"its session, manager or registrant). " + advice)
+    who = existing.reviewed_by if existing.reviewed_sha else existing.kept_binding_by
+    return (f"{branch}'s tip on {remote}, {tip}, is not the bound {binding} (by {who or '?'}): the commits after it "
+            f"are reviewed by no one. Bind the tip: {review_command(branch, tip)}. " + advice)
+
+
+def register(store: Store, branch: str, session: str, by: str, now: float | None = None,
+             manager: str = "", takeover: bool = False, registered_as: str = "",
+             tip: str | None = None, allow_unbound: bool = False, remote: str = "origin") -> Registration:
+    """Registers ``branch`` (or re-activates it), keeping the queue's ``last_landed`` fields.
+
+    ``tip`` is the branch's current tip on ``remote`` (``remote_tip``; None:
+    not there). Unless ``allow_unbound``, it must be the sha the record binds
+    (``unbound_tip_problem``), whatever the queue's review mode: bind first
+    (``review`` of an unregistered branch makes a "pending" record), then
+    register. ``allow_unbound`` registers anyway and records it
+    (``registered_unbound_*``).
+
+    An active registration of another session, or one whose manager would be
+    replaced, is refused unless ``takeover`` (#492), which is recorded. A
+    takeover, a re-activation of a closed or expired record, and any change
+    of manager drop the review: a review binds the registration as it was
+    reviewed (``review``). A pending record's binding is kept when ``tip`` is
+    its sha; its reviewer must then be none of the new registration's session,
+    manager and registrant. ``registered_as`` is the registrant's handle
+    (default: the manager, else the session), who may not review it.
+    """
+
+    stamp = now if now is not None else _now()
+    problem = branch_name_problem(branch) or handle_problem(session=session, manager=manager, registered_as=registered_as)
+    if problem:
+        raise LandQueueError(problem)
+    if tip is not None and not _FULL_SHA.fullmatch(tip):
+        raise LandQueueError(f"the remote tip of {branch} is a full 40-character commit id, not {tip!r}")
+    new_registrant = registered_as or manager or session
+
+    new_principals = {_principal(h) for h in (session, manager, new_registrant) if h}
+
+    def change(existing: Registration | None) -> Registration:
+        # A binding counts only if its reviewer is none of the registration's
+        # principals (for a pending record known only now): a self-review
+        # binds nothing. A failing review never stays a live binding, even
+        # with --allow-unbound: it becomes the kept guard (only narrowing what
+        # lands), or goes when an older kept guard exists, which keeps
+        # guarding; a kept guard that fails stays a guard but binds nothing.
+        failed = None
+        if existing is not None and existing.reviewed_sha and (
+                not existing.reviewed_by or _principal(existing.reviewed_by) in new_principals):
+            failed = existing.reviewed_by or "no one"
+            if existing.kept_binding_sha:
+                # The older kept guard keeps guarding; the failing review goes.
+                existing.reviewed_sha = existing.reviewed_by = existing.reviewed_at = None
+                existing.review_expires = existing.review_recorded_by = None
+            else:
+                # Never a live binding, but still a guard: only its sha lands
+                # (dropping it would let a hand-over to the reviewer, with
+                # --allow-unbound, lift a valid guard). Marked as failed, it
+                # never binds later either, whoever registers next.
+                _clear_review(existing, stamp)
+                existing.kept_binding_failed_separation_by = failed
+        elif existing is not None and not existing.reviewed_sha and existing.kept_binding_sha and (
+                not existing.kept_binding_by or _principal(existing.kept_binding_by) in new_principals):
+            failed = existing.kept_binding_by or "no one"
+            existing.kept_binding_failed_separation_by = existing.kept_binding_failed_separation_by or failed
+        if failed is not None:
+            unbound = (f"its binding is by {failed}, who would be its session ({session}), its manager "
+                       f"({manager or 'none'}) or its registrant ({new_registrant}). Another manager, or landing-mgr, "
+                       f"reviews it: {review_command(branch, tip or '<its tip>')}.")
+        else:
+            unbound = unbound_tip_problem(branch, tip, existing, remote)
+        if unbound and not allow_unbound:
+            raise LandQueueError(f"{branch} is not registered: {unbound}")
+        active = existing is not None and existing.state == "active"
+        pending = existing is not None and existing.state == "pending"
+        other = active and (existing.session != session or (existing.manager and existing.manager != manager))
+        if other and not takeover:
+            raise LandQueueError(
+                f"{branch} is registered for session {existing.session}"
+                + (f" (manager {existing.manager})" if existing.manager else "")
+                + f" by {existing.registered_by or '?'} at {existing.registered_at or '?'}; registering it for "
+                f"{session}" + (f" (manager {manager})" if manager else "")
+                + " would take it over. Pass --takeover to do that; it is recorded."
+            )
+        reg = existing or Registration(repo=store.repo, branch=branch, session=session)
+        if other:
+            reg.taken_over_from = existing.session + (f" (manager {existing.manager})" if existing.manager else "")
+            reg.taken_over_by, reg.taken_over_at = by, _iso(stamp)
+        if pending:
+            # A pending record has no registration the review bound: the
+            # binding is the reviewer's word on the sha, kept when it is the
+            # tip; who may not have reviewed it was checked above, against the
+            # registration made now.
+            if not (reg.reviewed_sha and reg.reviewed_sha == tip):
+                _clear_review(reg, stamp)
+        elif other or not active or existing.manager != manager or existing.registrant() != new_registrant:
+            _clear_review(reg, stamp)
+        reg.session, reg.state, reg.manager = session, "active", manager
+        reg.registered_at = _iso(stamp)
+        reg.registered_by = by
+        reg.registered_as = new_registrant
+        reg.expired_by = reg.expired_at = None
+        if unbound:
+            reg.registered_unbound_by, reg.registered_unbound_at, reg.registered_unbound_tip = by, _iso(stamp), tip
+        else:
+            reg.registered_unbound_by = reg.registered_unbound_at = reg.registered_unbound_tip = None
+        return reg
+
+    message = f"landing: register {store.repo} {branch}" + (" --allow-unbound" if allow_unbound else "")
+    reg = update_registration(store, branch, change, message)
+    assert reg is not None
+    return reg
+
+
+def review(store: Store, branch: str, sha: str, reviewer: str, by: str, now: float | None = None,
+           ttl: float = REVIEW_TTL_SECONDS) -> Registration:
+    """Binds ``branch``'s active registration to the reviewed ``sha`` (#492): only that commit lands.
+
+    A branch with no active registration gets a "pending" record holding only
+    the binding (none, closed and expired alike): ``register`` refuses a tip
+    no review binds, so a review comes first.
+
+    A separate step from ``register``, by another principal: the reviewer
+    (a handle) is neither the registered session nor its registrant
+    (``registered_as``). When a manager registered the branch, another
+    manager, or landing-mgr, reviews it. ``$USER@host`` (``by``, recorded as
+    ``review_recorded_by``) is no principal: every session on a host shares
+    it. All of these are what the writer says: with the record store's
+    shared credential the separation is advisory, not enforced (SEC-820,
+    issues/2026-12-11-landing-queue-registrations-and-reviews-are-signed-by-a-shared-credential.org).
+    A review holds for at most ``REVIEW_TTL_MAX_SECONDS``.
+    """
+
+    stamp = now if now is not None else _now()
+    if stamp > _now() + CLOCK_SKEW_SECONDS:
+        raise LandQueueError(f"a review is dated now, not {_iso(stamp)}")
+    problem = branch_name_problem(branch) or handle_problem(reviewer=reviewer.strip())
+    if problem:
+        raise LandQueueError(problem)
+    if not _FULL_SHA.fullmatch(sha or ""):
+        raise LandQueueError(f"a reviewed sha is a full 40-character commit id, not {sha!r}")
+    if not reviewer.strip():
+        raise LandQueueError("a review names its reviewer (--reviewer <handle>)")
+    if not 0 < ttl <= REVIEW_TTL_MAX_SECONDS:
+        raise LandQueueError(f"a review holds for at most {REVIEW_TTL_MAX_SECONDS / 3600:.0f} h")
+
+    def change(existing: Registration | None) -> Registration:
+        if existing is None or existing.state != "active":
+            # Bind first, then register (``register`` refuses an unbound
+            # tip): the binding waits in a "pending" record, which the queue
+            # never lands; ``register`` keeps it when the remote tip is its
+            # sha and checks then that the reviewer is none of the
+            # registration's principals.
+            if existing is None:
+                existing = Registration(repo=store.repo, branch=branch, session="")
+            elif _principal(reviewer) in existing.not_reviewers():
+                # The record's own principals may not review it, registered
+                # or not: else a session closes its registration and binds
+                # its own tip (the identities of a closed or expired record
+                # are the last registration's).
+                raise LandQueueError(
+                    f"{branch} is reviewed by someone other than its last session ({existing.session or 'none'}), "
+                    f"its manager ({existing.manager or 'none'}) and its registrant ({existing.registrant() or 'none'}); "
+                    f"this review is by {reviewer}. Another manager, or landing-mgr, reviews it."
+                )
+            if existing.reviewed_sha:
+                # Never erased: a replaced binding becomes the kept guard, so a
+                # review of an ended registration cannot lift what it bound.
+                existing.kept_binding_sha, existing.kept_binding_by = existing.reviewed_sha, existing.reviewed_by
+                existing.kept_binding_at, existing.kept_binding_failed_separation_by = _iso(stamp), None
+            existing.state, existing.expired_by, existing.expired_at = "pending", None, None
+        elif _principal(reviewer) in existing.not_reviewers():
+            raise LandQueueError(
+                f"{branch} is reviewed by someone other than its session ({existing.session}), its manager "
+                f"({existing.manager or 'none'}) and its registrant ({existing.registrant()}); this review is by "
+                f"{reviewer}. Another manager, or landing-mgr, reviews it."
+            )
+        existing.reviewed_sha, existing.reviewed_by, existing.reviewed_at = sha, reviewer.strip(), _iso(stamp)
+        existing.review_expires, existing.review_recorded_by = _iso(stamp + ttl), by
+        if existing.state == "active":
+            # A review of a registration lifts its kept guard; a pending
+            # record keeps it (above) until the branch is registered.
+            existing.kept_binding_sha = existing.kept_binding_by = existing.kept_binding_at = None
+            existing.kept_binding_failed_separation_by = None
+        return existing
+
+    reg = update_registration(store, branch, change, f"landing: review {store.repo} {branch} {sha[:12]} by {reviewer}")
+    assert reg is not None
     return reg
 
 
 def close(store: Store, branch: str) -> None:
-    reg = store.registration(branch)
-    if reg is None:
-        raise LandQueueError(f"{branch} is not registered")
-    reg.state = "closed"
-    store.put_registration(reg, f"landing: close {store.repo} {branch}")
+    def change(existing: Registration | None) -> Registration:
+        if existing is None:
+            raise LandQueueError(f"{branch} is not registered")
+        existing.state = "closed"
+        return existing
+
+    update_registration(store, branch, change, f"landing: close {store.repo} {branch}")
+
+
+def known_tips(state_dir: Path | None) -> dict[str, str]:
+    """The branch tips the queue last saw (its ``state.json``), read-only; empty without one."""
+
+    if state_dir is None:
+        return {}
+    try:
+        state = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    tips = {b: t.get("sha") for b, t in (state.get("tips") or {}).items() if isinstance(t, dict)}
+    for branch, seen in (state.get("seen") or {}).items():
+        if isinstance(seen, dict) and branch not in tips:
+            tips[branch] = seen.get("sha")
+    return {b: sha for b, sha in tips.items() if isinstance(sha, str) and sha}
+
+
+def stale_reasons(reg: Registration, tip: str | None, now: float) -> list[str]:
+    """Why an active registration is stale (#492): no reviewed sha, an expired review, a tip off the review."""
+
+    if not reg.reviewed_sha:
+        return ["no-reviewed-sha"]
+    reasons = []
+    expires = _parse_iso(reg.review_expires)
+    if expires is None or now >= expires:
+        reasons.append("expired")
+    if tip and tip != reg.reviewed_sha:
+        reasons.append("tip-moved")
+    return reasons
+
+
+def audit_registrations(store: Store, now: float, tips: dict[str, str], tip_source: str) -> list[dict]:
+    """Every active registration, and every pending binding, with its review, last known tip and staleness. Reads only."""
+
+    rows = []
+    invalid: list[str] = []
+    for reg in store.registrations(invalid):
+        if reg.state not in ("active", "pending"):
+            continue
+        tip = tips.get(reg.branch)
+        registered = _parse_iso(reg.registered_at)
+        rows.append({
+            "branch": reg.branch,
+            "state": reg.state,
+            "registered_unbound_by": reg.registered_unbound_by,
+            "registered_unbound_at": reg.registered_unbound_at,
+            "session": reg.session,
+            "manager": reg.manager,
+            "registered_by": reg.registered_by,
+            "registered_at": reg.registered_at,
+            "age_seconds": round(now - registered) if registered is not None else None,
+            "last_landed_at": reg.last_landed_at,
+            "tip": tip,
+            "tip_source": tip_source if tip else None,
+            "reviewed_sha": reg.reviewed_sha,
+            "reviewed_by": reg.reviewed_by,
+            "review_expires": reg.review_expires,
+            "kept_binding_sha": reg.kept_binding_sha,
+            "kept_binding_by": reg.kept_binding_by,
+            "kept_binding_at": reg.kept_binding_at,
+            "kept_binding_failed_separation_by": reg.kept_binding_failed_separation_by,
+            "tip_is_reviewed": bool(reg.reviewed_sha and tip == reg.reviewed_sha) if tip else None,
+            "stale": stale_reasons(reg, tip, now),
+        })
+    # A record the queue cannot read is listed, never a crash of the audit.
+    rows.extend({"branch": None, "invalid": problem, "stale": ["invalid"]} for problem in invalid)
+    return rows
+
+
+def expire_registrations(store: Store, branches: Sequence[str], by: str, now: float,
+                         only: Callable[[Registration], bool] | None = None) -> list[str]:
+    """Sets ``state = "expired"`` on each named active or pending record, recording who and when (SEC-492).
+
+    Read and written inside the store's compare-and-swap; with ``only``, a
+    registration is expired only if it still qualifies there. Returns the
+    branches expired.
+    """
+
+    expired: list[str] = []
+
+    def apply() -> list[Path]:
+        expired.clear()
+        paths = []
+        for branch in branches:
+            reg = store.registration(branch)
+            if reg is None or reg.state not in ("active", "pending") or (only is not None and not only(reg)):
+                continue
+            reg.state, reg.expired_by, reg.expired_at = "expired", by, _iso(now)
+            path = store.checked(store.root / "branches" / _branch_file(branch))
+            path.write_text(reg.to_toml(), encoding="utf-8")
+            paths.append(path)
+            expired.append(branch)
+        return paths
+
+    if branches:
+        store.write(apply, f"landing: expire {store.repo} {', '.join(branches)} by {by}")
+    return expired
+
+
+def _describe(row: dict) -> str:
+    if row.get("invalid"):
+        return f"INVALID record, skipped by the queue: {row['invalid']}"
+    age = f"{row['age_seconds'] / 86400:.1f} d" if row["age_seconds"] is not None else "?"
+    tip = f"tip {row['tip'][:12]} ({row['tip_source']})" if row["tip"] else "tip unknown"
+    reviewed = (f"reviewed {row['reviewed_sha'][:12]} by {row['reviewed_by']} until {row['review_expires']}"
+                if row["reviewed_sha"] else "no reviewed sha")
+    if row.get("kept_binding_sha") and not row["reviewed_sha"]:
+        reviewed += (f"; kept binding {row['kept_binding_sha'][:12]} by {row['kept_binding_by']} (dropped at "
+                     f"{row['kept_binding_at']}): only it lands until a new review while review is not required")
+        if row.get("kept_binding_failed_separation_by"):
+            reviewed += (f"; it failed the separation check (by {row['kept_binding_failed_separation_by']}), so it "
+                         "binds nothing: it only narrows what lands")
+    stale = f"; STALE: {', '.join(row['stale'])}" if row["stale"] else ""
+    if row.get("state") == "pending":
+        return f"{row['branch']}: pending: bound, not registered; {tip}; {reviewed}{stale}"
+    if row.get("registered_unbound_by"):
+        reviewed += f"; registered unbound (--allow-unbound) by {row['registered_unbound_by']} at {row['registered_unbound_at']}"
+    manager = f" manager {row['manager']}" if row["manager"] else ""
+    return (f"{row['branch']}: session {row['session']}{manager}; registered by {row['registered_by']} at "
+            f"{row['registered_at']} ({age}); {tip}; {reviewed}{stale}")
 
 
 def unknown_handle(ah: Sequence[str], hub: str, handle: str, timeout: float = 60) -> bool | None:
@@ -1070,6 +1764,58 @@ def push_setup_problems(checkout: Path) -> list[str]:
     return problems
 
 
+#: The files the managed pre-push dispatcher runs (#493): itself, reprobuild's
+#: managed half and the repository's own hooks (prek's), in its directory.
+MANAGED_HOOK_FILES = ("pre-push", "pre-push.repro-managed", "pre-push.repro-local")
+
+
+def managed_hook_digest(hooks_dir: Path) -> str:
+    """The SHA-256 of the managed hook's manifest: each of ``MANAGED_HOOK_FILES`` with its own SHA-256, or ``absent``."""
+
+    lines = []
+    for name in MANAGED_HOOK_FILES:
+        path = hooks_dir / name
+        lines.append(f"{name} {hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else 'absent'}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def managed_hook_problem(checkout: Path, pinned_sha256: str | None = None,
+                         env: dict[str, str] | None = None) -> tuple[str | None, str]:
+    """Why the pre-push hook git runs for the queue's push is not the managed one (#493), and its manifest's digest.
+
+    The hook must be ``<git dir>/hooks/pre-push`` (``core.hooksPath`` unset,
+    or naming that directory, as git reads it in the push's environment
+    ``env``, ``GIT_CONFIG_*`` included), a regular executable file carrying
+    reprobuild's dispatcher marker; the other files it runs are regular files
+    when present; and the digest of all of them (``managed_hook_digest``) is
+    the operator's pin when one is given. It shows the gate's configuration,
+    not that a hostile tree was gated: the candidate's own hooks run inside it.
+    """
+
+    hooks_dir = Path(git_out(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "hooks"
+    hook = hooks_dir / "pre-push"
+    configured = git(checkout, "config", "--get", "core.hooksPath", check=False, env=env).stdout.strip()
+    if configured:
+        where = Path(configured).expanduser()
+        where = where if where.is_absolute() else checkout / where
+        if where.resolve() != hooks_dir.resolve():
+            return f"core.hooksPath is {configured}, not the managed {hooks_dir}", ""
+    if hook.is_symlink() or not hook.is_file():
+        return f"{hook} is missing or not a regular file", ""
+    if not os.access(hook, os.X_OK):
+        return f"{hook} is not executable", ""
+    for name in MANAGED_HOOK_FILES[1:]:
+        if (hooks_dir / name).is_symlink() or ((hooks_dir / name).exists() and not (hooks_dir / name).is_file()):
+            return f"{hooks_dir / name} is not a regular file", ""
+    digest = managed_hook_digest(hooks_dir)
+    if _MANAGED_HOOK_MARKER.encode() not in hook.read_bytes()[:500]:
+        return f"{hook} is not reprobuild's managed dispatcher (no {_MANAGED_HOOK_MARKER!r})", digest
+    if pinned_sha256 and digest != pinned_sha256.lower():
+        return (f"the managed hook's files ({', '.join(MANAGED_HOOK_FILES)} in {hooks_dir}) have digest {digest}, "
+                f"not the pinned {pinned_sha256}"), digest
+    return None, digest
+
+
 def pre_push_check(env: dict[str, str], cwd: Path, repo: str = REPO) -> str | None:
     """Why this push must be refused (§1), or None. Fails open when the store is absent.
 
@@ -1362,6 +2108,21 @@ class Config:
     #: the App's installation; without, as the host's own git credentials.
     app_key: Path | None = None
     github_api: str = "https://api.github.com"
+    #: Land a branch only at the reviewed sha its registration binds, before
+    #: the review expires (#492). ``run --no-require-review`` turns it off.
+    require_review: bool = True
+    #: ``run --enforce-unbound-since``: an unbound registration made at or
+    #: after this time (epoch seconds; ``-inf``: every one) lands only at the
+    #: tip ``register --allow-unbound`` recorded; None: not enforced here.
+    enforce_unbound_since: float | None = None
+    #: The managed pre-push hook's SHA-256 the operator pins (#493). Without
+    #: one the queue verifies the hook's path, marker and ``core.hooksPath``
+    #: before every gate push, and logs a change of its hash.
+    managed_hook_sha256: str | None = None
+    #: Further URLs a submodule a candidate adds may be fetched from (#508),
+    #: beyond the one the checkout's configuration or the target's
+    #: ``.gitmodules`` already has for it.
+    submodule_urls: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         self.state_dir = self.state_dir or self.checkout.parent / ".land-queue"
@@ -1444,6 +2205,12 @@ class Queue:
             "landing_gate_unleased_total": 0,
             "landing_gate_lease_refused_total": 0,
             "landing_gate_lease_wait_seconds": 0,
+            # Tips that waited because no unexpired review names them (#492);
+            # gate pushes refused because the managed hook or the batch could
+            # not be verified (#493); changes of the hook's hash seen (#493).
+            "landing_unreviewed_total": 0,
+            "landing_gate_unverified_total": 0,
+            "landing_hook_changed_total": 0,
         }
         # Counters are cumulative across restarts (§4): the state file keeps them.
         for key, value in self.state.get("counters", {}).items():
@@ -1477,6 +2244,8 @@ class Queue:
         self.published_depth: int | None = None
         self.depth_measured_at: float | None = None
         self.app: GitHubApp | None = None
+        #: The managed hook's SHA-256 when this instance first verified it (#493).
+        self.hook_digest: str | None = None
         self.log: Callable[[str], None] = lambda m: print(f"land-queue: {m}", file=sys.stderr, flush=True)
 
     # -- local state ----------------------------------------------------------
@@ -1591,7 +2360,16 @@ class Queue:
             git(store, "fetch", "-q", "origin", f"+{self._lease_ref}:{self._lease_ref}", timeout=self.c.git_timeout)
             body = git_out(store, "log", "-1", "--format=%B", current)
             fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
-            holder, beat = fields.get("holder"), float(fields.get("heartbeat", "0") or 0)
+            holder = fields.get("holder")
+            # A heartbeat is a time no later than now plus the staleness
+            # allowance (#503): ``inf``, a far-future or a non-numeric one is
+            # no sign of life, whoever wrote it, and never an exception.
+            beat = _epoch(fields.get("heartbeat"))
+            if beat is None or beat > self.c.clock() + self.c.lease_stale_seconds:
+                if fields.get("heartbeat"):
+                    self.log(f"the lease's heartbeat {fields.get('heartbeat')!r} (holder {holder}) is not a valid time; "
+                             "it counts as stale")
+                beat = 0.0
             alive = self.c.clock() - beat < self.c.lease_stale_seconds
             gone_here = holder != self.c.instance and _died_on_this_host(holder)
             if holder != self.c.instance and alive and not gone_here:
@@ -1610,6 +2388,15 @@ class Queue:
             message += f"depth_at={self.depth_measured_at:.0f}\n"
         if self.c.service_unit:
             message += f"unit={self.c.service_unit[0]}\nlevel={self.c.service_unit[1]}\n"
+        waiting = self.state.get("waiting_for_review") or {}
+        if waiting:
+            # Branches whose tip waits for a review (#492), for land-status.
+            message += "waiting=" + ",".join(f"{b}@{sha[:12]}" for b, sha in sorted(waiting.items())[:40]) + "\n"
+        if not self.c.require_review:
+            message += "review=off\n"
+        if self.c.enforce_unbound_since is not None:
+            since = self.c.enforce_unbound_since
+            message += f"unbound_since={'all' if since == float('-inf') else _iso(since)}\n"
         error = self.state.get("queue_error")
         if error:
             # One line each: the codes, and since when (§3.5).
@@ -1637,18 +2424,51 @@ class Queue:
         """The eligible candidates in arrival order (at most ``batch_max``), and the snapshots to bounce."""
 
         self.store.refresh()
-        regs = [r for r in self.store.registrations() if r.state == "active" and r.target == self.c.target]
+        problems: list[str] = []
+        regs = []
+        # A record is data a store writer chose: one whose fields have the wrong
+        # type or form, a protected or unusual branch name among them (#505,
+        # #506), is skipped and told (``Registration.problem``), never landed.
+        for r in self.store.registrations(problems):
+            if r.state != "active" or r.target != self.c.target:
+                continue
+            regs.append(r)
+        self._report_records(problems)
         heads = remote_heads(self.c.checkout, self.c.remote, [r.branch for r in regs], self.c.git_timeout)
         now = self.c.clock()
         eligible: list[Candidate] = []
         bounces: list[Bounce] = []
         deferred = 0
+        waiting: dict[str, str] = {}
         for reg in regs:
             sha = heads.get(reg.branch)
             if sha is None or sha in (reg.last_landed_snapshot, self.state["handled"].get(reg.branch)):
                 continue
-            if self.store.bounce_path(reg.branch, sha).exists():
+            bounce = self.store.bounce_path(reg.branch, sha)
+            if not self.store.through_symlink(bounce) and bounce.exists():
                 self.state["handled"][reg.branch] = sha
+                continue
+            # The tip as the queue last saw it, for ``registrations`` (#492).
+            self.state.setdefault("tips", {})[reg.branch] = {"sha": sha, "at": now}
+            # Only the reviewed sha lands (#492); in the transition only a bound
+            # one, if any is bound. Any other tip waits, neither merged nor
+            # bounced, until a review names it.
+            unreviewed = reg.landing_problem(sha, now, self.c.require_review, self.c.enforce_unbound_since)
+            if unreviewed is not None:
+                waiting[reg.branch] = sha
+                if self.state.setdefault("unreviewed_seen", {}).get(reg.branch) != sha:
+                    self.state["unreviewed_seen"][reg.branch] = sha
+                    self.metrics["landing_unreviewed_total"] += 1
+                    self.log(f"{reg.branch}@{sha[:12]} waits for a review: {unreviewed}")
+                # Once per tip, delivered: the session (and its manager) learn
+                # why nothing happens; an undelivered notice is sent again.
+                if self.state.setdefault("unreviewed", {}).get(reg.branch) != sha and self._send(reg.session, _typed(
+                        f"landing queue: {reg.branch} @ {sha[:12]} waits for a review and does not land: "
+                        f"{unreviewed}. A reviewer other than this session and its registrant "
+                        f"({reg.registrant()}) runs: python3 scripts/land_queue.py review --branch {reg.branch} "
+                        f"--sha {sha} --reviewer <their handle>"), f"review wait of {reg.branch}@{sha[:12]}",
+                        "unreviewed", sha, manager=reg.manager):
+                    self.state["unreviewed"][reg.branch] = sha
                 continue
             seen = self.state["seen"].get(reg.branch)
             first_seen = seen["first_seen"] if seen and seen["sha"] == sha else now
@@ -1674,6 +2494,9 @@ class Queue:
                 deferred += 1
                 continue
             eligible.append(cand)
+        if waiting != self.state.get("waiting_for_review"):
+            self.lease_renewed_at = float("-inf")  # land-status shows the new list at the next renewal
+        self.state["waiting_for_review"] = waiting
         eligible.sort(key=lambda c: (c.first_seen, c.branch))
         self.queue_depth = len(eligible)
         self.depth_measured_at = now
@@ -1681,6 +2504,19 @@ class Queue:
         self.oldest_candidate_age = now - eligible[0].first_seen if eligible else 0.0
         self.adapt_interval()
         return eligible[: self.c.batch_max], bounces
+
+    def _report_records(self, problems: Sequence[str]) -> None:
+        """Logs and alerts, once per distinct text, records the queue skipped (#502, #506)."""
+
+        told = self.state.setdefault("record_problems", [])
+        fresh = [p for p in problems if p not in told]
+        self.state["record_problems"] = list(problems)
+        for problem in fresh:
+            self.log(f"skipping a registration record: {problem}")
+        if fresh and self.c.alert:
+            self._send(self.c.alert, f"Landing queue on {self.c.host}: registration records skipped, they do not "
+                       "land:\n" + "\n".join(fresh), "skipped records", "records",
+                       hashlib.sha256("\n".join(fresh).encode()).hexdigest()[:16])
 
     # -- identity (§6) ------------------------------------------------------------
 
@@ -1842,6 +2678,11 @@ class Queue:
                 bounces.append(self._bounce(cand, CONFLICT, detail, base))
                 continue
             moved = sorted(self._gitlinks("HEAD") & self._changed_files(before, "HEAD"))
+            foreign = self._submodule_url_problem(moved, base) if moved else None
+            if foreign:
+                self._git("reset", "-q", "--hard", before)
+                bounces.append(self._bounce(cand, SUBMODULE_URL, foreign, base))
+                continue
             if moved:
                 update = self._git("submodule", "update", "-q", "--init", "--", *moved, check=False, timeout=max(self.c.git_timeout, 600))
                 if update.returncode != 0:
@@ -1851,6 +2692,117 @@ class Queue:
                     continue
             merged.append(Merged(cand, self._out("rev-parse", "HEAD")))
         return merged, bounces
+
+    def _submodule_url_problem(self, paths: Sequence[str], base: str) -> str | None:
+        """Why the merged tree's submodules at ``paths`` may not be fetched (#508), or None.
+
+        ``git submodule update --init`` fetches a submodule the checkout's
+        configuration does not know from the URL in the merged
+        ``.gitmodules``, which the candidate wrote. Allowed: a submodule the
+        configuration knows (its URL is the configuration's), the URL the
+        target (``base``) already declares for it, or one in ``submodule_urls``.
+        """
+
+        def entries(*source: str, pattern: str) -> list[tuple[str, str]]:
+            # -z: a key and its value are split at a newline, records at NUL, so
+            # a submodule name with a space (``[submodule "a b"]``) stays whole.
+            listed = self._git("config", *source, "-z", "--get-regexp", pattern, check=False).stdout
+            return [tuple(record.split("\n", 1)) for record in listed.split("\0") if "\n" in record]
+
+        known = dict(entries("--local", pattern=r"^submodule\..*\.url$"))
+        names: dict[str, list[str]] = {}
+        for key, path in entries("--blob", "HEAD:.gitmodules", pattern=r"^submodule\..*\.path$"):
+            names.setdefault(path, []).append(key[len("submodule."):-len(".path")])
+        problems = []
+        for path in paths:
+            found = names.get(path, [])
+            if len(found) != 1:
+                problems.append(f"{path}: {'no' if not found else 'more than one'} .gitmodules entry names it")
+                continue
+            name = found[0]
+            if f"submodule.{name}.url" in known:
+                continue  # the configuration's URL is the one fetched
+            url = self._git("config", "--blob", "HEAD:.gitmodules", "--get", f"submodule.{name}.url", check=False).stdout.strip()
+            on_base = self._git("config", "--blob", f"{base}:.gitmodules", "--get", f"submodule.{name}.url",
+                                check=False).stdout.strip()
+            if url not in self.c.submodule_urls and not (url and url == on_base):
+                problems.append(f"{path}: {url or '(no url)'}")
+        if not problems:
+            return None
+        return ("It adds a submodule from a URL the queue does not fetch from, or one it cannot name:\n"
+                + "\n".join(f"  {p}" for p in problems))
+
+    def batch_problem(self, base: str, merged: Sequence[Merged]) -> tuple[int, str] | None:
+        """The first merge that is not exactly its parents' merge (#492), as (index, why), or None.
+
+        Each merge's first parent is the previous one (the first, ``base``),
+        its second the candidate's snapshot (the reviewed sha), it has no
+        other parent, and its tree is the one ``git merge-tree`` derives from
+        those two from the object store alone, whatever the working tree held,
+        with the attributes the real merge read: its first parent's
+        (``--attr-source``), so a later candidate's ``.gitattributes`` changes
+        no earlier merge's verdict. A submodule pin is checked as tree content
+        only: the review covers the pointer, not the submodule's commits.
+        """
+
+        expected = base
+        for index, m in enumerate(merged):
+            parents = self._out("rev-list", "--parents", "-n", "1", m.merge).split()[1:]
+            if parents != [expected, m.candidate.sha]:
+                return index, f"{m.merge[:12]} has parents {[p[:12] for p in parents]}, not {expected[:12]} and {m.candidate.short()}"
+            derived = self._git(f"--attr-source={expected}", "merge-tree", "--write-tree", expected, m.candidate.sha,
+                                check=False)
+            if derived.returncode not in (0, 1):
+                # Not a verdict on the merge: git could not compute it (129: an
+                # option this git lacks). The queue's own error, never a bounce.
+                raise MergeTreeFailed(f"git merge-tree failed ({derived.returncode}) verifying {m.merge[:12]}: "
+                                      f"{derived.stderr.strip()[-300:]}")
+            tree = self._out("rev-parse", f"{m.merge}^{{tree}}")
+            if derived.returncode != 0 or derived.stdout.split()[:1] != [tree]:
+                return index, f"{m.merge[:12]}'s tree is not the merge of {expected[:12]} and {m.candidate.short()}"
+            expected = m.merge
+        return None
+
+    def revoked(self, candidates: Sequence[Candidate]) -> list[tuple[Candidate, str]]:
+        """The candidates whose registration, read again now, no longer lets them land (#492): (candidate, why).
+
+        Gone, not active, another session's (a takeover), or a review that no
+        longer names this snapshot or has expired: a review revoked during a
+        gate, a lost race or a split is honoured before the next push.
+        """
+
+        self.store.refresh()
+        now = self.c.clock()
+        gone = []
+        for cand in candidates:
+            try:
+                reg = self.store.registration(cand.branch)
+            except LandQueueError as error:
+                gone.append((cand, str(error)))
+                continue
+            if reg is None or reg.state != "active" or reg.target != self.c.target:
+                gone.append((cand, "its registration is gone or not active"))
+            elif reg.session != cand.session:
+                gone.append((cand, f"its registration is now session {reg.session}'s"))
+            elif (why := reg.landing_problem(cand.sha, now, self.c.require_review, self.c.enforce_unbound_since)) is not None:
+                gone.append((cand, why))
+        return gone
+
+    def gate_hook_problem(self) -> str | None:
+        """Why the queue's push may not run its pre-push hook as the gate (#493), or None; logs a changed hash."""
+
+        # The environment the push is built on (``push_env`` adds only the
+        # App's header to it, without minting a token here): its GIT_CONFIG_*
+        # are what the push's git reads for core.hooksPath.
+        base = self.c.env if self.c.env is not None else dict(os.environ)
+        problem, digest = managed_hook_problem(self.c.checkout, self.c.managed_hook_sha256, env=base)
+        if problem is None and self.hook_digest not in (None, digest):
+            self.metrics["landing_hook_changed_total"] += 1
+            self.log(f"the managed pre-push hook changed since it was last verified ({self.hook_digest[:12]} -> "
+                     f"{digest[:12]}); pass --managed-hook-sha256 to refuse a change")
+        if problem is None:
+            self.hook_digest = digest
+        return problem
 
     def _merges_cleanly(self, base: str, sha: str) -> bool:
         """Whether ``sha`` merges onto ``base`` with no conflict, without touching the checkout.
@@ -1881,7 +2833,10 @@ class Queue:
         # is pushed again after a growing pause (``push_retry_delays``, §3.5).
         # The same tip is pushed, so nothing is merged again; its hooks run
         # again, and the clippy gate reuses its pass for the same tree.
+        # A race of the repro hook's lock record with the record store
+        # (``publish_race``) is pushed again once: its record is published.
         delays = list(self.c.push_retry_delays)
+        races = 0
         for attempt in range(1 + len(delays)):
             if attempt:
                 self._pause(delays[attempt - 1], started)
@@ -1927,7 +2882,9 @@ class Queue:
             refusal = own_refusal(output)
             if refusal is None:
                 return GateResult("red", output, log)
-            if not transient_push_failure(refusal[0], output):
+            race = publish_race(output)
+            races += race
+            if not (transient_push_failure(refusal[0], output) or (race and races == 1)):
                 return GateResult("error", output, log)
             self.metrics["landing_push_rejections_total"] += 1
             first = (refusal[1].splitlines() or [", ".join(refusal[0])])[0]
@@ -2260,7 +3217,7 @@ class Queue:
                 if (reg.last_landed_snapshot, reg.last_landed_merge) == (m.candidate.sha, m.merge):
                     continue
                 reg.last_landed_snapshot, reg.last_landed_merge, reg.last_landed_at = m.candidate.sha, m.merge, now_iso
-                path = self.store.root / "branches" / _branch_file(reg.branch)
+                path = self.store.checked(self.store.root / "branches" / _branch_file(reg.branch))
                 path.write_text(reg.to_toml(), encoding="utf-8")
                 paths.append(path)
                 fresh.append(m)
@@ -2350,6 +3307,10 @@ class Queue:
             paths = []
             for b in bounces:
                 path = self.store.bounce_path(b.branch, b.snapshot)
+                if self.store.through_symlink(path):
+                    # Never written through a link a store commit left (#502).
+                    self.log(f"the bounce record {path} is reached through a symlink in the record store; not written")
+                    continue
                 if _same_bounce(path, b):
                     continue
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -2436,8 +3397,8 @@ class Queue:
 
         text = message.strip()
         if "\n" not in text:
-            return text
-        head = " ".join((summary or text.splitlines()[0]).split())
+            return _typed(text)
+        head = _typed(" ".join((summary or text.splitlines()[0]).split()))
         directory = self.c.notice_dir or self.c.state_dir / "notices"
         try:
             directory.mkdir(parents=True, exist_ok=True)
@@ -2709,6 +3670,46 @@ class Queue:
             if unpinned:
                 self.state["in_flight"] = None
                 self._own_error(merged, base, ["sibling_not_pinned"], unpinned, None)
+                return
+            gone = self.revoked([m.candidate for m in merged])
+            if gone:
+                # Merged again without them: their snapshots wait for a new review.
+                self.state["in_flight"] = None
+                self._save_state()
+                for cand, why in gone:
+                    self.log(f"{cand.short()} no longer lands: {why}")
+                dropped = {c.branch for c, _ in gone}
+                left = [m.candidate for m in merged if m.candidate.branch not in dropped]
+                if left:
+                    self.land(left, retries)
+                return
+            try:
+                unverified = self.batch_problem(base, merged)
+            except MergeTreeFailed as error:
+                self.state["in_flight"] = None
+                self._save_state()
+                self.on_queue_error(["merge_tree_failed"], f"nothing is pushed: {error}", None)
+                return
+            if unverified:
+                # The offending candidate bounces; the others land without it,
+                # and the queue does not pause (#492).
+                index, why = unverified
+                self.metrics["landing_gate_unverified_total"] += 1
+                self.state["in_flight"] = None
+                self._save_state()
+                self.log(f"nothing is pushed: {why}")
+                bad = merged[index].candidate
+                self.publish_bounces([self._bounce(bad, UNVERIFIED_MERGE, why, base)])
+                left = [m.candidate for m in merged if m.candidate is not bad]
+                if left:
+                    self.land(left, retries)
+                return
+            hook = self.gate_hook_problem()
+            if hook:
+                self.metrics["landing_gate_unverified_total"] += 1
+                self.state["in_flight"] = None
+                self._save_state()
+                self.on_queue_error(["managed_hook_unverified"], f"nothing is pushed: {hook}", None)
                 return
             self.log(f"gating {len(merged)} candidate(s) on {base[:12]}: " + ", ".join(m.candidate.short() for m in merged))
             result = self.gate_push(base, tip)
@@ -3022,6 +4023,15 @@ class Queue:
         return bool(candidates or bounces)
 
     def run(self, once: bool = False) -> None:
+        if self.c.enforce_unbound_since is not None:
+            since = self.c.enforce_unbound_since
+            self.log(f"unbound registrations written since {'all' if since == float('-inf') else _iso(since)} land "
+                     f"only when registered unbound, at the recorded tip (--enforce-unbound-since)")
+        if self.c.require_review:
+            self.log("only a reviewed sha lands (#492): a registration without an unexpired review waits")
+        else:
+            self.log(f"WARNING: --no-require-review: unbound registered tips land without a review; a binding still "
+                     f"guards (until {TRANSITION_ENDS}) (#492)")
         self.recover()
         stop = {"now": False}
 
@@ -3039,6 +4049,12 @@ class Queue:
                 except LandQueueError as error:
                     self.log(f"step failed: {error}")
                     busy = False
+                except Exception as error:
+                    # Not a known record problem (those are skipped and alerted
+                    # in ``collect``): the operator is told, then the process
+                    # ends and the unit restarts it, ``recover`` first (§4).
+                    self.on_unexpected(error)
+                    raise
                 if once:
                     return
                 if not busy:
@@ -3050,6 +4066,20 @@ class Queue:
             # A clean stop (SIGTERM, or one round with --once) hands over at once.
             self.release_hold()
             self.release_lease()
+            self._save_state()
+
+    def on_unexpected(self, error: Exception) -> None:
+        """Logs and alerts, once per distinct error across restarts, an exception no round expects (#503)."""
+
+        text = f"{error.__class__.__name__}: {error}"
+        self.log(f"step failed unexpectedly, the queue exits for its unit to restart it: {text}")
+        if self.state.get("unexpected_alerted") == text or not self.c.alert:
+            return
+        delivered = self._send(self.c.alert, f"Landing queue on {self.c.host}: an unexpected error stops the queue, "
+                               f"which its unit restarts: {text}", "unexpected error", "unexpected",
+                               hashlib.sha256(text.encode()).hexdigest()[:16])
+        if delivered:
+            self.state["unexpected_alerted"] = text
             self._save_state()
 
     # -- metrics (§4) -----------------------------------------------------------
@@ -3100,9 +4130,19 @@ _REPRO_FAILURE = re.compile(r"^repro check: (?:[^\s:]+: )?([A-Za-z][\w-]*)(?: \u
 #: A line of reprobuild's managed hook dispatcher (``repro hooks: \u2026``). It
 #: prints when it refuses or warns about the hook machinery itself...
 _HOOKS_LINE = re.compile(r"^repro hooks: .*$", re.MULTILINE)
-#: ...and, after a hook ran, a note of which ``repro`` produced its output,
-#: which is no refusal.
-_HOOKS_PROVENANCE = re.compile(r"^repro hooks: \S+ above was produced by ")
+#: ...and its notes, which are no refusal: after a hook ran, which ``repro``
+#: produced its output; and what it did with the pushed commits' certificates
+#: (reprobuild 0.2.38 prints it on every push, also "nothing to propagate").
+#: Reading a note as a refusal filed the race below as ``repro_hooks_refused``
+#: and paused the queue (nixos-ci-bare-004, 2026-12-15T13:33Z, 98cd8c77defb).
+_HOOKS_NOTE = re.compile(r"^repro hooks: (?:\S+ above was produced by |certificates: )")
+#: The repro hook's publication of its lock record raced the record store: the
+#: push of the record went through, but the fetch right after it still saw the
+#: old tip, so ``repro check`` reported ``lock-publish-failure`` for a record
+#: that is published. The same push passes again (2026-11-29, 12-14, 12-15).
+_PUBLISH_RACE = re.compile(
+    r"^repro check: lock publication failed: push completed but local backend HEAD is not reachable "
+    r"from the fetched upstream tip", re.MULTILINE)
 #: ...naming the contract the installed hook demands, when the ``repro`` it
 #: resolved does not generate that hook ("this is a tooling mismatch").
 _HOOK_CONTRACT = re.compile(r"^repro hooks:\s+hook contract:", re.MULTILINE)
@@ -3142,6 +4182,16 @@ def transient_push_failure(codes: Sequence[str], output: str) -> bool:
     return list(codes) == [REMOTE_REJECTED] or bool(_SERVER_ERROR.search(output))
 
 
+def publish_race(output: str) -> bool:
+    """Whether the repro hook refused only because its lock record's publication raced the store (``_PUBLISH_RACE``).
+
+    The record was published, so the same push passes again. The queue pushes
+    it again once per gate; a second race in the same gate is a queue error.
+    """
+
+    return bool(_PUBLISH_RACE.search(output))
+
+
 def own_refusal(output: str) -> tuple[list[str], str] | None:
     """The queue's own refusal in a gate log: ``(codes, lines)``, or None (§3.5).
 
@@ -3161,7 +4211,7 @@ def own_refusal(output: str) -> tuple[list[str], str] | None:
         # passed, so the gate passed; the remote refused the queue's update.
         said = [f"remote: {line}" for line in _REMOTE_SAID.findall(output)][-10:]
         return [REMOTE_REJECTED], "\n".join([line.strip() for line in rejected] + said)
-    dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_PROVENANCE.match(line)]
+    dispatcher = [line for line in _HOOKS_LINE.findall(output) if not _HOOKS_NOTE.match(line)]
     if dispatcher and not _REPRO_OK.search(output):
         # The managed dispatcher refused before or around the check: it could
         # not start or service the hook on this host (a contract mismatch
@@ -3308,6 +4358,51 @@ def _utc(epoch: float) -> str:
     return _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _lease_fields(store: Store) -> dict[str, str] | None:
+    """The fields of the queue's lease in ``store``'s remote (§4), or None when no instance holds it."""
+
+    ref = f"refs/landing/{store.repo}/lease"
+    listed = git(store.path, "ls-remote", "--", store.remote, ref).stdout.split()
+    if not listed:
+        return None
+    git(store.path, "fetch", "-q", store.remote, f"+{ref}:{ref}")
+    body = git_out(store.path, "log", "-1", "--format=%B", listed[0])
+    return dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+
+
+def review_mode(store: Store) -> str | None:
+    """The running queue's review mode as its lease says (#492): "off", "required", or None (no readable lease)."""
+
+    try:
+        fields = _lease_fields(store)
+    except LandQueueError:
+        return None
+    if fields is None:
+        return None
+    return "off" if fields.get("review") == "off" else "required"
+
+
+def unbound_review_note(reg: Registration, mode: str | None) -> str:
+    """What an active registration with no binding may land, in the lease's review ``mode`` (#492).
+
+    The lease publishes ``review=off`` in the transition; a lease without it
+    requires reviews; without a readable lease the mode is unknown. A binding
+    kept across a re-registration guards unless review is required.
+    """
+
+    if mode == "required":
+        return "nothing lands until a reviewer binds a sha (`land_queue.py review`)"
+    if reg.kept_binding_sha:
+        return reg.kept_binding_note()
+    if mode is None:
+        return ("no review bound: lands only once a reviewer binds a sha (`land_queue.py review`) "
+                "while the queue requires reviews (land-status shows the mode)")
+    if reg.registered_unbound_by and reg.registered_unbound_tip:
+        return (f"review not required until {TRANSITION_ENDS}; registered unbound at "
+                f"{reg.registered_unbound_tip[:12]}: only that tip lands until a review binds one")
+    return f"review not required until {TRANSITION_ENDS}; a binding, if made, restricts landing to its sha"
+
+
 def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_stale_seconds) -> list[str]:
     """The queue's own health, as its lease publishes it in ``store``'s remote (§4).
 
@@ -3317,15 +4412,11 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
     depth it last measured, and the last landing in the registry.
     """
 
-    ref = f"refs/landing/{store.repo}/lease"
-    listed = git(store.path, "ls-remote", "--", store.remote, ref).stdout.split()
+    fields = _lease_fields(store)
     lines: list[str] = []
-    if not listed:
+    if fields is None:
         lines.append("landing queue: no queue instance holds the lease (none is running, or the last one stopped cleanly)")
     else:
-        git(store.path, "fetch", "-q", store.remote, f"+{ref}:{ref}")
-        body = git_out(store.path, "log", "-1", "--format=%B", listed[0])
-        fields = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
         host, _, pid = fields.get("holder", "unknown").rpartition(":")
         where = f"gate host {host} (pid {pid})" if host else f"holder {fields.get('holder', 'unknown')}"
         unit, level = fields.get("unit"), fields.get("level")
@@ -3350,18 +4441,49 @@ def queue_health(store: Store, now: float, stale_seconds: float = Config.lease_s
             measured = _epoch(fields.get("depth_at"))
             when = f" measured at {_utc(measured)}" if measured is not None else ""
             lines.append(f"  depth {depth} ready candidate(s){when}")
+        if fields.get("unbound_since"):
+            lines.append(f"  unbound registrations written since {_typed(fields['unbound_since'])} land only when "
+                         "registered unbound, at the recorded tip (--enforce-unbound-since)")
+        if fields.get("review") == "off":
+            lines.append(f"  REVIEW NOT REQUIRED (--no-require-review, until {TRANSITION_ENDS}): unbound registered tips "
+                         "land without a review; a binding still guards its branch")
+        for entry in filter(None, fields.get("waiting", "").split(",")):
+            branch, _, sha = entry.partition("@")
+            lines.append(f"  waiting for a review: {_typed(branch)} @ {_typed(sha)} (land_queue.py review --branch {_typed(branch)})")
         error = fields.get("error", "").strip()
         if error:
             since = _epoch(fields.get("error_since"))
             when = f" since {_utc(since)}" if since is not None else ""
             lines.append(f"  QUEUE ERROR{when}: {error}; landing is paused and no candidate is bounced (see the gate host's journal)")
-    landed = [reg for reg in store.registrations() if reg.last_landed_snapshot and reg.last_landed_at]
+    invalid: list[str] = []
+    landed = [reg for reg in store.registrations(invalid) if reg.last_landed_snapshot and reg.last_landed_at]
+    for problem in invalid:
+        lines.append(f"  INVALID record, skipped by the queue: {problem}")
     if landed:
         last = max(landed, key=lambda reg: reg.last_landed_at)
         lines.append(f"  last landing: {last.branch}@{last.last_landed_snapshot[:12]} as {last.last_landed_merge[:12]} at {last.last_landed_at}")
     else:
         lines.append("  last landing: none recorded")
     return lines
+
+
+#: When the review transition (``run --no-require-review``) ends (#492;
+#: scripts/land-queue.service, operator Q-118-LANDQ): what ``register`` and
+#: ``status`` tell a branch with no binding while the lease says review=off.
+TRANSITION_ENDS = "2027-01-08"
+
+
+def enforce_unbound_since(value: str | None) -> float | None:
+    """``run --enforce-unbound-since``: None (absent), ``-inf`` (``all``), or the epoch of a UTC time."""
+
+    if value is None:
+        return None
+    if value.strip() == "all":
+        return float("-inf")
+    since = _parse_iso(value.strip())
+    if since is None:
+        raise LandQueueError(f"--enforce-unbound-since takes 'all' or a UTC time like 2026-12-13T00:00:00Z, not {value!r}")
+    return since
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3392,6 +4514,47 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--host", default=socket.gethostname(),
                            help="this host's name as handles qualify it, for a handle naming a tmux window here")
             p.add_argument("--tmux", default="tmux", help="the tmux executable (split on spaces)")
+            p.add_argument("--as", dest="registered_as", default="",
+                           help="the handle of whoever registers (default: --manager, else --session): it may not "
+                                "review this registration (#492)")
+            p.add_argument("--takeover", action="store_true",
+                           help="replace another session's active registration of the branch, or its manager; "
+                                "recorded as taken_over_from/by/at (#492)")
+            p.add_argument("--checkout", type=Path, default=Path("."),
+                           help="a checkout of the repository, to read the branch's tip on --remote (default: the "
+                                "current directory)")
+            p.add_argument("--remote", default="origin", help="the remote the branch is pushed to (default: origin)")
+            p.add_argument("--allow-unbound", action="store_true",
+                           help="register although the branch's remote tip is bound by no review (or by another "
+                                "sha, or the branch is not on the remote); logged and recorded as "
+                                "registered_unbound_by/at/tip")
+    digest = sub.add_parser("hook-digest", help="print the digest of a checkout's managed pre-push hook files, "
+                                                "for run --managed-hook-sha256 (#493)")
+    digest.add_argument("--checkout", type=Path, required=True)
+    rev = sub.add_parser("review", help="bind a registration to the reviewed commit the queue may land (#492)")
+    rev.add_argument("--store", type=Path)
+    rev.add_argument("--repo", default=REPO)
+    rev.add_argument("--branch", required=True)
+    rev.add_argument("--sha", required=True, help="the reviewed commit, as a full 40-character sha")
+    rev.add_argument("--reviewer", required=True,
+                     help="the reviewer's handle: not the registered session, and recorded by someone other than "
+                          "its registrant (advisory: the store's credential is shared)")
+    rev.add_argument("--expires-in-hours", type=float, default=REVIEW_TTL_SECONDS / 3600,
+                     help=f"how long the review holds (default 24, at most {REVIEW_TTL_MAX_SECONDS // 3600})")
+    regs = sub.add_parser("registrations", help="audit the active registrations; read-only unless --expire* (#492)")
+    regs.add_argument("--store", type=Path)
+    regs.add_argument("--repo", default=REPO)
+    regs.add_argument("--state-dir", type=Path, help="the queue's state directory, for each branch's last known tip")
+    regs.add_argument("--stale", action="store_true",
+                      help="only registrations without a reviewed sha, past the review's expiry, or whose tip moved off it")
+    regs.add_argument("--json", action="store_true")
+    regs.add_argument("--ls-remote", action="store_true",
+                      help="read the tips from the remote (git ls-remote in --checkout) instead of the queue's state")
+    regs.add_argument("--checkout", type=Path, help="with --ls-remote: a checkout of the repository")
+    regs.add_argument("--remote", default="origin")
+    regs.add_argument("--expire", nargs="+", metavar="BRANCH", help="expire these registrations (writes the store)")
+    regs.add_argument("--expire-stale", action="store_true", help="expire every stale registration listed (needs --yes)")
+    regs.add_argument("--yes", action="store_true")
     run = sub.add_parser("run")
     run.add_argument("--checkout", type=Path, required=True)
     run.add_argument("--store", type=Path)
@@ -3452,6 +4615,18 @@ def build_parser() -> argparse.ArgumentParser:
                      help=f"the gate's CPU width range, MIN[:PREF] (default: {GATE_LEASE_WIDTH})")
     run.add_argument("--app-key", type=Path, default=_default_app_key(),
                      help="the landing-queue GitHub App's private key (default: $CREDENTIALS_DIRECTORY/github-app.pem)")
+    run.add_argument("--no-require-review", action="store_true",
+                     help=f"land a registered branch's tip without a review binding it (#492); the transition "
+                          f"ends {TRANSITION_ENDS}")
+    run.add_argument("--enforce-unbound-since", default=None, metavar="ISO_TIME|all",
+                     help="an unbound registration made at or after this UTC time (YYYY-MM-DDTHH:MM:SSZ), or every "
+                          "one with 'all', lands only at the tip `register --allow-unbound` recorded; default: not "
+                          "enforced by the queue")
+    run.add_argument("--managed-hook-sha256", default=None,
+                     help="the digest the managed pre-push hook's files (pre-push, pre-push.repro-managed, "
+                          "pre-push.repro-local) must have before each gate push: `land_queue.py hook-digest` (#493)")
+    run.add_argument("--submodule-url", action="append", default=[],
+                     help="a further URL a submodule a candidate adds may be fetched from (#508)")
     sub.add_parser("pre-push-check")
     return parser
 
@@ -3460,6 +4635,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     try:
+        if args.command == "hook-digest":
+            problem, digest = managed_hook_problem(args.checkout.resolve())
+            if problem:
+                print(f"land-queue: {problem}", file=sys.stderr)
+                return 1
+            print(digest)
+            return 0
         if args.command == "pre-push-check":
             reason = pre_push_check(dict(os.environ), Path.cwd())
             if reason:
@@ -3475,8 +4657,26 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"land-queue: not registered: {refusal}", file=sys.stderr)
                     return 1
             by = os.environ.get("USER", "") + "@" + socket.gethostname()
-            reg = register(store, args.branch, args.session, by, manager=args.manager)
-            print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else ""))
+            try:
+                tip = remote_tip(args.checkout, args.remote, args.branch)
+            except LandQueueError as error:
+                if not args.allow_unbound:
+                    raise LandQueueError(f"{args.branch} is not registered: its tip on {args.remote} could not be "
+                                         f"read through {args.checkout} ({error})") from error
+                print(f"land-queue: warning: the tip of {args.branch} on {args.remote} could not be read: {error}",
+                      file=sys.stderr)
+                tip = None
+            reg = register(store, args.branch, args.session, by, manager=args.manager, takeover=args.takeover,
+                           registered_as=args.registered_as, tip=tip, allow_unbound=args.allow_unbound,
+                           remote=args.remote)
+            if reg.registered_unbound_by:
+                print(f"land-queue: WARNING: {reg.branch} registered with --allow-unbound: its tip on {args.remote} "
+                      f"({reg.registered_unbound_tip or 'none: not on the remote'}) is bound by no review; recorded "
+                      f"as registered_unbound_by {reg.registered_unbound_by}", file=sys.stderr)
+            print(f"registered {reg.repo} {reg.branch} -> {reg.session}" + (f" (manager {reg.manager})" if reg.manager else "")
+                  + (f", taken over from {reg.taken_over_from}" if args.takeover and reg.taken_over_from else "")
+                  + (f"; reviewed {reg.reviewed_sha[:12]} by {reg.reviewed_by}" if reg.reviewed_sha else
+                     f"; {unbound_review_note(reg, review_mode(store))}"))
             # A warning, not a refusal: a manager may register from its own
             # checkout, not the one the session pushes from.
             for problem in push_setup_problems(Path.cwd()):
@@ -3484,21 +4684,91 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "close":
             close(store, args.branch)
             print(f"closed {args.repo} {args.branch}")
+        elif args.command == "review":
+            by = os.environ.get("USER", "") + "@" + socket.gethostname()
+            reg = review(store, args.branch, args.sha.strip(), args.reviewer, by, ttl=args.expires_in_hours * 3600)
+            print(f"{reg.repo} {reg.branch}: only {reg.reviewed_sha} lands, reviewed by {reg.reviewed_by}, "
+                  f"until {reg.review_expires}"
+                  + ("; pending: bound, not registered (register it once its remote tip is this sha)"
+                     if reg.state == "pending" else ""))
+        elif args.command == "registrations":
+            # Read-only unless --expire or --expire-stale --yes: no fetch, no write (#492).
+            now = time.time()
+            if args.ls_remote:
+                if args.checkout is None:
+                    raise LandQueueError("--ls-remote reads the tips through a checkout: pass --checkout")
+                branches = [r.branch for r in store.registrations([]) if r.state in ("active", "pending")]
+                tips, source = remote_heads(args.checkout, args.remote, branches), "ls-remote"
+            else:
+                tips, source = known_tips(args.state_dir), "queue state"
+            rows = audit_registrations(store, now, tips, source)
+            if args.stale or args.expire_stale:
+                rows = [r for r in rows if r["stale"]]
+            if args.expire_stale and not args.yes:
+                print("land-queue: --expire-stale writes the record store; add --yes to expire:", file=sys.stderr)
+                for row in rows:
+                    print(f"  {_describe(row)}", file=sys.stderr)
+                return 2
+            print(json.dumps(rows, indent=1) if args.json else "\n".join(_describe(r) for r in rows) or "no registrations")
+            targets = list(args.expire or []) + ([r["branch"] for r in rows if r["branch"]] if args.expire_stale else [])
+            if targets:
+                by = os.environ.get("USER", "") + "@" + socket.gethostname()
+                only = (lambda reg: bool(stale_reasons(reg, tips.get(reg.branch), now))) if args.expire_stale and not args.expire else None
+                expired = expire_registrations(store, list(dict.fromkeys(targets)), by, now, only)
+                for branch in expired:
+                    print(f"land-queue: expired {args.repo} {branch} (by {by})", file=sys.stderr)
+                missing = sorted(set(targets) - set(expired))
+                if missing:
+                    print(f"land-queue: not expired (not active or pending, or no longer stale): {', '.join(missing)}",
+                          file=sys.stderr)
         elif args.command == "status":
             store.refresh()
+            modes: list[str | None] = []
+
+            def mode() -> str | None:
+                # Read from the lease once, and only when a line depends on it.
+                if not modes:
+                    modes.append(review_mode(store))
+                return modes[0]
+
             if not args.branch:
                 for line in queue_health(store, time.time()):
                     print(line)
-            for reg in store.registrations():
+            for reg in store.registrations([]):
                 if args.branch and reg.branch != args.branch:
                     continue
                 landed = f"landed {reg.last_landed_snapshot[:12]} as {reg.last_landed_merge[:12]} at {reg.last_landed_at}" if reg.last_landed_snapshot else "nothing landed yet"
-                print(f"{reg.branch} [{reg.state}] {reg.session}: {landed}")
-                bounces = sorted((store.root / "bounces" / reg.branch).glob("*.toml"), key=lambda p: p.stat().st_mtime)
+                if reg.state == "pending":
+                    print(f"{reg.branch} [pending: bound, not registered]: {landed}")
+                    print(f"  binding: {reg.reviewed_sha[:12] if reg.reviewed_sha else 'none'} by "
+                          f"{reg.reviewed_by or '?'} until {reg.review_expires or '?'}; never landed while pending")
+                else:
+                    print(f"{reg.branch} [{reg.state}] {reg.session}: {landed}")
+                if reg.state == "active" and reg.registered_unbound_by:
+                    print(f"  registered unbound (--allow-unbound) by {reg.registered_unbound_by} at "
+                          f"{reg.registered_unbound_at}, tip {(reg.registered_unbound_tip or 'none')[:12]}")
+                if reg.state == "active":
+                    expires = _parse_iso(reg.review_expires)
+                    expired = "expired, still guarding" if mode() == "off" else "EXPIRED"
+                    print(f"  review: {reg.reviewed_sha[:12]} by {reg.reviewed_by}, "
+                          + (expired if expires is None or expires <= time.time() else f"until {reg.review_expires}")
+                          if reg.reviewed_sha else f"  review: none; {unbound_review_note(reg, mode())}")
+                where = store.root / "bounces" / reg.branch
+                bounces = [] if store.through_symlink(where) or not where.is_dir() else sorted(
+                    (p for p in where.glob("*.toml") if not p.is_symlink() and p.is_file()), key=lambda p: p.stat().st_mtime)
                 for path in bounces[-3:]:
-                    data = tomllib.loads(path.read_text(encoding="utf-8"))
-                    print(f"  bounced {data['snapshot'][:12]} at {data['at']}: {data['reason']}")
+                    try:
+                        data = tomllib.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+                        print(f"  unreadable bounce record {path.name}")
+                        continue
+                    print(_typed(f"  bounced {str(data.get('snapshot', '?'))[:12]} at {data.get('at', '?')}: "
+                                 f"{data.get('reason', '?')}"))
         elif args.command == "run":
+            too_old = git_version_problem(subprocess.run(["git", "version"], capture_output=True, text=True,
+                                                         check=False).stdout)
+            if too_old:
+                raise LandQueueError(too_old)
             gate_lease = None
             if not args.no_gate_lease:
                 gate_lease = gate_lease_prefix(memory=args.gate_lease_memory, width=args.gate_lease_width)
@@ -3534,7 +4804,18 @@ def main(argv: list[str] | None = None) -> int:
                 hold=not args.no_hold,
                 app_key=args.app_key,
                 gate_lease=gate_lease,
+                require_review=not args.no_require_review,
+                enforce_unbound_since=enforce_unbound_since(args.enforce_unbound_since),
+                managed_hook_sha256=args.managed_hook_sha256,
+                submodule_urls=tuple(args.submodule_url),
             )
+            if args.no_require_review and _dt.datetime.now(_dt.timezone.utc).date().isoformat() >= TRANSITION_ENDS:
+                print(f"land-queue: WARNING: --no-require-review is given on or after {TRANSITION_ENDS}, when the "
+                      f"transition ends: remove it from the unit", file=sys.stderr)
+            if args.no_require_review:
+                print(f"land-queue: WARNING: --no-require-review: unbound registered tips land without a review; a "
+                      f"binding still guards (until {TRANSITION_ENDS}) (#492); land-status shows REVIEW NOT REQUIRED",
+                      file=sys.stderr)
             Queue(config).run(once=args.once)
     except LandQueueError as error:
         print(f"land-queue: {error}", file=sys.stderr)

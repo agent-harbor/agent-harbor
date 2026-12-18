@@ -1,0 +1,104 @@
+#+TITLE: A daemon-owned mirror's daily gc runs under the 60-second probe-timeout and is SIGKILLed at it, so a large mirror is never maintained and the gc is retried at every round
+# cspell:ignore blobless
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/ah-repository-fetcher/src/mirror.rs= (=DaemonMirrors::maintain_if_due=, =DaemonMirrors::after_round=), =crates/ah-repository-fetcher/src/fetcher.rs= (=observe=)
+  :spec: =specs/Repository-State-Fetcher.md= § "Daemon-owned mirrors (default)" (daily =git maintenance run --task=gc=); § "Credentials" (per-process limits)
+  :kind: gap
+  :severity: medium
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  =observe= builds its local runner as =base.with_timeout(settings.probe_timeout)=
+  (crates/ah-repository-fetcher/src/fetcher.rs:997@56b0a9b1b7) and passes
+  it to =location.after_round(&local, &mirror)= (fetcher.rs:1125@56b0a9b1b7).
+  =DaemonMirrors::after_round= calls =maintain_if_due(git, mirror, false)=
+  (crates/ah-repository-fetcher/src/mirror.rs:514@56b0a9b1b7), which runs
+  =git -c repack.writeBitmaps=false maintenance run --task=gc --quiet= with
+  that runner and writes the =rsf-maintained-at= stamp only when the command
+  succeeds (mirror.rs:309-341@56b0a9b1b7). The runner is a no-prompt,
+  detached runner with no termination grace (only pool processes get
+  =with_termination_grace=), so at the limit
+  =ah_proc_contain::bounded_output= kills the process group with =SIGKILL=
+  (crates/ah-proc-contain/src/bounded_output.rs:554@56b0a9b1b7). The
+  failure is only logged ("mirror upkeep failed", fetcher.rs:1127).
+
+  Consequences, for any mirror whose gc takes longer than =probe-timeout=
+  (default 60 s, and the gc runs at niceness +10 and idle I/O class):
+  - the stamp is never written, so the gc is due again at the very next
+    round and is killed again, every =interval= (5 minutes), each time
+    holding the mirror's lock and a =max-concurrent= slot for the full
+    minute;
+  - a =SIGKILL= leaves Git's lock and temporary files in place. By Git's
+    =builtin/gc.c= (=maintenance_run_tasks=), a =git maintenance run= that
+    finds =objects/maintenance.lock= present returns 0 without running a
+    task (silently under =--quiet=); if so, after the first kill every later
+    "maintenance" succeeds, the stamp is written daily, and the mirror is
+    never gc'd again. Killed repacks may also leave =objects/pack/.tmp-*=
+    files that later repacks (other pids) do not remove.
+
+  Impact: unbounded mirror growth and a wasted minute of CPU/IO per round on
+  exactly the mirrors that need gc most; silent
+
+* Expected
+  Not specified. Proposed: the spec gives "local commands" the
+  =probe-timeout= (specs/Repository-State-Fetcher.md:596@56b0a9b1b7) and
+  separately requires a daily gc (:319@56b0a9b1b7) without saying the gc
+  must be able to finish. The gc should run with its own, larger bound (at
+  least =fetch-timeout=), end with =SIGTERM= and a grace (as pool writes
+  do, so Git removes =maintenance.lock= and its temporary packs), back off
+  after a failure instead of retrying at every round, and clear a stale
+  =objects/maintenance.lock= the fetcher itself left (it is the mirror's
+  only writer, under its own lock).
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - Reading as above; =DETACHED_DEFAULT_LIMIT= is not involved because the
+    runner carries =probe_timeout=.
+  - Test gap: =daemon_mirrors_are_blobless_namespaced_maintained_and_retired=
+    (crates/ah-repository-fetcher/tests/mirrors.rs:50@56b0a9b1b7) runs the
+    gc on a tiny mirror only.
+
+* Related
+  - =specs/Repository-State-Fetcher.md= § "Reprobuild clone-cache mode"
+    rule 5 (the pool's SIGTERM + 3 s grace rationale, which applies here
+    too).
+
+* Confirmation
+
+  Not yet confirmed. Reproduction idea from the audit: set
+  =repository-fetcher.probe-timeout = "2s"= (or use a mirror of a large
+  repository such as linux.git blob-less with the default 60 s), age the
+  =rsf-maintained-at= stamp by a day, let a round run; observe the "mirror
+  upkeep failed ... did not finish within" warning at every following
+  round, =objects/maintenance.lock= left in the mirror, and, after
+  restoring a large timeout, that =git maintenance run --task=gc --quiet=
+  exits 0 while =git count-objects -v= shows the pack count unchanged.
+
+  What would demonstrate it as a test: an integration test in
+  =crates/ah-repository-fetcher/tests/mirrors.rs=, beside
+  =daemon_mirrors_are_blobless_namespaced_maintained_and_retired=, that
+  drives =observe= over a daemon-owned mirror with a short =probe-timeout=
+  and a gc made slower than it (a mirror with many loose objects and
+  packs, or a wrapper =git= that sleeps in =maintenance run=), with the
+  stamp aged past a day. Asserting the proposed behaviour:
+  - Assertion 1 (bound): the gc completes and =rsf-maintained-at= is
+    written, because the gc runs under its own bound rather than
+    =probe-timeout=. Today it is killed and the stamp is not written.
+  - Assertion 2 (backoff): after a forced gc failure, the next round does
+    not start another gc. Today it does, every =interval=.
+  - Assertion 3 (clean stop): when the gc is stopped at its bound, the
+    mirror holds no =objects/maintenance.lock= and no =objects/pack/.tmp-*=
+    afterwards, and a later gc actually repacks (pack count drops).
+  Control: the same test with a tiny mirror whose gc finishes well inside
+  =probe-timeout= writes the stamp and leaves no lock, today and after the
+  fix. Linux and macOS (the gc's nice and idle I/O class differ by
+  platform).

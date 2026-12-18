@@ -42,6 +42,8 @@ import type {
   PresetDescription,
 } from '@agent-harbor/rest-client';
 
+import { format, t, tn } from '../l10n';
+
 export type { PolicyPreview };
 
 /** The REST calls the page makes. */
@@ -82,22 +84,51 @@ export type PolicyStage = 'loading' | 'editing' | 'reviewing' | 'saving' | 'save
 /** A source in words, for the table's source column. */
 export function describeSource(source: EffectSource): string {
   switch (source.kind) {
-    case 'entry':
-      return `entry ${source.key}`;
-    case 'preset':
-      return `preset ${source.preset} (${source.key})`;
+    case 'entry': {
+      const key = source.key;
+      return format(
+        t({
+          comment: 'key: the policy entry key, e.g. a capability name or family:x',
+        })`entry ${key}`,
+      );
+    }
+    case 'preset': {
+      const preset = source.preset;
+      const key = source.key;
+      return format(
+        t({
+          comment: 'preset: the policy preset name; key: the entry key inside it',
+        })`preset ${preset} (${key})`,
+      );
+    }
     case 'default':
-      return 'default';
-    case 'refines':
-      return `refines ${source.capability}`;
-    case 'sessionDeny':
-      return `session deny (${source.by})`;
-    case 'cap':
+      return format(t({ ctx: 'policy source' })`default`);
+    case 'refines': {
+      const capability = source.capability;
+      return format(
+        t({ comment: 'capability: the capability name this one refines' })`refines ${capability}`,
+      );
+    }
+    case 'sessionDeny': {
+      const by = source.by;
+      return format(
+        t({ comment: 'by: who denied the capability for the session' })`session deny (${by})`,
+      );
+    }
+    case 'cap': {
+      const key = source.key;
       return source.layer === 'workspace-file'
-        ? `workspace file (${source.key})`
-        : `organization cap (${source.key})`;
+        ? format(
+            t({
+              comment: 'key: the entry key in the workspace policy file',
+            })`workspace file (${key})`,
+          )
+        : format(
+            t({ comment: 'key: the entry key of the organization cap' })`organization cap (${key})`,
+          );
+    }
     default:
-      return 'unknown';
+      return format(t({ ctx: 'policy source' })`unknown`);
   }
 }
 
@@ -305,7 +336,9 @@ export class CapabilityPolicyVM {
       if (this._preview.confirmation === 'passkey') {
         if (!this._api.confirmWithPasskey) {
           throw new Error(
-            'This deployment confirms the person with a passkey, and none is available here',
+            format(
+              t`This deployment confirms the person with a passkey, and none is available here`,
+            ),
           );
         }
         await this._api.confirmWithPasskey();
@@ -315,7 +348,7 @@ export class CapabilityPolicyVM {
       this._preview = undefined;
       await this.load();
       this._stage = 'saved';
-      this._notice = 'The policy was saved.';
+      this._notice = format(t`The policy was saved.`);
       if (loosened) {
         this._pending = await this._api.listPendingSettlements(this._workspace);
         // The ones the admin may approve start selected; the admin chooses.
@@ -331,7 +364,11 @@ export class CapabilityPolicyVM {
       // nothing of this change was written (APR-AREQ11).
       this._error =
         status === 409
-          ? `Another change was saved first: ${message}. Reload the policy and apply your change again.`
+          ? format(
+              t({
+                comment: 'message: the server error text',
+              })`Another change was saved first: ${message}. Reload the policy and apply your change again.`,
+            )
           : message;
       this._stage = 'reviewing';
       return false;
@@ -363,8 +400,14 @@ export class CapabilityPolicyVM {
     try {
       const result = await this._api.settlePending([...this._selected], this._workspace);
       for (const id of result.settled ?? []) this._selected.delete(id);
-      const settled = result.settled?.length ?? 0;
-      this._notice = `Approved ${settled} pending request${settled === 1 ? '' : 's'} as your own approval${settled === 1 ? '' : 's'}.`;
+      const count = result.settled?.length ?? 0;
+      this._notice = format(
+        tn(
+          'Approved {$count} pending request as your own approval.',
+          'Approved {$count} pending requests as your own approvals.',
+          { count },
+        ),
+      );
       this._pending = {
         ...result,
         items: result.items.filter(item => !result.settled?.includes(item.requestId)),

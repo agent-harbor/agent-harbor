@@ -116,12 +116,16 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // Its handler authorizes it itself — single-user servers only, and only
     // the session's recorded origin may register it again
     // (`handlers::direct_sessions`).
+    // A launcher's registration of its session's connector record (M8 E2b)
+    // is authorized by its registration token, which names the session and
+    // its organization (`handlers::session_connector_records`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
             | "/api/v1/sessions/:id/direct"
+            | "/api/v1/sessions/:id/connector-record"
     ) {
         return false;
     }
@@ -1746,10 +1750,13 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::ProxyOverloadHold(_) => "proxy_overload_hold",
+        SessionEvent::OverloadResume(_) => "overload_resume",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
         SessionEvent::SessionSupervision(_) => "session_supervision",
+        SessionEvent::AntiHalting(_) => "anti_halting",
     }
 }
 
@@ -2004,6 +2011,23 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::ProxyOverloadHold(event) => format!(
+            "Provider overload {}{}: {} hand-offs, held {} ms",
+            String::from_utf8_lossy(&event.phase),
+            if event.outcome.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", String::from_utf8_lossy(&event.outcome))
+            },
+            event.handoffs,
+            event.held_ms
+        ),
+        SessionEvent::OverloadResume(event) => format!(
+            "Overload resume {}: {}",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.reason)
+        ),
+        SessionEvent::AntiHalting(event) => format!("Anti-halting: {}", event.display_summary()),
         SessionEvent::SessionSupervision(event) => {
             format!("Supervision: {}", String::from_utf8_lossy(&event.phase))
         }
@@ -4141,7 +4165,9 @@ pub(crate) fn sort_session_events_chronologically(events: &mut Vec<SessionEvent>
 }
 
 /// The time each event of one session's history (the events of one store,
-/// in that store's order) is ordered by: its `timestamp`, except for the
+/// in that store's order) is ordered by, in milliseconds: the time it is
+/// served with ([`session_event_timestamp_ms`], which reads a `timestamp`
+/// in whole seconds as the start of its second), except for the
 /// spend circuit-breaker events (a trip, an approval, a soft warning)
 /// recorded before M5 round E, which carried whole seconds while every other
 /// lifecycle event carries milliseconds (`specs/Spend-Circuit-Breakers.md`
@@ -4180,24 +4206,47 @@ pub(crate) fn chronological_keys(events: &[SessionEvent]) -> Vec<u64> {
     let mut keys = vec![0; events.len()];
     let mut next_key: Option<u64> = None;
     for (index, event) in events.iter().enumerate().rev() {
-        let key = match event {
+        // The key, and whether a seconds-era budget event stored before
+        // this one may take it: only a millisecond time of this event's own.
+        let (key, in_second) = match event {
             SessionEvent::BudgetCircuitBreakerTripped(trip)
                 if trip.timestamp < SECONDS_TIMESTAMP_BOUND
                     && trip.timestamp == trip.tripped_at_ms / 1_000 =>
             {
-                trip.tripped_at_ms
+                (trip.tripped_at_ms, true)
             }
             SessionEvent::BudgetOverrideApproved(_) | SessionEvent::SpendWarning(_)
                 if event.timestamp() < SECONDS_TIMESTAMP_BOUND =>
             {
                 let second = event.timestamp().saturating_mul(1_000);
                 let last = second.saturating_add(999);
-                next_key.filter(|next| (second..=last).contains(next)).unwrap_or(last)
+                (
+                    next_key.filter(|next| (second..=last).contains(next)).unwrap_or(last),
+                    true,
+                )
             }
-            other => other.timestamp(),
+            // Every other event at the millisecond time it is served with
+            // ([`session_event_timestamp_ms`]): the events dated in whole
+            // seconds (the badge, usage and deep-research events, whose
+            // specs keep that unit) at the start of their second. Keyed by
+            // the raw seconds they sorted ahead of every millisecond event
+            // of the session, so the history's order disagreed with the
+            // times it serves (`specs/REST-Service/API.md` § "Paginated
+            // Event History";
+            // `issues/2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-millisecond-event-in-the-history.org`).
+            //
+            // Such a start of a second says nothing of where in that second
+            // a seconds-era approval stored before it came; taken, it would
+            // sort the approval before the trip of that second it released.
+            // So it is not offered to one, which falls to the end of its
+            // second as it did when these events were keyed by raw seconds.
+            other => (
+                session_event_timestamp_ms(other),
+                other.timestamp() >= SECONDS_TIMESTAMP_BOUND,
+            ),
         };
         keys[index] = key;
-        next_key = Some(key);
+        next_key = in_second.then_some(key);
     }
     keys
 }
@@ -15845,14 +15894,14 @@ impl TerminalWsQuery {
 
     /// Whether the client asked for `mode=auto`: read-write if the caller may
     /// type, else read-only (API.md § "Attach Session Terminal").
-    fn is_auto(&self) -> bool {
+    pub(crate) fn is_auto(&self) -> bool {
         self.mode
             .as_deref()
             .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("auto"))
     }
 
     /// Settle `mode=auto` to the mode it resolved to.
-    fn settle_mode(&mut self, mode: ah_passthrough_protocol::attach::AttachMode) {
+    pub(crate) fn settle_mode(&mut self, mode: ah_passthrough_protocol::attach::AttachMode) {
         use ah_passthrough_protocol::attach::AttachMode;
         self.mode = Some(
             match mode {
@@ -15902,7 +15951,7 @@ pub const AUTO_READ_ONLY_REASON: &str = "You can watch this session; typing into
 /// Resolve `mode=auto` for a caller with `grants`: read-write when it may
 /// type, else read-only, with the reason to show. A caller that may not even
 /// watch is resolved to read-only too, and the ordinary gate then refuses it.
-fn resolve_auto_mode(
+pub(crate) fn resolve_auto_mode(
     grants: &ah_passthrough_protocol::attach_authz::AttachGrants,
 ) -> (
     ah_passthrough_protocol::attach::AttachMode,
@@ -15939,7 +15988,7 @@ pub(crate) fn terminal_hello(read_only: bool, reason: Option<&str>) -> WsMessage
 
 /// Send `hello` (JSON framing only) on a freshly upgraded socket; `false` when
 /// the client is already gone.
-async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
+pub(crate) async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
     match hello {
         Some(hello) => socket.send(hello.clone()).await.is_ok(),
         None => true,
@@ -16401,7 +16450,7 @@ async fn relay_terminal_ws_binary(
 /// that recorded only denials would answer "who was refused" while leaving
 /// "who attached to this agent, and when" unanswerable — which is the question
 /// an incident actually starts from.
-async fn gate_attach_permission(
+pub(crate) async fn gate_attach_permission(
     state: &AppState,
     tenant_ctx: &TenantContext,
     principal: &crate::middleware::tenant::AuthenticatedTenantPrincipal,
@@ -16523,7 +16572,7 @@ pub fn attach_grants_for_role_for_test(
 }
 
 /// The grants a membership role carries for attachment.
-fn attach_grants_for_role(
+pub(crate) fn attach_grants_for_role(
     role: Option<&str>,
 ) -> ah_passthrough_protocol::attach_authz::AttachGrants {
     ah_passthrough_protocol::attach_authz::AttachGrants {
@@ -17052,7 +17101,7 @@ pub fn decode_framed_for_test(bytes: &[u8]) -> Option<TaskManagerMessage> {
 }
 
 /// The length-prefixed SSZ bytes for one frame, exactly as the socket carries.
-fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
+pub(crate) fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
     use ssz::Encode;
     let body = msg.as_ssz_bytes();
     let mut framed = Vec::with_capacity(4 + body.len());
@@ -17765,11 +17814,11 @@ struct HistoryPage {
     oldest_timestamp: u64,
 }
 
-/// The newest `limit` events of a chronologically sorted history that are
-/// older than `before` (milliseconds).
+/// The newest `limit` events of a session's history that are older than
+/// `before` (milliseconds), in the time order of [`chronological_keys`].
 ///
 /// The cursor is compared with the time the history is sorted by
-/// ([`chronological_keys`], read as milliseconds), not with each event's
+/// ([`chronological_keys`], in milliseconds), not with each event's
 /// served `timestamp`: a budget event recorded in whole seconds before M5
 /// round E is sorted at its millisecond time, and a cursor taken from the
 /// start of its second would skip the events sorted between that and it.
@@ -17785,11 +17834,17 @@ fn session_history_page(
     before: Option<u64>,
     limit: usize,
 ) -> HistoryPage {
-    let cursor_ms: Vec<u64> =
-        chronological_keys(&events).into_iter().map(event_timestamp_to_ms).collect();
-    let filtered: Vec<(SessionEvent, u64)> = events
+    // The keys are milliseconds already ([`chronological_keys`]).
+    let cursor_ms: Vec<u64> = chronological_keys(&events);
+    let mut keyed: Vec<(SessionEvent, u64)> = events.into_iter().zip(cursor_ms).collect();
+    // A history drawn from one source alone keeps that store's order
+    // ([`merge_session_event_sources`]), which need not be time order;
+    // paged in it, the cursor skips events. The sort is stable, so events of
+    // one key keep their stored order, and a history already interleaved
+    // ([`interleaved_by_store_keys`]) is left as it is.
+    keyed.sort_by_key(|(_, at)| *at);
+    let filtered: Vec<(SessionEvent, u64)> = keyed
         .into_iter()
-        .zip(cursor_ms)
         .filter(|(_, at)| before.is_none_or(|before| *at < before))
         .collect();
     let at = |index: usize| filtered[index].1;

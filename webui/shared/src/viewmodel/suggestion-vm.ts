@@ -30,6 +30,8 @@ import type {
   SubmitSuggestionResponse,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -106,10 +108,33 @@ export interface SuggestionVMConfig {
  * `(<category>)` suffix (`Alice (guest) (refactor)`).
  */
 export function suggesterAttribution(suggestion: Suggestion): string {
-  const kind = suggestion.suggesterKind ? ` (${suggestion.suggesterKind})` : '';
+  const name = suggestion.suggesterDisplay;
+  // The kind is the server's participant-kind key (`guest`), shown as it is.
+  const kind = suggestion.suggesterKind;
   const category = suggestion.category?.trim();
-  const categorySuffix = category ? ` (${category})` : '';
-  return `${suggestion.suggesterDisplay}${kind}${categorySuffix}`;
+  if (kind && category) {
+    return format(
+      t({
+        comment:
+          'name: the suggester display name; kind: their participant kind (guest); category: the request category',
+      })`${name} (${kind}) (${category})`,
+    );
+  }
+  if (kind) {
+    return format(
+      t({
+        comment: 'name: the suggester display name; kind: their participant kind (guest)',
+      })`${name} (${kind})`,
+    );
+  }
+  if (category) {
+    return format(
+      t({
+        comment: 'name: the suggester display name; category: the request category',
+      })`${name} (${category})`,
+    );
+  }
+  return name;
 }
 
 /** Whether a proposal is still awaiting an approval decision. */
@@ -277,7 +302,7 @@ export class SuggestionVM {
     if (!this.canDecide(suggestionId)) return false;
     if (!this._approver) {
       this._states.set(suggestionId, 'error');
-      this._errors.set(suggestionId, 'No suggestion approver configured');
+      this._errors.set(suggestionId, format(t`No suggestion approver configured`));
       return false;
     }
 
@@ -313,7 +338,7 @@ export class SuggestionVM {
     if (!this.canDecide(suggestionId)) return false;
     if (!this._dismisser) {
       this._states.set(suggestionId, 'error');
-      this._errors.set(suggestionId, 'No suggestion dismisser configured');
+      this._errors.set(suggestionId, format(t`No suggestion dismisser configured`));
       return false;
     }
 
@@ -368,7 +393,7 @@ export class SuggestionVM {
     if (this.isComposerSubmitting) return undefined;
     if (!this._submitter) {
       this._composerState = 'error';
-      this._composerError = 'No suggestion submitter configured';
+      this._composerError = format(t`No suggestion submitter configured`);
       return undefined;
     }
 

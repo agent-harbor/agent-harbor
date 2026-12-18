@@ -237,6 +237,36 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_inbox(server).await
     }
 
+    async fn captcha_ledger_post(
+        &self,
+        server: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        let Some(device_id) = self.device_id() else {
+            return Err(FleetUpstreamError::Unavailable {
+                server: server.to_string(),
+                detail: "this machine's device id is not known yet".to_string(),
+            });
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        let value = reqwest::header::HeaderValue::from_str(device_id).map_err(|_| {
+            FleetUpstreamError::Unavailable {
+                server: server.to_string(),
+                detail: "this machine's device id is not a header value".to_string(),
+            }
+        })?;
+        headers.insert(
+            ah_rest_api_contract::direct_sessions::DIRECT_SESSION_ORIGIN_HEADER,
+            value,
+        );
+        client
+            .request_json_with_headers(reqwest::Method::POST, path, headers, Some(body))
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     fn sessions(&self) -> Vec<FleetSession> {
         self.fleet_sessions()
     }
@@ -330,6 +360,16 @@ impl FleetUpstream for UpstreamBroker {
         request: &ah_rest_api_contract::SessionPromptRequest,
     ) -> Result<ah_rest_api_contract::SessionPromptResponse, FleetUpstreamError> {
         self.fleet_prompt_session(server, session_id, request).await
+    }
+
+    async fn respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        self.fleet_respond_to_question(server, session_id, request_id, request).await
     }
 
     fn session_pty(

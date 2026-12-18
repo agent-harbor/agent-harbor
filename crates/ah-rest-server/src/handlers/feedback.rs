@@ -871,10 +871,9 @@ pub async fn create_feedback_for_task(
 /// Create a feedback request on `task_id` and deliver it on the task's origin
 /// channel — the whole of `POST /tasks/{id}/feedback` short of the response.
 ///
-/// Shared with the human-response `wait` operation
-/// (`handlers::operations`), so a wait raises exactly the request a Manager
-/// would: the same validation, the same recorded origin (refused, never
-/// defaulted, when the task has none), the same channel delivery.
+/// The request must name the session that asks it: a request without
+/// `sessionId` is refused with `400` before anything is stored
+/// (`specs/REST-Service/API.md` § "Create a feedback request").
 ///
 /// A `reframes` the caller sends is stored as sent, once the inbox item it
 /// names is an item of the caller's organization (`400` otherwise;
@@ -890,6 +889,43 @@ pub(crate) async fn create_task_feedback(
     ah_rest_api_contract::channels::ChannelOrigin,
 )> {
     request.validate_contract().map_err(ServerError::BadRequest)?;
+    raise_task_feedback(state, tenant_ctx, task_id, request).await
+}
+
+/// Create the feedback request of a human-response `wait` operation
+/// (`handlers::operations`).
+///
+/// The same request a Manager would raise — the same body validation, the
+/// same recorded origin (refused, never defaulted, when the task has none),
+/// the same channel delivery — except that it may name no session. A wait is
+/// started by whoever holds the task's SDK token, including callers that run
+/// in no session at all (a workflow run's node, an `ah exec` script), and the
+/// operation does not record the session of a caller that has one. Such a
+/// request is still an inbox item, listed on its task
+/// (`specs/Agent-Feedback.md` § "Create the request", approved q6).
+pub(crate) async fn create_wait_feedback(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &CreateFeedbackRequest,
+) -> ServerResult<(
+    FeedbackRequestRecord,
+    ah_rest_api_contract::channels::ChannelOrigin,
+)> {
+    request.validate_body().map_err(ServerError::BadRequest)?;
+    raise_task_feedback(state, tenant_ctx, task_id, request).await
+}
+
+/// Store and deliver a request its caller has already validated.
+async fn raise_task_feedback(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &CreateFeedbackRequest,
+) -> ServerResult<(
+    FeedbackRequestRecord,
+    ah_rest_api_contract::channels::ChannelOrigin,
+)> {
     if let Some(reframes) = request.reframes.as_ref() {
         let item = &reframes.inbox_item_id;
         if !crate::handlers::inbox::item_in_organization(state, tenant_ctx, item).await? {
@@ -931,7 +967,7 @@ pub(crate) async fn create_task_feedback(
         questions: questions_json,
         attachments: attachments_json,
         context: request.context.clone(),
-        session_id: request.session_id.clone(),
+        session_id: request.named_session().map(str::to_string),
         content_dir: request.content_dir.clone(),
         timeout: request.timeout.clone(),
         expires_at: request.expires_at.clone(),
@@ -955,6 +991,9 @@ pub(crate) async fn create_task_feedback(
         request.surface_needs(),
     )
     .await?;
+    // A pending request is an `async_feedback` item: the inbox's live
+    // readers re-read it now rather than at their next poll.
+    state.inbox.change_signal().notify_waiters();
     Ok((record, origin))
 }
 
@@ -1179,6 +1218,124 @@ pub async fn respond_to_feedback(
     Path((task_id, feedback_id)): Path<(String, String)>,
     Json(request): Json<RespondToFeedbackRequest>,
 ) -> ServerResult<Json<RespondToFeedbackResponse>> {
+    let inbox = state.inbox.change_signal();
+    let answerer = FeedbackAnswerer {
+        responder_user_id: authenticated
+            .user_id
+            .clone()
+            .or_else(|| principal.0.as_ref().map(|claims| claims.sub.clone())),
+        deliverer: ah_rest_api_contract::SessionDeliverer::Human,
+    };
+    let answered = Box::pin(respond_and_deliver(
+        tenant_ctx,
+        state,
+        task_id,
+        feedback_id,
+        request,
+        answerer,
+    ))
+    .await;
+    // An answered request leaves the inbox as its `async_feedback` item
+    // (`specs/Inbox-Prioritization.md` § How the server serves it), so the
+    // inbox's live readers re-read it now rather than at their next poll.
+    if answered.is_ok() {
+        inbox.notify_waiters();
+    }
+    answered
+}
+
+/// Who answers a feedback request: the responder recorded on it and who the
+/// delivery to its session names.
+pub(crate) struct FeedbackAnswerer {
+    /// The person who answered; `None` for the Manager, which is no user.
+    pub(crate) responder_user_id: Option<String>,
+    /// [`ah_rest_api_contract::SessionDeliverer::Human`] for a person,
+    /// [`ah_rest_api_contract::SessionDeliverer::Manager`] for the Manager.
+    pub(crate) deliverer: ah_rest_api_contract::SessionDeliverer,
+}
+
+/// The Manager's answer to an async feedback request (q7, approved
+/// 2026-12-10; `specs/Manager-Agent.md` § The evaluation scheduler): the same
+/// path as an operator's answer, which validates, records and delivers it to
+/// the session, recorded as the Manager's. The inbox is told it left.
+pub(crate) async fn answer_as_manager(
+    state: &AppState,
+    task_id: &str,
+    feedback_id: i64,
+    response: serde_json::Value,
+) -> ServerResult<RespondToFeedbackResponse> {
+    let answered = Box::pin(respond_and_deliver(
+        TenantContext::default(),
+        state.clone(),
+        task_id.to_string(),
+        feedback_id.to_string(),
+        RespondToFeedbackRequest {
+            response,
+            comment: None,
+        },
+        FeedbackAnswerer {
+            responder_user_id: None,
+            deliverer: ah_rest_api_contract::SessionDeliverer::Manager,
+        },
+    ))
+    .await;
+    if answered.is_ok() {
+        state.inbox.change_signal().notify_waiters();
+    }
+    answered.map(|Json(response)| response)
+}
+
+/// The response body that carries the Manager's free-text `answer` to a
+/// request of `record`'s type, or `None` when it cannot be carried faithfully
+/// and the request stays the operator's: a question takes the text; an
+/// options request takes the option whose id or label the answer names; a
+/// confirmation takes a plain yes or no; an information request takes its
+/// acknowledgement. A related-options request (`questions`) and a custom form
+/// are left to the operator.
+pub(crate) fn manager_response_for(
+    record: &ah_local_db::FeedbackRequestRecord,
+    answer: &str,
+) -> Option<serde_json::Value> {
+    let answer = answer.trim();
+    // Any recorded related questions, parsed or not, leave the request to
+    // the operator: a free-text answer cannot be split across them.
+    if answer.is_empty() || record.questions.is_some() {
+        return None;
+    }
+    match db_to_contract_feedback_type(&record.feedback_type) {
+        FeedbackType::Question => Some(serde_json::json!({ "text": answer })),
+        FeedbackType::Options => {
+            let wanted = answer.to_lowercase();
+            let options = parse_record_options(record)?;
+            let chosen = options.iter().find(|option| {
+                option.id.to_lowercase() == wanted || option.label.to_lowercase() == wanted
+            })?;
+            Some(serde_json::json!({ "selectedOptions": [chosen.id] }))
+        }
+        FeedbackType::Confirmation => {
+            let word = answer.trim_end_matches(['.', '!']).to_lowercase();
+            let confirmed = match word.as_str() {
+                "yes" | "y" | "confirm" | "confirmed" | "true" => true,
+                "no" | "n" | "deny" | "denied" | "false" => false,
+                _ => return None,
+            };
+            Some(serde_json::json!({ "confirmed": confirmed }))
+        }
+        FeedbackType::Information => Some(serde_json::json!({ "acknowledged": true })),
+        // A custom form's fields cannot be filled from one free-text answer.
+        FeedbackType::CustomForm => None,
+    }
+}
+
+/// [`respond_to_feedback`] short of telling the inbox, for `answerer`.
+async fn respond_and_deliver(
+    tenant_ctx: TenantContext,
+    state: AppState,
+    task_id: String,
+    feedback_id: String,
+    request: RespondToFeedbackRequest,
+    answerer: FeedbackAnswerer,
+) -> ServerResult<Json<RespondToFeedbackResponse>> {
     let fid = parse_feedback_id(&feedback_id)?;
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
 
@@ -1214,10 +1371,10 @@ pub async fn respond_to_feedback(
         .resolve_annotations(attachments.as_deref(), options.as_deref())
         .map_err(ServerError::BadRequest)?;
     let comment = request.comment.clone();
-    let responder_user_id = authenticated
-        .user_id
-        .clone()
-        .or_else(|| principal.0.as_ref().map(|claims| claims.sub.clone()));
+    let FeedbackAnswerer {
+        responder_user_id,
+        deliverer,
+    } = answerer;
 
     // A lost success response is safe to retry, but only with the exact
     // source decision that was atomically finalized. A different answer,
@@ -1352,7 +1509,10 @@ pub async fn respond_to_feedback(
         .map_err(|error| ServerError::Internal(format!("failed to serialize response: {error}")))?;
     let message = compose_feedback_message(&response_payload, comment.as_deref());
     let response_event = feedback_response_event(&existing, &response_payload, comment.as_deref());
-    let delivery = crate::session_delivery::deliver_feedback_response(
+    // Boxed for the same reason as the guarded respond route's `send`
+    // (`crate::manager_consent::guarded::respond_to_feedback`): session
+    // delivery's future is large in an unoptimized build.
+    let delivery = Box::pin(crate::session_delivery::deliver_feedback_response(
         state.session_store.clone(),
         state.task_controller.clone(),
         crate::session_delivery::FeedbackResponseRequest {
@@ -1364,8 +1524,9 @@ pub async fn respond_to_feedback(
             response_json: response_json.clone(),
             response_comment: comment.clone(),
             responder_user_id: responder_user_id.clone(),
+            deliverer,
         },
-    )
+    ))
     .await;
     let operation_id = ah_local_db::stable_session_delivery_operation_id(
         tenant_ctx.org_id().as_str(),
@@ -1479,6 +1640,8 @@ pub async fn withdraw_feedback(
 
     let record = withdraw_task_feedback(&state, &tenant_ctx, existing).await?;
 
+    // A withdrawn request leaves the inbox as its `async_feedback` item.
+    state.inbox.change_signal().notify_waiters();
     Ok(Json(WithdrawFeedbackResponse {
         id: record.id.0.to_string(),
         task_id: record.task_id,
@@ -1942,6 +2105,104 @@ pub async fn serve_feedback_kit_md() -> Response<Body> {
 }
 
 #[cfg(test)]
+mod manager_response_tests {
+    //! The body that carries the Manager's free-text answer to each request
+    //! type (q7). Pure: no store, no server.
+    use super::*;
+
+    fn record(
+        feedback_type: ah_local_db::FeedbackType,
+        options: Option<serde_json::Value>,
+        questions: Option<serde_json::Value>,
+    ) -> FeedbackRequestRecord {
+        FeedbackRequestRecord {
+            id: FeedbackRequestId(1),
+            task_id: "task".into(),
+            feedback_type,
+            question: "Which?".into(),
+            options,
+            attachments: None,
+            context: None,
+            session_id: Some("s".into()),
+            content_dir: None,
+            timeout: None,
+            status: ah_local_db::FeedbackStatus::Pending,
+            delivery_operation_id: None,
+            delivery_operation_state: None,
+            response: None,
+            response_comment: None,
+            created_at: "2026-12-12T00:00:00Z".into(),
+            updated_at: "2026-12-12T00:00:00Z".into(),
+            expires_at: None,
+            responder_user_id: None,
+            answered_at: None,
+            origin: None,
+            channel_delivery: None,
+            relayed_from: None,
+            exploration: None,
+            questions,
+            reframes: None,
+        }
+    }
+
+    /// Each type takes the body its validation asks for, and an answer that
+    /// names no option, a yes-or-no question answered otherwise, and a
+    /// related-options request are left to the operator (`None`).
+    ///
+    /// Fails if an answer is forced into a type that cannot carry it, which
+    /// would answer the agent with something the Manager did not say.
+    #[test]
+    fn the_managers_answer_is_carried_only_where_it_fits() {
+        use ah_local_db::FeedbackType as T;
+        let options = Some(serde_json::json!([
+            { "id": "v1", "label": "Schema v1" },
+            { "id": "v2", "label": "Schema v2" },
+        ]));
+        assert_eq!(
+            manager_response_for(&record(T::Question, None, None), " Use v2. "),
+            Some(serde_json::json!({ "text": "Use v2." }))
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Options, options.clone(), None), "schema v2"),
+            Some(serde_json::json!({ "selectedOptions": ["v2"] }))
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Options, options.clone(), None), "V1"),
+            Some(serde_json::json!({ "selectedOptions": ["v1"] }))
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Options, options, None), "something else"),
+            None
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Confirmation, None, None), "Yes."),
+            Some(serde_json::json!({ "confirmed": true }))
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Confirmation, None, None), "maybe"),
+            None
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Information, None, None), "noted"),
+            Some(serde_json::json!({ "acknowledged": true }))
+        );
+        assert_eq!(
+            manager_response_for(&record(T::Question, None, None), "   "),
+            None
+        );
+        assert_eq!(
+            manager_response_for(&record(T::CustomForm, None, None), "anything"),
+            None
+        );
+        let related = Some(serde_json::json!([{ "id": "q1", "question": "A?", "options": [] }]));
+        assert_eq!(
+            manager_response_for(&record(T::Options, None, related), "anything"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ah_local_db::{CreateTaskParams, TaskId, TaskStore};
@@ -2026,6 +2287,7 @@ mod tests {
         let mut request: CreateFeedbackRequest = serde_json::from_value(serde_json::json!({
             "type": "question",
             "question": "Which layout did you mean?",
+            "sessionId": "session-from-launcher",
         }))
         .expect("question request parses");
         request.origin = origin;
@@ -2232,6 +2494,7 @@ mod tests {
             serde_json::json!({
                 "type": "question",
                 "question": "Is this the change you want on the settings screen?",
+                "sessionId": "session-from-launcher",
                 "attachments": [mockup]
             })
         };

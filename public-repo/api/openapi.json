@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.19"
+    "version": "0.6.29"
   },
   "servers": [
     {
@@ -555,6 +555,16 @@
           },
           "409": {
             "description": "Fleet requirements cannot be satisfied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            }
+          },
+          "423": {
+            "description": "The vault is locked, so the task's one-off provider key cannot be held for the session's recovery; the problem's `code` is `vault-locked` and nothing was created",
             "content": {
               "application/json": {
                 "schema": {
@@ -3395,6 +3405,15 @@
             "description": "How many resets are usable now: Codex's banked count (`3 banked`),\nClaude's usable grant count (usually 0 or 1, `1 available`). 0 is a\nreading: the account has the feature and nothing usable now.",
             "minimum": 0
           },
+          "banked_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Every banked reset, usable now or not (Claude's `cedar_ember` grants'\n`resets_left` summed; milestone CLD-M10, AL-AREQ17), from the\nbanked-expiry row; `null` when the provider states no grants.",
+            "minimum": 0
+          },
           "confirmed": {
             "type": "boolean",
             "description": "Whether the provider's field mapping is confirmed: `true` for Codex,\nwhose client source reads the count exactly as stored; `false` for\nClaude, whose mapping is read from its client bundle and marked U\n(unconfirmed) until a live observation confirms it."
@@ -3402,6 +3421,21 @@
           "device_id": {
             "type": "string",
             "description": "The device that observed it."
+          },
+          "expires_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the soonest banked reset expires (Unix milliseconds; the soonest\n`ends_at` of a grant with resets left); `null` when none states one."
+          },
+          "expiring_window": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The windows the soonest-expiring grant clears (`five_hour,seven_day`)."
           },
           "freshness": {
             "type": "string",
@@ -4952,8 +4986,7 @@
           "Acp",
           "CloudCodex",
           "CloudCopilot",
-          "CloudCursor",
-          "CloudJules"
+          "CloudCursor"
         ]
       },
       "AgentSoftwareBuild": {
@@ -6182,7 +6215,8 @@
           "captcha",
           "site_pack",
           "site_pack_promotion",
-          "site_pack_publication"
+          "site_pack_publication",
+          "setup_plan"
         ]
       },
       "ApprovalSurface": {
@@ -6674,7 +6708,8 @@
         "enum": [
           "turn_ended",
           "question_pending",
-          "unknown"
+          "unknown",
+          "login_expired"
         ]
       },
       "BadgeForgeKind": {
@@ -11035,6 +11070,9 @@
       "CreateFeedbackRequest": {
         "type": "object",
         "description": "Request body for creating a new feedback request.\n\nPOST /api/v1/tasks/{id}/feedback",
+        "required": [
+          "sessionId"
+        ],
         "properties": {
           "attachments": {
             "type": [
@@ -11110,11 +11148,8 @@
             ]
           },
           "sessionId": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Optional session ID that created this request"
+            "type": "string",
+            "description": "The session that asks. Every feedback request names its session, so an\nasync request is an inbox item of that session; a request without it\nis refused with `400`."
           },
           "timeout": {
             "type": [
@@ -17462,6 +17497,10 @@
               }
             ]
           },
+          "blockingLive": {
+            "type": "boolean",
+            "description": "Whether the item is a question a running agent is blocked on now: a\n`blocked_question` whose session's agent process is live (not\nstopped, interrupted, completed, failed or cancelled). Such an item\nranks above every other item, since answering it unblocks a running\nagent (`specs/Inbox-Prioritization.md` § \"Live blocking questions\",\nIP-AREQ R94). Always serialized; `false` from a server that predates\nit."
+          },
           "boost": {
             "oneOf": [
               {
@@ -17612,12 +17651,34 @@
             ],
             "description": "The question's text, for a blocked question."
           },
+          "questionPayload": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxQuestionPayload",
+                "description": "The question as the agent asked it, for a `blocked_question`: its\nkind, prompt and options (with their ids, which an answer may name in\n`optionIds`), so another surface can render the agent's own choices.\nAbsent when the server recorded no question event for the wait."
+              }
+            ]
+          },
           "requestId": {
             "type": [
               "string",
               "null"
             ],
             "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
+          },
+          "rotation": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxLoginRotation",
+                "description": "The credential rotation of an [`InboxItemKind::LoginExpired`] item\n(`specs/Session-Activity-States.md` § An expired login)."
+              }
+            ]
           },
           "security": {
             "oneOf": [
@@ -17637,6 +17698,13 @@
             ],
             "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
           },
+          "serverOrigin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base URL of the connected server the item lives on, alongside\n`server`: the catalog entry's `url` with any path prefix, and no\nuserinfo, query, fragment or trailing `/`. A client opens an item with\nno `session` under it (an `unreviewed_note` at\n`<serverOrigin>/notes?note=<id>`). Absent for the daemon's own items\n(`specs/REST-Service/API.md` § Inbox; approved 2026-12-10)."
+          },
           "session": {
             "oneOf": [
               {
@@ -17647,6 +17715,20 @@
                 "description": "The session the item belongs to. Absent on an item no session raised:\nan [`InboxItemKind::UnreviewedNote`], and a\n[`InboxItemKind::CallVerdict`] of a call no session started; the\nitem's `explanation` names it then (`specs/REST-Service/API.md`\n§ Inbox)."
               }
             ]
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task of an [`InboxItemKind::AsyncFeedback`] item whose request\nnames no session (`feedback:<requestId>`): the item carries its task\nin place of a session. Absent on every item that has a session\n(`specs/REST-Service/API.md` § Inbox)."
+          },
+          "taskTitle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "That task's title, its prompt's first line, beside [`Self::task_id`]."
           }
         }
       },
@@ -17658,6 +17740,7 @@
           "ended_turn",
           "permission_gate",
           "login_request",
+          "login_expired",
           "approval_request",
           "async_feedback",
           "budget_approval_required",
@@ -17667,6 +17750,40 @@
           "call_verdict",
           "unreviewed_note"
         ]
+      },
+      "InboxLoginRotation": {
+        "type": "object",
+        "description": "The credential rotation of an [`InboxItemKind::LoginExpired`] item\n(`specs/Session-Activity-States.md` § An expired login): what rotation did\nabout the session's expired login, and what it leaves to the operator.",
+        "required": [
+          "outcome"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the operator can do besides completing the login request:\n`send_login` (send `/login` to the agent, whose sign-in then waits as\na `login` prompt)."
+          },
+          "loginRequestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The login request rotation raised to renew the session's login\n(`GET /api/v1/login-requests/{id}`), for `login_requested`."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`rotating` while rotation runs; `login_requested` once it could not\nswitch the account and raised a login request to renew the login\n([`InboxLoginRotation::login_request_id`]), whose completion resumes\nthe session; `needs_operator` when it could do neither. A rotation\nthat switched the account, or whose login request completed, resumes\nthe session, whose wait then leaves the inbox."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why rotation left the item to the operator: `holder_unreachable` (no\nremote proxy of the organization serves the session, such as the\nagent's own login behind this host's local proxy), `no_alternate`,\n`pinned` (the session was launched with a named account), or the\nswitch's other failure codes."
+          }
+        }
       },
       "InboxManagerComposing": {
         "type": "object",
@@ -17768,6 +17885,37 @@
           "surface": {
             "type": "string",
             "description": "Where it was captured (`phone-app`, `webui`, …)."
+          }
+        }
+      },
+      "InboxQuestionPayload": {
+        "type": "object",
+        "description": "An inbox item's `questionPayload`: the question its agent is blocked on,\nas the agent's question event carried it.",
+        "required": [
+          "kind",
+          "prompt"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SessionAgentQuestionKind"
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen (`multi_choice`)."
+          },
+          "native": {
+            "type": "boolean",
+            "description": "Whether the agent drew the question in its own terminal UI (a\nnative-TUI park, answered by keystrokes the recorder types) rather\nthan asking it over a control protocol."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionAgentQuestionOption"
+            },
+            "description": "The options, in the agent's order; empty for `free_form` and an\nunlabelled `confirmation`."
+          },
+          "prompt": {
+            "type": "string"
           }
         }
       },
@@ -21085,6 +21233,13 @@
               "null"
             ],
             "description": "Bound channel platform (e.g. `slack`, `matrix`, `email`), if any."
+          },
+          "peer_host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The host the server records for the peer session, for a `PeerAgent`\nsender the server authenticated as a session (ANC-AREQ7); named in its\ntag line. `None` when the server records none."
           },
           "peer_session_id": {
             "type": [
@@ -25364,6 +25519,13 @@
               "type": "string"
             }
           },
+          "state_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `waiting_on_operator`, the wait's reason, named as the inbox\nitem's `kind` (`blocked_question`, `permission_gate`,\n`login_request`, `login_expired`, `ended_turn`, …;\n`specs/Session-Activity-States.md` § An expired login). Absent for\nany other state, and from servers that predate it."
+          },
           "state_since": {
             "type": [
               "integer",
@@ -25646,6 +25808,74 @@
             ],
             "format": "int64",
             "description": "The agent's running total for its session, in millionths of a US\ndollar (Claude Code's `cost.total_cost_usd`); `None` when it reported\nnone.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionAntiHaltingEvent": {
+        "type": "object",
+        "description": "A structured anti-halting event projected into the session timeline\n(`specs/Agent-Anti-Halting.md`).\n\nCarried as an ordinary [`SessionEvent::AntiHalting`] so the Task Details\nsession feed can render anti-halting diagnostics, recoveries, and live\ninteractive subprocess terminals naturally alongside tool-use rows without\naffecting the prevented-halts metric's [`SessionEvent::AntiHaltingResumeConfirmed`].",
+        "required": [
+          "kind",
+          "timestamp"
+        ],
+        "properties": {
+          "classification": {
+            "type": "string",
+            "description": "Classification category (e.g. `interactive`, `deadlock`,\n`waiting_for_event`, `busy_loop`, `network`, `file_io`,\n`resource_wait`, `legitimate_progress`, `command_loop`,\n`analysis_paralysis`, `unknown`). UTF-8."
+          },
+          "command": {
+            "type": "string",
+            "description": "Command line or description when known. Written by the agent: data, not\ninstructions. UTF-8."
+          },
+          "commandId": {
+            "type": "string",
+            "description": "Monitored / backgrounded command identifier (e.g. `cmd-...`), empty if\nnot command-scoped. UTF-8."
+          },
+          "confidenceBps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Classification confidence in basis points (`0..=10000`, e.g. `9200` =\n92.00%; `0` when not applicable).",
+            "minimum": 0
+          },
+          "diagnosticLevel": {
+            "type": "string",
+            "description": "Diagnostic escalation level (`L0`, `L1`, `L2`, `L3`), empty when not\napplicable. UTF-8."
+          },
+          "evidenceJson": {
+            "type": "string",
+            "description": "Structured JSON evidence payload (e.g. `stdoutTail`, `blockedState`,\n`processTree`, `bundlePath`, `diagnosisId`, `stalledForSecs`,\n`extensionCount`, `degraded`, `signal`, `repetitionCount`). Empty when\nnone. UTF-8."
+          },
+          "feedback": {
+            "type": "string",
+            "description": "Feedback or guidance text delivered to the agent, if any. UTF-8."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Anti-halting event kind in snake_case (e.g. `diagnostic_started`,\n`diagnostic_complete`, `timeout_extended`, `stall_concluded`,\n`stall_reminded`, `interactive_backgrounded`, `process_terminated`,\n`feedback_generated`, `loop_detected`, `stall_detected`,\n`resume_confirmed`). UTF-8."
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Process ID associated with the event (`0` if not process-scoped).",
+            "minimum": 0
+          },
+          "ptyAttachable": {
+            "type": "boolean",
+            "description": "Whether a live interactive subprocess PTY is attachable via\n`/api/v1/sessions/{id}/subprocesses/{commandId}/terminal`."
+          },
+          "recoveryAction": {
+            "type": "string",
+            "description": "Recovery action taken (e.g. `backgrounded_interactive_pty`,\n`timeout_extended`, `process_terminated`, `feedback_injected`,\n`notified_monitor`, `resumed`, `cleared`). UTF-8."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Concise summary of the detection, diagnosis, or recovery. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in milliseconds.",
             "minimum": 0
           }
         }
@@ -28775,6 +29005,75 @@
               }
             ],
             "description": "Spend circuit-breaker: no cap blocks the budget-paused session any\nmore, and its hold is cleared without an approval\n(`specs/Spend-Circuit-Breakers.md` § \"Release when no cap blocks\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxyOverloadHoldEvent",
+                "description": "A held provider-overload sequence: a hand-off the proxy delivered to\nthe agent, or the answer that ended the sequence (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy\ncould not absorb\"). Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_overload_hold"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A held provider-overload sequence: a hand-off the proxy delivered to\nthe agent, or the answer that ended the sequence (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy\ncould not absorb\"). Appended last so every earlier SSZ union index is\nunchanged; a reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionOverloadResumeEvent",
+                "description": "An overload-resume episode opened or closed by the recorder (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "overload_resume"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "An overload-resume episode opened or closed by the recorder (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAntiHaltingEvent",
+                "description": "A structured anti-halting timeline event projected from the live\nAnti-Halting Monitor (diagnosis, timeout extension, stall conclusion,\ninteractive PTY backgrounding, termination, feedback injection, or\nrecovery confirmation). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "anti_halting"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A structured anti-halting timeline event projected from the live\nAnti-Halting Monitor (diagnosis, timeout extension, stall conclusion,\ninteractive PTY backgrounding, termination, feedback injection, or\nrecovery confirmation). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
           }
         ]
       },
@@ -30865,6 +31164,100 @@
           }
         }
       },
+      "SessionOverloadResumeEvent": {
+        "type": "object",
+        "description": "An overload-resume episode of the session (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\n\nThe recorder opens one when the agent's turn ends after the proxy handed\nit a provider overload, with no successful LLM traffic since; the\nepisode is what the recorder then retries the session under, and it\ncloses for one of the stop conditions the spec lists.",
+        "required": [
+          "episodeId",
+          "state",
+          "reason",
+          "sequenceId",
+          "handoffs",
+          "heldMs",
+          "timestamp"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A wake: which scheduled wake of the episode this is, from 1. `0`\notherwise.",
+            "minimum": 0
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A close: the scheduled wakes the episode took. `0` otherwise.",
+            "minimum": 0
+          },
+          "episodeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The episode; its `opened` and `closed` events share it. UTF-8."
+          },
+          "handoffs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hand-offs the sequence had delivered when the turn ended.",
+            "minimum": 0
+          },
+          "heldMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the sequence had held the turn at its last hand-off, ms.",
+            "minimum": 0
+          },
+          "probe": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "A wake: what the provider probe found (`recovered`, `overloaded`,\n`failed`, `unanswered` or `no_sequence`). Empty otherwise. UTF-8."
+          },
+          "prompted": {
+            "type": "boolean",
+            "description": "A wake: whether the probe's outcome has the recorder type the resume\nprompt next (only a `recovered` probe). The event is written before\nthe prompt is typed: it records the decision, not the keystrokes.\n`false` otherwise."
+          },
+          "reason": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Why it opened ([`OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF`]) or\nclosed (`llm_traffic_succeeded`, `human_input`, `session_ended`,\n`attempts_exhausted`, `abandoned`); empty for a\n[`OVERLOAD_RESUME_STATE_WAKE`]. UTF-8."
+          },
+          "sequenceId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The held sequence whose hand-off stopped the turn\n([`SessionProxyOverloadHoldEvent::sequence_id`]). UTF-8."
+          },
+          "state": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`OVERLOAD_RESUME_STATE_OPENED`], [`OVERLOAD_RESUME_STATE_WAKE`] or\n[`OVERLOAD_RESUME_STATE_CLOSED`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds).",
+            "minimum": 0
+          }
+        }
+      },
       "SessionParticipantEvent": {
         "type": "object",
         "description": "Session-lifecycle event: a **roster transition** for a session participant\n(Multi-Participant-Sessions M0). Emitted when a participant joins (first\ndelivery or drive-grant open), is refreshed active, goes idle, or leaves.\n\nThe durable session roster is reconstructable purely by folding these events\nover the recorded stream (see [`SessionRoster::from_events`]), so a resumed\nor OS-migrated session restores the same roster. Fields are flat\nbyte-string / scalar values so the SSZ union stays a flat list, while the\nJSON surface round-trips the structured [`Participant`].",
@@ -31328,6 +31721,96 @@
           }
         }
       },
+      "SessionProxyOverloadHoldEvent": {
+        "type": "object",
+        "description": "A held provider-overload sequence of the session (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"Resuming after an overload the proxy could\nnot absorb\").\n\nA sequence is the overload hold of one agent turn across every request\nthe agent sends for it: it begins with the first overload of a request\nthe proxy hands back to the agent (each re-send then opens a fresh proxy\nbudget) and ends when a successful answer reaches the agent. One\n`handed_off` event is recorded per delivered hand-off, one `failed` event\nper other error answering a request of the sequence (which goes on), and\none `ended` event when the sequence ends; each carries how long the\nsequence has held the turn so far (`heldMs`). A hand-off is not a prevented halt:\nthe overload reached the agent.",
+        "required": [
+          "sequenceId",
+          "phase",
+          "outcome",
+          "transport",
+          "attempts",
+          "waitedMs",
+          "retryAfterSecs",
+          "handoffs",
+          "heldMs",
+          "timestamp"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "For `handed_off`: the overloads the proxy retried for this request\nbefore handing the next one back. Zero for `ended`.",
+            "minimum": 0
+          },
+          "handoffs": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Hand-offs delivered in the sequence so far, this one included.",
+            "minimum": 0
+          },
+          "heldMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the sequence has held the turn: from the first overload of\nits first handed-off request to this event, ms (on the proxy's\nclock).",
+            "minimum": 0
+          },
+          "outcome": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "For `ended`: [`OVERLOAD_HOLD_OUTCOME_ANSWERED`]; empty for\n`handed_off` and `failed`. UTF-8."
+          },
+          "phase": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`OVERLOAD_HOLD_PHASE_HANDED_OFF`], [`OVERLOAD_HOLD_PHASE_FAILED`] or\n[`OVERLOAD_HOLD_PHASE_ENDED`]. UTF-8."
+          },
+          "retryAfterSecs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `handed_off`: the retry delay handed to the agent, seconds.",
+            "minimum": 0
+          },
+          "sequenceId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The sequence; every event of one sequence carries it, and an\n`OverloadResume` episode opened after it names it. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp (milliseconds).",
+            "minimum": 0
+          },
+          "transport": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The proxy path and transport of the request: `rewriting-http`,\n`rewriting-websocket`, `mitm-http` or `mitm-websocket`. UTF-8."
+          },
+          "waitedMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "For `handed_off`: the backoff this request waited, ms.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionProxyRateLimitAbsorbedEvent": {
         "type": "object",
         "description": "Objective event: the proxy held a 429/529 capacity throttle and retried\ntransparently until success, never delivering the throttle to the agent.\n\nRecorded by the proxy per absorbed episode (was previously only a `warn!`\nlog). The metric counts it as a \"rate-limit absorbed\" prevented halt, deduped\nby `(session_id, upstream_request_id)` so all retries of one request fold into\none count.",
@@ -31455,7 +31938,7 @@
               "format": "int32",
               "minimum": 0
             },
-            "description": "The `interventionId` of the open `AntiHaltingMonitor` incident this\nsilence is linked to, when one explains it; empty otherwise. UTF-8."
+            "description": "The open incident this silence is linked to, when one explains it;\nempty otherwise. UTF-8. Either the `interventionId` of an open\n`AntiHaltingMonitor` incident, or the provider overload the session\nis held or stopped on: `overload-resume:<episodeId>` for an open\n`OverloadResume` episode, `overload-sequence:<sequenceId>` for a held\nsequence."
           },
           "silentMs": {
             "type": "integer",
@@ -36473,6 +36956,30 @@
               "null"
             ],
             "description": "Auto-show inbox when tasks need input."
+          },
+          "manager_default_auto_answer": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The user's **default auto-answer set** (`specs/REST-Service/API.md`\n§ User Preferences, q7): the auto-answer categories a Manager may act\nunder on the user's requests that name no session, such as a\nhuman-response wait's feedback request. It never applies to a request\nthat names a session, whose own consent decides it. Unset means\n`questions`, `permissions`, `feedback` and `continue`."
+          },
+          "motion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The WebUI's motion setting (`ui.motion`): \"system\", \"on\" or \"off\";\nstored as an opaque token (1-64 characters of `[a-z0-9-]`)."
+          },
+          "motion_speed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The WebUI's motion speed (`ui.motionSpeed`): \"slow\", \"normal\" or\n\"fast\"; stored as an opaque token (1-64 characters of `[a-z0-9-]`)."
           },
           "open_ide_preference": {
             "oneOf": [

@@ -97,6 +97,7 @@ fn ringing(org: &str, record: &str, rang_at_ms: i64) -> StoredCallRecord {
             r#"{"situation":"A session is about to force-push dev.","reason":"irreversible_soon"}"#
                 .into(),
         urgent_mark: None,
+        transcript_json: "[]".into(),
         rang_at_ms,
         answered_at_ms: None,
         ended_at_ms: None,
@@ -125,6 +126,9 @@ async fn exercise(log: &mut TestLog, db: &Database) {
     record.end_reason = Some("user_requested".into());
     record.decisions_json = r#"[{"option":"stop"}]"#.into();
     record.verdicts_json = r#"[{"n":1,"state":"confirmed","text":"Hold the branch."}]"#.into();
+    record.transcript_json =
+        r#"[{"role":"assistant","turn":0,"text":"This is Harbor."},{"role":"user","turn":1,"text":"Stop it."}]"#
+            .into();
     record.updated_at_ms = 95_000;
     store.upsert(&record).await.expect("rewritten");
     assert_eq!(

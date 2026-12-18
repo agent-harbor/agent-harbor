@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10, AQ11 | Approval chain; Linux                            |
+| home-pc           | AQ2, AQ4, AQ8, AQ9, AQ10, AQ11, AQ12, AQ13 | Approval chain; Linux                |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -538,7 +538,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   no provider configured by default, and no real provider account in tests.
 - [X] Per-site modes in the profile configuration: agent, read-only,
   operator-only.
-- [ ] A site mode is not network authority (specs/Browser-Automation/Browser-Command.md
+- [X] A site mode is not network authority (specs/Browser-Automation/Browser-Command.md
   "From inside a sandbox", the egress proxy's local-address refusal): the
   egress proxy admits a loopback, private, link-local or own-interface
   address only for an operator-written entry (no =source=) whose =site= is
@@ -552,6 +552,18 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   address is reached; the rebinding case stays refused.
 
 *** Verification
+- test_name: a site mode is not network authority (four tests)
+  description: An operator entry =corp.example= and a pack-written entry =supplier.example= (=source=), both =agent=, as the automation host builds its egress policy from them (=siteModesAdmitLocalHost=). =decideEgress=: =a.corp.example=, =supplier.example= and =a.supplier.example= on a private, loopback, link-local, =fc00::/7= or own-interface address are refused, =corp.example= on each is admitted; on a public address all three are admitted and =siteModeForUrl= still gives them =agent=. The proxy over real loopback sockets: =a.corp.example= and =supplier.example= resolving to loopback are refused (403, plain and tunnelled, four refusal events, the refusal the RPC reports as =NETWORK_REFUSED=) while =corp.example= reaches the fixture site; =a.corp.example= answering first a public address and then loopback is dialled once at the public address and then refused, nothing more dialled.
+  file: electron-app/src/main/__tests__/egress-proxy.test.ts
+  status: passing 2026-12-12 (independent review); after =yarn install --immutable= (=@playwright/test= 1.59.1), =yarn workspace agent-harbor-gui run test --project=unit src/main/__tests__/egress-proxy.test.ts src/main/__tests__/site-modes.test.ts=: 50 passed, 0 failed; the prek =eslint= hook passes on the five changed TypeScript files. Mutations shown, each restored: the pre-fix allowance (=explicitSiteRuleFor=, any covering entry whoever wrote it) fails 5 (the existing allowance test, three tests of this group, all but the modes-unchanged one, and the site-modes test below); the =source= check removed fails 3 (this group's decision and proxy tests and the site-modes test).
+- test_name: only an operator entry naming the host itself reaches local addresses
+  description: =siteModesAdmitLocalHost=: the host itself in any spelling a request may use (case, a trailing dot, an IPv4 literal, an IPv4-mapped IPv6 literal, an IPv6 literal with or without brackets) is admitted for an operator =agent= or =read-only= entry; subdomains, a pack-written entry and its subdomains, =operator-only=, the default, another address, an empty-label, port-carrying or URL-like host and no site modes are not. The existing allowance test in egress-proxy.test.ts now calls this function instead of re-implementing it, and expects a subdomain of an entry refused.
+  file: electron-app/src/main/__tests__/site-modes.test.ts
+  status: passing 2026-12-12; same run
+- test_name: a_session_browser_reaches_no_local_service_its_profile_does_not_name
+  description: End to end through a real daemon and the real Electron host, a session's =run-script= on a profile whose operator entry is =shop.localhost= and whose pack-written entry (=source=) is =supplier.localhost=, both =agent=: =a.shop.localhost= (on another loopback service and on the named site's own port), =supplier.localhost= and =a.supplier.localhost= are refused by =goto= and by =fetch= with =NETWORK_REFUSED=, as the earlier local targets are, and none reaches its loopback service; =shop.localhost= itself reaches the loopback fixture site. Extended for this deliverable.
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-12-12; after =yarn workspace agent-harbor-gui run build:dev=, =env CARGO_INCREMENTAL=0 just test-rust-package-focused ah-cli -E 'binary(=browser_handoff) & test(=a_session_browser_reaches_no_local_service_its_profile_does_not_name)'=: 1 passed (18 refusals, all =NETWORK_REFUSED=, 18 =network_refused= events, nothing reached). Mutation shown and restored: with the pre-fix allowance in the rebuilt host it fails, =goto= reaching =a.shop.localhost= on both ports, =supplier.localhost= and =a.supplier.localhost=; passes again after the fix is restored and the host rebuilt.
 - test_name: e2e_login_handoff_via_cdp_screencast
   description: The pending AH-Browser M11 test passes.
   file: crates/ah-cli/tests/browser_handoff.rs
@@ -3349,7 +3361,7 @@ the deliverables.
 
 ** AQ12: Captcha caps per organization and per user on the server's ledger
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ6 AQ11
 :complexity: medium
 :END:
@@ -3371,7 +3383,7 @@ by N daemons can spend N times the organization's cap, and =settle= records
 a cost above the reservation without any further effect.
 
 *** Deliverables
-- [ ] A server ledger: rows per organization, provider, currency and month,
+- [x] A server ledger: rows per organization, provider, currency and month,
   and per user within them, with the spend and the attempts; reservation and
   settlement are each one database transaction (SQLite and PostgreSQL), in
   the server that holds the session's grant (=reserve_captcha_cover=,
@@ -3379,7 +3391,18 @@ a cost above the reservation without any further effect.
   grant check and the reservation can be one call. A settlement names
   its reservation and is applied once: a settlement sent again changes
   nothing (=SpendLedger::settle= today applies a second call again).
-- [ ] The caps: the organization's =monthly-cap-minor= and its per-member
+  (Migration =20261212180000_captcha_ledger= on both backends: tables
+  =captcha_ledger_spend= (the organization's row, =user_id= empty, and one
+  per user), =captcha_ledger_reservations= (=open= until its one
+  settlement) and =captcha_ledger_suspensions=;
+  =ah_local_db::CaptchaLedgerStore=. The reservation's transaction inserts
+  the reservation first, so on SQLite it holds the write lock before it
+  reads the spend; on PostgreSQL an advisory lock per organization,
+  provider, currency and month serializes it. The server's half is
+  =ah_rest_server::captcha_ledger::reserve_solve=, which runs the provider's
+  resolution and suspension, =reserve_captcha_cover= and the reservation in
+  one call; =settle_solve= settles with =UPDATE … WHERE state = 'open'=.)
+- [x] The caps: the organization's =monthly-cap-minor= and its per-member
   =monthly-cap-per-user-minor= read from the org configuration's layer and
   the user's own =monthly-cap-minor= from the requesting user's layer, the
   user's cap being the lower of the user's own and the per-member cap;
@@ -3387,29 +3410,186 @@ a cost above the reservation without any further effect.
   session states them; a cap in another layer (and a per-member cap outside
   the org layer) ignored and reported; =max-cost-per-solve-minor= validated
   against the smallest cap.
-- [ ] =ah browser internal-run= reserves and settles through the server; it
+  (=ah_config_types::captcha_solver::resolve_captcha_caps= and
+  =CaptchaCaps=; the server reads the organization's database layer
+  (=Scope::DbOrg=) and its own file layers, its user's file being
+  =ServerConfig::user_config_path= when an embedder names it; the user is
+  the session task's =created_by_user_id=. A section that sets only caps
+  names no provider and replaces none.)
+- [x] =ah browser internal-run= reserves and settles through the server; it
   refuses with =cap_unavailable= when the server cannot be reached; the
   local =SpendLedger= file is removed. The refusal audit names the cap it
   would pass.
-- [ ] Approved 2026-12-03: a reported cost above
+  (The daemon gives each helper its URL, =AH_CAPTCHA_LEDGER_URL=; the
+  helper calls =POST /api/v1/browser-helpers/captcha-reservations= and
+  =…/captcha-settlements=, attested with the key the daemon registered it
+  with (=HandoffHosts::helper_attesting=), so a call names no organization,
+  session, user or cap. =SpendLedger= and =browser-captcha-spend.json= are
+  gone; =captcha_spend_cap_reached= names =cap= (=organization= or =user=).)
+- [x] Approved 2026-12-03: a reported cost above
   =max-cost-per-solve-minor= is counted, audited as =captcha_overcharged=,
   and suspends the provider for the organization (=provider_suspended=)
   until an administrator re-enables it; the re-enable route and its CLI
   are specified in Browser-Command.md before they are built.
+  (Specified in § "Solving a captcha", "Re-enabling a suspended provider":
+  =POST /api/v1/captcha-solvers/{provider}/reenable= for a person holding
+  =org.change= with the person credential, and =ah browser captcha-solver
+  reenable <provider> [--month YYYY-MM]=, audited as
+  =captcha_provider_reenabled=. The suspension is per organization,
+  provider and month.)
+
+*** Decisions
+- 2026-12-12, implementation agent (raised to the manager as an AQ12
+  QUESTION, no answer before the work): "two daemons against one server" is
+  built as daemons that share the server's database, each holding its own
+  sessions' grants: the helper reaches the daemon that started it, which is
+  the server holding the session's grant, and that daemon reserves in one
+  transaction on the ledger in the shared database. A daemon reached over
+  the network by another daemon (a hub ledger) is not built.
+- The user's own cap is read from the daemon's user layer, the file of the
+  user it serves (=ServerConfig::user_config_path=, the discovered one by
+  default), never from the helper or the session; the organization's and
+  the per-member caps from the organization's database layer.
 
 *** Verification
 - test_name: captcha_reservation_fits_both_the_organization_and_the_user_cap
   description: Two users of one organization, on two daemons against one server, reserve concurrently; a solve that would pass the user's cap or the organization's cap is refused with cap_reached naming that cap; the sums never pass either cap.
-  status: pending
+  status: passing
+  location: crates/ah-rest-server/tests/captcha_ledger.rs
 - test_name: captcha_reservation_applies_the_lower_of_the_member_and_the_user_cap
   description: An organization sets monthly-cap-per-user-minor below one user's own monthly-cap-minor and above another's; each user's solves stop at the lower of the two, and a per-member cap in a user layer is ignored and reported.
-  status: pending
+  status: passing
+  location: crates/ah-rest-server/tests/captcha_ledger.rs
 - test_name: captcha_settlement_sent_twice_is_applied_once
   description: A daemon settles a reservation with a cost below the reservation, then sends the same settlement again; the organization's and the user's recorded spend equal one settlement, not two.
-  status: pending
+  status: passing
+  location: crates/ah-rest-server/tests/captcha_ledger.rs
 - test_name: captcha_reservation_refuses_when_the_server_is_unreachable
   description: With the server stopped, a solve is refused with cap_unavailable and the provider is not called.
-  status: pending
+  status: passing
+  location: crates/ah-cli/src/browser_captcha.rs
 - test_name: captcha_overcharge_suspends_the_provider_for_the_month
   description: A fake provider reports a cost above max-cost-per-solve-minor; the cost is counted, captcha_overcharged is audited, and the next solve goes to the person with provider_suspended until re-enabled.
-  status: pending
+  status: passing
+  location: crates/ah-rest-server/tests/captcha_ledger.rs
+- test_name: captcha_ledger_calls_need_a_registered_helper
+  description: A ledger call with no helper attestation, or one attested with another key, is refused 401 and records nothing.
+  status: passing
+  location: crates/ah-rest-server/tests/captcha_ledger.rs
+- test_name: sqlite_concurrent_reservations_fit_both_caps, postgres_concurrent_reservations_fit_both_caps, *_a_settlement_applies_once, *_an_overcharge_suspends_until_reenabled
+  description: The store on SQLite and on PostgreSQL, two independently opened databases on one file or database reserving at once.
+  status: passing
+  location: crates/ah-local-db/tests/captcha_ledger.rs
+- Evidence (2026-12-12, nixos-ci-bare-004, Linux; real =ah-rest-server=s on
+  loopback over one SQLite file, PostgreSQL from
+  =scripts/with-ephemeral-postgres.sh=): =ah-local-db= =captcha_ledger= and
+  =migration_policy= 12/12; =ah-rest-server= =captcha_ledger= 5/5;
+  =ah-config-types= =captcha_solver= 10/10; =ah-cli= =browser_captcha= 4/4.
+  The overcharge test settles through the helper's route with a cost above
+  =max-cost-per-solve-minor= rather than through a provider: the provider is
+  not what the ledger trusts, the reported cost is; =captcha_overcharged= is
+  emitted on the =ah_audit= target by the server and the helper, and is not
+  asserted.
+- Falsifying mutations (2026-12-12, same host; each one edit, its test run,
+  the file restored from the index): the organization's cap ignored by the
+  reservation → =captcha_reservation_fits_both_the_organization_and_the_user_cap=
+  fails; the user's own cap used without the per-member cap →
+  =captcha_reservation_applies_the_lower_of_the_member_and_the_user_cap=
+  fails; the settlement's =state = 'open'= guard removed →
+  =captcha_settlement_sent_twice_is_applied_once= fails; no suspension on an
+  overcharge → =captcha_overcharge_suspends_the_provider_for_the_month=
+  fails; any helper MAC accepted →
+  =captcha_ledger_calls_need_a_registered_helper= fails; an unreachable
+  ledger refused as =provider_unavailable= →
+  =captcha_reservation_refuses_when_the_server_is_unreachable= fails;
+  PostgreSQL's advisory lock skipped →
+  =postgres_concurrent_reservations_fit_both_caps= fails (2000 spent of a
+  1000 cap, 20 reservations). Unmutated, every test passes.
+
+** AQ13: Daemons on separate machines spend through the organization's server ledger
+:PROPERTIES:
+:status: completed
+:depends_on: AQ12
+:complexity: medium
+:END:
+
+Serves BRW-AREQ3 through specs/Browser-Automation/Browser-Command.md
+§ "Solving a captcha" step 5, "Where the organization's ledger is". Manager
+decision of 2026-12-13: AQ12's ledger in a server's database stays the
+mechanism of the server that holds it, but daemons on separate machines,
+each with its own database, still spend N times the organization's cap; a
+daemon whose organization's ledger is on another server forwards to it.
+
+Research (2026-12-13, written into the spec): a workstation daemon's
+sessions, their grants and its organization layer are in its own database;
+the hub it catalogs gets a mirror of each session (=direct_sessions=, the
+origin device and the authenticated user), not its grants; there is no
+single key naming the organization's server.
+
+*** Deliverables
+- [x] =captcha-solver.ledger-server=: a =[servers.<name>]= entry, read
+  from the organization's or the user's layer; absent, the daemon's own
+  ledger (AQ12). Specified in Configuration.md. Manager decision of
+  2026-12-13: once the organization's layer names one, no user or file
+  layer may unset it or name another; such a value is ignored and
+  reported; a user's layer sets it only where the organization's layer is
+  silent. (=ah_config_types::captcha_solver::resolve_ledger_server=.)
+- [x] With it set, the daemon checks the session's grant itself (AQ12), then
+  forwards the reservation and the settlement to that server (new routes on
+  the server, authenticated with the daemon's catalog credential for it and
+  its device id); the server reserves in its ledger only for a session whose
+  mirror it holds from that device, counts it under that mirror's user, and
+  resolves the provider and the organization's and per-member caps from its
+  own organization layer; the user's own cap comes from the daemon's user
+  layer and can only lower the user's cap. (=forward_reservation= and
+  =settle_solve= in =ah_rest_server::captcha_ledger=, through the daemon's
+  =FleetUpstream::captcha_ledger_post=, which =UpstreamBroker= implements
+  with the pooled client of that catalog entry and the machine's device id;
+  the server's =POST /api/v1/captcha-ledger/reservations= and
+  =/settlements= take the user from the session's =direct_sessions= mirror,
+  refused unless the mirror's origin device is the caller's.)
+- [x] A daemon that cannot reach that server refuses =cap_unavailable= and
+  never reserves in its own tables.
+- [x] Browser-Command.md § "Solving a captcha": the forwarding as built ("The organization's server ledger"; Configuration.md =[captcha-solver]= =ledger-server=).
+
+*** Verification
+- test_name: captcha_daemons_on_separate_machines_share_the_organization_cap
+  description: Two real daemons, each with its own database, configured with one real hub as their ledger server, reserve concurrently for their users' sessions; the hub's ledger never passes the organization's cap nor either user's cap, and the daemons' own ledger tables stay empty.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: captcha_forwarded_reservation_refuses_when_the_ledger_server_is_unreachable
+  description: With the hub stopped, both daemons refuse the reservation cap_unavailable and record nothing in their own ledgers.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: captcha_ledger_server_named_by_the_organization_cannot_be_overridden_by_a_user
+  description: The organization's layer names the hub; a user layer names nothing (an empty section) or another server; reservations still go to the hub, and the user's value is reported as ignored.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: captcha_ledger_server_refuses_a_session_another_device_mirrors
+  description: A daemon cannot reserve on the hub for a session the hub mirrors from another device, nor for one it does not mirror at all.
+  status: passing
+  location: crates/ah-server/tests/captcha_ledger_hub.rs
+- test_name: the_organizations_ledger_server_cannot_be_unset_or_redirected_by_a_user
+  description: Unit test of the resolution: the organization's value wins over a user's other value (reported), a user's section without the key leaves it, the user's layer names it where the organization is silent, another layer never does.
+  status: passing
+  location: crates/ah-config-types/src/captcha_solver.rs
+- Evidence (2026-12-13, nixos-ci-bare-004, Linux): =ah-server=
+  =captcha_ledger_hub= 4/4 against a real hub (its own SQLite, per-user
+  API keys) and two real daemons (each its own SQLite, a real
+  =ServerConnectionPool= and =UpstreamBroker= to the hub); =ah-config-types=
+  =captcha_solver= 11/11. The test's pools keep the hub by health probes
+  alone (a stream path the hub does not serve): the hub's fleet token
+  stream answers only its owner, and these daemons authenticate as their
+  users. The hub is cut off through a loopback TCP relay the test stops,
+  since aborting the hub's server leaves the pools' keep-alive connections
+  answering.
+- Falsifying mutations (2026-12-13, same host; each one edit, its test run,
+  the file restored): forwarding skipped (the daemon reserves locally) →
+  =captcha_daemons_on_separate_machines_share_the_organization_cap= fails;
+  the hub accepting a mirror from any device →
+  =captcha_ledger_server_refuses_a_session_another_device_mirrors= fails; a
+  user's =ledger-server= overriding the organization's →
+  =captcha_ledger_server_named_by_the_organization_cannot_be_overridden_by_a_user=
+  fails; an unreachable hub falling back to the daemon's own ledger →
+  =captcha_forwarded_reservation_refuses_when_the_ledger_server_is_unreachable=
+  fails. Unmutated, every test passes.

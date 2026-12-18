@@ -90,7 +90,7 @@ const LATE_ENTRIES_KEPT: usize = 4096;
 /// The answer timeout for one request. Panel reads get the short
 /// [`DAEMON_PANEL_ANSWER_TIMEOUT`]; logs and file content, whose bodies can be
 /// large, keep the full [`DAEMON_ANSWER_TIMEOUT`].
-fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
+pub(crate) fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
     match request {
         DaemonChannelRequest::Diff { .. }
         | DaemonChannelRequest::Participants { .. }
@@ -101,7 +101,8 @@ fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         DaemonChannelRequest::ClaimItem { .. }
         | DaemonChannelRequest::ReleaseClaim { .. }
         | DaemonChannelRequest::StopManager { .. }
-        | DaemonChannelRequest::GateDecision { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
+        | DaemonChannelRequest::GateDecision { .. }
+        | DaemonChannelRequest::QuestionAnswer { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
         _ => DAEMON_ANSWER_TIMEOUT,
     }
 }
@@ -289,6 +290,19 @@ pub enum DaemonChannelRequest {
         session_id: String,
         decision: GateDecisionRelay,
     },
+    /// A person's answer to the question the session's recorder holds under
+    /// `request_id` (`POST /api/v1/sessions/{id}/feedback/{request}/respond`
+    /// on a hub, for a session a daemon runs), for the origin to type into
+    /// the agent's terminal as its own answer route does. The origin answers
+    /// that route's body: `{"accepted": true}`, or `{"accepted": false,
+    /// "reason", "message"}` when the question is no longer held there or its
+    /// recorder cannot take it. Never relayed further.
+    QuestionAnswer {
+        id: String,
+        session_id: String,
+        request_id: String,
+        response: serde_json::Value,
+    },
     /// A decided intent for the session, which the origin's daemon delivers to
     /// the live viewers of the session through its viewer registry (the `any`
     /// path, `specs/Intents.md` § Where the layer runs). The origin answers
@@ -350,6 +364,35 @@ pub enum DaemonChannelRequest {
 }
 
 impl DaemonChannelRequest {
+    /// Re-issue the request under `new_id`: a replica serving a peer's
+    /// forwarded request awaits the daemon's answer under an id of its own
+    /// (FHA-M9 G2).
+    pub fn set_id(&mut self, new_id: String) {
+        match self {
+            Self::Attach { id, .. }
+            | Self::AttachInput { id, .. }
+            | Self::AttachClose { id }
+            | Self::Diff { id, .. }
+            | Self::Logs { id, .. }
+            | Self::Participants { id, .. }
+            | Self::FsSnapshots { id, .. }
+            | Self::Files { id, .. }
+            | Self::FileMetadata { id, .. }
+            | Self::FileContent { id, .. }
+            | Self::FileDiff { id, .. }
+            | Self::SessionDeleted { id, .. }
+            | Self::Prompt { id, .. }
+            | Self::ManagerDecision { id, .. }
+            | Self::GateDecision { id, .. }
+            | Self::QuestionAnswer { id, .. }
+            | Self::ViewerIntent { id, .. }
+            | Self::ClaimItem { id, .. }
+            | Self::ReleaseClaim { id, .. }
+            | Self::StandingDigest { id, .. }
+            | Self::StopManager { id, .. } => *id = new_id,
+        }
+    }
+
     /// The request's kind, as its wire tag spells it: the `kind` label of
     /// `ah_hub_daemon_channel_late_replies_total` and of the log lines.
     pub fn kind(&self) -> &'static str {
@@ -369,6 +412,7 @@ impl DaemonChannelRequest {
             Self::Prompt { .. } => "prompt",
             Self::ManagerDecision { .. } => "managerDecision",
             Self::GateDecision { .. } => "gateDecision",
+            Self::QuestionAnswer { .. } => "questionAnswer",
             Self::ViewerIntent { .. } => "viewerIntent",
             Self::ClaimItem { .. } => "claimItem",
             Self::ReleaseClaim { .. } => "releaseClaim",
@@ -379,7 +423,7 @@ impl DaemonChannelRequest {
 
     /// The session a request is about; an attachment's input and close name
     /// only their attachment.
-    fn session_id(&self) -> Option<&str> {
+    pub fn session_id(&self) -> Option<&str> {
         match self {
             Self::Attach { session_id, .. }
             | Self::Diff { session_id, .. }
@@ -394,6 +438,7 @@ impl DaemonChannelRequest {
             | Self::Prompt { session_id, .. }
             | Self::ManagerDecision { session_id, .. }
             | Self::GateDecision { session_id, .. }
+            | Self::QuestionAnswer { session_id, .. }
             | Self::ViewerIntent { session_id, .. }
             | Self::ClaimItem { session_id, .. }
             | Self::ReleaseClaim { session_id, .. }
@@ -427,6 +472,27 @@ impl ChannelError {
             Self::NoAnswer => "no_answer",
             Self::Malformed(_) => "malformed_answer",
         }
+    }
+}
+
+/// Log an attach that failed to reach the daemon or got no well-formed answer;
+/// the daemon's own refusal is its answer and is not logged.
+fn log_attach_failed(
+    device_id: &str,
+    session_id: &str,
+    outcome: &Result<DirectAttachment, AttachRefusal>,
+) {
+    if let Err(AttachRefusal::Channel(error)) = outcome {
+        log_request_failed(
+            device_id,
+            &FailedRequest {
+                error: error.clone(),
+                session_id: session_id.to_string(),
+                // The attach names its request inside the exchange.
+                request_id: "not reported".to_string(),
+                kind: "attach",
+            },
+        );
     }
 }
 
@@ -686,12 +752,87 @@ pub fn hub_instance_id() -> &'static str {
     ID.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
+/// What a hub replica does for a daemon whose reverse stream is not here
+/// (`specs/Durable-Execution-State-and-HA.md` § 4, "Requests for a connection
+/// another hub replica holds"; FHA-M9 G2). Installed only on a replica of
+/// several ([`DaemonChannels::install_peers`]); a single node has none and
+/// answers such a request unreachable, as it always did.
+#[async_trait::async_trait]
+pub trait PeerChannels: Send + Sync {
+    /// This replica's node id, which every request id it issues names.
+    fn node_id(&self) -> &str;
+    /// Ask the replica holding `device_id`'s stream to serve `request` and
+    /// return the daemon's answer.
+    async fn forward_json(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        request: DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError>;
+    /// Hand a daemon's answer to `node`, the replica awaiting `request_id`.
+    /// `Ok(false)`: that replica awaits no such request from this device.
+    async fn forward_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        answer: DaemonDiffAnswer,
+    ) -> Result<bool, ChannelError>;
+    /// Attach to `session_id` through the replica holding `device_id`'s
+    /// stream.
+    async fn forward_attach(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal>;
+    /// Hand a daemon's streamed attach answer to `node`, the replica awaiting
+    /// `request_id`, for as long as the attachment lasts. `Ok(false)`: that
+    /// replica awaits no such attachment from this device.
+    async fn forward_attach_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        body: AttachBody,
+    ) -> Result<bool, ChannelError>;
+    /// Relay `request` to `session_id` through the replica holding
+    /// `device_id`'s stream. That replica applies its own relay window and
+    /// keeps the late answer ([`DaemonChannels::request_prompt_relayed_here`]),
+    /// so the caller here is answered as a caller there would be:
+    /// [`PromptRelay::Relayed`] past the window, the answer within it.
+    async fn forward_prompt_relayed(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<PromptRelay, ChannelError>;
+    /// Send a `prompt_delivery` this replica published to every peer whose
+    /// node lease is live. It returns at once: the sends run in the
+    /// background, each bounded, none retried, so no answer and no local
+    /// publication waits for a peer.
+    fn fan_out_prompt_delivery(&self, delivery: &PublishedPromptDelivery);
+    /// A stream opened here: record this replica as holding it.
+    fn stream_opened(&self, org_id: &str, device_id: &str, generation: u64);
+    /// A stream that was still the newest of its daemon here ended.
+    fn stream_closed(&self, org_id: &str, device_id: &str, generation: u64);
+}
+
 /// The registry of live reverse streams and of the requests awaiting answers.
 pub struct DaemonChannels {
     inner: Mutex<Inner>,
     next_generation: AtomicU64,
     /// Relayed prompts' outcomes, for the sessions' event streams.
     prompt_deliveries: tokio::sync::broadcast::Sender<PublishedPromptDelivery>,
+    /// Set on a hub replica of several (FHA-M9 G2).
+    peers: std::sync::OnceLock<std::sync::Arc<dyn PeerChannels>>,
+    /// The input of each attachment a peer opened through this replica's
+    /// stream, by the daemon's attach id, with the device it belongs to.
+    forwarded_inputs: Mutex<HashMap<String, (OriginKey, AttachInput)>>,
 }
 
 impl Default for DaemonChannels {
@@ -700,8 +841,23 @@ impl Default for DaemonChannels {
             inner: Mutex::default(),
             next_generation: AtomicU64::default(),
             prompt_deliveries: tokio::sync::broadcast::channel(256).0,
+            peers: std::sync::OnceLock::new(),
+            forwarded_inputs: Mutex::default(),
         }
     }
+}
+
+/// The separator between a request id's random part and the hex of the node
+/// that issued it: `<32 hex>.<hex node id>`. The random part is what makes it
+/// unguessable; the node part only routes an answer, and grants nothing.
+const REQUEST_NODE_SEPARATOR: char = '.';
+
+/// The node a request id names, if it names one (an id from a replica of
+/// several does; a single node's does not).
+pub fn request_node(request_id: &str) -> Option<String> {
+    let (_, node_hex) = request_id.split_once(REQUEST_NODE_SEPARATOR)?;
+    let bytes = hex::decode(node_hex).ok()?;
+    String::from_utf8(bytes).ok().filter(|node| !node.is_empty())
 }
 
 impl std::fmt::Debug for DaemonChannels {
@@ -738,6 +894,7 @@ impl Drop for ChannelGuard {
     fn drop(&mut self) {
         if let Some(channels) = self.channels.upgrade() {
             let mut unanswered = Vec::new();
+            let mut closed = false;
             {
                 let mut inner = channels.lock();
                 if inner
@@ -746,6 +903,7 @@ impl Drop for ChannelGuard {
                     .is_some_and(|slot| slot.generation == self.generation)
                 {
                     inner.streams.remove(&self.origin);
+                    closed = true;
                 }
                 // Nothing sent on this stream can be answered any more: a
                 // waiting request is failed now (dropping its reply sender),
@@ -779,7 +937,13 @@ impl Drop for ChannelGuard {
                 }
             }
             for delivery in unanswered {
-                let _ = channels.prompt_deliveries.send(delivery);
+                channels.publish_prompt_delivery(delivery);
+            }
+            // FHA-M9 (G2): after the registry's lock is released.
+            if closed {
+                if let Some(peers) = channels.peers.get() {
+                    peers.stream_closed(&self.origin.0, &self.origin.1, self.generation);
+                }
             }
         }
     }
@@ -799,39 +963,99 @@ pub struct DirectAttachment {
 /// Sends the attached client's input down the reverse stream; tells the
 /// daemon the client is gone when dropped.
 pub struct AttachInput {
-    channels: std::sync::Weak<DaemonChannels>,
-    origin: OriginKey,
-    id: String,
+    route: InputRoute,
+}
+
+/// Where an attachment's input goes.
+enum InputRoute {
+    /// Down this replica's own reverse stream of the daemon.
+    Local {
+        channels: std::sync::Weak<DaemonChannels>,
+        origin: OriginKey,
+        id: String,
+    },
+    /// To the replica holding the daemon's stream (FHA-M9 G2), in order, by
+    /// the task that forwards them; the attachment there ends when this
+    /// replica drops the attachment's body.
+    Forwarded { tx: mpsc::UnboundedSender<Vec<u8>> },
 }
 
 impl AttachInput {
+    /// An attachment's input forwarded to the replica holding the stream.
+    pub(crate) fn forwarded(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self {
+            route: InputRoute::Forwarded { tx },
+        }
+    }
+
+    /// The request id the daemon knows this attachment by, for one held on
+    /// this replica's own stream.
+    pub fn attach_id(&self) -> Option<&str> {
+        match &self.route {
+            InputRoute::Local { id, .. } => Some(id),
+            InputRoute::Forwarded { .. } => None,
+        }
+    }
+
     /// Forward follower-protocol bytes to the daemon. `false` when the reverse
     /// stream is gone.
     pub fn send(&self, bytes: &[u8]) -> bool {
         use base64::Engine as _;
-        let Some(channels) = self.channels.upgrade() else {
-            return false;
-        };
-        channels.send_to(
-            &self.origin,
-            DaemonChannelRequest::AttachInput {
-                id: self.id.clone(),
-                data: base64::engine::general_purpose::STANDARD.encode(bytes),
-            },
-        )
+        match &self.route {
+            InputRoute::Local {
+                channels,
+                origin,
+                id,
+            } => {
+                let Some(channels) = channels.upgrade() else {
+                    return false;
+                };
+                channels.send_to(
+                    origin,
+                    DaemonChannelRequest::AttachInput {
+                        id: id.clone(),
+                        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    },
+                )
+            }
+            InputRoute::Forwarded { tx } => tx.send(bytes.to_vec()).is_ok(),
+        }
     }
 }
 
 impl Drop for AttachInput {
     fn drop(&mut self) {
+        if let InputRoute::Local {
+            channels,
+            origin,
+            id,
+        } = &self.route
+        {
+            if let Some(channels) = channels.upgrade() {
+                channels.lock().pending.remove(id);
+                channels.send_to(origin, DaemonChannelRequest::AttachClose { id: id.clone() });
+            }
+        }
+    }
+}
+
+/// Keeps a peer's forwarded attachment's input reachable while the
+/// attachment's stream lasts; dropping it ends the attachment (the input's
+/// own drop tells the daemon).
+pub struct ForwardedInputGuard {
+    channels: std::sync::Weak<DaemonChannels>,
+    id: String,
+}
+
+impl Drop for ForwardedInputGuard {
+    fn drop(&mut self) {
         if let Some(channels) = self.channels.upgrade() {
-            channels.lock().pending.remove(&self.id);
-            channels.send_to(
-                &self.origin,
-                DaemonChannelRequest::AttachClose {
-                    id: self.id.clone(),
-                },
-            );
+            let removed = channels
+                .forwarded_inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+            drop(removed);
         }
     }
 }
@@ -887,6 +1111,23 @@ impl DaemonChannels {
             .map(|slot| slot.generation)
     }
 
+    /// Make this registry one replica's of several: requests for a daemon whose
+    /// stream is elsewhere are forwarded, and streams opened here are recorded
+    /// (FHA-M9 G2). Installed once, at start; a second call is ignored.
+    pub fn install_peers(&self, peers: std::sync::Arc<dyn PeerChannels>) {
+        let _ = self.peers.set(peers);
+    }
+
+    /// Every stream this replica holds: `(org_id, device_id, generation)`,
+    /// for renewing their presence rows.
+    pub fn live_streams(&self) -> Vec<(String, String, u64)> {
+        self.lock()
+            .streams
+            .iter()
+            .map(|((org, device), slot)| (org.clone(), device.clone(), slot.generation))
+            .collect()
+    }
+
     /// Whether `device_id` of `org_id` has a live reverse stream.
     pub fn is_connected(&self, org_id: &str, device_id: &str) -> bool {
         self.lock().streams.contains_key(&(org_id.to_string(), device_id.to_string()))
@@ -909,6 +1150,9 @@ impl DaemonChannels {
                 "a newer reverse stream of this daemon replaced the older one"
             );
         }
+        if let Some(peers) = self.peers.get() {
+            peers.stream_opened(org_id, device_id, generation);
+        }
         OpenedChannel {
             requests,
             guard: ChannelGuard {
@@ -919,8 +1163,69 @@ impl DaemonChannels {
         }
     }
 
-    fn new_request_id() -> String {
-        uuid::Uuid::new_v4().simple().to_string()
+    /// A fresh, unguessable request id. On a replica of several it also names
+    /// this replica, so an answer posted to a peer is forwarded here
+    /// ([`request_node`]).
+    fn new_request_id(&self) -> String {
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        match self.peers.get() {
+            Some(peers) => format!(
+                "{random}{REQUEST_NODE_SEPARATOR}{}",
+                hex::encode(peers.node_id())
+            ),
+            None => random,
+        }
+    }
+
+    /// The replica a daemon's answer to `request_id` must go to, when it is
+    /// another one than this.
+    pub fn answer_belongs_to_peer(&self, request_id: &str) -> Option<String> {
+        let peers = self.peers.get()?;
+        request_node(request_id).filter(|node| node != peers.node_id())
+    }
+
+    /// Forward a daemon's answer to the replica awaiting it ([`PeerChannels`]).
+    pub async fn forward_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        answer: DaemonDiffAnswer,
+    ) -> Result<bool, ChannelError> {
+        match self.peers.get() {
+            Some(peers) => peers.forward_answer(node, org_id, device_id, request_id, answer).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Serve a peer's forwarded request on this replica's own stream only:
+    /// the request is re-issued under an id of this replica, and it is never
+    /// forwarded again, so two replicas can never bounce a request between
+    /// them.
+    pub async fn request_json_here(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        request: DaemonChannelRequest,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json_waiting(
+            org_id,
+            device_id,
+            |id| {
+                let mut request = request;
+                request.set_id(id);
+                request
+            },
+            None,
+            false,
+        )
+        .await
+        .map(|answer| answer.expect("a request without a relay window waits for its answer"))
+        .map_err(|failed| {
+            log_request_failed(device_id, &failed);
+            failed.error
+        })
     }
 
     /// Ask `device_id` for the diff of `session_id`.
@@ -995,6 +1300,11 @@ impl DaemonChannels {
     /// published as `origin_no_answer`. The caller sets
     /// `request.operation_id`; without one the prompt is waited for as
     /// [`Self::request_prompt`] waits.
+    ///
+    /// On a replica of several, a prompt for a daemon whose stream another
+    /// replica holds is relayed by that replica, under its own relay window
+    /// ([`PeerChannels::forward_prompt_relayed`]): a caller is answered alike
+    /// on every replica (FHA-M9 G2).
     pub async fn request_prompt_relayed(
         &self,
         org_id: &str,
@@ -1002,12 +1312,66 @@ impl DaemonChannels {
         session_id: &str,
         request: SessionPromptRequest,
     ) -> Result<PromptRelay, ChannelError> {
+        self.request_prompt_relayed_inner(org_id, device_id, session_id, request, true)
+            .await
+    }
+
+    /// A peer's forwarded relayed prompt, served on this replica's own stream
+    /// only and never forwarded again: a retry of a prompt whose late answer
+    /// this replica keeps is answered with it, as the session's own prompt
+    /// route answers a local retry; otherwise the prompt is relayed under this
+    /// replica's relay window.
+    pub async fn request_prompt_relayed_here(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+    ) -> Result<PromptRelay, ChannelError> {
+        if let Some(operation_id) = request.operation_id.as_deref() {
+            if let Some(answer) = self.recorded_prompt_answer(org_id, session_id, operation_id) {
+                return Ok(PromptRelay::Answered(answer));
+            }
+        }
+        self.request_prompt_relayed_inner(org_id, device_id, session_id, request, false)
+            .await
+    }
+
+    async fn request_prompt_relayed_inner(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: SessionPromptRequest,
+        may_forward: bool,
+    ) -> Result<PromptRelay, ChannelError> {
         let Some(operation_id) = request.operation_id.clone() else {
-            return self
-                .request_prompt(org_id, device_id, session_id, request)
+            let build = |id| DaemonChannelRequest::Prompt {
+                id,
+                session_id: session_id.to_string(),
+                request,
+                sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
+            };
+            return match self
+                .request_json_waiting(org_id, device_id, build, None, may_forward)
                 .await
-                .map(PromptRelay::Answered);
+            {
+                Ok(answer) => Ok(PromptRelay::Answered(
+                    answer.expect("a request without a relay window waits for its answer"),
+                )),
+                Err(failed) => {
+                    log_request_failed(device_id, &failed);
+                    Err(failed.error)
+                }
+            };
         };
+        // Forwarded whole, so the holder relays it under its own window and
+        // keeps its late answer; never through `request_json_waiting`'s
+        // forward, which waits for the answer.
+        let forwardable = may_forward
+            .then(|| self.peers.get().cloned())
+            .flatten()
+            .map(|peers| (peers, request.clone()));
         let outcome = self
             .request_json_waiting(
                 org_id,
@@ -1019,15 +1383,32 @@ impl DaemonChannels {
                     sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
                 },
                 Some((PROMPT_RELAY_WAIT, operation_id)),
+                false,
             )
             .await;
         match outcome {
             Ok(Some(answer)) => Ok(PromptRelay::Answered(answer)),
             Ok(None) => Ok(PromptRelay::Relayed),
-            Err(failed) => {
-                log_request_failed(device_id, &failed);
-                Err(failed.error)
-            }
+            Err(failed) => match (failed.error.clone(), forwardable) {
+                (ChannelError::OriginUnreachable, Some((peers, request))) => {
+                    let forwarded =
+                        peers.forward_prompt_relayed(org_id, device_id, session_id, request).await;
+                    if let Err(error) = &forwarded {
+                        log_request_failed(
+                            device_id,
+                            &FailedRequest {
+                                error: error.clone(),
+                                ..failed
+                            },
+                        );
+                    }
+                    forwarded
+                }
+                _ => {
+                    log_request_failed(device_id, &failed);
+                    Err(failed.error)
+                }
+            },
         }
     }
 
@@ -1083,7 +1464,7 @@ impl DaemonChannels {
                 }
             }
         }
-        let _ = self.prompt_deliveries.send(PublishedPromptDelivery {
+        self.publish_prompt_delivery(PublishedPromptDelivery {
             org_id: org_id.to_string(),
             delivery: ah_rest_api_contract::PromptDeliveryEvent {
                 session_id: session_id.to_string(),
@@ -1094,6 +1475,25 @@ impl DaemonChannels {
                 prompt_status: Some(prompt_status.to_string()),
             },
         });
+    }
+
+    /// Publish a relayed prompt's outcome on this replica's session event
+    /// streams and, on a replica of several, to its live peers, which publish
+    /// it on theirs (FHA-M9 G2): a client follows a session on whichever
+    /// replica it reached. The peers' copies are best-effort, as the frame is
+    /// (it is never replayed; a retry under the same operation id recovers).
+    fn publish_prompt_delivery(&self, published: PublishedPromptDelivery) {
+        let _ = self.prompt_deliveries.send(published.clone());
+        if let Some(peers) = self.peers.get() {
+            peers.fan_out_prompt_delivery(&published);
+        }
+    }
+
+    /// A peer's `prompt_delivery`, sent by the replica that relayed the
+    /// prompt: published on this replica's session event streams only and
+    /// never sent on, so two replicas can never pass a frame back and forth.
+    pub fn publish_peer_prompt_delivery(&self, published: PublishedPromptDelivery) {
+        let _ = self.prompt_deliveries.send(published);
     }
 
     /// Relayed prompts' outcomes as they come, for the sessions' event
@@ -1117,6 +1517,28 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             decision,
+        })
+        .await
+    }
+
+    /// Relay a person's answer to the question `session_id` holds under
+    /// `request_id` to the session's daemon
+    /// ([`DaemonChannelRequest::QuestionAnswer`]) and wait for its answer.
+    pub async fn request_question_answer(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| {
+            DaemonChannelRequest::QuestionAnswer {
+                id,
+                session_id: session_id.to_string(),
+                request_id: request_id.to_string(),
+                response,
+            }
         })
         .await
     }
@@ -1355,7 +1777,7 @@ impl DaemonChannels {
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
     ) -> Result<DaemonDiffAnswer, ChannelError> {
-        self.request_json_waiting(org_id, device_id, build, None)
+        self.request_json_waiting(org_id, device_id, build, None, true)
             .await
             .map(|answer| answer.expect("a request without a relay window waits for its answer"))
             .map_err(|failed| {
@@ -1372,7 +1794,7 @@ impl DaemonChannels {
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
     ) -> Result<DaemonDiffAnswer, (ChannelError, String)> {
-        self.request_json_waiting(org_id, device_id, build, None)
+        self.request_json_waiting(org_id, device_id, build, None, true)
             .await
             .map(|answer| answer.expect("a request without a relay window waits for its answer"))
             .map_err(|failed| (failed.error, failed.session_id))
@@ -1383,15 +1805,21 @@ impl DaemonChannels {
     /// [`Pending::Relayed`] under its operation id and return `Ok(None)`.
     /// Without, wait the request's own timeout and fail with `NoAnswer`,
     /// leaving it [`Pending::Expired`] so a late reply is recognised.
+    ///
+    /// With `may_forward`, a request for a daemon whose stream is not here
+    /// goes to the replica that holds it (FHA-M9 G2) and waits for its answer
+    /// there; the relay window applies to this replica's own streams only, so
+    /// a forwarded relayed request is answered or fails, never left relayed.
     async fn request_json_waiting(
         &self,
         org_id: &str,
         device_id: &str,
         build: impl FnOnce(String) -> DaemonChannelRequest,
         relay: Option<(Duration, String)>,
+        may_forward: bool,
     ) -> Result<Option<DaemonDiffAnswer>, FailedRequest> {
         let origin = (org_id.to_string(), device_id.to_string());
-        let id = Self::new_request_id();
+        let id = self.new_request_id();
         let request = build(id.clone());
         let kind = request.kind();
         let wait = relay.as_ref().map_or_else(|| answer_timeout(&request), |(wait, _)| *wait);
@@ -1420,9 +1848,18 @@ impl DaemonChannels {
                 reply,
             },
         );
+        let forwardable = may_forward
+            .then(|| self.peers.get().cloned())
+            .flatten()
+            .map(|peers| (peers, request.clone()));
         let Some(generation) = self.send_on(&origin, request) else {
             self.lock().pending.remove(&id);
-            return Err(failed(ChannelError::OriginUnreachable));
+            return match forwardable {
+                Some((peers, request)) => {
+                    peers.forward_json(org_id, device_id, request).await.map(Some).map_err(failed)
+                }
+                None => Err(failed(ChannelError::OriginUnreachable)),
+            };
         };
         facts.generation = generation;
         {
@@ -1465,7 +1902,7 @@ impl DaemonChannels {
                 let unanswered = inner.linger(id.clone(), now);
                 drop(inner);
                 for delivery in unanswered {
-                    let _ = self.prompt_deliveries.send(delivery);
+                    self.publish_prompt_delivery(delivery);
                 }
                 if relayed {
                     Ok(None)
@@ -1497,20 +1934,81 @@ impl DaemonChannels {
         session_id: &str,
         attach: AttachSessionTerminal,
     ) -> Result<DirectAttachment, AttachRefusal> {
-        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach).await;
-        if let Err(AttachRefusal::Channel(error)) = &outcome {
-            log_request_failed(
-                device_id,
-                &FailedRequest {
-                    error: error.clone(),
-                    session_id: session_id.to_string(),
-                    // The attach names its request inside the exchange.
-                    request_id: "not reported".to_string(),
-                    kind: "attach",
-                },
-            );
-        }
+        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach, true).await;
+        log_attach_failed(device_id, session_id, &outcome);
         outcome
+    }
+
+    /// Serve a peer's forwarded attach on this replica's own stream only: it
+    /// is never forwarded again.
+    pub async fn open_attach_here(
+        self: &std::sync::Arc<Self>,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal> {
+        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach, false).await;
+        log_attach_failed(device_id, session_id, &outcome);
+        outcome
+    }
+
+    /// Hold a peer's forwarded attachment's input, so the peer's input for it
+    /// reaches the daemon ([`Self::send_forwarded_input`]).
+    pub fn hold_forwarded_input(
+        self: &std::sync::Arc<Self>,
+        org_id: &str,
+        device_id: &str,
+        id: String,
+        input: AttachInput,
+    ) -> ForwardedInputGuard {
+        self.forwarded_inputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                id.clone(),
+                ((org_id.to_string(), device_id.to_string()), input),
+            );
+        ForwardedInputGuard {
+            channels: std::sync::Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Send a peer's forwarded input to its attachment, only when the
+    /// attachment is that `(org_id, device_id)`'s.
+    pub fn send_forwarded_input(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        id: &str,
+        bytes: &[u8],
+    ) -> bool {
+        let inputs =
+            self.forwarded_inputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match inputs.get(id) {
+            Some(((org, device), input)) if org == org_id && device == device_id => {
+                input.send(bytes)
+            }
+            _ => false,
+        }
+    }
+
+    /// Forward a daemon's streamed attach answer to the replica awaiting it.
+    pub async fn forward_attach_answer(
+        &self,
+        node: &str,
+        org_id: &str,
+        device_id: &str,
+        request_id: &str,
+        body: AttachBody,
+    ) -> Result<bool, ChannelError> {
+        match self.peers.get() {
+            Some(peers) => {
+                peers.forward_attach_answer(node, org_id, device_id, request_id, body).await
+            }
+            None => Ok(false),
+        }
     }
 
     async fn open_attach_unlogged(
@@ -1519,9 +2017,14 @@ impl DaemonChannels {
         device_id: &str,
         session_id: &str,
         attach: AttachSessionTerminal,
+        may_forward: bool,
     ) -> Result<DirectAttachment, AttachRefusal> {
+        let forwardable = may_forward
+            .then(|| self.peers.get().cloned())
+            .flatten()
+            .map(|peers| (peers, attach.clone()));
         let origin = (org_id.to_string(), device_id.to_string());
-        let id = Self::new_request_id();
+        let id = self.new_request_id();
         let (reply, answer) = oneshot::channel();
         self.lock().pending.insert(
             id.clone(),
@@ -1533,9 +2036,11 @@ impl DaemonChannels {
         // From here the input handle owns the request: dropping it (on any
         // failure below) removes the pending entry and tells the daemon.
         let input = AttachInput {
-            channels: std::sync::Arc::downgrade(self),
-            origin: origin.clone(),
-            id: id.clone(),
+            route: InputRoute::Local {
+                channels: std::sync::Arc::downgrade(self),
+                origin: origin.clone(),
+                id: id.clone(),
+            },
         };
         let sent = self.send_to(
             &origin,
@@ -1546,6 +2051,11 @@ impl DaemonChannels {
             },
         );
         if !sent {
+            // FHA-M9 (G2): the stream is on another replica; attach there.
+            if let Some((peers, attach)) = forwardable {
+                drop(input);
+                return peers.forward_attach(org_id, device_id, session_id, attach).await;
+            }
             return Err(AttachRefusal::Channel(ChannelError::OriginUnreachable));
         }
         let delivery = match tokio::time::timeout(DAEMON_ANSWER_TIMEOUT, answer).await {
@@ -1614,7 +2124,7 @@ impl DaemonChannels {
                 );
                 drop(inner);
                 log_late_reply(device_id, id, &facts, answer.status, Some(&operation_id));
-                let _ = self.prompt_deliveries.send(PublishedPromptDelivery {
+                self.publish_prompt_delivery(PublishedPromptDelivery {
                     org_id: org_id.to_string(),
                     delivery: ah_rest_api_contract::PromptDeliveryEvent {
                         session_id: facts.session_id,
@@ -1656,7 +2166,9 @@ impl DaemonChannels {
 
 /// Read the length-prefixed JSON answer off the front of an attach body;
 /// returns it and whatever session bytes followed it in the same chunks.
-async fn read_attach_answer(body: &mut AttachBody) -> Result<(ControlMessage, Vec<u8>), String> {
+pub(crate) async fn read_attach_answer(
+    body: &mut AttachBody,
+) -> Result<(ControlMessage, Vec<u8>), String> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         if buf.len() >= 4 {

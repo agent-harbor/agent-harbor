@@ -23,15 +23,37 @@
  * "starting point <sp> (<mode> cache, artifact <id>)", "removed <repo>:
  * <reason>" or "full selection: nothing removed", "remaining a, b",
  * "removed artifacts …", "rebuilt artifacts …", "reason: …".
+ *
+ * Localization: `lines` and each removed repository's `text` are those
+ * canonical record lines, the CLI's output that the panel copies to the
+ * clipboard, so they stay English in every locale (specs/Localization.md,
+ * "Never-localized outputs"). The words the panel shows on their own, the
+ * full-selection notice and the missing-reason fallback in `reason`, are
+ * localized ({@link fullSelectionLabel}, {@link noReasonRecordedLabel}).
  */
 
 import type { ContractContraction, ExecutionContractRecord } from '@agent-harbor/rest-client';
 
-/** Shown instead of the removed repositories when nothing was removed. */
+import { format, t } from '../l10n';
+
+/**
+ * The canonical (English) record line that replaces the removed repositories
+ * when nothing was removed. The panel shows {@link fullSelectionLabel} instead.
+ */
 export const FULL_SELECTION_LABEL = 'full selection: nothing removed';
 
-/** Shown for a removed repository whose record carries no reason (a malformed record). */
+/** The canonical (English) record text for a removed repository whose record carries no reason. */
 export const NO_REASON_RECORDED = 'no reason recorded';
+
+/** Shown instead of the removed repositories when nothing was removed, in the current locale. */
+export function fullSelectionLabel(): string {
+  return format(t`full selection: nothing removed`);
+}
+
+/** Shown for a removed repository whose record carries no reason (a malformed record), localized. */
+export function noReasonRecordedLabel(): string {
+  return format(t`no reason recorded`);
+}
 
 export interface ContractionRemovedRepository {
   repository: string;
@@ -77,8 +99,11 @@ export function buildContractionPanel(
   const removedArtifacts = contraction.removedArtifacts ?? [];
   const rebuiltArtifacts = contraction.rebuiltArtifacts ?? [];
   const removedRepositories = removed.map(repository => {
-    const reason = contractionRemovalReason(contraction, repository) ?? NO_REASON_RECORDED;
-    return { repository, reason, text: `removed ${repository}: ${reason}` };
+    const recorded = contractionRemovalReason(contraction, repository);
+    // `reason` is shown on its own (localized fallback); `text` is the
+    // canonical English record line.
+    const reason = recorded ?? noReasonRecordedLabel();
+    return { repository, reason, text: `removed ${repository}: ${recorded ?? NO_REASON_RECORDED}` };
   });
   const remaining = contraction.remainingRepositories ?? [];
   const lines = [

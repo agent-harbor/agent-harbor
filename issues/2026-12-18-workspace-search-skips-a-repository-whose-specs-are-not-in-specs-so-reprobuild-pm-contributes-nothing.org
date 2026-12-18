@@ -1,0 +1,53 @@
+#+TITLE: Workspace search skips a repository whose specs are not under =specs/=, so reprobuild-pm contributes nothing to =ah search=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor @ origin/agents 5aaa248d7d; the agent-harbor workspace on xps-nixos
+  :area: crates/ah-semantic-index/src/scanner.rs (=scan=), crates/ah-semantic-index/src/workspace.rs (=scanner_config=)
+  :spec: =specs/Semantic-Index.md= SI-AREQ4, "Workspace Search", "Scanning"
+  :severity: low
+  :kind: gap
+  :source: SIE5 completion audit (sie1-embeddings-eval), 2026-12-18
+  :END:
+
+* Observed
+  The workspace fan-out of SIE5 scans each repository of the workspace with
+  =scanner_config=, which is =ScannerConfig::new(&repository.root)= plus the
+  other repositories' roots (crates/ah-semantic-index/src/workspace.rs). The
+  scan reads =specs/= and =.ah/memory= under the root
+  (crates/ah-semantic-index/src/scanner.rs:83@5aaa248d7d,
+  =let dirs = [PathBuf::from("specs"), PathBuf::from(".ah/memory")]=).
+
+  In this workspace, of the 26 repositories =repro ws repos list --enabled=
+  lists, only agent-harbor and platform have =specs/=. reprobuild-pm keeps its
+  203 specifications in =spec/= (no =specs/=), so it gets an index with no
+  document and never answers a query, although it is the specification repo
+  Agent Harbor's platform specs gate on.
+
+* Expected
+  SI-AREQ4 (specs/Semantic-Index.md): "One query fans out over every
+  repository of the workspace". "Workspace Search": "=ah search= run inside a
+  Reprobuild workspace searches every repository of it." A repository is
+  covered only if its documents are found where it keeps them.
+
+  The spec does not say where a repository's documents are; this needs that
+  decision (for example a per-repository list of document directories, read
+  from the repository's own configuration, or =spec/= scanned as well).
+
+* Related
+  - issues/2026-12-11-ah-search-indexes-only-specs-and-ah-memory-so-milestone-files-and-code-documentation-are-never-found-and-code-matches-nothing.org:
+    the same fixed list of directories, seen within one repository
+    (milestones, code documentation). A fix to the scan scope should cover
+    both.
+  - Searched issues/ for "spec/", "reprobuild-pm", "workspace search": nothing
+    else on this.
+
+* Confirmation
+  Not yet confirmed by a run. In this workspace run =ah search reindex --stats=:
+  expected an index for reprobuild-pm with its documents; from the code, its
+  line shows =Indexed 0 documents=. Then =ah search "Agents-Landing-Queue"=
+  finds nothing from reprobuild-pm (=reprobuild-pm/spec/Agents-Landing-Queue.md=
+  exists). Control: the same query for a document under agent-harbor's
+  =specs/= is answered, labelled =agent-harbor:=.

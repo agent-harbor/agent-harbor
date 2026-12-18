@@ -1,0 +1,52 @@
+#+TITLE: Account-Limits-Dashboard Rank 1 says a Codex header window's scope comes from x-<id>-limit-name, but the data model and the code take it from the limit id
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Account-Limits-Dashboard.md, crates/ah-account-limits/src/headers.rs
+  :kind: contradiction
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Account-Limits-Dashboard.md vs ah_account_limits::headers
+  :END:
+
+* Observed
+  specs/Account-Limits-Dashboard.md § Rank 1: passive recording in the proxy, "Headers", Codex
+  bullet (line 1973-1975@0abed1535a): "`x-<limit_id>-{primary,secondary}-{used-percent,window-minutes,reset-at}`.
+  `limit_id` defaults to `codex`. The kind comes from the window minutes, and the scope from
+  `x-<limit_id>-limit-name` when it is not `codex`."
+
+  The same spec, § Data model, "Window kinds and scopes" (line 690-694@0abed1535a): scope is "a
+  provider limit id other than `codex`: the Codex `x-<limit_id>-` headers, or
+  `additional_rate_limits[].metered_feature` in the usage body ..., normalized to lower case with
+  `_` for `-`, so that a header and a body observation of one limit merge. The limit's
+  `limit_name` is the window's `label`".
+
+  Code follows the data-model section: crates/ah-account-limits/src/headers.rs `codex` (line
+  851-932@0abed1535a) reads `{prefix}-limit-name` only into `label`
+  (`label: limit_name.clone().filter(|_| !default_family)`), and `codex_window_kind_and_scope`
+  (line 949-967) sets `scope` to the normalized limit id (`(false, _) => id.to_string()`).
+
+* Expected
+  One rule. The data-model rule (scope = normalized limit id, label = limit name) is the one the
+  header/body merge depends on, so the Rank 1 bullet is the stale side.
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the two spec passages and
+  crates/ah-account-limits/src/headers.rs `codex`, `codex_window_kind_and_scope`.
+
+  Re-checked at f358c1fb7f: still present.
+
+* Suggested direction
+  Change the Rank 1 Codex bullet to "the scope from `<limit_id>` (normalized) when it is not
+  `codex`, the label from `x-<limit_id>-limit-name`".
+
+* Related
+  None.
+
+* Confirmation
+  Not yet confirmed. Test idea (crates/ah-account-limits/src/headers.rs tests): parse headers
+  `x-codex-other-primary-used-percent: 10`, `x-codex-other-primary-window-minutes: 300`,
+  `x-codex-other-limit-name: GPT-5 Pro` with `parse_limit_headers(LimitProvider::OpenAiChatgpt, ..)`;
+  assert the window's `scope == "codex_other"` and `label == Some("GPT-5 Pro")`. Exact
+  comparison; all platforms. Expected to pass today, confirming the spec bullet is the stale side.

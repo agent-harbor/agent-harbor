@@ -293,10 +293,13 @@ pub fn parse_milestone_verification_registry(
 ) -> Result<Vec<VerificationRegistryEntry>, RequirementValidationError> {
     let mut entries = Vec::new();
     let org = Org::parse(document);
-    // Use the same heading vocabulary as the canonical milestone linter.
-    let milestone_title =
-        regex::Regex::new(r"^([A-Z]+-)?[A-Z][A-Za-z0-9_.]*\d[A-Za-z0-9_.]*:\s*.+$")
-            .expect("constant milestone heading expression");
+    // Use the same heading vocabulary as the canonical milestone linter
+    // (`milestone.recommended` in `ah-lib/specs/milestones-file.schema.toml`;
+    // Milestones-Files.md "Milestone ID Format"): `M0`, `IP-M1`, `DEL-9`.
+    let milestone_title = regex::Regex::new(
+        r"^(([A-Z][A-Z0-9]*-)*[A-Z][A-Za-z0-9_.]*\d|([A-Z][A-Z0-9]*-)+\d)[A-Za-z0-9_.]*:\s*.+$",
+    )
+    .expect("constant milestone heading expression");
     let execution_sections: Vec<_> = org
         .document()
         .headlines()
@@ -465,4 +468,48 @@ pub fn validate_requirement_manifest(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milestones-Files.md "Milestone ID Format": a `PREFIX-<digits>` heading
+    /// (`DEL-9`) owns verification evidence like `M0` and `IP-M1` do; a
+    /// numeric heading with no prefix (`9`) is prose and owns none.
+    #[test]
+    fn verification_registry_reads_prefix_numeric_milestone_headings() {
+        let document = "\
+* Milestones
+** M0: Phase letter
+*** Verification
+    - test_name: test_m0
+      status: passing
+** IP-M1: Workflow prefix
+*** Verification
+    - test_name: test_ip_m1
+      status: passing
+** DEL-9: Prefix and digits
+*** Verification
+    - test_name: test_del_9
+      status: passing
+** CXP-EVM-6: Two prefixes
+*** Verification
+    - test_name: test_cxp_evm_6
+      status: pending
+** 9: Not a milestone
+*** Verification
+    - test_name: test_bare_number
+      status: passing
+";
+        let names: Vec<String> = parse_milestone_verification_registry(document)
+            .expect("valid registry")
+            .into_iter()
+            .map(|entry| entry.test_name)
+            .collect();
+        assert_eq!(
+            names,
+            ["test_m0", "test_ip_m1", "test_del_9", "test_cxp_evm_6"]
+        );
+    }
 }

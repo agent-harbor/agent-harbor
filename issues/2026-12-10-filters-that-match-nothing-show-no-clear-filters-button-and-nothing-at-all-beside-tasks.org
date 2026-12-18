@@ -1,0 +1,33 @@
+#+TITLE: Filters that match nothing show no Clear filters button, and nothing at all when tasks are listed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx= (=TaskFeedSessionsSection=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-8, § 2.2 Filter bar
+  :severity: medium -- a user who filtered everything away has no one-click way back and, beside tasks, no message
+  :END:
+
+* Observed
+
+  =webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:122-130@0abed1535a= renders =<div ... role="status">No sessions match the selected filter.</div>= with
+  no button, and only when =!props.besideTasks=; when the dashboard has tasks the sessions section gets
+  =besideTasks= (=TaskFeed.tsx= Show branch) and a filter that hides every session shows nothing.
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:103-105@0abed1535a (DASH-8): "a one-line "No sessions match these filters" with a **Clear filters** button, never the "No tasks / Get started" empty state."
+
+* Evidence
+
+  =grep -rn "Clear filters" webui/app/src= finds nothing. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-dashboard--filters-match-nothing= (listed missing in § 9): select a status no session has; expect the copy and a Clear filters button that resets repo, status and order.
+
+* Related
+
+  spec-audit.md DASH-8 (PRD gap, Proposed text only).

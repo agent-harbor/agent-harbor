@@ -295,3 +295,17 @@
       the =agents=→=dev= promotion CI (it compiles + tests the Windows target) or an
       on-eli-pc session where git auth is present (fetch, then
       =cargo test -p ah-fs-snapshots find_host_binary= + the E2E branch-create).
+
+** LEGACY-M32: Task filesystem integration legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../docs/archive/milestone-status/R4.md][Task filesystem integration historical record]].
+
+*** Deliverables
+    - [ ] Retain R4 M3–M5's platform-specific task execution, UI health and cross-platform regression proof that remains uncovered. M1/M2 historical states and the current transport milestone states remain authoritative.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

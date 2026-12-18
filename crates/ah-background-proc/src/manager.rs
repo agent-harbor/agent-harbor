@@ -513,13 +513,24 @@ impl BackgroundProcessManager {
         let mut matches = self.processes.iter().filter(|(key, process)| {
             process.command_id.starts_with(id) || key.to_string().starts_with(id)
         });
-        let Some((key, _)) = matches.next() else {
-            return Err(InteractError::Unknown(id.to_string()));
-        };
-        if matches.next().is_some() {
-            return Err(InteractError::AmbiguousId(id.to_string()));
+        if let Some((key, _)) = matches.next() {
+            if matches.next().is_some() {
+                return Err(InteractError::AmbiguousId(id.to_string()));
+            }
+            return Ok(*key);
         }
-        Ok(*key)
+        // Fallback: allow addressing a subprocess by its OS PID when no
+        // command id or UUID matches.
+        if let Ok(pid) = id.parse::<u32>() {
+            let mut pid_matches = self.processes.iter().filter(|(_, process)| process.pid == pid);
+            if let Some((key, _)) = pid_matches.next() {
+                if pid_matches.next().is_some() {
+                    return Err(InteractError::AmbiguousId(id.to_string()));
+                }
+                return Ok(*key);
+            }
+        }
+        Err(InteractError::Unknown(id.to_string()))
     }
 
     /// Register a new background process with a custom timeout.
@@ -555,6 +566,23 @@ impl BackgroundProcessManager {
     #[must_use]
     pub fn get(&self, id: Uuid) -> Option<&BackgroundProcess> {
         self.processes.get(&id)
+    }
+
+    /// Whether the tracked process currently has a live attachable terminal.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn has_terminal(&self, id: Uuid) -> bool {
+        self.taken_over
+            .get(&id)
+            .and_then(|entry| entry.terminal.as_ref())
+            .is_some_and(|terminal| terminal.is_terminal())
+    }
+
+    /// Whether the tracked process currently has a live attachable terminal.
+    #[cfg(not(unix))]
+    #[must_use]
+    pub fn has_terminal(&self, _id: Uuid) -> bool {
+        false
     }
 
     /// Get a mutable reference to a registered process by ID.
@@ -1368,6 +1396,65 @@ impl BackgroundProcessManager {
         Ok(command_id)
     }
 
+    /// Write raw terminal input bytes into any taken-over command's interactive
+    /// terminal (used by the WebUI subprocess terminal WebSocket).
+    ///
+    /// Unlike [`Self::person_keys`], this works for any taken-over command with
+    /// an active terminal — whether explicitly handed to a person or directly
+    /// opened by the operator in the Task Details feed — while keeping key
+    /// contents secret via [`crate::keys::PersonKeys`].
+    #[cfg(unix)]
+    pub fn terminal_input(
+        &self,
+        id: &str,
+        keys: &crate::keys::PersonKeys,
+    ) -> Result<String, HandoverError> {
+        let key = self.resolve_for_handover(id)?;
+        let command_id = self.command_id_of(key);
+        let entry = self
+            .taken_over
+            .get(&key)
+            .ok_or_else(|| HandoverError::NoTerminal(command_id.clone()))?;
+        let exit_recorded = entry.exit.is_some()
+            || self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
+        if exit_recorded || entry.has_ended() {
+            return Err(HandoverError::Ended(command_id));
+        }
+        let terminal = entry
+            .terminal
+            .as_ref()
+            .ok_or_else(|| HandoverError::NoTerminal(command_id.clone()))?;
+        terminal
+            .send(keys.as_bytes())
+            .map_err(|_| HandoverError::Ended(command_id.clone()))?;
+        Ok(command_id)
+    }
+
+    /// Resize a taken-over command's interactive terminal.
+    #[cfg(unix)]
+    pub fn resize_terminal(&self, id: &str, cols: u16, rows: u16) -> Result<String, HandoverError> {
+        let key = self.resolve_for_handover(id)?;
+        let command_id = self.command_id_of(key);
+        let entry = self
+            .taken_over
+            .get(&key)
+            .ok_or_else(|| HandoverError::NoTerminal(command_id.clone()))?;
+        let exit_recorded = entry.exit.is_some()
+            || self.processes.get(&key).is_some_and(|process| process.status.is_terminated());
+        if exit_recorded || entry.has_ended() {
+            return Err(HandoverError::Ended(command_id));
+        }
+        let terminal = entry
+            .terminal
+            .as_ref()
+            .filter(|t| t.is_terminal())
+            .ok_or_else(|| HandoverError::NoTerminal(command_id.clone()))?;
+        terminal
+            .resize(cols, rows)
+            .map_err(|_| HandoverError::Ended(command_id.clone()))?;
+        Ok(command_id)
+    }
+
     /// Terminate a command that is with a person (the inbox card's kill,
     /// `person_kill`), as `kill` does: its item closes as `Ended` with
     /// `terminated`. Returns the command id and the pids still alive after
@@ -1758,6 +1845,29 @@ impl BackgroundProcessManager {
                     "the terminal of {id} is watched on a connection of its own, not answered"
                 ),
             },
+            ControlOp::TerminalInput { id, keys } => match self.terminal_input(&id, &keys) {
+                Ok(id) => ControlAnswer::KeysSent {
+                    id,
+                    bytes: keys.len(),
+                },
+                Err(error) => ControlAnswer::HandoverRefused {
+                    refusal: error.refusal(),
+                    message: error.to_string(),
+                },
+            },
+            ControlOp::ResizeTerminal { id, cols, rows } => {
+                match self.resize_terminal(&id, cols, rows) {
+                    Ok(id) => ControlAnswer::Resized {
+                        id,
+                        cols: cols.clamp(1, 500),
+                        rows: rows.clamp(1, 500),
+                    },
+                    Err(error) => ControlAnswer::HandoverRefused {
+                        refusal: error.refusal(),
+                        message: error.to_string(),
+                    },
+                }
+            }
         }
     }
 

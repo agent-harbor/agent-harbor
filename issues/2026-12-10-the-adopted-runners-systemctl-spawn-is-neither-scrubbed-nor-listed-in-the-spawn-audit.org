@@ -1,0 +1,43 @@
+#+TITLE: The adopted runner's systemctl spawn is neither scrubbed nor listed, so the REST server's spawn audit fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726 (origin/agents), merged into mq3-feedback-requires-session
+  :area: =crates/ah-rest-server/src/executor/adopted_runner.rs= (=runner_unit_of=); =crates/ah-rest-server/src/spawn_audit.rs=
+  :kind: security
+  :END:
+
+* Observed
+
+  =spawn_audit::tests::every_server_spawn_is_scrubbed_or_explained= fails on
+  Linux x86_64, debug build:
+
+  #+begin_example
+  scrub these spawns (ah_core::server_secrets) or list them in UNSCRUBBED with the reason: [
+      "ah-rest-server/src/executor/adopted_runner.rs:150 in fn runner_unit_of",
+  ]
+  #+end_example
+
+  =runner_unit_of= runs =systemctl --user show --property=MainPID --value
+  <unit>.service= through =tokio::process::Command= without
+  =server_secrets::scrub_tokio= or =env_clear()=, so the child inherits the
+  server's whole environment, including the variables
+  =server_secrets::is_server_secret= marks as the server's own. The spawn came
+  in with =be84ec3e14= ("feat(session-supervision): own an adopted runner across
+  daemon loss").
+
+* Expected
+
+  Every server spawn is scrubbed, or listed in =UNSCRUBBED= with its reason
+  (the =spawn_audit.rs= module documentation). =systemctl= is a fixed host tool
+  on a path the server chose. Its owner either scrubs it, which costs nothing
+  for a property read, or lists it with that reason.
+
+* Related
+
+  The same class: =issues/2026-12-02-two-server-spawns-pass-the-servers-secrets-to-their-children-security.org=,
+  =issues/2026-11-28-the-spawn-audit-flags-the-manager-fresh-spawn-and-subset-operations-runners.org=.
+  Found while landing MQ3 (=milestones/2026-11-27-AH-Manager-Questions.milestones.org=);
+  MQ3 does not touch this code.

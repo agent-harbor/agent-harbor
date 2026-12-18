@@ -1,0 +1,87 @@
+#+TITLE: specs/CLI/browser.md documents top-level =ah browser= options (=--profile=, =--headless=, =--no-headless=, =--screenshot=, =--timeout=) that do not exist and contradict Browser-Command.md
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/browser.rs= (=BrowserArgs=, =BrowserCommands=)
+  :spec: =specs/CLI/browser.md= § "ah browser"
+  :severity: medium
+  :END:
+
+* Observed
+
+  =BrowserArgs= takes no options at all, only a subcommand
+  (crates/ah-cli/src/browser.rs:122-127@0abed1535a, =BrowserArgs=):
+
+  #+begin_example
+  #[derive(Debug, Clone, Args)]
+  #[command(name = "browser")]
+  pub struct BrowserArgs {
+      #[command(subcommand)]
+      pub command: BrowserCommands,
+  }
+  #+end_example
+
+  The flags that exist are per subcommand, and the window flag is
+  =--headed= (hidden by default), not =--headless= / =--no-headless=;
+  e.g. =RunScriptArgs= (crates/ah-cli/src/browser.rs:520-562@0abed1535a):
+  =--output-dir=, =--headed=, =--viewport-size=, =--timeout= (default
+  =DEFAULT_COMMAND_TIMEOUT_SECS=). No subcommand has a =--screenshot
+  <PATH>= "capture on completion or error" option (=grep -n
+  'screenshot' crates/ah-cli/src/browser.rs= finds only the =screenshot=
+  subcommand and its =--output=). So =ah browser --profile x
+  run-script s.js=, =ah browser --no-headless ...= and =ah browser
+  --screenshot out.png ...= are usage errors (exit 2).
+
+  The CLI page also does not list the seven subcommands that make up most
+  of =ah browser= (=BrowserCommands=, crates/ah-cli/src/browser.rs:130-161@0abed1535a:
+  =instance=, =doctor=, =run-script=, =screenshot=, =dom=, =eval=,
+  =network=); it lists only =handoffs= and =real-sites=.
+
+* Expected
+
+  specs/CLI/browser.md:18-30@0abed1535a, § "ah browser":
+
+  #+begin_example
+  ah browser [OPTIONS] <COMMAND> [ARGS...]
+  OPTIONS
+    --profile <NAME>             Browser profile to use (default: "default")
+    --headless                   Run browser in headless mode (default: true)
+    --no-headless                Run with visible browser window
+    --screenshot <PATH>          Capture screenshot on completion or error
+    --timeout <SECONDS>          Execution timeout in seconds
+  #+end_example
+
+  CONTRADICTS the domain spec the page defers to,
+  specs/Browser-Automation/Browser-Command.md:150-181@0abed1535a
+  (§ Subcommands) and its § "Common flags" table (lines 200-213): the
+  flags are per subcommand (=ah browser run-script [SCRIPT_PATH]
+  [--profile NAME] ... [--headed] [--timeout SECS]=), "=--headed= Show
+  the Electron window. Default is hidden", "=--timeout <SECS>=
+  Per-command wall-clock timeout. Default 60 s". There is no
+  =--headless=, =--no-headless= or =--screenshot= in the domain spec.
+  The page's own preamble (line 11) says it "defines terminal arguments,
+  options", so a reader takes the stale block as the surface.
+
+* Evidence
+
+  Inferred from code reading, not measured: read =BrowserArgs= and every
+  =*Args= struct of =crates/ah-cli/src/browser.rs=; =grep -n
+  'headless\|headed' crates/ah-cli/src/browser.rs= shows only =headed=
+  fields; =grep -n 'no-headless' -r crates/ah-cli/src= finds nothing.
+
+* Reproduction or test idea
+
+  =ah browser --profile default doctor= and =ah browser --no-headless
+  doctor= exit 2 ("unexpected argument"). A docs test could parse the
+  synopsis blocks of specs/CLI/browser.md and check each flag against
+  =BrowserArgs::command()= (clap's =Command= tree).
+
+* Related
+
+  - specs/Browser-Automation/Browser-Command.md § Subcommands, § Common flags
+  - Fix is in the spec: replace the OPTIONS block with the per-subcommand
+    synopsis (or a pointer to Browser-Command.md § Subcommands) and list
+    the seven subcommands.

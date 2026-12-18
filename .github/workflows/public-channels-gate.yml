@@ -55,7 +55,7 @@ jobs:
     name: Public channels serve the release
     # Policy switch (ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode
     # switch"). The job needs only curl, tar and zstd.
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64","nixos"]') }}
     # 25 attempts one minute apart end in about 25 to 30 minutes; this is the
     # backstop above that, so the gate can never hold a runner for hours.
     timeout-minutes: 45

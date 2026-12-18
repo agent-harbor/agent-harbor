@@ -1,0 +1,19 @@
+{
+  "name": "ah-reprobuild",
+  "network_policy": {
+    "egress_rules": [
+      {
+        "host": "devshells.example.com"
+      }
+    ],
+    "presets": [
+      "package_managers"
+    ],
+    "type": "restricted"
+  },
+  "repositories": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ],
+  "share_settings": "private"
+}

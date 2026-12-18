@@ -6,9 +6,12 @@
 //! This module provides version strings that distinguish between release and
 //! development builds:
 //!
-//! - Release builds (with git metadata injected): `0.1.0`
-//! - Development builds (no metadata): `0.1.0-dev`
-//! - Release builds (dev checkout, metadata injected): `0.1.0-dev+a1b2c3d.main`
+//! - Release builds (the `release` build channel, tagged or not): `0.1.0`
+//! - Development builds (the `dev` channel, no metadata): `0.1.0-dev`
+//! - Development builds given git metadata: `0.1.0-dev+a1b2c3d.main`
+//!
+//! The build channel decides which, never git metadata
+//! ([Versioning-Strategy.md § Build Identification](../../../specs/Versioning-Strategy.md#build-identification)).
 //!
 //! Git metadata is NOT derived at build time (that forced a rebuild on every
 //! commit and lied on dirty trees — see `build.rs`). The `GIT_*` values are read
@@ -99,57 +102,26 @@ pub fn build_info() -> BuildInfo {
     }
 }
 
-/// Check if this is a release build (built from a version tag).
-///
-/// A release build is identified by:
-/// - GIT_DESCRIBE matches `vX.Y.Z` exactly (no commits after tag)
-/// - Working tree is not dirty
+/// Whether this is a release build: a `release`-channel build
+/// ([Versioning-Strategy.md § Build Identification](../../../specs/Versioning-Strategy.md#build-identification)),
+/// tagged or not. Git metadata does not decide it.
 pub fn is_release_build() -> bool {
-    if git_dirty() {
-        return false;
-    }
-
-    // Check if git describe is exactly a version tag (vX.Y.Z)
-    if GIT_DESCRIBE.is_empty() {
-        return false;
-    }
-
-    // Release if describe is just `vX.Y.Z` without additional commits
-    // Non-release would be like `v0.1.0-5-ga1b2c3d` (5 commits after tag)
-    let desc = GIT_DESCRIBE.trim_start_matches('v');
-    desc.chars()
-        .all(|c| c.is_ascii_digit() || c == '.' || c == '-' && desc.contains('-'))
-        && !desc.contains("-g") // -g indicates commits after tag
+    ah_domain_types::BUILD_CHANNEL == ah_domain_types::BuildChannel::Release
 }
 
-/// Generate the version string for display.
-///
-/// Format:
+/// Generate the version string for display
+/// ([`ah_domain_types::display_version`]):
 /// - Release: `0.1.0`
 /// - Dev: `0.1.0-dev+a1b2c3d.main`
 /// - Dirty: `0.1.0-dev+a1b2c3d.dirty`
 pub fn version_string() -> String {
-    if is_release_build() {
-        return PKG_VERSION.to_string();
-    }
-
-    let mut version = format!("{}-dev", PKG_VERSION);
-
-    // Add build metadata if we have git info
-    if !GIT_SHA.is_empty() {
-        version.push('+');
-        version.push_str(GIT_SHA);
-
-        if git_dirty() {
-            version.push_str(".dirty");
-        } else if !GIT_BRANCH.is_empty() {
-            version.push('.');
-            // Sanitize branch name (replace / with -)
-            version.push_str(&GIT_BRANCH.replace('/', "-"));
-        }
-    }
-
-    version
+    ah_domain_types::display_version(
+        ah_domain_types::BUILD_CHANNEL,
+        PKG_VERSION,
+        GIT_SHA,
+        GIT_BRANCH,
+        git_dirty(),
+    )
 }
 
 /// Generate the long version string with build details.
@@ -159,7 +131,7 @@ pub fn version_string() -> String {
 /// followed, for a `dev` build, by its checkout id:
 ///
 /// - `0.1.0-dev+a1b2c3d.main (debug, 2026-02-18, channel dev, checkout 0123456789ab)`
-/// - `0.1.0-dev+a1b2c3d.agents (release, 2026-02-18, channel release)`
+/// - `0.1.0 (release, 2026-02-18, channel release)`
 ///
 /// The first slot stays the Cargo profile. A build that was given neither
 /// the profile nor the date (a plain `cargo build`, a Nix build) reports only
@@ -199,6 +171,27 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
+    fn the_version_string_follows_this_binarys_channel() {
+        // A release-channel build (AH_BUILD_CHANNEL=release) reports the plain
+        // version; a dev build `-dev` with its metadata. Run in both channels.
+        match ah_domain_types::BUILD_CHANNEL {
+            ah_domain_types::BuildChannel::Release => {
+                assert!(is_release_build());
+                assert_eq!(version_string(), PKG_VERSION);
+            }
+            ah_domain_types::BuildChannel::Dev => {
+                assert!(!is_release_build());
+                assert!(
+                    version_string().starts_with(&format!("{PKG_VERSION}-dev")),
+                    "{}",
+                    version_string()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_version_constants_exist() {
         // These should all be defined (may be empty in test environment)
         let _ = PKG_VERSION;
@@ -229,13 +222,8 @@ mod tests {
         };
         // The spec's example (Local-State-Channels.md § Build channels).
         assert_eq!(
-            format_long_version(
-                "0.7.2-dev+5296e9b57.agents",
-                "release",
-                "2026-10-24",
-                &release
-            ),
-            "0.7.2-dev+5296e9b57.agents (release, 2026-10-24, channel release)"
+            format_long_version("0.7.2", "release", "2026-10-24", &release),
+            "0.7.2 (release, 2026-10-24, channel release)"
         );
         assert_eq!(
             format_long_version("0.1.0-dev+a1b2c3d.main", "debug", "2026-02-18", &dev),

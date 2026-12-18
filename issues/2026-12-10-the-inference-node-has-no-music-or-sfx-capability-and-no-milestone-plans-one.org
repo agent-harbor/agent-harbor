@@ -1,0 +1,55 @@
+#+TITLE: The inference node has no =music= or =sfx= capability (ACE-Step, HeartMuLa, Stable Audio Open on =/v1/audio/music= and =/v1/audio/sfx=), and no milestone plans one
+# cspell:ignore heartmula
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-inference-node/src/catalog.rs= (=Capability=), =crates/ah-inference-node/src/server.rs= (=protocol_of=), =milestones/2026-11-27-Inference-Node.milestones.org=
+  :severity: medium
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  =enum Capability= is ={ Llm, Embeddings, Stt, Tts, Dialogue }=
+  (crates/ah-inference-node/src/catalog.rs:53-59@0abed1535a). =protocol_of=
+  (crates/ah-inference-node/src/server.rs:173-182@0abed1535a) has no =ah-audio-music= or
+  =ah-audio-sfx= entry. =git grep -il 'ace-step\|heartmula\|audio/music\|audio/sfx'= over
+  crates, nix and milestones finds nothing; the catalog added since 0abed1535a (safety
+  classifiers) has no music or SFX model. No milestone in
+  milestones/2026-11-27-Inference-Node.milestones.org names music or SFX; IN1 covers
+  "the LLM, STT, TTS and talker".
+
+* Expected
+
+  specs/Inference-Node.md@0abed1535a: § Overview :16 and :24 ("generative music and sound
+  effects (=music=, =sfx=) ... ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable
+  Audio Open"); IN-AREQ1 :92 ("for generative music (=POST /v1/audio/music=) and sound
+  effects (=POST /v1/audio/sfx=), returning lossless =48 kHz= audio"); IN-AREQ4 :134-135
+  (capabilities =music=, =sfx=; protocols =ah-audio-music=, =ah-audio-sfx=); § Components
+  :320-321 (ports 8777, 8778). The status line (:5) records approvals on 2026-11-27 and
+  2026-11-30 only, so the music/SFX text, added later inside approved requirements, has no
+  recorded approval.
+
+* Evidence
+
+  Code and milestone reading at 0abed1535a, unchanged at 61eecd26de (re-checked at
+  61eecd26de; code read, not run). Either add a
+  milestone (catalog entries, engines, protocols, ports, a CPU-only fixture test) and
+  record the amendment's approval, or mark the music/SFX text proposed.
+
+* Related
+
+  - milestones/2026-11-27-Inference-Node.milestones.org (no milestone names music or SFX)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in =crates/ah-inference-node/tests=
+  that loads a CPU-only fixture catalog with one =music= and one =sfx= model and asserts that
+  =/v1/node= lists both capabilities with the protocols =ah-audio-music= and =ah-audio-sfx=,
+  and that =POST /v1/audio/music= and =POST /v1/audio/sfx= are routed. It fails today because
+  =Capability= has no such variants and the catalog cannot name them. Control: the same
+  fixture with a =tts= model lists =tts= and routes it. If the music/SFX text is instead
+  marked proposed, no test is owed.

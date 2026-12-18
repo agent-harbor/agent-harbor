@@ -27,7 +27,8 @@
  * - URL structure: /chat/{id} for conversations, /imagine for image generation
  * - Model selection: Auto, Grok 2, Grok 3, Grok 4
  *
- * @see milestones/Cloud-Automation.status.md - Milestone M-Live-Grok
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) - Milestone M-Live-Grok
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  * @see docs/Browser-Automation-Development-Guide.md - Development workflow
  */
 

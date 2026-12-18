@@ -1,6 +1,6 @@
 # FUSE Stress & Fault Injection (F7) Plan – Nov 2025
 
-This note captures the actionable blueprint for implementing **F7 – Stress Testing and Fault Injection** from `milestones/AgentHarborFS/FUSE.status.md:260-279`. It inventories the existing harness conventions, documents the observability/data artifacts we must produce, and breaks down the concrete components that each F7 sub-track (T7.1–T7.4) will extend. The goal is to keep the implementation aligned with the pjdfstest/performance harness patterns documented in `notes/fuse_pjdfs_context.md` so new tests integrate cleanly with CI and future agents.
+This note captures the actionable blueprint for implementing **F7 – Stress Testing and Fault Injection** from `docs/archive/milestone-status/AgentHarborFS/FUSE.md:260-279`. It inventories the existing harness conventions, documents the observability/data artifacts we must produce, and breaks down the concrete components that each F7 sub-track (T7.1–T7.4) will extend. The goal is to keep the implementation aligned with the pjdfstest/performance harness patterns documented in `notes/fuse_pjdfs_context.md` so new tests integrate cleanly with CI and future agents.
 
 ## Existing Harness Inventory
 

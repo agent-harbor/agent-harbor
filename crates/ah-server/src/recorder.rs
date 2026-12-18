@@ -41,7 +41,7 @@ use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
 
 use crate::recordings_index_writer::RecordingIndexUpdater;
-use crate::session_adoption::{RecordedLifecycle, startup_reconciliation_mark};
+use crate::session_adoption::{LatestLifecycle, RecordedLifecycle, startup_reconciliation_mark};
 use crate::uploader::{AhrUploader, EncodedFrame};
 use ah_ipc::BoxedIpcStream;
 use std::sync::Mutex;
@@ -182,6 +182,10 @@ struct RecordingAggregatorInner {
     /// directory at execution time would also capture sessions launched by the
     /// new daemon and incorrectly classify them as leftovers from a crash.
     startup_reconciliation_candidates: BTreeSet<String>,
+    /// The rows the start's pass over the persisted rows left undecided
+    /// ([`RecordingAggregator::defer_startup_judgement`]), until the start-up
+    /// pass claims them.
+    deferred_startup_rows: Mutex<DeferredStartupRows>,
     /// Sessions whose recorder control link has registered with this daemon,
     /// so a later registration is logged as a reconnection.
     control_links_seen: Mutex<HashSet<String>>,
@@ -372,6 +376,7 @@ impl RecordingAggregator {
                 startup_reconciliation_grace,
                 adoption: tokio::sync::Mutex::new(()),
                 startup_reconciliation_candidates,
+                deferred_startup_rows: Mutex::new(DeferredStartupRows::default()),
                 control_links_seen: Mutex::new(HashSet::new()),
                 upgrade_frames,
                 version_transitions,
@@ -569,6 +574,27 @@ impl RecordingAggregator {
         self
     }
 
+    /// Wait at least `minimum` before the startup reconciliation judges its
+    /// candidates ([`Self::spawn_startup_stale_recording_reconciliation`]).
+    /// A hub replica that restarts within its node lease promises its own
+    /// sessions one lease lifetime to reattach (FHA-M8, the reconnect grace;
+    /// `specs/CLI/server.md`, `AH_COORDINATION_MODE`), so this pass must not
+    /// interrupt them sooner. A shorter `minimum` keeps the default. Call it
+    /// before the aggregator is cloned; on a shared one it changes nothing.
+    #[must_use]
+    pub fn with_startup_reconciliation_grace_at_least(mut self, minimum: Duration) -> Self {
+        match Arc::get_mut(&mut self.inner) {
+            Some(inner) => {
+                inner.startup_reconciliation_grace =
+                    inner.startup_reconciliation_grace.max(minimum);
+            }
+            None => tracing::warn!(
+                "the startup reconciliation grace was given to a shared aggregator; it keeps its own"
+            ),
+        }
+        self
+    }
+
     /// Judge at startup only `candidates`, the recordings the daemon's start
     /// found before it served anything
     /// ([`capture_startup_reconciliation_candidates`]), instead of those
@@ -592,6 +618,117 @@ impl RecordingAggregator {
     /// finalize sessions explicitly; not used by `handle_connection`.
     pub fn registry(&self) -> &AhrEventWriterRegistry {
         &self.inner.registry
+    }
+
+    /// Hand over the rows the start's pass over the persisted rows left
+    /// `running` undecided (`session_adoption::StartupRowPass::deferred`):
+    /// their recordings' latest status or exit lies further back than that
+    /// pass reads. The start-up pass decides them first, from the whole
+    /// recording ([`Self::decide_deferred_startup_row`]); one handed over
+    /// after that pass began is decided at once, on its own task
+    /// (`specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption",
+    /// step 1).
+    pub fn defer_startup_judgement(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        let late = {
+            let mut rows = lock_unpoisoned(&self.inner.deferred_startup_rows);
+            match &mut *rows {
+                DeferredStartupRows::Waiting(waiting) => {
+                    waiting.extend(session_ids.iter().cloned());
+                    return;
+                }
+                DeferredStartupRows::Claimed => session_ids.to_vec(),
+            }
+        };
+        let this = self.clone();
+        tokio::spawn(async move {
+            let pace = ah_rest_server::background_pace::Pace::new(None);
+            for session_id in late {
+                if this.session_has_active_connection(&session_id) {
+                    continue;
+                }
+                this.decide_deferred_startup_row(&session_id, &pace).await;
+            }
+        });
+    }
+
+    /// The deferred rows, taken by the start-up pass: later ones are decided
+    /// as they are handed over.
+    fn claim_deferred_startup_rows(&self) -> BTreeSet<String> {
+        let mut rows = lock_unpoisoned(&self.inner.deferred_startup_rows);
+        match std::mem::replace(&mut *rows, DeferredStartupRows::Claimed) {
+            DeferredStartupRows::Waiting(waiting) => waiting,
+            DeferredStartupRows::Claimed => BTreeSet::new(),
+        }
+    }
+
+    /// Decide a row the start's pass left undecided, from the whole recording:
+    /// one whose recording does not await its recorder gets what that pass
+    /// would have given it ([`Self::interrupt_deferred_startup_row`]). Answers
+    /// the recording's lifecycle when it awaits its recorder, for the
+    /// start-up pass to judge as it judges every such session; `None` when
+    /// this decided the row.
+    async fn decide_deferred_startup_row(
+        &self,
+        session_id: &str,
+        pace: &ah_rest_server::background_pace::Pace,
+    ) -> Option<LatestLifecycle> {
+        let read_started = std::time::Instant::now();
+        let lifecycle =
+            read_lifecycle_off_worker(events_ahr_path(&self.inner.recordings_dir, session_id))
+                .await;
+        pace.rest_after(read_started.elapsed()).await;
+        match lifecycle {
+            Some(lifecycle) if lifecycle.awaits_its_recorder() => Some(lifecycle.latest()),
+            lifecycle => {
+                self.interrupt_deferred_startup_row(session_id, lifecycle.map(|l| l.latest()))
+                    .await;
+                None
+            }
+        }
+    }
+
+    /// What the start's pass over the persisted rows does to a row whose
+    /// recording does not await its recorder, done for one it left undecided:
+    /// the row is interrupted and, unless the recording records its agent's
+    /// exit or a terminal status (or cannot be read), the interruption is
+    /// marked in it as the start's own, so a recorder that registers later
+    /// revives the session (`RecordingAggregator::mark_sessions_interrupted_by_startup`).
+    /// Nothing changes when a recorder of the session is connected.
+    async fn interrupt_deferred_startup_row(
+        &self,
+        session_id: &str,
+        latest: Option<LatestLifecycle>,
+    ) {
+        let _adoption = self.inner.adoption.lock().await;
+        if self.session_has_active_connection(session_id) {
+            return;
+        }
+        let ts = chrono::Utc::now().timestamp_millis() as u64;
+        let marked = latest.as_ref().is_some_and(|latest| !latest.ended());
+        if marked {
+            self.write_event(session_id, &startup_reconciliation_mark(ts));
+            self.write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Interrupted, ts),
+            );
+        }
+        self.update_session_row(session_id, SessionRowChange::Interrupted { at_ms: ts })
+            .await;
+        self.reconnect_window.close(session_id);
+        if marked {
+            self.sync_recordings_index(session_id).await;
+        }
+        tracing::info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "deferred_persisted_row",
+            reason = "its recording, read whole, does not await its recorder",
+            marked,
+            "interrupted a persisted session the start left undecided"
+        );
     }
 
     /// Reconcile AHR sessions that were left non-terminal before this daemon
@@ -1347,8 +1484,15 @@ impl RecordingAggregator {
         if !self.is_shutting_down() {
             return true;
         }
-        RecordedLifecycle::read(&events_ahr_path(&self.inner.recordings_dir, session_id))
-            .is_ok_and(|lifecycle| lifecycle.exited)
+        // From the recording's end: an exit is the last thing a session
+        // records, and a whole read here held the shutdown for as long as it
+        // took. Undecided reads as not exited, which leaves the session to
+        // the next daemon's start, as every other session is left.
+        LatestLifecycle::read_from_end(
+            &events_ahr_path(&self.inner.recordings_dir, session_id),
+            crate::session_adoption::START_READ_BUDGET,
+        )
+        .is_ok_and(|latest| latest.is_some_and(|latest| latest.exited))
     }
 
     async fn mark_disconnected_recorder_if_stale(
@@ -1471,9 +1615,29 @@ impl RecordingAggregator {
         let pace = ah_rest_server::background_pace::Pace::new(
             self.inner.recordings_index.as_ref().map(|index| index.db().pool().clone()),
         );
-        for session_id in &self.inner.startup_reconciliation_candidates {
+        // The rows the start left undecided first: each holds a `running`
+        // row until it is decided, and its recording is read whole, so the
+        // other candidates' reads must not delay it.
+        let deferred = self.claim_deferred_startup_rows();
+        let candidates = deferred.iter().chain(
+            self.inner
+                .startup_reconciliation_candidates
+                .iter()
+                .filter(|session_id| !deferred.contains(*session_id)),
+        );
+        for session_id in candidates {
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
+            }
+            // A row the start left undecided is decided as the start would
+            // have decided it; one that awaits its recorder goes on as any
+            // other such session, with what its whole read found.
+            let mut known = None;
+            if deferred.contains(session_id) {
+                match self.decide_deferred_startup_row(session_id, &pace).await {
+                    Some(latest) => known = Some(latest),
+                    None => continue,
+                }
             }
             // Its recorder still runs and has not reconnected yet (an idle
             // event producer reconnects only with its next event): it is not
@@ -1503,21 +1667,26 @@ impl RecordingAggregator {
             // An ended recording is left as it is, decided without the
             // adoption lock; only one that has not ended is decided under it
             // ([`Self::mark_stale_recording_interrupted`] reads it again there).
-            let read_started = std::time::Instant::now();
-            let lifecycle =
-                read_lifecycle_off_worker(events_ahr_path(&self.inner.recordings_dir, session_id))
+            let latest = match known {
+                Some(latest) => Some(latest),
+                None => {
+                    let read_started = std::time::Instant::now();
+                    let latest = read_latest_lifecycle_off_worker(events_ahr_path(
+                        &self.inner.recordings_dir,
+                        session_id,
+                    ))
                     .await;
-            pace.rest_after(read_started.elapsed()).await;
-            let unended = lifecycle.is_some_and(|lifecycle| {
-                lifecycle
-                    .latest_status
-                    .as_ref()
-                    .is_some_and(|status| !is_terminal_status(status))
+                    pace.rest_after(read_started.elapsed()).await;
+                    latest
+                }
+            };
+            let unended = latest.as_ref().is_some_and(|latest| {
+                latest.latest_status.as_ref().is_some_and(|status| !is_terminal_status(status))
             });
             if !unended {
                 continue;
             }
-            if self.mark_stale_recording_interrupted(session_id).await {
+            if self.mark_stale_recording_interrupted(session_id, latest).await {
                 marked += 1;
             }
         }
@@ -1562,7 +1731,7 @@ impl RecordingAggregator {
                         waiting.push(session_id);
                         continue;
                     }
-                    this.mark_stale_recording_interrupted(&session_id).await;
+                    this.mark_stale_recording_interrupted(&session_id, None).await;
                 }
                 sessions = waiting;
             }
@@ -1574,18 +1743,43 @@ impl RecordingAggregator {
     /// nobody decided it stops (`specs/Session-Activity-States.md` § A stop or
     /// a lost execution does not end a session). Returns whether it was
     /// marked.
-    async fn mark_stale_recording_interrupted(&self, session_id: &str) -> bool {
+    ///
+    /// `read_before` is what the caller read of the recording, whole where its
+    /// end did not settle it; `None` reads it here. The adoption lock is never
+    /// held across a whole read: under it the recording is read from its end
+    /// only, and where that does not settle it, `read_before` stands. Nothing
+    /// appends to the recording in between but this daemon's adoption and
+    /// marking, which take the same lock, and a recorder, which the active
+    /// connection check sees. A whole read under the lock delayed every
+    /// adoption and the start's marking for as long as it took (minutes for
+    /// a recording of many GB), and the start publishes its PID file only
+    /// after that marking.
+    async fn mark_stale_recording_interrupted(
+        &self,
+        session_id: &str,
+        read_before: Option<LatestLifecycle>,
+    ) -> bool {
         let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
         if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
             return false;
         }
+        let read_before = match read_before {
+            Some(latest) => Some(latest),
+            None => read_latest_lifecycle_off_worker(events_path.clone()).await,
+        };
         // Decided and written under the adoption lock, so a recorder that
         // registers meanwhile either is seen here or sees this stop.
         let _adoption = self.inner.adoption.lock().await;
         if self.session_has_active_connection(session_id) {
             return false;
         }
-        let Some(lifecycle) = read_lifecycle_off_worker(events_path).await else {
+        // The end decides unless it found an exit without the status before
+        // it; then the caller's read, whole where needed, stands.
+        let from_end = read_latest_from_end_off_worker(events_path)
+            .await
+            .flatten()
+            .filter(LatestLifecycle::status_known);
+        let Some(lifecycle) = from_end.or(read_before) else {
             return false;
         };
         let Some(status) = lifecycle.latest_status.as_ref() else {
@@ -1594,8 +1788,21 @@ impl RecordingAggregator {
         if is_terminal_status(status) {
             return false;
         }
-
         let ts = chrono::Utc::now().timestamp_millis() as u64;
+        if *status == SessionStatus::Interrupted {
+            // Interrupted already (by an earlier start, this start's pass
+            // over the rows, or the disconnect marker): nothing is written to
+            // the recording again. Marking it again made every start append
+            // to every interrupted recording, and a second mark after an
+            // unmarked interruption of an exited agent made that session
+            // adoptable. Only a row still left `running` (a start that died
+            // between the recording and the row) is brought in line.
+            self.update_session_row(session_id, SessionRowChange::Interrupted { at_ms: ts })
+                .await;
+            self.reconnect_window.close(session_id);
+            return false;
+        }
+
         // Marked as the start's own interruption, so the session's recorder
         // can still revive it. A session whose agent's exit is recorded has
         // ended: its interruption is unmarked and nothing revives it.
@@ -1757,12 +1964,23 @@ impl RecordingAggregator {
             }
             let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
             if events_path.exists() {
-                let Some(lifecycle) = read_lifecycle_off_worker(events_path).await else {
-                    continue;
+                // Read from its end only: this runs before the daemon
+                // publishes its PID file, and the start's pass that
+                // interrupted the row decided it the same way.
+                let latest = match read_latest_from_end_off_worker(events_path).await {
+                    Some(Some(latest)) => latest,
+                    Some(None) => {
+                        warn!(
+                            session_id = %session_id,
+                            "the end of the recording no longer settles how the session stands; its interruption is left unmarked"
+                        );
+                        continue;
+                    }
+                    None => continue,
                 };
-                if lifecycle.exited
-                    || lifecycle.latest_status.as_ref().is_some_and(is_terminal_status)
-                {
+                // Ended, or interrupted already: an earlier interruption
+                // keeps its own mark, or its lack of one.
+                if latest.ended() || latest.latest_status == Some(SessionStatus::Interrupted) {
                     continue;
                 }
             }
@@ -3319,9 +3537,12 @@ enum RunnerAdmission {
     Admitted,
     /// The runner survived a previous daemon and was validated and adopted;
     /// the controller is to own it again.
+    // Only the Linux validation in `admit_runner` adopts or refuses a runner.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Adopted(ah_rest_server::dependencies::AdoptedRunner),
     /// The runner is not the obligation's execution; its reports are not
     /// stored.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Refused,
 }
 
@@ -3388,6 +3609,45 @@ async fn read_lifecycle_off_worker(events_path: std::path::PathBuf) -> Option<Re
         .await
         .ok()
         .flatten()
+}
+
+/// [`LatestLifecycle::read_from_end`] within the start's budget, on the
+/// blocking pool. `None`: unreadable; `Some(None)`: undecided.
+async fn read_latest_from_end_off_worker(
+    events_path: std::path::PathBuf,
+) -> Option<Option<LatestLifecycle>> {
+    tokio::task::spawn_blocking(move || {
+        LatestLifecycle::read_from_end(&events_path, crate::session_adoption::START_READ_BUDGET)
+            .ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A recording's [`LatestLifecycle`]: from its end where that settles it,
+/// latest status included, else from the whole recording. `None`: unreadable.
+async fn read_latest_lifecycle_off_worker(
+    events_path: std::path::PathBuf,
+) -> Option<LatestLifecycle> {
+    match read_latest_from_end_off_worker(events_path.clone()).await {
+        Some(Some(latest)) if latest.status_known() => Some(latest),
+        _ => read_lifecycle_off_worker(events_path).await.map(|lifecycle| lifecycle.latest()),
+    }
+}
+
+/// [`RecordingAggregatorInner::deferred_startup_rows`]: waiting for the
+/// start-up pass, or claimed by it.
+#[derive(Debug)]
+enum DeferredStartupRows {
+    Waiting(BTreeSet<String>),
+    Claimed,
+}
+
+impl Default for DeferredStartupRows {
+    fn default() -> Self {
+        Self::Waiting(BTreeSet::new())
+    }
 }
 
 /// The session recordings in `recordings_dir` now: the sessions a daemon's

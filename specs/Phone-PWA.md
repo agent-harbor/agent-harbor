@@ -74,7 +74,11 @@ Which origin a phone uses:
   hub on the local network. They follow the environment-prefix naming of production names, and
   they are never offered to users.
 
-☐ Proposed, approval pending (2026-11-27): the text of this list, including the development names and what the hosted front door serves, was written by the driver and has not been shown to the operator. His decisions behind it (relayed by voice-mgr, 2026-11-27) were that end users use the production hub at agent-harbor.com and no user gets a subdomain, and that the name proposed for the home hub becomes a development name.
+_Approved 2026-12-11 by ZK (Phone-PWA origins)._
+
+☐ Proposed (2026-12-11, mobile-pwa; the operator's decision, relayed by voice-mgr): a phone
+reaches a self-hosted hub on the hub's home network only. Phones get no overlay network
+(NetBird), so the origin a phone uses for such a hub need only be trusted and reachable there.
 
 ## The Manifest
 
@@ -118,7 +122,11 @@ One worker at `/sw.js` (scope `/`, served `Cache-Control: no-cache`, `Service-Wo
 - **Notes:** uploads queued notes when the network returns ([Voice Notes on the Phone](#voice-notes-on-the-phone)).
   _Approved 2026-12-07 by ZK (mobile-pwa, Phone-PWA design from the plan)._ It registers a
   Background Sync for the queue where the browser has one (Chromium), so the notes go up even
-  with the app closed; Safari has none, and the next launch uploads them.
+  with the app closed; Safari has none, and the next launch uploads them. The worker uploads
+  through the page's own queue module, bundled from the app's sources with the app's Vite
+  configuration (its source aliases and the l10n plugin), so its messages are compiled as
+  the page's are. The worker loads no catalogs: its messages, such as a failed upload's
+  stored reason, are in the source language.
 
 Reference: [W3C, Service Workers](https://www.w3.org/TR/service-workers/).
 

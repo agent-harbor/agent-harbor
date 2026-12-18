@@ -245,6 +245,23 @@ pub const RESOLVED_SANDBOX_SPEC_FLAG: &str = "--resolved-sandbox-spec";
 /// (`TaskLaunchParams::sandbox_profile`); its agent gets `--no-sandbox`.
 pub const DISABLED_SANDBOX_PROFILE: &str = "disabled";
 
+/// The agent-command flags of a sandbox profile selection by name (the TUI's
+/// launch options): `disabled`, the explicit request of a caller that needs
+/// the host, is `--no-sandbox`; an empty name and `local` (the default) select
+/// nothing, so the launched command's resolver applies the configured
+/// `sandbox.profile` and its own default, `local`; another name is
+/// `--sandbox-profile <name>` (`specs/CLI/sandbox.md` § Sandbox Profile
+/// Selection and Shared Flags).
+pub fn sandbox_profile_selection_args(sandbox_profile: &str) -> Vec<String> {
+    if sandbox_profile == DISABLED_SANDBOX_PROFILE {
+        vec!["--no-sandbox".to_string()]
+    } else if !sandbox_profile.is_empty() && sandbox_profile != "local" {
+        vec!["--sandbox-profile".to_string(), sandbox_profile.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The file a session's resolved sandbox spec is written to: inside the
 /// session directory (`{base}/recordings/{session_id}/`, `specs/Local-Mode.md`
 /// §3.4), so it lives and is cleaned up with the session.
@@ -1185,12 +1202,7 @@ impl AgentExecutor {
             agent_args.push(RESOLVED_SANDBOX_SPEC_FLAG.to_string());
             agent_args.push(path.to_string_lossy().into_owned());
         } else if let Some(sandbox_profile) = params.sandbox_profile() {
-            if sandbox_profile == DISABLED_SANDBOX_PROFILE {
-                agent_args.push("--no-sandbox".to_string());
-            } else if !sandbox_profile.is_empty() && sandbox_profile != "local" {
-                agent_args.push("--sandbox-profile".to_string());
-                agent_args.push(sandbox_profile.to_string());
-            }
+            agent_args.extend(sandbox_profile_selection_args(sandbox_profile));
         }
 
         // Container and KVM permissions (map to existing flags)

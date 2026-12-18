@@ -221,6 +221,52 @@ The production-grade path is transparent capture:
    bytes, read to tell a `CONNECT` request from a redirected TLS connection:
    the 10 seconds run from accepting the connection, so one that sends
    nothing, or stops inside its first bytes, is closed when they pass.
+   On HTTP/2 the upstream response's trailers reach the agent as the
+   stream's trailers (less connection-specific fields), and a request's
+   `te: trailers`, the one `TE` value HTTP/2 allows
+   ([RFC 9113 § 8.2.2](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2)),
+   reaches the upstream: gRPC carries a call's status in the trailers and
+   its clients send `te: trailers`
+   ([gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md);
+   RLP-AREQ9 in `specs/Remote-LLM-Proxy.md`). Every other `TE` stays
+   hop-by-hop. A gRPC request's DATA frames are streamed upstream as they
+   arrive, so a client-streaming or bidirectional call works (RLP-AREQ9,
+   operator 2026-12-15): a gRPC request is one whose `content-type` is
+   `application/grpc`, alone or with a `+<format>` suffix or parameters
+   (gRPC-Web is not one). Every check on the request head (the route, the
+   path allowlist, the collection rule, the headers' rewrite and its
+   refusals, a missing scope among them) runs before the upstream stream
+   opens; then each DATA frame is forwarded as it arrives and its HTTP/2
+   flow-control capacity released once it is queued for the upstream, the
+   upstream answer's head, DATA frames and trailers reach the agent while
+   the request still streams, the agent's end of stream ends the upstream
+   request, and its reset resets the upstream stream (an exchange that ends
+   first never presents the upstream with a whole request). Three kinds of
+   request are still read whole first, because a stage needs the whole
+   body: an inference request (secret shielding, the notes and the
+   bootstrap, prefix normalization, the Manager feed, usage and the spend
+   gate), a request the remote proxy's allowlist decides by its body (Amp's
+   `/api/internal`), and every request to an auth host the remote proxy
+   answers itself. A streamed request is sent once: a `401`, `403` or `429`
+   answer to it is passed on (its status still observed, a `401` counting
+   against the login's health), never replayed on another account; the
+   request reaches the traffic capture and the plaintext recorder without
+   its body, and its exchange counts the bytes forwarded. Request trailers,
+   which gRPC clients do not send, are not forwarded.
+   A request body that carries a `Content-Encoding`
+   ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4)) is
+   read decoded: `gzip`, `deflate`, `br`, `zstd`
+   ([RFC 8878 § 7.2](https://www.rfc-editor.org/rfc/rfc8878#section-7.2)) and
+   a list of them, up to the 16 MiB request-body bound. `requests.jsonl`, the
+   semantic events, the account cache and the AHR traffic capture read the
+   decoded body; the bytes forwarded upstream stay the agent's own unless
+   secret shielding rewrote them
+   ([Outbound-Secret-Shielding](Outbound-Secret-Shielding.md) § Content-coded
+   request bodies). A body the capture cannot decode is forwarded unchanged;
+   `requests.jsonl` records it with a `null` body and its coding as
+   `content_encoding`, and the AHR traffic capture omits its body and names
+   the coding. Capture alone never blocks a request.
+   _Approved 2026-12-11 by ZK (content-coded request bodies)._
 5. Known LLM inference requests may be routed to a local custom backend during
    tests.
 6. Unknown and non-LLM provider requests are forwarded to the original upstream
@@ -790,6 +836,42 @@ The opt-in full-traffic capture (`[monitoring] record-llm-traffic-in-ahr`,
 is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
 (which reuses the shielding detectors) in the proxy and again in the recorder,
 bounded per session, and refused for third-party grants.
+
+The per-request `plaintext/` files of the transparent capture
+(`--plaintext-artifacts`, [LRC-AREQ8](#lrc-areq8)) redact credential
+headers, credential-named query parameters of the request line and the
+bodies of recognised credential exchanges, over HTTP/1.1, HTTP/2 and a
+WebSocket upgrade alike. Everything else they record is kept byte for byte,
+because the recorder's fallback rebuilds `LlmRequest` events from them and a
+session with request fixtures keeps them for the fixtures' readers:
+
+- **Credential headers.** In `<seq>.request.txt` and `<seq>.response.txt`,
+  the value of every header whose name carries credential material
+  (`ah_credentials::traffic_redaction::is_sensitive_header_name`:
+  `Authorization`, `Proxy-Authorization`, `x-api-key`, `x-goog-api-key`,
+  `Cookie`, `Set-Cookie`, and any name containing `auth`, `key`, `token`,
+  `secret`, `cookie`, `session`, `account`, …) is written as
+  `[REDACTED:credential-header]`; the name stays. A credential-named query
+  parameter of the request line is treated the same way (`?key=…` becomes
+  `?key=[REDACTED:credential-field]`). Every other header is written as
+  received.
+- **Credential exchanges.** An exchange to a token endpoint host
+  (`ah_domain_types::REMOTE_PROXY_AUTH_HOSTS`, e.g. `oauth2.googleapis.com`),
+  to a path whose last segment is `token` or `tokeninfo`, or whose request
+  body carries an OAuth `grant_type` (a JSON object or a form) has both
+  bodies redacted field by field: in a JSON or form body the value of every
+  credential field (the header-name rule, plus `code`, `code_verifier`,
+  `device_code`, `assertion` and `client_assertion`; `token_type` is kept)
+  becomes `[REDACTED:credential-field]`, a JSON body is re-serialized
+  compactly, and the exchange's own header credentials and the shielding
+  detectors are then applied to the rest. A body that is neither JSON nor a
+  form, a JSON body that has not fully arrived, or one over 64 KiB is
+  written as the single marker `[REDACTED:credential-exchange]`.
+- Every other body, a model request's or response's among them, is not
+  scanned or changed, whatever it carries: a secret in an ordinary body, or
+  in an exchange these rules do not recognise as a credential exchange, is
+  written as it is
+  (`issues/2026-12-15-the-captures-plaintext-files-keep-secrets-the-credential-rules-do-not-recognise.org`).
 
 ### Preflight token-budget gate and exactly-once egress accounting
 
@@ -1817,10 +1899,36 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     - Every other method is refused, among them the ones that mint, list or
       revoke device credentials or write settings (`:getBundleWriteMint`,
       `:listAuthorizedDevices`, `:revokeAuthorizedDevice`, `:registerWebPush`,
-      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`,
-      `:listInstances`, `:connectInstance`, `:proxyCommand`). A method a new
+      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`). A method a new
       agy release starts calling is added from an observation of that
       release and its real-binary test, never admitted by its namespace.
+    - Antigravity Remote Control's remote-instance methods
+      (`:listInstances`, `:connectInstance`, `:proxyCommand`) are allowed
+      (RLP-AREQ9, `specs/Remote-LLM-Proxy.md`): they drive the user's own
+      instances and mint no credential.
+  - `aicode.googleapis.com` (agy's cloud Remote Agents, `agy --remote-agent`;
+    RLP-AREQ9). gRPC over HTTP/2, so every call is a `POST` of
+    `/<package>.<Service>/<Method>`; the services are those whose descriptors
+    agy 1.5.18 embeds, all in `google.gca.aicode.v1main`:
+    - Allowed: `JetskiRemoteAgentProxyService/*` (163 methods: projects,
+      agents, remote sessions and their messages, terminals, workspaces,
+      files, triggers, plugins, permission grants); the `ManagementService`
+      reads `FetchConfig`, `FetchLicenses`, `GetUserInfo` and
+      `GetUserSettings`; `PredictionService/GenerateContent`,
+      `/StreamGenerateContent` and `/FetchQuotaStatus`; agy's bidirectional
+      voice and live-input methods (operator 2026-12-15: "I don't see a good
+      reason to break agy's voice features"),
+      `JetskiRemoteAgentProxyService/StreamVoice`,
+      `/StreamAudioTranscription` and `PredictionService/BidiGenerateContent`,
+      served full duplex (MITM step 4).
+    - Refused: the Remote Agents methods that mint, store or delete
+      credentials (`GeneratePluginAccessToken`, `SaveUserCredential`,
+      `DeleteUserCredential`, `RenewTriggerCredentials`,
+      `StartLocalPluginSignIn`, `CompleteLocalPluginSignIn`), the
+      account-wide settings writes (`SetUserAccountSettings`,
+      `ManagementService/UpdateUserSettings`), `DeleteAllUserData`,
+      `PredictionService/ClaimBankedQuotaReset` (spends a banked quota
+      reset), and every other service and path.
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):
@@ -2574,7 +2682,17 @@ compaction delivers each record once, live.
   `compaction`, `auxiliary` and `side_reply` as `auxiliary`; Claude Code 2.1.312
   sends it when its gateway hint headers are on), Codex's `x-openai-subagent`
   (`compact` is `compaction`, `memory_consolidation` and `guardian` `auxiliary`,
-  any other value `subagent`); then a compaction body (the agents' summarization
+  any other value `subagent`), then the `thread_source` of Codex's
+  `x-codex-turn-metadata` (a JSON object Codex sends on every Responses
+  request and WebSocket handshake; `ThreadSource` in its
+  `codex-rs/protocol/src/protocol.rs`): `subagent` is `subagent`, `user` and
+  `automation` (a thread Codex's own analytics count as a user's) decide
+  nothing, and any other value is `auxiliary` (`guardian_review`,
+  `memory_consolidation`, the TUI's title call — `system` on 0.154.0,
+  `thread_title` on 0.167.1, which sends no `x-openai-subagent` — its recap
+  `system`, `tui_side_chat`, `ambient_suggestions`, `thread_sample`, or a
+  source a later Codex adds, which it marks as not the user's conversation);
+  then a compaction body (the agents' summarization
   prompts, a Codex remote compaction); then Claude Code's `x-claude-code-agent-id`,
   which it sends on every sub-agent request, as `subagent`; then the
   **side-call catalogue** (below); otherwise `main`. A tool-less request is
@@ -2704,7 +2822,11 @@ compaction delivers each record once, live.
   a missing `seq`, and the reader marks its figures partial from that record on. A
   recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
-  next item says, and passes only `remote-proxy` records on: a direct launcher
+  next item says, and passes only `remote-proxy` records and the hub's own gap
+  markers on. The hub sends its markers in its usage frames, which carry no
+  event id. A marker that carries an id comes from the session's timeline: it
+  is one the device itself wrote and uploaded, coming back, and passing it on
+  would write and upload it again for as long as the session runs. A direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
   REST executor's recorder) resolves it from the same configuration its recorded
   agent launch reads; a configuration it cannot resolve, or a launch routed by an
@@ -2893,7 +3015,10 @@ compaction delivers each record once, live.
   and sends what it passes on to the recording and the session's event sink (the
   daemon or the REST task manager); it has no live view. The live viewer exists
   only while the agent runs: a record that arrives after the agent exited reaches
-  the recording and the daemon, not a live view.
+  the recording and the daemon, not a live view. The live view logs each usage record it
+  counts at info. A gap marker is logged at info only when it is the session's
+  first (its figures turn partial), and each later one at debug, so markers that
+  keep arriving with no new record cannot flood the log.
 - **Transcript fallback**: the recorder's Claude Code session watcher reads each
   `assistant` entry's `requestId` and `message.usage` (a sidechain entry or a
   sub-agent transcript is `subagent`, any other `main`). A transcript record waits
@@ -3002,81 +3127,125 @@ on the session's event stream; the same test with the setting off reads a
 
 <a id="lrc-areq8"></a>
 
-#### LRC-AREQ8: A session's local capture directory is on disk and bounded `[status:proposed]`
+#### LRC-AREQ8: A session's local capture directory is on disk and bounded `[status:approved]`
 
 Proposed 2026-12-09 (milestone M2h of the status-row plan) from
 `issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org`;
-the choices marked _decision needed_ are the operator's.
+the operator decided the open choices on 2026-12-10 ("The specific values are
+good default. Everything could be configurable").
 
 The local capture wrapper (`llm-api-proxy raw-tls-mitm-launch`, which every
-`ah` launch with transparent capture runs) writes a directory per session,
-`$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`. It keeps two full
-copies of every request body there: `plaintext/<seq>.request.body` (and the
-response), which the launcher asks for in every session without a third-party
-grant, and `requests.jsonl`, whose `body` is the whole request, which `--agent`
-turns on in every session. A request repeats the conversation so far, so each
-copy grows with the square of the conversation: on 2026-12-09 arch held 17 GB
-of them in its RAM-backed `/tmp` for 36 sessions, one directory 4.1 GB
-(2.1 GB in each copy, 15,728 requests of up to 2.1 MB). LRC-AREQ7 does not
-cover it: it governs the hub's database, not this directory.
+`ah` launch with transparent capture runs) writes a directory per session.
+It used to be `$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`, with
+two full copies of every request body: `plaintext/<seq>.request.body` (and
+the response), which the launcher asks for in every session without a
+third-party grant, and `requests.jsonl`, whose `body` is the whole request,
+which `--agent` turned on in every session. A request repeats the
+conversation so far, so each copy grows with the square of the
+conversation: on 2026-12-09 arch held 17 GB of them in its RAM-backed `/tmp`
+for 36 sessions, one directory 4.1 GB (2.1 GB in each copy, 15,728 requests
+of up to 2.1 MB), and on 2026-12-10 the per-user `/tmp` quota was exhausted
+twice, so writes failed with `EDQUOT` and sessions got `502`s. LRC-AREQ7 does
+not cover it: it governs the hub's database, not this directory.
 
 What reads the bodies:
 
-- `plaintext/` is read only by the recorder's fallback
+- `plaintext/` is read by the recorder's fallback
   (`ah_tui::record`, `llm_request_events_from_capture_artifacts`), which
-  rebuilds the `LlmRequest` events of requests whose live event never reached
-  the recording. A request whose live event is in the recording needs nothing
-  from it.
-- `requests.jsonl` is read only by `capture-agent-request-fixtures from-log`,
-  which a developer runs by hand to refresh the `agent-requests/` corpus
-  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)).
+  rebuilds a session's `LlmRequest` events when none of its live events
+  reached the recording, and by the SAC-M8 agent matrix for the requests
+  `requests.jsonl` does not record (Amp's thread socket, Cursor CLI's
+  Connect RPC turns).
+- `requests.jsonl` bodies are read by
+  `capture-agent-request-fixtures from-log`, which a developer runs by hand
+  to refresh the `agent-requests/` corpus
+  ([Agent-Request-Fixtures.md](Agent-Request-Fixtures.md)), and by the
+  SAC-M8 agent matrix (`just test-agent-config-e2e`,
+  [Shared-Agent-Configuration](Shared-Agent-Configuration/README.md)), which
+  launches each agent recorded, with fixtures asked for, and checks the
+  requests it sent.
 - The context breakdown (LRC-AREQ4) keeps the last `main` body in memory and
   reads neither.
 
 The requirement:
 
-- **On disk, per user.** The directory's root is the user's state directory,
-  `$XDG_STATE_HOME/agent-harbor/request-capture` (default
-  `~/.local/state/…`), `~/Library/Application Support/agent-harbor/request-capture`
-  on macOS and `%LOCALAPPDATA%\agent-harbor\request-capture` on Windows, never
-  `$TMPDIR`. `AH_REQUEST_CAPTURE_OUT_DIR` still overrides it, and the
-  directories keep their `0700` and the files their `0600`.
-- **The fixture tee only when asked.** `requests.jsonl` carries bodies only
-  when the launch asks for fixtures (`--request-fixtures`, or
-  `AH_REQUEST_FIXTURES=1`); otherwise each line keeps its metadata (time,
-  agent, version, wire, model, byte counts) and no `body`. _Decision needed_:
-  that an ordinary session writes no request bodies to it.
-- **Recovery bodies only until recorded.** A request's `plaintext/` files are
-  removed once its live `LlmRequest` event is in the recording, so the
-  directory holds only the bodies the fallback may still need: those of
-  requests not yet recorded, and every body of a session whose recorder ended
-  without recording them.
-- **A bound per session.** What a session's directory holds besides the
-  bounded logs is capped (default 512 MiB, `--capture-dir-max-bytes`); past
-  the cap the oldest recovery bodies are removed first, each removal counted
-  in `captures.ndjson` as `{"outcome": "body_evicted", "seq": N}`, so the
-  fallback reports a request it can no longer rebuild instead of failing.
-  _Decision needed_: the default cap.
-- **Bodies stored once when they are kept.** Where bodies are kept (fixtures
-  asked for, or not yet recorded), a body is stored as the messages it adds to
-  the previous request of the same conversation plus a reference to it, or
-  whole when it does not extend it, and read back whole; no reader sees the
-  difference. _Decision needed_: whether this is needed once the two rules
-  above apply, since they leave few bodies on disk.
-- **Retention.** A closed session's directory is removed seven days after its
-  last write (`--capture-dir-retention-days`), by the next launch that opens a
-  capture directory. _Decision needed_: the period.
+- **On disk.** The root is the user's cache directory:
+  `$XDG_CACHE_HOME/agent-harbor/request-capture` (default
+  `~/.cache/agent-harbor/request-capture`) on Linux and the other Unix
+  systems, `~/Library/Caches/agent-harbor/request-capture` on macOS, and
+  `%TEMP%\agent-harbor\request-capture` on Windows, whose temporary
+  directory is on disk. Never a RAM-backed `/tmp`. Not under Agent Harbor's
+  state roots: a sandboxed agent cannot see those, and the agent reads the
+  launch's CA copy from this directory. `llm-proxy.capture-dir` moves the
+  root (`ah` exports it as `AH_REQUEST_CAPTURE_ROOT` at startup, so the
+  launcher, the recorder and the daemon find a session's directory in the
+  same place); `AH_REQUEST_CAPTURE_OUT_DIR` still names one launch's
+  directory outright. The directories keep their `0700` and the files their
+  `0600`.
+- **No request bodies in `requests.jsonl` unless fixtures are asked for.**
+  Each line of an ordinary session is the metadata record a granted session
+  writes (wire, tool count, the body's length and SHA-256, the time; no
+  body). Each inference request gets one line, a turn of a Responses
+  WebSocket (its `response.create`, Codex's `generate: false` warm-up
+  excepted) as well as an HTTP request. `llm-proxy.request-fixtures = true`, or `AH_REQUEST_FIXTURES=1` for
+  one launch, makes the lines carry the whole request
+  (`raw-tls-mitm-launch --request-fixtures`) and turns the per-request
+  `plaintext/` writer on (`--plaintext-artifacts`); under a third-party grant that
+  is refused like every raw-body sink.
+- **No per-request files in an ordinary session.** The per-request
+  `plaintext/` files (four per request) are written only when fixtures are
+  asked for: an ordinary session writes a constant number of files whatever
+  its length (the capture log, the request log, the CA copy and the ledgers).
+  On 2026-12-10 about 190,000 such files, moved from `/tmp` to arch's
+  `/home` by hand, exhausted its btrfs metadata and turned `/home`
+  read-only, so moving the directory to disk must not move the file count
+  with it. An ordinary session whose live events never reached the
+  recording therefore has nothing for the fallback to rebuild them from; the
+  recorder reports the loss.
+- **Recovery bodies only while a reader may need them.** When the writer
+  runs, an exchange's `plaintext/` files are removed once its events went to
+  a connected recorder: the fallback reads them only for a session none of
+  whose live events reached the recording. A session without a connected
+  recorder keeps them, within the cap, for the fallback. A session with
+  fixtures asked for keeps them too, within the cap, for the fixtures'
+  readers (operator decision of 2026-12-13).
+- **A cap per session.** The `plaintext/` bodies a session keeps, when the
+  writer runs, are capped,
+  2 GiB by default (`llm-proxy.capture-max-bytes`,
+  `raw-tls-mitm-launch --capture-dir-max-bytes`). Past the cap the oldest
+  exchanges are evicted first; each eviction is logged, as a line
+  `{"outcome": "body_evicted", "seq": N, "bytes": B, "at_ms": T}` of
+  `body-evictions.ndjson` beside `plaintext/` and in the wrapper's log. The
+  fallback reports the requests it can no longer rebuild by `seq` and
+  rebuilds the rest. The directory is measured each time another
+  thirty-second of the cap has been written, so it exceeds the cap by at
+  most that much plus the responses written since.
+- **No delta or deduplicated storage.** A kept body is stored whole.
+- **Retention.** A closed session's directory is removed 30 days after its
+  last write (`llm-proxy.capture-retention-days`), by the next launch that
+  opens a capture directory. A live session's directory is never removed:
+  its launch holds it with a BSD lock, and the sweep leaves a directory
+  whose lock it cannot take.
+
+The four `llm-proxy` keys apply only from the layers the operator controls
+(the system and user configuration files, the environment and the command
+line), as `persist-usage` does: a repository cannot move the directory, lift
+the cap or turn request bodies on.
 
 **Rationale.** Every launch paid for two copies of every body, in RAM on
 hosts whose `/tmp` is a `tmpfs`, for a fallback that rarely runs and a
 developer tool that runs by hand.
 
-**Observation.** A launch's capture directory is under the state directory;
-a session of 200 requests whose live events all reach the recording leaves no
-`plaintext/` body and no `body` in `requests.jsonl`; the same session with
-fixtures asked for keeps every body, each read back byte for byte; a session
-past its cap keeps its newest bodies within the cap and reports the evicted
-ones.
+**Observation.** A launch's capture directory is under the cache directory;
+an ordinary session of 10 requests and one of 60 leave the same number of
+files, none of them in `plaintext/`, and no `body` in `requests.jsonl`; with
+the plaintext writer on and no fixtures asked for, a session whose recorder
+is connected leaves no `plaintext/` body; the same session with fixtures
+asked for keeps its `plaintext/` bodies and every request body in
+`requests.jsonl`, byte for byte; a session past its cap
+keeps its newest bodies within the cap and logs the evicted ones; a closed
+session's directory older than the retention period is gone after the next
+launch.
 
 <a id="lrc-areq2"></a>
 

@@ -1,0 +1,63 @@
+#+TITLE: The =AHRE= envelope header and AAD in code differ from Encrypted-Chat-History-Database §3.2
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: crates/ah-local-db/src/chat_history.rs, specs/Encrypted-Chat-History-Database.md
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :class: security
+  :END:
+
+* Observed
+
+  =encrypt_ahr_archive=
+  (=crates/ah-local-db/src/chat_history.rs:600-626@3f2dea326c=) writes a
+  16-byte header: magic, version, cipher tag (AES=1, XChaCha=2), 2
+  reserved bytes, u64 plaintext length; AAD
+  ="AH/chat-history/ahr-archive/v1|{session_id}|1"=. Header bytes 5..16
+  are not in the AAD.
+
+  Severity: medium. Format interop, and unauthenticated header bytes.
+
+* Expected
+
+  =specs/Encrypted-Chat-History-Database.md:612-623@3f2dea326c=: a 5-byte
+  =AHRE\x01= header followed by the =AV\x01= blob, and
+  =aad = "AH/chat-history/ahr-v1|{session_id}"=. One of the two must
+  change; whichever format stays, the header fields should be
+  authenticated.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only.
+
+* Related
+
+  - =issues/2026-12-10-the-chat-history-threat-model-says-ahr-recordings-are-sealed-at-rest-but-nothing-seals-them.org= (no caller uses this envelope yet).
+  - =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=, finding ECHD-3.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  A golden-vector unit test of =encrypt_ahr_archive= in
+  =crates/ah-local-db/src/chat_history.rs= (beside the existing round-trip
+  test) with a fixed key, session id and plaintext, comparing bytes
+  exactly against the layout the spec states (fails today: 16-byte header
+  and a different AAD). A second test flips a header byte (the cipher tag
+  or a length byte) and expects =decrypt_ahr_archive_or_passthrough= to
+  fail authentication. Control: the unmodified envelope opens.
+
+* Decision needed
+
+  Which layout stays: the spec's 5-byte header and AAD, or the code's
+  16-byte header (with the cipher tag and length) and its AAD? Either way
+  the header bytes must be bound into the AAD. The answer edits §3.2 or
+  =encrypt_ahr_archive=; nothing writes the envelope yet, so no stored
+  file needs a migration.

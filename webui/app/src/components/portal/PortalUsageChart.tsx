@@ -12,6 +12,7 @@
  */
 
 import { createSignal, Show, onMount } from 'solid-js';
+import { format, t, tn, verbatim, type Msg } from '@agent-harbor/webui-shared/l10n';
 import type { PortalUsageStats, PortalQuotas } from '~/services/portal/types';
 import { PortalApiError } from '~/services/portal/api';
 import { formatBytes } from '@agent-harbor/webui-shared/lib/pipe-bytes';
@@ -52,19 +53,23 @@ function getProgressColor(percentage: number): string {
 /**
  * Simple bar chart component using SVG.
  */
-function ProgressBar(props: { value: number; max: number | undefined; label: string }) {
+function ProgressBar(props: { value: number; max: number | undefined; label: Msg }) {
   const percentage = () => (props.max ? calculatePercentage(props.value, props.max) : 0);
+  const usedLabel = (): Msg => {
+    const percent = percentage().toFixed(1);
+    return t({ comment: 'percent: the share of the quota used, e.g. 42.5' })`${percent}% used`;
+  };
   const colorClass = () => getProgressColor(percentage());
   const isUnlimited = () => !props.max;
 
   return (
     <div class="space-y-2">
       <div class="flex items-center justify-between text-sm">
-        <span class="font-medium text-primary">{props.label}</span>
+        <span class="font-medium text-primary">{format(props.label)}</span>
         <span class="text-muted">
           {formatNumber(props.value)}
           {isUnlimited() ? '' : ` / ${formatNumber(props.max!)}`}
-          {isUnlimited() && <span class="ml-1 text-xs">(Unlimited)</span>}
+          {isUnlimited() && <span class="ms-1 text-xs">{format(t`(Unlimited)`)}</span>}
         </span>
       </div>
       <div class="h-3 w-full overflow-hidden rounded-full bg-surface-hover">
@@ -80,9 +85,9 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
       </div>
       <Show when={!isUnlimited()}>
         <div class="text-xs text-muted">
-          {percentage().toFixed(1)}% used
+          {format(usedLabel())}
           {percentage() >= 90 && (
-            <span class="ml-2 font-medium text-status-error-text">Near limit!</span>
+            <span class="ms-2 font-medium text-status-error-text">{format(t`Near limit!`)}</span>
           )}
         </div>
       </Show>
@@ -94,9 +99,9 @@ function ProgressBar(props: { value: number; max: number | undefined; label: str
  * Stat card component.
  */
 function StatCard(props: {
-  title: string;
+  title: Msg;
   value: string | number;
-  subtitle?: string;
+  subtitle?: Msg;
   icon: 'requests' | 'storage' | 'sessions' | 'executors';
 }) {
   const iconPaths: Record<string, string> = {
@@ -131,11 +136,11 @@ function StatCard(props: {
             />
           </svg>
         </div>
-        <div class="ml-4 flex-1">
-          <p class="text-sm font-medium text-muted">{props.title}</p>
+        <div class="ms-4 flex-1">
+          <p class="text-sm font-medium text-muted">{format(props.title)}</p>
           <p class="text-2xl font-semibold text-heading">{props.value}</p>
           <Show when={props.subtitle}>
-            <p class="text-xs text-muted">{props.subtitle}</p>
+            {subtitle => <p class="text-xs text-muted">{format(subtitle())}</p>}
           </Show>
         </div>
       </div>
@@ -148,7 +153,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
   const [usage, setUsage] = createSignal<PortalUsageStats | null>(props.initialUsageData ?? null);
   const [quotas, setQuotas] = createSignal<PortalQuotas | null>(props.initialQuotasData ?? null);
   const [loading, setLoading] = createSignal(!props.initialUsageData);
-  const [error, setError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<Msg | null>(null);
 
   /**
    * Fetch usage and quotas data.
@@ -165,9 +170,9 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
     } catch (err) {
       console.error('Failed to fetch usage data:', err);
       if (err instanceof PortalApiError) {
-        setError(err.message);
+        setError(verbatim(err.message));
       } else {
-        setError(err instanceof Error ? err.message : 'Failed to load usage data');
+        setError(err instanceof Error ? verbatim(err.message) : t`Failed to load usage data`);
       }
     } finally {
       setLoading(false);
@@ -198,9 +203,9 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
       const diffMs = now.getTime() - date.getTime();
       const diffMins = Math.floor(diffMs / 60000);
 
-      if (diffMins < 1) return 'Just now';
-      if (diffMins === 1) return '1 minute ago';
-      if (diffMins < 60) return `${diffMins} minutes ago`;
+      if (diffMins < 1) return format(t`Just now`);
+      if (diffMins < 60)
+        return format(tn('{$diffMins} minute ago', '{$diffMins} minutes ago', { diffMins }));
 
       return date.toLocaleString('en-US', {
         month: 'short',
@@ -213,16 +218,22 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
     }
   }
 
+  /** The header's freshness line. */
+  function lastUpdated(isoString: string): Msg {
+    const when = formatComputedAt(isoString);
+    return t({
+      comment: 'when: e.g. "Just now", "5 minutes ago" or a date',
+    })`Last updated: ${when}`;
+  }
+
   return (
     <div class="space-y-6">
       {/* Header */}
       <div class="flex items-center justify-between">
         <div>
-          <h2 class="text-lg font-medium text-heading">Your Usage</h2>
+          <h2 class="text-lg font-medium text-heading">{format(t`Your Usage`)}</h2>
           <Show when={usage()}>
-            <p class="mt-1 text-sm text-muted">
-              Last updated: {formatComputedAt(usage()!.computed_at)}
-            </p>
+            <p class="mt-1 text-sm text-muted">{format(lastUpdated(usage()!.computed_at))}</p>
           </Show>
         </div>
         <button
@@ -231,7 +242,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
           class="inline-flex items-center rounded-md border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:opacity-50"
         >
           <svg
-            class={`mr-2 h-4 w-4 ${loading() ? 'animate-spin' : ''}`}
+            class={`me-2 h-4 w-4 ${loading() ? 'animate-spin' : ''}`}
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -243,7 +254,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
               d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
             />
           </svg>
-          Refresh
+          {format(t({ ctx: 'verb' })`Refresh`)}
         </button>
       </div>
 
@@ -253,7 +264,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
           class="rounded-lg border border-status-error/30 bg-status-error-bg p-4 text-sm text-status-error-text"
           role="alert"
         >
-          {error()}
+          {format(error()!)}
         </div>
       </Show>
 
@@ -261,7 +272,7 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
       <Show when={loading()}>
         <div class="flex items-center justify-center py-12">
           <div class="h-8 w-8 animate-spin rounded-full border-4 border-brand border-t-transparent" />
-          <span class="ml-2 text-secondary">Loading usage data...</span>
+          <span class="ms-2 text-secondary">{format(t`Loading usage data...`)}</span>
         </div>
       </Show>
 
@@ -272,52 +283,52 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
             {/* Stat Cards */}
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <StatCard
-                title="Requests Today"
+                title={t`Requests Today`}
                 value={formatNumber(currentUsage().requests_today)}
-                subtitle="API calls (UTC day)"
+                subtitle={t`API calls (UTC day)`}
                 icon="requests"
               />
               <StatCard
-                title="Storage Used"
+                title={t`Storage Used`}
                 value={formatBytes(currentUsage().storage_bytes_used)}
-                subtitle="Total data stored"
+                subtitle={t`Total data stored`}
                 icon="storage"
               />
               <StatCard
-                title="Active Sessions"
+                title={t`Active Sessions`}
                 value={currentUsage().active_sessions}
-                subtitle="Currently running"
+                subtitle={t`Currently running`}
                 icon="sessions"
               />
               <StatCard
-                title="Executors"
+                title={t`Executors`}
                 value={currentUsage().executor_count}
-                subtitle="Total instances"
+                subtitle={t`Total instances`}
                 icon="executors"
               />
             </div>
 
             {/* Quota Progress Bars */}
             <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
-              <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
+              <h3 class="mb-4 text-sm font-medium text-heading">{format(t`Quota Usage`)}</h3>
               <div class="space-y-6">
                 <ProgressBar
-                  label="Daily Requests"
+                  label={t`Daily Requests`}
                   value={currentUsage().requests_today}
                   max={quotas()?.max_requests_per_day}
                 />
                 <ProgressBar
-                  label="Storage"
+                  label={t`Storage`}
                   value={currentUsage().storage_bytes_used}
                   max={quotas()?.max_storage_bytes}
                 />
                 <ProgressBar
-                  label="Concurrent Sessions"
+                  label={t`Concurrent Sessions`}
                   value={currentUsage().active_sessions}
                   max={quotas()?.max_concurrent_sessions}
                 />
                 <ProgressBar
-                  label="Executors"
+                  label={t`Executors`}
                   value={currentUsage().executor_count}
                   max={quotas()?.max_executors}
                 />
@@ -326,7 +337,9 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
 
             {/* Historical Chart Placeholder */}
             <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
-              <h3 class="mb-4 text-sm font-medium text-heading">Usage Trend (Last 7 Days)</h3>
+              <h3 class="mb-4 text-sm font-medium text-heading">
+                {format(t`Usage Trend (Last 7 Days)`)}
+              </h3>
               <div class="flex h-48 items-center justify-center rounded-lg bg-surface-hover">
                 <div class="text-center text-muted">
                   <svg
@@ -343,8 +356,9 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
                     />
                   </svg>
                   <p class="mt-2 text-sm">
-                    Historical usage data will be available once the backend tracking is
-                    implemented.
+                    {format(
+                      t`Historical usage data will be available once the backend tracking is implemented.`,
+                    )}
                   </p>
                 </div>
               </div>
@@ -352,28 +366,28 @@ export function PortalUsageChart(props: PortalUsageChartProps) {
 
             {/* Raw Data Table */}
             <div class={`rounded-lg border ${SESSION_CARD_SURFACE} p-6`}>
-              <h3 class="mb-4 text-sm font-medium text-heading">Raw Statistics</h3>
+              <h3 class="mb-4 text-sm font-medium text-heading">{format(t`Raw Statistics`)}</h3>
               <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div class="rounded-lg bg-surface-hover p-4">
-                  <dt class="text-sm font-medium text-muted">Data Freshness</dt>
+                  <dt class="text-sm font-medium text-muted">{format(t`Data Freshness`)}</dt>
                   <dd class="mt-1 text-sm text-heading">
                     {formatComputedAt(currentUsage().computed_at)}
                   </dd>
                 </div>
                 <div class="rounded-lg bg-surface-hover p-4">
-                  <dt class="text-sm font-medium text-muted">Storage (Bytes)</dt>
+                  <dt class="text-sm font-medium text-muted">{format(t`Storage (Bytes)`)}</dt>
                   <dd class="mt-1 font-mono text-sm text-heading">
                     {currentUsage().storage_bytes_used.toLocaleString()}
                   </dd>
                 </div>
                 <div class="rounded-lg bg-surface-hover p-4">
-                  <dt class="text-sm font-medium text-muted">API Requests (Today)</dt>
+                  <dt class="text-sm font-medium text-muted">{format(t`API Requests (Today)`)}</dt>
                   <dd class="mt-1 font-mono text-sm text-heading">
                     {currentUsage().requests_today.toLocaleString()}
                   </dd>
                 </div>
                 <div class="rounded-lg bg-surface-hover p-4">
-                  <dt class="text-sm font-medium text-muted">Active Sessions</dt>
+                  <dt class="text-sm font-medium text-muted">{format(t`Active Sessions`)}</dt>
                   <dd class="mt-1 font-mono text-sm text-heading">
                     {currentUsage().active_sessions.toLocaleString()}
                   </dd>
