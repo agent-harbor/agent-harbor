@@ -271,6 +271,35 @@
       falsifying_mutation: removing `video` or `script` from `FEEDBACK_PORTABLE_SUBSET` turns the test red.
     #+end_src
 
+** UIK-M2c: Portable subset allows `<audio>` and safe inline/file `<svg>` (AFB-AREQ7 / R98)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UIK-M2
+   :complexity: small
+   :END:
+
+   Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to
+   support audio. If it can support SVG with reasonable performance through
+   existing mature libraries, this is on the table too". Updates the
+   portable-subset allowlist, the generated `feedback-portable-subset.json`
+   and the validator in `agent-harbor` (AFB-AREQ7); the native audio and SVG
+   add-on modules of the FastHTML runtime live in `isonim-pm` FHA-M18.
+
+*** Deliverables
+    - [ ] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<audio>` and `<source>` with `controls`, `preload`, `muted`, `loop`, `src`, `type`, whose source is a file of the content directory or a `data:` URL (external `http:`, `https:`, `javascript:` sources stay violations).
+    - [ ] The same allowlist admits inline `<svg>` restricted to the safe vector subset of AFB-AREQ7 (its elements and attributes, camelCase kept), and `<img>` showing an SVG file of the content directory or a `data:image/svg+xml` URL; inside `<svg>`, `script`, `foreignObject`, `animate*`, `set`, `filter`, `image` and `on*` attributes are violations.
+    - [ ] `webui/app/src/__tests__/question-kit.test.ts`: the `notice-audio` and `inline-svg-diagram` fixtures validate as portable; negative controls for an external `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">`.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: uik_m2c_portable_subset_admits_audio_and_safe_svg
+      description: `just test-ui-kit` asserts the `notice-audio` and `inline-svg-diagram` fixtures and `<img src="diagram.svg">` pass `validatePortableForm`, while an external audio source and each forbidden SVG construct report a violation.
+      status: pending
+      vacuity_guard: both fixtures return `conforms: true` with zero violations, and the SVG fixture holds every element of the safe vector subset.
+      negative_control: `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">` each return `conforms: false` with the offending element or attribute named.
+      falsifying_mutation: removing `audio` or `svg` from `FEEDBACK_PORTABLE_SUBSET`, or dropping the `foreignObject`/`on*` rejection, turns the test red.
+    #+end_src
+
 ** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
    :PROPERTIES:
    :status: completed
