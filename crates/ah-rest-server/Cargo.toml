@@ -84,6 +84,10 @@ ah-bot-manager = { workspace = true }
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
 ah-breakage-report = { workspace = true, features = ["client"] }
+# Cloud session event capture (specs/Cloud-Session-Event-Capture.md): the
+# capture driver interface, the scrubber and the normalizer the server's
+# `cloud_capture` registry runs.
+ah-cloud-sessions = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }

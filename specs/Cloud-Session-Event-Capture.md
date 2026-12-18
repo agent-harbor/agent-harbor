@@ -1,5 +1,7 @@
 # Cloud Session Event Capture
 
+<!-- cspell:words CACP CENV -->
+
 > Status: Approved 2026-12-18 (`q-20261217T213650-75a65d`).
 
 ## Overview
@@ -196,7 +198,7 @@ provider's resulting response streams back on the same session's SSE feed.
 
 - **`CloudEventStream` / `CloudCaptureDriver`**: accepts a `CaptureTarget` — either a newly
   launched `SessionRef` or an external attach target (`AttachSpec { service, external_id_or_url,
-  account }`) plus a `CaptureCursor` — and yields typed `CapturedCloudEvent` items tagged with
+account }`) plus a `CaptureCursor` — and yields typed `CapturedCloudEvent` items tagged with
   `provider_event_id`, `seq`, `timestamp_ms`, `transport_tier`, and a structured payload enum
   (`AssistantDelta`, `AssistantMessage`, `Thought`, `ToolStart`, `ToolResult`, `FileRead`,
   `FileEdit`, `Diff`, `Plan`, `ApprovalRequested`, `ApprovalResolved`, `StatusChanged`,
@@ -216,14 +218,14 @@ provider's resulting response streams back on the same session's SSE feed.
 
 ## Provider Capture Matrix
 
-| Provider | Primary Capture Transport | Attach (`session/load` / CLI) | Browser Automation Fallback (`automation-rpc.ts`) | Captured Canonical `SessionEvent` Coverage |
-| --- | --- | --- | --- | --- |
-| **Claude Code Web** (`claude`) | `native_api`: `events_since(id, after)` stream-json (`ah-claude-cloud`) | API pagination from event 0 or saved cursor (`ah acp agent claude-web`, `ah cloud attach --service claude <id>`) | Profile-bound `claude.ai/code` page for login refresh or web-only UI actions | `Thought`, `Log`/`Status`, `ToolUse`, `ToolResult`, `FileRead`, `FileEdit`, `Diff`, `Plan`, `ApprovalRequired`, `SessionWaitingForRateLimitReset`, `TurnComplete`, `SessionPullRequestAttributed`, `Error` |
-| **OpenAI Codex Cloud** (`codex`) | `native_api`: gRPC `ThreadService/ReadThread` + `ListTurns` + `ListItems` (`ah-codex-cloud`) | Load thread by ID via `ReadThread`/`ListTurns`/`ListItems` | Profile-bound `chatgpt.com/codex` observer via `automation-rpc.ts` when API omits live deltas or token requires browser refresh | `UserInput`, `Thought`, `Log`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `TurnComplete`, `SessionPullRequestAttributed`, `Status`, `Error` |
-| **Cursor / Grok Build** (`cursor`) | `native_api`: `api.cursor.com` agent conversation/steps endpoint (probed in `CACP-M0`) | Attach by Cursor agent ID (`bc-...`) or `https://cursor.com/agents/<id>` URL | `browser_cdp`: Electron/CDP adapter on `cursor.com/agents/<id>` intercepting network SSE/WebSocket/XHR frames and DOM mutations | `UserInput`, `Thought`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `Log`, `Status`, `SessionGitCommitAttributed`, `SessionPullRequestAttributed`, `TurnComplete`, `Error` |
-| **GitHub Copilot Coding Agent** (`copilot`) | `native_api`: GitHub agent-task / Actions workflow job steps & streaming logs (`gh` / GitHub REST API) | Attach by agent-task ID or PR/session URL | `browser_cdp`: Electron/CDP observer on the Copilot agent session view when Actions log streaming lags or omits step detail | `Status`, `Log`, `ToolUse`, `ToolResult`, `Plan`, `SessionGitCommitAttributed`, `SessionPullRequestAttributed`, `TurnComplete`, `Error` |
-| **Antigravity Remote Agents** (`antigravity`) | `native_api` / `pty_screen`: remote conversation stream (or structured `agy --remote-agent` follow diffs when API unavailable) | Attach by remote conversation ID or Antigravity session URL | `browser_cdp`: Electron/CDP observer on the Antigravity web session view for live thought/tool/diff streaming without holding the `agy` CLI `flock` | `UserInput`, `Thought`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `Status`, `TurnComplete`, `Error` |
-| **`ah ask` Web Chat** (`chatgpt`, `claude`, `gemini`, `grok`) | `browser_cdp`: Electron site adapters emitting `ChatStreamEventJson` (`automation-rpc.ts`) | `session/load` / `ah ask --attach <url-or-thread-id>` via `attachSession` + `getThread` history replay + live mutation/network observer | n/a (browser automation is primary; CDP remote view for login handoff) | `UserInput`, `Thought`, `Log`, `ToolUse`, `ToolResult`, `Plan` (research steps), `TurnComplete`, `Error` |
+| Provider                                                      | Primary Capture Transport                                                                                                      | Attach (`session/load` / CLI)                                                                                                           | Browser Automation Fallback (`automation-rpc.ts`)                                                                                                   | Captured Canonical `SessionEvent` Coverage                                                                                                                                                                 |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Claude Code Web** (`claude`)                                | `native_api`: `events_since(id, after)` stream-json (`ah-claude-cloud`)                                                        | API pagination from event 0 or saved cursor (`ah acp agent claude-web`, `ah cloud attach --service claude <id>`)                        | Profile-bound `claude.ai/code` page for login refresh or web-only UI actions                                                                        | `Thought`, `Log`/`Status`, `ToolUse`, `ToolResult`, `FileRead`, `FileEdit`, `Diff`, `Plan`, `ApprovalRequired`, `SessionWaitingForRateLimitReset`, `TurnComplete`, `SessionPullRequestAttributed`, `Error` |
+| **OpenAI Codex Cloud** (`codex`)                              | `native_api`: gRPC `ThreadService/ReadThread` + `ListTurns` + `ListItems` (`ah-codex-cloud`)                                   | Load thread by ID via `ReadThread`/`ListTurns`/`ListItems`                                                                              | Profile-bound `chatgpt.com/codex` observer via `automation-rpc.ts` when API omits live deltas or token requires browser refresh                     | `UserInput`, `Thought`, `Log`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `TurnComplete`, `SessionPullRequestAttributed`, `Status`, `Error`                                                              |
+| **Cursor / Grok Build** (`cursor`)                            | `native_api`: `api.cursor.com` agent conversation/steps endpoint (probed in `CACP-M0`)                                         | Attach by Cursor agent ID (`bc-...`) or `https://cursor.com/agents/<id>` URL                                                            | `browser_cdp`: Electron/CDP adapter on `cursor.com/agents/<id>` intercepting network SSE/WebSocket/XHR frames and DOM mutations                     | `UserInput`, `Thought`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `Log`, `Status`, `SessionGitCommitAttributed`, `SessionPullRequestAttributed`, `TurnComplete`, `Error`                                |
+| **GitHub Copilot Coding Agent** (`copilot`)                   | `native_api`: GitHub agent-task / Actions workflow job steps & streaming logs (`gh` / GitHub REST API)                         | Attach by agent-task ID or PR/session URL                                                                                               | `browser_cdp`: Electron/CDP observer on the Copilot agent session view when Actions log streaming lags or omits step detail                         | `Status`, `Log`, `ToolUse`, `ToolResult`, `Plan`, `SessionGitCommitAttributed`, `SessionPullRequestAttributed`, `TurnComplete`, `Error`                                                                    |
+| **Antigravity Remote Agents** (`antigravity`)                 | `native_api` / `pty_screen`: remote conversation stream (or structured `agy --remote-agent` follow diffs when API unavailable) | Attach by remote conversation ID or Antigravity session URL                                                                             | `browser_cdp`: Electron/CDP observer on the Antigravity web session view for live thought/tool/diff streaming without holding the `agy` CLI `flock` | `UserInput`, `Thought`, `ToolUse`, `ToolResult`, `FileEdit`, `Diff`, `Status`, `TurnComplete`, `Error`                                                                                                     |
+| **`ah ask` Web Chat** (`chatgpt`, `claude`, `gemini`, `grok`) | `browser_cdp`: Electron site adapters emitting `ChatStreamEventJson` (`automation-rpc.ts`)                                     | `session/load` / `ah ask --attach <url-or-thread-id>` via `attachSession` + `getThread` history replay + live mutation/network observer | n/a (browser automation is primary; CDP remote view for login handoff)                                                                              | `UserInput`, `Thought`, `Log`, `ToolUse`, `ToolResult`, `Plan` (research steps), `TurnComplete`, `Error`                                                                                                   |
 
 ---
 
@@ -260,25 +262,25 @@ notifications before returning the `session/load` result and continuing to strea
 `CloudEventNormalizer` maps `CapturedCloudEvent` into existing `ah_rest_api_contract::SessionEvent`
 variants:
 
-| `CapturedCloudEvent` | Canonical `SessionEvent` Variant |
-| --- | --- |
-| `AssistantDelta` / `AssistantMessage` | `Log` (or existing text-stream variant used by ACP bridge) |
-| `Thought` | `Thought` |
-| `ToolStart` | `ToolUse` |
-| `ToolResult` | `ToolResult` |
-| `FileRead` | `FileRead` |
-| `FileEdit` | `FileEdit` |
-| `Diff` | `Diff` |
-| `Plan` | `Plan` |
-| `UserInput` | `UserInput` |
-| `ApprovalRequested` | `ApprovalRequired` + `SessionAwaitingInput` |
-| `RateLimit` | `SessionWaitingForRateLimitReset` / `SessionRateLimitWaitCompleted` |
-| `CommitAttributed` | `SessionGitCommitAttributed` |
-| `PullRequestAttributed` | `SessionPullRequestAttributed` |
-| `StatusChanged` | `Status` + `SessionActivityObservation` (carries `transport_tier`) |
-| `FidelityDegraded` | `SessionActivityObservation` (degraded reason + previous/new tier) and `LoginRequired` when auth expired |
-| `TurnComplete` | `TurnComplete` |
-| `Error` | `Error` |
+| `CapturedCloudEvent`                  | Canonical `SessionEvent` Variant                                                                         |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `AssistantDelta` / `AssistantMessage` | `Log` (or existing text-stream variant used by ACP bridge)                                               |
+| `Thought`                             | `Thought`                                                                                                |
+| `ToolStart`                           | `ToolUse`                                                                                                |
+| `ToolResult`                          | `ToolResult`                                                                                             |
+| `FileRead`                            | `FileRead`                                                                                               |
+| `FileEdit`                            | `FileEdit`                                                                                               |
+| `Diff`                                | `Diff`                                                                                                   |
+| `Plan`                                | `Plan`                                                                                                   |
+| `UserInput`                           | `UserInput`                                                                                              |
+| `ApprovalRequested`                   | `ApprovalRequired` + `SessionAwaitingInput`                                                              |
+| `RateLimit`                           | `SessionWaitingForRateLimitReset` / `SessionRateLimitWaitCompleted`                                      |
+| `CommitAttributed`                    | `SessionGitCommitAttributed`                                                                             |
+| `PullRequestAttributed`               | `SessionPullRequestAttributed`                                                                           |
+| `StatusChanged`                       | `Status` + `SessionActivityObservation` (carries `transport_tier`)                                       |
+| `FidelityDegraded`                    | `SessionActivityObservation` (degraded reason + previous/new tier) and `LoginRequired` when auth expired |
+| `TurnComplete`                        | `TurnComplete`                                                                                           |
+| `Error`                               | `Error`                                                                                                  |
 
 No existing `SessionEvent` SSZ union index is modified or removed. Any new metadata fields needed
 for cloud capture are carried in existing extensible observation fields or appended strictly at the
@@ -307,6 +309,48 @@ back and records the tier restoration.
 - Re-attaching or restarting resumes from the persisted cursor and skips any event whose key is
   already recorded, preserving strict append-only ordering in `events.ahr`.
 
+### Wire Surfaces
+
+- **Attach route:** `POST /api/v1/cloud/sessions/attach` with
+  `{"service": "<service>", "externalIdOrUrl": "<id-or-url>", "account"?: "<label>"}` answers
+  `{"sessionId", "service", "externalSessionId", "joinedExisting", "eventsUrl", "historyUrl"}`.
+  The Agent Harbor session id is derived from `(service, external_session_id)`
+  (`cloud-<service>-<first 20 hex of sha256("<service>:<id>")>`), so a re-attach after a daemon
+  restart lands in the same recording. A URL is accepted when it is `https` and its last path
+  segment is the id; an id is 1–200 of `A-Z a-z 0-9 . _ : -`. `400` for an unusable target, `501`
+  for a service with no capture driver yet. `POST /api/v1/cloud/sessions/detach` with the same body
+  answers `{"detached", "remoteSessionStopped": false}`.
+- **CLI:** `ah cloud attach [--server <NAME|URL>] <ID_OR_URL>` and `ah cloud detach …` call those
+  routes for the global `--service` (default `claude`); `ah ask --attach <URL_OR_ID> [--service …]`
+  prints a web-chat conversation's history, follows it live until Ctrl-C or `--timeout`, and
+  detaches.
+- **ACP:** `ah acp agent chat` advertises `loadSession: true`. `session/load` names the
+  conversation in `_meta["agent.harbor"].chat.targetUrlOrId` (else the ACP session id is the
+  conversation id) and an optional `cursor`; a signed-out profile answers ACP `auth_required`
+  (`-32000`) with `data.code: "login_required"` and `data.details` carrying the host's handoff
+  (`{"kind": "cdp_remote_view", "method": "awaitLogin", …}`). The extension method
+  `_ah/chat/detach` (`{"sessionId"}`) stops observing and answers
+  `{"detached": true, "remoteSessionClosed": false, "host": <detachSession result>}`.
+- **Observation names** (`SessionActivityObservation.name`, payload JSON always carrying
+  `service`, `externalSessionId`, `providerEventId` and `transportTier`):
+  `cloud.capture.status` (`status`), `cloud.capture.fidelity_degraded` (`from`, `to` — `null` when
+  no tier is left — `cause`, `detail`), `cloud.capture.fidelity_restored` (`from`, `to`),
+  `cloud.capture.approval_resolved` (`requestId`, `approved`) and `cloud.capture.unrecognized`
+  (`providerKind`, `degraded: true`). An approval request's `ApprovalRequired.category` is
+  `cloud.tool_approval`; an auth-loss `LoginRequired.request` is
+  `cloud-login:<service>:<external id>`.
+- **Cursor file** `cloud-cursor.json` (version 1): `service`, `externalSessionId`,
+  `cursor.highWaterSeq`, `cursor.providerCursor`, `transportTier` and `seen` (the provider event
+  ids already recorded, oldest first, at most 8192). Written after the event's persistence, so a
+  crash between the two repeats that one event on restart and never loses it. A server with no
+  recordings directory keeps the cursor in memory only.
+- **Electron host:** `attachSession` reuses the hidden page of an attachment with the same
+  `(profilePath, resolvedUrl)`; every history item and live event carries an `id` (a provider id,
+  or `turn:<index>:<role>:<sha256 prefix>` / `turn:<index>:delta:<offset>:<sha256 prefix>`), and
+  the CLI delivers each id once. The DOM-observer fallback polls the page's turns and reports a new
+  user turn as `user_message`, assistant growth as `text_delta` and an answered turn as
+  `completed`; a failing poll is reported once as a `failed` event with code `OBSERVER_ERROR`.
+
 ---
 
 ## Security & Privacy
@@ -326,8 +370,8 @@ back and records the tier restoration.
 - **CACP-D1 — API-first with Electron/CDP fallback (hybrid, not browser-only):** Use native APIs
   first where full-fidelity streams already exist (Claude `events_since`, Codex gRPC `ListItems`,
   Cursor/Copilot APIs where available) and Electron/CDP automation where APIs lack live streams or
-  are WebUI-only. *(Alternative: Electron/CDP everywhere — higher RAM/login maintenance and
-  selector fragility on providers that already ship clean event APIs.)*
+  are WebUI-only. _(Alternative: Electron/CDP everywhere — higher RAM/login maintenance and
+  selector fragility on providers that already ship clean event APIs.)_
 - **CACP-D2 — Reuse `events.ahr` + `GET /api/v1/sessions/{id}/events` directly:** Normalize cloud
   events into the existing `ah-rest-api-contract::SessionEvent` union and write through
   `AhrEventWriterRegistry`, rather than creating a separate cloud-events SSE endpoint. This gives

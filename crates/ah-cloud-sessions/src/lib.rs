@@ -26,11 +26,15 @@
 //!   `agy --remote-agent` in a pty (CENV-M8);
 //! * [`state`] and [`watch`]: the fixed task states and the watcher's pure
 //!   half, moved here from `ah-claude-cloud` (CENV-M4), which re-exports
-//!   them.
+//!   them;
+//! * [`capture`]: live event capture of remote sessions, launched or
+//!   attached, normalized into the canonical `SessionEvent` stream
+//!   (`specs/Cloud-Session-Event-Capture.md`).
 
 pub mod access;
 pub mod antigravity;
 pub mod binding;
+pub mod capture;
 pub mod cloud_service;
 pub mod copilot;
 pub mod cursor_cloud;

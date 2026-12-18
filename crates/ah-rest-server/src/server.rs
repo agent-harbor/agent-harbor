@@ -6058,6 +6058,17 @@ fn cloud_session_routes() -> Router<AppState> {
             "/cloud-sessions/:id",
             get(handlers::cloud_sessions::get_cloud_session),
         )
+        // Live event capture of an existing remote session, by id or URL
+        // (`specs/Cloud-Session-Event-Capture.md` CACP-AREQ2): the capture
+        // feeds an ordinary session's `/sessions/:id/events`.
+        .route(
+            "/cloud/sessions/attach",
+            post(handlers::cloud_capture::attach_cloud_session),
+        )
+        .route(
+            "/cloud/sessions/detach",
+            post(handlers::cloud_capture::detach_cloud_session),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
