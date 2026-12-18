@@ -866,8 +866,7 @@ class CallServer:
 
     async def _on_item_brief(self, ws, ring, m):
         """A later brief for an inbox call's item (Voice-Channel.md § The Inbox Voice Mode →
-        Briefs, approved 2026-12-17 by ZK, recorded by call-surfaces; the approval is in
-        voice-mgr's transcript, m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl):
+        Briefs; operator decision, 2026-12-17):
         the hub passes each brief on as it is written.
         An item that has not opened takes it, and whatever was prepared from the old brief
         is prepared again; an item already open stays on what it opened with. Either way

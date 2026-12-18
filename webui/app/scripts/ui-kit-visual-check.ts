@@ -16,8 +16,22 @@
  *    toolbar's global (no reload) changes the computed colours of a kit
  *    button, badge and input to the new theme's values, in the panel and in
  *    the document.
+ * 3. "extension panel follows a theme switch" (UIK-M3): the `Design
+ *    System/Extension Page Kit` story, a kit fragment morphed into
+ *    `PluginPanelGrid` by the real client runtime, takes each theme's colours
+ *    in its table header, badge and primary button when the toolbar switches
+ *    among Neon Cyan, Figma Clean and Fjord (no reload); the same markup
+ *    without `ah-kit` beside it renders identically with and without the kit.
+ * 4. The first-party monitors on the kit (UIK-M4, scripts/ui-kit/monitor-panels-check.ts):
+ *    "migrated panels keep their layout" (captures of the promotion and
+ *    cloud-fit panels in Neon Cyan and Figma Clean, compared with a baseline
+ *    run's) and "migrated panels follow a theme switch".
  *
  * Usage: npx tsx scripts/ui-kit-visual-check.ts --storybook-url <url> --out <dir>
+ *          [--checks leak,catalog,extension,monitors]   (default: all four)
+ *          [--monitors-baseline <dir>]   the monitors/ directory of a run on the
+ *                                        tree before the migration: compare with it
+ *          [--monitors-before]           this run is that baseline (captures only)
  * Everything is logged to <dir>/ui-kit-visual-check.log; the console gets a
  * summary, and the log's path and size on failure.
  */
@@ -38,13 +52,18 @@ import { chromium, type Browser, type Page } from 'playwright';
 
 import { THEMES } from '../../shared/src/lib/themes';
 import { resolveKitTokens } from './ui-kit/build';
+import { monitorsCheck } from './ui-kit/monitor-panels-check';
 
 const here = resolve(fileURLToPath(import.meta.url), '..');
 const APP_CSS = readFileSync(resolve(here, '../src/app.css'), 'utf8');
-const SCOPED_CSS = readFileSync(
-  resolve(here, '../../../assets/ui-kit/built/ah-ui-kit.scoped.css'),
-  'utf8',
-);
+/**
+ * What the preview injects as #ah-ui-kit-scoped (.storybook/preview.tsx): the
+ * scoped build followed by the Extension Page Kit's layer.
+ */
+const SCOPED_CSS = [
+  readFileSync(resolve(here, '../../../assets/ui-kit/built/ah-ui-kit.scoped.css'), 'utf8'),
+  readFileSync(resolve(here, '../../../assets/ui-kit/built/extension-kit.css'), 'utf8'),
+].join('\n');
 
 const arg = (name: string): string | undefined => {
   const i = process.argv.indexOf(name);
@@ -53,6 +72,10 @@ const arg = (name: string): string | undefined => {
 const STORYBOOK = (arg('--storybook-url') ?? 'http://localhost:6098').replace(/\/$/, '');
 const OUT = resolve(arg('--out') ?? 'ui-kit-visual');
 const LOG = join(OUT, 'ui-kit-visual-check.log');
+const CHECKS = new Set(
+  (arg('--checks') ?? 'leak,catalog,extension,monitors').split(',').map(c => c.trim()),
+);
+const MONITORS_BASELINE = arg('--monitors-baseline');
 
 function log(line: string): void {
   appendFileSync(LOG, `${new Date().toISOString()} ${line}\n`);
@@ -436,6 +459,161 @@ async function catalogCheck(page: Page): Promise<void> {
   }
 }
 
+// ------------------------------------------------- extension panel (UIK-M3) --
+
+const EXTENSION_STORY = 'design-system-extension-page-kit--in-the-panel-grid';
+const KIT_FRAGMENT = '[data-testid="kit-fragment"]';
+const PLAIN_FRAGMENT = '[data-testid="plain-fragment"]';
+
+interface PanelProbe {
+  thColor: string;
+  thBackground: string;
+  badgeColor: string;
+  buttonBackground: string;
+}
+
+/** The computed colours of the kit fragment's table header, badge and primary button. */
+async function panelProbe(page: Page): Promise<PanelProbe> {
+  await page.evaluate(async () => {
+    await Promise.all(document.getAnimations().map(a => a.finished.catch(() => undefined)));
+  });
+  await settle(page);
+  return page.evaluate(root => {
+    const css = (selector: string, property: string) => {
+      const el = document.querySelector(`${root} ${selector}`);
+      if (!el) throw new Error(`no ${root} ${selector}`);
+      return getComputedStyle(el).getPropertyValue(property);
+    };
+    return {
+      thColor: css('[data-testid="kit-th"]', 'color'),
+      thBackground: css('[data-testid="kit-th"]', 'background-color'),
+      badgeColor: css('[data-testid="kit-badge"]', 'color'),
+      buttonBackground: css('[data-testid="kit-primary"]', 'background-color'),
+    };
+  }, KIT_FRAGMENT);
+}
+
+/** What the panel probe must read in a theme: its tokens through the panel's bridge. */
+function panelExpected(themeId: string): PanelProbe {
+  const theme = THEMES.find(t => t.id === themeId)!;
+  const kit = resolveKitTokens(APP_CSS, theme, 'panel');
+  return {
+    // The probed header is the sorted one (aria-sort), drawn in the heading colour.
+    thColor: asComputed(kit['--ah-heading']!),
+    thBackground: asComputed(kit['--ah-page']!),
+    badgeColor: asComputed(kit['--ah-tone-success-text']!),
+    buttonBackground: asComputed(kit['--ah-action']!),
+  };
+}
+
+/** Every element's computed style under `selector` (the element included). */
+async function subtreeStyles(page: Page, selector: string): Promise<string[]> {
+  return page.evaluate(sel => {
+    const root = document.querySelector(sel);
+    if (!root) throw new Error(`no ${sel}`);
+    const out: string[] = [];
+    [root, ...root.querySelectorAll('*')].forEach((el, i) => {
+      for (const pseudo of [null, '::before', '::after']) {
+        const style = getComputedStyle(el, pseudo);
+        const parts: string[] = [];
+        for (let k = 0; k < style.length; k++) {
+          const name = style.item(k);
+          parts.push(`${name}:${style.getPropertyValue(name)}`);
+        }
+        out.push(`${i}<${el.tagName.toLowerCase()}>${pseudo ?? ''} ${parts.join(';')}`);
+      }
+    });
+    return out;
+  }, selector);
+}
+
+async function extensionCheck(page: Page): Promise<void> {
+  const themes = ['dark', 'light', 'fjord'];
+  // Negative control in every theme: the fragment without `ah-kit` renders
+  // identically with and without the kit; the kit fragment beside it does not
+  // (so switching the stylesheet off is seen at all).
+  for (const theme of themes) {
+    await openStory(page, EXTENSION_STORY, theme);
+    const plain = page.locator(PLAIN_FRAGMENT);
+    const kit = page.locator(KIT_FRAGMENT);
+    const plainWith = await plain.screenshot({ animations: 'disabled', caret: 'hide' });
+    const plainStylesWith = await subtreeStyles(page, PLAIN_FRAGMENT);
+    const kitStylesWith = await subtreeStyles(page, KIT_FRAGMENT);
+    await setKitCss(page, null);
+    const plainWithout = await plain.screenshot({ animations: 'disabled', caret: 'hide' });
+    const plainStylesWithout = await subtreeStyles(page, PLAIN_FRAGMENT);
+    const kitStylesWithout = await subtreeStyles(page, KIT_FRAGMENT);
+    await setKitCss(page, SCOPED_CSS);
+    const diffs = styleDifferences(plainStylesWith, plainStylesWithout);
+    if (!plainWith.equals(plainWithout)) {
+      writeFileSync(join(OUT, `extension-plain-${theme}-with.png`), plainWith);
+      writeFileSync(join(OUT, `extension-plain-${theme}-without.png`), plainWithout);
+    }
+    check(
+      plainWith.equals(plainWithout) && diffs.length === 0 && plainStylesWith.length > 30,
+      `negative control: the fragment without ah-kit is unchanged by the kit in ${theme} (${plainStylesWith.length / 3} elements)${diffs.length ? ': ' + diffs.join('; ') : ''}`,
+    );
+    check(
+      styleDifferences(kitStylesWith, kitStylesWithout).length > 0,
+      `the kit fragment changes when the kit is switched off in ${theme} (the toggle is seen)`,
+    );
+    writeFileSync(
+      join(OUT, `extension-panel-${theme}.png`),
+      await kit.screenshot({ animations: 'disabled', caret: 'hide' }),
+    );
+  }
+
+  // The theme switch, live: no reload, every probed colour follows.
+  await openStory(page, EXTENSION_STORY, 'dark');
+  const vacuity = await page.evaluate(root => {
+    const el = document.querySelector(root);
+    return {
+      kitRoot: !!el?.classList.contains('ah-kit'),
+      th: el?.querySelectorAll('th').length ?? 0,
+      badge: el?.querySelectorAll('.ah-badge').length ?? 0,
+      primary: el?.querySelectorAll('.ah-btn-primary').length ?? 0,
+      chart: el?.querySelectorAll('figure[data-ah-chart] svg rect').length ?? 0,
+      box: !!el?.parentElement?.matches('.ah-plugin-box[data-ah-contribution]'),
+    };
+  }, KIT_FRAGMENT);
+  check(
+    vacuity.kitRoot &&
+      vacuity.th >= 1 &&
+      vacuity.badge >= 1 &&
+      vacuity.primary >= 1 &&
+      vacuity.chart > 0 &&
+      vacuity.box,
+    `vacuity: the fragment has the ah-kit root in a runtime box, a table header, a badge, a primary button and a drawn chart (${JSON.stringify(vacuity)})`,
+  );
+  await page.evaluate(() => ((window as { __uiKitNoReload?: number }).__uiKitNoReload = 1));
+  let previous = await panelProbe(page);
+  check(
+    JSON.stringify(previous) === JSON.stringify(panelExpected('dark')),
+    `extension panel in dark: ${JSON.stringify(previous)} = ${JSON.stringify(panelExpected('dark'))}`,
+  );
+  for (const theme of themes.slice(1)) {
+    await switchTheme(page, theme);
+    const now = await panelProbe(page);
+    const want = panelExpected(theme);
+    check(
+      JSON.stringify(now) === JSON.stringify(want),
+      `extension panel after switching to ${theme}: ${JSON.stringify(now)} = ${JSON.stringify(want)}`,
+    );
+    check(
+      now.thColor !== previous.thColor &&
+        now.thBackground !== previous.thBackground &&
+        now.badgeColor !== previous.badgeColor &&
+        now.buttonBackground !== previous.buttonBackground,
+      `extension panel: the table header, badge and primary button all changed on switching to ${theme}`,
+    );
+    previous = now;
+  }
+  const stillSamePage = await page.evaluate(
+    () => (window as { __uiKitNoReload?: number }).__uiKitNoReload === 1,
+  );
+  check(stillSamePage, 'extension panel: the theme switches did not reload the page');
+}
+
 // ------------------------------------------------------------------- main --
 
 async function launch(): Promise<Browser> {
@@ -461,8 +639,29 @@ async function main(): Promise<void> {
     // function inside a page.evaluate callback in a __name() call; the page
     // has no such helper. Defined as a string so it is not itself transformed.
     await page.addInitScript('globalThis.__name = globalThis.__name || (fn => fn);');
-    await leakCheck(page);
-    await catalogCheck(page);
+    if (CHECKS.has('leak')) await leakCheck(page);
+    if (CHECKS.has('catalog')) await catalogCheck(page);
+    if (CHECKS.has('extension')) await extensionCheck(page);
+    if (CHECKS.has('monitors')) {
+      await monitorsCheck({
+        browser,
+        page,
+        out: OUT,
+        baseline: MONITORS_BASELINE ? resolve(MONITORS_BASELINE) : undefined,
+        before: process.argv.includes('--monitors-before'),
+        appCss: APP_CSS,
+        openStory: (p, id, theme) => openStory(p, id, theme),
+        switchTheme,
+        newPage: async () => {
+          const p = await browser.newPage({ deviceScaleFactor: 1 });
+          await p.addInitScript('globalThis.__name = globalThis.__name || (fn => fn);');
+          return p;
+        },
+        check,
+        log,
+      });
+    }
+    check(CHECKS.size > 0, `checks run: ${[...CHECKS].join(', ')}`);
   } catch (error) {
     failures.push(`aborted: ${(error as Error).stack ?? error}`);
     log(`ABORT ${(error as Error).stack ?? error}`);

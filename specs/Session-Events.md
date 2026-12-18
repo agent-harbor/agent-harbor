@@ -821,3 +821,7 @@ The following functionality currently exists in multiple places and should use t
 - `crates/ah-core/src/task_manager.rs` - `SessionEvent` re-export and `TaskManager` trait
 - `crates/ah-recorder/src/passthrough_recorder.rs` - PassthroughRecorder for terminal execution
 - `crates/ah-acp-bridge/src/lib.rs` - Existing event translation utilities
+
+## Related Specifications
+
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-AREQ1..6`): captures live structured activity from cloud coding sessions and `ah ask` web automations into canonical `SessionEvent` records persisted to `events.ahr` and streamed over WebUI SSE.

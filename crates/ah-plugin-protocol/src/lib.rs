@@ -12,6 +12,8 @@
 //!   JavaScript Plugin Host (producer) and the Rust core (consumer).
 //! - [`compositor`] — VT-parsing a plugin's ANSI terminal frame and compositing
 //!   it into a host-allocated ratatui `Rect` (the `ah-tui` path).
+//! - [`palette`] — palette parity: a plugin frame's 16 ANSI colours drawn in
+//!   the TUI theme's roles at each rung of its colour ladder.
 //! - [`relay`] — turning a WebUI HTML frame into an SSE event on the existing
 //!   `ah-rest-server` fan-out, demuxed by contribution id.
 //! - [`gate`] — the `experimental.plugins` gate that keeps everything inert
@@ -31,6 +33,7 @@ pub mod host_data;
 pub mod inbox;
 pub mod marketplace;
 pub mod messages;
+pub mod palette;
 pub mod plugin_options;
 pub mod poll;
 pub mod providers;

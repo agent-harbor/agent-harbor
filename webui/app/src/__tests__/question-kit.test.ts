@@ -7,6 +7,8 @@
  * UIK-M2). The plan's named tests that need no browser, each a `describe`:
  *
  * - "portable subset admits the kit";
+ * - UIK-M2c's "uik_m2c_portable_subset_admits_audio_and_safe_svg" (AFB-AREQ7),
+ *   over the fixtures in ./fixtures/question-kit;
  * - "legacy kit names are gone";
  * - the jsdom halves of "open form follows a theme switch", "a stored form
  *   with an old name still renders" and "a question form's own script still
@@ -25,6 +27,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   FEEDBACK_PORTABLE_SUBSET,
+  type FeedbackPortableSubset,
   isPortableSelector,
   validatePortableForm,
   type PortableReport,
@@ -57,14 +60,25 @@ const FEEDBACK_ID = 'fb-question-kit';
 const CONTENT_URL = `http://ah.test/api/v1/tasks/task-1/feedback/${FEEDBACK_ID}/content/`;
 
 const template = (name: string) => readFileSync(join(TEMPLATES, name, 'index.html'), 'utf8');
+/** The test-only portable fixtures (not kit templates: those carry pinned visual baselines). */
+const FIXTURES = join(__dirname, 'fixtures', 'question-kit');
+const fixture = (name: string) => readFileSync(join(FIXTURES, name, 'index.html'), 'utf8');
 const templateNames = () =>
   readdirSync(TEMPLATES).filter(name => statSync(join(TEMPLATES, name)).isDirectory());
 
 /** A page parsed with no script run, as the validator reads it. */
-function validate(html: string, file = 'index.html'): PortableReport {
+function validate(
+  html: string,
+  file = 'index.html',
+  subset: Readonly<FeedbackPortableSubset> = FEEDBACK_PORTABLE_SUBSET,
+): PortableReport {
   const { window } = new JSDOM(html);
-  return validatePortableForm(window.document, { file, source: html });
+  return validatePortableForm(window.document, { file, source: html }, subset);
 }
+
+/** `kind:name(detail)` for each violation, the shape the negative controls compare. */
+const reasons = (report: PortableReport) =>
+  report.violations.map(v => `${v.kind}:${v.name}${v.detail ? `(${v.detail})` : ''}`);
 
 /** A page in its own window with the kit inlined where it links it (scripts run). */
 function open(html: string) {
@@ -357,6 +371,188 @@ describe('portable subset admits the kit', () => {
     submit.click();
     await page.flush();
     expect(page.submits()[0]!.payload!.response).toEqual({ retentionDays: 90, note: '' });
+  });
+});
+
+// --------------------------------------- audio and safe SVG (UIK-M2c) --
+
+describe('uik_m2c_portable_subset_admits_audio_and_safe_svg (AFB-AREQ7)', () => {
+  const svgPage = (svg: string) => form(`<form class="ah-stack"><figure>${svg}</figure></form>`);
+
+  it('the notice-audio and inline-svg-diagram fixtures validate as portable', () => {
+    for (const name of ['notice-audio', 'inline-svg-diagram']) {
+      const report = validate(fixture(name));
+      expect(report.violations, name).toEqual([]);
+      expect(report.conforms, name).toBe(true);
+    }
+  });
+
+  it('anti-vacuity: the fixtures hold the media and every element and attribute of the safe SVG subset', () => {
+    const audio = new JSDOM(fixture('notice-audio')).window.document;
+    expect(audio.querySelectorAll('audio').length).toBeGreaterThanOrEqual(3);
+    expect(audio.querySelectorAll('audio > source').length).toBeGreaterThanOrEqual(3);
+    expect(audio.querySelector('audio[src]')).not.toBeNull();
+    expect(audio.querySelector('source[src^="data:audio/"]')).not.toBeNull();
+
+    const doc = new JSDOM(fixture('inline-svg-diagram')).window.document;
+    const svg = doc.querySelector('svg')!;
+    expect(svg.namespaceURI).toBe('http://www.w3.org/2000/svg');
+    const inSvg = [svg, ...svg.querySelectorAll('*')];
+    const tags = new Set(inSvg.map(el => el.localName));
+    const names = new Set(inSvg.flatMap(el => [...el.attributes].map(a => a.name)));
+    expect(FEEDBACK_PORTABLE_SUBSET.svg.elements.filter(t => !tags.has(t))).toEqual([]);
+    expect(FEEDBACK_PORTABLE_SUBSET.svg.attributes.filter(a => !names.has(a))).toEqual([]);
+    // The parser keeps the camelCase names the allowlist uses.
+    expect(tags.has('clipPath')).toBe(true);
+    expect(names.has('viewBox')).toBe(true);
+    // An SVG file of the content directory and a data: SVG through img.
+    expect(doc.querySelector('img[src$=".svg"]')).not.toBeNull();
+    expect(doc.querySelector('img[src^="data:image/svg+xml"]')).not.toBeNull();
+  });
+
+  it('the fixtures still collect and submit through the kit', async () => {
+    const page = open(fixture('inline-svg-diagram'));
+    await page.flush();
+    const choice = page.document.querySelector(
+      '[name="topology"][value="shared"]',
+    ) as HTMLInputElement;
+    choice.checked = true;
+    choice.dispatchEvent(new page.dom.window.Event('change', { bubbles: true }));
+    (page.document.querySelector('[data-ah-submit]') as HTMLButtonElement).click();
+    await page.flush();
+    expect(page.submits()[0]!.payload!.response).toEqual({ topology: 'shared' });
+  });
+
+  it('the allowlist JSON names audio, svg and what svg forbids', () => {
+    const json = JSON.parse(
+      readFileSync(join(FEEDBACK_KIT_DIR, 'feedback-portable-subset.json'), 'utf8'),
+    ) as FeedbackPortableSubset;
+    expect(json.elements).toEqual(expect.arrayContaining(['audio', 'source', 'svg']));
+    expect(json.elementAttributes['audio']).toEqual(['controls', 'preload', 'muted', 'loop']);
+    expect(json.svg.elements).toContain('clipPath');
+    expect(json.svg.forbidden).toEqual(
+      expect.arrayContaining(['script', 'foreignObject', 'animate*', 'set', 'filter', 'image']),
+    );
+  });
+
+  it('negative controls: external or script media sources are reported', () => {
+    const report = validate(
+      form(`<form>
+  <audio controls src="https://example.com/a.mp3"></audio>
+  <audio controls><source src="javascript:alert(1)" /></audio>
+  <audio controls><source src="//cdn.example/a.ogg" /><source src="../outside.ogg" /></audio>
+  <audio controls preload="eager" autoplay></audio>
+  <audio src="data:text/html,x"></audio>
+  <div><source src="a.ogg" /></div>
+  <img src="https://example.com/d.svg" alt="" />
+</form>`),
+    );
+    expect(reasons(report)).toEqual([
+      'attribute:src(not a file of the content directory)',
+      'attribute:src(not a file of the content directory)',
+      'attribute:src(not a file of the content directory)',
+      'attribute:src(leaves the content directory)',
+      'attribute:preload(eager)',
+      'attribute:autoplay',
+      'attribute:src(not a file of the content directory)',
+      'element:source(outside audio or video)',
+      'attribute:src(not a file of the content directory)',
+    ]);
+    expect(report.violations.every(v => v.line > 0)).toBe(true);
+  });
+
+  it('negative controls: each forbidden SVG construct is one violation, at its line', () => {
+    const cases: Array<[string, string[]]> = [
+      [
+        '<svg><foreignObject><div onclick="x()">html</div></foreignObject></svg>',
+        ['element:foreignObject(forbidden in svg)'],
+      ],
+      ['<svg><script>alert(1)</script></svg>', ['element:script(forbidden in svg)']],
+      [
+        '<svg><filter id="f"><feGaussianBlur stdDeviation="2" /></filter></svg>',
+        ['element:filter(forbidden in svg)'],
+      ],
+      [
+        '<svg onclick="x()"><rect width="1" height="1" /></svg>',
+        ['attribute:onclick(event handler)'],
+      ],
+      [
+        '<svg><rect onload="x()" width="1" height="1" /></svg>',
+        ['attribute:onload(event handler)'],
+      ],
+      [
+        '<svg><image href="https://example.com/x.png" /></svg>',
+        ['element:image(forbidden in svg)'],
+      ],
+      [
+        '<svg><rect xlink:href="https://example.com/x" /></svg>',
+        ['attribute:xlink:href(external reference)'],
+      ],
+      [
+        '<svg><rect><animate attributeName="x" /><animateTransform /></rect><set /></svg>',
+        [
+          'element:animate(forbidden in svg)',
+          'element:animateTransform(forbidden in svg)',
+          'element:set(forbidden in svg)',
+        ],
+      ],
+      ['<svg><use href="#a" /></svg>', ['element:use(forbidden in svg)']],
+      ['<svg><style>rect { fill: red }</style></svg>', ['element:style(forbidden in svg)']],
+      ['<svg><title>t</title></svg>', ['element:title(not in the safe SVG subset)']],
+      [
+        '<svg><rect fill="url(https://example.com/p.svg#g)" /></svg>',
+        ['attribute:fill(url() outside the page)'],
+      ],
+      ['<svg><rect style="fill: red" /></svg>', ['attribute:style']],
+      ['<svg role="button"></svg>', ['attribute:role(button)']],
+      ['<svg xmlns="https://example.com/ns"></svg>', ['attribute:xmlns(https://example.com/ns)']],
+    ];
+    for (const [svg, expected] of cases) {
+      const html = svgPage(`\n${svg}`);
+      const report = validate(html);
+      expect(reasons(report), svg).toEqual(expected);
+      expect(report.conforms, svg).toBe(false);
+      for (const v of report.violations) {
+        expect(html.split('\n')[v.line - 1], svg).toContain(
+          `<${v.kind === 'element' ? v.name : 'svg'}`,
+        );
+      }
+    }
+  });
+
+  it('negative control: a safe svg with a fragment url() validates', () => {
+    const report = validate(
+      svgPage('<svg viewBox="0 0 10 10"><g><rect width="5" height="5" fill="url(#p)" /></g></svg>'),
+    );
+    expect(report.violations).toEqual([]);
+  });
+
+  it('falsifiers: the verdicts depend on audio, svg and the forbidden list', () => {
+    const without = (
+      change: (s: FeedbackPortableSubset) => void,
+    ): Readonly<FeedbackPortableSubset> => {
+      const copy = JSON.parse(JSON.stringify(FEEDBACK_PORTABLE_SUBSET)) as FeedbackPortableSubset;
+      change(copy);
+      return copy;
+    };
+    const noAudio = without(s => (s.elements = s.elements.filter(e => e !== 'audio')));
+    expect(reasons(validate(fixture('notice-audio'), 'index.html', noAudio))).toContain(
+      'element:audio',
+    );
+    const noSvg = without(s => (s.elements = s.elements.filter(e => e !== 'svg')));
+    expect(reasons(validate(fixture('inline-svg-diagram'), 'index.html', noSvg))).toEqual([
+      'element:svg',
+    ]);
+    const admitsForeign = without(s => s.svg.elements.push('foreignObject'));
+    expect(
+      reasons(
+        validate(
+          svgPage('<svg><foreignObject></foreignObject></svg>'),
+          'index.html',
+          admitsForeign,
+        ),
+      ),
+    ).toEqual([]);
   });
 });
 

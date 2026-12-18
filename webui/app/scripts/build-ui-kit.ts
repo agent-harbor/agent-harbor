@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Writes the UI kit's builds (specs/Design-System/UI-Kit.md § The shared
- * foundation, § The Question Kit) from assets/ui-kit/ah-ui-kit.css,
+ * foundation, § The Question Kit, § The Extension Page Kit) from
+ * assets/ui-kit/ah-ui-kit.css, assets/ui-kit/extension-kit.css,
  * assets/ui-kit/ah-chart.js, assets/feedback-kit/question-layer.css and
  * webui/app/src/app.css:
  *
  *   assets/ui-kit/built/ah-ui-kit.css         the document build
  *   assets/ui-kit/built/ah-ui-kit.scoped.css  the scoped build
+ *   assets/ui-kit/built/extension-kit.css     the Extension Page Kit layer
+ *                                             (from assets/ui-kit/extension-kit.css)
  *   assets/feedback-kit/feedback-kit.css      the document build + the question layer
  *   assets/feedback-kit/feedback-client.js    its chart module region (the rest is hand-written)
  *   assets/feedback-kit/feedback-portable-subset.json
@@ -29,12 +32,19 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { feedbackPortableSubsetJson } from '../../shared/src/lib/feedback-portable-subset';
-import { buildDocument, buildFeedbackKit, buildScoped, inlineChartModule } from './ui-kit/build';
+import {
+  buildDocument,
+  buildExtensionScoped,
+  buildFeedbackKit,
+  buildScoped,
+  inlineChartModule,
+} from './ui-kit/build';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '../../..');
 export const UI_KIT_SOURCE = join(ROOT, 'assets/ui-kit/ah-ui-kit.css');
 export const UI_KIT_BUILT = join(ROOT, 'assets/ui-kit/built');
+export const EXTENSION_KIT_SOURCE = join(ROOT, 'assets/ui-kit/extension-kit.css');
 const APP_CSS = join(ROOT, 'webui/app/src/app.css');
 export const CHART_MODULE = join(ROOT, 'assets/ui-kit/ah-chart.js');
 export const FEEDBACK_KIT_DIR = join(ROOT, 'assets/feedback-kit');
@@ -47,6 +57,7 @@ export function freshBuilds(): Record<string, string> {
   return {
     'ah-ui-kit.css': buildDocument(source, appCss),
     'ah-ui-kit.scoped.css': buildScoped(source),
+    'extension-kit.css': buildExtensionScoped(readFileSync(EXTENSION_KIT_SOURCE, 'utf8')),
   };
 }
 

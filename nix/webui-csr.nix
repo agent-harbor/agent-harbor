@@ -220,6 +220,15 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
+    # The UI kit (specs/Design-System/UI-Kit.md): WebUI modules import its built
+    # stylesheets (`assets/ui-kit/built/*.css?raw|?inline`, and app.tsx's
+    # side-effect imports) and the plugin host's client runtime, bundled
+    # through LivePluginPanels, imports its chart module
+    # (`assets/ui-kit/ah-chart.js`). Copied as the whole directory, not file by
+    # file, so a new kit file the WebUI starts importing is already present;
+    # tests/webui-csr-assets-contract accepts a directory copy as covering
+    # every file under it.
+    cp -a ${../assets/ui-kit} "$out/assets/ui-kit"
     # The WebUI's localization tree (specs/Localization.md § Namespaces): the
     # l10n Vite plugin reads webui/l10n/namespaces.json when the WebUI's Vite
     # config loads and compiles the PO catalogs under it, so a build without it

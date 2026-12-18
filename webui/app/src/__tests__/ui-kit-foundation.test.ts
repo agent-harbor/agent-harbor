@@ -21,6 +21,7 @@
  * (no selector of the scoped build matches outside `.ah-kit`) is here too.
  */
 
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -39,6 +40,7 @@ import {
   KIT_ROOT,
   buildDocument,
   documentDefaults,
+  kitTokenViolations,
   parseNodes,
   resolveKitTokens,
   resolveVars,
@@ -169,23 +171,6 @@ describe('ui-kit defaults do not drift', () => {
     expect(buildDocument(SOURCE, mutated)).not.toBe(DOCUMENT_BUILD);
   });
 });
-
-/** Colour literals and WebUI tokens in kit CSS (data: URLs, such as the check mask, aside). */
-function kitTokenViolations(css: string): string[] {
-  const text = stripComments(css).replace(/url\(\s*(["'])data:[\s\S]*?\1\s*\)/g, 'url()');
-  const found: string[] = [];
-  for (const m of text.matchAll(/var\(\s*(--(?!ah-)[\w-]+)/g)) found.push(`WebUI token ${m[1]}`);
-  for (const m of text.matchAll(/#[0-9a-f]{3,8}\b/gi)) found.push(`colour ${m[0]}`);
-  for (const m of text.matchAll(/\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/gi)) {
-    found.push(`colour function ${m[0]}`);
-  }
-  for (const m of text.matchAll(
-    /:\s*(white|black|red|green|blue|gray|grey|silver|yellow|orange|purple|navy|teal)\b/gi,
-  )) {
-    found.push(`named colour ${m[1]}`);
-  }
-  return found;
-}
 
 describe('ui-kit kit css reads kit tokens only', () => {
   it('the source names no WebUI token and no colour literal', () => {
@@ -455,5 +440,32 @@ describe('the feedback kit reads the one bridge', () => {
     for (const [kit, host] of Object.entries(bridge)) {
       expect(sent.tokens![kit]).toBe(root.style.getPropertyValue(host));
     }
+  });
+});
+
+/**
+ * The Nix WebUI build (nix/webui-csr.nix) assembles its own source tree, and
+ * repo-root `assets/` is not a yarn workspace member, so a kit file the WebUI
+ * imports but that tree omits builds everywhere except inside Nix. Guard it
+ * here too, so `just test-ui-kit` fails as soon as a kit change outruns it.
+ */
+describe('ui-kit assets reach the Nix WebUI build', () => {
+  const repoRoot = resolve(UI_KIT_BUILT, '../../..');
+
+  it('copies the whole assets/ui-kit directory into the build source', () => {
+    // The whole directory, not a file list: kit files added later (new
+    // stylesheets, modules) are then covered without touching the Nix file.
+    const nix = readFileSync(join(repoRoot, 'nix/webui-csr.nix'), 'utf8');
+    expect(nix).toMatch(/cp -a \$\{\.\.\/assets\/ui-kit\} "\$out\/assets\/ui-kit"/);
+  });
+
+  it('satisfies tests/webui-csr-assets-contract for every WebUI assets import', () => {
+    const run = spawnSync('bash', [join(repoRoot, 'tests/webui-csr-assets-contract')], {
+      encoding: 'utf8',
+    });
+    // Anti-vacuity: the contract must have seen at least one ui-kit import.
+    expect(run.stdout).toMatch(/ok: assets\/ui-kit\//);
+    expect(run.stderr).toBe('');
+    expect(run.status).toBe(0);
   });
 });

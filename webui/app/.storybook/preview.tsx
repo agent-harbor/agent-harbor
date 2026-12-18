@@ -37,6 +37,9 @@ import '../src/app.css';
 // `@layer ah-kit` comes after Tailwind's layers, and so the leak check
 // (webui/app/scripts/ui-kit-visual-check.ts) can switch it off to compare.
 import uiKitScopedCss from '../../../assets/ui-kit/built/ah-ui-kit.scoped.css?inline';
+// The Extension Page Kit's layer (UIK-M3), loaded after it as the WebUI does
+// (app.tsx), in the same <style> so the leak check switches both together.
+import extensionKitCss from '../../../assets/ui-kit/built/extension-kit.css?inline';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -62,7 +65,7 @@ startMotion();
 if (typeof document !== 'undefined' && !document.getElementById('ah-ui-kit-scoped')) {
   const kitStyle = document.createElement('style');
   kitStyle.id = 'ah-ui-kit-scoped';
-  kitStyle.textContent = uiKitScopedCss;
+  kitStyle.textContent = `${uiKitScopedCss}\n${extensionKitCss}`;
   document.head.appendChild(kitStyle);
 }
 

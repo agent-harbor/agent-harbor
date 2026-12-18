@@ -94,3 +94,4 @@ Every subscription above still keeps **some critical cloud configuration or life
 - [AntiGravity.md](AntiGravity.md) · [Claude-Code.md](Claude-Code.md) · [OpenAI-Codex-CLI.md](OpenAI-Codex-CLI.md) · [Cursor-CLI.md](Cursor-CLI.md) · [Grok-Build.md](Grok-Build.md) · [GitHub-Copilot-CLI.md](GitHub-Copilot-CLI.md)
 - [specs/Browser-Automation/README.md](../Browser-Automation/README.md) · [specs/Browser-Automation/Browser-Command.md](../Browser-Automation/Browser-Command.md)
 - [specs/One-Click-Cloud-Launchers.md](../One-Click-Cloud-Launchers.md)
+- [specs/Cloud-Session-Event-Capture.md](../Cloud-Session-Event-Capture.md) — Live structured event capture, attach (`session/load`), and WebUI SSE parity across all five cloud providers (`CACP-AREQ1..6`)
