@@ -56,6 +56,14 @@ def alive(pid: int | None) -> bool:
     if not pid:
         return False
     try:
+        # A finished child of this process stays a zombie until it is reaped, and `kill(pid, 0)` succeeds on a
+        # zombie: reap it first, so a round whose driver has exited moves on instead of waiting for ever.
+        done, _ = os.waitpid(pid, os.WNOHANG)
+        if done == pid:
+            return False
+    except ChildProcessError:
+        pass  # not our child (the pipeline was restarted since): the signal check below decides
+    try:
         os.kill(pid, 0)
     except OSError:
         return False
