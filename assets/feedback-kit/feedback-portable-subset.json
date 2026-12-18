@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "elements": [
     "div",
     "section",
@@ -54,9 +54,11 @@
     "td",
     "img",
     "audio",
+    "video",
     "source",
     "a",
     "svg",
+    "script",
     "form",
     "label",
     "fieldset",
@@ -78,8 +80,7 @@
     "body",
     "meta",
     "title",
-    "link",
-    "script"
+    "link"
   ],
   "attributes": [
     "name",
@@ -134,6 +135,14 @@
       "preload",
       "muted",
       "loop"
+    ],
+    "video": [
+      "poster",
+      "controls",
+      "muted",
+      "loop",
+      "playsinline",
+      "autoplay"
     ],
     "source": []
   },
