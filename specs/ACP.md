@@ -640,7 +640,11 @@ and `recorded_acp_launch_takes_the_daemons_own_socket_only_while_a_daemon_serves
 
 _Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The daemon's ACP host serves the conversations
 of every agent operated in the `journal` context-management strategy as ACP
-sessions, so any ACP client can talk to such an agent
+sessions, so any ACP client can talk to such an agent. ☐ Proposed 2026-12-18,
+approval pending: such an agent is a
+[journaled session](Journaled-Sessions.md#how-users-reach-a-journaled-session), and
+the host offers each journaled session the caller can see, an ad-hoc one included,
+as an agent named by its handle
 ([Manager-Agent.md → A conversation is a session](Manager-Agent.md#a-conversation-is-a-session),
 [the strategy](Manager-Agent.md#the-conversation-model-is-a-context-management-strategy)).
 The Manager is one of these agents. A voice app in `journal` mode is another.

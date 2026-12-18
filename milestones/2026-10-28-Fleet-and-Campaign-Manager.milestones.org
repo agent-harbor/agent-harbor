@@ -110,6 +110,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM23: A Manager Starts Workers with the Ordinary CLI and Labels Them with Their Conversation (Bridge Manager BRM2)
 - [ ] FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
 - [ ] FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
+- [ ] FM32: Journaled Sessions: the Manager's Journal-and-Fork Strategy for Any Session
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -4486,3 +4487,147 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: ScriptedManagerLlm; a manual clock
       negative_control: a turn inside the window after the journal moved on also gets a fresh fork
+
+** FM32: Journaled Sessions: the Manager's Journal-and-Fork Strategy for Any Session
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM14 FM27
+   :complexity: large
+   :END:
+
+   The operator's direction of 2026-12-18: the Manager's fork-to-answer machinery is a context-management strategy for any agent session, named the *journaled session*. A session's persisted records are watched resources (loaded in full at a context reset) and journals (a tail loaded); the base context learns of changes through delta notifications until the reset threshold; each input is answered by a fork; a session can set up its own records and turn itself into a journaled session with an =ah= command. The Manager and =journal=-mode voice apps become configurations of it. Sessions in general carry a human-readable handle beside their id, which Session-Handles.md already defines. Each slice lands on its own, test-first.
+
+   What exists: the Manager's seed (=crates/ah-manager-agent/src/seed.rs=, =seed_source.rs=), its scoped seeds (FM2), the seeded launch (FM21), the proxy-fed baseline (FM20, FM21), event forks (FM14) and conversations as sessions with the turn router (FM27, in progress). They are written for the Manager's three file groups. The work is to make them records-generic, then add the transition, the launch options and the surfaces.
+
+*** Spec Changes
+    - spec: specs/Journaled-Sessions.md
+      sections: all (new spec; JS-AREQ1..JS-AREQ10)
+      summary: A journaled session is a session whose memory is its persisted records (watched resources and journals) declared by a records configuration. Its base context is the seed (strategy prompt, resources in full, each journal's tail) plus delta notifications in commit order; it resets at reset.threshold-tokens. Every input is answered by its own fork; conversations use the turn router. A session becomes one by configuration, by ah session new --records, or by calling ah agent journaled enter (launched for it with ah session new --journaled). Its handle names the journaled session; forks and non-main conversations are child sessions. Users reach it through the WebUI, ACP, ah session prompt/attach and ah manager ask --agent. The Manager's settings map onto a records configuration.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/Manager-Agent.md
+      sections: The conversation model is a context-management strategy (What the strategy is); The Manager's Three-Part Context (lead paragraph)
+      summary: The strategy is the journaled session, specified in Journaled-Sessions.md; the Manager is a journaled session whose records are its three file groups.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/Voice-Apps.md
+      sections: Operating modes (journal); Packaging as Extensions (example)
+      summary: A journal-mode app is a journaled session; its records key names its records configuration and its id is the session's handle.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/Persistent-Agents.md
+      sections: Two Ways to Hold Context
+      summary: The Three-Group Rolling kind becomes the Journaled kind, with the Manager, journal-mode voice apps and ad-hoc journaled sessions as instances.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/ACP.md
+      sections: The Manager's conversations as ACP sessions (opening paragraph)
+      summary: The ACP host offers every journaled session the caller can see, ad-hoc ones included, as an agent named by its handle.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/CLI/session.md
+      sections: Planned Changes: Session Names, Descriptions, and Questions
+      summary: ah session new gains --journaled and --records; ah session prompt to a journaled session goes through its turn router, and --inline and --btw are refused there.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/Session-Handles.md
+      sections: SH-AREQ1
+      summary: A journaled session's handle names the journaled session; its answering forks are child sessions, so concurrent forks never contend for the handle.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/Glossary.md
+      sections: Journaled Session
+      summary: The term, pointing to Journaled-Sessions.md and to handles as the alias.
+      commits: COMMITSHA
+      approval: pending
+    - spec: specs/External-Conversation-Routing.md
+      sections: Conversation dispatch
+      summary: A channel binding's target may be a journaled session's handle; its dispatch then delivers a turn to the turn router through the session prompt route, keeping the dispatch's durable row, ordering, drafts and receipts.
+      commits: COMMITSHA
+      approval: pending
+
+*** Implementation Notes
+    - The operator's words (2026-12-18, verbatim) are in Journaled-Sessions.md § Summary, abridged, and in full in the campaign's queue. Related ruling of the same day: one event, one fork, with no batching without a strong relatedness signal (FM3 R1).
+    - Coordination: =ah manager ask --agent= is FM28's; FM32 only widens the names it takes to journaled sessions' handles. Role aliases as handles are FM3's (pending); FM32's "the handle names the journaled session" answers FM3's open "a handle names one live session" if a role is served by one journaled session.
+    - Slice 1 must not change the Manager's prefix: its derived records configuration reproduces today's seed byte for byte, which the parity test proves before any other slice lands.
+
+*** Deliverables
+    - [ ] Slice 1: records-generic seed. A =RecordsConfig= (parse, validate, refuse naming the key) and a seed builder over resources (ordered, volatile excluded), journals (tail by tail-tokens, scope filter) and the delta part (entries and resource diffs in first-parent commit order), extracted from =seed.rs= / =seed_source.rs= into =crates/ah-journaled-session=. The Manager derives its RecordsConfig from its existing settings.
+    - [ ] Slice 2: the context reset generalized: reset.threshold-tokens over the delta part, each journal's tail-tokens, the refusal when the threshold does not exceed the tails' sum.
+    - [ ] Slice 3: the server's journaled-session host: a registry of journaled sessions (id, handle, records configuration, mechanism), answering forks as child sessions =<handle>.f<n>=, the [answering] knobs per session, the FM-AREQ25 / FM27 router reused with the session's own settings. The Manager is registered through it.
+    - [ ] Slice 4: =ah agent journaled enter= / =show= and =ah agent journal add=, the transition at the end of the calling turn (lineage frame, the session's stream becoming its main conversation), and =ah-lib/agents/Journaled-Session.md= and =Journaled-Session-Setup.md=.
+    - [ ] Slice 5: =ah session new --journaled= and =--records=; =ah session prompt= / =attach= on a journaled session; =ah session stop= and relaunch with =--name <handle> --replace=.
+    - [ ] Slice 6: surfaces: the ACP host offers journaled sessions by handle; =ah manager ask --agent <handle>= resolves them (needs FM28; add it to :depends_on: when FM28 is in this plan); the WebUI and TUI tree shows a journaled session with its conversations.
+    - [ ] Slice 6b: one routing pipeline: a chat or mail binding may target a journaled session's handle; its conversation dispatch delivers a turn through the session prompt route to the turn router instead of creating a task, and keeps its durable row, ordering and approval mode. The REST turn route and ah session prompt on a conversation's session id are one call into the turn router; a prompt to a journaled session on another server takes the existing hub relay.
+    - [ ] Slice 7: journal-mode voice apps through the host, with the =records= key in =[[voice_apps]]=.
+    - [ ] Slice 8: a live end-to-end run with the real Claude Code over the proxy-fed baseline: a session launched with =--journaled= sets up its records, enters, answers two inputs from two forks reading the cached prefix, and survives a reset.
+
+*** Verification
+    - test_name: records_config_refuses_bad_configurations_and_names_the_key
+      file: crates/ah-journaled-session/tests/records_config.rs
+      description: Slice 1. A path outside the repository, a missing resource or journal directory, a journal inside a resource directory, an unknown key, and a threshold not above the tails' sum are each refused with the key at fault. A valid configuration parses to the declared order.
+      status: pending
+      allowed_mocks: none (a temporary git repository on the real filesystem)
+      negative_control: the valid example of Journaled-Sessions.md § The records configuration is accepted
+    - test_name: the_manager_records_config_reproduces_the_manager_seed_byte_for_byte
+      file: crates/ah-manager-agent/tests/journaled_manager_seed_parity.rs
+      description: Slice 1. For the FM2 scoped-seed fixtures and a journal with entries and index and Behavior File deltas, the seed built from the Manager's derived RecordsConfig equals the seed seed.rs built before the change, byte for byte, for the fleet scope and a campaign scope.
+      status: pending
+      allowed_mocks: none (real git fixture repositories)
+      falsifying_mutation: swap the order of the Workspace Index and the Behavior Files in the derived config; the test must go red
+    - test_name: the_base_context_loads_resources_in_full_and_each_journal_tail
+      file: crates/ah-journaled-session/tests/base_context.rs
+      description: Slice 1. Resources appear in full in configured order with the charter first, volatile resources are absent from the base and present in the input part, and each journal contributes its newest entries within tail-tokens after a line stating the cut.
+      status: pending
+      allowed_mocks: none
+      vacuity_guard: the fixture's journal holds more entries than fit tail-tokens, so the cut is exercised
+    - test_name: deltas_append_in_commit_order_and_never_rewrite_the_seed
+      file: crates/ah-journaled-session/tests/delta_notifications.rs
+      description: Slice 1. Commits adding entries to two journals and editing a resource yield entries verbatim and resource diffs in first-parent commit order; the base context after each commit has the previous one as a byte prefix; an edit to a committed entry is reported by ah lint.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: rewrite the resource in place instead of appending a diff; the prefix assertion must go red
+    - test_name: a_reset_at_the_threshold_folds_deltas_and_keeps_each_tail
+      file: crates/ah-journaled-session/tests/context_reset.rs
+      description: Slice 2. When the delta part would pass reset.threshold-tokens, the new base holds each resource as it stands after the folded deltas and each journal's tail within tail-tokens; the reset point is recomputed identically from the history alone.
+      status: pending
+      allowed_mocks: none
+      negative_control: one commit below the threshold leaves the base unchanged
+    - test_name: a_session_enters_journaled_mode_and_keeps_its_id_and_handle
+      file: crates/ah-rest-server/tests/journaled_session_enter.rs
+      description: Slices 3 and 4. A session calls ah agent journaled enter with committed records; after its turn ends its id and handle are unchanged, its stream shows the transition lineage, and the next prompt is answered by a child fork <handle>.f1 whose prompt starts with the seed built from the records and not the setup history. Uncommitted records and a second enter are refused with their exit statuses.
+      status: pending
+      allowed_mocks: ScriptedLlm for the agent's replies (no model call is needed to test routing); the real server, store and git repository
+      negative_control: a session that never called enter answers a prompt with an ordinary turn
+    - test_name: each_input_gets_its_own_fork_and_the_handle_never_moves
+      file: crates/ah-rest-server/tests/journaled_session_answering.rs
+      description: Slice 3. Two events arriving together are answered by two forks at fork-ttl 0; @handle resolves to the journaled session throughout, never to a fork; a conversation turn within stickiness reuses its fork and after a new journal entry gets a fresh one.
+      status: pending
+      allowed_mocks: ScriptedLlm; a manual clock
+      falsifying_mutation: batch the two events into one fork; the test must go red
+    - test_name: journal_add_writes_exclusively_and_commits_one_path
+      file: crates/ah-cli/tests/agent_journal_add.rs
+      description: Slice 4. Two adds with one slug in one second produce -2, each entry validates against the schema, and each commit touches exactly the entry's path.
+      status: pending
+      allowed_mocks: none
+    - test_name: session_new_records_and_prompt_reach_a_journaled_session
+      file: crates/ah-cli/tests/session_new_journaled.rs
+      description: Slice 5. ah session new --records starts a journaled session; ah session prompt @handle prints the main conversation's answer; --inline and --btw are refused; --records with --journaled is a usage error; stop and relaunch with --replace give the same seed.
+      status: pending
+      allowed_mocks: ScriptedLlm
+    - test_name: a_bound_chat_message_reaches_the_journaled_sessions_main_conversation
+      file: crates/ah-rest-server/tests/journaled_session_channel_dispatch.rs
+      description: Slice 6b. A private-chat binding targeting @handle dispatches a message as a turn of the session's main conversation through the turn router (no task is created); a thread-style unit gets its own conversation; the reply is delivered by the channel's delivery loop in seq order and held as a draft under approval = draft; a redelivered webhook delivers no second turn.
+      status: pending
+      allowed_mocks: the chat network adapter's Mock impl (External-Conversation-Routing.md § Testing strategy); ScriptedLlm
+      negative_control: a binding targeting an execution profile still creates one task per message
+    - test_name: acp_offers_an_ad_hoc_journaled_session_by_handle
+      file: crates/ah-acp-bridge/tests/journaled_session_agents.rs
+      description: Slice 6. The ACP host lists an ad-hoc journaled session as an agent named by its handle; session/new starts a conversation of it and session/prompt is routed by its turn router.
+      status: pending
+      allowed_mocks: ScriptedLlm
+    - test_name: bash tests/journaled-session-live/run.sh
+      file: tests/journaled-session-live/run.sh
+      description: Slice 8. The real Claude Code over the proxy-fed baseline: --journaled setup, enter, two answers from two forks whose usage shows the base read from cache, and a reset forced by a low threshold.
+      status: pending
+      allowed_mocks: none (live provider; run by hand, not in CI)
