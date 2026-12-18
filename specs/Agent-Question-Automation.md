@@ -553,35 +553,31 @@ timeline, measured from the moment it entered the inbox:
   `native`, to `none`. `time-to-prepare-draft` defaults to 1 minute and
   `time-to-answer` to 10 minutes.
 
-| Key                             | CLI / env                                                         | Type                                   | Default        |
-| ------------------------------- | ----------------------------------------------------------------- | -------------------------------------- | -------------- |
-| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer`         | engine-derived |
-| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`                      | `1m`           |
-| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`             | `10m`          |
-| `manager.secretary-only`        | `--secretary-only <comma-set>` / `AH_SECRETARY_ONLY`              | `questions`, `feedback`, `all`, `none` | `none`         |
-| `manager.secretary-hold`        | `--secretary-hold <DURATION>` / `AH_SECRETARY_HOLD`               | duration                               | `15m`          |
+| Key                             | CLI / env                                                         | Type                           | Default        |
+| ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------- |
+| `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
+| `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`     | `10m`          |
+| `manager.notification-hold`     | `--notification-hold <DURATION>` / `AH_NOTIFICATION_HOLD`         | duration                       | `15m`          |
 
-All five are precedence-participating, with defaults applied after the layers merge,
+All four are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
 (`{ "manager": { "autoDraft": [...], "timeToPrepareDraft": "1m", "timeToAnswer": "10m",
-"secretaryOnly": [...], "secretaryHold": "15m" } }`).
+"notificationHold": "15m" } }`).
 
-_Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the default is the standard
-Manager, and a Secretary alone is a non-default choice; the hold. ☐ Pending: the shape
-and name of `manager.secretary-only`. The drafting and auto-answering Managers that
-`auto-draft` and `auto-answer` choose perform the Secretary's duties, so under the
-`agent-harbor` and `manager-harness` engines, whose engine-derived defaults are `all`,
-every item gets them with no setting.
-`manager.secretary-only` names the categories that get the Secretary alone: an item in
-one is studied and forwarded with a decision bundle and is neither drafted nor answered
-for the operator, whatever `auto-draft` and `auto-answer` say. `manager.secretary-hold`
-is how long the operator's notification of an item under any of the three mandates may
-wait for the bundle at `normal` effective priority; the holds of the other levels scale
-from it, and an `urgent` item is notified at once
-([Manager-Agent.md → The Secretary](Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate),
-"The notification hold follows the asking session's urgency"). So the notification at
-time 0 in the table above is held for an item under a mandate; the timeline's times
-still count from entry.
+Before the Manager presents an item to the operator (a draft, a reframe or a pass-on),
+it enhances the question: it makes it well-formed and attaches a decision bundle; it
+does not when it answers the item itself
+([Manager-Agent.md → Enhancing a question before it is presented](Manager-Agent.md#enhancing-a-question-before-it-is-presented)).
+`auto-draft` is therefore the mode in which the operator gets every question enhanced
+with a proposed answer, and there is no separate setting for it. For an item whose
+category is in `auto-draft` or `auto-answer`, the notification at time 0 in the table
+above is held while the Manager prepares what it will present, for at most
+`manager.notification-hold` at `normal` effective priority; the holds of the other
+levels scale from it, and an `urgent` item is notified at once. The timeline's times
+still count from entry. _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the
+urgency-scaled hold. ☐ Pending (the operator's rework of 2026-12-18): when the Manager
+enhances, what ends the hold, and the key's name.
 
 `manager.auto-answer-timing` (Inbox Prioritization M6) chooses
 when the decision is evaluated, as the bullet above describes. It is resolved

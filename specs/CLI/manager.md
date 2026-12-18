@@ -303,15 +303,16 @@ blocking, the question forms `<TEXT>` and `-`, `--thread`, `--wait`, `--timeout`
 output, exit status 3 on a timeout, the rules for a question asked inside a
 session, and which Manager answers (the hub's). _Approved 2026-12-18 by ZK (manager ask
 and the Secretary)_: `--file`, `--mandate`, `--title`, `--asker`, `--hub`, `--json`, the
-names `--agent` takes and its refusals, and the other exit statuses. ☐ Pending: how a
-question reaches the hub's Manager (the relay, below). Not built. Behaviour:
+names `--agent` takes and its refusals, and the other exit statuses. ☐ Pending: the
+mandate value `enhance` (the operator's rework of 2026-12-18), and how a question
+crosses from a session's daemon to the hub (below). Not built. Behaviour:
 [Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
 (FM-AREQ56).
 
 ```text
 ah manager ask [<TEXT> | - | --file <FILE>] [--thread <ID>] [--wait]
                [--timeout <DURATION>] [--agent <NAME>]
-               [--mandate answer|secretary] [--title <TITLE>]
+               [--mandate answer|enhance]   [--title <TITLE>]
                [--asker <LABEL>] [--hub <NAME>] [--json]
 
 DESCRIPTION
@@ -332,7 +333,7 @@ OPTIONS
                          (default `manager`). Refused with --thread: a
                          thread's agent answers it.
   --mandate <MANDATE>    A new thread's mandate: `answer` (default) or
-                         `secretary`, whose replies are decision bundles.
+                         `enhance`, whose replies are decision bundles.
                          Refused with --thread.
   --title <TITLE>        A new thread's title (default: the question's first
                          line, at most 80 characters).
@@ -352,7 +353,7 @@ until the first `manager` or `system` turn after it. A follow-up is routed exact
 follow-up typed in the WebUI ([the turn router](../Manager-Agent.md#the-turn-router)).
 
 **Output.** The answer is the Manager turn's text on stdout, then an empty line and
-`thread: <ID>`. In a `secretary` thread the answer is the bundle: its verdict, its
+`thread: <ID>`. In an `enhance` thread the answer is the bundle: its verdict, its
 links one per line (`<target>  <label>`), its situation, its gaps and its requests.
 With `--json`:
 
@@ -369,7 +370,7 @@ With `--json`:
 ```
 
 `bundle` is the turn's [decision bundle](../Manager-Agent.md#the-decision-bundle) in a
-`secretary` thread, else `null`.
+`enhance` thread, else `null`.
 
 **Timeout.** The command blocks until the answer, at most `--timeout`. When the
 timeout passes first, it prints only the thread id; the Manager goes on, its answer
@@ -388,18 +389,19 @@ command then exits 3, and with `--json` prints `{"thread": "<ID>", "status": "ti
   origin `agent`, not announced in the main conversation, no inbox item for being
   started, opened from the asking session. `--hub` and `--asker` are refused. In a Manager session the command is
   refused: the Manager uses `ah agent conversation`.
-- **Which Manager answers.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)._
-  Inside a session, the hub's Manager answers the questions of the sessions on every
-  executor of the hub, and the command is the same wherever the session runs and
-  wherever the Manager runs (any executor; `[manager] executor` pins it). ☐ Pending: a
-  server connected to a hub relays the conversation there and relays the answer back,
-  and the thread lives on the hub; a server connected to no hub answers with its own
-  Manager
+- **Which Manager answers.** _Approved 2026-12-17 and 2026-12-18 by ZK (manager ask and
+  the Secretary)._ Inside a session, the hub's Manager answers the questions of the
+  sessions on every executor of the hub: the session's daemon forwards the conversation
+  calls to the hub and streams the answer back, and the thread lives on the hub. The
+  command is the same wherever the session runs and wherever the Manager runs (any
+  executor; `[manager] executor` pins it). A session the hub does not know, or a server
+  connected to no hub, is answered by its own server's Manager. An unreachable hub
+  exits 5. ☐ Pending: how the call crosses
   ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask),
   "Which Manager").
 - **Outside a session**, the asker is the user. The local daemon (auto-spawned) is
   reached over its control socket with a connection-bound GUI token, and its own Manager
-  answers (☐ pending); `--hub <NAME>` is
+  answers (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._); `--hub <NAME>` is
   resolved and authenticated as `ah session` resolves `--hub`
   ([session.md](session.md#ah-session-list)). Without `--asker` the thread is an
   ordinary operator conversation.
@@ -415,8 +417,8 @@ among the agents it operates. The question then follows the same rules, in that
 agent's conversations
 ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)).
 
-- `--mandate secretary` with an agent other than the Manager is a usage error (exit 2):
-  the Secretary is a Manager mandate.
+- `--mandate enhance` with an agent other than the Manager is a usage error (exit 2):
+  enhancing is the Manager's.
 - A name the server operates no agent under, or an agent operated in `session` mode,
   is refused by the server (exit 4), which names the reason on stderr
   (`unknown_agent` or `not_journal_mode`).
@@ -425,7 +427,7 @@ agent's conversations
 _approved 2026-12-18 by ZK (manager ask and the Secretary)_: the rest. 0: the agent's turn answered. 1: a
 `system` turn answered (the server runs no Manager, or the fork failed; its text
 goes to stderr), or another failure. 2: a usage error (`--wait` without `--thread`, no
-question, `--mandate` or `--agent` with `--thread`, `--mandate secretary` with another
+question, `--mandate` or `--agent` with `--thread`, `--mandate enhance` with another
 agent, an option refused inside a session, any use inside a Manager session).
 3: timed out. 4: refused by the server (unauthenticated, a thread the caller may not
 see, an unknown or `session`-mode agent). 5: the daemon or hub is unreachable.
@@ -478,7 +480,7 @@ ah agent conversation current
   split off), shown with the conversation's origin.
 - `reply` posts the Manager's answer as a Manager turn of the conversation; the
   turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
-  so `history` and `ah session transcript` can find it. _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ In a `secretary` thread the reply is `--bundle-file`, a
+  so `history` and `ah session transcript` can find it. _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ In an `enhance` thread the reply is `--bundle-file`, a
   [decision bundle](../Manager-Agent.md#the-decision-bundle) as JSON, and
   `--message` is refused; elsewhere `--bundle-file` is refused.
 - `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
@@ -492,27 +494,28 @@ ah agent conversation current
 - Manager-only: `start`, `reply`, `settle`, `reopen`, and every `ah agent areq`
   subcommand except `list` and `show`.
 
-<a id="ah-agent-secretary"></a>
+<a id="ah-agent-bundle"></a>
 
-### ah agent secretary
+### ah agent bundle
 
-_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ Not built. The Secretary's tool
-([Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate),
-FM-AREQ57, FM-AREQ58). Manager-only.
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)_ (☐ pending: the command's
+name). Not built. The Manager's tool for
+[enhancing a question before it is presented](../Manager-Agent.md#enhancing-a-question-before-it-is-presented)
+(FM-AREQ57, FM-AREQ58). Manager-only.
 
 ```text
-ah agent secretary bundle <ITEM> --file <BUNDLE>
+ah agent bundle <ITEM> --file <BUNDLE>
 ```
 
 - Attaches the [decision bundle](../Manager-Agent.md#the-decision-bundle) in `<BUNDLE>`
   (JSON) to the inbox item, replacing an earlier one:
-  `PUT /api/v1/inbox/items/{itemId}/secretary`. Its `verdict` sets the item's
-  Secretary state: `ready` forwards the item to the operator, `refine` keeps it
+  `PUT /api/v1/inbox/items/{itemId}/enhancement`. Its `verdict` sets the item's
+  enhancement state: `ready` lets the Manager present the item, `refine` keeps it
   `refining`.
 - With `refine`, the command also posts the bundle's `requests` as one comment on the
   item's feedback request
   ([Agent-Feedback.md → Comments and in-place revisions](../Agent-Feedback.md#comments-and-in-place-revisions)),
-  which the server records with author `secretary`. An item without a feedback request
+  which the server records with author `manager`. An item without a feedback request
   it can revise (a held question) refuses `refine` with exit 2.
 - A bundle with a field the bundle does not have (an answer or a recommendation) is
   refused with exit 2 before anything is sent.

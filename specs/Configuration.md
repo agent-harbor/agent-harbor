@@ -2584,27 +2584,26 @@ the operator asked for the hide delay and the summary knob and accepted
 
 ☐ Proposed: the answering timeline adds three keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline).
-The Secretary's keys are _approved 2026-12-17 by ZK (manager ask and the Secretary)_:
-the default is the standard Manager, which performs the Secretary's duties, and a
-Secretary alone is a non-default choice; the hold; and the soft `situation` limit
-of 1200. ☐ Pending: the shape and name of `secretary-only`, and the name, scope and
-environment variable of `situation-limit`:
+The two keys below the timeline's are _approved 2026-12-17 by ZK (manager ask and the
+Secretary)_ in behaviour: the urgency-scaled hold, and the soft `situation` limit of
+1200, which is an ordinary workspace configuration value
+(_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). ☐ Pending: the name of
+`notification-hold`.
 
 ```toml
 [manager]
 auto-draft = ["all"]               # categories a manager drafts answers for (engine-derived default)
 time-to-prepare-draft = "1m"       # when the draft is prepared, from the item entering the inbox
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
-secretary-only = ["none"]          # categories that get the Secretary alone, never drafted or answered (Manager-Agent.md § The Secretary)
-secretary-hold = "15m"             # the notification hold at normal priority under any mandate; other levels scale from it (Manager-Agent.md § The Secretary)
+notification-hold = "15m"          # how long the notification waits while the Manager prepares what it presents, at normal priority; other levels scale from it
 situation-limit = 1200             # soft limit on a decision bundle's situation, in characters: longer is accepted with a warning
 ```
 
-`situation-limit` is `host` scope
-([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)): it is read by the server
-that stores the bundle (the hub, for a hub's Manager), not carried per task. Env
-`AH_MANAGER_SITUATION_LIMIT` (the server's own environment); a positive integer;
-any other value is logged and the default applies, as for the other `host` keys.
+`situation-limit` is resolved through the standard workspace configuration layers
+(system, user, repo, repo-user) of the Manager's own workspace (each Manager serves one), with
+its default applied after the layers merge; it has no CLI flag or environment variable
+and is not carried per task. A value that is not a positive integer is an error naming
+its layer ([Manager-Agent.md → The decision bundle](Manager-Agent.md#the-decision-bundle)).
 
 ### `[voice.desktop]` Section: the Manager's name
 

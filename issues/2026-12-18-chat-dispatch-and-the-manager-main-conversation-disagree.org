@@ -1,0 +1,48 @@
+#+TITLE: Chat dispatch and the Manager's main conversation disagree on where a chat message goes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor specs @ origin/agents
+  :area: specs/External-Conversation-Routing.md; specs/Manager-Agent.md
+  :END:
+
+* Observed
+
+  The two specs route an inbound message on a chat-network binding
+  differently:
+  - =specs/Manager-Agent.md= § Manager Conversations (approved 2026-12-11)
+    says an external channel binding that names no conversation delivers to
+    the Manager's main conversation, and a thread-style network's thread is
+    a conversation of its own. So such a message is a conversation turn, and
+    the turn router (§ The turn router) decides which session serves it.
+  - =specs/External-Conversation-Routing.md= § dispatch (=ConversationTaskHandler=,
+    =conversation_dispatches=) makes every routed chat message an ordinary
+    task created through admission, whose reply is its sessions' agent text.
+    No conversation turn is made, and the turn router is not called.
+
+  =specs/Manager-Agent.md= § The turn router lists its callers as the REST
+  turn route, the ACP facade and the TUI. The chat dispatcher is not among
+  them.
+
+* Expected
+
+  One routing architecture for messages to the Manager (the operator,
+  2026-12-18: "We need a DRY and internally consistent routing
+  architecture"). Each entry point (the WebUI, the TUI, the ACP facade, a
+  chat or mail binding, a voice app, =ah manager ask=) resolves its sender
+  and calls the same conversation routes and the same turn router. A chat
+  message addressed to the Manager is then a turn of the bound conversation,
+  as =specs/Manager-Agent.md= says. =specs/External-Conversation-Routing.md=
+  keeps task dispatch only for bindings whose channel names an agent or an
+  execution profile to run rather than the Manager, and says so.
+
+* Notes
+
+  Found while making =ah manager ask= (FM28 of
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=) one
+  more entry point into that routing. =ah manager ask= already uses the
+  conversation routes and the turn router, so it does not depend on this
+  fix. Which of the two specs changes needs the operator: the chat dispatch
+  rules were written for agents that are not the Manager.
