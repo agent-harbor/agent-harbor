@@ -8,6 +8,11 @@
 //! `finished`, and the branch its VM pushed landed through `ah cloud land`'s
 //! lander (`ah_cli::cloud::land::land`).
 //!
+//! `antigravity_launch_status_land_through_the_cli` drives the same steps
+//! through the binary's session commands (`ah cloud --service antigravity
+//! launch|status|land`, `crates/ah-cli/src/cloud/antigravity.rs`), which
+//! answered `unsupported` (exit 18) until they were routed to the service.
+//!
 //! # Mocks
 //!
 //! By default agy is the mock of `crates/ah-cloud-sessions/tests/support`
@@ -104,6 +109,8 @@ fn ah(log: &mut TestLog, world: &World, ws: &Path, args: &[&str]) -> Run {
         .env("AH_ANTIGRAVITY_AGY", world::mock_agy())
         .env("AH_ANTIGRAVITY_GIT_BASE", world.git_base())
         .env("AGY_MOCK_STATE", world.mock_state_path())
+        .env_remove("AH_INSTANCE_NAME")
+        .stdin(std::process::Stdio::null())
         .reliable_output()
         .expect("run ah");
     let run = Run {
@@ -390,4 +397,207 @@ async fn live_canary() {
     let report = land(&request, &mut Steps::default()).await.unwrap();
     log.line(format!("{report:#?}"));
     assert_eq!(report.status, LandStatus::Landed, "{report:#?}");
+}
+
+/// `ah cloud --service antigravity <args…> --json`, parsed.
+fn agy_cli(log: &mut TestLog, world: &World, ws: &Path, args: &[&str]) -> (i32, Value) {
+    let mut full = vec!["--json", "cloud", "--service", "antigravity"];
+    full.extend_from_slice(args);
+    let run = ah(log, world, ws, &full);
+    let value = serde_json::from_str(run.stdout.trim())
+        .unwrap_or_else(|e| panic!("ah {full:?} printed no JSON ({e}): {:?}", run.stdout));
+    (run.status, value)
+}
+
+/// The tip of `branch` in the bare remote `slug`.
+fn remote_tip(world: &World, slug: &str, branch: &str) -> String {
+    let out = Command::new("git")
+        .args(["rev-parse", &format!("refs/heads/{branch}")])
+        .current_dir(world.root().join("remotes").join(format!("{slug}.git")))
+        .reliable_output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn antigravity_launch_status_land_through_the_cli() {
+    let mut log = TestLog::new("cli");
+    let world = World::new();
+    let text = declaration("canary", &[CANARY], "repro hooks ensure --vcs");
+    let ws = workspace(&world, &text);
+    let (status, applied) = agy_cli(&mut log, &world, &ws, &["env", "apply", "reprobuild"]);
+    assert_eq!(status, 0, "{applied}");
+
+    // Launch in the applied environment's remote project.
+    let (status, launched) = agy_cli(
+        &mut log,
+        &world,
+        &ws,
+        &[
+            "launch",
+            "--account",
+            "default",
+            "--environment",
+            "reprobuild",
+            "--repo",
+            CANARY,
+            "--prompt",
+            "Make the canary's README say hello.",
+            "--batch",
+            "batch-cli",
+            "--task-key",
+            "cli-readme",
+        ],
+    );
+    assert_eq!(status, 0, "launch: {launched}");
+    assert_eq!(launched["service"], "antigravity", "{launched}");
+    assert_eq!(launched["project"], "canary", "{launched}");
+    assert_eq!(
+        launched["branch"], "ah/antigravity/cli-readme",
+        "{launched}"
+    );
+    let id = launched["session_id"].as_str().unwrap().to_owned();
+    assert!(!id.is_empty(), "{launched}");
+    let conversations = &world.mock_state()["conversations"];
+    assert!(
+        conversations.get(&id).is_some(),
+        "the mock agy started conversation {id}: {conversations}"
+    );
+
+    // Landing a running conversation is refused and pushes nothing.
+    let url = format!("{}{CANARY}.git", world.git_base());
+    let checkout = world.root().join("checkout");
+    git(
+        world.root(),
+        &["clone", "-q", &url, checkout.to_str().unwrap()],
+    );
+    let checkout = checkout.to_str().unwrap().to_owned();
+    let before = remote_tip(&world, CANARY, "agents");
+    let (status, refused) = agy_cli(
+        &mut log,
+        &world,
+        &ws,
+        &["land", &id, "--checkout", &checkout, "--to", "agents"],
+    );
+    assert_eq!(status, 10, "{refused}");
+    assert_eq!(refused["refusal"], "session_not_stopped", "{refused}");
+    assert_eq!(remote_tip(&world, CANARY, "agents"), before);
+
+    // Follow with `status` until finished.
+    let mut states = Vec::new();
+    for _ in 0..6 {
+        let (status, read) = agy_cli(&mut log, &world, &ws, &["status", &id]);
+        assert_eq!(status, 0, "status: {read}");
+        assert_eq!(read["service"], "antigravity", "{read}");
+        let state = read["state"].as_str().unwrap().to_owned();
+        states.push(state.clone());
+        if state == "finished" {
+            assert_eq!(read["branch"], "ah/antigravity/cli-readme", "{read}");
+            break;
+        }
+    }
+    assert_eq!(
+        states.last().map(String::as_str),
+        Some("finished"),
+        "{states:?}"
+    );
+
+    // The registry holds it under antigravity.
+    let (status, listed) = agy_cli(&mut log, &world, &ws, &["list", "--registry"]);
+    assert_eq!(status, 0, "{listed}");
+    let record = listed["records"]
+        .as_array()
+        .and_then(|r| r.iter().find(|r| r["session_id"] == id.as_str()))
+        .unwrap_or_else(|| panic!("the conversation is in the registry: {listed}"));
+    assert_eq!(record["service"], "antigravity", "{record}");
+    assert_eq!(record["state"], "finished", "{record}");
+    assert_eq!(record["batch_id"], "batch-cli", "{record}");
+    assert_eq!(record["task_key"], "cli-readme", "{record}");
+
+    // Land the pushed branch on `agents` through the shared lander.
+    let (status, landed) = agy_cli(
+        &mut log,
+        &world,
+        &ws,
+        &["land", &id, "--checkout", &checkout, "--to", "agents"],
+    );
+    assert_eq!(status, 0, "land: {landed}");
+    assert_eq!(landed["status"], "landed", "{landed}");
+    assert_ne!(remote_tip(&world, CANARY, "agents"), before);
+    let landed_dir = world.root().join("landed");
+    git(
+        world.root(),
+        &[
+            "clone",
+            "-q",
+            "-b",
+            "agents",
+            &url,
+            landed_dir.to_str().unwrap(),
+        ],
+    );
+    let task_file = std::fs::read_to_string(landed_dir.join("ANTIGRAVITY_TASK.md")).unwrap();
+    assert!(
+        task_file.contains(&format!("conversation: {id}")),
+        "{task_file}"
+    );
+}
+
+#[test]
+fn antigravity_cli_refuses_what_it_has_no_route_for() {
+    let mut log = TestLog::new("cli-refusals");
+    let world = World::new();
+    let ws = workspace(&world, &declaration("canary", &[CANARY], "true"));
+    let launch = |environment: Option<&str>| {
+        let mut args = vec![
+            "launch",
+            "--account",
+            "default",
+            "--repo",
+            CANARY,
+            "--prompt",
+            "p",
+            "--batch",
+            "b",
+            "--task-key",
+            "k",
+        ];
+        if let Some(env) = environment {
+            args.extend(["--environment", env]);
+        }
+        args.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    fn refs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+
+    // No environment, and an environment never applied: nothing reaches agy.
+    let args = launch(None);
+    let (status, answer) = agy_cli(&mut log, &world, &ws, &refs(&args));
+    assert_eq!(answer["error"]["code"], "usage", "{answer}");
+    assert_eq!(status, 2, "{answer}");
+    let args = launch(Some("reprobuild"));
+    let (status, answer) = agy_cli(&mut log, &world, &ws, &refs(&args));
+    assert_ne!(status, 0, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_applied", "{answer}");
+    assert!(
+        world.events("conversation").is_empty(),
+        "no agy conversation started"
+    );
+    assert!(world.mock_state()["conversations"].as_object().unwrap().is_empty());
+
+    // The commands without an Antigravity route are refused, naming the ones that run.
+    for command in [&["log", "c1"][..], &["send", "c1", "hi"], &["watch"]] {
+        let (status, answer) = agy_cli(&mut log, &world, &ws, command);
+        assert_eq!(status, 18, "{command:?}: {answer}");
+        assert_eq!(answer["error"]["code"], "unsupported", "{answer}");
+        assert!(
+            answer["error"]["message"].as_str().unwrap().contains("no Antigravity route"),
+            "{answer}"
+        );
+    }
+    // A conversation id that is not one plain word is refused before agy runs.
+    let (status, answer) = agy_cli(&mut log, &world, &ws, &["status", "not/an-id"]);
+    assert_eq!(status, 2, "{answer}");
+    assert_eq!(answer["error"]["code"], "invalid_session_id", "{answer}");
 }

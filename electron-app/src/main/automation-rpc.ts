@@ -4,7 +4,7 @@
  *
  * JSON-RPC 2.0 server for Electron automation mode.
  *
- * This module implements an RPC server that allows external processes (like cloud-worker)
+ * This module implements an RPC server that allows external processes (such as `ah browser`)
  * to control the Electron app for browser automation sessions. Communication is done over
  * stdio using newline-delimited JSON (NDJSON).
  *
@@ -280,14 +280,7 @@ export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 // ============================================================================
 
 /** Supported cloud provider identifiers. */
-export type ProviderType =
-  | 'chatgpt'
-  | 'claude'
-  | 'gemini'
-  | 'grok'
-  | 'copilot'
-  | 'cursor'
-  | 'jules';
+export type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor';
 
 /** Provider URL mappings. */
 export const PROVIDER_URLS: Record<ProviderType, string> = {
@@ -297,7 +290,6 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
   grok: 'https://x.com/i/grok',
   copilot: 'https://copilot.microsoft.com',
   cursor: 'https://cursor.com',
-  jules: 'https://jules.ai',
 };
 
 /**

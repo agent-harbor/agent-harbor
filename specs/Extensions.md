@@ -2238,6 +2238,7 @@ ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
 - [2026-09-25-Extensions.milestones.org](../milestones/2026-09-25-Extensions.milestones.org) — the implementation plan (EX0–EX17; the EX10–EX17 corrective series renders this unified model).
 - [Extensions-Marketplace-WebUI.md](Extensions-Marketplace-WebUI.md) — the definitive WebUI Marketplace surface spec (screens, endpoints, schema-driven forms, and the OSS/commercial gating boundary).
 - [Plugin-Framework.md](Plugin-Framework.md) — the UI plugins folded into `[[ui_plugins]]`; its per-`(org, plugin)` enablement is replaced by the `extensions.<name>.enabled` keys here.
+- [Design-System/UI-Kit.md](Design-System/UI-Kit.md) — ☐ planned, approved 2026-12-17: the Extension Page Kit an Extension's web and TUI pages are built with, so they follow every Agent Harbor theme.
 - [Credentials-Management.md](Credentials-Management.md), [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md) — the vault this reuses.
 - [Configuration.md](Configuration.md) — the layered config engine, the `extensions` fragment, universal pins, and the file-reference schemes this rides.
 - [Configuration-System-Reform.milestones.org](../milestones/Configuration-System-Reform.milestones.org) — the general mechanism (CFG1 layer model + pins, CFG3 `config_fragments`, CFG7 file references) Extensions enablement/options depend on.

@@ -247,6 +247,21 @@ impl AgentConfigSessionGuard {
     }
 }
 
+/// What [`apply_to_launch`] leaves the launch: the guard of the delivered
+/// files, and what the proxy the agent's traffic passes is to deliver.
+#[derive(Default)]
+pub struct AppliedAgentConfig {
+    /// The delivered files, removed when the session ends; `None` when
+    /// nothing was written.
+    pub guard: Option<AgentConfigSessionGuard>,
+    /// The report keys of the values for which the proxy turns Antigravity
+    /// CLI's `enable-customization-kind-rule` on
+    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Antigravity
+    /// CLI's experiment flag"); empty: no edit. The launch hands them to the
+    /// capture wrapper as its `ProxyDeliverySpec`.
+    pub experiment_flag: Vec<String>,
+}
+
 /// Write the report where the session's records live:
 /// `<recordings root>/<session id>/agent-config-report.json`.
 fn record_report(report: &LaunchReport, session_id: Option<&str>) {
@@ -348,11 +363,12 @@ pub struct LaunchFacts<'a> {
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
 /// with an undeliverable required item, deliver, and add rule 1's arguments,
-/// variables and default model to `config`. Returns the guard that tears delivery down when the session ends.
+/// variables and default model to `config`. Returns the guard that tears
+/// delivery down when the session ends, and what the proxy is to deliver.
 pub async fn apply_to_launch(
     facts: LaunchFacts<'_>,
     config: &mut AgentLaunchConfig,
-) -> anyhow::Result<Option<AgentConfigSessionGuard>> {
+) -> anyhow::Result<AppliedAgentConfig> {
     // Rule 2 writes only into a home Agent Harbor manages: `--home-isolation
     // isolated` AND a launch home that is not the caller's own (the adapters'
     // own test, `AgentLaunchConfig::uses_isolated_home`).
@@ -436,7 +452,7 @@ pub async fn apply_to_launch(
         );
     }
     if report.is_empty() {
-        return Ok(None);
+        return Ok(AppliedAgentConfig::default());
     }
     if facts.show {
         // `--show-agent-config` is the operator asking for the report on the
@@ -453,8 +469,17 @@ pub async fn apply_to_launch(
     if let Some(error) = required_failure(&report) {
         return Err(error);
     }
+    // The proxy's part: a remote executor's agent passes no local proxy.
+    let experiment_flag = if facts.remote {
+        Vec::new()
+    } else {
+        plan.delivery.experiment_flag.clone()
+    };
     if facts.remote || !plan.delivery.affects_launch() {
-        return Ok(None);
+        return Ok(AppliedAgentConfig {
+            guard: None,
+            experiment_flag,
+        });
     }
     let delivered = plan.deliver().context("delivering agent-config to the agent")?;
     config.agent_config_args.extend(plan.launch_args().iter().cloned());
@@ -476,7 +501,10 @@ pub async fn apply_to_launch(
     // the session guard of a registration in a shared managed home is one
     // of the variables above.
     config.agent_config_hooks = plan.delivery.launch_hooks.clone();
-    Ok(Some(AgentConfigSessionGuard { delivered }))
+    Ok(AppliedAgentConfig {
+        guard: Some(AgentConfigSessionGuard { delivered }),
+        experiment_flag,
+    })
 }
 
 /// A command named by the launch prompt of a headless launch whose one turn
@@ -641,11 +669,11 @@ impl start::AgentStartArgs {
         if !has_pieces && !has_section && self.is_remote_executor_launch() {
             return Ok(None);
         }
-        // Whether a proxy relays the agent's model traffic, as the launch
-        // decides it for the proxy's own work: the `agents-md` chain takes
-        // its last resort without one (Proxy-Delivery.md § Where proxy
-        // delivery ranks).
-        let proxy_in_path = self.launch_is_proxied(agent_software);
+        // Whether a proxy that can carry the proxy delivery relays the
+        // agent's model traffic, as the launch decides it for the proxy's own
+        // work: the `agents-md` chain takes its last resort without one
+        // (Proxy-Delivery.md § Where proxy delivery ranks).
+        let proxy_in_path = self.agent_config_proxy_in_path(agent_software);
         // A ZCode probe may open its GUI; its facet does not depend on the
         // version. The version the launch already probed (its notification
         // hook, its monitor bootstrap) is reused; one probed here is kept for
@@ -667,7 +695,7 @@ impl start::AgentStartArgs {
             let _ = self.agent_config_probed_version.set(probed.clone());
             probed
         };
-        apply_to_launch(
+        let applied = apply_to_launch(
             LaunchFacts {
                 target: TargetAgent::new(agent_software, version),
                 managed_home: self.home_isolation.enabled(),
@@ -692,7 +720,13 @@ impl start::AgentStartArgs {
             },
             config,
         )
-        .await
+        .await?;
+        // Handed to the capture wrapper with the launch's
+        // `ProxyDeliverySpec` (Proxy-Delivery.md § Start and lifecycle).
+        if !applied.experiment_flag.is_empty() {
+            let _ = self.agent_config_experiment_flag.set(applied.experiment_flag);
+        }
+        Ok(applied.guard)
     }
 }
 

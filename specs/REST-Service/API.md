@@ -4821,6 +4821,67 @@ That failed in two ways. Its outcome was `accepted: false` with
   the reason. It is never `delivery_uncertain`, which is kept for outcomes
   that really are unknown.
 
+#### Append a Notification to a Session's Channel
+
+- `POST /api/v1/sessions/{id}/notifications`
+
+The operator's own tools use this route to put one line on a session's
+notification channel ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)
+ANC-AREQ8). It never opens a turn. `ah session notify` sends it.
+
+Request:
+
+```json
+{
+  "kind": "fleet_ask.answered",
+  "summary": "The operator answered q-20261217-01",
+  "follow_up": "fleet-ask show q-20261217-01",
+  "payload": { "question": "q-20261217-01" },
+  "source": "fleet-ask",
+  "idempotency_key": "q-20261217-01:answer:1"
+}
+```
+
+`kind` and `summary` are required. `follow_up`, `payload`, `source` and
+`idempotency_key` are optional.
+
+Behavior:
+
+- Takes the operator credential the prompt route takes. An agent's
+  credential (`AhSessionToken`, an SDK token) is refused with 403.
+- Appends one event to the session's queue and does nothing else: it does
+  not commit to the delivery inbox, does not fork, does not snapshot, and
+  does not wait on the session's delivery lock. A session whose delivery is
+  `delivery_uncertain` still receives the event.
+- `kind` must be one of `fleet_ask.answered`, `fleet_ask.commented` or
+  `fleet_ask.triage`. A valid kind outside that list is 422 `not_admitted`, and
+  a malformed or empty kind is 400.
+- `summary` and `follow_up` are stored as one line of at most 500 characters.
+  An empty `summary` is 400. The event is `trust: external`, with
+  `source: operator_tool:<source>`.
+- `payload` (at most 4096 bytes serialized) is checked and echoed, but it is
+  neither stored nor streamed.
+- `idempotency_key` becomes the event's `correlation_id` (`notify:<key>`). A
+  repeat of a key whose event is still live answers `200` with that event and
+  appends nothing.
+- A session this server does not hold is 404. A fleet session is not relayed.
+
+Response `201 Created` (`200 OK` on a replay):
+
+```json
+{
+  "event_id": 7,
+  "session_id": "01JF…",
+  "kind": "fleet_ask.answered",
+  "reader_present": true,
+  "replayed": false,
+  "payload": { "question": "q-20261217-01" }
+}
+```
+
+`reader_present` reports whether the session's own `ah agent notifications`
+holds a fresh presence heartbeat (`session_has_active_channel`).
+
 #### Read One Delivery
 
 - `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}[?retrievedBy=<session id>]`
@@ -10459,6 +10520,15 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   { "options": { "project": "storefront", "window": "90d" } }
   ```
 
+  ☐ For a plugin's declared options (2026-12-17, PMON-M8;
+  [Plugin-Framework § Publishing options to a server](../Plugin-Framework.md#publishing-options-to-a-server)),
+  `scope=tenant` only (another scope: `400 scope-unsupported`). Organization
+  owner or operator only (`403` otherwise), with a user login. Each value is validated against the
+  manifest (its type, and a `json` option's `schema`). A failing value is
+  refused `400` with `{ "key", "error" }`, and nothing is written. On success
+  the running plugin host gets `plugin/options` at once. Response:
+  `200 { "options": { … the tenant's stored values … } }`.
+
 - `GET /api/v1/extensions/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   and `PUT /api/v1/extensions/defaults` → read and edit the per-scope enabled set. A
   `PUT` sets or clears the `extensions.{name}.enabled` keys in the scope's `extensions`
@@ -10524,6 +10594,13 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   `outcome: "pending"` with the `detail` naming what blocks it, until an
   install of it with approvals approves it. `outcome: "current"` when it is
   installed already.
+
+  ☐ On a server whose plugins directory is read-only, or that runs its plugin
+  host as a separate service (socket mode; the fleet hub), an install or an
+  update that would stage or replace a `[[ui_plugins]]` part is refused `409`
+  with `code: "plugins-dir-read-only"` and the directory, and nothing is
+  written. Such a server's automatic update pass skips such an Extension
+  ([Plugin-Framework § The packaged plugin host](../Plugin-Framework.md#the-packaged-plugin-host)).
 
 - `GET /api/v1/extensions/{name}/grants` → the installed Extension's parts in
   the caller's organization: for each, `partType`, `partId`, `pluginId`,

@@ -950,10 +950,11 @@ The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 
 ### Parent → iframe messages
 
-| `type`             | Payload                                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light", themeId?, tokens?, font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `theme` is the WebUI theme's base, dark or light, as before. `themeId` (optional) is the theme's id (`dark`, `light`, `fjord`, `daylight`, …; [Themes.md](Design-System/Themes.md)). `tokens` (optional) maps the kit's `--ah-*` tokens to their values resolved in that theme (CSS colours, e.g. `{ "--ah-page": "#353c4a", "--ah-brand": "#88c0d0" }`); the kit sets them on its root, so the page matches every theme, not only the two bases. A page or kit that ignores `themeId` and `tokens` keeps working from `theme`. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it (nor `themeId` or `tokens`); the kit then keeps its fallback sans and its own dark/light tokens. |
-| `ah.feedback.echo` | `{ message: string }`                                                                | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `type`              | Payload                                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.init`  | `{ taskId, feedbackId, locale, theme: "dark" \| "light", themeId?, tokens?, font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `theme` is the WebUI theme's base, dark or light, as before. `themeId` (optional) is the theme's id (`dark`, `light`, `fjord`, `daylight`, …; [Themes.md](Design-System/Themes.md)). `tokens` (optional) maps the kit's `--ah-*` tokens to their values resolved in that theme (CSS colours, e.g. `{ "--ah-page": "#353c4a", "--ah-brand": "#88c0d0" }`); the kit sets them on its root, so the page matches every theme, not only the two bases. A page or kit that ignores `themeId` and `tokens` keeps working from `theme`. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it (nor `themeId` or `tokens`); the kit then keeps its fallback sans and its own dark/light tokens. |
+| `ah.feedback.theme` | `{ theme, themeId?, tokens? }`                                                       | ✓ Implemented (UIK-M2, [Design-System/UI-Kit.md](Design-System/UI-Kit.md#how-the-tokens-arrive)): the theme part of `init`, sent again whenever the WebUI's theme changes while the form is open. The kit applies it as it applies `init`'s, replacing the previous theme's tokens, and then runs the page's `AhFeedback.onTheme` handlers; a page that ignores it keeps the theme it opened with.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `ah.feedback.echo`  | `{ message: string }`                                                                | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Helper library
 
@@ -1001,16 +1002,29 @@ form creating agent must learn how to use our tooling.").
 Next to the helper, the server serves a **kit** that makes a well-designed
 form the short path, without hiding plain HTML:
 
+✓ Implemented (UIK-M2, 2026-12-17): the kit is the Question Kit layer of the shared UI kit,
+[Design-System/UI-Kit.md](Design-System/UI-Kit.md), which defines its tokens,
+controls and classes once for question forms and extension pages; this
+section keeps what is particular to a form. `feedback-kit.css` is the
+foundation's document build followed by the question layer
+(`assets/feedback-kit/question-layer.css`), and `feedback-client.js` draws
+with the foundation's chart module.
+
 - **`GET /api/v1/feedback-kit.css`** carries:
-  - the WebUI's design tokens for both base themes, switched by the `theme`
-    the parent sends in `ah.feedback.init`, and overridden by the theme's
-    resolved `tokens` when the parent sends them (every WebUI theme);
+  - the WebUI's design tokens for both base themes, generated from the
+    themes, switched by the `theme` the parent sends in `ah.feedback.init`
+    (and `ah.feedback.theme`), and overridden by the theme's resolved
+    `tokens` when the parent sends them (every WebUI theme);
   - classless defaults for the native elements: text, headings, tables,
     inputs, selects, radios, checkboxes, sliders and buttons, looking like
     the WebUI's own controls;
-  - a few layout classes: `ah-stack`, `ah-row`, `ah-grid` (an auto-fit card
-    grid), `ah-card`, `ah-compare` (two or three candidates side by side at
-    equal scale), `ah-callout`, `ah-actions` (the submit row).
+  - the foundation's classes ([UI-Kit.md § Classes](Design-System/UI-Kit.md#classes)):
+    layout (`ah-stack`, `ah-row`, `ah-grid`, `ah-split`, `ah-card`,
+    `ah-compare`, `ah-callout`), tones (`ah-tone-<state>`), badges, tables,
+    headline figures and button variants;
+  - the question layer: the submit row (`ah-actions`), `[data-ah-title]`
+    hiding when hosted, the diff block (`ah-diff`), the annotation
+    affordances, and `ah-file-ref` with the referenced-files sidebar.
 
   An agent that writes plain semantic HTML and links the stylesheet gets a
   form that matches the WebUI.
@@ -1021,11 +1035,18 @@ form the short path, without hiding plain HTML:
     values, typed by the control: numbers for `type=number|range`, booleans
     for checkboxes, arrays for multi-selects and repeated names.
   - `data-ah-required` blocks submit until the field is filled.
+  - `data-ah-choice`, on the controls that make up the answer's choice or on
+    an element containing them, marks the choice. A client that refuses an
+    empty answer reads it: when every marked control is empty and the comment
+    is empty, the answer says nothing and is refused (the fleet's questions
+    app, isonim-pm `spec/FastHTML-Ask.md` § 4.4). Agent Harbor's
+    clients accept the attribute and do not act on it yet.
   - Script is needed only for behaviour beyond that, such as a chart that
     redraws on a slider.
   - `AhFeedback.resize()` is automatic: the helper observes the body's size.
-- **A tiny chart helper**, `AhFeedback.chart(el, spec)`. It draws line, bar
-  and scatter charts as inline SVG in the kit's palette, both themes, from
+- **A tiny chart helper**, `AhFeedback.chart(el, spec)`, and its declarative
+  form `<figure data-ah-chart='…'>`, which needs no script. It draws line, bar
+  and scatter charts as inline SVG in the kit's palette, every theme, from
   `{type, x, series:[{name, values}], xLabel, yLabel}`. Plotting data, the
   most common custom content, then needs no library. Any other library must
   be inside the content directory, because the CSP forbids CDNs
@@ -1036,9 +1057,13 @@ form the short path, without hiding plain HTML:
   - a chart with a control;
   - three designs to compare;
   - a confirmation with a diff and a diagram;
-  - a notice with a video.
+  - a notice with a video;
+  - a portable decision: numbers, a declarative chart, a table and a choice,
+    written with the kit's classes only.
 
-  An agent starts from the nearest template.
+  An agent starts from the nearest template. Only the portable decision is
+  inside the portable subset; the others need a script, nested pages or a
+  video, which the WebUI renders and a native client cannot.
 
 - **Learning cost.** The kit is optional, and plain HTML with hand-written
   `postMessage` keeps working. Its whole reference is one short page,
@@ -1080,7 +1105,7 @@ form's own:
     `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
 - **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
   `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
-  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
+  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
   `rowspan`, `open`, `style`.
 - **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
   Author CSS, in a `<style>` element or a `style` attribute, is limited to:
@@ -1101,10 +1126,16 @@ form's own:
   with the spec of `AhFeedback.chart`, so a portable form needs no script to
   plot data.
 
-**The definition lives here, and a validator applies it.** The server serves
-the subset as a machine-readable allowlist (`GET
-/api/v1/feedback-portable-subset.json`) and validates a request's content
-directory against it on creation. It records `portable: true`, or `false`
+**The definition lives here, and a validator applies it.** ✓ The allowlist
+and the validator exist (UIK-M2): `assets/feedback-kit/feedback-portable-subset.json`,
+generated from `FEEDBACK_PORTABLE_SUBSET`, and `validatePortableForm`
+(`webui/shared/src/lib/feedback-portable-subset.ts`). The allowlist adds to the
+lists above the UI kit's classes ([Design-System/UI-Kit.md § The portable subset](Design-System/UI-Kit.md#the-portable-subset)),
+the ARIA states the kit styles and `role`, and the page skeleton (the kit's
+stylesheet and helper); an `ah-` class the kit does not define is a violation.
+☐ Proposed, not built: the server serves the subset as a machine-readable
+allowlist (`GET /api/v1/feedback-portable-subset.json`) and validates a
+request's content directory against it on creation. It records `portable: true`, or `false`
 with the first violations (element, attribute, property or selector, with
 the file and line). The fork that authors a form targets the subset by
 default and runs the validator before creating the request
@@ -1120,7 +1151,8 @@ violations, so an author who meant to stay portable sees why it did not.
 The WebUI keeps rendering every form in its sandboxed iframe, portable or
 not; nothing in this subsection changes how the WebUI renders a form.
 
-_Observed by:_ every kit template validates as portable; a test form using
+_Observed by:_ every kit template validates with its declared verdict (the
+portable decision portable; the others not, with their violations); a test form using
 each element, attribute and CSS property of the allowlist validates as
 portable, and adding a script element, a disallowed property or a disallowed
 selector makes it non-portable, with that violation reported.

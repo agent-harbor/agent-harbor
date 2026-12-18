@@ -133,9 +133,11 @@ pub struct LaunchArgs {
     /// Refuse instead of waiting for a launch slot or the spacing
     #[arg(long)]
     pub no_wait: bool,
-    /// `--service cursor`: the declared environment whose binding (written by
-    /// `ah cloud env apply`) the agent runs in; without it, Cursor picks the
-    /// repository's saved environment, else its `.cursor/environment.json`
+    /// `--service cursor|antigravity`: the declared environment whose
+    /// binding (written by `ah cloud env apply`) the agent runs in. Without
+    /// it, Cursor picks the repository's saved environment, else its
+    /// `.cursor/environment.json`; Antigravity requires it (the binding names
+    /// the remote project)
     #[arg(long, value_name = "ENV")]
     pub environment: Option<String>,
     /// The cloud work queued, this launch included (default 1): the queue

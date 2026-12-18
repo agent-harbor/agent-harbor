@@ -601,7 +601,7 @@ impl Agy {
     /// Whether `branch` exists in `repo` (`owner/name`), read with
     /// `git ls-remote` from [`AgyConfig::git_base`].
     pub fn branch_pushed(&self, repo: &str, branch: &str) -> Result<Option<String>, AgyError> {
-        let url = format!("{}{repo}.git", self.config.git_base);
+        let url = repo_url(&self.config.git_base, repo);
         let out = Command::new("git")
             .args(["ls-remote", "--exit-code", "--heads", "--", &url])
             .arg(format!("refs/heads/{branch}"))
@@ -623,6 +623,11 @@ impl Agy {
             )),
         }
     }
+}
+
+/// The clone URL of `repo` (`owner/name`) under `git_base`.
+pub fn repo_url(git_base: &str, repo: &str) -> String {
+    format!("{git_base}{repo}.git")
 }
 
 /// Escape, then a pause: a key typed right after it would be read as an

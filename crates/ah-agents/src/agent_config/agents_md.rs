@@ -40,6 +40,11 @@
 //!   goes on to the next step.
 //! - **Proxy** (step 4, [`proxy_step`]): the hook point the LLM API proxy's
 //!   response edits fill (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`).
+//!   Antigravity CLI's is the proxy turning its `enable-customization-kind-rule`
+//!   flag on in the `listExperiments` answer it relays: the plan asks for it
+//!   ([`DeliveryPlanner::request_experiment_flag`]), for `agents-md` here and
+//!   for agy's rules and instructions in [`name_experiment_flag_route`]. The
+//!   read injection for the other agents is not implemented.
 //! - **Last resort** (steps 5 and 6), only where no proxy step is available:
 //!   the text of the files the agent does not read, through Agent Harbor's
 //!   system-prompt delivery, else in front of the first user turn, each
@@ -261,14 +266,31 @@ fn basis_text(facet: &ConfigFacet) -> String {
 // The proxy step: the hook point the proxy delivery fills
 // ---------------------------------------------------------------------------
 
+/// Antigravity CLI's route through the proxy: the planned route its
+/// `agents-md`, rules and instructions lines name
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Antigravity
+/// CLI's experiment flag", Report).
+pub const EXPERIMENT_FLAG_ROUTE: &str = "the proxy turns enable-customization-kind-rule on \
+                                         in listExperiments when Google's answer does not";
+
+/// What Antigravity CLI's rules and instructions lines say without a proxy
+/// in the path: whether they load is Google's answer's to decide.
+pub const EXPERIMENT_FLAG_LOSS: &str = "loaded only if Google's listExperiments answer turns \
+                                        enable-customization-kind-rule on";
+
 /// What the proxy step (4) offers this launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyStep {
+    /// Antigravity CLI: the proxy turns `enable-customization-kind-rule` on in
+    /// the `listExperiments` answer it relays, so agy loads the files itself.
+    /// The line is `delivered` with this route, and the plan asks the proxy
+    /// for the edit ([`DeliveryPlanner::request_experiment_flag`]).
+    ExperimentFlag(String),
     /// The chain stops at the proxy step: the value is the proxy's to deliver
     /// once its response edit runs. The line is `partial` with this detail
-    /// (what the agent gets in the meantime). The proxy delivery
-    /// (`Proxy-Delivery.md`, SAC-M16) replaces this with the planned route
-    /// it hands the proxy (`ProxyDeliverySpec`).
+    /// (what the agent gets in the meantime). The read injection
+    /// (`Proxy-Delivery.md` § The read injection, SAC-M16) replaces this with
+    /// the planned route it hands the proxy (`ProxyDeliverySpec`).
     Pending(String),
     /// Not available: why. The chain goes on to the last resort.
     Unavailable(String),
@@ -281,9 +303,7 @@ pub enum ProxyStep {
 /// - no proxy in the path (`LaunchFacts::proxy_in_path` `Some(false)`):
 ///   unavailable;
 /// - Antigravity CLI: the proxy turns `enable-customization-kind-rule` on in
-///   the `listExperiments` answer it relays. That edit is not implemented
-///   yet, so the line says what the agent gets meanwhile: its own loading,
-///   only under Google's answer;
+///   the `listExperiments` answer it relays ([`ProxyStep::ExperimentFlag`]);
 /// - any other agent: the read injection, available only where the agent's
 ///   `proxy-read` record is `supported`. No record exists yet, so every agent
 ///   takes the last resort.
@@ -294,12 +314,7 @@ pub fn proxy_step(target: &TargetAgent, launch: &LaunchFacts) -> ProxyStep {
         );
     }
     if target.agent == AgentSoftware::AntiGravity {
-        return ProxyStep::Pending(
-            "loaded only if Google's listExperiments answer turns \
-             enable-customization-kind-rule on: the proxy edit that turns it on \
-             (Proxy-Delivery.md § Antigravity CLI's experiment flag) is not implemented yet"
-                .to_string(),
-        );
+        return ProxyStep::ExperimentFlag(EXPERIMENT_FLAG_ROUTE.to_string());
     }
     match target.facet(PROXY_READ).support {
         ConfigSupport::Supported => ProxyStep::Pending(
@@ -633,6 +648,13 @@ fn beyond_configuring(
     report: &mut LaunchReport,
 ) {
     let why = match proxy_step(target, delivery.launch()) {
+        ProxyStep::ExperimentFlag(route) => {
+            delivery.request_experiment_flag(line.key.clone());
+            line.result = ReportResult::Delivered;
+            line.detail = format!("proxy: {route} ({why})");
+            report.push(line);
+            return;
+        }
         ProxyStep::Pending(detail) => {
             line.result = ReportResult::Partial;
             line.detail = format!("proxy: {detail} ({why})");
@@ -674,6 +696,54 @@ fn beyond_configuring(
         );
     }
     report.push(line);
+}
+
+/// Antigravity CLI loads its rules and instruction files only when its
+/// `listExperiments` answer turns `enable-customization-kind-rule` on
+/// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Antigravity CLI's
+/// experiment flag"). For agy, every rule and instructions line that reached
+/// a file it reads (not the system prompt or the first user turn) names the
+/// route: with a proxy in the path the plan asks it to turn the flag on and
+/// the line keeps its result, naming [`EXPERIMENT_FLAG_ROUTE`]; without one
+/// the line is `partial`, [`EXPERIMENT_FLAG_LOSS`]. Called once the rules
+/// and the instructions are planned; any other agent's lines are left as
+/// they are.
+pub fn name_experiment_flag_route(
+    target: &TargetAgent,
+    delivery: &mut DeliveryPlanner<'_>,
+    report: &mut LaunchReport,
+) {
+    if target.agent != AgentSoftware::AntiGravity {
+        return;
+    }
+    let route = match proxy_step(target, delivery.launch()) {
+        ProxyStep::ExperimentFlag(route) => Some(route),
+        ProxyStep::Pending(_) | ProxyStep::Unavailable(_) => None,
+    };
+    for line in report.lines.iter_mut().filter(|line| {
+        matches!(line.kind.as_str(), "rule" | "instructions")
+            && matches!(line.result, ReportResult::Delivered | ReportResult::Partial)
+            && line
+                .native_name
+                .as_deref()
+                .is_some_and(|name| name != "system prompt" && name != "first user turn")
+    }) {
+        let addition = match &route {
+            Some(route) => {
+                delivery.request_experiment_flag(line.key.clone());
+                format!("proxy: {route}")
+            }
+            None => {
+                line.result = ReportResult::Partial;
+                EXPERIMENT_FLAG_LOSS.to_string()
+            }
+        };
+        line.detail = if line.detail.is_empty() {
+            addition
+        } else {
+            format!("{}; {addition}", line.detail)
+        };
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -856,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn the_proxy_step_is_pending_for_agy_and_unavailable_without_a_proxy_record() {
+    fn the_proxy_step_is_the_flag_edit_for_agy_and_unavailable_without_a_proxy_record() {
         let agy = TargetAgent::new(AgentSoftware::AntiGravity, Some("1.5.18".into()));
         let claude = TargetAgent::new(AgentSoftware::Claude, Some("2.1.322".into()));
         let in_path = LaunchFacts {
@@ -867,12 +937,13 @@ mod tests {
             proxy_in_path: Some(false),
             ..LaunchFacts::default()
         };
-        assert!(
-            matches!(proxy_step(&agy, &in_path), ProxyStep::Pending(detail) if detail.contains("enable-customization-kind-rule"))
+        assert_eq!(
+            proxy_step(&agy, &in_path),
+            ProxyStep::ExperimentFlag(EXPERIMENT_FLAG_ROUTE.to_string())
         );
         assert!(matches!(
             proxy_step(&agy, &LaunchFacts::default()),
-            ProxyStep::Pending(_)
+            ProxyStep::ExperimentFlag(_)
         ));
         assert!(
             matches!(proxy_step(&agy, &no_proxy), ProxyStep::Unavailable(why) if why.contains("no LLM API proxy"))

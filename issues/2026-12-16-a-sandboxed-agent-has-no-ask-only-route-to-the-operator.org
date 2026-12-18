@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: decided (operator, 2026-12-17): deferred; no spec change now
   :recorded: 2026-12-16
   :observed_in: agent-harbor @ f09b086c37
   :area: crates/ah-rest-server/src/data_auth.rs, crates/ah-rest-server/src/sdk_auth.rs, crates/ah-cli/src/agent/start.rs, crates/sandbox-core/src/process/fs_policy.rs
@@ -24,6 +24,28 @@
   hub or daemon route, no network beyond what the sandbox already allows,
   no ssh. =fleet-ask= (dotfiles) then uses this route inside a sandbox;
   main-manager adapts the client once the AH side exists.
+
+* Decision (operator, 2026-12-17)
+
+  The operator does not expect any lane of the local fleet to run in the
+  sandbox yet. The fleet's =ai= launcher (dotfiles =bin/ai=) starts agents
+  and the Manager with =--no-sandbox=. When agents do run in the Agent
+  Harbor sandbox, they will put questions and feedback requests to the
+  Agent Harbor inbox through Agent Harbor's built-in commands. =fleet-ask=
+  is a deliberate old-school workflow, kept to gain experience with asking
+  and answering questions asynchronously; it is not to be extended into
+  the sandbox.
+
+  So nothing is specified or built here now. A spec draft of the route
+  (=AFB-AREQ6=: a daemon ask-only route forwarded to the hub's inbox under
+  a question-only relay credential, with the guards below) went through six
+  review rounds and is parked, not landed. It is a starting point when the
+  built-in inbox commands are designed.
+
+  Open: the report above says the home-pc FRW6 lanes run inside AH
+  sandboxes, which the operator does not expect. How those lanes are
+  launched is being checked with main-manager. If they are sandboxed, that
+  is a separate finding.
 
 * Evidence
 

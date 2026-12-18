@@ -72,6 +72,8 @@ contextBridge.exposeInMainWorld('electron', {
     ipcRenderer.invoke('wizard:reauth-provider', agent, accountName, browserProfile),
   wizardMigrateCookies: (profilePaths: string[]) =>
     ipcRenderer.invoke('wizard:migrate-cookies', profilePaths),
+  wizardSetSessionImport: (sessionImport: { enabled: boolean; agents: string[] }) =>
+    ipcRenderer.invoke('wizard:set-session-import', sessionImport),
   wizardComplete: () => ipcRenderer.invoke('wizard:complete'),
   wizardClose: () => ipcRenderer.invoke('wizard:close'),
 });
@@ -165,6 +167,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('wizard:reauth-provider', agent, accountName, browserProfile),
   wizardMigrateCookies: (profilePaths: string[]) =>
     ipcRenderer.invoke('wizard:migrate-cookies', profilePaths),
+  wizardSetSessionImport: (sessionImport: { enabled: boolean; agents: string[] }) =>
+    ipcRenderer.invoke('wizard:set-session-import', sessionImport),
   wizardComplete: () => ipcRenderer.invoke('wizard:complete'),
   wizardClose: () => ipcRenderer.invoke('wizard:close'),
 
@@ -286,6 +290,10 @@ declare global {
         browserProfile?: string,
       ) => Promise<any>;
       wizardMigrateCookies: (profilePaths: string[]) => Promise<any>;
+      wizardSetSessionImport: (sessionImport: {
+        enabled: boolean;
+        agents: string[];
+      }) => Promise<any>;
       wizardComplete: () => Promise<any>;
       wizardClose: () => Promise<any>;
       // Legacy IPC communication channel
@@ -313,6 +321,10 @@ declare global {
         browserProfile?: string,
       ) => Promise<any>;
       wizardMigrateCookies: (profilePaths: string[]) => Promise<any>;
+      wizardSetSessionImport: (sessionImport: {
+        enabled: boolean;
+        agents: string[];
+      }) => Promise<any>;
       wizardComplete: () => Promise<any>;
       wizardClose: () => Promise<any>;
     };

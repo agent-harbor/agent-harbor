@@ -26,7 +26,7 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CENV-M0 live probes | needs a host holding the five services' logins (m1-mini for Claude Code, through @cloud-mgr) | | none |
-   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5, U6) | nixos-ci-bare-002:cloud-env-orchestration@agy-cloud-mgr | ~/campaigns/cloud-env-orchestration | none (CPAF-approved) |
+   | CENV-M1 reprobuild restore prerequisites (U1, U4, U5, U6) | arch:cenv-m1-repro-restore@agy-cloud-mgr | ~/campaigns/cenv-m1-repro-restore | none (CPAF-approved) |
    | CENV-M2 CPAF GitHub-release route | unassigned | | M1, CENV-M0 (Claude Code proxy probe) |
    | CENV-M3 declaration and renderers | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr | ~/campaigns/cenv-m3-m4-core | none |
    | CENV-M4 service-neutral core | nixos-ci-bare-002:cenv-m3-m4-core@agy-cloud-mgr (with @cloud-mgr) | ~/campaigns/cenv-m3-m4-core | none |
@@ -36,7 +36,7 @@
    | CENV-M7 Codex | nixos-ci-bare-002:cenv-m7-codex@agy-cloud-mgr | ~/campaigns/cenv-m7-codex | M3, M4, CODEX-M1 |
    | CENV-M8 Antigravity | nixos-ci-bare-002:cenv-m8-antigravity@agy-cloud-mgr | ~/campaigns/cenv-m8-antigravity | M3, M4, RLP-AREQ9 (Track D) |
    | CENV-M9 fit gating | home-pc:cenv-m9-fit-gating@agy-cloud-mgr | ~/campaigns/cenv-m9-fit-gating | M3, Track B baseline |
-   | CENV-M10 retire the legacy cloud paths | unassigned | | M4 |
+   | CENV-M10 retire the legacy cloud paths | home-pc:cenv-m10-retire-legacy@agy-cloud-mgr | ~/campaigns/cenv-m10-retire-legacy | M4 |
 
 * Milestones
 
@@ -69,7 +69,7 @@
 
 ** CENV-M1: Reprobuild restore prerequisites: private source (U1), optimised stores (U4), signed pointer (U5), no root (U6)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
@@ -78,28 +78,43 @@
    are independent of each other and can be driven in parallel (U6 as well).
 
 *** Deliverables
-    - [ ] Spec amendment in reprobuild-pm, approved by a named human.
-    - [ ] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect.
-    - [ ] U4: a Nix half created on a store with `auto-optimise-store` restores (reprobuild-pm issue of 2026-12-16, =6a6768b1=); today every such restore is refused.
-    - [ ] U5: `latest.json` and `restore.sh` are signed, and the restore verifies them before running anything (Workspace-Bundles §11; CENV-D3).
-    - [ ] U6: a non-root user restores and activates (activation into a profile the user can write; a restore that cannot create `/nix` says so before downloading). Not yet filed in reprobuild-pm; the CEBP pilot record marks it "to file".
+    - [X] Spec amendment in reprobuild-pm, approved by a named human: Workspace-Bundles.md §7.1–§7.3, §7 step 3.2 and step 6 (reprobuild-pm `39448d16`), approved by the operator on 2026-12-17 (q-20261216T161418-262771), including the dev shell's `shellHook` run at activation.
+    - [X] `repro bundle restore` and `restore.sh` take a bearer token from `REPRO_BUNDLE_TOKEN` or `--token-fd`, send it only to the API host, and never forward it on a redirect (reprobuild `e31c6f9b3d`, `libs/repro_bundle/src/repro_bundle/transfer.nim`).
+    - [X] U4: a Nix half created on a store with `auto-optimise-store` restores (reprobuild-pm issue of 2026-12-16, =6a6768b1=, fixed in reprobuild `e31c6f9b3d`).
+    - [X] U5: `latest.json` and `restore.sh` are signed (`repro bundle create --sign-key`), and the restore verifies them before running anything: `repro bundle setup-script` prints the line that verifies `restore.sh`, and `--signer-keys` has `latest.json` verified before any half is fetched (reprobuild `e31c6f9b3d`).
+    - [X] U6: a non-root user restores and activates (reprobuild `e31c6f9b3d`; filed as reprobuild-pm `issues/2026-12-16-bundle-restore-activate-fails-for-a-user-without-root-after-every-half-is-restored.md`). Activation also runs the dev shell's `shellHook` (reprobuild-pm issue a3940257).
 
 *** Verification
     - test_name: restore_from_a_private_source_with_a_token
-      description: against a local HTTPS server that requires the token and redirects asset reads to a second host, the restore succeeds; the second host's request log shows no Authorization header; without the token the restore fails naming the source.
-      status: pending
+      description: against a local HTTPS server that requires the token and redirects asset reads to a second host, the restore succeeds; the second host's request log shows no Authorization header; without the token the restore fails naming the source. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, cases "…: an https:// source" and "…: a github: source" (58/58 cases of the file pass).
+      status: passing
+      vacuity_guard: the asset host's log must show the redirected part reads, so the redirect was really met; the API host's log must show every request carried the token.
+      negative_control: without a token the restore fails with HTTP 401 naming the source and writes no workspace; a wrong token is reported as refused.
+      falsifying_mutation: giving the redirected transfer the token's header (transfer.download) puts Authorization in the asset host's log; both cases fail.
     - test_name: restore_never_writes_the_token
-      description: after a restore, grep of the logs, the restored store, the activation file and the process command lines finds no token.
-      status: pending
+      description: after a restore, grep of the logs, the restored store, the activation file and the process command lines finds no token. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, case "restore_never_writes_the_token: restore.sh, its handoff and every command line" (every tool runs through an argv-logging wrapper).
+      status: passing
+      vacuity_guard: the argv log must hold curl command lines (the wrappers ran), and the handoff `repro` must receive the token on its descriptor.
+      negative_control: REPRO_BUNDLE_TOKEN and --token-fd together are refused before any request.
+      falsifying_mutation: restore.sh's redirected transfer given `-H "Authorization: Bearer $TOKEN"` puts the token on a curl command line and in the asset host's log; the case fails.
     - test_name: restore_of_an_optimised_store_nix_half
-      description: a bundle created from a store whose identical symlinks are hard-linked restores on a fresh host, and its paths match the source.
-      status: pending
+      description: a bundle created from a store whose identical symlinks are hard-linked restores on a fresh host, and its paths match the source. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, case "restore_of_an_optimised_store_nix_half: hard-linked symlinks, by both entry points" (a real `nix-store --optimise` over a store of the test's own), and "a hard link to a symlink is a symlink: nothing below it is written".
+      status: passing
+      vacuity_guard: the source store's symlink must have a link count above 1, and the half's tar listing must carry at least two hard links to symlink members.
+      negative_control: a hostile stream whose file lies below a hard link to a symlink is refused by both entry points, and nothing is written outside the store.
+      falsifying_mutation: refusing a hard link to a symlink (Nim check, then restore.sh's awk) refuses the half again; not counting such a link as a symlink lets the hostile file through.
     - test_name: restore_and_activate_as_a_non_root_user
-      description: as a user who cannot write `/etc/profile.d`, `restore.sh --activate` restores every half and activates; a new login shell of that user has the bundle's dev shell.
-      status: pending
+      description: as a user who cannot write `/etc/profile.d`, `restore.sh --activate` restores every half and activates; a new login shell of that user has the bundle's dev shell. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, case "restore_and_activate_as_a_non_root_user: restore.sh --activate, then a login shell" (the login shell also sees a variable only the `shellHook` exports, and none of its output), and "a store this user cannot write is reported before anything is downloaded".
+      status: passing
+      vacuity_guard: the login shell must print the environment's and the hook's variables; the activation file and both profile lines must exist, each once after a second restore.
+      negative_control: /etc/profile.d is left as it was; a store the user cannot write is refused before the half is staged.
+      falsifying_mutation: activation back in /etc for every user, the store precheck removed, or the shellHook line removed: each turns its case red.
     - test_name: restore_refuses_an_unsigned_or_altered_pointer
-      description: an altered `latest.json` or `restore.sh`, or one without a valid signature, is refused before any part is fetched or run.
-      status: pending
+      description: an altered `latest.json` or `restore.sh`, or one without a valid signature, is refused before any part is fetched or run. In reprobuild `e31c6f9b3d`, libs/repro_bundle/tests/t_repro_bundle_halves.nim, cases "…: repro bundle restore" and "…: the setup script and restore.sh".
+      status: passing
+      vacuity_guard: the signed, unaltered bundle restores and the handoff is passed --signer-keys; the server's logs are checked for part reads.
+      negative_control: an altered file, another key, another namespace and a missing signature are each refused; a keys file that is not one is refused, not read as no keys.
+      falsifying_mutation: skipping verifySignature, making the setup script's verify_sig true, or removing restore.sh's signer-keys block turns the matching case red.
 
 ** CENV-M2: CPAF's shipped GitHub-release route, end to end
    :PROPERTIES:
@@ -261,7 +276,7 @@
 
 *** Deliverables
     - [X] =env-setup.sh= rendered; launch through =agy --remote-agent=, follow and land the pushed branch.
-      2026-12-17: =ah_cloud_sessions::antigravity= (=AntigravityService=; spec § Antigravity's =CloudService=): =screen= holds every agy screen and key, observed (Track G, agy 1.5.30-1.5.32) or marked assumed; =pty=, =driver= (apply through =/projects= and an =$EDITOR= stand-in, launch, follow, send, =git ls-remote= of the pushed branch), =lock= (the host-wide current-project =flock= and the footer guard). =ah cloud env apply|status --service antigravity= use it (=crates/ah-cli/src/cloud/env.rs=; =AH_ANTIGRAVITY_AGY=, =AH_ANTIGRAVITY_GIT_BASE=). =ah cloud launch|status|land --service antigravity= still exit 18: wiring the session commands to a =CloudService= is shared with CENV-M5..M7; the canary lands through the same lander (=ah_cli::cloud::land::land=). Assumed screens (the conversation id, the form's name field) are confirmed by the canary run live (=AH_ANTIGRAVITY_LIVE=1=).
+      2026-12-17: =ah_cloud_sessions::antigravity= (=AntigravityService=; spec § Antigravity's =CloudService=): =screen= holds every agy screen and key, observed (Track G, agy 1.5.30-1.5.32) or marked assumed; =pty=, =driver= (apply through =/projects= and an =$EDITOR= stand-in, launch, follow, send, =git ls-remote= of the pushed branch), =lock= (the host-wide current-project =flock= and the footer guard). =ah cloud env apply|status --service antigravity= use it (=crates/ah-cli/src/cloud/env.rs=; =AH_ANTIGRAVITY_AGY=, =AH_ANTIGRAVITY_GIT_BASE=). =ah cloud launch|status|land --service antigravity= exited 18 at first (wiring the session commands to a =CloudService= was shared with CENV-M5..M7); 2026-12-17 follow-up: they run through =crates/ah-cli/src/cloud/antigravity.rs= (launch in =--environment='s bound project, status follows once, land the pushed branch), proven by =antigravity_launch_status_land_through_the_cli= and =antigravity_cli_refuses_what_it_has_no_route_for= (=crates/ah-cli/tests/cloud_antigravity.rs=), both red with the dispatch removed; the canary lands through the same lander (=ah_cli::cloud::land::land=). Assumed screens (the conversation id, the form's name field) are confirmed by the canary run live (=AH_ANTIGRAVITY_LIVE=1=).
 
 *** Verification
     - test_name: antigravity_launch_follow_land_canary
@@ -310,15 +325,21 @@
 
 ** CENV-M10: Retire the legacy cloud paths
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CENV-M4
    :END:
 
 *** Deliverables
-    - [ ] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
-    - [ ] Remove Jules and Devin code (CENV-AREQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
+    - [X] Remove `crates/cloud-providers`, `crates/cloud-automation-core`, the `EXTRAS` installer and the `*-setup` scripts; replace specs/Cloud-Setup-Mixins.md and specs/CLI/task.md § Cloud Agent Support.
+      2026-12-17: also removed `bins/cloud-worker`, the two crates' only consumer, which nothing ran; the `common-*` helpers only the setup scripts sourced; `setup-tests/` and the hosted-setup-env test that exercised them. The site adapter designs moved from `crates/cloud-providers/docs` beside the Electron adapters. `common-materialize-extensions` stays (remote extension delivery).
+    - [X] Remove Jules and Devin code (CENV-AREQ6): the `cloud-jules` agent type, `jules-setup`, `GoogleJulesAdapter`, the Jules adapter docs. The specs dropped them on 2026-12-16 (CENV-D6).
+      2026-12-17: `AgentSoftware::CloudJules` and its alias, the TypeScript Jules adapter and its tests, the Electron `jules` provider, the mock service's Jules page, the `cache-surfaces.toml` Jules match and the published OpenAPI enum value; `--cloud` on Gemini is now refused. The fleet's generated `llm-proxy.direct-agents` lists `cloud-jules`, so a retired name there is dropped instead of refusing the configuration (`RETIRED_AGENT_NAMES` in ah-config-types, the scan's one allowance).
 
 *** Verification
     - test_name: no_jules_or_devin_left
+      file: crates/ah-cloud-sessions/tests/no_jules_or_devin_left.rs
       description: a search of crates, specs and scripts finds no Jules or Devin service, agent type or setup script.
-      status: pending
+      status: passing 2026-12-17; 3 of 3 in tests/no_jules_or_devin_left.rs, ah-cloud-sessions 33 of 33
+      vacuity_guard: the scan asserts it read more than 1000 code files and 100 prose files from `git ls-files`, including crates/ah-domain-types/src/agent.rs; no_jules_or_devin_left_rules_catch_planted_references shows each rule reporting a planted agent type, adapter, provider, setup script and spec identifier.
+      negative_control: no_jules_or_devin_left_negative_control shows prose naming the products for another fact (Antigravity's `julesfs` mount, the WebUI Devin benchmarks, OpenDevin), milestone, issue and archive history, and the scanner's own file are not reported.
+      falsifying_mutation: 2026-12-17, re-adding the removed `jules.googleapis.com`/`cloud-jules` match to crates/ah-llm-cost/data/cache-surfaces.toml and a "`cloud-jules`: Google Jules" line to specs/CLI/task.md turned the test red naming exactly those three lines; reverted, green. (Its first full run also caught a real identifier in the CENV-AREQ6 text, which led to narrowing the prose rule.)

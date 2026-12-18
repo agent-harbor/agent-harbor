@@ -81,7 +81,7 @@ impl From<AgentSoftware> for AcpAgentType {
     ///
     /// Note: AgentSoftware variants that don't have ACP support (like Copilot,
     /// Gemini, Qwen, CursorCli, Acp) will map to OpenCode as a fallback.
-    /// Cloud agents (CloudCodex, CloudCopilot, CloudCursor, CloudJules) have their
+    /// Cloud agents (CloudCodex, CloudCopilot, CloudCursor) have their
     /// own ACP implementations via TypeScript adapters.
     fn from(software: AgentSoftware) -> Self {
         match software {
@@ -94,7 +94,6 @@ impl From<AgentSoftware> for AcpAgentType {
             AgentSoftware::CloudCodex => AcpAgentType::Codex,
             AgentSoftware::CloudCopilot => AcpAgentType::OpenCode,
             AgentSoftware::CloudCursor => AcpAgentType::OpenCode,
-            AgentSoftware::CloudJules => AcpAgentType::OpenCode,
             // Agents without ACP support fallback to OpenCode
             AgentSoftware::Copilot
             | AgentSoftware::Gemini

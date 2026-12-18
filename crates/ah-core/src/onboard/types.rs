@@ -113,6 +113,194 @@ pub struct UserSelections {
     pub agents: Vec<String>,
 }
 
+/// Metadata for a third-party agent supported by native session import.
+///
+/// IDs match `SessionFileAgent::as_str()` in `ah-cli` 1-to-1 so the onboarding
+/// Advanced settings tree, REST API, config persistence, and import runner
+/// share one canonical catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ThirdPartySessionImportAgent {
+    pub id: &'static str,
+    pub display_name: &'static str,
+}
+
+/// Canonical third-party agents supported for session import during onboarding.
+pub const THIRD_PARTY_SESSION_IMPORT_AGENTS: &[ThirdPartySessionImportAgent] = &[
+    ThirdPartySessionImportAgent {
+        id: "claude-code",
+        display_name: "Claude Code",
+    },
+    ThirdPartySessionImportAgent {
+        id: "codex",
+        display_name: "Codex",
+    },
+    ThirdPartySessionImportAgent {
+        id: "cursor",
+        display_name: "Cursor",
+    },
+    ThirdPartySessionImportAgent {
+        id: "opencode",
+        display_name: "OpenCode",
+    },
+    ThirdPartySessionImportAgent {
+        id: "antigravity",
+        display_name: "Antigravity",
+    },
+    ThirdPartySessionImportAgent {
+        id: "gemini",
+        display_name: "Gemini CLI",
+    },
+    ThirdPartySessionImportAgent {
+        id: "copilot",
+        display_name: "GitHub Copilot CLI",
+    },
+    ThirdPartySessionImportAgent {
+        id: "copilot-chat",
+        display_name: "VS Code Copilot Chat",
+    },
+    ThirdPartySessionImportAgent {
+        id: "windsurf",
+        display_name: "Windsurf",
+    },
+    ThirdPartySessionImportAgent {
+        id: "zed",
+        display_name: "Zed",
+    },
+    ThirdPartySessionImportAgent {
+        id: "goose",
+        display_name: "Goose",
+    },
+    ThirdPartySessionImportAgent {
+        id: "grok",
+        display_name: "Grok",
+    },
+    ThirdPartySessionImportAgent {
+        id: "qwen",
+        display_name: "Qwen Code",
+    },
+    ThirdPartySessionImportAgent {
+        id: "muse",
+        display_name: "Muse Code",
+    },
+    ThirdPartySessionImportAgent {
+        id: "zcode",
+        display_name: "ZCode",
+    },
+    ThirdPartySessionImportAgent {
+        id: "minimax-code",
+        display_name: "MiniMax Code",
+    },
+];
+
+/// Whether `id` is a supported third-party session import agent identifier.
+pub fn is_supported_session_import_agent(id: &str) -> bool {
+    THIRD_PARTY_SESSION_IMPORT_AGENTS.iter().any(|agent| agent.id == id)
+}
+
+/// All canonical third-party session import agent identifiers (the `"Import all"` default).
+pub fn default_session_import_agents() -> Vec<String> {
+    THIRD_PARTY_SESSION_IMPORT_AGENTS
+        .iter()
+        .map(|agent| agent.id.to_string())
+        .collect()
+}
+
+/// User preference for importing existing third-party agent sessions on
+/// onboarding completion (Advanced settings).
+///
+/// Defaults to `"Import all"` (`enabled = true`, all supported third-party agents).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingSessionImportConfig {
+    pub enabled: bool,
+    pub agents: Vec<String>,
+}
+
+impl Default for OnboardingSessionImportConfig {
+    fn default() -> Self {
+        Self::import_all()
+    }
+}
+
+impl OnboardingSessionImportConfig {
+    /// Default state: import sessions from all supported third-party agents.
+    pub fn import_all() -> Self {
+        Self {
+            enabled: true,
+            agents: default_session_import_agents(),
+        }
+    }
+
+    /// Disabled state: import no third-party sessions on completion.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            agents: Vec::new(),
+        }
+    }
+
+    /// Validate and normalize an incoming onboarding session-import setting.
+    ///
+    /// - When `enabled` is `false`, returns [`Self::disabled`] regardless of `agents`.
+    /// - When `enabled` is `true` and `agents` is `None`, returns [`Self::import_all`].
+    /// - When `enabled` is `true` and `agents` is `Some(ids)`:
+    ///   - Rejects unknown agent IDs.
+    ///   - Deduplicates and preserves canonical catalog ordering.
+    ///   - Empty list normalizes to [`Self::disabled`].
+    pub fn resolve(enabled: bool, agents: Option<Vec<String>>) -> Result<Self, String> {
+        if !enabled {
+            return Ok(Self::disabled());
+        }
+        let Some(requested) = agents else {
+            return Ok(Self::import_all());
+        };
+        let mut selected = std::collections::HashSet::with_capacity(requested.len());
+        for raw in requested {
+            let trimmed = raw.trim();
+            if !is_supported_session_import_agent(trimmed) {
+                return Err(format!(
+                    "unsupported third-party session import agent '{trimmed}'"
+                ));
+            }
+            selected.insert(trimmed.to_string());
+        }
+        if selected.is_empty() {
+            return Ok(Self::disabled());
+        }
+        let ordered: Vec<String> = THIRD_PARTY_SESSION_IMPORT_AGENTS
+            .iter()
+            .filter(|agent| selected.contains(agent.id))
+            .map(|agent| agent.id.to_string())
+            .collect();
+        Ok(Self {
+            enabled: true,
+            agents: ordered,
+        })
+    }
+}
+
+/// Outcome of triggering third-party session import when onboarding completes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionImportTriggerSummary {
+    /// Whether a session import run was started for the selected agents.
+    pub triggered: bool,
+    /// True when the import is still continuing in the background after the
+    /// completion response returned.
+    #[serde(default)]
+    pub in_progress: bool,
+    /// Sessions newly imported/updated during the synchronous completion window.
+    pub imported: u64,
+    /// Sessions skipped (unchanged, excluded, or empty).
+    pub skipped: u64,
+    /// Sessions that failed to import.
+    pub failed: u64,
+    /// Canonical agent IDs included in the import.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    /// Non-fatal error if the import could not be started or encountered an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Complete onboarding state including detected tools and current configuration.
 ///
 /// This struct aggregates all information needed to render an onboarding wizard
@@ -197,5 +385,52 @@ impl OnboardingState {
             .unwrap_or(false);
 
         (daemon_installed, cli_symlink_exists, fskit_activated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_import_defaults_to_import_all() {
+        let config = OnboardingSessionImportConfig::default();
+        assert!(config.enabled);
+        assert_eq!(config.agents.len(), THIRD_PARTY_SESSION_IMPORT_AGENTS.len());
+        assert!(config.agents.contains(&"claude-code".to_string()));
+        assert!(config.agents.contains(&"codex".to_string()));
+        assert!(config.agents.contains(&"cursor".to_string()));
+        assert!(config.agents.contains(&"opencode".to_string()));
+        assert!(config.agents.contains(&"antigravity".to_string()));
+        assert!(config.agents.contains(&"gemini".to_string()));
+    }
+
+    #[test]
+    fn session_import_resolve_handles_all_subset_disabled_and_unknown() {
+        let all = OnboardingSessionImportConfig::resolve(true, None).expect("omitted -> all");
+        assert_eq!(all, OnboardingSessionImportConfig::import_all());
+
+        let subset = OnboardingSessionImportConfig::resolve(
+            true,
+            Some(vec!["codex".into(), "claude-code".into(), "codex".into()]),
+        )
+        .expect("valid subset");
+        assert!(subset.enabled);
+        assert_eq!(subset.agents, vec!["claude-code", "codex"]);
+
+        let empty = OnboardingSessionImportConfig::resolve(true, Some(vec![])).expect("empty");
+        assert!(!empty.enabled);
+        assert!(empty.agents.is_empty());
+
+        let disabled =
+            OnboardingSessionImportConfig::resolve(false, Some(vec!["claude-code".into()]))
+                .expect("disabled");
+        assert!(!disabled.enabled);
+        assert!(disabled.agents.is_empty());
+
+        let err =
+            OnboardingSessionImportConfig::resolve(true, Some(vec!["nonexistent-agent".into()]))
+                .expect_err("unknown agent rejected");
+        assert!(err.contains("nonexistent-agent"));
     }
 }

@@ -230,7 +230,7 @@ describe('tier hardware', () => {
     let spec = specOf(dom(renderWeb(state)))!;
     expect(spec.parentElement!.getAttribute('data-tier')).toBe('antigravity-ultra');
     expect(spec.textContent).toBe(
-      'Antigravity Ultra 2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay',
+      'Antigravity Ultra 4 vCPU · 15 GiB RAM + 7 GiB swap · 90 GiB disk · free root overlay',
     );
     state = act(state, 'tier:codex-plus');
     spec = specOf(dom(renderWeb(state)))!;
@@ -276,10 +276,13 @@ describe('rental calculator and LLM billing', () => {
     const claude = rentalFor(DEFAULT_TIERS.find(t => t.id === 'claude-code-web')!);
     expect(claude.hetzner).toMatchObject({ plan: { name: 'CX43' }, volumeGB: 0 });
     expect(claude.aws).toMatchObject({ instance: { name: 't3.xlarge' }, gp3GB: 33 });
-    // 85 GiB = 91.3 GB -> 92 GB: CX33's 80 GB plus a 12 GB volume.
+    // 4 vCPU, 15 GiB: CX43 (CX33 has 8 GB); 90 GiB = 96.6 GB -> 97 GB fits its 160 GB.
     const ultra = rentalFor(DEFAULT_TIERS.find(t => t.id === 'antigravity-ultra')!);
-    expect(ultra.hetzner).toMatchObject({ plan: { name: 'CX33' }, volumeGB: 12 });
-    expect(ultra.aws).toMatchObject({ instance: { name: 't3.large' }, gp3GB: 92 });
+    expect(ultra.hetzner).toMatchObject({ plan: { name: 'CX43' }, volumeGB: 0 });
+    expect(ultra.aws).toMatchObject({ instance: { name: 't3.xlarge' }, gp3GB: 97 });
+    // A disk past the plan's adds a volume: CX33's 80 GB plus 12 GB.
+    const disky = rentalFor({ id: 'z', name: 'Z', vcpu: 4, ramGiB: 8, diskGiB: 85 });
+    expect(disky.hetzner).toMatchObject({ plan: { name: 'CX33' }, volumeGB: 12 });
     // A volume is never under Hetzner's 10 GB minimum; a tier no plan holds has none.
     const tiny = rentalFor({ id: 'x', name: 'X', vcpu: 2, ramGiB: 8, diskGiB: 75 });
     expect(tiny.hetzner?.volumeGB).toBe(10);
@@ -323,15 +326,16 @@ describe('rental calculator and LLM billing', () => {
     expect([r.hetzner, r.aws]).toEqual(['€49.47/mo', '$373.65/mo']);
     expect(r.hetznerHourly).toBe('€0.023/h per VM');
     expect(r.doc.querySelector('[data-ah-model="rent-vms"]')!.getAttribute('value')).toBe('3');
-    // Another tier: CX33 plus a 12 GB volume at 8 h/day, 1 VM: 3.504 + 0.624.
+    // Another tier: Ultra's CX43, no volume, at 8 h/day, 1 VM: 0.0264 x 243.3;
+    // AWS t3.xlarge 0.167 x 243.3 + 97 GB x 0.08.
     state = input(
       input(act(state, 'tier:antigravity-ultra'), 'rent-hours', '8')!,
       'rent-vms',
       '1',
     )!;
     r = rent(state);
-    expect([r.hetzner, r.aws]).toEqual(['€4.13/mo', '$27.68/mo']);
-    expect(r.doc.querySelector('.ahcf-tierbox')!.textContent).toContain('+ 12 GB volume');
+    expect([r.hetzner, r.aws]).toEqual(['€6.42/mo', '$48.40/mo']);
+    expect(r.doc.querySelector('.ahcf-tierbox')!.textContent).not.toContain('GB volume');
   });
 
   it('holds the inputs to their bounds and ignores an emptied or non-numeric field', () => {
@@ -431,14 +435,14 @@ describe('TUI rendering', () => {
 
   it("prints the selected tier's hardware when space permits, and follows the tier", () => {
     const ultra = act(workspaceState(), 'tier:antigravity-ultra');
-    const line = '2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay';
+    const line = '4 vCPU · 15 GiB RAM + 7 GiB swap · 90 GiB disk · free root overlay';
     const at = (state: PanelState, box: { cols: number; rows: number }) =>
       renderTui(state, box).replace(SGR, '').split('\r\n');
     expect(at(ultra, { cols: 118, rows: 6 })[2]).toBe(line);
     // Narrow: the note goes first, then the line is cut to the box.
-    expect(at(ultra, { cols: 40, rows: 3 })[2]).toBe('2 vCPU · 8 GiB RAM + 8 GiB swap · 85 Gi…');
+    expect(at(ultra, { cols: 40, rows: 3 })[2]).toBe('4 vCPU · 15 GiB RAM + 7 GiB swap · 90 G…');
     expect(at(ultra, { cols: 58, rows: 3 })[2]).toBe(
-      '2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk',
+      '4 vCPU · 15 GiB RAM + 7 GiB swap · 90 GiB disk',
     );
     // No room: a wide box keeps its repository lines, a two-line box its counts.
     expect(at(ultra, { cols: 118, rows: 4 }).join('\n')).not.toContain('vCPU');

@@ -435,7 +435,7 @@ renderers, state reducer and styles follow the promotion monitor's
   the tier states swap above 0 or `, no swap` when it states 0 (nothing when
   a custom tier states none), the usable disk in GiB, and the tier's note
   when it has one, joined with middle dots. For example, Antigravity Ultra reads
-  `2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay`. The
+  `4 vCPU · 15 GiB RAM + 7 GiB swap · 90 GiB disk · free root overlay`. The
   web panel prints it, after the tier's name, directly below the tier
   selector and re-renders it with every `tier:<id>` action; each tier tab's
   tooltip carries the same line. It is drawn only with the filters, that is

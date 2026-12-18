@@ -3138,6 +3138,52 @@ pub struct SessionPromptResponse {
     pub origin_queued: bool,
 }
 
+/// `POST /api/v1/sessions/{id}/notifications`: one notification an operator's
+/// tool appends to a session's channel, without a turn
+/// (`specs/Agent-Notification-Channel.md` ANC-AREQ8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionNotificationRequest {
+    /// `fleet_ask.answered`, `fleet_ask.commented` or `fleet_ask.triage`.
+    pub kind: String,
+    /// One line saying what happened (at most 500 characters are kept).
+    pub summary: String,
+    /// The command that turns the event into detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<String>,
+    /// A JSON value of at most 4096 bytes: checked and echoed, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    /// The tool sending it; the event's source is `operator_tool:<source>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// A retry with the same key appends nothing and answers the first event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// The answer to [`SessionNotificationRequest`]: `201` when appended, `200`
+/// on an idempotent replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionNotificationResponse {
+    /// The event's id in the session's queue.
+    pub event_id: u64,
+    /// The session, as its record spells it.
+    pub session_id: String,
+    /// The event's kind.
+    pub kind: String,
+    /// Whether the session's own `ah agent notifications` holds a fresh
+    /// presence heartbeat.
+    pub reader_present: bool,
+    /// `true` when the idempotency key named a live event and nothing was
+    /// appended.
+    pub replayed: bool,
+    /// The request's payload, echoed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+}
+
 /// Evidence-backed operator decision for an ambiguous durable prompt send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

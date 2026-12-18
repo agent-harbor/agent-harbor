@@ -5,6 +5,7 @@ pub mod account_cache;
 pub mod account_cache_simulator;
 pub mod account_limits;
 pub mod admin;
+pub mod agent_config_delivery;
 pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;

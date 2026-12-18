@@ -12,7 +12,9 @@
 # below every row's `min-version`, cannot serve one-shot calls
 # (`no_one_shot_mode`). Keep the rows current per agent version, like the
 # capability model's built-in model catalogs (specs/Agent-Capability-Model.md
-# § Configuration Facet).
+# § Configuration Facet). A call's tier resolves through SAC-M14's resolver
+# (the operator's model-tiers, else ah-lib's world data for the installed
+# version), not through this table.
 #
 # Keys of a row:
 # - `agent`: the agent's `ah` launcher name (`ah <agent>`).

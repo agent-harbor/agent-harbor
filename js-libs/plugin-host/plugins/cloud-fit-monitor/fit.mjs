@@ -55,7 +55,8 @@ const CODEX_BILLING =
  * The cloud coding agents' VMs as the 2026-12-15 hardware table measured them,
  * with each provider's billing and limits as specs/3rd-Party-Agents/
  * Cloud-Coding-Agents-Summary.md verified them on 2026-12-14 (Cursor
- * remeasured 2026-12-15).
+ * remeasured 2026-12-15; Antigravity Ultra's CPU, RAM and swap remeasured
+ * 2026-12-16 by the bundle pilot).
  *
  * @type {readonly Tier[]}
  */
@@ -83,10 +84,10 @@ export const DEFAULT_TIERS = Object.freeze(
     {
       id: 'antigravity-ultra',
       name: 'Antigravity Ultra',
-      vcpu: 2,
-      ramGiB: 8,
-      swapGiB: 8,
-      diskGiB: 85,
+      vcpu: 4,
+      ramGiB: 15,
+      swapGiB: 7,
+      diskGiB: 90,
       note: 'free root overlay',
       billing:
         'No VM fee: the shared 5-hour and weekly plan quota. A separate daily remote-agent environment time cap resets at midnight PT (hours undocumented). BYOK Gemini API keys do not apply to cloud sessions.',
@@ -329,7 +330,7 @@ export function tierSpecParts(tier) {
 
 /**
  * A tier's hardware envelope as one line, e.g.
- * `2 vCPU · 8 GiB RAM + 8 GiB swap · 85 GiB disk · free root overlay`.
+ * `4 vCPU · 15 GiB RAM + 7 GiB swap · 90 GiB disk · free root overlay`.
  *
  * @param {Tier} tier
  */

@@ -3965,6 +3965,42 @@ fn usage_event_from_llm_api_call(
 /// a usage record", LRC-AREQ1).
 pub const LIVE_USAGE_LOG_TARGET: &str = "ah::live_usage";
 
+/// Log what the live view's usage ledger counted ("live view counted a usage
+/// record", LRC-AREQ1), after `ledger` took a record of `source`: a record at
+/// info (the remote-proxy e2e reads these lines); a gap marker at info only
+/// when it is the session's first, which turns its figures partial, and at
+/// debug after that, so markers that keep arriving with no new record cannot
+/// flood the log (issues/2026-12-16-live-usage-gap-floods-the-cli-log.org).
+fn log_counted_usage(
+    request_id: &str,
+    role: &str,
+    source: &str,
+    ledger: &ah_llm_usage::UsageLedger,
+) {
+    macro_rules! counted {
+        ($level:ident) => {
+            tracing::$level!(
+                target: LIVE_USAGE_LOG_TARGET,
+                %request_id,
+                %role,
+                %source,
+                counted = ledger.len(),
+                partial = ledger.figures_partial(),
+                estimated = ledger.figures_estimated(),
+                "live view counted a usage record"
+            )
+        };
+    }
+    if source == ah_rest_api_contract::LLM_USAGE_SOURCE_GAP && ledger.gaps() > 1 {
+        counted!(debug);
+    } else {
+        counted!(info);
+    }
+}
+
+#[cfg(test)]
+mod live_usage_log_tests;
+
 // The hub's usage feed and the passthrough recorder's live usage feed
 // (LRC-AREQ1) live in `record/remote_usage_feed.rs`.
 mod remote_usage_feed;
@@ -15223,16 +15259,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         // are built on (also what the remote-proxy e2e
                                         // observes the live view by).
                                         if let Some((request_id, role, source)) = usage {
-                                            let ledger = switchable.usage_ledger();
-                                            info!(
-                                                target: LIVE_USAGE_LOG_TARGET,
-                                                %request_id,
-                                                %role,
-                                                %source,
-                                                counted = ledger.len(),
-                                                partial = ledger.figures_partial(),
-                                                estimated = ledger.figures_estimated(),
-                                                "live view counted a usage record"
+                                            log_counted_usage(
+                                                &request_id,
+                                                &role,
+                                                &source,
+                                                switchable.usage_ledger(),
                                             );
                                         }
                                     }

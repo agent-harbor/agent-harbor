@@ -25,8 +25,11 @@
 //!   (CODEX-AREQ1, CODEX-AREQ2, `specs/Browser-Automation/Codex.md`).
 //! * [`copilot`]: `ah cloud --service copilot launch|status|land`, the
 //!   GitHub Copilot cloud agent through `gh` (CENV-M6).
+//! * [`antigravity`]: `ah cloud --service antigravity launch|status|land`,
+//!   Antigravity remote agents through `agy --remote-agent` (CENV-M8).
 
 pub mod acp_agent;
+pub mod antigravity;
 pub mod aws;
 pub mod codex;
 pub mod commands;

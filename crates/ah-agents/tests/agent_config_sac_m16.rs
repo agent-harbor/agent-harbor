@@ -923,14 +923,14 @@ fn sac_m16_facet_records_agents_md_support() {
     assert_eq!(result, ReportResult::Partial);
     assert!(detail.starts_with("setting: context.fileName"), "{detail}");
     assert!(detail.contains("trusts"), "{detail}");
-    // Antigravity CLI: the proxy's flag edit, pending; without a proxy, the
-    // first user turn.
+    // Antigravity CLI: the proxy's flag edit (SAC-AREQ8); without a proxy,
+    // the first user turn.
     let (result, detail) = report(&plain, AgentSoftware::AntiGravity, "1.5.18", true);
-    assert_eq!(result, ReportResult::Partial);
+    assert_eq!(result, ReportResult::Delivered);
     assert!(
         detail.starts_with(
-            "proxy: loaded only if Google's listExperiments answer turns \
-             enable-customization-kind-rule on"
+            "proxy: the proxy turns enable-customization-kind-rule on in listExperiments when \
+             Google's answer does not"
         ),
         "{detail}"
     );
@@ -1029,6 +1029,97 @@ fn sac_m16_facet_records_agents_md_support() {
         "nothing is delivered: {:?}",
         plan.delivery
     );
+}
+
+/// SAC-AREQ8 (Proxy-Delivery.md § "Antigravity CLI's experiment flag"): the
+/// plan asks the proxy to turn agy's `enable-customization-kind-rule` on
+/// exactly when the launch delivers something agy loads only under it (the
+/// default `agents-md`, an instructions value, a rule), names that route on
+/// each such line, and without a proxy in the path asks for nothing and
+/// reports the rules and instructions `partial`. Any other agent never asks.
+#[test]
+fn sac_m16_agy_rule_flag_is_asked_of_the_proxy_only_when_something_needs_it() {
+    let mut log = TestLog::new("sac_m16_agy_rule_flag_is_asked_of_the_proxy");
+    const ROUTE: &str = "proxy: the proxy turns enable-customization-kind-rule on in \
+                         listExperiments when Google's answer does not";
+    const LOSS: &str = "loaded only if Google's listExperiments answer turns \
+                        enable-customization-kind-rule on";
+    let launch = Launch::new(true, &[("AGENTS.md", "SACM16ROOT\n")]);
+    let agy = |resolution: &AgentConfigResolution, proxy: bool| {
+        launch.plan_with(resolution, AgentSoftware::AntiGravity, "1.5.18", proxy)
+    };
+
+    // The default: agents-md alone asks for it.
+    let plan = agy(&resolve_user(""), true);
+    log.record("default", &plan.report);
+    assert_eq!(
+        plan.delivery.experiment_flag,
+        vec![AGENTS_MD_KEY.to_string()]
+    );
+
+    // agents-md = false and nothing else: no edit.
+    let off = resolve_user("[agent-config.instructions]\nagents-md = false\n");
+    let plan = agy(&off, true);
+    log.record("agents-md = false", &plan.report);
+    assert!(
+        plan.delivery.experiment_flag.is_empty(),
+        "{:?}",
+        plan.delivery
+    );
+
+    // agents-md = false with instructions and a rule: they ask for it, and
+    // their lines name the route.
+    let with_rules = resolve_user(
+        "[agent-config.instructions]\nagents-md = false\ntext = \"SACM16TEXT\"\n\n\
+         [agent-config.rules.always-rule]\ntext = \"SACM16RULE\"\n",
+    );
+    let plan = agy(&with_rules, true);
+    log.record("rules and instructions", &plan.report);
+    let flagged: Vec<&ReportLine> = plan
+        .report
+        .lines
+        .iter()
+        .filter(|line| line.kind == "rule" || line.kind == "instructions")
+        .collect();
+    assert_eq!(flagged.len(), 2, "{:#?}", plan.report);
+    for line in &flagged {
+        assert_eq!(line.result, ReportResult::Delivered, "{line:?}");
+        assert!(line.detail.ends_with(ROUTE), "{line:?}");
+    }
+    let mut keys: Vec<String> = flagged.iter().map(|line| line.key.clone()).collect();
+    keys.sort();
+    let mut asked = plan.delivery.experiment_flag.clone();
+    asked.sort();
+    assert_eq!(asked, keys);
+
+    // No proxy in the path: nothing is asked, and the lines say what is lost.
+    let plan = agy(&with_rules, false);
+    log.record("no proxy", &plan.report);
+    assert!(plan.delivery.experiment_flag.is_empty());
+    for line in plan
+        .report
+        .lines
+        .iter()
+        .filter(|line| line.kind == "rule" || line.kind == "instructions")
+    {
+        assert_eq!(line.result, ReportResult::Partial, "{line:?}");
+        assert!(line.detail.ends_with(LOSS), "{line:?}");
+    }
+    let plan = agy(&resolve_user(""), false);
+    assert!(plan.delivery.experiment_flag.is_empty());
+
+    // Other agents never ask.
+    for &(agent, version) in SEEDED_VERSIONS {
+        if agent == AgentSoftware::AntiGravity {
+            continue;
+        }
+        let plan = launch.plan_with(&with_rules, agent, version.unwrap_or_default(), true);
+        assert!(
+            plan.delivery.experiment_flag.is_empty(),
+            "{agent:?}: {:?}",
+            plan.delivery.experiment_flag
+        );
+    }
 }
 
 /// Without an `[agent-config]` section the default `agents-md = true` is the

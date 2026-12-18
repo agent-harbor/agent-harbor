@@ -183,7 +183,7 @@
   "repo": "hungry-app",
   "scope": "ws",
   "tier": "antigravity-ultra",
-  "verdict": "does-not-fit",
+  "verdict": "fits",
   "diskNeed": 3221225472,
   "diskLowerBound": 3221225472,
   "memoryNeed": 12884901888

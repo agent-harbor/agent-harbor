@@ -43,8 +43,9 @@ pub mod types;
 
 pub use config::{
     ONBOARDING_VERSION, PersistedSelections, SELECTION_KEYS, enforced_selection_keys,
-    is_onboarding_completed, mark_onboarding_completed, persist_selections, persist_selections_at,
-    read_existing_selections, user_config_path, user_scope_pins,
+    is_onboarding_completed, mark_onboarding_completed,
+    mark_onboarding_completed_with_session_import, persist_selections, persist_selections_at,
+    read_existing_selections, read_session_import_preference, user_config_path, user_scope_pins,
 };
 pub use detection::{
     detect_agents, detect_agents_in, detect_browser_profiles, detect_multiplexers,
@@ -52,5 +53,7 @@ pub use detection::{
 };
 pub use types::{
     BrowserMigrationResult, CredentialSource, DetectedAgent, DetectedBrowserProfile,
-    DetectedMultiplexer, OnboardingState, ServiceCookieStatus, UserSelections,
+    DetectedMultiplexer, OnboardingSessionImportConfig, OnboardingState, ServiceCookieStatus,
+    SessionImportTriggerSummary, THIRD_PARTY_SESSION_IMPORT_AGENTS, ThirdPartySessionImportAgent,
+    UserSelections, default_session_import_agents, is_supported_session_import_agent,
 };

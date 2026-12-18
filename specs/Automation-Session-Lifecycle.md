@@ -273,7 +273,7 @@ Across both commands, these exit codes carry the same meaning:
 
 ### Future expansion (out of scope here)
 
-- **Cross-reboot persistence.** Both kinds would need a stable discovery root (not `XDG_RUNTIME_DIR` for browser) plus a supervisor that can restart entities. Likely substrate: `cloud-automation-core` for browser, the executor server for desktop.
+- **Cross-reboot persistence.** Both kinds would need a stable discovery root (not `XDG_RUNTIME_DIR` for browser) plus a supervisor that can restart entities. Likely substrate: the Electron automation host for browser, the executor server for desktop.
 - **Co-ownership.** A multi-shell / multi-agent attach model with reference counting instead of single-owner replacement.
 - **Pinning to a service.** Today the ancestor walk treats all of a shell's entities equally. A future refinement could prefer entities whose bound profile/service matches the current command's intent.
 - **MCP exposure.** A `<kind>_session_*` tool family on the MCP surface, with the entity ID as a session-like parameter so multi-step agent flows reuse one entity.

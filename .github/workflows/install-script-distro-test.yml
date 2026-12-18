@@ -89,9 +89,11 @@ jobs:
         env:
           AH_TEST_LOG_DIR: ${{ runner.temp }}/install-script-distro-logs
         # The harness bundles the install script, which needs python3
-        # (scripts/archive_keyring.py); the runners carry none, so the job
-        # brings it (specs/Packaging.md, Publishing the install script).
-        run: nix shell --inputs-from . nixpkgs#python3 -c ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
+        # (scripts/archive_keyring.py). These labels reach both NixOS runners
+        # (nix, no python3) and the generic pool (no nix), so with-python3.sh
+        # takes it from the flake where nix exists, else from PATH
+        # (specs/Packaging.md, Publishing the install script).
+        run: ./scripts/with-python3.sh ./tests/install-script-distro-test/distro-test.sh run "${{ matrix.distro }}"
 
       - name: Upload test logs
         if: failure()

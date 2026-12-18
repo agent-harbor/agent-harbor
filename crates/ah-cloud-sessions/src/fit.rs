@@ -81,7 +81,7 @@ impl Tier {
 
 /// The tiers, kept identical to `fit.mjs` `DEFAULT_TIERS` (the hardware
 /// table of `specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md` as of
-/// 2026-12-15), in its order. A service's first tier here is its default
+/// 2026-12-16), in its order. A service's first tier here is its default
 /// tier ([`default_tier`]).
 pub const TIERS: [Tier; 6] = [
     Tier {
@@ -106,10 +106,10 @@ pub const TIERS: [Tier; 6] = [
         id: "antigravity-ultra",
         name: "Antigravity Ultra",
         service: ServiceId::Antigravity,
-        vcpu: 2,
-        ram_gib: 8.0,
-        swap_gib: 8.0,
-        disk_gib: 85.0,
+        vcpu: 4,
+        ram_gib: 15.0,
+        swap_gib: 7.0,
+        disk_gib: 90.0,
     },
     Tier {
         id: "claude-code-web",

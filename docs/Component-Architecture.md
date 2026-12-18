@@ -1957,36 +1957,15 @@ The original §4.33 "Other notable traits" prose has been moved to
 onward — were added by SC35 to close gaps the original audit
 missed.
 
-## 4.34 `CloudProviderAdapter` (cloud-managed agent web-service plug-in)
+## 4.34 (retired) `CloudProviderAdapter`
 
-The plug-in point for cloud-managed coding-agent web services that
-AH drives via browser automation (no API; AH posts tasks by
-controlling a logged-in browser session against the vendor's web
-UI). Distinct from §4.1.1 `CloudOrchestrator`, which provisions
-raw VM substrates.
-
-**Trait.** `crates/cloud-providers/src/types.rs::CloudProviderAdapter`.
-
-**Impls** (`crates/cloud-providers/src/`):
-
-- `codex.rs::CodexAdapter` (id `cloud-codex`) — OpenAI Codex
-  (ChatGPT); matches `chatgpt.com`, `*.openai.com`; start URL
-  `https://chatgpt.com/`.
-- `copilot.rs::CopilotAdapter` (id `cloud-copilot`) — GitHub
-  Copilot; matches `github.com`, `copilot.github.com`,
-  `copilot.new`; start URL `https://github.com/copilot`.
-- `cursor.rs::CursorClaudeAdapter` (id `cloud-cursor`) — Cursor
-  (Claude); matches `cursor.sh`, `claude.ai`; start URL
-  `https://cursor.sh/`.
-- `jules.rs::GoogleJulesAdapter` (id `cloud-jules`) — Google
-  Jules; matches `jules.google`, `ai.google`; start URL
-  `https://jules.google.com/`.
-
-The `ProviderRegistry::with_defaults()` (same file) registers all
-four; `detect(LoginSelector)` returns the matches for an origin
-and `get(id)` looks up by stable id. Each adapter also maps
-browser-driver `DriverEvent`s into `ProviderEvent { Stage |
-Stream | Result }` via `decode_provider_event`. The [Cloud Sessions plan](../milestones/2026-11-19-Cloud-Sessions.milestones.org) tracks current work. The archive retains the [provider records](archive/milestone-status/Cloud-Providers/) and the [cloud automation record](archive/milestone-status/Cloud-Automation.md).
+The browser-automation start-URL stubs for cloud coding-agent web services
+(`crates/cloud-providers`, with `crates/cloud-automation-core` and the
+`bins/cloud-worker` binary that consumed them) were removed with the legacy
+cloud paths ([Cloud-Environments.md § What this replaces](../specs/Cloud-Environments.md#what-this-replaces)).
+Cloud services are now implementations of `CloudService` in
+`crates/ah-cloud-sessions`; browser steps go through `ah browser` and the
+Electron automation host. The archive retains the [provider records](archive/milestone-status/Cloud-Providers/) and the [cloud automation record](archive/milestone-status/Cloud-Automation.md).
 
 ## 4.35 `EditorHost` (IDE E2E harness plug-in)
 

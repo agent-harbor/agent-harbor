@@ -2202,7 +2202,7 @@ pub fn scrub(dirs: &RunDirs) {
 
 /// Copy the files and directories under `from` to `to`; a symbolic link is
 /// recorded as `<name>.symlink` holding its target, never followed.
-fn copy_tree(from: &Path, to: &Path) {
+pub fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("the evidence copy's directory");
     let Ok(entries) = std::fs::read_dir(from) else {
         return;
