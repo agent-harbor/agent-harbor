@@ -27,7 +27,8 @@
  * 6. "a question form's own script still runs": chart-with-control in the
  *    sandboxed frame runs its script (draws and redraws its chart through
  *    the kit), its submit is the kit's as in a script-free form, and it
- *    submits (its portable false verdict is question-kit.test.ts's).
+ *    submits (its portable verdict is question-kit.test.ts's: an inline
+ *    script is inside the subset, AFB-AREQ6).
  *
  * Usage: npx tsx scripts/question-kit-visual-check.ts --storybook-url <url> --out <dir>
  *        [--update-baseline] [--skip-storybook | --only-storybook]
@@ -756,7 +757,7 @@ async function themeSwitchCheck(page: Page): Promise<void> {
 }
 
 async function ownScriptCheck(page: Page): Promise<void> {
-  // Its verdict, portable false for its script, is the validator's, checked
+  // Its verdict, portable (an inline script, AFB-AREQ6), is the validator's, checked
   // in src/__tests__/question-kit.test.ts (no browser needed).
   await openStory(page, 'components-taskdetails-feedbackformframe--kit-form', 'dark');
   const kitFill = await submitFill(await formFrame(page));
