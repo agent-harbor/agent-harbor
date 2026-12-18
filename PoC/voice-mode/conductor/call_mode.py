@@ -50,7 +50,7 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass
-from typing import Callable
+from typing import Awaitable, Callable
 
 from audio_io import OUT_RATE
 from conductor import Conductor
@@ -621,6 +621,11 @@ class CallConductor(Conductor):
         self.brain_outcome: dict[int, str] = {}
         self.open_items: list[dict] = []
         self.end_turn = None  # the turn whose words were an end phrase
+        # What runs between the talker's reply to an end phrase and the call's end
+        # (call_server.py: a single call's verdict read back before it closes,
+        # Voice-Read-Back.md § What Is Read Back); `closing` once it has started.
+        self.before_end: Callable[[], Awaitable[None]] | None = None
+        self.closing = False
         self._timers: list[asyncio.Task] = []
         self.state = None
         # The call's language (CallLanguage): its opening, note item, follow-up and the
@@ -842,7 +847,7 @@ class CallConductor(Conductor):
             command = parse_inbox_command(text) if self.commands and self.multi else None
             if command == "end" and self.end_turn is None:
                 self.end_turn = event.get("turn")
-                self._timers.append(asyncio.create_task(self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
+                self._timers.append(asyncio.create_task(self._close_after_grace()))
                 self._maybe_end_after_reply()
                 return
             if command in ("skip", "back") and self.next_turn is None:
@@ -851,8 +856,7 @@ class CallConductor(Conductor):
                 return
             if self.language.end(text) and self.end_turn is None:
                 self.end_turn = event.get("turn")
-                self._timers.append(asyncio.create_task(
-                    self._end_after(END_REPLY_GRACE_SECS, "user_requested")))
+                self._timers.append(asyncio.create_task(self._close_after_grace()))
                 self._maybe_end_after_reply()
             elif self._read_back is not None and self._read_back[0] == event.get("turn", 0) - 1:
                 decided = read_back_decision(self._read_back[1], text)
@@ -971,7 +975,23 @@ class CallConductor(Conductor):
             return
         replies = [r for r in self.responses.values() if r["kind"] == "reply" and r["turn"] == self.end_turn]
         if replies and all(r.get("done") for r in replies) and not self.player.playing:
-            asyncio.get_running_loop().create_task(self.end("user_requested"))
+            asyncio.get_running_loop().create_task(self._close_after_end_phrase())
+
+    async def _close_after_grace(self):
+        """The talker's reply to an end phrase never heard in the grace: the close starts
+        anyway. Once it has started (`before_end` may read a verdict back for longer than
+        the grace), the grace ends nothing."""
+        await asyncio.sleep(END_REPLY_GRACE_SECS)
+        await self._close_after_end_phrase()
+
+    async def _close_after_end_phrase(self):
+        """The end phrase's close, once: `before_end` first, when set, then the call's end."""
+        if self.closing or self.ended:
+            return
+        self.closing = True
+        if self.before_end is not None:
+            await self.before_end()
+        await self.end("user_requested")
 
 
 class WsOutput:
