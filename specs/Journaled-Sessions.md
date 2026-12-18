@@ -1,8 +1,6 @@
 # Journaled Sessions
 
-> **Status:** _Approved 2026-12-18 by ZK (journaled sessions)._ Two passages are still ☐ pending, marked
-> where they stand: the Manager's standing state as a resource, and the ACP
-> entry point's two modes. Not built. The Manager's
+> **Status:** _Approved 2026-12-18 by ZK (journaled sessions)._ Not built. The Manager's
 > journal machinery that this spec generalizes is specified and partly built in
 > [Manager-Agent.md](Manager-Agent.md); the delta between that machinery and this
 > spec is the work of
@@ -588,7 +586,7 @@ configuration is the [three-part context](Manager-Agent.md#the-managers-three-pa
 | ----------------------------------------------------------------------------------------------------- | ----------------------------------------- |
 | `manager-behavior-paths`                                                                              | `[[resources]]`, in order                 |
 | `workspace-index-path`                                                                                | `[[resources]]`, after the Behavior Files |
-| `<manager-journal-dir>/standing-state.org`                                                            | `[[resources]]`, after the Index (☐)      |
+| `<manager-journal-dir>/standing-state.org`                                                            | `[[resources]]`, after the Index          |
 | `manager-journal-dir`, a role's seed scope                                                            | `[[journals]]` `dir`, `scope`             |
 | `manager-journal-retain-tokens`                                                                       | the journal's `tail-tokens`               |
 | `manager-journal-window-tokens`                                                                       | `[reset] threshold-tokens`                |
@@ -597,11 +595,8 @@ configuration is the [three-part context](Manager-Agent.md#the-managers-three-pa
 | the FM-AREQ28 distillation prompt                                                                     | `distill-prompt`                          |
 | `conversation-stickiness-secs`, `manager.event-forking-ttl`, `max-tokens-in-fork`, `busy-fork-policy` | `[answering]`                             |
 
-☐ Pending (2026-12-18): `standing-state.org` is a resource, after the
-Workspace Index, so its rewrites reach the base context as diffs. The Manager's
-seed holds it in each fork's input part (part 7 of
-[The seed](Manager-Agent.md#the-seed-fixed-order-append-only)) until this
-passage is approved.
+`standing-state.org` is a resource, after the Workspace Index, so its rewrites
+reach the base context as diffs (_Approved 2026-12-18 by ZK (journaled sessions)._).
 
 The Manager's strategy prompt is the Manager role prompt; it has no charter, its
 Behavior Files being its charter. Everything Manager-only (the Manager claim,

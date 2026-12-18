@@ -288,7 +288,7 @@ _Superseded (operator decision, 2026-11-13): this requirement delivered the delt
 live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
-☐ Proposed 2026-12-18, approval pending: the "delta notifications" of
+_Approved 2026-12-18 by ZK (journaled sessions)._ the "delta notifications" of
 [Journaled-Sessions.md](Journaled-Sessions.md#delta-notifications) are these same
 entries and deltas, appended to the base context a mechanism keeps (the proxy-fed
 baseline's feed turns) or to the next fresh spawn's seed. The base context is the
@@ -1702,7 +1702,7 @@ The Manager is a [journaled session](Journaled-Sessions.md) whose records are th
 three file groups: the Workspace Index and the Behavior Files are its watched resources and
 the Manager Journal is its journal
 ([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
-☐ proposed 2026-12-18, approval pending). This section and the next state the Manager's
+_Approved 2026-12-18 by ZK (journaled sessions)._). This section and the next state the Manager's
 configuration of that strategy.
 
 Every spawned Manager session is seeded with **three file groups**, in the fixed
@@ -2591,7 +2591,10 @@ which we should have suitable UI."
    only with an Agent Harbor release.
 3. The Manager Behavior Files, in the order of `manager-behavior-paths`, each
    directory's files by path.
-4. The Workspace Index.
+4. The Workspace Index, then `standing-state.org`, a resource of the Manager's
+   journaled session whose rewrites reach the seed as diffs in part 6
+   ([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
+   _Approved 2026-12-18 by ZK (journaled sessions)._).
 5. The journal, from the baseline (§ Zero-Compaction Rolling Session Restart) on,
    one entry after another in the order the entries were added to the workspace
    root repository's history. That order is append-only on a direct-push `latest`
@@ -2607,7 +2610,7 @@ which we should have suitable UI."
    there is an entry no journal part's cache depends on them, and folding them puts
    the files in parts 3 and 4 rather than as creation diffs in part 6.
 7. What changes on every spawn, after the seed and outside the shared prefix:
-   `standing-state.org`, which is rewritten in place; the Manager context's
+   the Manager context's
    uncommitted work, its new entries by file name and then each edited index or
    Behavior File as one diff against the last commit; and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
@@ -3145,7 +3148,7 @@ and the WebUI and TUI list the active conversations at the top of the left tree
   - a fork to answer each input;
   - a sticky session for a live back-and-forth.
 
-  ☐ Proposed 2026-12-18, approval pending: the strategy is the **journaled session**, specified
+  _Approved 2026-12-18 by ZK (journaled sessions)._ the strategy is the **journaled session**, specified
   in [Journaled-Sessions.md](Journaled-Sessions.md): persisted records (watched resources and
   journals) seed a base context, and a fork of it answers each input.
 

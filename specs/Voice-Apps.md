@@ -115,8 +115,8 @@ operator's ruling of 2026-11-27):
 
 - **`session`:** each trigger starts an ordinary session, as
   [Voice Apps](#voice-apps) describes. Its context is its prompt and what happens in it.
-- **`journal`:** the app is a [journaled session](Journaled-Sessions.md) (☐ proposed 2026-12-18,
-  approval pending): its persisted records seed a base context, and a short-lived fork of it
+- **`journal`:** the app is a [journaled session](Journaled-Sessions.md) (_Approved 2026-12-18 by ZK
+  (journaled sessions)._): its persisted records seed a base context, and a short-lived fork of it
   answers each trigger. The app's `records` key names its records configuration, a file of its
   Extension ([Journaled-Sessions.md → The records configuration](Journaled-Sessions.md#the-records-configuration)),
   and the app's `id` is the journaled session's handle (_Approved 2026-12-18 by ZK (journaled sessions)._). The strategy is specified there and not
