@@ -4321,6 +4321,43 @@ pub struct InboxItem {
     /// What the Manager did with the item, when it acted on it (FM-AREQ55).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_disposition: Option<InboxManagerDisposition>,
+    /// Whether the item is a question a running agent is blocked on now: a
+    /// `blocked_question` whose session's agent process is live (not
+    /// stopped, interrupted, completed, failed or cancelled). Such an item
+    /// ranks above every other item, since answering it unblocks a running
+    /// agent (`specs/Inbox-Prioritization.md` § "Live blocking questions",
+    /// IP-AREQ R94). Always serialized; `false` from a server that predates
+    /// it.
+    #[serde(default)]
+    pub blocking_live: bool,
+    /// The question as the agent asked it, for a `blocked_question`: its
+    /// kind, prompt and options (with their ids, which an answer may name in
+    /// `optionIds`), so another surface can render the agent's own choices.
+    /// Absent when the server recorded no question event for the wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_payload: Option<InboxQuestionPayload>,
+}
+
+/// An inbox item's `questionPayload`: the question its agent is blocked on,
+/// as the agent's question event carried it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxQuestionPayload {
+    pub kind: SessionAgentQuestionKind,
+    pub prompt: String,
+    /// The options, in the agent's order; empty for `free_form` and an
+    /// unlabelled `confirmation`.
+    #[serde(default)]
+    pub options: Vec<SessionAgentQuestionOption>,
+    /// Whether more than one option may be chosen (`multi_choice`).
+    #[serde(default)]
+    pub multi_select: bool,
+    /// Whether the agent drew the question in its own terminal UI (a
+    /// native-TUI park, answered by keystrokes the recorder types) rather
+    /// than asking it over a control protocol.
+    #[serde(default)]
+    pub native: bool,
 }
 
 /// The claimant the operator's own hold on an item is named by: the user's

@@ -609,6 +609,9 @@ one level.
 Each boost has an end time, called its **deadline** below; a session with both
 reasons uses the later one. The selector orders the inbox as follows:
 
+0. **Live blocking questions first** (IP-AREQ-R94 below). A `blocked_question`
+   whose agent process is running now (`blockingLive`) comes before every other
+   item, whatever its level.
 1. **Effective priority.** It starts as the session's priority level. A boost raises
    it one level, from `low` to `normal` or from `normal` to `high`, for an item whose
    agent is stopped (see [Inbox Items](#inbox-items)) or whose request the agent
@@ -630,6 +633,43 @@ ones, and is configurable. An item whose cache has less time left than the reach
 margin is `expiring`, loses its cache boost, and is shown as "cache likely to expire
 before you finish". The selector stops pushing the user toward a cache that cannot
 be saved.
+
+### Live blocking questions
+
+#### IP-AREQ-R94: a question a running agent is blocked on leads the inbox [status:approved]
+
+_Approved 2026-12-18 by the operator (Ledger R94): "answering a native question
+unblocks the delivery of notifications"._
+
+A `blocked_question` item carries `blockingLive: true` when its session's
+status is `running`: the agent's process is alive and stopped on the question,
+and an answer unblocks it at once, along with the notifications queued for it.
+Every other status (`stopped`, `interrupted`, `paused`, `completed`, `failed`,
+`cancelled`, …) gives `false`. A question parked by an agent that has exited
+stays in the inbox (it outlives its agent,
+[Session-Activity-States.md](Session-Activity-States.md#a-question-outlives-its-agent)),
+but below every live one.
+
+- **Order.** Rule 0 of [Order](#order): live blocking questions come first,
+  above an `urgent` item and an async feedback request; among themselves the
+  other rules order them. The explanation starts "Running agent blocked on it".
+  The fleet merge applies the same rule first, by the items' `blockingLive`.
+- **The question itself.** The item carries `questionPayload` when the
+  server recorded the agent's question event: `kind`, `prompt`, `options`
+  (each with the `id` an answer may name in `optionIds`), `multiSelect`, and
+  `native` (the agent drew it in its own terminal and the recorder types the
+  answer). The server keeps the latest question per session from the live
+  events; after a restart it reads a live blocking question's event once.
+- **Filtering.** `GET /api/v1/inbox?live_blocking=true` and
+  `ah inbox list --live-blocking` list only these items, with their positions
+  in the whole order.
+- **Answering.** `ah inbox answer <item> <text>` and
+  `POST /api/v1/sessions/{id}/feedback/{request}/respond` type the answer;
+  the recorder's confirmation resumes the session, which ends the item.
+  Through a daemon the answer for a connected server's item goes to that
+  server; on a hub, the answer for a session a daemon runs goes to that
+  daemon over its reverse stream (`questionAnswer`), which checks the question
+  is still held there.
 
 ### Stability
 
@@ -836,7 +876,7 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   (it is not part of the response), so the merged order cannot be recomputed
   from scratch. It is a merge of the servers' lists, each already in its
   server's order: repeatedly take the best of the lists' first items, by rules
-  1 to 4 and 6 of [Order](#order) as the items show them (`effectivePriority`,
+  0 to 4 and 6 of [Order](#order) as the items show them (`blockingLive`, `effectivePriority`,
   `boost` and its `deadline`, `kind`: stopped before async feedback,
   `enteredAt`), and on a tie the local item, then servers by name.
   Comparing only the lists' first items keeps each server's order intact and
@@ -863,7 +903,9 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   to its server, as for the server's sessions on the merged session list.
   As implemented: opening works (the merged session list and the session page
   serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
-  of a fleet session) is the server's own, sent with the catalog entry's
+  of a fleet session) is the server's own, as is an answer to a held
+  question (`POST /api/v1/sessions/{id}/feedback/{request}/respond`, relayed
+  with the server's answer body), sent with the catalog entry's
   credential and answered with the server's session plus its origin labels;
   the daemon refuses an invalid body itself, and relays the server's refusal
   or answers 503 when the server is not reachable. An item with no `session`

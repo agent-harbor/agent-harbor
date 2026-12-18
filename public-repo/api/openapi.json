@@ -17497,6 +17497,10 @@
               }
             ]
           },
+          "blockingLive": {
+            "type": "boolean",
+            "description": "Whether the item is a question a running agent is blocked on now: a\n`blocked_question` whose session's agent process is live (not\nstopped, interrupted, completed, failed or cancelled). Such an item\nranks above every other item, since answering it unblocks a running\nagent (`specs/Inbox-Prioritization.md` § \"Live blocking questions\",\nIP-AREQ R94). Always serialized; `false` from a server that predates\nit."
+          },
           "boost": {
             "oneOf": [
               {
@@ -17646,6 +17650,17 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "questionPayload": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxQuestionPayload",
+                "description": "The question as the agent asked it, for a `blocked_question`: its\nkind, prompt and options (with their ids, which an answer may name in\n`optionIds`), so another surface can render the agent's own choices.\nAbsent when the server recorded no question event for the wait."
+              }
+            ]
           },
           "requestId": {
             "type": [
@@ -17870,6 +17885,37 @@
           "surface": {
             "type": "string",
             "description": "Where it was captured (`phone-app`, `webui`, …)."
+          }
+        }
+      },
+      "InboxQuestionPayload": {
+        "type": "object",
+        "description": "An inbox item's `questionPayload`: the question its agent is blocked on,\nas the agent's question event carried it.",
+        "required": [
+          "kind",
+          "prompt"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SessionAgentQuestionKind"
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen (`multi_choice`)."
+          },
+          "native": {
+            "type": "boolean",
+            "description": "Whether the agent drew the question in its own terminal UI (a\nnative-TUI park, answered by keystrokes the recorder types) rather\nthan asking it over a control protocol."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionAgentQuestionOption"
+            },
+            "description": "The options, in the agent's order; empty for `free_form` and an\nunlabelled `confirmation`."
+          },
+          "prompt": {
+            "type": "string"
           }
         }
       },

@@ -137,6 +137,44 @@ and its session list carries none of these fields (same section). A question on 
 item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
 
+### Native questions need positive proof
+
+#### SAS-AREQ-R94: a native question is a picker the agent drew, and a later turn end retires it [status:approved]
+
+_Approved 2026-12-18 by the operator (Ledger R94): native questions are the
+inbox's highest layer, so a false one must never be raised._
+
+A question an agent draws in its own terminal (the recorder's native-TUI park,
+request `<session>:native-question:<n>`) is raised only on **positive proof** that
+an interactive prompt is on screen:
+
+- The agent's tool call (`AskUserQuestion`, `request_user_input`,
+  `ask_question`, `ask_user`) seen by the LLM proxy is authoritative for the
+  question's content; the screen confirms that it is drawn.
+- Read from the screen alone, a Claude Code picker counts only with its own
+  frame: its key footer (`Enter to select`, `Esc to cancel`, …) under its
+  options or its top rule above them, and no live composer (a `❯` row under a
+  rule) below them, since a picker replaces the composer. A prompt that is a
+  transcript row (a turn's footer `✻ Worked for 4s · done`, a `⎿` notice such
+  as a usage limit, a `⏺` message such as unfinished background tasks) is never
+  a question. A message submitted into an idle session, echoed as `❯ <text>` with
+  its wrapped rows indented under it, is therefore not a cursor and options.
+
+A native question's wait ends:
+
+- when it leaves the screen without an answer (the recorder publishes a
+  resume by an unknown deliverer);
+- when a later turn end is recorded (an agent never ends its turn while its own
+  picker waits): the wait becomes that turn end;
+- as any question's does (§ A question outlives its agent).
+
+The fold also undoes a native park whose question is a transcript row, which a
+recorder before this rule could raise: the session keeps the wait it had before
+the park (fold version 4 refolds the kept rows). A question parked by an agent
+that has exited outlives it as before, and the inbox marks only a running
+agent's question as blocking live
+([Inbox-Prioritization.md § Live blocking questions](Inbox-Prioritization.md#live-blocking-questions)).
+
 ### An expired login
 
 > _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr. Serves
