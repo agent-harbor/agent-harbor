@@ -5,7 +5,7 @@
   :last_updated: 2026-12-18
   :current_milestone: CACP-M0
   :manager: @agy-cloud-mgr
-  :next_steps: CACP-AREQ1..6 and CACP-D1..D4 approved 2026-12-18 (q-20261217T213650-75a65d) and merged to agents. CACP-M1 (core capture pipeline + AHR/SSE bridge + ah ask session/load) dispatched to gpu-server-002:cacp-m1-core-bridge@agy-cloud-mgr; CACP-M0 provider wire probes run alongside to unblock M2..M4.
+  :next_steps: CACP-M1 (core capture pipeline, AHR/SSE bridge, ah cloud attach, ah ask --attach / session/load) landed on agents with its Wire Surfaces spec subsection approved (q-20261218T044852-73b2e4). Next: CACP-M0 provider wire probes, then CACP-M2..M4 provider drivers on the CloudCaptureDriver trait (attach answers 501 until a service has one).
   :executive_summary: Real-time, structured event capture from all five cloud coding providers (Claude Code Web, Codex, Cursor/Grok Build, Copilot, Antigravity) and ah ask web-chat automations — supporting both starting new sessions and attaching to existing sessions — normalized into canonical ah-rest-api-contract::SessionEvent, persisted in events.ahr, and delivered live over WebUI SSE.
   :END:
 
@@ -21,7 +21,7 @@
    | Milestone | Executor (host:window@manager) | Workspace | Depends on |
    |-----------+--------------------------------+-----------+------------|
    | CACP-M0 Spec approval & provider wire probes | m4:agy-cloud-mgr (approval + probes) | ~/campaigns/cacp-spec-draft | none |
-   | CACP-M1 Core capture pipeline, AHR/SSE bridge & `ah ask` `session/load` attach | gpu-server-002:cacp-m1-core-bridge@agy-cloud-mgr | ~/campaigns/cacp-m1-core-bridge | CACP-M0 |
+   | CACP-M1 Core capture pipeline, AHR/SSE bridge & `ah ask` `session/load` attach | xps-nixos:cacp-m1-core-bridge@agy-cloud-mgr (restored after gpu-server-001 reset; builds on nixos-ci-bare-003) | ~/campaigns/cacp-m1-core-bridge | CACP-M0 |
    | CACP-M2 Claude Code Web & Codex native full-fidelity streams + attach | unassigned (fresh driver on approval) | | CACP-M1 |
    | CACP-M3 Cursor / Grok Build live capture & attach (API + Electron/CDP fallback) | unassigned (fresh driver on approval) | | CACP-M1 |
    | CACP-M4 Copilot & Antigravity live capture & attach (API/CLI + Electron/CDP fallback) | unassigned (fresh driver on approval) | | CACP-M1 |
@@ -59,7 +59,7 @@
 
 ** CACP-M1: Core capture pipeline, AHR/SSE bridge & `ah ask` `session/load` attach
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: CACP-M0
    :END:
 
@@ -72,38 +72,95 @@
    `ah ask --attach` to `ah acp agent chat`.
 
 *** Deliverables
-    - [ ] `crates/ah-cloud-sessions`: define `CapturedCloudEvent`, `CaptureCursor`, `CaptureTransportTier`, `AttachSpec`, and `CloudEventStream` trait; implement `CloudEventNormalizer` mapping to canonical `ah_rest_api_contract::SessionEvent` without modifying existing SSZ union indices.
-    - [ ] `crates/ah-rest-server`: add `CloudCaptureRegistry` enforcing a single observer per `(ServiceId, external_session_id)`, atomic `0600` `cloud-cursor.json` persistence with idempotent `(provider, external_id, provider_event_id)` dedup, `AhrEventWriterRegistry` persistence into `events.ahr`, live SSE fanout, and `POST /api/v1/cloud/sessions/attach` + `ah cloud attach`.
-    - [ ] `electron-app/src/main/automation-rpc.ts` + `crates/ah-cli/src/chat_acp_agent.rs`: add `attachSession`, `observeSessionEvents`, `detachSession`; advertise `loadSession: true` in `ah acp agent chat` and wire `ah ask --attach <url-or-id>` to replay history then stream live events without closing the remote thread on detach.
-    - [ ] Credential/cookie scrubbing filter tested across all captured event payloads before normalization.
+    - [X] `crates/ah-cloud-sessions`: define `CapturedCloudEvent`, `CaptureCursor`, `CaptureTransportTier`, `AttachSpec`, and `CloudEventStream` trait; implement `CloudEventNormalizer` mapping to canonical `ah_rest_api_contract::SessionEvent` without modifying existing SSZ union indices.
+    - [X] `crates/ah-rest-server`: add `CloudCaptureRegistry` enforcing a single observer per `(ServiceId, external_session_id)`, atomic `0600` `cloud-cursor.json` persistence with idempotent `(provider, external_id, provider_event_id)` dedup, `AhrEventWriterRegistry` persistence into `events.ahr`, live SSE fanout, and `POST /api/v1/cloud/sessions/attach` + `ah cloud attach`.
+    - [X] `electron-app/src/main/automation-rpc.ts` + `crates/ah-cli/src/chat_acp_agent.rs`: add `attachSession`, `observeSessionEvents`, `detachSession`; advertise `loadSession: true` in `ah acp agent chat` and wire `ah ask --attach <url-or-id>` to replay history then stream live events without closing the remote thread on detach.
+    - [X] Credential/cookie scrubbing filter tested across all captured event payloads before normalization.
+
+*** Spec Changes
+    - spec: specs/Cloud-Session-Event-Capture.md
+      sections: Normalization, Deduplication & Fidelity Tiers; Wire Surfaces
+      summary: Pins the concrete wire surfaces of capture and attach: the attach/detach REST bodies and the derived Agent Harbor session id, the `ah cloud attach|detach` and `ah ask --attach` CLI, ACP `session/load` targeting with the `login_required` handoff and `_ah/chat/detach`, the `cloud.capture.*` observation names, the `cloud-cursor.json` format, and the Electron host's attachment reuse and event ids. The other hunks only re-align tables and emphasis markup and add a `cspell:words` comment.
+      commits: 04e05ab008
+      approval: approved 2026-12-18 by the operator (relayed by agy-cloud-mgr; fleet-ask question q-20261218T044852-73b2e4)
 
 *** Verification
     #+begin_src yaml
     - test_name: cacp_normalizer_preserves_ssz_union_and_maps_all_variants
+      file: crates/ah-cloud-sessions/tests/cloud_capture_normalizer.rs
       description: Unit test in `crates/ah-cloud-sessions` verifying every `CapturedCloudEvent` variant maps to canonical `ah_rest_api_contract::SessionEvent` and pre-existing SSZ golden bytes round-trip identically.
-      status: pending
-      vacuity_guard: assert >=12 distinct `SessionEvent` variants are produced and verified against pre-CACP SSZ union golden fixtures.
+      status: passing 2026-12-18 (nixos-ci-bare-003, origin/agents 5aaa248d7d + 04e05ab008)
+      vacuity_guard: assert >=12 distinct `SessionEvent` variants are produced and verified against pre-CACP SSZ union golden fixtures (`tests/golden/cacp_normalizer_ssz.json`, selector table independent of the code under test).
       negative_control: an unknown or unmapped synthetic event is rejected or explicitly logged as degraded, never fabricated as `ToolUse`.
-      falsifying_mutation: reordering or removing a variant mapping in `CloudEventNormalizer` turns the SSZ round-trip or variant-coverage assertion red.
+      falsifying_mutation: reordering or removing a variant mapping in `CloudEventNormalizer` turns the SSZ round-trip or variant-coverage assertion red. Applied 2026-12-18 as `Thought` mapped to `Log` in `normalize.rs`: RED (exit 100), restored GREEN.
+    - test_name: cacp_scrubber_strips_credentials_from_every_captured_payload
+      file: crates/ah-cloud-sessions/tests/cloud_capture_normalizer.rs
+      description: A CDP debug URL, Anthropic and GitHub keys, a `Bearer` header and a cookie written into every free-text field of all 21 captured payload variants (and the provider event id) reach neither the normalized events' JSON nor their SSZ bytes after `scrub_event`.
+      status: passing 2026-12-18 (nixos-ci-bare-003)
+      vacuity_guard: asserts `scrub_event` reported at least one scrubbed value per payload variant (`scrubbed_fields >= PAYLOAD_VARIANTS`), so the secrets were really there to remove.
+      falsifying_mutation: `scrub_event` returning `Ok(0)` without touching the payload: RED (exit 100), restored GREEN.
     - test_name: cacp_registry_dedup_cursor_and_single_observer_fanout
+      file: crates/ah-rest-server/tests/cloud_capture.rs
       description: Integration test in `crates/ah-rest-server` attaching two callers and three concurrent SSE subscribers to a mock `CloudEventStream`, restarting mid-stream with overlapping event IDs, and asserting one upstream observer, zero duplicate `events.ahr` entries, and identical ordered SSE delivery across all three clients.
-      status: pending
+      status: passing 2026-12-18 (nixos-ci-bare-003; real server, SQLite, recordings dir, SSE over loopback TCP)
       vacuity_guard: assert the mock stream observer counter equals exactly 1 while 3 SSE clients each receive all N unique events in order.
       negative_control: passing a second distinct external session ID spawns a second observer (counter == 2).
-      falsifying_mutation: disabling dedup in `CloudCaptureRegistry` causes duplicate events after restart and fails the count assertion; removing registry coalescing increments observer count to 2 and fails.
+      falsifying_mutation: disabling dedup in `CloudCaptureRegistry` causes duplicate events after restart and fails the count assertion; removing registry coalescing increments observer count to 2 and fails. Both applied 2026-12-18: RED (exit 100) each, restored GREEN.
+      allowed_mocks: the provider is a scripted `CloudCaptureDriver` (no cloud service is contacted; it counts the observers it opens). Scrubbing, dedup, normalization, the cursor file, the session store, `events.ahr` and SSE are the real code.
     - test_name: cacp_degraded_fidelity_emits_explicit_observation
+      file: crates/ah-rest-server/tests/cloud_capture.rs
       description: Integration test injecting auth expiry and selector drift into a mock `browser_cdp` stream, asserting `SessionActivityObservation` (degraded) and `LoginRequired` are emitted on SSE while capture steps down to `coarse_poll` without crashing or emitting synthetic tool calls.
-      status: pending
+      status: passing 2026-12-18 (nixos-ci-bare-003)
       vacuity_guard: assert both the degraded observation and subsequent `coarse_poll` status event arrive on SSE.
       negative_control: healthy `browser_cdp` stream emits zero degraded observations.
-      falsifying_mutation: swallowing the transport error instead of emitting `FidelityDegraded` fails the SSE assertion.
+      falsifying_mutation: swallowing the transport error instead of emitting `FidelityDegraded` fails the SSE assertion. Applied 2026-12-18 in `CloudEventCapture` (`stream.rs`): RED (exit 100), restored GREEN.
+      allowed_mocks: the scripted `CloudCaptureDriver` fails with the transport errors a real tier reports (HTTP 401, selector drift); a real browser session cannot be made to expire on demand.
     - test_name: cacp_ah_ask_attach_replays_history_and_streams_live
+      file: crates/ah-cli/tests/chat_acp_attach.rs
       description: Integration test for `ah acp agent chat` (`session/load`) and `automation-rpc.ts` `attachSession` against a mock Electron RPC host verifying prior turns replay in order, live `observeSessionEvents` follow without duplication, and `detachSession` leaves the remote thread intact.
-      status: pending
+      status: passing 2026-12-18 (nixos-ci-bare-003; real `ah` binary driven by the ACP SDK client)
       vacuity_guard: assert both historical turn 1 and newly streamed live delta for turn 2 arrive as ACP `session/update` notifications in order.
-      negative_control: attaching to an expired login returns structured `login_required` with CDP handoff metadata instead of hanging.
-      falsifying_mutation: dropping history replay before subscribing to live events misses turn 1 and fails the test.
+      negative_control: attaching to an expired login returns structured `login_required` with CDP handoff metadata instead of hanging (`cacp_ah_ask_attach_login_expired_is_structured`, same file, passing).
+      falsifying_mutation: dropping history replay before subscribing to live events misses turn 1 and fails the test. Applied 2026-12-18 in `chat_acp_agent.rs`: RED (exit 100), restored GREEN; also disabling id dedup in `ChatAttachment` (`chat_attach.rs`): RED (exit 100), restored GREEN.
+      allowed_mocks: the Electron automation host is a stdio JSON-RPC stand-in (`AH_ELECTRON_PATH`); the host's own attach logic is covered by `session-attach.test.ts` below.
+    - test_name: the live differ reports new user turns, assistant growth and completion once
+      file: electron-app/src/main/browser-automation/__tests__/session-attach.test.ts
+      description: The automation host's pure attach logic (`session-attach.ts`): conversation ids from URLs, request validation, history ids and cursor resume, the live turn differ, and one attachment per profile and conversation.
+      status: passing 2026-12-18 (nixos-ci-bare-003, Playwright `unit` project)
+      vacuity_guard: asserts the exact ordered `completed` / `user_message` / `text_delta` events for a scripted sequence of page snapshots, with distinct ids.
+      negative_control: an unchanged page, and a shrunken re-render, yield no events (the history is never re-reported).
     #+end_src
+
+*** Implementation Details
+    - `ah-cloud-sessions::capture` holds the provider-independent half. `events.rs` defines `CapturedCloudEvent` (21 payload kinds) and `CaptureTransportTier`; `target.rs` defines `AttachSpec` (id, or `https` URL whose last segment is the id), `CaptureTarget` and `CaptureCursor`; `stream.rs` defines the `CloudEventStream` / `CloudCaptureDriver` traits and `CloudEventCapture`, which opens the best tier and on any tier failure queues an explicit `FidelityDegraded` event (failing tier, cause, fallback) before continuing on the fallback, never a silent gap and never an invented event.
+    - `scrub.rs` is field-agnostic: it serializes the payload to JSON, scrubs every string leaf and blanks every credential-named key, then decodes it back, so payload variants added later are covered without touching it.
+    - `normalize.rs` (`CloudEventNormalizer`) maps only onto `SessionEvent` variants the union already has (CACP-D2, wire rule 3 of `specs/Session-Events.md`); cloud-only metadata (tier, degraded cause, provider status) rides `SessionActivityObservation` with the `cloud.capture.*` names the spec's Wire Surfaces lists. No SSZ union change.
+    - `ah-rest-server::cloud_capture` (`CloudCaptureRegistry`) keys one capture loop per `(ServiceId, external_session_id)`; a second attach joins it. Each event runs scrub, dedup against the cursor's `seen` set, normalize, then the session store (which writes `events.ahr` through `AhrEventWriterRegistry` and broadcasts on `GET /api/v1/sessions/{id}/events`, so there is no separate endpoint), then the atomic `0600` rewrite of `cloud-cursor.json`. The cursor is written after persistence: at-least-once on crash, never a loss. Detach stops the local observer only.
+    - `handlers/cloud_capture.rs` serves `POST /api/v1/cloud/sessions/{attach,detach}` behind the server's normal authentication; the AH session id is derived from `(service, external id)` so a re-attach after a restart lands in the same recording.
+    - `ah-cli`: `cloud/attach.rs` adds `ah cloud attach|detach`; `chat_attach.rs` (`ChatAttachment`) is the shared Electron-host client for `ah ask --attach` and `ah acp agent chat`'s `session/load`, delivering each host event id once; `chat_acp_agent.rs` advertises `loadSession`, replays history before `session/load` returns, then streams live, and adds `_ah/chat/detach`. `ah-provider-acp` gains a `SessionUpdater` and structured error details for the `login_required` handoff.
+    - `electron-app`: `automation-rpc.ts` gains `attachSession` / `observeSessionEvents` / `detachSession`; the pure logic (ids, history cursor, live turn differ, one page per conversation) lives in `browser-automation/session-attach.ts` so it is unit-testable without a browser.
+    - Deviation: `cacp_ah_ask_attach_replays_history_and_streams_live` drives the real `ah` binary against a stand-in automation host rather than the real Electron host; the host side is covered separately by `session-attach.test.ts`. Real provider drivers arrive in CACP-M2..M4; M1 ships no driver, so `attach` answers `501` for every service until then.
+    - Observed while testing and filed, not changed here: `issues/2026-12-18-a-topic-follower-loses-the-event-that-carries-a-new-epoch.org`.
+    - The original driver's host (gpu-server-001) reset mid-commit; the staged tree was carried byte-identically (patch sha256 `71c14ede…`) onto origin/agents `5aaa248d7d` and re-verified on nixos-ci-bare-003; the one change made there replaces an `.cspell-words.txt` addition (that file is not read by `.cspell.json`) with a `cspell:words` comment in the spec.
+
+*** Key Source Files
+    - crates/ah-cloud-sessions/src/capture/mod.rs - capture module root and re-exports
+    - crates/ah-cloud-sessions/src/capture/events.rs - `CapturedCloudEvent`, payload kinds, `CaptureTransportTier`
+    - crates/ah-cloud-sessions/src/capture/target.rs - `AttachSpec`, `CaptureTarget`, `CaptureCursor`
+    - crates/ah-cloud-sessions/src/capture/stream.rs - `CloudEventStream`, `CloudCaptureDriver`, `CloudEventCapture` tier fallback
+    - crates/ah-cloud-sessions/src/capture/scrub.rs - credential/cookie/CDP-URL scrubber
+    - crates/ah-cloud-sessions/src/capture/normalize.rs - `CloudEventNormalizer` onto existing `SessionEvent` variants
+    - crates/ah-rest-server/src/cloud_capture.rs - `CloudCaptureRegistry`, cursor file, persistence pipeline
+    - crates/ah-rest-server/src/handlers/cloud_capture.rs - attach/detach REST routes
+    - crates/ah-cli/src/cloud/attach.rs - `ah cloud attach|detach`
+    - crates/ah-cli/src/chat_attach.rs - `ChatAttachment`, the Electron-host attach client
+    - crates/ah-cli/src/chat_acp_agent.rs - `session/load`, `loadSession`, `_ah/chat/detach`
+    - crates/ah-provider-acp/src/lib.rs - `SessionUpdater`, structured error details
+    - electron-app/src/main/automation-rpc.ts - `attachSession`, `observeSessionEvents`, `detachSession`
+    - electron-app/src/main/browser-automation/session-attach.ts - pure attach logic
+    - crates/ah-cloud-sessions/tests/cloud_capture_normalizer.rs - normalizer and scrubber tests
+    - crates/ah-rest-server/tests/cloud_capture.rs - registry and degraded-fidelity tests
+    - crates/ah-cli/tests/chat_acp_attach.rs - `session/load` attach tests
 
 ** CACP-M2: Claude Code Web & Codex native full-fidelity streams + attach
    :PROPERTIES:
