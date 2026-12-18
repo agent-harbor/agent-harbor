@@ -2991,7 +2991,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for request routing instead of direct API calls:
 
-- **Session Preparation**: Automatically prepares a routing session with the proxy using either a user-provided or randomly generated API key
+- **Session Preparation**: Automatically prepares a routing session with the proxy using either a user-provided or randomly generated API key. ☐ Target: a proxy with client authentication ([Remote-LLM-Proxy.md RLP-AREQ10](../Remote-LLM-Proxy.md#rlp-areq10)) says so in its `/health` answer; `ah` then sends the device proxy token from the device token store (as remote mode does, below) in `Proxy-Authorization`, under the conditions RLP-AREQ10 sets, and the agent gets the session key the proxy mints instead
 - **Credential Discovery**: For random keys, discovers credentials from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or common credential files (`.codex/auth.json`, `.config/claude/auth.json`)
 - **Provider Mapping**: Maps agent types to appropriate providers:
   - `codex` → OpenAI provider

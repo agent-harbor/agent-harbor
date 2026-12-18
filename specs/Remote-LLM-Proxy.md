@@ -372,6 +372,106 @@ head, before anything is forwarded, as for every other call.
   `connectInstance`, `proxyCommand`) pass the Cloud Code path policy while
   minting/revocation/settings-write methods stay refused `403`.
 
+<a id="rlp-areq10"></a>
+
+### RLP-AREQ10: The forwarding proxy authenticates its clients with the hub's device credentials
+
+☐ Target (SEC-861; operator decision, 2026-12-18: the forwarding proxy is
+secured with the credentials that secure the hub). `llm-api-proxy proxy`
+admits a client the way `serve-remote` does: by a device token the hub
+issued, verified by the hub.
+
+- **Client authentication.** `--token-verifier server:URL` (with
+  `--server-service-token-file`, `--token-cache-ttl`,
+  `--token-revalidate-interval` and `--state-dir`) and
+  `--token-verifier file:FILE` take the values, the files and the defaults
+  they take on `serve-remote`
+  ([LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)),
+  and the hub outage rule is the same (decision Q117). `--client-auth none`
+  turns client authentication off; it is accepted only by name. The public
+  `GET /health` answer states the mode,
+  `"client_authentication": "device-token"` or `"none"`.
+- **The bind.** The proxy refuses to start on an address that is not
+  loopback unless a token verifier is configured: `--client-auth none` with
+  a non-loopback `--host` is a start failure, as is a non-loopback `--host`
+  with neither. On loopback with neither option the proxy serves as before.
+  The proxy itself serves plain HTTP, so a client on another host reaches it
+  through a TLS terminator, by an `https://` URL.
+- **Two credentials, two kinds of route.** With a token verifier:
+  - `POST /prepare-session` and `POST /end-session` take only a device
+    token, in `Proxy-Authorization: Bearer <token>`. A missing header is
+    answered `407`; a malformed, unknown, revoked or expired token `401`; a
+    token the verifier cannot decide on and has never accepted `503` (Q117).
+    A session key presented there is an unknown token (`401`).
+  - The prepared session's key is minted by the proxy: 256 random bits,
+    returned once in the `/prepare-session` answer as `session_api_key`. A
+    request that names its own `api_key` is refused `400`
+    `client_chosen_session_key`. The key is bound to the device the token
+    resolved to and to the prepared session; `/end-session` ends only a key
+    of the device that presents the token.
+  - Every other route except `GET /health` and the admin routes (which keep
+    their own authentication) takes only a registered, unexpired session
+    key, in the header the agent sends its API key in
+    (`Authorization: Bearer`, `x-api-key`, `api-key`, or `x-goog-api-key`):
+    the LLM routes and
+    the provider-compatibility routes alike. No key, an unregistered or
+    expired key, or a device token is answered `401` before the body is read
+    and before any upstream connection; a request without a session is never
+    served on the proxy's own provider key.
+  - Refusals carry their real status, never `200` with an error body.
+- **Lifetime.** A session key ends at the first of: `/end-session` for it;
+  the refusal of its device token, which the proxy asks the hub about again
+  every `--token-revalidate-interval` seconds (default 30) once
+  `--token-cache-ttl` (default 30) has passed; `--session-key-idle-ttl`
+  without use (default 3 days); and `--session-key-max-ttl` after it was
+  minted (default 30 days; never extended). Revoking a device on the hub
+  therefore ends its session keys within `--token-cache-ttl` plus
+  `--token-revalidate-interval` (60 s with the defaults) while the hub
+  answers. While the hub does not answer, a session key keeps working on its
+  device token's last good answer, and new sessions for that device are
+  admitted on it too (Q117); once the hub answers again, a revocation it
+  reports ends the device's keys within the same bound.
+- **Custody.** No session key or device token is written to disk, to a log
+  or to an upstream request: logs name a key by `credential_digest`, and the
+  forwarded request carries only the upstream credential the proxy
+  resolves. The registry of session keys (their device, session and expiry)
+  is kept in memory, keyed by the SHA-256 digest of each key; the device
+  token is held in memory only, to revalidate it. The proxy's provider key
+  never leaves it. Request bodies are logged only with `--log-body`.
+- **Session paths (SEC-897).** A `/prepare-session` body names files and
+  directories on the proxy's host: a dynamic credential source's storage
+  directory and primary credential file, a browser backend's profile, the
+  session's account database, the monitor bootstrap's and the proxy note's
+  ledger and database, and the proxy note's drain endpoint. Each must lie
+  beneath one of the proxy's session path roots: the directories named by
+  `--session-path-root <DIR>` (repeatable), else the Agent Harbor
+  directories of the proxy's own user (`$AH_HOME`, else `~/.agent-harbor`;
+  the `agent-harbor` directory under its configuration, data and cache
+  directories; and its runtime socket directory). A path is accepted only
+  when it is absolute, has no `.` or `..` component, lies beneath a root,
+  and no existing component between that root and the path is a symbolic
+  link. Otherwise the request is refused `400` `session_path_outside_roots`
+  before any field is used, and nothing is read, created or opened. This
+  holds with or without client authentication.
+- **Credential sources (SEC-897).** A provider's dynamic credential source
+  makes the proxy read credential files on its own host. It is accepted only
+  by a proxy that serves no remote client: one without client authentication,
+  which listens on loopback only. A proxy with client authentication refuses
+  a `/prepare-session` naming one with `400` `credential_source_not_local`,
+  whichever address the request came from (a TLS terminator on the same host
+  connects from loopback), and the launcher sends none to such a proxy: a
+  remote device brings its credentials in the provider's headers.
+- **The launcher.** `ah agent start --llm-api-proxy-url` reads the proxy's
+  `GET /health` first. Only when it answers `"device-token"`, and only for a
+  proxy URL from the user's or the system's configuration or the
+  environment (never from a repository's or a task's configuration), and
+  only over `https://` or to a loopback address, does `ah` send the device
+  token from the device token store (the store and server that remote mode
+  uses), with no `api_key`, and hand the agent the minted key. It sends the
+  token on no redirect to another origin. With `"none"` it prepares the
+  session as before and sends no device token. A `/prepare-session` answer
+  that is not a success, or that carries an error, fails the launch.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |
@@ -474,7 +574,9 @@ The credentials that launch and run agent sessions never open the admin
 surface, and an admin credential never launches or carries a session:
 
 - **Device tokens** (`Proxy-Authorization`, the `DeviceTokenVerifier`) and
-  **session API keys** (`/prepare-session`'s `api_key`) are for sessions only.
+  **session API keys** (`/prepare-session`'s `api_key`, or on `proxy` with a
+  token verifier the key it mints, [RLP-AREQ10](#rlp-areq10))
+  are for sessions only.
   The admin check never consults the device verifier (so an admin token never
   reaches the server's introspection endpoint either); a device token or a
   session key presented on an admin route is an unknown token: `401` with a
@@ -1112,6 +1214,7 @@ in the file named.
 | Q117 | Operator decisions, 2026-11-10: an unanswered introspection keeps a token's last good answer (kept across restarts); only a server answer ends it           | [LLM-Request-Capture.md § Hub outages](LLM-Request-Capture.md#device-token-hub-outages)          |
 | Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q127 | An ACP client's `codex-acp` (Q96) carries the user's hook trust as Q101 does, in the bridge's `CODEX_CONFIG` object; not the deprecated bridge              | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q128 | Operator decision, 2026-12-18 (SEC-861): `proxy` admits clients by the hub's device tokens; the agent holds only a session key the proxy mints              | [RLP-AREQ10](#rlp-areq10)                                                                        |
 
 ## Open Questions
 
@@ -1129,6 +1232,27 @@ and Q64.
 
 Implemented (the processes run on separate `127.0.0.1` ports rather than in
 separate network namespaces, decision Q16):
+
+Target (RLP-AREQ10, the real `proxy` binary against a real hub verifier):
+no credential, an unregistered session key, an expired one (idle and
+absolute), the key of a device the hub has since revoked (within the stated
+bound), a session key on `/prepare-session`, a device token on an LLM route,
+a key on a provider-compatibility route it does not open, and a request
+naming its own `api_key` are each refused with their status, and nothing
+reaches the provider; a key minted for an authenticated `/prepare-session`
+is served; `/end-session` ends only the presenting device's key; the
+agent's request upstream carries neither the session key nor the device
+token; `proxy --host 0.0.0.0` without a token verifier, and with
+`--client-auth none`, fails to start. The launcher sends the device token
+only after `/health` answers `"device-token"`, never to an `http://`
+non-loopback URL, never across a redirect to another origin, and never for
+a proxy URL from a repository's or a task's configuration. Each check has a
+falsifying mutation. SEC-897: a path outside the session path
+roots, with a `..` component or through a symbolic link out of a root (the
+system password file as a primary credential file among them) is refused
+`400` and nothing is created; a credential source is refused by a proxy
+with client authentication even from loopback and taken by a loopback
+proxy without it.
 
 - **The admin surface** (Q110, `crates/llm-api-proxy/tests/admin_surface.rs`,
   the real binary on both commands): with no `--admin-auth` the status and

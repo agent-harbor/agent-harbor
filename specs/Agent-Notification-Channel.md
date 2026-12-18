@@ -1871,9 +1871,11 @@ is never reported as an LLM API call or as model tool use.
   without `.` or `..` components, named `synthesized-turns.jsonl`. One managed
   proxy serves sessions of many organizations, so it reads presence in the
   spec's `org_id`, never in its own environment. A session id means something
-  only inside its organization (the M1/M2 tenancy rule). `/prepare-session` is
-  unauthenticated, so a local caller can name any organization, session and
-  database. The bootstrap still answers only requests that carry the API key
+  only inside its organization (the M1/M2 tenancy rule). A proxy with client
+  authentication admits `/prepare-session` only from a device the hub
+  vouches for ([Remote-LLM-Proxy.md RLP-AREQ10](Remote-LLM-Proxy.md#rlp-areq10));
+  one serving loopback without it takes no credential there, so a local
+  caller can name any organization, session and database. The bootstrap still answers only requests that carry the API key
   registered with it, and the lookup is read-only. The caller can therefore
   change nothing but whether its own session is bootstrapped. It can learn one
   bit per registered session: whether that `(organization, session)` has a
