@@ -40,3 +40,15 @@
   =test_no_angle_bracket_or_look_alike_reaches_the_fenced_words= (tests/test_call_mode.py),
   one case per form above, written first. Decoding once, or leaving one
   look-alike pair out, fails it.
+
+  Revised 2026-12-18. The set is found by Unicode character name, not a
+  fixed list (=call_mode._BRACKET_NAME=: angle brackets, angle quotation
+  marks, left- and right-pointing angles and arrowheads, less-than and
+  greater-than signs), plus two letters shaped like brackets whose names do
+  not say so. A look-alike outside those names is not caught. A less-than
+  or greater-than sign is now said in words ("less than", "greater than",
+  "... or equal to"), and an arrow ("->", "=>", "<-") is dropped. Tests:
+  =test_a_bracket_found_by_its_unicode_name_is_dropped=,
+  =test_no_character_named_as_an_angle_bracket_or_sign_reaches_the_fenced_words=,
+  =test_a_less_than_or_greater_than_sign_is_said_in_words= and
+  =test_an_arrow_is_not_said_as_a_comparison=.
