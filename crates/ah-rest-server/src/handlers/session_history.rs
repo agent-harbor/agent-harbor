@@ -212,8 +212,9 @@ pub(crate) fn count_history_load_events(events: usize) {
 /// One event a reduced history keeps ([`load_session_history_reduced`]):
 /// what the merge needs of it and the caller's value.
 struct Reduced<T> {
-    /// Its time order key ([`chronological_keys`]): its own timestamp, since
-    /// a reduction keeps none of the events keyed by their neighbours.
+    /// Its time order key ([`chronological_keys`]): its own served
+    /// millisecond time, since a reduction keeps none of the events keyed by
+    /// their neighbours.
     key: u64,
     /// A 64-bit hash of the whole event ([`history_replay_key`]): the
     /// merge's duplicate check.
@@ -244,7 +245,7 @@ fn reduced<T>(event: &SessionEvent, reduce: fn(&SessionEvent) -> Option<T>) -> O
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(&history_replay_key(event));
     Some(Reduced {
-        key: event.timestamp(),
+        key: session_event_timestamp_ms(event),
         hash: hasher.finish(),
         status: match event {
             SessionEvent::Status(status) => Some(status.status.clone()),
