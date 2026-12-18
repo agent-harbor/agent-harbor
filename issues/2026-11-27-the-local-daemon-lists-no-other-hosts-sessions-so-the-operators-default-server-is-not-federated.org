@@ -192,3 +192,53 @@
 
   So AD-AREQ1 is still not met on m3. That is the operator's default
   server, and the operator considers it a bug.
+
+* 2026-12-19: the cause on m3 and m1-mini is macOS Local Network privacy (supersedes the 2026-12-18 conclusion for m3)
+
+  The 2026-12-18 entry above concluded that on m3 "the daemon does not
+  bring the fleet's sessions into its list". That is what happens, but its
+  cause is not the pull: on m3 the daemon has had no connection to the
+  hub at all. Its conclusion is superseded for m3 by this entry; the entry
+  itself is kept as written. Read-only checks of the daemons' logs
+  (=~/Library/Logs/daemon.log= and its rotations), made at the ctf-proto
+  manager's request (Notes 1615 and 1616); no daemon was restarted.
+
+  - *m3*, daemon started 2026-12-16T05:54:22Z (ah 0.6.28, =ad7f46c390=):
+    - six seconds after start:
+      #+begin_example
+      2026-12-16T05:54:28.117000Z ERROR ah_server::server_pool: macOS refuses this daemon access to the local network, and retrying cannot end it: macOS charges a daemon's access to the process that started it, a daemon handed over from an SSH session loses it when that session ends, and a background daemon cannot ask for it. Run the hand-over again (`ah server activate-installed-version`; `home-switch` on a Home Manager host) from a terminal window in the Mac's GUI session (specs/Live-Upgrades.md, "macOS Local Network access") event="upstream_server_local_network_refused" server=macbook-2012
+      #+end_example
+    - then 351 "upstream server still offline ... probably refused by macOS
+      Local Network privacy" warnings, the latest at 2026-12-18T22:50:18Z
+      with =failures=7715 outage_ms=219720728 failure=AllAddressesRefused=;
+    - no =ah_server::lifecycle_sync= line in the whole run: no resync was
+      started, resumed or finished. "listing sessions timed out" occurs
+      nowhere in the retained log (from 2026-12-04).
+    - The previous run (from 2026-12-10T12:52:26Z) was refused the same
+      way (747 refusal lines). The last completed resync on m3 is
+      2026-12-08T22:00:54Z (=sessions=42960=, after 11 "resuming the
+      session-list resync" lines).
+    - Processes started from an SSH shell on m3 reach the hub normally
+      (=GET /api/v1/sessions= answered =total= 46,367 on 2026-12-18), so
+      the network and the hub are fine; only the daemon's process is
+      refused. This also explains its sessions showing "unregistered
+      (macbook-2012)".
+  - *m1-mini*, daemon started 2026-12-16T00:13:02Z:
+    - a completed resync at 2026-12-16T06:29:46Z (=sessions=45929=);
+    - the same ERROR at 2026-12-16T18:51:07Z, about 18.6 h into the run,
+      which matches the error's own account (a daemon handed over from an
+      SSH session loses access when that session ends);
+    - since then no reconnection and no resync, only seven
+      "health probe timed out after 10000 ms" reconnect failures (the
+      latest 2026-12-18T21:14:00Z).
+    - An earlier occurrence of the same pair: the ERROR at
+      2026-12-13T14:46:11Z, then a completed resync at 19:40:09Z the same
+      day (=sessions=45777=).
+
+  The remedy the daemon names is to run the hand-over again from a
+  terminal window in the Mac's GUI session. It restarts the shared daemon
+  under every session running on it, so it is for each host's owner to
+  schedule. On these two hosts the federation gap the operator called a bug
+  is this access loss, which recurs whenever a daemon is handed over from
+  SSH, not a resync that times out. Whether the resync also times out on a
+  host whose daemon does reach the hub is not shown by these logs.
