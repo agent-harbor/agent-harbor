@@ -207,7 +207,7 @@ Serves =CLK-AREQ1=, =CLK-AREQ2= (the mechanism), =CLK-AREQ5=, =CLK-AREQ9=.
 
 
 Verification runs, 2026-12-09, on clk2 d57b9e900f (clk2 merged with =origin/agents= e0ac16f789),
-on nixos-ci-bare-002. Each step ran alone in the dev shell under =heavy-slot= through
+on a Linux (NixOS) dev host. Each step ran alone in the dev shell, one heavy step at a time, through
 =scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh -- scripts/rust-test-binary-env.sh
 cargo nextest run -j 4 …=; a failure counts as pre-existing only where the same test binary run
 on a clean worktree of e0ac16f789 failed the same tests.
@@ -243,7 +243,7 @@ on a clean worktree of e0ac16f789 failed the same tests.
 The pre-existing failures are recorded in =issues/= (the six no earlier issue named in
 =issues/2026-12-10-six-ah-agents-ah-tui-and-ah-rest-server-tests-fail-on-an-unmodified-agents-e0ac16f789.org=).
 
-Review, 2026-12-10, on nixos-ci-bare-002, against a clean worktree of e0ac16f789 that has the
+Review, 2026-12-10, on the same host, against a clean worktree of e0ac16f789 that has the
 WebUI's =node_modules= (the first e0ac16f789 worktree had none, so its =status_row_popup= and
 =gw_builder= runs failed for that alone):
 - =status_row_popup= on e0ac16f789: TIMEOUT at 60 s under nextest, as here; =cargo test= passes.
@@ -276,7 +276,7 @@ WebUI's =node_modules= (the first e0ac16f789 worktree had none, so its =status_r
   and regenerate =openapi.json= and the wire golden.
 
 Verification runs, 2026-12-11 to 2026-12-12, on clk2 after merging =origin/agents= 427c47d67d
-(f6b4bddfea), on nixos-ci-bare-002, one heavy step at a time under =heavy-slot=, through the same
+(f6b4bddfea), on the same host, one heavy step at a time, through the same
 test-suite wrappers. A failure counts as pre-existing only where a clean worktree of 427c47d67d
 failed the same test.
 - The merge puts =SessionEvent::IdentifierSpans= after every variant =agents= added

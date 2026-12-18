@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-12-10
-  :observed_in: agent-harbor @ e0ac16f789 (origin/agents), Linux x86_64 (NixOS, nixos-ci-bare-002); the same tests fail on wip/clk2 d57b9e900f (a merge of e0ac16f789)
+  :observed_in: agent-harbor @ e0ac16f789 (origin/agents), Linux x86_64 (NixOS); the same tests fail on wip/clk2 d57b9e900f (a merge of e0ac16f789)
   :area: crates/ah-agents/src/muse.rs, crates/ah-tui/tests/{dashboard_view_render,status_row_popup}.rs, crates/ah-rest-server/tests/{gw_builder,account_limits_view,session_liveness_state}.rs
   :END:
 
