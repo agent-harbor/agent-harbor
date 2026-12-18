@@ -9,6 +9,8 @@
  * - "portable subset admits the kit";
  * - UIK-M2c's "uik_m2c_portable_subset_admits_audio_and_safe_svg" (AFB-AREQ7),
  *   over the fixtures in ./fixtures/question-kit;
+ * - UIK-M2b's "uik_m2b_portable_subset_admits_video_and_local_script"
+ *   (`<video>` and inline/local `<script>` are portable, AFB-AREQ6);
  * - "legacy kit names are gone";
  * - the jsdom halves of "open form follows a theme switch", "a stored form
  *   with an old name still renders" and "a question form's own script still
@@ -249,10 +251,10 @@ describe('portable subset admits the kit', () => {
     }
   });
 
-  it('adding a script element makes it non-portable, with the script reported at its line', () => {
+  it('adding an external script makes it non-portable, with the script reported at its line', () => {
     const html = everyKitClassForm().replace(
       '</form>',
-      '</form>\n<script>\n  AhFeedback.log("x");\n</script>',
+      '</form>\n<script src="https://example.com/x.js">\n</script>',
     );
     const report = validate(html);
     expect(report.conforms).toBe(false);
@@ -262,9 +264,11 @@ describe('portable subset admits the kit', () => {
       file: 'index.html',
       kind: 'element',
       name: 'script',
-      detail: 'inline script',
+      detail: 'src https://example.com/x.js: not a file of the content directory',
     });
-    expect(html.split('\n')[violation!.line - 1]).toContain('<script>');
+    expect(html.split('\n')[violation!.line - 1]).toContain(
+      '<script src="https://example.com/x.js">',
+    );
   });
 
   it('negative controls: a disallowed property, selector, element, handler and old class are reported', () => {
@@ -315,8 +319,8 @@ describe('portable subset admits the kit', () => {
     const expected: Record<string, string[]> = {
       // Markup only: the template to start from.
       'portable-decision': [],
-      // A live chart on a slider: script, and so not portable (UIK-AREQ4).
-      'chart-with-control': ['element:script'],
+      // A live chart on a slider: an inline script, portable (AFB-AREQ6).
+      'chart-with-control': [],
       // Nested preview pages scaled by a script.
       'compare-designs': [
         'property:position',
@@ -330,7 +334,6 @@ describe('portable subset admits the kit', () => {
         'element:iframe',
         'element:iframe',
         'element:iframe',
-        'element:script',
       ],
       'confirm-diff-diagram': [
         'property:position',
@@ -341,10 +344,9 @@ describe('portable subset admits the kit', () => {
         'property:left',
         'property:transform-origin',
         'element:iframe',
-        'element:script',
       ],
-      // A video.
-      'notice-video': ['element:video'],
+      // A video from the content directory: portable (AFB-AREQ6).
+      'notice-video': [],
     };
     expect(templateNames().sort()).toEqual(Object.keys(expected).sort());
     for (const [name, reasons] of Object.entries(expected)) {
@@ -556,6 +558,159 @@ describe('uik_m2c_portable_subset_admits_audio_and_safe_svg (AFB-AREQ7)', () => 
   });
 });
 
+// ------------------------------------------- video and author script --
+
+/**
+ * UIK-M2b, "uik_m2b_portable_subset_admits_video_and_local_script"
+ * (specs/Agent-Feedback.md AFB-AREQ6): `<video>`/`<source>` from the content
+ * directory and inline or content-directory `<script>` are portable; external
+ * script and media URLs, disallowed CSS and unknown `ah-` classes are not.
+ */
+describe('uik_m2b_portable_subset_admits_video_and_local_script', () => {
+  const kinds = (report: PortableReport) =>
+    report.violations.map(v => `${v.kind}:${v.name}${v.detail ? `(${v.detail})` : ''}`);
+
+  /** A form with a video (every media attribute), an inline and a local script. */
+  const videoAndScriptForm = () =>
+    form(
+      `<form class="ah-stack">
+  <figure>
+    <video controls muted loop playsinline autoplay width="480" height="270" poster="assets/poster.png">
+      <source src="assets/demo.webm" type="video/webm" />
+      <source src="data:video/mp4;base64,AAAA" type="video/mp4" />
+    </video>
+    <figcaption>A recording.</figcaption>
+  </figure>
+  <video src="assets/demo.webm" poster="data:image/png;base64,AAAA" controls></video>
+  <output id="n">0</output>
+  <button type="submit" data-ah-submit>Go</button>
+</form>
+<script src="js/app.js"></script>
+<script type="application/json" id="data">{"n": 1}</script>
+<script>
+  document.getElementById('n').textContent = '1';
+</script>`,
+      '<script>window.ready = true;</script>',
+    );
+
+  it('vacuity guard: notice-video and a video + inline/local script form are portable with no violations', () => {
+    const video = template('notice-video');
+    expect(video).toContain('<video');
+    const videoReport = validate(video);
+    expect(videoReport.violations).toEqual([]);
+    expect(videoReport.conforms).toBe(true);
+
+    const html = videoAndScriptForm();
+    const { window } = new JSDOM(html);
+    // Anti-vacuity: the form really holds the elements and attributes under test.
+    expect(window.document.querySelectorAll('video').length).toBe(2);
+    expect(window.document.querySelectorAll('video > source').length).toBe(2);
+    expect(window.document.querySelectorAll('script:not([src])').length).toBe(3);
+    expect(window.document.querySelectorAll('script[src="js/app.js"]').length).toBe(1);
+    for (const attr of ['controls', 'muted', 'loop', 'playsinline', 'autoplay', 'poster']) {
+      expect(window.document.querySelector(`video[${attr}]`), attr).not.toBeNull();
+    }
+    const report = validate(html);
+    expect(report.violations).toEqual([]);
+    expect(report.conforms).toBe(true);
+  });
+
+  it('negative control: an external <script src="https://example.com/x.js"> is a script-source violation', () => {
+    const report = validate(form('<p>x</p><script src="https://example.com/x.js"></script>'));
+    expect(report.conforms).toBe(false);
+    expect(report.violations).toHaveLength(1);
+    expect(report.violations[0]).toMatchObject({
+      kind: 'element',
+      name: 'script',
+      detail: 'src https://example.com/x.js: not a file of the content directory',
+    });
+    expect(report.violations[0]!.line).toBeGreaterThan(0);
+  });
+
+  it('rejects every script source outside the content directory', () => {
+    for (const src of [
+      'https://example.com/x.js',
+      'http://example.com/x.js',
+      '//example.com/x.js',
+      '/x.js',
+      '../x.js',
+      'js/../../x.js',
+      'data:text/javascript,alert(1)',
+      'javascript:alert(1)',
+    ]) {
+      const report = validate(form(`<script src="${src}"></script>`));
+      expect(kinds(report), src).toEqual([
+        expect.stringMatching(
+          new RegExp(`^element:script\\(src ${src.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: `),
+        ),
+      ]);
+    }
+    // A module or an unknown type, and attributes beyond src and type, stay outside.
+    expect(kinds(validate(form('<script type="module">x()</script>')))).toEqual([
+      'attribute:type(module)',
+    ]);
+    expect(kinds(validate(form('<script src="a.js" async></script>')))).toEqual([
+      'attribute:async',
+    ]);
+  });
+
+  it('rejects external video and poster sources and a source outside audio or video', () => {
+    const report = validate(
+      form(`<video src="https://example.com/v.webm" poster="//example.com/p.png" controls>
+  <source src="https://example.com/v.mp4" type="video/mp4" />
+  <source src="data:text/html,x" />
+</video>
+<source src="a.webm" />`),
+    );
+    expect(kinds(report)).toEqual([
+      'attribute:src(not a file of the content directory)',
+      'attribute:poster(not a file of the content directory)',
+      'attribute:src(not a file of the content directory)',
+      'attribute:src(not a file of the content directory)',
+      'element:source(outside audio or video)',
+    ]);
+    expect(report.violations.every(v => v.line > 0)).toBe(true);
+  });
+
+  it('a scripted form still reports disallowed CSS and unknown ah- classes', () => {
+    const report = validate(
+      form(
+        `<div class="ah-callout ah-danger" style="position: fixed">x</div>
+<video src="a.webm" class="ah-video" controls></video>
+<script>x()</script>`,
+        '<style>.a:hover { color: red; } .b { transition: none; }</style>',
+      ),
+    );
+    expect(kinds(report)).toEqual(
+      expect.arrayContaining([
+        'class:ah-danger',
+        'property:position',
+        'class:ah-video',
+        'selector:.a:hover',
+        'property:transition',
+      ]),
+    );
+    expect(kinds(report).some(k => k.startsWith('element:'))).toBe(false);
+  });
+
+  it('falsifying mutations: an allowlist without video, or without script, rejects them', () => {
+    const without = (element: string) => ({
+      ...FEEDBACK_PORTABLE_SUBSET,
+      elements: FEEDBACK_PORTABLE_SUBSET.elements.filter(e => e !== element),
+    });
+    const check = (html: string, subset = FEEDBACK_PORTABLE_SUBSET) => {
+      const { window } = new JSDOM(html);
+      return validatePortableForm(window.document, { source: html }, subset);
+    };
+    const video = template('notice-video');
+    expect(check(video).conforms).toBe(true);
+    expect(kinds(check(video, without('video')))).toEqual(['element:video']);
+    const scripted = form('<p id="p">x</p><script>p.textContent = "y";</script>');
+    expect(check(scripted).conforms).toBe(true);
+    expect(kinds(check(scripted, without('script')))).toEqual(['element:script', 'element:script']);
+  });
+});
+
 // ------------------------------------------------- legacy names gone --
 
 /** The names the rename removed (UI-Kit.md § Tones, § Compatibility), as patterns. */
@@ -751,10 +906,11 @@ describe('open form follows a theme switch (the page side)', () => {
 // ------------------------------------------------- own script runs --
 
 describe('a question form’s own script still runs (jsdom)', () => {
-  it('chart-with-control: its script draws with the kit, it is portable false, and it submits typed', async () => {
+  it('chart-with-control: its script draws with the kit, it is portable, and it submits typed', async () => {
+    // Inline author script is inside the portable subset (AFB-AREQ6).
     const report = validate(template('chart-with-control'));
-    expect(report.conforms).toBe(false);
-    expect(report.violations.map(v => v.name)).toEqual(['script']);
+    expect(report.violations).toEqual([]);
+    expect(report.conforms).toBe(true);
     const page = open(template('chart-with-control'));
     // The page's script drew through the kit's chart (the shared module).
     expect(page.document.querySelectorAll('#plot svg path[data-series]').length).toBe(2);

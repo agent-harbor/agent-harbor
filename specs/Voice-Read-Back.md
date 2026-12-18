@@ -72,6 +72,16 @@ A verdict whose decision the user delegated
 as "Recorded: …", with no "Confirm, change, or discard?"; "undo" within 10 s reverses it.
 _Approved 2026-12-16 by ZK (call-demo q21)._
 
+**When a call's verdict is read back.** An inbox call's verdicts are read back after each item
+or after the mode ends (`verdict_review`,
+[Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)). Any other
+call's verdict is read back before the call closes. On an end phrase, or when the caller marks the
+situation decided, Agent Harbor says it is noting the decision, writes the verdict, reads it back
+and waits for the answer; the call closes after the answer and its 10 s undo. Hang up, or the
+call's idle or maximum-duration limit, ends the call at once: its verdict is written after the
+call and left to confirm, as after "later".
+_Approved 2026-12-18 by ZK (q25)._
+
 _The call's verdict: approved 2026-11-30 by ZK (call-surfaces q4)._
 
 ## When the Read-Back Comes

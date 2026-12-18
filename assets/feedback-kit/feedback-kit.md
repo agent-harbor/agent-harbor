@@ -18,15 +18,16 @@ Copy the nearest one into your content directory and edit it:
 | Template               | For                                                           | Portable |
 | ---------------------- | ------------------------------------------------------------- | -------- |
 | `portable-decision`    | a choice from numbers, a chart and a table: markup only       | yes      |
-| `chart-with-control`   | a number picked while seeing its effect (slider + live chart) | no       |
+| `chart-with-control`   | a number picked while seeing its effect (slider + live chart) | yes      |
 | `compare-designs`      | two or three designs side by side, pick one, say why          | no       |
 | `confirm-diff-diagram` | yes/no on a change: a diff, a diagram, a risk, conditions     | no       |
-| `notice-video`         | something to see, not decide: a video and an acknowledgment   | no       |
+| `notice-video`         | something to see, not decide: a video and an acknowledgment   | yes      |
 
 They live in `assets/feedback-kit/templates/` of the Agent Harbor checkout.
-Start from `portable-decision` unless the question needs a live preview
-(nested pages), a video or a control that redraws as it moves: those use
-`iframe`, `video` or a script, which the portable subset (below) leaves out.
+Start from `portable-decision` unless the question needs a video
+(`notice-video`), a control that redraws as it moves (`chart-with-control`),
+or a live preview of nested pages: the first two stay portable; nested pages
+use `iframe`, which the portable subset (below) leaves out.
 
 ## The page
 
@@ -145,8 +146,9 @@ typed by the control:
 The kit needs no script: fields, required fields, submit, layout and charts
 all work from markup. Write script only when interactivity strongly improves
 the operator's decision, such as a chart that redraws as a slider moves. A
-form with a script of its own still runs in the WebUI's sandbox, but it is
-not portable (below).
+form's own script runs in the surface's sandbox. An inline script, or one
+whose `src` is a file of the content directory, keeps the form portable; a
+script from another origin (`https://…`, `//…`) does not (below).
 
 ```js
 AhFeedback.values(); // what data-ah-submit would send
@@ -204,11 +206,19 @@ than one series or the series is named.
 A form inside the portable subset renders in clients with no browser engine
 (a native or terminal client), translated into their own controls
 (specs/Agent-Feedback.md § The portable subset). The subset is the kit's
-classes, the elements above except `iframe` and `video`, the ARIA states
-the kit styles (`aria-selected`, `aria-pressed`, `aria-sort`,
-`aria-expanded`, `aria-label`, `role`), and author CSS limited to layout,
-box, colour (`var(--ah-*)`) and type, with element, class and id selectors.
-No script of the form's own. The allowlist is
+classes, the elements above except `iframe`, the ARIA states the kit styles
+(`aria-selected`, `aria-pressed`, `aria-sort`, `aria-expanded`,
+`aria-label`, `role`), and author CSS limited to layout, box, colour
+(`var(--ah-*)`) and type, with element, class and id selectors. It includes
+media whose sources are files of the content directory or `data:` URLs:
+`video` (with `controls`, `poster`, `muted`, `loop`, `playsinline`,
+`autoplay`, `width`, `height`), `audio` (with `controls`, `preload`, `muted`,
+`loop`) and their `source` children (with `type`). It includes inline `svg`
+limited to a safe vector subset (no `script`, `foreignObject`, animation,
+`filter`, `image`, external reference or `on*` attribute), and an `img` whose
+source is an SVG file of the content directory. And it includes `script`,
+inline or from a file of the content directory. External script and media
+URLs are outside it. The allowlist is
 `assets/feedback-kit/feedback-portable-subset.json`; the validator
 `validatePortableForm` (`webui/shared/src/lib/feedback-portable-subset.ts`)
 reports each violation with its line. Aim for it unless the question needs

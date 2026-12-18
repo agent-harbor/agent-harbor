@@ -23,8 +23,13 @@
  * or event handler). A FastHTML client renders them through add-on modules it
  * compiles in only where needed.
  *
- * A form outside the subset still works in the WebUI's iframe: script is
- * allowed there, rarely (UIK-AREQ4); such a form is `portable: false`.
+ * The subset admits `<video>` media and author `<script>` (AFB-AREQ6): an
+ * inline script, or one whose `src` is a file of the content directory, runs
+ * within the surface's sandbox. Agents still prefer markup and declarative
+ * charts and write script only when interactivity strongly improves the
+ * operator's decision (UIK-AREQ4). External script and media URLs stay
+ * outside the subset. A form outside the subset still works in the WebUI's
+ * iframe; such a form is `portable: false`.
  *
  * The validator reads a parsed `Document` (a browser's DOMParser, or jsdom)
  * and, for line numbers, the page's source text.
@@ -109,7 +114,10 @@ export interface FeedbackPortableSubset {
   kitClasses: string[];
   /** Class names a kit class reads on its children (`ah-diff`'s lines, `num` cells). */
   kitChildClasses: string[];
-  /** The only stylesheet and script a portable page links: the kit's own. */
+  /**
+   * The only stylesheet a portable page links, and the kit's helper script
+   * (other scripts are inline or files of the content directory).
+   */
   kitStylesheet: string;
   kitScript: string;
   /**
@@ -142,7 +150,7 @@ export interface FeedbackPortableSubset {
 }
 
 export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object.freeze({
-  version: 1,
+  version: 2,
   elements: [
     // Text and structure.
     'div',
@@ -197,13 +205,17 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
     'tr',
     'th',
     'td',
-    // Media and links (audio and source: AFB-AREQ7).
+    // Media and links (audio and video: AFB-AREQ6/7; sources: files of the
+    // content directory or data: URLs).
     'img',
     'audio',
+    'video',
     'source',
     'a',
     // Inline vector graphics; what it holds is checked against svg below.
     'svg',
+    // Author script (AFB-AREQ6): inline, or a file of the content directory.
+    'script',
     // Controls.
     'form',
     'label',
@@ -221,7 +233,7 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
     // Author CSS (checked against css below).
     'style',
   ],
-  documentElements: ['html', 'head', 'body', 'meta', 'title', 'link', 'script'],
+  documentElements: ['html', 'head', 'body', 'meta', 'title', 'link'],
   attributes: [
     'name',
     'value',
@@ -271,6 +283,7 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
   ],
   elementAttributes: {
     audio: ['controls', 'preload', 'muted', 'loop'],
+    video: ['poster', 'controls', 'muted', 'loop', 'playsinline', 'autoplay'],
     source: [],
   },
   attributeValues: {
@@ -515,8 +528,13 @@ const SKELETON_ATTRIBUTES: Record<string, Set<string>> = {
   meta: new Set(['charset', 'name', 'content', 'http-equiv']),
   title: new Set(),
   link: new Set(['rel', 'href']),
-  script: new Set(['src']),
 };
+
+/** The attributes a `script` may carry: its source, a classic or data type, and an id (a data block's). */
+const SCRIPT_ATTRIBUTES = new Set(['src', 'type', 'id']);
+
+/** `script` types a sandboxed page runs as a classic script, or keeps as data. */
+const SCRIPT_TYPES = new Set(['', 'text/javascript', 'application/json']);
 
 const SELECTOR_PART = /^(?:[a-z][a-z0-9-]*|\*)?(?:[.#][A-Za-z_-][\w-]*)*$/;
 
@@ -656,18 +674,26 @@ function linkProblem(href: string): string | null {
 }
 
 /**
- * Whether `src` is a file of the content directory or a `data:` URL of one of
- * `dataTypes` (`image/`, `audio/`, …). An absolute URL (`https:`,
- * `javascript:`, a protocol-relative `//host`) or a root path is not.
+ * Whether `src` is a file of the content directory, or a `data:` URL of one
+ * of the `dataTypes` media types (`image/`, `audio/`, `video/`, …; none for a
+ * script). Anything with a scheme (`https:`, `javascript:`), a
+ * protocol-relative (`//host`) or root-relative (`/x`) path, or a `..` step is
+ * outside it: a native client resolves sources against the content directory
+ * only, and the form's CSP forbids CDNs.
  */
 function contentSourceProblem(src: string, dataTypes: readonly string[]): string | null {
   const s = src.trim();
+  if (s === '') return 'empty source';
   const data = /^data:([a-z]+\/)/i.exec(s);
-  if (data && dataTypes.includes(data[1]!.toLowerCase())) return null;
+  if (data) {
+    return dataTypes.includes(data[1]!.toLowerCase())
+      ? null
+      : 'not a file of the content directory';
+  }
   if (/^[a-z][a-z0-9+.-]*:/i.test(s) || s.startsWith('//') || s.startsWith('/')) {
     return 'not a file of the content directory';
   }
-  if (s.split(/[/?#]/).includes('..')) return 'leaves the content directory';
+  if (s.split(/[/?#\\]/).includes('..')) return 'leaves the content directory';
   return null;
 }
 
@@ -677,8 +703,12 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const MEDIA_DATA_TYPES: Record<string, readonly string[]> = {
   img: ['image/'],
   audio: ['audio/'],
+  video: ['video/'],
   source: ['audio/', 'video/'],
 };
+
+/** A script's `src` is a file of the content directory, never a `data:` URL. */
+const SCRIPT_DATA_TYPES: readonly string[] = [];
 
 /** The media elements a `source` may sit in. */
 const SOURCE_PARENTS = new Set(['audio', 'video']);
@@ -753,6 +783,26 @@ export function validatePortableForm(
     violations.push({ file, line, ...v });
   };
 
+  // A script: inline, the kit's helper, or a file of the content directory;
+  // never an external URL. Its text is the author's and is not checked.
+  const scriptProblems = (el: Element, index: number) => {
+    for (const attr of [...el.attributes]) {
+      if (!SCRIPT_ATTRIBUTES.has(attr.name.toLowerCase())) {
+        report(el, index, { kind: 'attribute', name: attr.name.toLowerCase() });
+      }
+    }
+    const type = (el.getAttribute('type') ?? '').trim().toLowerCase();
+    if (!SCRIPT_TYPES.has(type)) {
+      report(el, index, { kind: 'attribute', name: 'type', detail: type });
+    }
+    const src = el.getAttribute('src');
+    if (src === null || src === subset.kitScript) return;
+    const problem = contentSourceProblem(src, SCRIPT_DATA_TYPES);
+    if (problem) {
+      report(el, index, { kind: 'element', name: 'script', detail: `src ${src}: ${problem}` });
+    }
+  };
+
   const all = doc.documentElement
     ? [doc.documentElement, ...doc.documentElement.querySelectorAll('*')]
     : [];
@@ -808,17 +858,6 @@ export function validatePortableForm(
             name: 'link',
             detail: el.getAttribute('href') ?? '',
           });
-      } else if (tag === 'script') {
-        const src = el.getAttribute('src');
-        if (src !== subset.kitScript) {
-          report(el, index, {
-            kind: 'element',
-            name: 'script',
-            detail: src ? `src ${src}` : 'inline script',
-          });
-        } else if ((el.textContent ?? '').trim() !== '') {
-          report(el, index, { kind: 'element', name: 'script', detail: 'inline script' });
-        }
       } else if ((tag === 'meta' || tag === 'title') && !inHead) {
         report(el, index, { kind: 'element', name: tag });
       }
@@ -830,12 +869,17 @@ export function validatePortableForm(
       }
       continue;
     }
-    if (inHead && tag !== 'style') {
+    if (inHead && tag !== 'style' && tag !== 'script') {
       report(el, index, { kind: 'element', name: tag });
       continue;
     }
     if (!elements.has(tag)) {
       report(el, index, { kind: 'element', name: tag });
+      continue;
+    }
+
+    if (tag === 'script') {
+      scriptProblems(el, index);
       continue;
     }
 
@@ -879,10 +923,15 @@ export function validatePortableForm(
         report(el, index, { kind: 'attribute', name: 'type', detail: type });
     }
     const dataTypes = MEDIA_DATA_TYPES[tag];
-    if (dataTypes && (tag === 'img' || el.hasAttribute('src'))) {
-      // An img needs its file; audio may take it from its source children.
+    if (dataTypes && (tag === 'img' || tag === 'source' || el.hasAttribute('src'))) {
+      // An img or a source needs its file; audio and video may take theirs
+      // from their source children.
       const problem = contentSourceProblem(el.getAttribute('src') ?? '', dataTypes);
       if (problem) report(el, index, { kind: 'attribute', name: 'src', detail: problem });
+    }
+    if (tag === 'video' && el.hasAttribute('poster')) {
+      const problem = contentSourceProblem(el.getAttribute('poster') ?? '', ['image/']);
+      if (problem) report(el, index, { kind: 'attribute', name: 'poster', detail: problem });
     }
     if (tag === 'source' && !SOURCE_PARENTS.has(el.parentElement?.localName ?? '')) {
       report(el, index, { kind: 'element', name: 'source', detail: 'outside audio or video' });

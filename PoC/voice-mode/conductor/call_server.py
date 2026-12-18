@@ -140,11 +140,15 @@ the loopback only. One call at a time, labs or engine.
                                         and the verdict records a decision (verdict_fields.py). With
                                         review per_item, an item's verdict is sent when the item ends,
                                         before the next opens; at_end with read_back, after the last
-                                        item, before the call ends
+                                        item, before the call ends. A call request's or urgent call's
+                                        (n null), with read_back, after an end phrase, before the call
+                                        ends (Voice-Read-Back.md § What Is Read Back, "When a call's
+                                        verdict is read back"); hang up meanwhile leaves it to confirm
       {"type": "readback", "n": null|item, "text"}   the engine's words, said by the talker word for
                                         word: a verdict read back (the short form; "Recorded: …" for a
                                         delegated one), "Done. Say undo to take it back.", a question
-                                        after doubt or "next", or "Next, item k of N: <title>"
+                                        after doubt or "next", "Next, item k of N: <title>", or "One
+                                        moment: noting the decision." before a single call's verdict
       {"type": "verdict_state", "n", "state": "confirmed"|"discarded"|"later"|"amended"|"undone"|
        "revision_discarded", "text"?, "confidence"?, "delegated"?}
                                         a verdict's review: amended carries the new text and fields
@@ -1067,6 +1071,8 @@ class CallServer:
         ring.output = WsOutput(conductor.player, lambda pcm: self._send_bytes(ws, pcm))
         ring.output.start()
         conductor.commands = ring.review is not None
+        if not ring.items:
+            conductor.before_end = lambda: self._read_back_before_close(ring)
         ring.item_tasks = [asyncio.create_task(conductor.talker_loop()), asyncio.create_task(conductor.ticker())]
         if parts.brain is not None:
             ring.item_tasks.append(asyncio.create_task(conductor.brain_loop()))
@@ -1279,7 +1285,12 @@ class CallServer:
         ring.written[n] = outcome
 
     def _item_inputs(self, ring, n):
+        """Item `n`'s transcript, decisions and open items; a single call's (n None) are the
+        whole call's, as its verdict after the call is asked with (_verdict)."""
         data = ring.record.data if ring.record is not None else {}
+        if n is None and not ring.items and ring.conductor is not None:
+            return (list(data.get("transcript", [])), list(ring.conductor.decisions),
+                    list(ring.conductor.open_items))
         return ([e for e in data.get("transcript", []) if e.get("item") == n],
                 [d for d in data.get("decisions", []) if d.get("item") == n],
                 [o for o in data.get("open", []) if o.get("item") == n])
@@ -1299,6 +1310,26 @@ class CallServer:
             ring.reopened.discard(n)
             if outcome.get("status") == "written" and ring.review.read_back:
                 await self._read_back(ring, n)
+
+    async def _read_back_before_close(self, ring):
+        """A call request's or urgent call's verdict, read back before the call closes
+        (Voice-Read-Back.md § What Is Read Back, "When a call's verdict is read back",
+        approved 2026-12-18 by ZK, q25): run after the talker's reply to an end phrase,
+        when the surface reads verdicts back (the review's read_back, as it is now). The
+        call's end follows (call_mode). Hang up meanwhile ends the call at once; the
+        verdict written by then stays to confirm, and is not asked again after the call."""
+        brain = ring.parts.brain if ring.parts is not None else None
+        if (ring.review is None or not ring.review.read_back or ring.conductor is None or ring.conductor.ended
+                or brain is None or getattr(brain, "verdict", None) is None or ring.record is None):
+            return
+        # The user's words while the verdict is written are not a turn: the talker has
+        # said goodbye, and must not answer them.
+        ring.conductor.listening = lambda text: None
+        try:
+            await self._say(ring, None, "One moment: noting the decision.")
+            await self._review(ring, [None])
+        finally:
+            self._stop_listening(ring)
 
     async def _say(self, ring, n, text):
         """The engine's words in the call: told to the hub as a `readback` event, and said by the talker."""
@@ -1504,6 +1535,9 @@ class CallServer:
                         outcome["revision"] = f"verdict-{n}.revision.md"
                     outcomes.append(outcome)
                 record.data["verdicts"] = outcomes
+            elif None in ring.written:
+                # Written and read back in the call, before it closed: that is the verdict.
+                record.data["verdict"] = ring.written[None]
             else:
                 record.data["verdict"] = await self._one_verdict(
                     ring, brain, item=None, transcript=list(record.data.get("transcript", [])),

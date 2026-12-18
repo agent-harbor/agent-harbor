@@ -153,7 +153,8 @@ close its notification. An urgent call also records its outcome
 ([Urgent Calls → Records](#records)).
 
 When the call ends, the thinking assistant writes the call's **verdict**, from the call and what it
-knows: the question in plain words; the decision the user reached, in plain words and as the exact
+knows (where the verdict is read back, as the call ends, before it closes:
+[Voice-Read-Back.md → When a call's verdict is read back](Voice-Read-Back.md#what-is-read-back)): the question in plain words; the decision the user reached, in plain words and as the exact
 option of the brief; the reasons the user gave; any conditions and follow-ups, with who acts; what
 is still open; and its confidence that it understood the user (high, medium or low), citing the
 turns that support it. The verdict is kept with the call's record. The hub keeps every call's record

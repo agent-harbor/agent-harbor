@@ -532,9 +532,11 @@ here. It discloses in steps:
   templates, `feedback-kit.md`, the authoring guides and the bridge are renamed
   in the same change. A stored form that uses an old name still renders and
   submits; that element falls back to the kit's neutral colours.
-- Script stays allowed in question forms, outside the portable subset: rarely,
-  only when the interactivity strongly improves the operator's decision
-  (UIK-AREQ4). A form with script is `portable: false`, as today.
+- Script stays allowed in question forms: rarely, only when the interactivity
+  strongly improves the operator's decision (UIK-AREQ4). Inline and
+  content-directory script is inside the portable subset; a script from an
+  external URL makes the form `portable: false`
+  ([Agent-Feedback.md AFB-AREQ6](../Agent-Feedback.md)).
 - Existing extension pages keep working unchanged until they add `ah-kit`.
 - A host that sends no `ah.feedback.theme` leaves a form on the theme it opened
   with, as today.
