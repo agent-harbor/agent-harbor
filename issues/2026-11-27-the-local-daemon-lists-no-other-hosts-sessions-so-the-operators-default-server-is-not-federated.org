@@ -138,3 +138,57 @@
       server cannot be read.
   - *A stale index (hypothesis 1):* waits for the operator's approval of a
     resync that reads only active and recently changed sessions.
+
+* Related
+
+  - =specs/Auto-Daemonization.md= AD-AREQ1: its rationale is that another
+    machine lists a session started on this one through the daemon's
+    connection, and its _Observed_ asks exactly what this issue measures.
+  - =issues/2026-11-14-hub-session-list-omits-ah-lite-sessions-running-on-some-enrolled-hosts.org=
+    (hypothesis 3).
+  - =issues/2026-12-10-a-daemons-inbox-stream-and-default-cursor-cover-only-the-daemon-so-a-front-end-on-the-daemon-misses-fleet-changes-and-walks-its-own-cursor.org=
+    and
+    =issues/2026-12-10-the-tray-never-shows-the-fleet-because-the-daemon-merges-connected-servers-only-for-scope-fleet-and-no-tray-asks-for-it.org=:
+    the same gap seen from the inbox and the tray.
+  - =specs/Self-Hosted-Fleet.md= SHF-AREQ6 (operator, 2026-11-18): what a
+    logged-in host reads on the hub is governed by the user's credentials,
+    not the device's (hypothesis 2).
+
+* 2026-12-18: still observed on m3, with a build that carries the FES-M2 fix
+
+  Measured by ctf-mac for the ctf-proto manager's completion audit of
+  2026-12-18 (Note 1592), which asked for this expectation to be on record
+  against AD-AREQ1. The operator's words are in Expected above
+  (OPERATOR DIRECTION, 2026-11-27).
+
+  - Host and build: m3, =ah 0.6.28-dev=, the 0.6.28 release built from
+    =ad7f46c390= (2026-12-11; the dotfiles pin =40c577b0= locks it). It
+    carries the FES-M2 commit =6aee95d270= this record's Fix names
+    (ancestry checked).
+  - m3's daemon (=127.0.0.1:55031=) has one hub in its catalog,
+    =[servers.macbook-2012]=, with =auth_mode = "api_key"=.
+  - =GET /api/v1/sessions= on that daemon, every page followed: 186
+    sessions, =total= 186, and every one has =workspace.host= =m3=. Their
+    statuses: 60 completed, 50 interrupted, 38 failed, 24 stopped and 14
+    running. No session of any other host is listed.
+  - The hub has the fleet, and that same key reads it: one page of
+    =GET /api/v1/sessions?perPage=200= on =macbook-2012= with the key in
+    m3's catalog (=Authorization: ApiKey=) answers =total= 46,367. Its newest
+    200 sessions are on nine hosts (gpu-server-001 81, xps-nixos 42, arch 22,
+    nixos-ci-bare-002 21, nixos-ci-bare-001 17, gpu-server-002 8, eli-pc 4,
+    home-pc 4, m4 1), and 194 of them carry a prompt, title or description.
+    So the gap is not what the hub holds, and not what this credential may
+    read (hypotheses 2 and 3 do not explain it on m3). The daemon does not
+    bring the hub's sessions into its own list (hypothesis 1, or a pull that
+    does not run). A full walk of the hub's pages timed out on one page
+    after 60 s, so only that first page was tallied.
+  - Through a front-end: CodeTracer's desktop window on m3, which follows
+    the local daemon by default, shows "186 Agent Harbor sessions", only
+    m3's.
+  - Every live session on m3 shows =unregistered (macbook-2012)= in
+    =ah session list= ("the daemon keeps registering it; until then those
+    servers do not know the session", =ah session show=), so this host's
+    sessions do not reach the hub either.
+
+  So AD-AREQ1 is still not met on m3. That is the operator's default
+  server, and the operator considers it a bug.
