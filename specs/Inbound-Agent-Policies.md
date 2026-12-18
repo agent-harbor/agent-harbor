@@ -145,6 +145,50 @@ _Approved 2026-12-16 by ZK (VA-S4 voice dimensions and built-in policies)._
 Operators refine from these; they cannot delete the `quarantine`
 or `voice-ambient` fallbacks, only strengthen them.
 
+#### The built-ins' values
+
+Each built-in names every field of its template ([The template's fields](#the-templates-fields)).
+`"workspace_default"` takes the workspace's own setting for that launch parameter, so the clamp
+is never wider than the workspace itself allows.
+
+| Policy               | Match                                                    | Template                                                                                                                                                                                                                                                                                                               |
+| -------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `quarantine`         | `binding_state = unbound`; and no match                  | `workspace: "none"`, `sandbox_profile: "vm"`, `executor_selector: {}`, egress the model provider only, `credential_scope: []`, `consent_boundary: []`, `delivery_rights: "reply_only"`, `manager_involvement: "triage"`, caps 15 minutes, 1 per source, $0.50, 64 MB                                                   |
+| `bound-conversation` | `binding_state = bound_user`                             | `workspace: "bound"`, `workspace_access: "read_only"`, `starting_point`, `sandbox_profile`, `executor_selector` and `egress_policy` `"workspace_default"`, `credential_scope: []`, `consent_boundary: []`, `delivery_rights: "reply_only"`, `manager_involvement: "direct"`, caps 30 minutes, 2 per source, $2, 256 MB |
+| `trusted-task`       | `binding_state = bound_user`, `grant_tier = task.create` | as `bound-conversation`, with `workspace_access: "read_write"`, `credential_scope: "workspace_default"`, `delivery_rights: "push"`, caps 240 minutes, 3 per source, $20, 2048 MB                                                                                                                                       |
+| `voice-ambient`      | `channel_type = voice`, `input_mode = ambient`           | `workspace: "none"`, `sandbox_profile: "local"`, `executor_selector: {}`, egress the model provider only, `credential_scope: "install_grant"`, `consent_boundary: []`, `delivery_rights: "reply_only"`, `manager_involvement: "direct"`, the caps of `quarantine`                                                      |
+| `voice-explicit`     | `channel_type = voice`, `input_mode = explicit`          | the template of `trusted-task`                                                                                                                                                                                                                                                                                         |
+
+All have `priority` 0, so the more specific match wins ([Resolution](#resolution)). A template
+field left out of an organization's own policy takes the value of that organization's current
+`quarantine` policy, and a field left out of `quarantine` itself takes the value above.
+`workspace_access` left out is `"read_only"`.
+
+**Strengthening.** An edit of `quarantine` or `voice-ambient` keeps its match and `priority`, and
+is refused unless each template field is no weaker than before:
+
+- `workspace`: `"none"`, or unchanged; `workspace_access`: `"read_only"`, or unchanged;
+- `sandbox_profile`: unchanged, or `vm` in place of any other (the order is `vm`, `devcontainer`,
+  `local`; a named confinement profile equals only itself); `starting_point` and
+  `executor_selector`: unchanged;
+- `egress_policy`: `model_provider` unchanged or turned off, `hosts` a subset;
+- `credential_scope` and `consent_boundary`: a subset (`"install_grant"` and
+  `"workspace_default"` only unchanged, or replaced by `[]`);
+- `delivery_rights`: no higher on the ladder; `manager_involvement`: unchanged, or `"triage"`;
+- each cap: no larger, and a cap left out of the new template only where it was left out before.
+
+The other built-ins may be edited freely; every edit of a policy bumps its `version`.
+
+**Which layers define policies.** `inbound_policy` is a `host`-scoped key
+([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)): it
+is read only from the system, managed and user files, never from a workspace file, a database
+layer or a repository, and a value in another layer is dropped and reported like any host key's.
+A policy sets the posture of the sessions inbound messages start, which no repository chooses for
+itself. The hub's own policies are the organization's rows in `inbound_agent_policies`, not a
+configuration layer.
+
+_Approved 2026-12-17 by ZK (Inbound-Agent-Policies M0 built-in values)._
+
 ### Resolution
 
 At most one policy applies per inbound event. Resolution order:
@@ -210,6 +254,37 @@ config schema. Template contents follow
 works in TOML for self-hosted/single-user deployments
 (`[[inbound_policy]]` entries) and in the platform database for
 hosted tenants; the DB is authoritative in hosted mode.
+
+### The template's fields
+
+The schema gives each template field this shape. Every field is optional; a field left out takes
+the value of the `quarantine` policy, so an incomplete template is never weaker than quarantine.
+
+| Field                 | Shape                                                                                                                                                                                     |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace`           | a workspace id, `"none"`, or `"bound"`: the workspace the conversation is bound to (for voice, the one the voice app's execution profile names); with none bound, it resolves as `"none"` |
+| `workspace_access`    | `"read_only"` or `"read_write"`                                                                                                                                                           |
+| `starting_point`      | a starting point's name ([Session-Starting-Points.md](Session-Starting-Points.md)), or `"workspace_default"`; with `workspace: "none"`, refused                                           |
+| `sandbox_profile`     | a profile name from [Sandbox-Profiles.md](Sandbox-Profiles.md), or `"workspace_default"`; `"disabled"` is refused                                                                         |
+| `executor_selector`   | `{ "pool": "<name>", "tags": ["<tag>", ...] }`, both optional, or `"workspace_default"`                                                                                                   |
+| `egress_policy`       | `{ "model_provider": true \| false, "hosts": ["<host or *.domain>", ...] }`, or `"workspace_default"`; the default is the model provider only                                             |
+| `credential_scope`    | a list of credential-store entry names, `"workspace_default"`, or (voice only) `"install_grant"`: the entries the voice app's install grant lists; default `[]`                           |
+| `consent_boundary`    | a list of `--auto-answer` category names; default `[]`                                                                                                                                    |
+| `delivery_rights`     | `"reply_only"`, `"report"`, `"push"` or `"merge"`                                                                                                                                         |
+| `caps`                | `{ "max_wall_clock_minutes": n, "max_concurrent_per_source": n, "max_budget_usd": x, "max_ahr_mb": n }`, each optional                                                                    |
+| `manager_involvement` | `"triage"` or `"direct"`                                                                                                                                                                  |
+
+An unknown field, or a value outside its shape, refuses the template.
+
+**Where policies live.** In a single-operator deployment a policy is an `[[inbound_policy]]`
+entry in the configuration (`name`, `priority`, a `match` table of the dimensions above, a
+`template` table of these fields), merged per [Configuration.md](Configuration.md); the hub
+also keeps them in the `inbound_agent_policies` table, keyed by the organization (`org_id`,
+the key every hub table uses, in place of `tenant_id` above), and the routes below read and
+write that table. The built-in policies are written for an organization the first time its
+policies are read, marked `built_in`, and cannot be deleted; strengthening one bumps its
+`version` like any edit.
+_Approved 2026-12-17 by ZK (Inbound-Agent-Policies M0)._
 
 ## Enforcement Wiring
 
