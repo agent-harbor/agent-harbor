@@ -25,7 +25,6 @@
 #   docker buildx build \
 #     --build-arg INSTALLER_URL=file:///srv/installer/install.sh \
 #     --build-arg APT_REPO_URL=file:///srv/local-apt \
-#     --build-arg SKIP_GPG_CHECK=true \
 #     -t agent-harbor-ubuntu-devcontainer-base:local \
 #     --load .
 #
@@ -76,10 +75,8 @@ RUN set -eux; \
 # `--native` is given and forwards APT_REPO_URL to install-native.sh.
 ARG INSTALLER_URL=https://install.agent-harbor.com/install.sh
 ARG APT_REPO_URL=https://apt.agent-harbor.com
-ARG SKIP_GPG_CHECK=false
 
-ENV APT_REPO_URL=${APT_REPO_URL} \
-    SKIP_GPG_CHECK=${SKIP_GPG_CHECK}
+ENV APT_REPO_URL=${APT_REPO_URL}
 
 # ─── 3. Install agent-harbor via the standard installer (native path) ──────
 # The native path resolves the agent-harbor.deb from APT_REPO_URL, which

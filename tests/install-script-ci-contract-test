@@ -217,4 +217,16 @@ expect_contains "release channel 3 upload" "$release_yml" "scripts/upload-window
 expect_contains "ci rust step" "$(cat "$ci")" \
   "just test-rust-package-focused ah-activation-store --test m5_platform_package_matrix"
 
+# Approved 2026-12-11 by ZK (delete SKIP_GPG_CHECK): no build, harness or
+# installer reads or sets SKIP_GPG_CHECK any more. The base-image builds sign
+# a local repository with scripts/build-test-repos.sh instead. The tests that
+# assert it has no effect (this file, install-script-native-routes-test),
+# recorded fixtures, issues and milestones may name it.
+skip_users="$(cd "$root" && git grep -l "SKIP_GPG_CHECK" -- install scripts packaging .github Justfile tests/sc15-incus 2>/dev/null || true)"
+# Any file at all is a failure, the top-level Justfile included.
+if [ -z "$skip_users" ]; then pass; else fail "[nothing sets or reads SKIP_GPG_CHECK] named in: $(printf '%s' "$skip_users" | tr '\n' ' ')"; fi
+# Vacuity guard: the same search finds the name where it still is.
+expect_contains "the SKIP_GPG_CHECK search works" \
+  "$(cd "$root" && git grep -l "SKIP_GPG_CHECK" -- tests/install-script-native-routes-test)" "native-routes-test"
+
 ish_finish install-script-ci-contract "CI and the recipes run the served installer; the retired one is gone"

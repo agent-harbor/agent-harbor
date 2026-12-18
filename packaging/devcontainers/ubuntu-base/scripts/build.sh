@@ -17,7 +17,12 @@
 # Offline `--apt-repo-url=local` is shorthand for:
 #   INSTALLER_URL=file:///srv/installer/install.sh
 #   APT_REPO_URL=file:///srv/local-apt
-#   SKIP_GPG_CHECK=true
+#
+# The local repository is signed: build it with scripts/build-test-repos.sh
+# (a throwaway key), and bundle the installer with
+# `scripts/bundle-install-script.sh --keys-dir <test-repos>/keys` so it pins
+# that key. The install script has no way to skip a key (specs/Packaging.md,
+# Native Installation Flow step 4).
 #
 # The host paths must be bind-mounted into the build context; the SC15
 # harness wrapper (`tests/sc15-incus/scripts/build-base-images.sh`)
@@ -32,7 +37,6 @@ PLATFORM=""
 EXTRA_TAG=""
 APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 INSTALLER_URL="${INSTALLER_URL:-https://install.agent-harbor.com/install.sh}"
-SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"
 ACTION="--load"
 
 while [[ $# -gt 0 ]]; do
@@ -48,7 +52,6 @@ while [[ $# -gt 0 ]]; do
   --apt-repo-url=local)
     APT_REPO_URL="file:///srv/local-apt"
     INSTALLER_URL="file:///srv/installer/install.sh"
-    SKIP_GPG_CHECK="true"
     shift 1
     ;;
   --apt-repo-url=*)
@@ -85,13 +88,11 @@ fi
 echo "[sc28-ubuntu-base] building ${IMAGE}:${TAG} for ${PLATFORM}"
 echo "[sc28-ubuntu-base]   INSTALLER_URL=${INSTALLER_URL}"
 echo "[sc28-ubuntu-base]   APT_REPO_URL=${APT_REPO_URL}"
-echo "[sc28-ubuntu-base]   SKIP_GPG_CHECK=${SKIP_GPG_CHECK}"
 
 docker buildx build \
   --platform "${PLATFORM}" \
   --build-arg "INSTALLER_URL=${INSTALLER_URL}" \
   --build-arg "APT_REPO_URL=${APT_REPO_URL}" \
-  --build-arg "SKIP_GPG_CHECK=${SKIP_GPG_CHECK}" \
   -t "${IMAGE}:${TAG}" \
   ${EXTRA_TAG:+-t "${IMAGE}:${EXTRA_TAG}"} \
   "${ACTION}" \

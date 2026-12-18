@@ -60,10 +60,8 @@ RUN set -eux; \
 # APT_REPO_URL to install-native.sh via an env var.
 ARG INSTALLER_URL=https://install.agent-harbor.com/install.sh
 ARG APT_REPO_URL=https://apt.agent-harbor.com
-ARG SKIP_GPG_CHECK=false
 
-ENV APT_REPO_URL=${APT_REPO_URL} \
-    SKIP_GPG_CHECK=${SKIP_GPG_CHECK}
+ENV APT_REPO_URL=${APT_REPO_URL}
 
 # Install agent-harbor via the standard installer (native path).
 # The native path resolves the agent-harbor.deb from APT_REPO_URL,

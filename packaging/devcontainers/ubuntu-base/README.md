@@ -83,9 +83,12 @@ serving `agent-harbor_*.deb` from the workspace's nfpm output (see
 
 `--apt-repo-url=local` is shorthand for the build args
 `INSTALLER_URL=file:///srv/installer/install.sh`,
-`APT_REPO_URL=file:///srv/local-apt`, and `SKIP_GPG_CHECK=true` —
-the same overrides the SC15 harness's
-`scripts/build-base-images.sh` uses.
+and `APT_REPO_URL=file:///srv/local-apt` — the same overrides the
+SC15 harness's `scripts/build-base-images.sh` uses. The local repository
+must be signed: build it with `scripts/build-test-repos.sh` (a throwaway
+key) and bundle the installer with
+`scripts/bundle-install-script.sh --keys-dir <test-repos>/keys`, so it pins
+that key. The install script has no way to skip a key.
 
 ## Use from devcontainer.json
 

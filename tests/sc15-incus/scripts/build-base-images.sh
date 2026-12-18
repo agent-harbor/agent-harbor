@@ -136,7 +136,7 @@ build_ubuntu() {
     case "$APT_REPO_URL" in
     local | file://*)
       local apt_url="${APT_REPO_URL/local/file:///srv/local-apt}"
-      make_args+=("APT_REPO_URL=$apt_url" "SKIP_GPG_CHECK=true")
+      make_args+=("APT_REPO_URL=$apt_url")
       log "using local APT repo: $apt_url"
       ;;
     *)
