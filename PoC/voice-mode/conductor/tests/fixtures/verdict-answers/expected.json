@@ -1,0 +1,76 @@
+{
+ "voices": [
+  "Samantha",
+  "Daniel"
+ ],
+ "utterances": [
+  {
+   "id": "confirm-yes",
+   "said": "Yes.",
+   "expect": "confirm"
+  },
+  {
+   "id": "confirm-correct",
+   "said": "Correct.",
+   "expect": "confirm"
+  },
+  {
+   "id": "confirm-ok-go-ahead",
+   "said": "OK, go ahead.",
+   "expect": "confirm"
+  },
+  {
+   "id": "confirm-word",
+   "said": "Confirm.",
+   "expect": "doubt",
+   "note": "the read-back asks 'Confirm, change, or discard?', but 'confirm' is not in confirm_words"
+  },
+  {
+   "id": "change-friday",
+   "said": "Change it to Friday.",
+   "expect": "change",
+   "must_contain": "friday"
+  },
+  {
+   "id": "change-not-alice-bob",
+   "said": "Not Alice, Bob.",
+   "expect": "change",
+   "must_contain": "bob"
+  },
+  {
+   "id": "discard",
+   "said": "Discard.",
+   "expect": "discard"
+  },
+  {
+   "id": "discard-drop-it",
+   "said": "Drop it.",
+   "expect": "discard"
+  },
+  {
+   "id": "later",
+   "said": "Later.",
+   "expect": "later"
+  },
+  {
+   "id": "undo",
+   "said": "Undo.",
+   "expect": "undo"
+  },
+  {
+   "id": "doubt-not-sure",
+   "said": "Hmm, I'm not sure.",
+   "expect": "doubt"
+  },
+  {
+   "id": "doubt-question",
+   "said": "What was the second part?",
+   "expect": "doubt"
+  },
+  {
+   "id": "next",
+   "said": "Next.",
+   "expect": "next"
+  }
+ ]
+}
