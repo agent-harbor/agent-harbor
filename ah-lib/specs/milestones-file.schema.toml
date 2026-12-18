@@ -307,11 +307,12 @@ line = ".line"
 # blocks contribute none, so they can never grant approval. Per record, the
 # first failure is reported: a field named twice; a missing or blank `spec`,
 # `summary`, `commits` or `approval`; an approval that is not `pending`,
-# `editorial`, `approved <date> by <who> (feedback <id>)` or
-# `approved <date> by <who> (relayed by <relay>)` after removing one pair of
-# outer quotes, where the date is ten ASCII characters `YYYY-MM-DD` naming a
-# real day of the proleptic Gregorian calendar and `who`, `id` and `relay` are
-# not blank. `pending` is a valid state and is not reported. A warning: the
+# `editorial`, or `approved <date> by <who>` optionally followed by
+# ` (<note>)`, after removing one pair of outer quotes, where the date is ten
+# ASCII characters `YYYY-MM-DD` naming a real day of the proleptic Gregorian
+# calendar, `who` (the text before the first ` (`) is not blank and holds no
+# bracket, and the note is free text that is not checked. `pending` is a
+# valid state and is not reported. A warning: the
 # gate, which refuses completion over the same defects in its target, stays
 # the authority, and `ah milestone check|complete` leave these diagnostics to
 # it. Only milestones whose heading is `<ID>: <Name>` carry records.
@@ -372,8 +373,11 @@ def approval_valid:
   | $value == "pending" or $value == "editorial"
     or ([$value | capture("^approved (?<date>.*?) by (?<record>.*)$")
          | (.date | calendar_date)
-           and ([.record | capture("^(?<who>.*) \\(feedback (?<ref>.*)\\)$"), capture("^(?<who>.*) \\(relayed by (?<ref>.*)\\)$")][0]
-                | . != null and (.who | trim) != "" and (.ref | trim) != "")][0] // false);
+           # `who` is the text before the first ` (` and holds no bracket, so
+           # the lazy bracket-free prefix stops exactly there; the note after
+           # it is free text that must only close the bracket.
+           and ([.record | capture("^(?<who>[^()]*?) \\(.*\\)$"), capture("^(?<who>[^()]*)$")][0]
+                | . != null and (.who | trim) != "")][0] // false);
 (section("Milestones") // section("Milestone Content")) | select(. != null) | .children[]
 | select(.title | test("^\\s*(([A-Za-z][A-Za-z0-9]*-)*[A-Za-z][A-Za-z0-9_.]*[0-9]|([A-Za-z][A-Za-z0-9]*-)+[0-9])[A-Za-z0-9_.]*\\s*:.*\\S"))
 | (.title | capture("^\\s*(?<id>[^:]*?)\\s*:").id) as $id
