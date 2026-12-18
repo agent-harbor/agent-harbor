@@ -400,6 +400,24 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// Send `server` an answer to the question its session `session_id`
+    /// holds under `request_id` (its
+    /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`), as the
+    /// daemon's own answer route does for a fleet session: the owner checks
+    /// that the question is still held and types the answer. Its body
+    /// (`accepted`, or `accepted: false` with a `reason`) is relayed as it
+    /// answered; an error status is a refusal, relayed.
+    async fn respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (session_id, request_id, request);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
     /// Follow `server`'s PTY stream of `session_id` (its
     /// `GET /api/v1/sessions/{id}/pty`), the session raised to its full
     /// stream for as long as the returned stream is held; the stream ends

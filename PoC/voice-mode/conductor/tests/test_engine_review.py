@@ -7,8 +7,11 @@ items 1-6, built on the operator's go of 2026-12-12).
 - specs/Voice-Channel.md § The Inbox Voice Mode: "The verdict, by surface" and
   "Moving between items" (approved 2026-11-30 by ZK, call-surfaces q4);
 - specs/Voice-Read-Back.md § What Is Read Back, "A call's verdict";
-- the operator's answers of 2026-12-12 (call-demo q21): "back" to a confirmed
-  verdict reopens it; a delegated verdict is read back once as "Recorded: …".
+- the rules this implements, the operator's two answers of 2026-12-12 to call-demo's
+  read-back questions (approved 2026-12-12 by ZK; agents a688de5a7, Voice-Channel.md §
+  Moving between items): "back" to a confirmed verdict reopens the item, and a
+  delegated verdict is read back once as "Recorded: …";
+- Voice-Read-Back.md's wording of the delegated rule (operator decision, 2026-12-16; q21).
 
 The hub sends `prepare` with `review` ({verdict_review, read_back, advance}).
 With per_item, an item's verdict is written and sent when the item ends, before
@@ -26,8 +29,11 @@ not wait for them. Nothing is played and no microphone is opened.
 """
 
 import asyncio
+import json
 import tempfile
 from pathlib import Path
+
+import pytest
 
 from brain_client import FakeBrainClient
 from test_call_server import next_json
@@ -73,9 +79,10 @@ PER_ITEM = {"verdict_review": "per_item", "read_back": True, "advance": "command
 class Call:
     """An answered inbox call over the hub socket, with the user's words scripted."""
 
-    def __init__(self, said, verdicts=(VERDICT,), review=PER_ITEM, frame=None, tmp_path=None, undo_secs=0.5):
+    def __init__(self, said, verdicts=(VERDICT,), review=PER_ITEM, frame=None, tmp_path=None, undo_secs=0.5,
+                 advance_secs=0.5):
         self.said, self.verdicts, self.review, self.frame, self.tmp_path = said, verdicts, review, frame, tmp_path
-        self.undo_secs = undo_secs
+        self.undo_secs, self.advance_secs = undo_secs, advance_secs
 
     async def __aenter__(self):
         self.talker_cm = Server("subset", canned="Noted.")
@@ -87,7 +94,8 @@ class Call:
         root = Path(self.tmpdir.name) if self.tmpdir is not None else self.tmp_path
         kw = {"records": root / "rec"}
         self.h = EngineHarness(self.talker, stt_texts=self.said, script=script(len(self.said)),
-                               brain=lambda: self.brain, review_undo_secs=self.undo_secs, auto_advance_secs=0.5, **kw)
+                               brain=lambda: self.brain, review_undo_secs=self.undo_secs,
+                               auto_advance_secs=self.advance_secs, **kw)
         await self.h.__aenter__()
         self.hub = await self.h.hub()
         await self.hub.send_json(self.frame or inbox(self.review))
@@ -263,3 +271,177 @@ async def test_a_bad_review_is_refused():
         err = await next_json(hub, "error")
         assert err["message"] == "review.advance must be one of auto, command, both"
         await hub.close()
+
+
+# -- fleet-review-2's post-hoc review of VCP-M1j (2026-12-17), mediums 1-3 ---------------
+
+def record_file(root, name):
+    """A file of the call's record (one call per test)."""
+    found = list(Path(root).glob(f"rec/*/{name}"))
+    return found[0].read_text() if found else None
+
+
+async def confirm_then_reopen_item_1(c):
+    """Item 1's verdict confirmed, item 2 opened, then "back" to item 1."""
+    await c.say()  # "next"
+    await next_json(c.hub, "readback")
+    await c.say()  # "Yes."
+    assert (await next_json(c.hub, "verdict_state"))["state"] == "confirmed"
+    assert (await next_json(c.hub, "item"))["n"] == 2
+    await c.hub.send_json({"type": "back"})
+    assert (await next_json(c.hub, "item"))["n"] == 1
+
+
+async def test_a_screen_answer_for_another_verdict_goes_to_that_verdict():
+    """Medium 1: while verdict 2 is read back, Discard on card 1 discards verdict 1, and
+    verdict 2's read-back still waits for its own answer."""
+    async with Call(["next", "later", "next", "Yes."]) as c:
+        await c.say()  # "next": item 1 ends
+        await next_json(c.hub, "readback")
+        await c.say()  # "later"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "later"}
+        assert (await next_json(c.hub, "item"))["n"] == 2
+        await c.say()  # "next": item 2 ends
+        assert (await next_json(c.hub, "readback"))["n"] == 2
+        await c.hub.send_json({"type": "verdict_answer", "n": 1, "action": "discard"})
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "discarded"}
+        assert c.h.call_server.ring.ledger.state(2) == "to_confirm"
+        await c.say()  # "Yes.": verdict 2's own answer
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 2, "state": "confirmed"}
+
+
+async def test_a_screen_answer_during_next_item_is_applied():
+    """Medium 1: a screen answer while "Next, item k of N" is said is not dropped."""
+    review = {"verdict_review": "per_item", "read_back": False, "advance": "auto"}
+    async with Call([], review=review) as c:
+        c.h.call_server.ring.conductor._decision({"decision": "Option A.", "turn": 1, "t": 0.0})
+        assert (await next_json(c.hub, "verdict"))["n"] == 1
+        assert (await next_json(c.hub, "readback"))["text"] == "Next, item 2 of 2: Item 2."
+        await c.hub.send_json({"type": "verdict_answer", "n": 1, "action": "confirm"})
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "confirmed"}
+        assert (await next_json(c.hub, "item"))["n"] == 2  # and the announced item still opens
+
+
+async def test_a_discarded_revision_leaves_the_confirmed_verdict_standing(tmp_path):
+    """Medium 2: after "back", discarding the new verdict tells the hub the confirmed one
+    stands, and verdict-1.md keeps the confirmed text; undo brings the revision back."""
+    async with Call(["next", "Yes.", "next", "discard", "undo"], verdicts=(VERDICT, AMENDED),
+                    tmp_path=tmp_path, undo_secs=3.0) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.say()  # "next": item 1 ends again, its new verdict is written
+        assert (await next_json(c.hub, "verdict_state"))["state"] == "amended"
+        await next_json(c.hub, "readback")
+        # The confirmed verdict stands while the revision is reviewed.
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") == AMENDED
+        await c.say()  # "discard"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1,
+                                                          "state": "revision_discarded", "text": VERDICT}
+        assert c.h.call_server.ring.ledger.state(1) == "confirmed"
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") is None
+        await next_json(c.hub, "readback")  # "Done. Say undo to take it back."
+        await c.say()  # "undo"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": "undone",
+                                                          "text": AMENDED}
+        assert c.h.call_server.ring.ledger.text(1) == AMENDED
+        assert record_file(tmp_path, "verdict-1.revision.md") == AMENDED
+
+
+async def test_skip_after_back_keeps_the_confirmed_verdict(tmp_path):
+    """Medium 3: "back", then skip: the item's confirmed verdict is still its verdict."""
+    async with Call(["next", "Yes."], verdicts=(VERDICT, AMENDED), tmp_path=tmp_path) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.hub.send_json({"type": "skip"})
+        assert (await next_json(c.hub, "item"))["n"] == 2
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        assert [v["item"] for v in c.brain.verdicts].count(1) == 1
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        verdicts = json.loads(record_file(tmp_path, "call.json"))["verdicts"]
+        assert [v["item"] for v in verdicts if v.get("status") == "written"].count(1) == 1
+
+
+async def test_hang_up_after_back_writes_no_unconfirmed_verdict_over_the_confirmed_one(tmp_path):
+    """Medium 3: "back", then hang up: the new verdict is written as a revision beside the
+    confirmed one, which stands."""
+    async with Call(["next", "Yes."], verdicts=(VERDICT, AMENDED), tmp_path=tmp_path) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") == AMENDED
+        verdicts = json.loads(record_file(tmp_path, "call.json"))["verdicts"]
+        ones = [v for v in verdicts if v.get("item") == 1]
+        assert len(ones) == 1 and ones[0]["revision"] == "verdict-1.revision.md"
+
+
+# -- fleet-review-2's re-review of call-demo-review-fixes, and its lows ---------------
+
+LOW_AMENDED = AMENDED.replace("High: turn 1.", "Low: turn 1.")
+
+
+async def test_a_discarded_revision_leaves_the_standing_verdicts_fields_in_the_record(tmp_path):
+    """call.json's outcome for the item is the standing verdict's, not the rejected one's."""
+    async with Call(["next", "Yes.", "next", "discard"], verdicts=(VERDICT, LOW_AMENDED), tmp_path=tmp_path) as c:
+        await confirm_then_reopen_item_1(c)
+        await c.say()  # "next": the revision is written
+        assert (await next_json(c.hub, "verdict_state"))["confidence"]["level"] == "low"
+        await next_json(c.hub, "readback")
+        await c.say()  # "discard"
+        assert (await next_json(c.hub, "verdict_state"))["state"] == "revision_discarded"
+        assert (await next_json(c.hub, "item"))["n"] == 2  # after the (0.5 s) undo window
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        one = [v for v in json.loads(record_file(tmp_path, "call.json"))["verdicts"] if v["item"] == 1]
+        assert one[0]["confidence"]["level"] == "high" and "revision" not in one[0]
+
+
+async def test_back_on_the_first_item_says_so_and_stays():
+    """fleet-review-2, low 7: there is no item before the first; it is not restarted.
+    (Without review, so "next" opens item 2 at once.)"""
+    async with Call([], frame=inbox(None)) as c:
+        await c.hub.send_json({"type": "back"})
+        assert (await next_json(c.hub, "readback"))["text"] == "This is the first item."
+        assert c.h.call_server.ring.item_idx == 0 and len(c.h.call_server.ring.item_info) == 1
+        await c.hub.send_json({"type": "next"})  # the item goes on, so the commands still work
+        assert (await next_json(c.hub, "item"))["n"] == 2
+
+
+async def test_spoken_answers_are_kept_in_the_record(tmp_path):
+    """fleet-review-2, low 8: a spoken confirm is in verdict-answers.json, as a screen's is."""
+    async with Call(["next", "Yes."], tmp_path=tmp_path) as c:
+        await c.say()
+        await next_json(c.hub, "readback")
+        await c.say()  # "Yes."
+        assert (await next_json(c.hub, "verdict_state"))["state"] == "confirmed"
+        await asyncio.sleep(0.2)
+        answers = json.loads(record_file(tmp_path, "verdict-answers.json"))
+        assert [(a["n"], a["action"], a["source"]) for a in answers] == [(1, "confirm", "voice")]
+
+
+@pytest.mark.parametrize("action", ["discard", "later"])
+async def test_a_screen_answer_to_a_delegated_verdict_after_its_undo_acts_on_it(tmp_path, action):
+    """fleet-review-2's re-review, low 9: a delegated verdict "back" never reopened has no
+    revision. A screen discard after its undo window is a plain discard, not
+    revision_discarded, and "later" writes no copy of it as verdict-1.revision.md."""
+    items = [dict(i, delegated=True) for i in ITEMS]
+    frame = prepare_frame(kind="inbox", talker="minicpm", items=items, arm="long", order=[0, 1], review=PER_ITEM)
+    async with Call(["next"], frame=frame, tmp_path=tmp_path) as c:
+        await c.say()
+        assert (await next_json(c.hub, "verdict"))["delegated"] is True
+        await next_json(c.hub, "readback")  # "Recorded: ..."
+        assert (await next_json(c.hub, "item"))["n"] == 2  # the undo window is over
+        await c.hub.send_json({"type": "verdict_answer", "n": 1, "action": action})
+        state = "discarded" if action == "discard" else "later"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": state}
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") is None
+        one = [v for v in json.loads(record_file(tmp_path, "call.json"))["verdicts"] if v["item"] == 1]
+        assert len(one) == 1 and "revision" not in one[0]

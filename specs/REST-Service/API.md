@@ -2105,6 +2105,21 @@ notifications`, and the full
   counts them apart from the other routes, so open streams never take the
   capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
   below).
+- `GET /api/v1/sessions/{id}/subprocesses` lists every live backgrounded /
+  taken-over subprocess managed by the session's Anti-Halting Monitor (the
+  recorder's `BackgroundProcessManager`). Answer `200`
+  `{"sessionId", "recorderAvailable", "subprocesses": [{ "id", "pid", "command", "takenOver", "hasTerminal", "withPersonSinceMs", "terminalWsPath", "ptySsePath", ... }]}`.
+- `GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` upgrades to a
+  bidirectional WebSocket attached directly to a taken-over interactive
+  subprocess's pseudo-terminal (via the recorder's background control
+  endpoint). `{commandId}` accepts the `cmd-…` id, a unique prefix, or the
+  subprocess OS PID. Reuses the exact permission gating (`mode=auto|rw|ro`),
+  JSON framing (`hello`, `resize`, `pty`, `exit`, `input`), and
+  `?framing=binary` (`TaskManagerMessage` length-prefixed SSZ) protocols
+  spoken by `WS /api/v1/sessions/{id}/terminal` and the WebUI `<TerminalPanel>`,
+  forwarding operator keystrokes (`TerminalInput`, with redacted `PersonKeys`)
+  and resize events (`ResizeTerminal`) directly into the subprocess PTY while
+  streaming live screen output back to the browser.
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
@@ -4858,6 +4873,67 @@ That failed in two ways. Its outcome was `accepted: false` with
   `stopReason: resume_unsupported`, and a `stopDetail` naming the agent and
   the reason. It is never `delivery_uncertain`, which is kept for outcomes
   that really are unknown.
+
+#### Append a Notification to a Session's Channel
+
+- `POST /api/v1/sessions/{id}/notifications`
+
+The operator's own tools use this route to put one line on a session's
+notification channel ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)
+ANC-AREQ8). It never opens a turn. `ah session notify` sends it.
+
+Request:
+
+```json
+{
+  "kind": "fleet_ask.answered",
+  "summary": "The operator answered q-20261217-01",
+  "follow_up": "fleet-ask show q-20261217-01",
+  "payload": { "question": "q-20261217-01" },
+  "source": "fleet-ask",
+  "idempotency_key": "q-20261217-01:answer:1"
+}
+```
+
+`kind` and `summary` are required. `follow_up`, `payload`, `source` and
+`idempotency_key` are optional.
+
+Behavior:
+
+- Takes the operator credential the prompt route takes. An agent's
+  credential (`AhSessionToken`, an SDK token) is refused with 403.
+- Appends one event to the session's queue and does nothing else: it does
+  not commit to the delivery inbox, does not fork, does not snapshot, and
+  does not wait on the session's delivery lock. A session whose delivery is
+  `delivery_uncertain` still receives the event.
+- `kind` must be one of `fleet_ask.answered`, `fleet_ask.commented` or
+  `fleet_ask.triage`. A valid kind outside that list is 422 `not_admitted`, and
+  a malformed or empty kind is 400.
+- `summary` and `follow_up` are stored as one line of at most 500 characters.
+  An empty `summary` is 400. The event is `trust: external`, with
+  `source: operator_tool:<source>`.
+- `payload` (at most 4096 bytes serialized) is checked and echoed, but it is
+  neither stored nor streamed.
+- `idempotency_key` becomes the event's `correlation_id` (`notify:<key>`). A
+  repeat of a key whose event is still live answers `200` with that event and
+  appends nothing.
+- A session this server does not hold is 404. A fleet session is not relayed.
+
+Response `201 Created` (`200 OK` on a replay):
+
+```json
+{
+  "event_id": 7,
+  "session_id": "01JF…",
+  "kind": "fleet_ask.answered",
+  "reader_present": true,
+  "replayed": false,
+  "payload": { "question": "q-20261217-01" }
+}
+```
+
+`reader_present` reports whether the session's own `ah agent notifications`
+holds a fresh presence heartbeat (`session_has_active_channel`).
 
 #### Read One Delivery
 
@@ -7853,13 +7929,16 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`, and ☐ for a voice app with characters the speaking `character`, [Voice-Apps.md → Characters](../Voice-Apps.md#characters); _Approved 2026-12-12 by ZK (VA-I8 segment tags)_), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
+- ☐ `POST /api/v1/voice/calls/{callId}/microphone` — `{ "muted": true | false }`: mute or unmute the microphone of the surface that carries the call's audio, from that surface or from a companion display. The hub keeps the state and sends it as a `microphone` event (`muted`) on the call's event stream, which replays it on connect. The audio surface applies it to its microphone, and every page shows it. The audio surface sends its own mute and unmute this way too, so all of them agree. Refused: `404` for an unknown call or one that is over, `422` for a body without a boolean `muted`. The response is `202`, since the hub cannot know that the audio surface applied it. _Approved 2026-12-17 by ZK (large-screen Mute and Hang up; large-screen call controls, [WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed))._
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
-- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). ☐ Proposed (2026-12-14): starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-AREQ25](../Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call.
-- ☐ `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (Proposed, 2026-12-14).
+- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). Starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-AREQ25](../Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
+- `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ✓ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
+- ☐ `GET /api/v1/voice/surfaces/{surfaceId}/display` — for a page that polls instead of subscribing to the ring stream ([WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed), the display-only page): the call shown on that surface now, `{ "callId", "title" }`, or `204` when there is none. The hub keeps the latest `POST /voice/calls/{callId}/display` for each surface until that call is over. A poll counts the surface online for 10 s after it ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). `404` for a surface the hub does not know. _Approved 2026-12-17 by ZK (old-TV display page)._
+- ☐ `GET /api/v1/voice/calls/{callId}/events` with `Accept: application/json` — the same events as the stream, for a page that polls: `{ "events": [...], "next": <n> }`, every event so far, or with `?after=<n>` only those after the `next` an earlier poll returned. _Approved 2026-12-17 by ZK (old-TV display page)._
 - Voice endpoints ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)). _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
   - `POST /api/v1/voice/endpoints/pairings` — an unpaired endpoint starts pairing: `{ "deviceName", "publicKey", "surface", "nonce" }` (the key and nonce base64url); returns `201 { "pairingId", "hubNonce", "expiresAt" }`. No user session: it is limited per source address, and refused (`409`) for a key already paired or (`429`) beyond 5 waiting from that address.
   - `GET /api/v1/voice/endpoints/pairings/{pairingId}` — the endpoint asks about its pairing, signed with the key it named: `{ "state": "pending" | "paired" | "cancelled", "endpointId"? }`.
@@ -10497,6 +10576,15 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   { "options": { "project": "storefront", "window": "90d" } }
   ```
 
+  ☐ For a plugin's declared options (2026-12-17, PMON-M8;
+  [Plugin-Framework § Publishing options to a server](../Plugin-Framework.md#publishing-options-to-a-server)),
+  `scope=tenant` only (another scope: `400 scope-unsupported`). Organization
+  owner or operator only (`403` otherwise), with a user login. Each value is validated against the
+  manifest (its type, and a `json` option's `schema`). A failing value is
+  refused `400` with `{ "key", "error" }`, and nothing is written. On success
+  the running plugin host gets `plugin/options` at once. Response:
+  `200 { "options": { … the tenant's stored values … } }`.
+
 - `GET /api/v1/extensions/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   and `PUT /api/v1/extensions/defaults` → read and edit the per-scope enabled set. A
   `PUT` sets or clears the `extensions.{name}.enabled` keys in the scope's `extensions`
@@ -10562,6 +10650,13 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   `outcome: "pending"` with the `detail` naming what blocks it, until an
   install of it with approvals approves it. `outcome: "current"` when it is
   installed already.
+
+  ☐ On a server whose plugins directory is read-only, or that runs its plugin
+  host as a separate service (socket mode; the fleet hub), an install or an
+  update that would stage or replace a `[[ui_plugins]]` part is refused `409`
+  with `code: "plugins-dir-read-only"` and the directory, and nothing is
+  written. Such a server's automatic update pass skips such an Extension
+  ([Plugin-Framework § The packaged plugin host](../Plugin-Framework.md#the-packaged-plugin-host)).
 
 - `GET /api/v1/extensions/{name}/grants` → the installed Extension's parts in
   the caller's organization: for each, `partType`, `partId`, `pluginId`,

@@ -136,6 +136,14 @@ comment thread and the person's draft, instead of arriving as a second request.
 _Observed:_ revising an open request reloads it in the WebUI and the terminal client
 within a second, with revision 2 shown and the draft in an unchanged field kept.
 
+### AFB-AREQ6: FastHTML supports `<video>` and allows author scripting
+
+The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-AREQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
+
+### AFB-AREQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
+
+The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `controls`, `preload`, `muted`, `loop`, `src`, `type`) so audio-review questions render without falling back to web-only, and admits a safe vector subset of SVG, inline `<svg>` and `<img>` whose source is an SVG file of the content directory or a `data:image/svg+xml` URL, rendered by an existing mature in-process SVG library. Audio, video and SVG are add-on modules of the FastHTML runtime: a client app compiles in only the ones it needs, and a client without one treats a form that uses it as it treats a non-portable form. Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to support audio. If it can support SVG with reasonable performance through existing mature libraries, this is on the table too" and "it can benefit from a modular implementation where audio, video and SVG are add-on modules that don't have to be compiled in all client apps". _Why:_ spoken notes, sound regressions and diagrams are often the shortest evidence for a decision, and a vector diagram stays sharp at every size and theme; keeping the media modular keeps small clients small. _Observed:_ `<audio>` and `<source>` with content-directory or `data:` sources, an inline `<svg>` diagram of the safe subset, and `<img src="diagram.svg">` pass `validatePortableForm`, while an external (`http:`, `https:`, `javascript:`) media source, `<script>`, `<foreignObject>`, animation elements, `<filter>`, an external `<image>` and any `on*` attribute inside `<svg>` each report a violation; the `notice-audio` and `inline-svg-diagram` fixtures validate as portable.
+
 ## Feedback types
 
 There are **five types**. The first four are _structured_: the WebUI
@@ -953,7 +961,7 @@ The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 | `type`              | Payload                                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `ah.feedback.init`  | `{ taskId, feedbackId, locale, theme: "dark" \| "light", themeId?, tokens?, font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `theme` is the WebUI theme's base, dark or light, as before. `themeId` (optional) is the theme's id (`dark`, `light`, `fjord`, `daylight`, …; [Themes.md](Design-System/Themes.md)). `tokens` (optional) maps the kit's `--ah-*` tokens to their values resolved in that theme (CSS colours, e.g. `{ "--ah-page": "#353c4a", "--ah-brand": "#88c0d0" }`); the kit sets them on its root, so the page matches every theme, not only the two bases. A page or kit that ignores `themeId` and `tokens` keeps working from `theme`. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it (nor `themeId` or `tokens`); the kit then keeps its fallback sans and its own dark/light tokens. |
-| `ah.feedback.theme` | `{ theme, themeId?, tokens? }`                                                       | ☐ Planned, approved 2026-12-17 ([Design-System/UI-Kit.md](Design-System/UI-Kit.md#how-the-tokens-arrive)): the theme part of `init`, sent again whenever the WebUI's theme changes while the form is open. The kit applies it as it applies `init`'s; a page that ignores it keeps the theme it opened with.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `ah.feedback.theme` | `{ theme, themeId?, tokens? }`                                                       | ✓ Implemented (UIK-M2, [Design-System/UI-Kit.md](Design-System/UI-Kit.md#how-the-tokens-arrive)): the theme part of `init`, sent again whenever the WebUI's theme changes while the form is open. The kit applies it as it applies `init`'s, replacing the previous theme's tokens, and then runs the page's `AhFeedback.onTheme` handlers; a page that ignores it keeps the theme it opened with.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `ah.feedback.echo`  | `{ message: string }`                                                                | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Helper library
@@ -1002,21 +1010,29 @@ form creating agent must learn how to use our tooling.").
 Next to the helper, the server serves a **kit** that makes a well-designed
 form the short path, without hiding plain HTML:
 
-☐ Planned, approved 2026-12-17: the kit becomes the Question Kit layer of the shared UI kit,
+✓ Implemented (UIK-M2, 2026-12-17): the kit is the Question Kit layer of the shared UI kit,
 [Design-System/UI-Kit.md](Design-System/UI-Kit.md), which defines its tokens,
 controls and classes once for question forms and extension pages; this
-section keeps what is particular to a form.
+section keeps what is particular to a form. `feedback-kit.css` is the
+foundation's document build followed by the question layer
+(`assets/feedback-kit/question-layer.css`), and `feedback-client.js` draws
+with the foundation's chart module.
 
 - **`GET /api/v1/feedback-kit.css`** carries:
-  - the WebUI's design tokens for both base themes, switched by the `theme`
-    the parent sends in `ah.feedback.init`, and overridden by the theme's
-    resolved `tokens` when the parent sends them (every WebUI theme);
+  - the WebUI's design tokens for both base themes, generated from the
+    themes, switched by the `theme` the parent sends in `ah.feedback.init`
+    (and `ah.feedback.theme`), and overridden by the theme's resolved
+    `tokens` when the parent sends them (every WebUI theme);
   - classless defaults for the native elements: text, headings, tables,
     inputs, selects, radios, checkboxes, sliders and buttons, looking like
     the WebUI's own controls;
-  - a few layout classes: `ah-stack`, `ah-row`, `ah-grid` (an auto-fit card
-    grid), `ah-card`, `ah-compare` (two or three candidates side by side at
-    equal scale), `ah-callout`, `ah-actions` (the submit row).
+  - the foundation's classes ([UI-Kit.md § Classes](Design-System/UI-Kit.md#classes)):
+    layout (`ah-stack`, `ah-row`, `ah-grid`, `ah-split`, `ah-card`,
+    `ah-compare`, `ah-callout`), tones (`ah-tone-<state>`), badges, tables,
+    headline figures and button variants;
+  - the question layer: the submit row (`ah-actions`), `[data-ah-title]`
+    hiding when hosted, the diff block (`ah-diff`), the annotation
+    affordances, and `ah-file-ref` with the referenced-files sidebar.
 
   An agent that writes plain semantic HTML and links the stylesheet gets a
   form that matches the WebUI.
@@ -1036,8 +1052,9 @@ section keeps what is particular to a form.
   - Script is needed only for behaviour beyond that, such as a chart that
     redraws on a slider.
   - `AhFeedback.resize()` is automatic: the helper observes the body's size.
-- **A tiny chart helper**, `AhFeedback.chart(el, spec)`. It draws line, bar
-  and scatter charts as inline SVG in the kit's palette, both themes, from
+- **A tiny chart helper**, `AhFeedback.chart(el, spec)`, and its declarative
+  form `<figure data-ah-chart='…'>`, which needs no script. It draws line, bar
+  and scatter charts as inline SVG in the kit's palette, every theme, from
   `{type, x, series:[{name, values}], xLabel, yLabel}`. Plotting data, the
   most common custom content, then needs no library. Any other library must
   be inside the content directory, because the CSP forbids CDNs
@@ -1048,9 +1065,13 @@ section keeps what is particular to a form.
   - a chart with a control;
   - three designs to compare;
   - a confirmation with a diff and a diagram;
-  - a notice with a video.
+  - a notice with a video;
+  - a portable decision: numbers, a declarative chart, a table and a choice,
+    written with the kit's classes only.
 
-  An agent starts from the nearest template.
+  An agent starts from the nearest template. Only the portable decision is
+  inside the portable subset; the others need a script, nested pages or a
+  video, which the WebUI renders and a native client cannot.
 
 - **Learning cost.** The kit is optional, and plain HTML with hand-written
   `postMessage` keeps working. Its whole reference is one short page,
@@ -1074,8 +1095,11 @@ without starting a web view. Such a client translates a portable form into its
 own controls, so the form appears as fast as the rest of its screen and
 looks like the client.
 
-The subset is the feedback kit plus static content, with no script of the
-form's own:
+The subset is the feedback kit plus static content, `<video>` and `<audio>`
+media, the safe vector subset of SVG (AFB-AREQ7), and optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
+declarative markup and declarative charts stay the default; author script is
+allowed when interactivity strongly improves the operator's decision, and
+external script URLs remain disallowed):
 
 - **Elements.**
   - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
@@ -1083,17 +1107,22 @@ form's own:
     `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
     `figcaption`.
   - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
-  - Media: `img`, whose source is a file of the content directory or a
-    `data:` URL; `a`, which opens outside the form, except `a` with class
-    `ah-file-ref` and an `href` into `files/`, which opens the referenced file in
-    the client's sidebar ([Referenced files](#referenced-files)).
+  - Media: `img`, `video`, and `source`, whose source is a file of the content
+    directory or a `data:` URL (with `controls`, `poster`, `muted`, `loop`,
+    `playsinline`, `autoplay`, `width`, `height`, `type`); `a`, which opens
+    outside the form, except `a` with class `ah-file-ref` and an `href` into
+    `files/`, which opens the referenced file in the client's sidebar
+    ([Referenced files](#referenced-files)).
+  - Scripting: `script` (inline or referencing a file inside the content
+    directory; no external URLs), run within the surface's sandbox.
   - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
     `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
     `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
 - **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
   `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
-  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
-  `rowspan`, `open`, `style`.
+  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`,
+  `poster`, `controls`, `muted`, `loop`, `playsinline`, `autoplay`, `width`,
+  `height`, `href`, `colspan`, `rowspan`, `open`, `style`.
 - **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
   Author CSS, in a `<style>` element or a `style` attribute, is limited to:
   - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
@@ -1108,15 +1137,39 @@ form's own:
   child combinations. There are no `@import` rules, animations, transitions,
   fixed or absolute positioning, or pseudo-elements.
 
+- **Media & vector graphics (AFB-AREQ7).** `audio`, with `source`, whose
+  source is a file of the content directory or a `data:` URL (`controls`,
+  `preload`, `muted`, `loop`, `src`, `type`). Inline `svg` limited to the
+  safe vector subset: the elements `svg`, `g`, `rect`, `line`, `polyline`,
+  `polygon`, `circle`, `ellipse`, `path`, `text`, `tspan`, `defs` and
+  `clipPath`; geometry, paint, stroke, text and transform presentation
+  attributes (`viewBox`, `preserveAspectRatio`, `clipPathUnits`, `xmlns`,
+  `x`, `y`, `x1`–`y2`, `cx`, `cy`, `r`, `rx`, `ry`, `d`, `points`, `dx`, `dy`,
+  `fill`, `stroke` and the `stroke-*` attributes, the opacities, `transform`,
+  `text-anchor`, `dominant-baseline`, the `font-*` attributes and
+  `clip-path`), plus `id`, `class`, `role`, `aria-label` and `aria-hidden`.
+  Inside `svg` there is no `script`, `foreignObject`, animation (`animate*`,
+  `set`), `filter`, `image`, other external reference, or `on*` attribute. An
+  `img` may show an SVG file of the content directory or a
+  `data:image/svg+xml` URL. A client renders these through add-on modules
+  (audio, video and a modular in-process SVG add-on built on a mature
+  library), compiled in only where needed; a client without the module shows
+  the form as it shows a non-portable one.
 - **Charts.** A chart is written declaratively, as
   `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
   with the spec of `AhFeedback.chart`, so a portable form needs no script to
   plot data.
 
-**The definition lives here, and a validator applies it.** The server serves
-the subset as a machine-readable allowlist (`GET
-/api/v1/feedback-portable-subset.json`) and validates a request's content
-directory against it on creation. It records `portable: true`, or `false`
+**The definition lives here, and a validator applies it.** ✓ The allowlist
+and the validator exist (UIK-M2): `assets/feedback-kit/feedback-portable-subset.json`,
+generated from `FEEDBACK_PORTABLE_SUBSET`, and `validatePortableForm`
+(`webui/shared/src/lib/feedback-portable-subset.ts`). The allowlist adds to the
+lists above the UI kit's classes ([Design-System/UI-Kit.md § The portable subset](Design-System/UI-Kit.md#the-portable-subset)),
+the ARIA states the kit styles and `role`, and the page skeleton (the kit's
+stylesheet and helper); an `ah-` class the kit does not define is a violation.
+☐ Proposed, not built: the server serves the subset as a machine-readable
+allowlist (`GET /api/v1/feedback-portable-subset.json`) and validates a
+request's content directory against it on creation. It records `portable: true`, or `false`
 with the first violations (element, attribute, property or selector, with
 the file and line). The fork that authors a form targets the subset by
 default and runs the validator before creating the request
@@ -1132,10 +1185,16 @@ violations, so an author who meant to stay portable sees why it did not.
 The WebUI keeps rendering every form in its sandboxed iframe, portable or
 not; nothing in this subsection changes how the WebUI renders a form.
 
-_Observed by:_ every kit template validates as portable; a test form using
-each element, attribute and CSS property of the allowlist validates as
-portable, and adding a script element, a disallowed property or a disallowed
-selector makes it non-portable, with that violation reported.
+_Observed by:_ every kit template validates with its updated verdict under
+AFB-AREQ6 (`portable-decision`, `notice-video`, and scripted templates with
+allowed CSS/markup validate as portable; disallowed external script URLs,
+disallowed CSS properties or selectors, and unknown `ah-` classes report
+violations); a test form using each element, attribute and CSS property of the
+allowlist (including `<video>`/`<source>` and inline `<script>`) validates as
+portable. Under AFB-AREQ7 the `notice-audio` and `inline-svg-diagram` fixtures
+validate as portable, while an external `<audio>` source and an `<svg>` holding
+`foreignObject`, `script`, `filter`, an external `image` or an `on*` attribute
+each report a violation.
 
 ### Who authors a custom form: a forked sub-agent
 

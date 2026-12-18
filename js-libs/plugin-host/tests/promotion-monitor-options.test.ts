@@ -283,7 +283,7 @@ describe('the live panel shows its last refresh and its next read', () => {
     const row = /<tr data-repo="metacraft-labs\/a"[^>]*>(.*?)<\/tr>/s.exec(web.at(-1)!)?.[1];
     expect(row).toBeDefined();
     expect(row).toContain(
-      '<span class="ahpm-muted" title="Owning sessions are not read yet">—</span>',
+      '<span class="ah-muted" title="Owning sessions are not read yet">—</span>',
     );
     expect(row).not.toContain('no session');
   });

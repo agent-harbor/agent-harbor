@@ -349,8 +349,49 @@ const server = http.createServer((req, res) => {
     }
 
     if (pathname === '/api/onboard/complete' && req.method === 'POST') {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ success: true }));
+      let body = '';
+      req.on('data', chunk => {
+        body += chunk.toString();
+      });
+      req.on('end', () => {
+        let sessionImport: { enabled: boolean; agents: string[] } = {
+          enabled: true,
+          agents: [],
+        };
+        if (body.trim()) {
+          try {
+            const parsed = JSON.parse(body) as {
+              session_import?: { enabled?: boolean; agents?: string[] };
+            };
+            if (parsed.session_import) {
+              sessionImport = {
+                enabled: parsed.session_import.enabled !== false,
+                agents: Array.isArray(parsed.session_import.agents)
+                  ? parsed.session_import.agents
+                  : [],
+              };
+            }
+          } catch {
+            // Keep default "Import all" if body isn't JSON
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            onboarding_completed_at: new Date().toISOString(),
+            session_import: {
+              enabled: sessionImport.enabled,
+              triggered: sessionImport.enabled,
+              in_progress: false,
+              imported: 0,
+              skipped: 0,
+              failed: 0,
+              agents: sessionImport.agents,
+            },
+          }),
+        );
+      });
       return;
     }
 

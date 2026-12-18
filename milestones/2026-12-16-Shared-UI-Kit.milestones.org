@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: UIK-M0 approved 2026-12-17. Start UIK-M1 (foundation, bridge, catalog). UIK-M2 and UIK-M3 start in parallel once UIK-M1 lands; UIK-M4 follows UIK-M3.
-  :last_updated: 2026-12-17
-  :current_milestone: UIK-M1
+  :next_steps: UIK-M4 built 2026-12-18 (both monitors on the kit, the guard, the before/after review report); awaiting the operator's visual review, then ah milestone complete UIK-M4. The tui-kit package export (needs just repin-webui-deps) is deferred. UIK-M2's spec entry pending; UIK-M2b planned; UIK-M2c (audio, safe SVG) built, its spec entry (AFB-AREQ7) pending.
+  :last_updated: 2026-12-18
+  :current_milestone: UIK-M4
   :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
   :manager: @agy-cloud-mgr
   :landing_branch: agents
@@ -94,143 +94,376 @@
 
 ** UIK-M1: The shared foundation, the token bridge and the visual catalog
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M0
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] =webui/shared/src/lib/ui-kit-tokens.ts=: =UI_KIT_TOKENS= (spec § The token contract); =FEEDBACK_KIT_TOKENS= re-exports it.
-    - [ ] =assets/ui-kit/ah-ui-kit.css=: classless controls and every class of spec § Classes, reading =--ah-*= only.
-    - [ ] A build step that writes the document build (with the generated dark and light defaults), the scoped build (=@layer ah-kit=, =:where(.ah-kit)=) and the bridge rule from =UI_KIT_TOKENS=.
-    - [ ] =assets/ui-kit/ah-chart.js=: the chart module, moved out of =feedback-client.js=, drawing with DOM calls only.
-    - [ ] Storybook loads the scoped build; story =Design System/UI Kit= shows every control and class in a panel box and in a document, with the theme toolbar.
-    - [ ] The guards of spec § Guards that concern the foundation.
+    - [X] =webui/shared/src/lib/ui-kit-tokens.ts=: =UI_KIT_TOKENS= (spec § The token contract); =FEEDBACK_KIT_TOKENS= is derived from it (Implementation Details).
+    - [X] =assets/ui-kit/ah-ui-kit.css=: classless controls and every class of spec § Classes, reading =--ah-*= only.
+    - [X] A build step that writes the document build (with the generated dark and light defaults), the scoped build (=@layer ah-kit=, =:where(.ah-kit)=) and the bridge rule from =UI_KIT_TOKENS= (=just ui-kit-build=; committed in =assets/ui-kit/built/=).
+    - [X] =assets/ui-kit/ah-chart.js=: the chart module, moved out of =feedback-client.js=, drawing with DOM calls only (=feedback-client.js= switches to it in UIK-M2).
+    - [X] Storybook loads the scoped build; story =Design System/UI Kit= shows every control and class in a panel box and in a document, with the theme toolbar.
+    - [X] The guards of spec § Guards that concern the foundation (=just test-ui-kit=, =just test-ui-kit-visual=).
 
 *** Verification
     - test_name: ui-kit bridge completeness
       description: Every UI_KIT_TOKENS row resolves to a non-empty value under every theme of themes.ts, and every --ah-* read by ah-ui-kit.css has a row.
-      status: pending
-      vacuity_guard: asserts the registry lists at least 12 themes and the kit reads at least 40 tokens
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
+      vacuity_guard: asserts the registry lists every theme of Themes.md (11) with its block in app.css, the kit reads at least 40 tokens and the table has at least 50 rows
       negative_control: a row naming an undefined token fails with that row named
       falsifying_mutation: deleting --ah-tone-queued from the table turns the test red
     - test_name: ui-kit defaults do not drift
       description: The generated defaults equal app.css's dark and light blocks resolved through the bridge.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
       falsifying_mutation: changing --border-interactive in app.css's dark block without rebuilding turns the test red
     - test_name: ui-kit scoped build does not leak
       description: Representative WebUI stories (dashboard, task details, settings) render pixel-identically with and without ah-ui-kit.scoped.css loaded, in Neon Cyan, Figma Clean and one added theme.
-      status: pending
-      vacuity_guard: the stories render a non-empty table, button and input
-      falsifying_mutation: removing the :where(.ah-kit) prefix from one element rule makes a story differ
+      status: passing 2026-12-17 (just test-ui-kit-visual: Admin/FleetDashboard, Components/TaskDetails/AgentAvatar and Components/Settings/ExtensionsDefaultEditors in dark, light and fjord, identical captures and identical computed styles of every element; 57 checks)
+      vacuity_guard: the stories render a non-empty table, button and input (3 tables, 39 buttons, 6 inputs)
+      negative_control: a stylesheet rewrite that changes no style leaves a compared story's capture identical; a story that fails it (a canvas terminal that repaints) is not compared
+      falsifying_mutation: removing the :where(.ah-kit) prefix from one element rule makes a story differ (run by the check itself on every story and theme)
     - test_name: ui-kit catalog visual snapshots
       description: The catalog story's snapshots for every theme of the registry; a theme switch in the toolbar changes the computed colour of a kit button, badge and input without a reload.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit-visual: 11 distinct captures for 11 themes in the panel and in the document; after switching dark to light to fjord with no reload, the button, badge and input take exactly each theme's action, success-text and input values, in the panel and in the document)
+      vacuity_guard: each capture's catalog is taller than 600 px, and the page carries a marker that a reload would clear
     - test_name: ui-kit kit css reads kit tokens only
       description: ah-ui-kit.css names no WebUI token and no colour literal outside the generated defaults.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
       negative_control: the generated defaults block is exempt and its literals do not fail the check
+      falsifying_mutation: a colour literal written into ah-ui-kit.css turns the test red
     - test_name: ui-kit tone contrast
       description: Each tone's text on its derived tint, and the action text on the action fill, meet THM-6 in every theme.
-      status: pending
+      falsifying_mutation: the WebUI chip's 14 % tint fails in Fjord, Charcoal, Dusk, Solar Dark and Solar Light
+      status: passing 2026-12-17 (just test-ui-kit: 50 tests; the falsifying mutation applied to the real files turned it red, then restored)
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: Tones
+      summary: The tint of a badge or tinted callout is the kit constant --ah-tint, 9 %, instead of the WebUI chip's 14 %, because at 14 % some status words fall below 4.5:1 on their tint over the popup and elevated surfaces of five themes.
+      commits: 44b0c92694
+      approval: approved 2026-12-18 by operator (feedback q-20261217T204404-3ccf4e)
+
+*** Implementation Details
+    - FEEDBACK_KIT_TOKENS is derived from UI_KIT_TOKENS but keeps the key set feedback-kit.css declares today, including --ah-success, --ah-warning, --ah-error and --ah-active, mapped to the same WebUI tokens as their tones: the feedback kit test holds the two equal, and the rename with no aliases is UIK-M2's, together with feedback-kit.css.
+    - The builds are committed in assets/ui-kit/built/ (dist/ is gitignored) and kept out of prettier, because the drift test compares them byte for byte with a fresh build.
+    - The scoped build confines a rule by adding :where(.ah-kit, .ah-kit *) to its first compound selector (before a pseudo-element), so a class rule also matches a kit root that carries the class (<section class="ah-kit ah-card">); :root and html become :where(.ah-kit).
+    - The foundation's callout is a tinted fill with no edge bar (Design-System.md, border rule 7); the feedback kit's current callout has a 3 px left edge, which UIK-M2 replaces. The focus ring is the system's token (--focus-ring-width in --border-active), not a 2 px brand outline.
+    - The tone contrast test found that the WebUI chip's 14 % tint drops some status words under 4.5:1 (Fjord's warning word 4.19 on its tint over the popup surface; skipped 4.32-4.45 in Fjord, Dusk, Solar Dark and Solar Light). The kit's tint is 9 %, the strongest whole percentage that passes everywhere. The operator approved the 9 % tint (q-20261217T204404-3ccf4e, 2026-12-18) and had the WebUI's own status chips fixed directly rather than through an issue: they now take the same share (--status-tint), and THM-6 checks each status word on its tint over every chip surface in every theme (theme-contrast.test.ts, "status chip words on their tint (THM-6)").
+    - vitest.ui-kit.config.ts runs the kit's guards without the app config's global setup, which records interactive sessions first (minutes of work these tests never use, and it stalled on this host under memory pressure). The full suite runs the same files.
+    - The leak check does not use the Pages/* stories: they replay recorded agent sessions, and on a cold recording cache the dev shell starts interactive recordings, which drove this host into memory thrash twice (the session was killed). It takes, per area, the first candidate story that renders without recordings and passes the negative control: Admin/FleetDashboard, Components/TaskDetails/AgentAvatar (it has the tables) and Components/Settings/ExtensionsDefaultEditors. Task Details/Cards/Agent Prompts was rejected by the control: its terminal canvas repaints on any stylesheet change, while every element's computed style stayed the same.
+    - The browser checks need the Nix Playwright browsers (the dev shell's PLAYWRIGHT_BROWSERS_PATH): NixOS cannot run the downloaded Chromium. They capture with reduced motion, which the preview's motion setting follows, and wait for running animations before reading colours, so a transition is never read half-way.
+
+*** Key Source Files
+    - webui/shared/src/lib/ui-kit-tokens.ts - the bridge table (UI_KIT_TOKENS, uiKitTokensFor).
+    - webui/shared/src/lib/feedback-postmessage.ts - FEEDBACK_KIT_TOKENS derived from the bridge.
+    - assets/ui-kit/ah-ui-kit.css - the foundation's source.
+    - assets/ui-kit/built/ah-ui-kit.css, assets/ui-kit/built/ah-ui-kit.scoped.css - the generated builds.
+    - assets/ui-kit/ah-chart.js - the shared chart module.
+    - webui/app/scripts/ui-kit/build.ts, webui/app/scripts/build-ui-kit.ts - the build.
+    - webui/app/src/__tests__/ui-kit-foundation.test.ts, webui/app/vitest.ui-kit.config.ts - the unit guards.
+    - webui/app/scripts/ui-kit-visual-check.ts, scripts/test-ui-kit-visual.sh - the browser guards.
+    - webui/app/src/stories/design-system/UiKit.stories.tsx, ui-kit-catalog.ts - the visual catalog.
+    - webui/app/.storybook/preview.tsx - loads the scoped build.
 
 ** UIK-M2: The Question Kit on the shared foundation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =feedback-kit.css= built as the document build plus the question layer (submit row, title hiding, diff, annotations, =ah-file-ref= and the referenced-files sidebar), served at the same URL.
-    - [ ] =feedback-client.js= uses the shared chart module and handles =ah.feedback.theme=.
-    - [ ] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
-    - [ ] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
-    - [ ] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
-    - [ ] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
+    - [X] =feedback-kit.css= built as the document build plus the question layer (submit row, title hiding, diff, annotations, =ah-file-ref= and the referenced-files sidebar), served at the same URL.
+    - [X] =feedback-client.js= uses the shared chart module and handles =ah.feedback.theme=.
+    - [X] The WebUI's feedback frame posts =ah.feedback.theme= on every theme change while a form is open (=FeedbackFormFrame.tsx=).
+    - [X] The portable subset's allowlist admits the kit's new classes and ARIA state attributes; the templates validate.
+    - [X] The rename with no aliases (spec § Tones, § Compatibility): =--ah-success=, =--ah-error=, =--ah-warning=, =--ah-active= become =--ah-tone-*=; the callout modifiers =ah-warning=, =ah-danger=, =ah-success= become =ah-tone-<state>=; =button.ah-primary= and =button.ah-danger= become =ah-btn-primary= and =ah-btn-danger=. Renamed together in =feedback-kit.css=, =feedback-kit.md=, the templates (=confirm-diff-diagram= uses =ah-danger=), =FEEDBACK_KIT_TOKENS= (now =UI_KIT_TOKENS=) and =ah-lib/guides/Authoring-Questions-For-Operators.md= if it names one.
+    - [X] =feedback-kit.md= points to the foundation's catalog, documents the tone classes, and states the script guidance of UIK-AREQ4 (rarely, only when interactivity strongly improves the operator's decision; such a form is not portable).
 
 *** Verification
     - test_name: feedback kit templates render unchanged
-      description: Each template under assets/feedback-kit/templates renders pixel-identically before and after the change in Neon Cyan and Figma Clean, and collects and submits the same typed values.
-      status: pending
-      vacuity_guard: each template's screenshot is non-blank and its submit posts a non-empty response
+      description: Each template under assets/feedback-kit/templates, rendered with the kit before UIK-M2 (231c4850df) and after it in Neon Cyan and Figma Clean, collects and submits the same typed values; the before/after differences are written as a report (diff images, each changed band and the elements in it) for a visual check against the foundation's intended changes (no callout edge bar, the 8 px grid gutter, defaults regenerated from app.css, tone-token buttons, the kit select chevron); and this tree's captures are pinned as the pixel-identical regression baseline (webui/app/scripts/question-kit-baseline/, equal up to the raster's rounding: no channel differs by more than 2). Amended 2026-12-17 by agy-cloud-mgr (q-20261217T204920-e3224a): the approved foundation changes the look, so old and new cannot be pixel-identical.
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, two consecutive runs: 5 templates x Neon Cyan and Figma Clean, non-blank, identical typed submits before and after for the 4 that existed, the diff report written to target/question-kit-visual/<run>/question-kit-diff-report.md, and all 10 captures equal to the pinned baseline)
+      vacuity_guard: each template's capture is non-blank (more than 8 colours, more than 2 % inked, taller than 300 px) and its submit posts a non-empty response
+      negative_control: two captures of the same tree are identical (the baseline's determinism)
     - test_name: open form follows a theme switch
       description: With a form open in the WebUI, switching from Neon Cyan to Daylight changes the form's submit fill to Daylight's --action-primary without a reload.
-      status: pending
-      falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red
-      negative_control: a form that ignores the message keeps working on its opening theme
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, story Components/TaskDetails/FeedbackFormFrame: rgb(143, 245, 255) then rgb(31, 136, 61), no reload of the page or the frame; the page side in question-kit.test.ts)
+      falsifying_mutation: not posting ah.feedback.theme leaves the old fill and turns the test red (applied to FeedbackFormFrame.tsx 2026-12-17: the submit stayed rgb(143, 245, 255); restored)
+      negative_control: a form that ignores the message keeps working on its opening theme (story IgnoresTheme: data-theme dark and its background unchanged after the switch, and it submits)
     - test_name: portable subset admits the kit
-      description: A form using every kit class validates as portable; adding a script element still makes it non-portable.
-      status: pending
+      description: A form using every kit class validates as portable; adding an external script (src https://...) makes it non-portable. Amended 2026-12-18 by UIK-M2b (AFB-AREQ6, q-20261217T231142-49bb0b): inline and content-directory script and video are portable.
+      status: passing 2026-12-18 (just test-ui-kit, question-kit.test.ts; each template gives its declared verdict: portable-decision, chart-with-control and notice-video portable, compare-designs and confirm-diff-diagram not, with their violations)
+      vacuity_guard: the form holds every class of the allowlist, and the allowlist names every class the kit CSS defines (at least 40)
+      negative_control: a disallowed property, selector, at-rule, element, event handler and an old ah- class are each reported with their line
     - test_name: legacy kit names are gone
       description: No file of the repository (kit CSS, its reference, templates, the bridge, the guides) names --ah-success, --ah-error, --ah-warning, --ah-active, the callout modifiers ah-warning, ah-danger, ah-success, or button.ah-primary and button.ah-danger, and the kit CSS defines no alias for them.
-      status: pending
+      status: passing 2026-12-17 (just test-ui-kit, question-kit.test.ts)
       vacuity_guard: the scan covers assets/feedback-kit, assets/ui-kit, webui/shared/src/lib and ah-lib/guides and reads at least one file in each
-      falsifying_mutation: re-adding --ah-warning to the kit CSS turns the test red
+      falsifying_mutation: re-adding --ah-warning to the kit CSS turns the test red (applied to assets/feedback-kit/feedback-kit.css 2026-12-17: two tests red; restored)
+      negative_control: the tone names that replaced them are not reported
     - test_name: a stored form with an old name still renders
       description: A form using --ah-warning and class ah-danger renders and submits; those elements take the kit's neutral colours.
-      status: pending
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh: the ah-danger callout has the plain callout's fill, var(--ah-warning) text the text colour, button.ah-danger the plain button's edge and colours, and it submits; jsdom half in question-kit.test.ts)
+      negative_control: a callout with a tone class differs from the plain one
     - test_name: a question form's own script still runs
-      description: A template with an inline script (outside the portable subset) runs it in the sandboxed iframe, is reported portable false, and uses the kit's controls as a script-free form does.
-      status: pending
+      description: A template with an inline script runs it in the sandboxed iframe, is reported portable (amended 2026-12-18 by UIK-M2b, AFB-AREQ6: inline script is inside the portable subset; it was portable false before), and uses the kit's controls as a script-free form does.
+      status: passing 2026-12-17 (scripts/test-question-kit-visual.sh, story ScriptedForm: chart-with-control in sandbox="allow-scripts" with an opaque origin draws two series through the kit and redraws on its slider, its submit fill equals the script-free KitForm's, it submits {"memoryBudgetMb":1536,"note":""}; question-kit.test.ts: the validator reports one violation, the script)
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: The feedback kit; Parent → iframe messages; The portable subset
+      summary: (The template verdicts and the amended Observed line were decided by agy-cloud-mgr, q-20261217T205110-15686a; awaiting the operator.) The kit is the Question Kit layer (implemented); ah.feedback.theme implemented with AhFeedback.onTheme; the declarative chart; the fifth template (portable-decision) and which templates are portable; the allowlist and validator exist, the server endpoint and create-time validation stay proposed; the Observed line says each template gives its declared verdict.
+      commits: b184594cda
+      approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
+    - spec: specs/Design-System/UI-Kit.md
+      sections: The portable subset; The Question Kit
+      summary: Implemented markers naming the question layer source, the build and the allowlist's source.
+      commits: b184594cda
+      approval: editorial
+
+*** Implementation Details
+    - The question layer's source is assets/feedback-kit/question-layer.css; just ui-kit-build writes feedback-kit.css (the document build, its header replaced, then the layer), feedback-client.js's chart region and feedback-portable-subset.json. The three are generated, kept out of prettier, and question-kit.test.ts compares them with a fresh build.
+    - feedback-client.js stays a classic script at one URL (sandboxed pages have no module loader and an opaque origin): the build inlines assets/ui-kit/ah-chart.js between two markers as a local AhChart, its exports an object. The helper also draws every figure[data-ah-chart] on start and on a width change, so a portable form plots with no script.
+    - ah.feedback.theme replaces the previous theme's tokens (a token the new theme does not send returns to the kit's own value), is ignored before init and from any window but the parent, and runs the page's AhFeedback.onTheme handlers. kitVersion is 2.0.0 (the rename breaks kit 1 names).
+    - FeedbackFormFrame watches the root's data-theme, class and style with a MutationObserver after init and posts the theme when what it would send changed.
+    - FEEDBACK_KIT_TOKENS is gone: feedbackInitTheme sends every row of uiKitTokensFor('feedback').
+    - The portable subset (decided by agy-cloud-mgr, q-20261217T204735-2d3cd3): the allowlist and a validator over a parsed Document (line numbers from the source) in webui/shared; no REST endpoint and no create-time validation yet. It admits the page skeleton (the kit's stylesheet and helper), the kit's classes and the ARIA states; an ah- class the kit does not define is a violation, so a renamed name is reported.
+    - The template captures (test 1) render each page at the top level with the base theme's init and no host tokens, so the kit's own defaults are compared; the video is masked, the viewport is sized to the page (a resize moves the submit row's scroll-driven fade), the theme's transitions are let finish, and Chromium rasterizes in software. Even so, between page loads it rounds a few anti-aliased corner pixels either way (measured: up to 16 pixels a page, each by 1 or 2 in one channel), so the baseline is the PNGs themselves, compared with a tolerance of 2 per channel, with the browser version and platform that pinned them; another browser skips the pixel comparison and says so. On arch the browser is the system Chromium (PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium).
+    - The browser checks avoid the Pages/* stories: the new component story Components/TaskDetails/FeedbackFormFrame mounts the frame with a template's REST path (Storybook serves the templates there; fb-log-retention is the portable template).
+
+*** Key Source Files
+    - assets/feedback-kit/question-layer.css - the question layer's source.
+    - assets/feedback-kit/feedback-kit.css, feedback-client.js, feedback-portable-subset.json - generated (and the helper's hand-written rest).
+    - assets/feedback-kit/templates/portable-decision/index.html - the portable template.
+    - webui/shared/src/lib/feedback-portable-subset.ts - the allowlist and the validator.
+    - webui/shared/src/lib/feedback-postmessage.ts - FEEDBACK_PARENT_THEME_TYPE, feedbackInitTheme over UI_KIT_TOKENS.
+    - webui/app/src/components/task-details/FeedbackFormFrame.tsx - posts ah.feedback.theme; FeedbackFormFrame.stories.tsx.
+    - webui/app/scripts/ui-kit/build.ts, build-ui-kit.ts - buildFeedbackKit, inlineChartModule.
+    - webui/app/src/__tests__/question-kit.test.ts - the unit guards; webui/app/scripts/question-kit-visual-check.ts, scripts/test-question-kit-visual.sh - the browser guards.
+
+** UIK-M2b: Portable subset allows `<video>` and author `<script>` (AFB-AREQ6 / R96)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: UIK-M2
+   :complexity: small
+   :END:
+
+   Operator ruling on `q-20261217T231142-49bb0b` (2026-12-18): FastHTML must
+   support `<video>` and allow author `<script>` (AFB-AREQ6). Updates the
+   portable-subset allowlist, generated `feedback-portable-subset.json`,
+   validator, and kit template verdicts in `agent-harbor` (the native TUI
+   `<video>` + sandboxed `<script>` renderer lives in `isonim-tui` FHA-M17).
+
+*** Deliverables
+    - [X] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<video>`, `<source>`, their media attributes (`controls`, `poster`, `muted`, `loop`, `playsinline`, `autoplay`, `width`, `height`), and inline / content-directory `<script>` while still rejecting external `<script src="https://...">`, disallowed CSS properties/selectors, and unknown `ah-` classes.
+    - [X] Update `webui/app/src/__tests__/question-kit.test.ts` and `assets/feedback-kit/feedback-kit.md` so `notice-video` and scripted templates with allowed markup/CSS validate as portable, and external script URLs / disallowed CSS remain rejected.
+
+*** Verification
+    - test_name: uik_m2b_portable_subset_admits_video_and_local_script
+      file: webui/app/src/__tests__/question-kit.test.ts
+      description: `just test-ui-kit` asserts `notice-video` and inline/local `<script>` forms pass `validatePortableForm`, while external `<script src="https://example.com/x.js">` and disallowed CSS properties still report violations.
+      status: passing 2026-12-18 (just test-ui-kit: 77/77, the suite's 6 tests among them)
+      vacuity_guard: notice-video and a form with two videos (every media attribute, local and data: sources), three inline scripts and one content-directory script each give conforms true with zero violations, and the test asserts the form really holds those elements and attributes.
+      negative_control: external `<script src="https://example.com/x.js">` gives conforms false with one element:script violation (src ... not a file of the content directory) at its line; http, //, /, .., data: and javascript: script sources, external video/poster/source URLs, disallowed CSS properties and selectors and unknown ah- classes are each reported.
+      falsifying_mutation: removing `video` from FEEDBACK_PORTABLE_SUBSET.elements turned 6 tests red, removing `script` 12 (applied to webui/shared/src/lib/feedback-portable-subset.ts 2026-12-18; restored, 77/77 green); the suite also validates against an allowlist without each element.
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: AFB-AREQ6; The portable subset
+      summary: The portable subset admits video and source from the content directory or data: URLs and inline or content-directory script; external script URLs stay violations; notice-video and scripted templates with allowed markup and CSS validate as portable.
+      commits: 109b91b6b2
+      approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
+    - spec: specs/Design-System/UI-Kit.md
+      sections: Compatibility
+      summary: A question form's inline or content-directory script no longer makes it portable false; only an external script URL does (follows AFB-AREQ6).
+      commits: a6ca72e09a
+      approval: approved 2026-12-18 by operator (feedback q-20261217T231142-49bb0b)
+
+*** Implementation Details
+    - FEEDBACK_PORTABLE_SUBSET (version 2) lists video, source and script among the body elements and poster, controls, muted, loop, playsinline and autoplay among the attributes; script left the page skeleton's list, so one rule covers it in the head and the body.
+    - One local-source check serves img src, video src and poster, source src and script src: a file of the content directory, or a data: URL of the element's media types (image; video; video, audio or image; none for script). A scheme, a protocol-relative or root-relative path, or a .. step is a violation. The kit helper's /api/v1/feedback-client.js stays admitted.
+    - A script may carry src, type (empty, text/javascript or application/json) and id; its text is the author's and is not checked. A source outside a video is a violation.
+    - Template verdicts: portable-decision, chart-with-control and notice-video portable; compare-designs and confirm-diff-diagram stay non-portable for their iframes and positioning CSS.
+
+*** Key Source Files
+    - webui/shared/src/lib/feedback-portable-subset.ts - the allowlist and the validator.
+    - assets/feedback-kit/feedback-portable-subset.json - generated by just ui-kit-build.
+    - webui/app/src/__tests__/question-kit.test.ts - the uik_m2b suite and the template verdicts.
+    - assets/feedback-kit/feedback-kit.md - the authors' reference.
+
+** UIK-M2c: Portable subset allows `<audio>` and safe inline/file `<svg>` (AFB-AREQ7 / R98)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: UIK-M2
+   :complexity: small
+   :END:
+
+   Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to
+   support audio. If it can support SVG with reasonable performance through
+   existing mature libraries, this is on the table too". Updates the
+   portable-subset allowlist, the generated `feedback-portable-subset.json`
+   and the validator in `agent-harbor` (AFB-AREQ7); the native audio and SVG
+   add-on modules of the FastHTML runtime live in `isonim-pm` FHA-M18.
+
+*** Deliverables
+    - [X] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<audio>` and `<source>` with `controls`, `preload`, `muted`, `loop`, `src`, `type`, whose source is a file of the content directory or a `data:` URL (external `http:`, `https:`, `javascript:` sources stay violations).
+    - [X] The same allowlist admits inline `<svg>` restricted to the safe vector subset of AFB-AREQ7 (its elements and attributes, camelCase kept), and `<img>` showing an SVG file of the content directory or a `data:image/svg+xml` URL; inside `<svg>`, `script`, `foreignObject`, `animate*`, `set`, `filter`, `image` and `on*` attributes are violations.
+    - [X] `webui/app/src/__tests__/question-kit.test.ts`: the `notice-audio` and `inline-svg-diagram` fixtures (`webui/app/src/__tests__/fixtures/question-kit/`) validate as portable; negative controls for an external `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">`.
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: AFB-AREQ7; The portable subset (Media & vector graphics, Observed by)
+      summary: The operator's R98 request recorded as AFB-AREQ7; the portable subset admits audio with content-directory or data: sources and the safe vector subset of SVG (inline and through img), names what is forbidden inside svg, and states that audio, video and SVG are add-on modules of the FastHTML runtime.
+      commits: 72e677f09b
+      approval: pending
+
+*** Implementation Details
+    - The allowlist gains `elementAttributes` (attributes only one element takes: `audio`'s `controls`, `preload`, `muted`, `loop`), `attributeValues` (`preload`'s three), `aria-hidden`, and an `svg` entry (`elements`, `attributes`, `forbidden`). The JSON keeps `version: 1`: the keys are additive.
+    - The validator checks every element in the SVG namespace before the page skeleton (so an SVG `script` or `title` is never taken for the head's), case-sensitively, and reports a forbidden SVG element once without reading its content (a `foreignObject`'s HTML, a `script`'s text). A `url()` in an SVG attribute may only name a fragment of the page; `xmlns` may only be the SVG namespace.
+    - Media sources share one rule (`contentSourceProblem`): a file of the content directory or a `data:` URL of the element's media type (`img`: image, `audio`: audio, `source`: audio or video, so UIK-M2b's `<video>` reuses it). A `source` must sit in `audio` or `video`.
+    - The fixtures live under the test tree, not `assets/feedback-kit/templates`: a template carries pinned visual baselines (UIK-M2 test 1) and Storybook stories.
+    - `feedback-kit.md` is not updated here: `ah-rest-server` compiles it in (`include_str!`), so it lands with the next change that rebuilds that crate (UIK-M2b updates the same section).
+
+*** Verification
+    #+begin_src yaml
+    - test_name: uik_m2c_portable_subset_admits_audio_and_safe_svg
+      description: `just test-ui-kit` asserts the `notice-audio` and `inline-svg-diagram` fixtures and `<img src="diagram.svg">` pass `validatePortableForm`, while an external audio source and each forbidden SVG construct report a violation.
+      status: passing 2026-12-18 (just test-ui-kit: 211 + 16 tests green, including the webui-csr-assets-contract check in ui-kit-foundation.test.ts; question-kit.test.ts describe uik_m2c_portable_subset_admits_audio_and_safe_svg, 8 tests)
+      vacuity_guard: both fixtures return `conforms: true` with zero violations; the SVG fixture holds every element and every attribute of `FEEDBACK_PORTABLE_SUBSET.svg` (camelCase `clipPath` and `viewBox` as parsed), an `<img>` of an `.svg` file and a `data:image/svg+xml` one; the audio fixture holds 3 `<audio>`, 3 `<source>`, an `audio[src]` and a `data:audio/` source.
+      negative_control: `<audio src="https://...">`, `javascript:`, protocol-relative and `../` sources, `preload="eager"`, `autoplay`, a stray `<source>`, an external `<img src="https://...svg">`, and inside `<svg>`: `foreignObject` (its HTML content not reported twice), `script`, `filter`, `onclick`, `onload`, `image href=https`, `xlink:href`, `animate`/`animateTransform`/`set`, `use`, `style` element and attribute, `title`, an external `url()` fill, `role=button` and a foreign `xmlns` each report exactly the expected violation at its line; a safe `<svg>` with `fill="url(#p)"` validates.
+      falsifying_mutation: applied to webui/shared/src/lib/feedback-portable-subset.ts 2026-12-18, each RED then restored GREEN: dropping `audio` from elements (3 tests red), dropping `svg` from elements (5 red), making svgElementProblem admit every element, i.e. foreignObject/script/filter (1 red), and dropping the `on*` event-handler rejection (1 red). The test also keeps in-test falsifiers over a mutated subset (no audio, no svg, foreignObject admitted).
+    #+end_src
 
 ** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] The WebUI loads =ah-ui-kit.scoped.css= and =extension-kit.css= (=ah-panel=, =ah-panel-head=, container-query layouts); a fragment opts in with =class="ah-kit"=.
-    - [ ] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
-    - [ ] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
-    - [ ] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
-    - [ ] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
+    - [X] The WebUI loads =ah-ui-kit.scoped.css= and =extension-kit.css= (=ah-panel=, =ah-panel-head=, container-query layouts); a fragment opts in with =class="ah-kit"=.
+    - [X] =client-runtime.ts= draws =figure[data-ah-chart]= after each morph with the shared chart module (bounded JSON, DOM calls).
+    - [X] =js-libs/plugin-host/src/tui-kit.ts= (=ah-tui-kit=): tones, =seg=, =line=, =columns=, =stackedBar=, =kpis=, glyph sets, control stripping.
+    - [X] =ah-tui='s plugin compositor maps the 16 colour indices of a plugin frame to the TUI theme's roles at the =truecolor= and =256= rungs and drops colour at =none=; the TUI sends the =theme= contribution event with =base=, =depth= and =glyphs=.
+    - [X] =ah-lib/guides/Authoring-Extension-Pages.md=, mirroring =Authoring-Questions-For-Operators.md= (spec § Authoring guide), including when script is warranted (UIK-AREQ4).
 
 *** Verification
     - test_name: extension panel follows a theme switch
       description: A story mounting a kit fragment in PluginPanelGrid changes the computed colours of its table header, badge and primary button when the theme toolbar switches among Neon Cyan, Figma Clean and Fjord.
-      status: pending
+      status: passing 2026-12-18 (just test-ui-kit-visual --checks extension: 14 checks; story Design System/Extension Page Kit/In The Panel Grid, the fragment applied by the real client runtime; after dark → light → fjord with no reload the sorted header's text and fill, the success badge and the primary button take exactly each theme's --ah-heading, --ah-page, --ah-tone-success-text and --ah-action through the panel bridge, and all four change on each switch. The full run with the leak and catalog checks passed too: no WebUI story changes with the kit and its new layer loaded)
       vacuity_guard: the fragment contains the ah-kit root and at least one of each control
-      negative_control: a fragment without ah-kit renders identically with and without the kit loaded
+      negative_control: a fragment without ah-kit renders identically with and without the kit loaded (the same markup without ah-kit, 103 elements: identical capture and computed styles in dark, light and fjord, while the kit fragment beside it does change, so the switch is seen)
     - test_name: runtime chart drawing is inert
       description: A data-ah-chart spec containing markup in its labels draws text nodes only; an oversized or malformed spec leaves the figcaption.
-      status: pending
+      status: passing 2026-12-18 (js-libs/plugin-host/tests/client-runtime-charts.test.ts, 3 tests, in just test-ui-kit; the falsifying mutation applied to assets/ui-kit/ah-chart.js turned it red with 24 injected elements, then restored)
+      vacuity_guard: the chart is drawn (4 bars, a legend) and the raw labels carry <img>, <b> and <script>
+      negative_control: a valid spec in the same frame shape is drawn, while oversized (64 KiB+), non-JSON, markup, non-numeric, too many series and unknown-type specs leave only the figcaption
       falsifying_mutation: building the SVG with innerHTML makes the injected element appear and turns the test red
     - test_name: tui-kit output
       description: tui-kit emits only the 16-colour SGR indices of TCT-AREQ2's mapping and the bold, dim and reverse attributes; lines never exceed the width; control characters never pass.
-      status: pending
+      status: passing 2026-12-18 (js-libs/plugin-host/tests/tui-kit.test.ts, 8 tests, in just test-ui-kit: 3000 seeded random rounds of line, columns, stackedBar and kpis over control, escape, wide, combining and emoji text)
+      vacuity_guard: the random run cuts more than 100 lines with an ellipsis, feeds more than 100 inputs with wide or zero-width text, and sees every emitted SGR parameter (0, 1, 2, 7, 31-34)
+      negative_control: the hostile input does carry ESC, BEL, CSI, CR, LF and RLO before the kit strips them
+      falsifying_mutation: a control-character pattern that matches nothing turns 2 tests red; a tone written as cyan (36) turns 2 tests red; both restored
     - test_name: plugin frame palette parity
       description: A TestBackend test composites a plugin frame with SGR 32 under the account theme and draws the theme's success colour; under color_depth none no cell carries a colour.
-      status: pending
+      status: passing 2026-12-18 (crates/ah-tui/tests/tui_plugin_frame_palette_parity.rs, 4 tests, under solarized-dark, the theme made from WebUI tokens as the account theme will be; also ah-plugin-protocol 134 tests and ah-tui's plugin_ unit tests, 16; the falsifying mutation applied to palette.rs turned plugin_frame_palette_parity_draws_the_theme_success_colour red, then restored and green)
+      vacuity_guard: the theme's success is an RGB colour other than ANSI green, and the unremapped compositor draws Indexed(2) for the same frame (negative control)
       falsifying_mutation: skipping the remap draws ANSI green and turns the test red
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: The Extension Page Kit; ah-tui-kit: the TUI side (tone table, helpers, palette parity table)
+      summary: Records what the build settled within the approved design: the extension layer's classes (ah-panel-meta, ah-panel-actions, ah-panel-section, ah-hide-narrow) and its 40 ch container query; each tone's SGR and TUI role; the reverse table of palette parity (5 and 6 take the warning and primary roles, 8 is muted as a foreground and the raised surface as a background); the interim rung (16 under a terminal theme, else truecolor) and glyphs (unicode) until TCT-AREQ4's ladder is detected.
+      commits: 8cdd0b37bf
+      approval: approved 2026-12-18 by operator (feedback q-20261218T030327-a45e72)
+    - spec: specs/Plugin-Framework.md
+      sections: The protocol (contribution/event)
+      summary: The theme event's TUI value { base, depth, glyphs }.
+      commits: 8cdd0b37bf
+      approval: editorial
+
+*** Implementation Details
+    - The extension layer's source is assets/ui-kit/extension-kit.css, built by just ui-kit-build into assets/ui-kit/built/extension-kit.css (@layer ah-kit, :where(.ah-kit) prefix, no bridge rule of its own). app.tsx imports the scoped build and the layer after app.css; Storybook injects both in the one #ah-ui-kit-scoped style the leak check switches.
+    - client-runtime.ts imports assets/ui-kit/ah-chart.js (typed by ah-chart.d.ts) and calls drawDeclaredCharts on the box after every morph, inside a try so a chart can never break a frame.
+    - The account theme of TCT-AREQ3 and the fallback ladder of TCT-AREQ4 are not built in ah-tui yet, so the palette-parity test uses solarized-dark, which is made from WebUI tokens exactly as account themes will be, and composites at each rung explicitly. plugin_color_depth and plugin_glyphs in plugin_panel.rs are the one place the ladder plugs in.
+    - The plugin compositor in ah-plugin-protocol keeps composite_ansi_into_rect unchanged (no remap) and adds composite_ansi_into_rect_with(…, &FramePalette); ah-tui's LivePluginPanels and composite_plugin_tui_frame use the latter. The theme event is sent per contribution through the dashboard feed, like box reports, and again after a reconnect.
+    - The package export @agent-harbor/plugin-host/tui-kit is not added here: a change to a workspace manifest needs a WebUI dependency repin (just repin-webui-deps, a Nix build of the Yarn cache), so it lands with UIK-M4, whose plugins are its first importers. The plugin host runs under tsx, so a first-party plugin can import the source module meanwhile.
+    - The browser checks must run outside the driving session's process group on bare-002 (systemd-run --user --wait): twice a SIGTERM at the end of a run killed the session and the browser.
+
+*** Key Source Files
+    - assets/ui-kit/extension-kit.css, assets/ui-kit/built/extension-kit.css - the Extension Page Kit layer and its build.
+    - assets/ui-kit/ah-chart.d.ts - types of the shared chart module.
+    - js-libs/plugin-host/src/client-runtime.ts - draws declared charts after each morph.
+    - js-libs/plugin-host/src/tui-kit.ts - ah-tui-kit (@agent-harbor/plugin-host/tui-kit).
+    - crates/ah-plugin-protocol/src/palette.rs, compositor.rs, container.rs - FramePalette, ColorDepth, PluginTheme, the remapping compositor.
+    - crates/ah-tui/src/view/plugin_panel.rs, analytics_view.rs, plugin_feed.rs - the reverse table, the rung, the theme event.
+    - webui/app/src/app.tsx, webui/app/.storybook/preview.tsx - load the kit.
+    - webui/app/src/stories/design-system/ExtensionPageKit.stories.tsx, extension-kit-fragment.ts - the story and fragment.
+    - webui/app/scripts/ui-kit-visual-check.ts (--checks extension) - the browser check.
+    - js-libs/plugin-host/tests/tui-kit.test.ts, client-runtime-charts.test.ts; webui/app/src/__tests__/extension-kit.test.ts; crates/ah-tui/tests/tui_plugin_frame_palette_parity.rs - the tests.
+    - ah-lib/guides/Authoring-Extension-Pages.md - the authoring guide.
 
 ** UIK-M4: Migrate the cloud-fit monitor and the promotion monitor to the Extension Page Kit
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: UIK-M3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
-    - [ ] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
-    - [ ] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
-    - [ ] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean.
+    - [X] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
+    - [X] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
+    - [X] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
+    - [X] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean (approved 2026-12-18 via fleet-ask q-20261218T090026-1a7411).
 
 *** Verification
     - test_name: first-party plugins use the kit
       description: Scans the renderWeb output of every plugin under js-libs/plugin-host/plugins for colour literals and raw WebUI tokens.
-      status: pending
-      vacuity_guard: the scan covers at least the two migrated plugins and a non-empty fragment from each
-      falsifying_mutation: adding var(--surface-card) to a plugin's style turns the guard red
+      status: passing 2026-12-18 (webui/app/src/__tests__/first-party-plugins-kit.test.ts, 3 tests, in just test-ui-kit; 22 fragments: every panel state the two monitors' story fixtures export and hello-panel's activated frame; 1476 style declarations scanned)
+      vacuity_guard: the scan covers every plugin directory with a manifest (a renderWeb without registered fixtures fails), the two migrated plugins with at least 5 fragments each, every one over 200 bytes with an ah-kit ah-panel root, and more than 40 declarations
+      negative_control: eight one-violation fragments (a WebUI token in a rule and in a style attribute, a hex, an rgb(), a named colour, a Tailwind token, a style-attribute literal, an SVG fill) each report exactly one violation; a fragment of kit tokens, color-mix, currentColor and a quoted colour word reports none
+      falsifying_mutation: adding var(--surface-card) to the promotion monitor's STYLE turned the guard red with a violation for each of its 10 states (applied to render-web.mjs 2026-12-18; restored, green)
     - test_name: migrated panels follow a theme switch
       description: Both panels' stories switch between Neon Cyan and Figma Clean with the expected computed colours, and their existing story and unit tests pass.
-      status: pending
+      status: passing 2026-12-18 (just test-ui-kit-visual --checks monitors: Promotion Monitor/Web panel Real snapshot and Cloud Fit Monitor/Web panel Workspace, dark → light → dark from the toolbar global with no reload; the panel surface, table header, selected chip, a status dot and the search field take exactly each theme's --ah-card, --ah-text-secondary, --ah-page, --ah-brand-light, --ah-tone-error/-success and --ah-input through the panel bridge, and all change on each switch. Unit tests: plugin-host monitors and tui-kit 121, just test-ui-kit 85, the cloud-fit stories 23 and panel-span 3. The promotion stories test was not run on this host: it imports the recorded-session fixtures, which no checkout here has cached and which take the real agents to record)
+      vacuity_guard: every capture of both panels is non-blank (taller than 40 px, with text) and has the ah-kit root
     - test_name: migrated panels keep their layout
       description: Visual snapshots of both panels before and after the migration differ only where the kit's controls replace a bespoke look, each difference listed for the operator's review.
-      status: pending
+      status: passing 2026-12-18 (just test-ui-kit-visual --checks monitors --monitors-baseline <run on 40edb7c2d7 with --monitors-before>: 17 stories x Neon Cyan and Figma Clean, 276 checks; every capture keeps its landmarks, columns, rows and text, and every changed band lies in a landmark a kit control replaced; the report monitor-panels-diff-report.md lists each landmark's kit control, the tone remapping, and a before | after | diff sheet per capture)
+      negative_control: the first comparison flagged the empty state's new ah-empty inset as a band outside every listed landmark until the closing note was listed
+    - test_name: webui csr assets contract
+      description: tests/webui-csr-assets-contract also counts side-effect imports, any Vite query and the js-libs members the WebUI bundles, and nix/webui-csr.nix copies the UI kit's chart module and builds.
+      status: passing 2026-12-18 (bash tests/webui-csr-assets-contract: 6 assets copied)
+      falsifying_mutation: deleting the extension-kit.css copy from nix/webui-csr.nix turns it red (it is imported only by app.tsx's side-effect import); restored, green
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: status line; Guards (First-party pages use the kit)
+      summary: Implemented markers: the monitors are on the kit, and the guard's test and scope.
+      commits: 278aa41686
+      approval: editorial
+
+*** Implementation Details
+    - The plugins' domain tones are now the kit's nine states (panel-state.mjs PHASE_TONE, VERDICT_TONE, FRESH_TONE, checksVerdict), one vocabulary for the web (ah-tone-<state>) and the TUI (ah-tui-kit tones), so neither renderer keeps a tone table. The mapping, with its colour changes, is in the review report: pr-closed-unmerged and awaiting input waiting, pr-pending and running checks active, stabilising queued, to-promote paused, the quiet phases neutral; cloud-fit incomplete queued, unmeasured skipped. Status words are kit badges and callouts in --ah-tone-<state>-text, whose contrast the kit's "ui-kit tone contrast" guard holds, so the promotion monitor's own contrast test (the 60 % ink mix) is replaced by a structural one.
+    - What each style block keeps (the kit lacks it): the inline headline figure, a dot before a word, the repository name as plain text until hovered, the tables' scroll box (640 px) and density (the kit's 12 px type, 6×8 px cells, flush outer columns: the kit's 13 px, 10 px-padded ah-table pushed the promotion table's Session column out of a full-width row), the narrow-box layout under 48rem (container ah-panel), the scroll cue, the tier box's inline fields, the breakdown and sibling grids, the develop set's checkbox buttons, and the full width for data notes instead of the kit's 72-character prose measure.
+    - Cloud fit's sortable headers and expandable rows use the kit's ARIA patterns (th[aria-sort], tr[aria-expanded] and tr.ah-detail); the arrows and chevron are drawn by the kit, not written as text.
+    - kitTokenViolations (webui/app/scripts/ui-kit/build.ts) now knows every CSS named and system colour, in any declaration value (it knew 13 names, right after a colon); the kit's own CSS still passes.
+    - The plugins import ah-tui-kit by relative path (../../src/tui-kit.ts); the plugin host's worker threads load it with Node's type stripping, and Vite in the stories. The package export @agent-harbor/plugin-host/tui-kit is deferred: the WebUI dependency fingerprint hashes every workspace package.json, so it needs just repin-webui-deps (a fixed-output Yarn cache build), which this change does not otherwise need. tui-kit.ts reads the theme event with bracket access, since the WebUI's stricter tsconfig now checks it through the stories.
+    - The CSR assets contract missed the UI kit (UIK-M1, UIK-M3): app.tsx loads the scoped build and the extension layer as side-effect imports, which its regex did not match, and client-runtime.ts imports the chart module from js-libs. nix/webui-csr.nix now copies all four files.
+    - The baseline was captured by putting the six plugin files of 40edb7c2d7 back in the tree (scratch script), running the check with --monitors-before, and restoring them. The browser checks ran under systemd-run --user, outside the session's process group.
+    - The image tools (canvas PNG statistics, diffs, and the side-by-side review sheet) moved out of question-kit-visual-check.ts into scripts/ui-kit/image-tools.ts, shared by both checks.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/promotion-monitor/render-web.mjs, render-tui.mjs, panel-state.mjs - the promotion monitor on the kit.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/render-web.mjs, render-tui.mjs, panel-state.mjs - the cloud-fit monitor on the kit.
+    - webui/app/src/__tests__/first-party-plugins-kit.test.ts - the guard.
+    - webui/app/scripts/ui-kit/monitor-panels-check.ts, image-tools.ts; webui/app/scripts/ui-kit-visual-check.ts (--checks monitors) - the browser checks and the review report.
+    - tests/webui-csr-assets-contract, nix/webui-csr.nix - the UI kit's assets in the Nix WebUI build.
 
 *** Manual steps required
-    - The operator reviews the migrated panels' stories in both themes.
+    - Done (2026-12-18, fleet-ask q-20261218T090026-1a7411: Approve and complete UIK-M4).

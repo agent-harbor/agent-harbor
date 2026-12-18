@@ -105,6 +105,9 @@ export default defineConfig(
             // The custom-form helper the REST server serves as it stands
             // (assets/feedback-kit/, specs/Agent-Feedback.md § The feedback kit).
             'assets/feedback-kit/*.js',
+            'assets/ui-kit/*.js',
+            // The chart module's types (ah-chart.d.ts), for its TypeScript callers.
+            'assets/ui-kit/*.d.ts',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',

@@ -60,6 +60,9 @@ export interface WizardState {
   selectedMultiplexer?: string;
   agentSetupComplete: boolean;
 
+  // Advanced settings — third-party session import (defaults to "Import all")
+  sessionImport?: SessionImportState;
+
   // Fleet-Connect M6 — connect-account step.
   /// Whether the user has been through the sign-in step at all.
   signInAttempted: boolean;
@@ -193,6 +196,18 @@ export interface BrowserProfileBody {
   services: BrowserServiceBody[];
 }
 
+/** Persisted third-party session import preference from onboarding Advanced settings. */
+export interface SessionImportState {
+  enabled: boolean;
+  agents: string[];
+}
+
+export interface OnboardingSessionImportStatus {
+  enabled: boolean;
+  agents: string[];
+  supported_agents?: Array<{ id: string; display_name: string }>;
+}
+
 export interface OnboardingStatus {
   onboarding_completed: boolean;
   platform: string;
@@ -200,6 +215,8 @@ export interface OnboardingStatus {
   platformConnection?: PlatformConnectionBody;
   /** Fleet-Connect M6. Absent for the same reason. */
   modes?: ResidentModesBody;
+  /** Third-party session import catalog & saved preference (Advanced settings). */
+  session_import?: OnboardingSessionImportStatus;
   daemon?: {
     installed: boolean;
     running: boolean;
@@ -321,6 +338,16 @@ export class WizardStateManager {
       acceptRemoteTasksAvailable: status.modes?.acceptRemoteTasks.available ?? false,
       ...(existingState?.themeSetting ? { themeSetting: existingState.themeSetting } : {}),
       ...(accountTheme ? { accountTheme } : {}),
+      ...(existingState?.sessionImport
+        ? { sessionImport: existingState.sessionImport }
+        : status.session_import
+          ? {
+              sessionImport: {
+                enabled: status.session_import.enabled,
+                agents: [...status.session_import.agents],
+              },
+            }
+          : {}),
       platform,
       lastCheckTime: new Date().toISOString(),
     };

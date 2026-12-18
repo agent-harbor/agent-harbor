@@ -106,6 +106,13 @@ pub enum SessionCommands {
     /// Recorded on the session's timeline as `priority_changed` and broadcast
     /// to every open view. See `specs/Inbox-Prioritization.md`.
     Priority(SessionPriorityArgs),
+    /// Append one notification to a session's channel, without a turn.
+    ///
+    /// For the operator's own tools (the fleet's question tool): the event is
+    /// appended to the session's queue, so an attached `ah agent
+    /// notifications` writes it as one line at once. No turn, fork or
+    /// snapshot. See `specs/Agent-Notification-Channel.md` ANC-AREQ8.
+    Notify(SessionNotifyArgs),
     /// Rename a live session: give it a new name in its handle's scope.
     ///
     /// The name is a slug (lowercase letters, digits, `.`, `_` and `-`, with
@@ -469,6 +476,71 @@ pub struct SessionPriorityArgs {
     /// The new level: urgent, high, normal or low.
     #[arg(value_enum)]
     pub level: ah_domain_types::SessionPriority,
+}
+
+/// Args for `ah session notify <SESSION_ID> --kind <KIND> --summary <TEXT>`
+/// (`specs/CLI/session.md` § ah session notify, ANC-AREQ8).
+#[derive(Args, Clone)]
+pub struct SessionNotifyArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to notify.
+    pub session_id: String,
+    /// fleet_ask.answered, fleet_ask.commented or fleet_ask.triage.
+    #[arg(long)]
+    pub kind: String,
+    /// One line saying what happened (at most 500 characters are kept).
+    #[arg(long)]
+    pub summary: String,
+    /// The command that turns the event into detail.
+    #[arg(long = "follow-up", value_name = "CMD")]
+    pub follow_up: Option<String>,
+    /// A JSON value (at most 4096 bytes); checked by the server, not streamed.
+    #[arg(long, value_name = "JSON")]
+    pub payload: Option<String>,
+    /// The tool sending it (the event's source is operator_tool:<NAME>).
+    #[arg(long, value_name = "NAME")]
+    pub source: Option<String>,
+    /// A retry with the same key appends nothing.
+    #[arg(long = "idempotency-key", value_name = "KEY")]
+    pub idempotency_key: Option<String>,
+}
+
+/// The request `ah session notify` sends: the flags as they were given, the
+/// payload parsed as JSON.
+pub fn session_notification_request(
+    args: &SessionNotifyArgs,
+) -> anyhow::Result<ah_rest_api_contract::SessionNotificationRequest> {
+    let payload = match args.payload.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|error| anyhow::anyhow!("--payload is not JSON: {error}"))?,
+        ),
+    };
+    Ok(ah_rest_api_contract::SessionNotificationRequest {
+        kind: args.kind.clone(),
+        summary: args.summary.clone(),
+        follow_up: args.follow_up.clone(),
+        payload,
+        source: args.source.clone(),
+        idempotency_key: args.idempotency_key.clone(),
+    })
+}
+
+/// The line `ah session notify` prints without `--json`.
+#[must_use]
+pub fn format_session_notified(
+    answer: &ah_rest_api_contract::SessionNotificationResponse,
+) -> String {
+    let mut line = format!("notified {} event {}", answer.session_id, answer.event_id);
+    if answer.replayed {
+        line.push_str(" (already recorded)");
+    }
+    if !answer.reader_present {
+        line.push_str(" (no reader attached)");
+    }
+    line
 }
 
 /// `ah session rename <SESSION> <NAME>` (`specs/Session-Handles.md` SH-AREQ8).
@@ -1696,6 +1768,20 @@ pub async fn handle_session_command(
                 ))
             }
         }
+        SessionCommands::Notify(args) => {
+            // `POST /api/v1/sessions/{id}/notifications` on the resolved
+            // server (ANC-AREQ8): the server appends to the session's queue
+            // and wakes its readers. Never a direct database write, so the
+            // daemon, a hub and a remote server behave alike.
+            let request = session_notification_request(&args)?;
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let answer = target.rest_client().notify_session(&args.session_id, &request).await?;
+            if json {
+                print_json_value(serde_json::to_value(&answer)?)
+            } else {
+                write_stdout_line(format_session_notified(&answer))
+            }
+        }
         SessionCommands::Rename(args) => {
             // `PATCH /api/v1/sessions/{id}` with `name`: the server that holds
             // the session renames it, and a daemon's registration carries the
@@ -2432,6 +2518,7 @@ fn session_id_slots(
             }
         }
         SessionCommands::Priority(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Notify(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Rename(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),

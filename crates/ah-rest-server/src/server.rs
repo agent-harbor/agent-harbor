@@ -2875,6 +2875,12 @@ impl Server {
                 "/sessions/:id/prompt",
                 post(crate::manager_consent::guarded::prompt_session),
             )
+            // An operator's tool appends a pointer to the session's channel,
+            // without a turn (ANC-AREQ8).
+            .route(
+                "/sessions/:id/notifications",
+                post(handlers::session_notifications::notify_session),
+            )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
                 get(handlers::sessions::get_session_delivery),
@@ -3022,6 +3028,17 @@ impl Server {
             .route(
                 "/sessions/:id/commands/:command_id/pty",
                 get(handlers::session_commands::stream_pty),
+            )
+            // Anti-Halting Interactive Subprocess Terminal UI: list backgrounded
+            // subprocesses and attach a bidirectional WebSocket terminal
+            // (reusing the exact JSON/binary protocol of `/sessions/:id/terminal`).
+            .route(
+                "/sessions/:id/subprocesses",
+                get(handlers::session_commands::list_subprocesses),
+            )
+            .route(
+                "/sessions/:id/subprocesses/:command_id/terminal",
+                get(handlers::session_commands::stream_subprocess_terminal),
             )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
@@ -6058,6 +6075,17 @@ fn cloud_session_routes() -> Router<AppState> {
         .route(
             "/cloud-sessions/:id",
             get(handlers::cloud_sessions::get_cloud_session),
+        )
+        // Live event capture of an existing remote session, by id or URL
+        // (`specs/Cloud-Session-Event-Capture.md` CACP-AREQ2): the capture
+        // feeds an ordinary session's `/sessions/:id/events`.
+        .route(
+            "/cloud/sessions/attach",
+            post(handlers::cloud_capture::attach_cloud_session),
+        )
+        .route(
+            "/cloud/sessions/detach",
+            post(handlers::cloud_capture::detach_cloud_session),
         )
 }
 

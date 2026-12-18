@@ -692,6 +692,15 @@ fn extract_agent_event(
                     anchor_byte: None,
                 });
             }
+            SessionEvent::AntiHalting(ev) => {
+                semantic_events.push(SemanticEvent {
+                    ts_ms,
+                    kind: SemanticEventKind::OverloadHold,
+                    label: format!("Anti-halting: {}", ev.display_summary()),
+                    severity: EventSeverity::Info,
+                    anchor_byte: None,
+                });
+            }
             SessionEvent::SessionGitCommitAttributed(ev) => {
                 let sha = String::from_utf8_lossy(&ev.commit_sha).into_owned();
                 let short_sha: String = sha.chars().take(7).collect();

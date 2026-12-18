@@ -148,9 +148,9 @@ describe('web rendering', () => {
     for (const a of doc.querySelectorAll('a[href]'))
       expect(a.getAttribute('href')).toMatch(/^https:\/\//);
     // One dot per tier per row, and one tier chip per tier.
-    expect(
-      doc.querySelectorAll('tr[data-repo="main:gamma-app"] .ahcf-dots .ahcf-dot'),
-    ).toHaveLength(DEFAULT_TIERS.length);
+    expect(doc.querySelectorAll('tr[data-repo="main:gamma-app"] .ahcf-dots .ah-dot')).toHaveLength(
+      DEFAULT_TIERS.length,
+    );
     expect(
       [...doc.querySelectorAll('[data-ah-action^="tier:"]')].map(b =>
         b.getAttribute('aria-pressed'),
@@ -161,14 +161,28 @@ describe('web rendering', () => {
     expect(search.getAttribute('value')).toBe('');
     // A disk need that is only a lower bound says so.
     expect(doc.querySelector('tr[data-repo="main:beta-lib"]')?.textContent).toContain('≥');
-    // No literal colours: every colour is a token.
-    expect(doc.querySelector('style')?.textContent).not.toMatch(/#[0-9a-f]{3,8}\b|rgb\(/i);
+    // On the kit: the root opts in, and its own style reads kit tokens only
+    // (no literal colour, no WebUI token; the WebUI's "first-party plugins use
+    // the kit" guard scans every story state with the kit's own checker).
+    expect(doc.querySelector('section')?.className).toBe('ah-kit ah-panel ahcf');
+    const style = doc.querySelector('style')?.textContent ?? '';
+    expect(style).not.toMatch(/#[0-9a-f]{3,8}\b|\b(rgba?|hsla?|oklch|oklab)\(/i);
+    const vars = [...style.matchAll(/var\((--[\w-]+)/g)].map(m => m[1]);
+    expect(vars.length).toBeGreaterThan(5);
+    for (const v of vars) expect(v).toMatch(/^--ah-/);
+    // Sortable headers and expandable rows are the kit's ARIA patterns.
+    expect(
+      doc.querySelector('th[aria-sort="ascending"], th[aria-sort="descending"]'),
+    ).not.toBeNull();
+    expect(doc.querySelector('tr[data-repo="main:gamma-app"]')?.getAttribute('aria-expanded')).toBe(
+      'false',
+    );
   });
 
   it('expands a row into its breakdown, with provenance, the regression and the measure command', () => {
     const state = act(workspaceState(), 'expand:delta-docs');
     const doc = dom(renderWeb(state));
-    const detail = doc.querySelector('tr.ahcf-detail[data-detail="delta-docs"]');
+    const detail = doc.querySelector('tr.ah-detail[data-detail="delta-docs"]');
     expect(detail).not.toBeNull();
     const text = detail!.textContent ?? '';
     expect(text).toContain('test memory peak');
@@ -217,7 +231,7 @@ describe('tier hardware', () => {
     const nav = doc.querySelector('nav[aria-label="Cloud tier"]')!;
     // The very next element after the selector is the tier box, the line its first.
     const box = nav.nextElementSibling!;
-    expect(box.className).toBe('ahcf-tierbox');
+    expect(box.className).toBe('ah-card ahcf-tierbox');
     expect(box.firstElementChild).toBe(specOf(doc));
     expect(box.getAttribute('data-tier')).toBe('claude-code-web');
     expect(specOf(doc)!.textContent).toBe(
