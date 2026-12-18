@@ -10,8 +10,9 @@ last_updated: 2026-12-17
 
 ☐ Planned: approved 2026-12-17 by the operator (question
 q-20261216T151459-f8cfcc, relayed by agy-cloud-mgr; operator-requests ledger
-R82). Built: the shared foundation (UIK-M1) and the Extension Page Kit with
-`ah-tui-kit` and palette parity (UIK-M3). Plan:
+R82). Built: the shared foundation (UIK-M1), the Extension Page Kit with
+`ah-tui-kit` and palette parity (UIK-M3), and the first-party monitors on it
+(UIK-M4, awaiting the operator's review of the panels). Plan:
 [2026-12-16-Shared-UI-Kit.milestones.org](../../milestones/2026-12-16-Shared-UI-Kit.milestones.org).
 
 Two kinds of content are written by someone other than the WebUI's own
@@ -515,7 +516,10 @@ here. It discloses in steps:
   literal outside the generated defaults.
 - **First-party pages use the kit.** A first-party plugin's `renderWeb` output
   (`js-libs/plugin-host/plugins/`) carries no colour literal and no raw WebUI
-  token; its `<style>` block, if any, reads `--ah-*` only.
+  token; its `<style>` block, if any, reads `--ah-*` only. ✓ Implemented
+  (UIK-M4): `webui/app/src/__tests__/first-party-plugins-kit.test.ts` renders
+  every plugin over its story states and scans each `<style>` block, `style`
+  attribute and colour attribute with the kit's own checker.
 - **Contrast.** The pairs the kit draws (a tone's text on its tint, the action
   text on the action fill, the control edge on the input fill) meet THM-6 in
   every theme; most follow from THM-6 already, and the derived tints are

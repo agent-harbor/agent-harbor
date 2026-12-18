@@ -372,15 +372,15 @@ describe('develop set in the panel', () => {
     const box = beta.querySelector('[role="checkbox"]')!;
     expect(box.getAttribute('aria-checked')).toBe('true');
     expect(box.getAttribute('data-ah-action')).toBe(`devset:${ALPHA}|${BETA}`);
-    const segs = [...beta.querySelectorAll('.ahcf-ovbar span')].map(e => [
+    const segs = [...beta.querySelectorAll('.ah-stacked-bar span')].map(e => [
       e.className,
       (e as HTMLElement).style.flexGrow,
     ]);
     // 600 / 390 / 1505 of beta's 2495 MiB dev shell
     expect(segs).toEqual([
-      ['ahcf-tone-success', '24'],
-      ['ahcf-tone-warning', '15.6'],
-      ['ahcf-tone-error', '60.3'],
+      ['ah-tone-success', '24'],
+      ['ah-tone-warning', '15.6'],
+      ['ah-tone-error', '60.3'],
     ]);
     expect(beta.querySelector('[data-overlap="delta"]')!.textContent).toBe('+1.87 GiB');
     expect(beta.querySelector('[data-overlap="parts"]')!.textContent).toBe(

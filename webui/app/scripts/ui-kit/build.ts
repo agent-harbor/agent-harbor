@@ -427,7 +427,43 @@ export function tokensDeclared(source: string): Set<string> {
   return new Set([...stripComments(source).matchAll(/(--ah-[\w-]+)\s*:/g)].map(m => m[1]!));
 }
 
-/** Colour literals and WebUI tokens in kit CSS (data: URLs, such as the check mask, aside). */
+/**
+ * The CSS named colours (https://www.w3.org/TR/css-color-4/#named-colors) and
+ * system colours (https://www.w3.org/TR/css-color-4/#css-system-colors), lower
+ * case: each is a colour literal a kit or plugin stylesheet must not write.
+ */
+const NAMED_COLOURS = new Set(
+  (
+    'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue ' +
+    'blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk ' +
+    'crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki ' +
+    'darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen ' +
+    'darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue ' +
+    'dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite ' +
+    'gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki ' +
+    'lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan ' +
+    'lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen ' +
+    'lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen ' +
+    'magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen ' +
+    'mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream ' +
+    'mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid ' +
+    'palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum ' +
+    'powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown ' +
+    'seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen ' +
+    'steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow ' +
+    'yellowgreen accentcolor accentcolortext activetext buttonborder buttonface buttontext ' +
+    'canvas canvastext field fieldtext graytext highlight highlighttext linktext mark ' +
+    'marktext selecteditem selecteditemtext visitedtext'
+  ).split(' '),
+);
+
+/**
+ * Colour literals and WebUI tokens in kit or plugin CSS (data: URLs, such as
+ * the check mask, aside): a `var()` of anything but a kit token (`--ah-*`), a
+ * hex colour, a colour function, or a named or system colour in a
+ * declaration's value (outside its strings and custom property names).
+ * `transparent` and `currentColor` are not literals: they name no colour.
+ */
 export function kitTokenViolations(css: string): string[] {
   const text = stripComments(css).replace(/url\(\s*(["'])data:[\s\S]*?\1\s*\)/g, 'url()');
   const found: string[] = [];
@@ -436,10 +472,13 @@ export function kitTokenViolations(css: string): string[] {
   for (const m of text.matchAll(/\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/gi)) {
     found.push(`colour function ${m[0]}`);
   }
-  for (const m of text.matchAll(
-    /:\s*(white|black|red|green|blue|gray|grey|silver|yellow|orange|purple|navy|teal)\b/gi,
-  )) {
-    found.push(`named colour ${m[1]}`);
+  // Each declaration's value: after a property name that starts the text or
+  // follows `{` or `;`.
+  for (const m of text.matchAll(/(?:^|[{;])\s*(-{0,2}[a-z][\w-]*)\s*:([^;{}]*)/gi)) {
+    const value = m[2]!.replace(/(["'])[\s\S]*?\1/g, ' ').replace(/--[\w-]+/g, ' ');
+    for (const word of value.match(/[a-z]+/gi) ?? []) {
+      if (NAMED_COLOURS.has(word.toLowerCase())) found.push(`named colour ${word} (${m[1]})`);
+    }
   }
   return found;
 }

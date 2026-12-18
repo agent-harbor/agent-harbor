@@ -103,9 +103,12 @@ Use the kit's classes and semantic HTML; write no colour, size or font.
 ## 4. Draw the TUI twin with `ah-tui-kit`
 
 `renderTui` returns an ANSI frame for the box the TUI reports. Build it from
-`ah-tui-kit` (`js-libs/plugin-host/src/tui-kit.ts`; the package export
-`@agent-harbor/plugin-host/tui-kit` comes with the first plugin that imports it,
-UIK-M4), the web kit's vocabulary for the terminal:
+`ah-tui-kit` (`js-libs/plugin-host/src/tui-kit.ts`), the web kit's vocabulary
+for the terminal. A first-party plugin under `js-libs/plugin-host/plugins/`
+imports the source module by its relative path (`../../src/tui-kit.ts`), as
+the promotion and cloud-fit monitors do; the package export
+`@agent-harbor/plugin-host/tui-kit` for plugins outside the repository is
+planned with a WebUI dependency repin:
 
 ```js
 import {
@@ -158,10 +161,17 @@ const frame = [
   with the real client runtime (`Design System/Extension Page Kit` shows how),
   viewed under the theme toolbar's Neon Cyan, Figma Clean and one more; the
   panel must change with the toolbar, without a reload. Add a narrow-box story.
-- **No literal colours.** The first-party plugins' guard scans `renderWeb`
-  output for colour literals and raw WebUI tokens; keep yours clean the same
-  way.
+- **No literal colours.** The first-party plugins' guard (`just test-ui-kit`,
+  `first-party-plugins-kit.test.ts`) renders every plugin under
+  `js-libs/plugin-host/plugins/` over its story states and fails on any colour
+  literal or raw WebUI token in a `<style>` block, a `style` attribute or a
+  colour attribute; a new first-party plugin adds its story fixtures to it.
+  Keep a plugin of your own clean the same way. The promotion and cloud-fit
+  monitors are worked examples: kit controls throughout, and a small style
+  block for the layout the kit lacks.
 - **The TUI frame.** Unit-test `renderTui` for a narrow and a wide box: no
   line wider than the box, every hostile name stripped (`\u001b`, `\r`).
 - **The kit's own checks**: `just test-ui-kit` (no browser) and
-  `just test-ui-kit-visual --checks extension` (Storybook in a browser).
+  `just test-ui-kit-visual --checks extension,monitors` (Storybook in a
+  browser; `monitors` captures the first-party monitors in Neon Cyan and
+  Figma Clean and follows a live theme switch).

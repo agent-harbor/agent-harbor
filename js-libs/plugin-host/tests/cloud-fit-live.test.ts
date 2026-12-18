@@ -211,13 +211,13 @@ async function until(pred: () => boolean, what: string, ms = 60_000): Promise<vo
 }
 
 const rowsOf = (html: string) =>
-  [...html.matchAll(/<tr data-repo="([^"]*)" data-verdict="([^"]*)" data-fresh="([^"]*)">/g)].map(
-    m => ({
-      repo: m[1]!,
-      verdict: m[2]!,
-      fresh: m[3]!,
-    }),
-  );
+  [
+    ...html.matchAll(/<tr data-repo="([^"]*)" data-verdict="([^"]*)" data-fresh="([^"]*)"[^>]*>/g),
+  ].map(m => ({
+    repo: m[1]!,
+    verdict: m[2]!,
+    fresh: m[3]!,
+  }));
 
 const record = (
   commit: string,

@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: UIK-M3 completed 2026-12-18 (8cdd0b37bf; spec entry approved by the operator, q-20261218T030327-a45e72). UIK-M2 built (b184594cda), its spec entry pending; UIK-M2b planned. UIK-M4 (migrate the two monitors, add the tui-kit package export with a WebUI deps repin) is next.
-  :last_updated: 2026-12-17
+  :next_steps: UIK-M4 built 2026-12-18 (both monitors on the kit, the guard, the before/after review report); awaiting the operator's visual review, then ah milestone complete UIK-M4. The tui-kit package export (needs just repin-webui-deps) is deferred. UIK-M2's spec entry pending; UIK-M2b planned.
+  :last_updated: 2026-12-18
   :current_milestone: UIK-M4
   :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
   :manager: @agy-cloud-mgr
@@ -344,29 +344,59 @@
 
 ** UIK-M4: Migrate the cloud-fit monitor and the promotion monitor to the Extension Page Kit
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: UIK-M3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
-    - [ ] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
-    - [ ] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
+    - [X] =cloud-fit-monitor/render-web.mjs= and =promotion-monitor/render-web.mjs= render with the kit: the =.ahcf= and =.ahpm= style blocks are deleted, keeping only rules for what the kit lacks, reading =--ah-*= only.
+    - [X] Both =render-tui.mjs= use =ah-tui-kit=; their copied tone tables and writers are deleted.
+    - [X] The guard that a first-party plugin's web output carries no colour literal and no raw WebUI token.
     - [ ] Both plugins' stories and unit tests green; the operator reviews the panels in Neon Cyan and Figma Clean.
 
 *** Verification
     - test_name: first-party plugins use the kit
       description: Scans the renderWeb output of every plugin under js-libs/plugin-host/plugins for colour literals and raw WebUI tokens.
-      status: pending
-      vacuity_guard: the scan covers at least the two migrated plugins and a non-empty fragment from each
-      falsifying_mutation: adding var(--surface-card) to a plugin's style turns the guard red
+      status: passing 2026-12-18 (webui/app/src/__tests__/first-party-plugins-kit.test.ts, 3 tests, in just test-ui-kit; 22 fragments: every panel state the two monitors' story fixtures export and hello-panel's activated frame; 1476 style declarations scanned)
+      vacuity_guard: the scan covers every plugin directory with a manifest (a renderWeb without registered fixtures fails), the two migrated plugins with at least 5 fragments each, every one over 200 bytes with an ah-kit ah-panel root, and more than 40 declarations
+      negative_control: eight one-violation fragments (a WebUI token in a rule and in a style attribute, a hex, an rgb(), a named colour, a Tailwind token, a style-attribute literal, an SVG fill) each report exactly one violation; a fragment of kit tokens, color-mix, currentColor and a quoted colour word reports none
+      falsifying_mutation: adding var(--surface-card) to the promotion monitor's STYLE turned the guard red with a violation for each of its 10 states (applied to render-web.mjs 2026-12-18; restored, green)
     - test_name: migrated panels follow a theme switch
       description: Both panels' stories switch between Neon Cyan and Figma Clean with the expected computed colours, and their existing story and unit tests pass.
-      status: pending
+      status: passing 2026-12-18 (just test-ui-kit-visual --checks monitors: Promotion Monitor/Web panel Real snapshot and Cloud Fit Monitor/Web panel Workspace, dark → light → dark from the toolbar global with no reload; the panel surface, table header, selected chip, a status dot and the search field take exactly each theme's --ah-card, --ah-text-secondary, --ah-page, --ah-brand-light, --ah-tone-error/-success and --ah-input through the panel bridge, and all change on each switch. Unit tests: plugin-host monitors and tui-kit 121, just test-ui-kit 85, the cloud-fit stories 23 and panel-span 3. The promotion stories test was not run on this host: it imports the recorded-session fixtures, which no checkout here has cached and which take the real agents to record)
+      vacuity_guard: every capture of both panels is non-blank (taller than 40 px, with text) and has the ah-kit root
     - test_name: migrated panels keep their layout
       description: Visual snapshots of both panels before and after the migration differ only where the kit's controls replace a bespoke look, each difference listed for the operator's review.
-      status: pending
+      status: passing 2026-12-18 (just test-ui-kit-visual --checks monitors --monitors-baseline <run on 40edb7c2d7 with --monitors-before>: 17 stories x Neon Cyan and Figma Clean, 276 checks; every capture keeps its landmarks, columns, rows and text, and every changed band lies in a landmark a kit control replaced; the report monitor-panels-diff-report.md lists each landmark's kit control, the tone remapping, and a before | after | diff sheet per capture)
+      negative_control: the first comparison flagged the empty state's new ah-empty inset as a band outside every listed landmark until the closing note was listed
+    - test_name: webui csr assets contract
+      description: tests/webui-csr-assets-contract also counts side-effect imports, any Vite query and the js-libs members the WebUI bundles, and nix/webui-csr.nix copies the UI kit's chart module and builds.
+      status: passing 2026-12-18 (bash tests/webui-csr-assets-contract: 6 assets copied)
+      falsifying_mutation: deleting the extension-kit.css copy from nix/webui-csr.nix turns it red (it is imported only by app.tsx's side-effect import); restored, green
+
+*** Spec Changes
+    - spec: specs/Design-System/UI-Kit.md
+      sections: status line; Guards (First-party pages use the kit)
+      summary: Implemented markers: the monitors are on the kit, and the guard's test and scope.
+      approval: editorial
+
+*** Implementation Details
+    - The plugins' domain tones are now the kit's nine states (panel-state.mjs PHASE_TONE, VERDICT_TONE, FRESH_TONE, checksVerdict), one vocabulary for the web (ah-tone-<state>) and the TUI (ah-tui-kit tones), so neither renderer keeps a tone table. The mapping, with its colour changes, is in the review report: pr-closed-unmerged and awaiting input waiting, pr-pending and running checks active, stabilising queued, to-promote paused, the quiet phases neutral; cloud-fit incomplete queued, unmeasured skipped. Status words are kit badges and callouts in --ah-tone-<state>-text, whose contrast the kit's "ui-kit tone contrast" guard holds, so the promotion monitor's own contrast test (the 60 % ink mix) is replaced by a structural one.
+    - What each style block keeps (the kit lacks it): the inline headline figure, a dot before a word, the repository name as plain text until hovered, the tables' scroll box (640 px) and density (the kit's 12 px type, 6×8 px cells, flush outer columns: the kit's 13 px, 10 px-padded ah-table pushed the promotion table's Session column out of a full-width row), the narrow-box layout under 48rem (container ah-panel), the scroll cue, the tier box's inline fields, the breakdown and sibling grids, the develop set's checkbox buttons, and the full width for data notes instead of the kit's 72-character prose measure.
+    - Cloud fit's sortable headers and expandable rows use the kit's ARIA patterns (th[aria-sort], tr[aria-expanded] and tr.ah-detail); the arrows and chevron are drawn by the kit, not written as text.
+    - kitTokenViolations (webui/app/scripts/ui-kit/build.ts) now knows every CSS named and system colour, in any declaration value (it knew 13 names, right after a colon); the kit's own CSS still passes.
+    - The plugins import ah-tui-kit by relative path (../../src/tui-kit.ts); the plugin host's worker threads load it with Node's type stripping, and Vite in the stories. The package export @agent-harbor/plugin-host/tui-kit is deferred: the WebUI dependency fingerprint hashes every workspace package.json, so it needs just repin-webui-deps (a fixed-output Yarn cache build), which this change does not otherwise need. tui-kit.ts reads the theme event with bracket access, since the WebUI's stricter tsconfig now checks it through the stories.
+    - The CSR assets contract missed the UI kit (UIK-M1, UIK-M3): app.tsx loads the scoped build and the extension layer as side-effect imports, which its regex did not match, and client-runtime.ts imports the chart module from js-libs. nix/webui-csr.nix now copies all four files.
+    - The baseline was captured by putting the six plugin files of 40edb7c2d7 back in the tree (scratch script), running the check with --monitors-before, and restoring them. The browser checks ran under systemd-run --user, outside the session's process group.
+    - The image tools (canvas PNG statistics, diffs, and the side-by-side review sheet) moved out of question-kit-visual-check.ts into scripts/ui-kit/image-tools.ts, shared by both checks.
+
+*** Key Source Files
+    - js-libs/plugin-host/plugins/promotion-monitor/render-web.mjs, render-tui.mjs, panel-state.mjs - the promotion monitor on the kit.
+    - js-libs/plugin-host/plugins/cloud-fit-monitor/render-web.mjs, render-tui.mjs, panel-state.mjs - the cloud-fit monitor on the kit.
+    - webui/app/src/__tests__/first-party-plugins-kit.test.ts - the guard.
+    - webui/app/scripts/ui-kit/monitor-panels-check.ts, image-tools.ts; webui/app/scripts/ui-kit-visual-check.ts (--checks monitors) - the browser checks and the review report.
+    - tests/webui-csr-assets-contract, nix/webui-csr.nix - the UI kit's assets in the Nix WebUI build.
 
 *** Manual steps required
-    - The operator reviews the migrated panels' stories in both themes.
+    - The operator reviews the migrated panels' stories in both themes (the before | after | diff sheets of the review report).
