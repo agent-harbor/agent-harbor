@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SBP-M4 is implemented but for the Q5 broker arming (decided 2026-12-06: every brokered launch runs the egress broker; its four remaining deliverables are open), and its five Spec Changes entries are approved (2026-12-06); Linux local refuses each setting it does not enforce (operator ruling 2026-12-09), and the slices that enforce them are open: ah-cli's seccomp setup (debug = false, mmap_exec), the launchers reading vms, mmap_exec and escape, and kvm = false hiding /dev/kvm (tmpfs_size and both containers values are done). SBP-M3 is implemented and reviewed; every verification but the sandbox_path_classes regression guard passes. Two things close it (ah milestone complete SBP-M3): a human approves its six Spec Changes entries (all written during implementation; the ah ssh / ah winrm default profile is an open conflict with SSH-Remote-Sessions §1.3, and the default profile of a surface launching through ah-core is a recorded spec gap), and sandbox_path_classes passes against this checkout's test snapshots daemon (start it with just start-ah-fs-snapshots-daemon, which needs sudo; it is not running on nixos-ci-bare-002). Then SBP-M5, SBP-M6, SBP-M8 and SBP-M11 can start. Open follow-ups: hand the spec file to the launchers' own re-executions, show it in ah session show, carry it on server-routed tasks, forward a REST task's sandbox.limits (issue 2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org).
-  :last_updated: 2026-12-06
+  :next_steps: SBP-M4 is implemented but for the Q5 broker arming (decided 2026-12-06: every brokered launch runs the egress broker; its four remaining deliverables are open), and its five Spec Changes entries are approved (2026-12-06); Linux local refuses each setting it does not enforce (operator ruling 2026-12-09), and the slices that enforce them are open: ah-cli's seccomp setup (debug = false, mmap_exec), the launchers reading vms, mmap_exec and escape, and kvm = false hiding /dev/kvm (tmpfs_size and both containers values are done). SBP-M3 is implemented and reviewed; every verification but the sandbox_path_classes regression guard passes. Two things close it (ah milestone complete SBP-M3): a human approves its six Spec Changes entries (all written during implementation; the ah ssh / ah winrm default profile is an open conflict with SSH-Remote-Sessions §1.3, and the default profile of a surface launching through ah-core is a recorded spec gap), and sandbox_path_classes passes against this checkout's test snapshots daemon (start it with just start-ah-fs-snapshots-daemon, which needs sudo; it is not running on the shared build host). Then SBP-M5, SBP-M6, SBP-M8 and SBP-M11 can start. Open follow-ups: hand the spec file to the launchers' own re-executions, show it in ah session show, carry it on server-routed tasks, forward a REST task's sandbox.limits (issue 2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org). Planned 2026-12-18: SBP-M13 publishes the enforcement table in the signed capability manifest (after SEC-892), and SBP-M14 builds the remaining Linux local enforcement slices, R1 (a REST task's tmpfs-size and limits) first.
+  :last_updated: 2026-12-18
   :current_milestone: SBP-M4
   :executive_summary: SandboxSpec domain type with RFC 8785 digest and dependency-boundary test (SBP-M1); keyed profile catalog, built-ins and resolve_sandbox_spec through the policy floor (SBP-M2); every launching command (ah sandbox, ah agent start, the direct launchers, ah task create, ah ssh/winrm) shares one selection and override flag set, defaults to the local profile, reduces through the resolver and prints the spec with --print-sandbox-spec, and ah-core hands the parent's spec to the agent with --resolved-sandbox-spec (SBP-M3, partially completed: its path-class regression guard awaits this checkout's test snapshots daemon). Backend admission on Linux hosts (SBP-M4, partially completed: the Q5 broker arming for brokered specs is not implemented yet): Linux local admits and lowers every measured field through ah-sandbox (spec_admission, linux_local), devcontainer and vm admit only their kinds' defaults, and operations run under the task's agents' sandbox. macOS and Windows admission (SBP-M5, SBP-M6) next.
   :status: active
@@ -35,6 +35,9 @@
   parallel. SBP-M4..M6 are per-platform and independent of one another. SBP-M11
   (=ah sandbox= on every kind) needs the resolver (SBP-M3) and the Linux backends
   (SBP-M4). SBP-M12 (the guest columns measured) follows SBP-M4 and SBP-M11.
+  SBP-M13 (the enforcement report) follows SEC-892; SBP-M14 (the Linux local
+  enforcement slices, R1 first) follows SBP-M13, and its K1 and M1 slices
+  follow SEC-891.
 
 * Milestones
 
@@ -1285,6 +1288,249 @@
 *** Verification
     - test_name: e2e_guest_spec_fields_enforced_inside_devcontainer_and_vm
       description: For each guest cell this milestone admits, a probe inside the devcontainer and inside the vm observes the enforcement (a write outside rw_paths does not reach the host; a hidden path is not visible; the pids, memory and cpu limits hold), each against an unconfined control that observes the opposite outcome. (Planned location: crates/ah-cli/tests/spec_admission_guests.rs.)
+      status: pending
+
+** SBP-M13: The sandbox setting enforcement report
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M4
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Implements [[file:../specs/REST-Service/Direct-Sandbox-Launch.md::*Sandbox setting enforcement report][Direct-Sandbox-Launch § Sandbox setting enforcement report]]
+   (proposed 2026-12-18) and the paragraph "The table is published" of
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]].
+   Starts after SEC-892, whose enforcement table it publishes. Serves SBP-AREQ4.
+
+*** Deliverables
+    - [ ] The signed manifest (=CapabilityManifest=,
+      =crates/ah-rest-api-contract/src/sandbox_jobs.rs=) gains the optional
+      =sandboxSettings= member, with the =rest-task= launch path; the
+      manager's =capabilities()= (=crates/ah-rest-server/src/sandbox_jobs/mod.rs=)
+      fills it from the enforcement table and the host's resolved defaults.
+    - [ ] One generator beside the enforcement table enumerates every
+      (launch path, setting, value class) with its state; admission and the
+      report both read it. Nothing lists the settings a second time.
+    - [ ] =GET /api/v1/sandbox/capabilities= answers on a server that
+      launches REST tasks on its host even when sandbox jobs are off.
+    - [ ] Sandbox-Spec, Direct-Sandbox-Launch and API.md lose their
+      =[status:proposed]= markers once a person approves them.
+
+*** Spec Changes
+    - spec: specs/REST-Service/Direct-Sandbox-Launch.md
+      sections: Endpoints / Sandbox setting enforcement report; Implementation status
+      summary: The v1 capability manifest gains sandboxSettings: per launch path (rest-task first), every setting of the enforcement table with its key, spec field, resolved default and a state per value (enforced, unmeasured, admitted-unenforced, refused), generated from the table admission reads, with agreement, coverage and signing tests; absence means not enforced; the endpoint answers wherever REST tasks run on the host.
+      commits: the commit that proposes the sandbox setting enforcement report (docs(specs): propose the sandbox setting enforcement report)
+      approval: pending
+    - spec: specs/Sandboxing/Sandbox-Spec.md
+      sections: Backend admission (The table is published)
+      summary: The enforcement table is published through the capability manifest; the four report states map onto the section's cells; the REST task path is a launch path of its own, enforcing a value only when ah agent start enforces it and a test shows the value reaches it.
+      commits: the commit that proposes the sandbox setting enforcement report (docs(specs): propose the sandbox setting enforcement report)
+      approval: pending
+    - spec: specs/REST-Service/API.md
+      sections: Create Task (sandbox)
+      summary: The sandbox key list points to the report's rest-task entry; a value the report calls refused is refused with 400 naming the key.
+      commits: the commit that proposes the sandbox setting enforcement report (docs(specs): propose the sandbox setting enforcement report)
+      approval: pending
+
+*** Verification
+    - test_name: capability_report_agrees_with_admission
+      description: For every setting and value entry of the rest-task report, a REST create-task request carrying that value is refused with 400 naming the key exactly when the state is refused, and every key admission can refuse appears in the report. Mutant it must catch: the generator reading a copy of one cell instead of the table. (Planned location: crates/ah-rest-server/tests/sandbox_capability_report.rs.)
+      status: pending
+    - test_name: capability_report_covers_every_rest_sandbox_key
+      description: Every key of the REST sandbox object's JSON schema (SandboxConfig) appears in the rest-task entry. Mutant: a new SandboxConfig key with no table row.
+      status: pending
+    - test_name: capability_report_is_inside_the_signed_payload
+      description: sandboxSettings decodes from the verified payload bytes, and a payload edited after signing fails verification.
+      status: pending
+
+** SBP-M14: Linux local enforces every setting its specs promise
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M4 SBP-M13
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Builds the enforcement for each Linux =local= value that is refused or
+   admitted unenforced today (operator ruling 2026-12-18: Agent Harbor
+   supports everything its specs describe, and the user of a downstream
+   service decides the settings). Implements
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]]
+   (the per-path table) and the Local-Sandboxing-on-Linux sections each slice
+   names. Each slice is test-first, in-sandbox against an unconfined control,
+   on both =ah sandbox= and =ah agent start= and on the REST task path; it
+   changes one row of the enforcement table, so admission and the SBP-M13
+   report move together, and only then lifts that value's SEC-892 refusal.
+   =nesting.containers= needs no slice: both values are enforced on every path.
+   Serves SBP-AREQ4.
+
+   Order (earliest value first) and estimates, for one agent working serially:
+
+   | # | Slice                     | Mechanism                                    | Depends on            | Agent-days |
+   |---+---------------------------+----------------------------------------------+-----------------------+------------|
+   | 1 | R1 REST task limits       | flags to =ah agent start= (cgroup v2, tmpfs) | SEC-892, SBP-M13      |          2 |
+   | 2 | P1 =debug = false=        | seccomp; =/proc/<pid>/mem= per Q-P1          | SEC-892               |        3-5 |
+   | 3 | E1 =escape = denied=      | no channel reaches the workload; NoNewPrivs  | SEC-892               |          1 |
+   | 4 | K1 =kvm= both values      | bind of the host node into the private /dev  | SEC-891               |        1.5 |
+   | 5 | V1 =vms = false=          | K1 plus a conflict refusal; per Q-V1         | K1                    |          1 |
+   | 6 | M1 =mmap_exec=            | noexec on writable mounts; memfd noexec      | SEC-891               |        3.5 |
+   | 7 | I1 =limits.io_max=        | cgroup v2 =io= controller                    | host =io= delegation  |          3 |
+   | 8 | E2 =escape = allowed=     | the supervisor-mediated escape hatch         | a spec (Q-E2)         |       8-10 |
+
+*** Deliverables
+    - [ ] R1: a REST task's =tmpfs-size=, =limits= (=pids-max=, =memory-max=,
+      =memory-high=, =cpu-max=) and =overlay-paths= reach =ah agent start= as
+      the shared override flags (=--tmpfs-size=, =--pids-max=, =--memory-max=,
+      =--memory-high=, =--cpu-max=, =--overlay=), on the first launch and on a
+      relaunch after a dormant continuation.
+      - Spec: API.md, =sandbox= (=tmpfs-size=, =limits=, =overlay-paths=);
+        Sandbox-Spec § Backend admission (REST task path).
+      - Mechanism: none new; =ah agent start= already enforces them (cgroup v2
+        controllers of the delegated scope; the private =/tmp= size). An agent
+        launched over ACP takes no such flags and keeps the refusal.
+      - Code: =crates/ah-core/src/agent_executor.rs=
+        (=sandbox_config_to_cli_args=), =crates/ah-rest-server/src/executor.rs=
+        (=sandbox_extra_cli_args_for_session=), the table's =rest-task= rows.
+      - Test: =rest_task_sandbox_limits_and_tmpfs_size_hold_inside_the_agent_sandbox=.
+        Mutant: drop one forwarded flag (each limit is probed separately).
+      - Closes the REST half of
+        =issues/2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org=.
+    - [ ] P1: =debug = false= denies =ptrace=, =process_vm_readv= /
+      =process_vm_writev= and =pidfd_getfd= to the workload and everything it
+      starts, and opening another sandbox process's =/proc/<pid>/mem=.
+      - Spec: Local-Sandboxing-on-Linux §6, §10, §19; CLI/sandbox.md =--debug=.
+      - Mechanism: a seccomp program on the namespace-creation program's model
+        (default-allow, native architecture, x32 and i386 killed, EPERM),
+        installed right before =execve= and stacked with it; fails closed.
+        =/proc/<pid>/mem= is reached through the kernel's ptrace access check,
+        not a syscall seccomp can see, so it needs a second mechanism (Q-P1):
+        a BPF LSM program on the ptrace access hook scoped to the sandbox's
+        cgroup (kernel 5.7+, =CONFIG_BPF_LSM=, =bpf= in the =lsm== list, a
+        privileged loader), or a spec amendment that scopes =debug= to the
+        syscalls. =pidfd_getfd= exists from 5.6; on older kernels its rule is
+        omitted.
+      - Code: =crates/sandbox-seccomp/src/deny_risky_filter.rs=,
+        =crates/sandbox-core= (=ProcessManager=), =crates/ah-cli/src/sandbox.rs=
+        (=create_sandbox=, replacing the setup that never compiled), the REST
+        task flag =--debug=, the table row.
+      - Test: =debug_false_denies_ptrace_and_proc_mem_on_every_path=: a child
+        =PTRACE_ATTACH=, =process_vm_readv= and a read of the child's
+        =/proc/<pid>/mem= fail under =false= and succeed under =true= and on the
+        host. Mutant: install the program only on =ah sandbox= (or skip the
+        =process_vm_*= rule); the =ah agent start= and REST cells go red.
+      - Closes =issues/2026-12-09-ah-cli-never-compiles-its-seccomp-setup-so-debug-no-and-dynamic-mode-install-no-filter.org=.
+    - [ ] E1: =escape = denied= is read by both launchers and the REST task
+      path, and is observed to hold: no escape channel (socket, descriptor or
+      variable) reaches the workload, and =NoNewPrivs= is 1.
+      - Spec: CLI/sandbox.md =--no-escape=; Local-Sandboxing-on-Linux §12.
+      - Mechanism: the launcher passes nothing to the workload under =denied=;
+        E2 adds the channel only under =allowed=.
+      - Code: =crates/ah-cli/src/sandbox.rs=, =crates/ah-cli/src/agent/start.rs=,
+        the REST task flag =--no-escape=, the table row.
+      - Test: =escape_denied_leaves_no_escape_channel_on_every_path=. Mutant:
+        an inherited descriptor without close-on-exec, or the channel variable
+        set under =denied=.
+      - Lets the REST =local-sandbox= substrate keep =--no-escape= with the
+        value enforced, which resolves the blocked SBP-M4 escape item.
+    - [ ] K1: =kvm = true= exposes the host's =/dev/kvm= in the sandbox's
+      private =/dev=, with the host's mode; =kvm = false= (the default) leaves
+      it absent. Neither exposes =/dev/vhost-net=, =/dev/vhost-vsock= or
+      =/dev/vsock=. =kvm = true= on a host without =/dev/kvm= is refused.
+      - Spec: Local-Sandboxing-on-Linux §9, §23.2; Direct-Sandbox-Launch, Docker
+        and KVM in a job.
+      - Mechanism: a bind mount of the host node into the private =/dev= of
+        SEC-891 (a node created by =mknod= in a user namespace's tmpfs cannot be
+        opened; a bind of the host node can). Hosts without KVM cannot run the
+        test: it must report itself skipped, never passed.
+      - Code: =crates/sandbox-devices=, =crates/sandbox-core= (the private
+        =/dev=), the table row.
+      - Test: =allow_kvm_controls_dev_kvm_on_every_path=: =open(O_RDWR)= and
+        =KVM_GET_API_VERSION= succeed under =true= and on the host, and fail with
+        =ENOENT= under =false=. Mutant: bind the node whatever the value.
+    - [ ] V1: =vms = false= denies hardware-assisted virtualization: =/dev/kvm=
+      and the vhost and vsock nodes stay absent, and =vms = false= with
+      =kvm = true= is refused (=sandbox_keys_conflict=). =vms = true= is
+      observed to run a QEMU guest under user-mode networking.
+      - Spec: Local-Sandboxing-on-Linux §9, §23; semantics per Q-V1.
+      - Mechanism: K1's device control plus the conflict check. Pure
+        instruction emulation is ordinary computation and cannot be denied by
+        a kernel boundary (Q-V1).
+      - Code: =crates/ah-sandbox/src/spec_admission.rs=, =crates/sandbox-core=,
+        the table row.
+      - Test: =vms_false_denies_hardware_virtualization_on_every_path=. Mutant:
+        drop the conflict check, or expose =/dev/kvm= under =vms = false=.
+    - [ ] M1: =mmap_exec = deny= prevents an executable mapping, and the
+      execution, of any file the sandbox can write; =deny-with-allowlist=
+      permits the allowlisted paths; =allow= is observed to permit them.
+      - Spec: CLI/sandbox.md, Memory & Executable Protection; Sandbox-Spec, The
+        type (=ProcessPolicy=); semantics per Q-M1.
+      - Mechanism: every writable mount of the sandbox (workspace, =rw_paths=,
+        overlay views, the private =/tmp=, =/dev/shm=, the managed home) is
+        mounted =noexec= (=mount_setattr= with =AT_RECURSIVE=, kernel 5.12+;
+        remount per mount before that); the kernel then refuses =PROT_EXEC=
+        =mmap= and =execve= there, and a later =mprotect= to =PROT_EXEC=. Each
+        allowlisted path is bound again without =noexec=. =memfd_create=:
+        =vm.memfd_noexec = 2= in the sandbox's PID namespace (kernel 6.3+);
+        before 6.3, seccomp denies =memfd_create=. Anonymous executable memory
+        (JIT) is out of scope.
+      - Code: =crates/sandbox-fs=, =crates/sandbox-core=,
+        =crates/sandbox-seccomp=, =crates/ah-sandbox/src/linux_local.rs= (the
+        lowering), the REST task flags, the table rows.
+      - Test: =mmap_exec_deny_blocks_executable_mappings_of_writable_files=: an
+        ELF and a shared object copied into each writable class, and a memfd,
+        cannot be mapped executable or run under =deny=, can be from the
+        allowlist under =deny-with-allowlist=, and can be under =allow= and on
+        the host. Mutant: leave one writable class (=rw_paths=) exec.
+      - Depends on SEC-891 for the private =/dev/shm=.
+    - [ ] I1: =limits.io_max= throttles the sandbox's block I/O.
+      - Spec: API.md, =limits=; Sandbox-Spec, the =limits.io_max= row.
+      - Mechanism: the cgroup v2 =io= controller's =io.max= on the delegated
+        scope. It needs =io= in the user manager's delegated controllers; a
+        host without it keeps the refusal, with that reason. Buffered writes
+        are throttled at writeback, so the test uses direct I/O.
+      - Code: =crates/sandbox-cgroups=, the table row.
+      - Test: =io_max_throttles_direct_io_on_every_path=: a direct write runs at
+        no more than the set rate inside and unthrottled on the host. Mutant:
+        write =io.max= to the parent scope.
+    - [ ] E2 (blocked: Q-E2): =escape = allowed= gives the workload the
+      supervisor-mediated escape hatch: an authenticated request, an
+      operator approval, an audit record (Local-Sandboxing-on-Linux §12).
+      Needs an approved request and approval protocol before any code.
+
+*** Outstanding Tasks
+    - Q-P1: does =debug = false= cover =/proc/<pid>/mem= (CLI/sandbox.md says
+      so), accepting a BPF LSM prerequisite, or is it scoped to the syscalls?
+    - Q-V1: what =vms = false= denies: hardware-assisted virtualization only,
+      or emulation too (which no kernel boundary can deny)?
+    - Q-M1: =deny= as "no executable mapping of a writable file" (host binaries
+      and libraries stay runnable), or every file mapping?
+    - Q-E2: the escape hatch's request and approval protocol.
+    - A REST task placed on another executor: the report describes this host
+      only.
+
+*** Verification
+    - test_name: rest_task_sandbox_limits_and_tmpfs_size_hold_inside_the_agent_sandbox
+      description: R1. A REST task with tmpfs-size 8M, memory-max, pids-max and cpu-max set observes each limit from inside its agent's sandbox (a 16 MiB write to /tmp fails, an allocation beyond memory-max is killed, forks beyond pids-max fail), against a task at the defaults and the host. (Planned location: crates/ah-cli/tests/rest_task_sandbox_enforcement_linux.rs.)
+      status: pending
+    - test_name: debug_false_denies_ptrace_and_proc_mem_on_every_path
+      description: P1. Under debug = false, PTRACE_ATTACH to a child, process_vm_readv and a read of the child's /proc/<pid>/mem fail on ah sandbox, ah agent start and a REST task; under true and on the host they succeed. (Planned location: crates/ah-cli/tests/sandbox_unenforced_refusals_linux.rs.)
+      status: pending
+    - test_name: escape_denied_leaves_no_escape_channel_on_every_path
+      description: E1. Under escape = denied no escape socket, descriptor or variable reaches the workload and NoNewPrivs is 1, on every path.
+      status: pending
+    - test_name: allow_kvm_controls_dev_kvm_on_every_path
+      description: K1. /dev/kvm opens and answers KVM_GET_API_VERSION under kvm = true and on the host, and is absent under kvm = false; the vhost and vsock nodes are absent under both. Runs on a KVM host only and reports a skip elsewhere.
+      status: pending
+    - test_name: vms_false_denies_hardware_virtualization_on_every_path
+      description: V1. Under vms = false the KVM, vhost and vsock nodes are absent and vms = false with kvm = true is refused; under vms = true a QEMU guest starts.
+      status: pending
+    - test_name: mmap_exec_deny_blocks_executable_mappings_of_writable_files
+      description: M1. An ELF, a shared object and a memfd in each writable class cannot be mapped executable or run under deny, can from the allowlist under deny-with-allowlist, and can under allow and on the host.
+      status: pending
+    - test_name: io_max_throttles_direct_io_on_every_path
+      description: I1. A direct write inside the sandbox runs at no more than io.max's rate, and unthrottled on the host.
       status: pending
 
 * References

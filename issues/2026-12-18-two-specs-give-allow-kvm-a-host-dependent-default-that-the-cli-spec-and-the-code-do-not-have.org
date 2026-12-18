@@ -1,0 +1,39 @@
+#+TITLE: Two specs give `allow-kvm` a host-dependent default that the CLI spec and the code do not have
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-18
+  :observed_in: agent-harbor agents @ 079b7c63fc (specs and code)
+  :area: specs/REST-Service/API.md (Create Task, =sandbox.allow-kvm=); specs/REST-Service/Direct-Sandbox-Launch.md (Docker and KVM in a job)
+  :spec: specs/CLI/sandbox.md (=--allow-kvm=); specs/Sandboxing/Sandbox-Spec.md § Backend admission (the =local= defaults)
+  :kind: defect
+  :severity: low (documentation; the sandbox setting enforcement report publishes the resolved default, so a reader of these two specs expects another value than the one reported)
+  :source: drafting the sandbox setting enforcement report (SBP-M13)
+  :END:
+
+* Observed
+
+  - API.md, the =sandbox= object of a task: =allow-kvm= "=true= (default on
+    Linux hosts with =/dev/kvm= present)".
+  - Direct-Sandbox-Launch, Docker and KVM in a job: "This differs from the
+    interactive =ah sandbox= default, which grants KVM when the host has it."
+  - CLI/sandbox.md, =--allow-kvm=: "=sandbox.allow-kvm= defaults to =false=".
+  - Sandbox-Spec § Backend admission lists =kvm= off among the =local=
+    defaults.
+  - =SandboxConfig::effective_allow_kvm= (=crates/ah-config-types/src/sandbox.rs=)
+    returns =false= when the key is unset.
+
+* Expected
+
+  One default everywhere. CLI/sandbox.md, Sandbox-Spec and the code agree on
+  =false=; API.md and Direct-Sandbox-Launch should say so too, unless a person
+  decides the host-dependent default instead, in which case the other three
+  change.
+
+* Related
+
+  - SBP-M13 and SBP-M14 (K1) in
+    =milestones/2026-09-29-Sandbox-Profiles.milestones.org=.
+  - =issues/2026-12-10-server-mds-ah-sandbox-section-documents-flags-and-a-tui-launch-that-contradict-specs-cli-sandbox-md-and-the-cli.org=
+    records the same host-dependent wording in another document.

@@ -1,7 +1,7 @@
 ---
 title: Direct (no-agent) Sandbox Launch — REST API
 status: Draft
-last_updated: 2026-12-01
+last_updated: 2026-12-18
 ---
 
 <!-- cspell:words GARM GOSTI JIT pgid starttime buildx Buildah buildkit initramfs vsock vhost runquota runquotad RUNQUOTA overcommitting -->
@@ -458,6 +458,170 @@ Signing rules:
   architecture spelling (`x64`, `arm64`); plus operator-configured extra labels.
   A consumer MUST NOT advertise a label for a substrate that is not
   `available`.
+
+### Sandbox setting enforcement report `[status:proposed]`
+
+> Proposed 2026-12-18, as the item after SEC-892 (every sandbox setting a
+> launch path cannot enforce is refused at create time, by name). Not
+> approved.
+
+A service that launches Agent Harbor sessions for someone else lets that
+person choose the sandbox settings. It needs to know which values Agent Harbor
+actually enforces, so it can refuse the others before it asks. The manifest
+therefore gains `sandboxSettings`: for each launch path this server runs, every
+sandbox setting the path decides, the default this host resolves for it, and
+the state of each value.
+
+**Version.** This is an additive member of `ah.sandbox.capabilities/v1`, as
+`startingPoints` and the `local-sandbox` `features` were. No v1 member changes
+meaning, the signature still covers the exact payload bytes, and no label is
+derived from the new member. Absence is safe: a consumer treats a manifest
+without `sandboxSettings`, a launch path or setting it does not list, a value
+no entry matches, and a state it does not know as **not enforced**, so an
+older server degrades to "defaults only" rather than over-claiming. A
+consumer MUST NOT infer the member's presence from `schema`. A v2 is needed
+only if a v1 member changes meaning.
+
+**Shape.** `sandboxSettings` is an array with one entry per launch path:
+
+- `launchPath`: `rest-task` (`POST /api/v1/tasks` and `POST /api/v1/sessions`
+  for an agent launched on this server's host, which runs `ah agent start`).
+  Other paths (`sandbox-job`) may be added later as further entries.
+- `os` and `backend`: the host OS and the sandbox kind the path launches
+  (`local`).
+- `settings`: one entry per setting of the path's enforcement table:
+  - `key`: the key as the REST request's `sandbox` object spells it, with a
+    nested key dotted (`limits.memory-max`). It is the name the `400` refusal
+    of that key uses.
+  - `specField`: the `SandboxSpec` field as its dotted JSON path, the name a
+    `sandbox_field_not_enforced` refusal uses (`process.debug`).
+  - `default`: the value this host resolves when the key is omitted, in the
+    request's JSON spelling; `null` when the default is "not set".
+  - `values`: the states, each `{ "match", "value"?, "state", "reason"? }`.
+    `match` is `exact` (with `value`), `default` (the value equal to
+    `default`) or `other` (every value that neither an `exact` entry nor
+    `default` matches). A consumer looks up an exact entry first, then
+    `default`, then `other`. `reason` is free text for people, present when
+    the state is not `enforced`.
+
+**States.** Each value of each setting has exactly one:
+
+| State                 | Admitted | Meaning                                                                                                                                                                                                        |
+| --------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enforced`            | yes      | An end-to-end test observes the value's effect from inside the sandbox against an unconfined control, on the launcher this path runs, and a test shows the value reaches that launcher (a default needs none). |
+| `unmeasured`          | yes      | Admitted and expected to hold, but no such test observes it.                                                                                                                                                   |
+| `admitted-unenforced` | yes      | Admitted, and has no effect on this path. Only a default can be in this state: admission never refuses a default, and every other value it cannot enforce is refused.                                          |
+| `refused`             | no       | The create request is refused with `400`, naming the key (the CLI exits `2` with `sandbox_field_not_enforced`).                                                                                                |
+
+A consumer that admits an operator-chosen value only when Agent Harbor enforces
+it admits a value whose state is `enforced`, after verifying the signature and
+the expiry as above.
+
+**One source.** The report is generated from the enforcement table that
+admission reads ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)),
+evaluated against the same defaults admission resolves on this host (the
+`local` built-in profile with nothing set; `tmpfs-size` from the resolved
+`limits.memory-max`). It is never a hand-kept list. A value whose state
+depends on the host is reported as admission decides it on this host. Three
+tests hold this:
+
+- Agreement: for every entry of every setting, a create request carrying that
+  value (for `other`, a non-default value the table names as its sample) is
+  refused with `400` naming the key exactly when the state is `refused`, and
+  every key admission can name in a refusal is in the report.
+- Coverage: every key of the REST `sandbox` object's schema appears in the
+  `rest-task` entry, so a key added without a table row fails.
+- Signing: the member is inside the signed payload and survives verification.
+
+**Scope.** The report describes launches on this server's own host. A task
+placed on another executor is decided by that executor. The endpoint answers
+on every server that launches REST tasks on its host, not only where sandbox
+jobs are enabled; without sandbox jobs every substrate entry is
+`available: false` with its reason, and the rest of the manifest is unchanged.
+
+Example (a Linux host whose resolved `memory-max` is `8G`; the states are
+illustrative of the `rest-task` path once SEC-892 has landed, and the live
+report is authoritative):
+
+```json
+"sandboxSettings": [
+  {
+    "launchPath": "rest-task",
+    "os": "linux",
+    "backend": "local",
+    "settings": [
+      {
+        "key": "allow-escape",
+        "specField": "escape",
+        "default": true,
+        "values": [
+          { "match": "exact", "value": true, "state": "admitted-unenforced", "reason": "no escape hatch exists on this path, so allowing it grants nothing" },
+          { "match": "exact", "value": false, "state": "unmeasured", "reason": "no end-to-end test observes it on this path" }
+        ]
+      },
+      {
+        "key": "containers",
+        "specField": "nesting.containers",
+        "default": true,
+        "values": [
+          { "match": "exact", "value": true, "state": "enforced" },
+          { "match": "exact", "value": false, "state": "enforced" }
+        ]
+      },
+      {
+        "key": "vm",
+        "specField": "nesting.vms",
+        "default": true,
+        "values": [
+          { "match": "exact", "value": true, "state": "admitted-unenforced", "reason": "not enforced on this path yet" },
+          { "match": "exact", "value": false, "state": "refused", "reason": "not enforced on this path yet" }
+        ]
+      },
+      {
+        "key": "allow-kvm",
+        "specField": "nesting.kvm",
+        "default": false,
+        "values": [
+          { "match": "exact", "value": false, "state": "admitted-unenforced", "reason": "not enforced on this path yet" },
+          { "match": "exact", "value": true, "state": "unmeasured", "reason": "no end-to-end test observes it on this path" }
+        ]
+      },
+      {
+        "key": "debug",
+        "specField": "process.debug",
+        "default": true,
+        "values": [
+          { "match": "exact", "value": true, "state": "enforced" },
+          { "match": "exact", "value": false, "state": "refused", "reason": "not enforced on this path yet" }
+        ]
+      },
+      {
+        "key": "tmpfs-size",
+        "specField": "filesystem.tmpfs_size",
+        "default": "4G",
+        "values": [
+          { "match": "default", "state": "enforced" },
+          { "match": "other", "state": "refused", "reason": "not enforced on this path yet" }
+        ]
+      },
+      {
+        "key": "mmap-exec-policy",
+        "specField": "process.mmap_exec.policy",
+        "default": "allow",
+        "values": [
+          { "match": "exact", "value": "allow", "state": "unmeasured", "reason": "no end-to-end test observes it on this path" },
+          { "match": "exact", "value": "deny-with-allowlist", "state": "refused", "reason": "not enforced on this path yet" },
+          { "match": "exact", "value": "deny", "state": "refused", "reason": "not enforced on this path yet" }
+        ]
+      }
+    ]
+  }
+]
+```
+
+The plan that moves each refused value to `enforced` is SBP-M14 of
+[the Sandbox Profiles milestones](../../milestones/2026-09-29-Sandbox-Profiles.milestones.org).
+A value leaves `refused` only when its slice enforces it.
 
 ### Launch
 
@@ -1016,3 +1180,4 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 | RESUME branch of R4                                            | not planned for v1                                                                                    |
 | `startingPoint` on launch (per-job branch of a starting point) | AH5 — implemented for `local-sandbox`; `vm`/`cloud-vm` reject it (image-backed layers not mapped yet) |
 | `dockerApi`, `allowKvm` hiding, manifest `features` (Linux)    | approved — [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved); not implemented        |
+| manifest `sandboxSettings` (enforcement report)                | proposed — [Sandbox setting enforcement report](#sandbox-setting-enforcement-report-statusproposed)   |

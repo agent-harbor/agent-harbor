@@ -259,6 +259,19 @@ grants nothing and `denied` holds. The REST `local-sandbox` substrate runs
 every job with `--no-escape`
 ([Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md)).
 
+`[status:proposed]` **The table is published.** What admission decides for
+each launch path is held in one enforcement table (SEC-892), and the signed
+capability manifest publishes it per launch path
+([Direct-Sandbox-Launch § Sandbox setting enforcement report](../REST-Service/Direct-Sandbox-Launch.md#sandbox-setting-enforcement-report-statusproposed)).
+The report is generated from that table; a test fails when the report and
+admission disagree. Its four states map onto this section: a ✓ value is
+`enforced`; an admitted value no end-to-end test observes (`escape`) is
+`unmeasured`; a default the path does not enforce is `admitted-unenforced`;
+a refused value is `refused`. The REST task path (`POST /api/v1/tasks`,
+launching through `ah agent start`) is a launch path of its own in that
+table: a value is enforced there only when `ah agent start` enforces it and
+a test shows the value reaches it.
+
 The Linux `local` column is realized by sandbox-core
 ([Local-Sandboxing-on-Linux](Local-Sandboxing-on-Linux.md)):
 
