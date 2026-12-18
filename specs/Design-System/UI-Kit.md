@@ -210,9 +210,8 @@ status chip with the same state are the same colour:
 callout is derived in the kit, `color-mix(in oklab, var(--ah-tone-<state>)
 var(--ah-tint), transparent)`, so it needs no bridge row. `--ah-tint` is a kit
 constant, 9 %: the strongest share at which every tone's word keeps 4.5:1 on
-its tint over every kit surface in every theme. The WebUI chip's 14 % falls
-short of that on the popup and elevated surfaces of Fjord, Charcoal, Dusk,
-Solar Dark and Solar Light (measured 2026-12-17).
+its tint over every kit surface in every theme. The WebUI's status chips
+use the same share (`--status-tint`, [Themes.md THM-6](Themes.md#thm-6-contrast-rules-every-theme)).
 
 The tones replace the feedback kit's four status tokens, with no aliases
 (operator decision, [§ Decisions](#decisions)): `--ah-success` becomes

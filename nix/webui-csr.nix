@@ -220,16 +220,15 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
-    # The UI kit (specs/Design-System/UI-Kit.md): webui/app/src/app.tsx loads
-    # its scoped build and the Extension Page Kit layer, and the plugin host's
-    # client runtime (bundled through LivePluginPanels) draws declared charts
-    # with its chart module; the Storybook preview and the catalog story read
-    # the document build. The same file-by-file copy, for the same reason.
-    mkdir -p "$out/assets/ui-kit/built"
-    cp ${../assets/ui-kit/ah-chart.js} "$out/assets/ui-kit/ah-chart.js"
-    cp ${../assets/ui-kit/built/ah-ui-kit.css} "$out/assets/ui-kit/built/ah-ui-kit.css"
-    cp ${../assets/ui-kit/built/ah-ui-kit.scoped.css} "$out/assets/ui-kit/built/ah-ui-kit.scoped.css"
-    cp ${../assets/ui-kit/built/extension-kit.css} "$out/assets/ui-kit/built/extension-kit.css"
+    # The UI kit (specs/Design-System/UI-Kit.md): WebUI modules import its built
+    # stylesheets (`assets/ui-kit/built/*.css?raw|?inline`, and app.tsx's
+    # side-effect imports) and the plugin host's client runtime, bundled
+    # through LivePluginPanels, imports its chart module
+    # (`assets/ui-kit/ah-chart.js`). Copied as the whole directory, not file by
+    # file, so a new kit file the WebUI starts importing is already present;
+    # tests/webui-csr-assets-contract accepts a directory copy as covering
+    # every file under it.
+    cp -a ${../assets/ui-kit} "$out/assets/ui-kit"
     # The WebUI's localization tree (specs/Localization.md § Namespaces): the
     # l10n Vite plugin reads webui/l10n/namespaces.json when the WebUI's Vite
     # config loads and compiles the PO catalogs under it, so a build without it
