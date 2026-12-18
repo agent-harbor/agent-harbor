@@ -3500,7 +3500,7 @@ _Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)
   the consent boundary or the held rule did not carry out, records none.
   The record goes with the item: a session's next wait is a new item, with
   none.
-- `secretary` (☐ Proposed 2026-12-17, approval pending;
+- `secretary` (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._;
   [Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate)):
   the Secretary's work on the item, present once a fork under the Secretary's,
   the drafting or the auto-answering mandate studied it, with the fields
@@ -3842,7 +3842,7 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
 
 #### Attach the Secretary's bundle to an item
 
-☐ Proposed (2026-12-17), approval pending
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)._
 ([Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate);
 `ah agent secretary bundle`).
 
@@ -8184,7 +8184,7 @@ router is refused until it is listed. The allowlist
   the Manager session's id and only on an item whose session consented to its act
   (_Approved 2026-12-06 by ZK (Manager session's own claim)._;
   [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
-- ☐ Proposed (2026-12-17), approval pending: the Secretary's bundle,
+- _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ The Secretary's bundle,
   `PUT /inbox/items/{itemId}/secretary`, with no consent check (§ Attach the Secretary's
   bundle to an item).
 
@@ -8269,7 +8269,7 @@ Body (optional): `{ "reason"?: string }`. `200 AreqEntry` with
 ```
 
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `origin: "agent"` and
-`askedBy`; ☐ pending: `agent` and `mandate`
+`askedBy`; _approved 2026-12-18 by ZK (manager ask and the Secretary)_: `agent` and `mandate`
 ([Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)).
 `agent` names the agent operated in journal mode that the conversation belongs to: the
 routes below serve the conversations of every such agent, and the Manager's are those
@@ -8293,7 +8293,7 @@ Its Manager turns wait on the asker, so their ending makes none either.
 
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)._ `author: "agent"` is the
 asker's turn in an `agent` conversation. It starts no distillation session (FM-AREQ28
-reads the operator's turns only). ☐ Pending: `bundle`, a `DecisionBundle`
+reads the operator's turns only). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ `bundle`, a `DecisionBundle`
 ([Manager-Agent.md → The decision bundle](../Manager-Agent.md#the-decision-bundle)):
 
 ```text
@@ -8341,10 +8341,10 @@ first message becomes a `manager` turn. `201` `Conversation` (=
 
 _Approved 2026-12-17 by ZK (manager ask and the Secretary)_ (`ah manager ask`,
 FM-AREQ56), except the points marked ☐ pending. The body also takes
-`"agent"?: string` (☐ pending), `"mandate"?: "answer"|"secretary"` (☐ pending; default
-`answer`) and `"asker"?: string` (☐ pending).
+`"agent"?: string`, `"mandate"?: "answer"|"secretary"` (default `answer`) and
+`"asker"?: string` (_approved 2026-12-18 by ZK (manager ask and the Secretary)_).
 
-- **Which agent** (☐ pending). `agent` (default `manager`) names the journal-mode agent
+- **Which agent** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). `agent` (default `manager`) names the journal-mode agent
   the conversation belongs to: `manager`, or a journal-mode voice app's `[[voice_apps]]`
   `id`. The ACP facade offers each of these agents as its own agent
   ([ACP.md → The Manager's conversations as ACP sessions](../ACP.md#the-managers-conversations-as-acp-sessions)).
@@ -8358,7 +8358,7 @@ FM-AREQ56), except the points marked ☐ pending. The body also takes
   that token the session may read the conversations it asked (`GET` the conversation,
   `turns` and `events`) and add `agent` turns to them; every other conversation is
   `404` to it, and the other conversation routes are `403`.
-- **A user relays an agent's question** (☐ pending). With a user credential, `asker` sets
+- **A user relays an agent's question** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). With a user credential, `asker` sets
   `origin: "agent"` and `askedBy.label`, and the message is an `agent` turn.
   `asker` with a session token is `400`.
 - ☐ Pending: a Manager's token may not create an `agent` conversation (`403`, `asker`
@@ -8453,7 +8453,7 @@ Body: `{ "text": string, "author"?: "operator"|"manager", "forkSessionId"?: stri
 The WebUI sends only `text` (an operator turn). _Approved 2026-12-17 by ZK (manager ask
 and the Secretary)._ In an `agent` conversation a turn without `author: "manager"` is an
 `agent` turn, and a session token adds only `agent` turns to the conversations it asked
-(`403` for `author: "manager"`). ☐ Pending:
+(`403` for `author: "manager"`). _Approved 2026-12-18 by ZK (manager ask and the Secretary)._
 `"bundle"?: DecisionBundle` comes with a `manager` turn of a `secretary` conversation,
 which requires it (`400` without it, and `400` for a bundle elsewhere). The Manager's
 `ah agent conversation` sends `author: "manager"` and its fork's session id. `201 Turn`. A turn in a settled or hidden conversation

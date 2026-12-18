@@ -3285,7 +3285,7 @@ the points marked ☐ pending; not built. Syntax:
     never puts it in the inbox either.
   - It is not in the sidebar's conversations group. It is listed with the asking
     session, and every surface that shows that session opens it.
-- **A script relays an agent's question** (☐ pending) with `--asker <LABEL>` and a user
+- **A script relays an agent's question** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._) with `--asker <LABEL>` and a user
   credential: origin `agent`, `askedBy` holding the label, and the same rules. It is
   found with `GET /api/v1/manager/conversations?origin=agent` and in the history search.
 - **An agent's turn is not the operator's.** Its author is `agent`. It starts no
@@ -3297,7 +3297,7 @@ the points marked ☐ pending; not built. Syntax:
   the operator can close, it names the gap in the specs' vocabulary and tells the asker
   to raise a feedback request ([Agent-Feedback.md](Agent-Feedback.md)), which then
   follows the answering timeline.
-- **Mandate** (☐ pending). A conversation is created with the mandate `answer` (default)
+- **Mandate** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). A conversation is created with the mandate `answer` (default)
   or `secretary`, fixed for its life. In a `secretary` thread each Manager turn carries a
   [decision bundle](#the-decision-bundle) and no answer
   ([The Secretary](#the-secretary-and-the-auto-answering-manager-roles-by-mandate)). The
@@ -3324,8 +3324,9 @@ the points marked ☐ pending; not built. Syntax:
     registered with the hub) and a server connected to no hub are answered by that
     server's own Manager. This narrows only who answers `ah manager ask`: a daemon's
     Manager still evaluates the inbox items it sees ("Sessions on other servers").
-  - **Outside a session** (☐ pending), the asker is the operator: the local daemon's
-    Manager answers, or the Manager of the hub `--hub` names.
+  - **Outside a session**, the asker is the operator: the local daemon's Manager answers
+    (☐ pending, with the relay above), or the Manager of the hub `--hub` names
+    (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._).
   - A hub that runs no Manager answers with a `system` turn, as for any turn.
 
   The operator's words (2026-12-17): "There is one manager session at the hub and it
@@ -3344,7 +3345,7 @@ the points marked ☐ pending; not built. Syntax:
     Manager claim and acts only within its own execution profile
     ([Voice-Apps.md → Operating modes](Voice-Apps.md#operating-modes)). The Secretary is
     a Manager mandate, so `--mandate secretary` with another agent is refused.
-  - ☐ Pending: how the agent is named and reached. `<name>` is `manager` for the
+  - **How the agent is named and reached** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._). `<name>` is `manager` for the
     Manager and, for a voice app in `journal` mode, its `[[voice_apps]]` `id`
     ([Extensions.md](Extensions.md#voice_apps)); the ACP facade offers each of these
     agents as its own agent
@@ -3986,7 +3987,7 @@ refine is a message the asking session may ignore, like a briefing (FM-AREQ54, B
   the awakening as an event fork (FM-AREQ25) under the item's claim (§ Its claim),
   released when the awakening ends. Items of other servers follow "Sessions on other
   servers" there.
-- **A question in a `secretary` thread** (☐ pending; `ah manager ask --mandate secretary`,
+- **A question in a `secretary` thread** (_Approved 2026-12-18 by ZK (manager ask and the Secretary)._; `ah manager ask --mandate secretary`,
   [Questions from the command line](#questions-from-the-command-line-ah-manager-ask)):
   its first turn and each follow-up, through the [turn router](#the-turn-router).
 - The drafting and auto-answering Managers get no separate awakening: their FM-AREQ55
@@ -4090,7 +4091,7 @@ read. A Manager that drafts or answers writes the bundle before it acts,
 and the bundle stays on the item: a passed-on or proposed item shows it to the operator,
 and an answered one keeps it for the audit.
 
-**Tools** (FM-AREQ49; ☐ pending): `ah agent secretary bundle <ITEM> --file <BUNDLE>` attaches the
+**Tools** (FM-AREQ49; _Approved 2026-12-18 by ZK (manager ask and the Secretary)._): `ah agent secretary bundle <ITEM> --file <BUNDLE>` attaches the
 bundle to an item and, with `refine`, comments the requests on its feedback request;
 `ah agent conversation reply --bundle-file <BUNDLE>` answers a turn of a `secretary`
 thread ([CLI/manager.md → ah agent secretary](CLI/manager.md#ah-agent-secretary)). The

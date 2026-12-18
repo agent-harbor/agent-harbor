@@ -301,9 +301,10 @@ _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: the command and its
 blocking, the question forms `<TEXT>` and `-`, `--thread`, `--wait`, `--timeout`
 (default `10m`), `--agent` (any journal-mode agent, the Manager by default), the plain
 output, exit status 3 on a timeout, the rules for a question asked inside a
-session, and which Manager answers (the hub's). ☐ Proposed (2026-12-17), approval pending: `--file`, `--mandate`, `--title`,
-`--asker`, `--hub`, `--json`, the names `--agent` takes and its refusals, and the other
-exit statuses. Not built. Behaviour:
+session, and which Manager answers (the hub's). _Approved 2026-12-18 by ZK (manager ask
+and the Secretary)_: `--file`, `--mandate`, `--title`, `--asker`, `--hub`, `--json`, the
+names `--agent` takes and its refusals, and the other exit statuses. ☐ Pending: how a
+question reaches the hub's Manager (the relay, below). Not built. Behaviour:
 [Manager-Agent.md → Questions from the command line](../Manager-Agent.md#questions-from-the-command-line-ah-manager-ask)
 (FM-AREQ56).
 
@@ -406,9 +407,9 @@ command then exits 3, and with `--json` prints `{"thread": "<ID>", "status": "ti
 **Which agent.** `--agent <NAME>` asks one of the agents operated in journal mode, each
 of which the ACP facade also offers as its own agent
 ([ACP.md → The Manager's conversations as ACP sessions](../ACP.md#the-managers-conversations-as-acp-sessions)).
-☐ Pending: the names, `manager` for the Manager and a journal-mode voice app's
-`[[voice_apps]]` `id` ([Extensions.md](../Extensions.md#voice_apps)), and the refusals
-below. The command sends the name with the new conversation
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ The names are `manager` for the Manager and a journal-mode voice
+app's `[[voice_apps]]` `id` ([Extensions.md](../Extensions.md#voice_apps)), with the
+refusals below. The command sends the name with the new conversation
 (`POST /manager/conversations` with `agent`), and the server that answers resolves it
 among the agents it operates. The question then follows the same rules, in that
 agent's conversations
@@ -420,8 +421,8 @@ agent's conversations
   is refused by the server (exit 4), which names the reason on stderr
   (`unknown_agent` or `not_journal_mode`).
 
-**Exit status.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: 3; the
-rest ☐ pending. 0: the agent's turn answered. 1: a
+**Exit status.** _Approved 2026-12-17 by ZK (manager ask and the Secretary)_: 3;
+_approved 2026-12-18 by ZK (manager ask and the Secretary)_: the rest. 0: the agent's turn answered. 1: a
 `system` turn answered (the server runs no Manager, or the fork failed; its text
 goes to stderr), or another failure. 2: a usage error (`--wait` without `--thread`, no
 question, `--mandate` or `--agent` with `--thread`, `--mandate secretary` with another
@@ -477,8 +478,7 @@ ah agent conversation current
   split off), shown with the conversation's origin.
 - `reply` posts the Manager's answer as a Manager turn of the conversation; the
   turn carries the id of the session that wrote it (from `AH_SESSION_ID`),
-  so `history` and `ah session transcript` can find it. ☐ Proposed (2026-12-17),
-  approval pending: in a `secretary` thread the reply is `--bundle-file`, a
+  so `history` and `ah session transcript` can find it. _Approved 2026-12-18 by ZK (manager ask and the Secretary)._ In a `secretary` thread the reply is `--bundle-file`, a
   [decision bundle](../Manager-Agent.md#the-decision-bundle) as JSON, and
   `--message` is refused; elsewhere `--bundle-file` is refused.
 - `settle` / `reopen` set the state (`FM-AREQ46`, which also owns the rule that
@@ -496,7 +496,7 @@ ah agent conversation current
 
 ### ah agent secretary
 
-☐ Proposed (2026-12-17), approval pending; not built. The Secretary's tool
+_Approved 2026-12-18 by ZK (manager ask and the Secretary)._ Not built. The Secretary's tool
 ([Manager-Agent.md → The Secretary](../Manager-Agent.md#the-secretary-and-the-auto-answering-manager-roles-by-mandate),
 FM-AREQ57, FM-AREQ58). Manager-only.
 
