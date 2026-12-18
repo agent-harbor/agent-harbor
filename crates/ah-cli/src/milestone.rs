@@ -1248,8 +1248,12 @@ fn classify_spec_approval(raw: &str) -> anyhow::Result<SpecApproval> {
     }
 }
 
-/// Whether `value` is exactly `approved <date> by <who> (feedback <id>)` or
-/// `approved <date> by <who> (relayed by <relay>)` with a strict date.
+/// Whether `value` is `approved <date> by <who>`, optionally followed by a
+/// parenthesised note: `approved `, a strict date, ` by `, then `<who>` alone
+/// or `<who>` followed by ` (` and ending in `)` (Milestones-Files.md
+/// § "Approval."). `<who>` is the text before the first ` (`; it must be
+/// non-blank and hold no bracket. The note is free text and never interpreted,
+/// and no approver name is required.
 fn is_valid_approved_record(value: &str) -> bool {
     let Some((date, record)) =
         value.strip_prefix("approved ").and_then(|rest| rest.split_once(" by "))
@@ -1259,14 +1263,12 @@ fn is_valid_approved_record(value: &str) -> bool {
     if !is_strict_calendar_date(date) {
         return false;
     }
-    let Some((who, reference)) = record.strip_suffix(')').and_then(|record| {
-        record
-            .rsplit_once(" (feedback ")
-            .or_else(|| record.rsplit_once(" (relayed by "))
-    }) else {
-        return false;
+    let who = match record.split_once(" (") {
+        Some((who, note)) if note.ends_with(')') => who,
+        Some(_) => return false,
+        None => record,
     };
-    !who.trim().is_empty() && !reference.trim().is_empty()
+    !who.trim().is_empty() && !who.contains(['(', ')'])
 }
 
 /// Exactly ten ASCII bytes in `YYYY-MM-DD` form naming a real calendar day.
@@ -2596,9 +2598,8 @@ mod tests {
             "approved \u{ff12}\u{ff10}\u{ff12}\u{ff16}-11-04 by operator (feedback abc)",
             "approved  2026-11-04 by operator (feedback abc)",
             "approved 2026-11-04 by  (feedback abc)",
-            "approved 2026-11-04 by operator (feedback )",
-            "approved 2026-11-04 by operator (relayed by )",
-            "approved 2026-11-04 by operator",
+            "approved 2026-11-04 by operator) (feedback abc)",
+            "approved 2026-11-04 by operator (feedback abc",
             "APPROVED 2026-11-04 by operator (feedback abc)",
             "=editorial=",
             "[editorial]",
@@ -2632,6 +2633,10 @@ mod tests {
             "approved 2026-11-04 by Alice (operator) (feedback fb-1)",
             "approved 2026-11-04 by operator (relayed by Morgan (manager))",
             "'approved 2026-11-04 by operator (relayed by fm-mgr)'",
+            // The note is free text: blank, or absent altogether.
+            "approved 2026-11-04 by operator (feedback )",
+            "approved 2026-11-04 by operator (relayed by )",
+            "approved 2026-11-04 by operator",
         ] {
             let result = classify_spec_approval(raw);
             writeln!(log, "valid {raw:?}: {result:?}").unwrap();
@@ -3427,6 +3432,76 @@ mod tests {
         );
     }
 
+    /// Approval records the Review Record grammar accepts: `approved <date> by
+    /// <who>`, optionally followed by ` (<note>)` whose text is never checked
+    /// (Milestones-Files.md § "Approval."). No approver name is special.
+    const FREE_NOTE_APPROVALS: &[&str] = &[
+        "approved 2026-12-12 by ZK",
+        "approved 2026-12-12 by Ana Ruiz (RM-1)",
+        "approved 2026-12-12 by operator (relayed by the operator's manager)",
+        "approved 2026-12-12 by operator (feedback fb-1)",
+        "approved 2026-12-12 by x (anything: at all, even (nested))",
+        "approved 2026-12-12 by operator ()",
+        "approved 2026-12-12 by a by b (c)",
+        "'approved 2026-12-12 by Ana Ruiz (RM-1)'",
+        "\"approved 2026-12-12 by ZK\"",
+    ];
+
+    /// Approval records the grammar refuses even though the note is free text:
+    /// a malformed date, a blank `<who>`, a bracket in `<who>`, an unclosed
+    /// note, a misspelt keyword or no `by <who>` at all.
+    const MALFORMED_FREE_NOTE_APPROVALS: &[&str] = &[
+        "approved 2026-02-30 by ZK (RM-1)",
+        "approved +2026-11-04 by ZK (RM-1)",
+        "approved 2026-12-12 by ",
+        "approved 2026-12-12 by  (RM-1)",
+        "approved 2026-12-12 by ZK)",
+        "approved 2026-12-12 by Z(K) (RM-1)",
+        "approved 2026-12-12 by ZK(RM-1)",
+        "approved 2026-12-12 by ZK (RM-1",
+        "approved 2026-12-12 by ZK (RM-1) later",
+        "approvedx 2026-12-12 by ZK",
+        "approved 2026-12-12",
+        "'approved 2026-12-12 by ZK (RM-1",
+    ];
+
+    /// Operator ruling 2026-12-12: the parenthesised note after `<who>` is free
+    /// text and optional; nothing inside it is enforced and no approver name is
+    /// required. Drives the production classifier the gate uses.
+    #[test]
+    fn test_spec_approval_note_is_free_text() {
+        use std::io::Write;
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.result/fm1-tests");
+        std::fs::create_dir_all(&directory).unwrap();
+        let (mut log, path) = tempfile::Builder::new()
+            .prefix("spec-approval-note-")
+            .suffix(".log")
+            .tempfile_in(directory)
+            .unwrap()
+            .keep()
+            .unwrap();
+        let mut failures = Vec::new();
+        for (values, expect_approved) in [
+            (FREE_NOTE_APPROVALS, true),
+            (MALFORMED_FREE_NOTE_APPROVALS, false),
+        ] {
+            for raw in values {
+                let result = classify_spec_approval(raw);
+                writeln!(log, "{raw:?}: {result:?}").unwrap();
+                let approved = matches!(result, Ok(SpecApproval::Approved));
+                if approved != expect_approved || (!expect_approved && result.is_ok()) {
+                    failures.push(format!("{raw:?}: {result:?}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "misclassified approvals {failures:?}; log {} ({} bytes)",
+            path.display(),
+            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        );
+    }
+
     /// FM1: the schema's `spec-changes.record` rule mirrors the per-entry
     /// approval gate. Differential, no mocks: every variant of M1's first
     /// record is judged by the production gate (`spec_approval_gate`, advisory
@@ -3480,6 +3555,8 @@ mod tests {
             "",
         ]
         .iter()
+        .chain(FREE_NOTE_APPROVALS)
+        .chain(MALFORMED_FREE_NOTE_APPROVALS)
         .map(|value| approved.replacen(approval, &format!("approval: {value}"), 1))
         .collect();
         for (from, to) in [
@@ -3530,7 +3607,7 @@ mod tests {
             variants.push(approved.replacen(from, to, 1));
         }
         // Vacuity guard: both verdicts are exercised many times.
-        assert_eq!(spec_changes_rule_agrees_with_the_gate(&variants), (16, 33));
+        assert_eq!(spec_changes_rule_agrees_with_the_gate(&variants), (28, 42));
     }
 
     /// Judge each source's M1 with the production gate (advisory mode, so
