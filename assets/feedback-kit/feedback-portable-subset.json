@@ -53,7 +53,10 @@
     "th",
     "td",
     "img",
+    "audio",
+    "source",
     "a",
+    "svg",
     "form",
     "label",
     "fieldset",
@@ -125,6 +128,22 @@
     "data-ah-chart",
     "data-ah-annotatable"
   ],
+  "elementAttributes": {
+    "audio": [
+      "controls",
+      "preload",
+      "muted",
+      "loop"
+    ],
+    "source": []
+  },
+  "attributeValues": {
+    "preload": [
+      "none",
+      "metadata",
+      "auto"
+    ]
+  },
   "aria": {
     "aria-selected": [
       "true",
@@ -142,6 +161,10 @@
       "other"
     ],
     "aria-expanded": [
+      "true",
+      "false"
+    ],
+    "aria-hidden": [
       "true",
       "false"
     ],
@@ -229,6 +252,81 @@
   ],
   "kitStylesheet": "/api/v1/feedback-kit.css",
   "kitScript": "/api/v1/feedback-client.js",
+  "svg": {
+    "elements": [
+      "svg",
+      "g",
+      "defs",
+      "clipPath",
+      "rect",
+      "line",
+      "polyline",
+      "polygon",
+      "circle",
+      "ellipse",
+      "path",
+      "text",
+      "tspan"
+    ],
+    "attributes": [
+      "viewBox",
+      "preserveAspectRatio",
+      "clipPathUnits",
+      "xmlns",
+      "width",
+      "height",
+      "x",
+      "y",
+      "x1",
+      "y1",
+      "x2",
+      "y2",
+      "cx",
+      "cy",
+      "r",
+      "rx",
+      "ry",
+      "d",
+      "points",
+      "dx",
+      "dy",
+      "fill",
+      "stroke",
+      "stroke-width",
+      "stroke-linecap",
+      "stroke-linejoin",
+      "stroke-dasharray",
+      "opacity",
+      "fill-opacity",
+      "stroke-opacity",
+      "transform",
+      "clip-path",
+      "text-anchor",
+      "dominant-baseline",
+      "font-family",
+      "font-size",
+      "font-weight",
+      "id",
+      "class",
+      "role",
+      "aria-label",
+      "aria-hidden"
+    ],
+    "forbidden": [
+      "script",
+      "foreignObject",
+      "animate*",
+      "set",
+      "filter",
+      "image",
+      "use",
+      "a",
+      "style",
+      "on* attributes",
+      "href",
+      "xlink:href"
+    ]
+  },
   "css": {
     "properties": [
       "display",

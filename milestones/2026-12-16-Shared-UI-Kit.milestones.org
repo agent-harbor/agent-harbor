@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: UIK-M3 completed 2026-12-18 (8cdd0b37bf; spec entry approved by the operator, q-20261218T030327-a45e72). UIK-M2 built (b184594cda), its spec entry pending; UIK-M2b planned. UIK-M4 (migrate the two monitors, add the tui-kit package export with a WebUI deps repin) is next.
+  :next_steps: UIK-M3 completed 2026-12-18 (8cdd0b37bf; spec entry approved by the operator, q-20261218T030327-a45e72). UIK-M2 built (b184594cda), its spec entry pending; UIK-M2b planned; UIK-M2c (audio, safe SVG) built, its spec entry (AFB-AREQ7) pending. UIK-M4 (migrate the two monitors, add the tui-kit package export with a WebUI deps repin) is next.
   :last_updated: 2026-12-17
   :current_milestone: UIK-M4
   :executive_summary: The operator approved one UI kit behind question forms and extension pages (UIK-AREQ1 to UIK-AREQ5 and five design decisions, 2026-12-17): a shared token bridge and stylesheet, a Question Kit and an Extension Page Kit over it, and a TUI helper. Implementation next.
@@ -273,7 +273,7 @@
 
 ** UIK-M2c: Portable subset allows `<audio>` and safe inline/file `<svg>` (AFB-AREQ7 / R98)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: UIK-M2
    :complexity: small
    :END:
@@ -286,18 +286,32 @@
    add-on modules of the FastHTML runtime live in `isonim-pm` FHA-M18.
 
 *** Deliverables
-    - [ ] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<audio>` and `<source>` with `controls`, `preload`, `muted`, `loop`, `src`, `type`, whose source is a file of the content directory or a `data:` URL (external `http:`, `https:`, `javascript:` sources stay violations).
-    - [ ] The same allowlist admits inline `<svg>` restricted to the safe vector subset of AFB-AREQ7 (its elements and attributes, camelCase kept), and `<img>` showing an SVG file of the content directory or a `data:image/svg+xml` URL; inside `<svg>`, `script`, `foreignObject`, `animate*`, `set`, `filter`, `image` and `on*` attributes are violations.
-    - [ ] `webui/app/src/__tests__/question-kit.test.ts`: the `notice-audio` and `inline-svg-diagram` fixtures validate as portable; negative controls for an external `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">`.
+    - [X] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<audio>` and `<source>` with `controls`, `preload`, `muted`, `loop`, `src`, `type`, whose source is a file of the content directory or a `data:` URL (external `http:`, `https:`, `javascript:` sources stay violations).
+    - [X] The same allowlist admits inline `<svg>` restricted to the safe vector subset of AFB-AREQ7 (its elements and attributes, camelCase kept), and `<img>` showing an SVG file of the content directory or a `data:image/svg+xml` URL; inside `<svg>`, `script`, `foreignObject`, `animate*`, `set`, `filter`, `image` and `on*` attributes are violations.
+    - [X] `webui/app/src/__tests__/question-kit.test.ts`: the `notice-audio` and `inline-svg-diagram` fixtures (`webui/app/src/__tests__/fixtures/question-kit/`) validate as portable; negative controls for an external `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">`.
+
+*** Spec Changes
+    - spec: specs/Agent-Feedback.md
+      sections: AFB-AREQ7; The portable subset (Media & vector graphics, Observed by)
+      summary: The operator's R98 request recorded as AFB-AREQ7; the portable subset admits audio with content-directory or data: sources and the safe vector subset of SVG (inline and through img), names what is forbidden inside svg, and states that audio, video and SVG are add-on modules of the FastHTML runtime.
+      commits: 72e677f09b
+      approval: pending
+
+*** Implementation Details
+    - The allowlist gains `elementAttributes` (attributes only one element takes: `audio`'s `controls`, `preload`, `muted`, `loop`), `attributeValues` (`preload`'s three), `aria-hidden`, and an `svg` entry (`elements`, `attributes`, `forbidden`). The JSON keeps `version: 1`: the keys are additive.
+    - The validator checks every element in the SVG namespace before the page skeleton (so an SVG `script` or `title` is never taken for the head's), case-sensitively, and reports a forbidden SVG element once without reading its content (a `foreignObject`'s HTML, a `script`'s text). A `url()` in an SVG attribute may only name a fragment of the page; `xmlns` may only be the SVG namespace.
+    - Media sources share one rule (`contentSourceProblem`): a file of the content directory or a `data:` URL of the element's media type (`img`: image, `audio`: audio, `source`: audio or video, so UIK-M2b's `<video>` reuses it). A `source` must sit in `audio` or `video`.
+    - The fixtures live under the test tree, not `assets/feedback-kit/templates`: a template carries pinned visual baselines (UIK-M2 test 1) and Storybook stories.
+    - `feedback-kit.md` is not updated here: `ah-rest-server` compiles it in (`include_str!`), so it lands with the next change that rebuilds that crate (UIK-M2b updates the same section).
 
 *** Verification
     #+begin_src yaml
     - test_name: uik_m2c_portable_subset_admits_audio_and_safe_svg
       description: `just test-ui-kit` asserts the `notice-audio` and `inline-svg-diagram` fixtures and `<img src="diagram.svg">` pass `validatePortableForm`, while an external audio source and each forbidden SVG construct report a violation.
-      status: pending
-      vacuity_guard: both fixtures return `conforms: true` with zero violations, and the SVG fixture holds every element of the safe vector subset.
-      negative_control: `<audio src="https://...">`, `<svg><foreignObject>`, `<svg><script>`, `<svg><filter>`, `<svg onclick>` and `<svg><image href="https://...">` each return `conforms: false` with the offending element or attribute named.
-      falsifying_mutation: removing `audio` or `svg` from `FEEDBACK_PORTABLE_SUBSET`, or dropping the `foreignObject`/`on*` rejection, turns the test red.
+      status: passing 2026-12-18 (just test-ui-kit: 211 + 16 tests green, including the webui-csr-assets-contract check in ui-kit-foundation.test.ts; question-kit.test.ts describe uik_m2c_portable_subset_admits_audio_and_safe_svg, 8 tests)
+      vacuity_guard: both fixtures return `conforms: true` with zero violations; the SVG fixture holds every element and every attribute of `FEEDBACK_PORTABLE_SUBSET.svg` (camelCase `clipPath` and `viewBox` as parsed), an `<img>` of an `.svg` file and a `data:image/svg+xml` one; the audio fixture holds 3 `<audio>`, 3 `<source>`, an `audio[src]` and a `data:audio/` source.
+      negative_control: `<audio src="https://...">`, `javascript:`, protocol-relative and `../` sources, `preload="eager"`, `autoplay`, a stray `<source>`, an external `<img src="https://...svg">`, and inside `<svg>`: `foreignObject` (its HTML content not reported twice), `script`, `filter`, `onclick`, `onload`, `image href=https`, `xlink:href`, `animate`/`animateTransform`/`set`, `use`, `style` element and attribute, `title`, an external `url()` fill, `role=button` and a foreign `xmlns` each report exactly the expected violation at its line; a safe `<svg>` with `fill="url(#p)"` validates.
+      falsifying_mutation: applied to webui/shared/src/lib/feedback-portable-subset.ts 2026-12-18, each RED then restored GREEN: dropping `audio` from elements (3 tests red), dropping `svg` from elements (5 red), making svgElementProblem admit every element, i.e. foreignObject/script/filter (1 red), and dropping the `on*` event-handler rejection (1 red). The test also keeps in-test falsifiers over a mutated subset (no audio, no svg, foreignObject admitted).
     #+end_src
 
 ** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
