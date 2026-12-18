@@ -1,4 +1,4 @@
-<!-- cspell:ignore thier CPATH uninjectable Homeostate bootevt -->
+<!-- cspell:ignore thier CPATH uninjectable Homeostate bootevt Cardano recognising -->
 
 <!-- cspell:words Qubes decentralised dockable -->
 
@@ -441,3 +441,7 @@ turns the new files into review bundles afterwards.
 - 2026-12-07 — Q-1043: early CPU-identity reader threads are matched on replay by recorded creation provenance, with no refusal.
 - 2026-12-07 — Q-1044: a turn owner's creator chain is released by running the nearest runnable ancestor.
 - 2026-12-07 — Q-1045: writes in flight at process exit are published at the exit barrier.
+- 2026-12-17 — Q-1046: reprobuild's hook reconciler journals a transition before its first write and owns the resumable/refuse state set (Cardano and Fuel installers rely on it).
+- 2026-12-17 — Q-1047: the Fuel variable-identity map v1 binds the SHA-256 of each source it names.
+- 2026-12-17 — Q-1048: `ct-print --json` marks undecodable values with a `valuesError` field; the stderr warning stays.
+- 2026-12-17 — Q-1049: logical-context switches get their own record; `ThreadSwitch` carries only OS thread ids.

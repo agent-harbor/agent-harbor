@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator BASHPID Homeostate bootevt -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator BASHPID Homeostate bootevt Cardano recognising -->
 
 <!-- cspell:words omnibox -->
 
@@ -2993,3 +2993,27 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 
 - Decision: inside the contract; the disclosed exception goes.
 - Applies to: the codetracer-pm recorder spec named in `Q-1045.md` (inbox `re043/new:3`).
+
+### Q-1046 — Journal in the reconciler (2026-12-17)
+
+- Decision: reprobuild's hook reconciler journals a hook-set transition before its first write and defines which interrupted states resume and which refuse for the operator, for every repository that uses it (Cardano and Fuel included). `just install-hooks` relies on it rather than recognising states itself.
+- Spec files: codetracer-pm `spec/Testing/Cardano-Fuel-Canonical-Prek-Execution.md` item 4 (points to the reconciler); reprobuild-pm hooks spec (the reconciler's journal and resumable/refuse state set); `EVM-Canonical-Managed-Hook-Factory-Transition.md`. Record: d044 F2.
+- Drafted wording (reprobuild-pm hooks spec, reconciler): "Before its first write, the reconciler journals the intended transition (old and new hook sets). An interrupted transition found by the next `hooks ensure`, commit or installer run resumes when the journal names it and the on-disk state is one of its recorded intermediate states; any other state refuses by name and points the operator at the journal."
+
+### Q-1047 — Bind source digests (2026-12-17)
+
+- Decision: the Fuel variable-identity map v1 binds the SHA-256 of each source file it names, checked against the recorded sources before use; the source set is the files the map names.
+- Spec file: codetracer-pm `spec/Testing/Fuel-Pinned-Variable-Identity-Producer.md`. Record: d044 F15.
+- Drafted wording: "Map v1 also binds the SHA-256 of each source file the map names; before use the reader checks each against the recorded sources and refuses a map whose sources differ, even when the bytecode hash matches."
+
+### Q-1048 — A `valuesError` field (2026-12-17)
+
+- Decision: in `ct-print --json`, a step whose values failed to decode carries a `valuesError` field (absent when values decoded); the stderr warning stays. The JSON says what is known (as under Q-1078).
+- Spec: the `ct-print --json` public contract in codetracer-trace-format-nim; codetracer-pm `spec/Testing/Known-Test-Failures.md` (`assign` records). Record: d044 F19 (residual).
+- Drafted wording: "A JSON step carries `valuesError` (a string naming the decode failure) when its values could not be decoded, and omits it otherwise, so a reader can tell decoded-empty (`values: []`, no `valuesError`) from undecodable."
+
+### Q-1049 — Separate namespace (2026-12-17)
+
+- Decision: logical-context (coroutine) switches get their own record or tag; `ThreadSwitch` and a crossing's `thread_id` carry only OS thread ids, so the two id spaces cannot collide by construction.
+- Spec files: codetracer-trace-format-spec `nested-trace-correlation.md` §1.5 items 1-2 (public); codetracer-pm `Mixed-Trace-Lua.md` §2.1 follows it. Record: d052 F1.
+- Drafted wording (§1.5): "OS threads and logical contexts (coroutines, fibers) have separate id spaces. `ThreadSwitch` and a crossing's `thread_id` name OS threads only; a switch of logical context is recorded by its own context-switch record carrying the context id and the OS thread it runs on, so a context that moves between OS threads is visible."

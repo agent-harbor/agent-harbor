@@ -443,10 +443,10 @@ Q-1042	agent-harbor	inbox re042/new:1	agent-harbor: how is a user-started GUI pr
 Q-1043	codetracer-pm	inbox re043/new:1	Founding-thread identity for macOS CPU-identity reads (d036 F07, ledger L1)	answered	needs-operator	2026-12-07	2026-12-07
 Q-1044	codetracer-pm	inbox re043/new:2	Releasing a turn owner whose creator does not exist yet (d036 F08, ledger L2)	answered	needs-operator	2026-12-07	2026-12-07
 Q-1045	codetracer-pm	inbox re043/new:3	Writes that race `exit_group` (d036 F27)	answered	needs-operator	2026-12-07	2026-12-07
-Q-1046	codetracer-pm	inbox re045/new:1	Cardano/Fuel hook install interrupted after the dispatcher moved (d044 F2)	open	needs-operator		
-Q-1047	codetracer-pm	inbox re045/new:2	Fuel variable-identity map binds no source digest (d044 F15)	open	needs-operator		
-Q-1048	codetracer-trace-format-spec	inbox re045/new:3	`ct-print --json` cannot tell decoded-empty from undecodable values (d044 F19, residual)	open	needs-operator		
-Q-1049	codetracer-trace-format-spec	inbox re047/new:1	How do logical-context ids and OS thread ids share `ThreadSwitch`'s id space? (codetracer-trace-format-spec)	open	needs-operator		
+Q-1046	codetracer-pm	inbox re045/new:1	Cardano/Fuel hook install interrupted after the dispatcher moved (d044 F2)	answered	needs-operator	2026-12-17	2026-12-17
+Q-1047	codetracer-pm	inbox re045/new:2	Fuel variable-identity map binds no source digest (d044 F15)	answered	needs-operator	2026-12-17	2026-12-17
+Q-1048	codetracer-trace-format-spec	inbox re045/new:3	`ct-print --json` cannot tell decoded-empty from undecodable values (d044 F19, residual)	answered	needs-operator	2026-12-17	2026-12-17
+Q-1049	codetracer-trace-format-spec	inbox re047/new:1	How do logical-context ids and OS thread ids share `ThreadSwitch`'s id space? (codetracer-trace-format-spec)	answered	needs-operator	2026-12-17	2026-12-17
 Q-1050	reprobuild-pm	inbox re047/new:2	Is guarded collection membership ever deferred past emission? (reprobuild-pm)	open	needs-operator		
 Q-1051	agent-harbor	inbox re048/new:1	Receipt for a multi-agent or scheduled launch (d061 #0, d061 Q1)	answered	needs-operator	2026-12-01	2026-12-01
 Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	answered	needs-operator	2026-12-01	2026-12-01
