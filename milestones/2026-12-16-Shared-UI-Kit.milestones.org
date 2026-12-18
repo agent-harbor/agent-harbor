@@ -244,6 +244,33 @@
     - webui/app/scripts/ui-kit/build.ts, build-ui-kit.ts - buildFeedbackKit, inlineChartModule.
     - webui/app/src/__tests__/question-kit.test.ts - the unit guards; webui/app/scripts/question-kit-visual-check.ts, scripts/test-question-kit-visual.sh - the browser guards.
 
+** UIK-M2b: Portable subset allows `<video>` and author `<script>` (AFB-AREQ6 / R96)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UIK-M2
+   :complexity: small
+   :END:
+
+   Operator ruling on `q-20261217T231142-49bb0b` (2026-12-18): FastHTML must
+   support `<video>` and allow author `<script>` (AFB-AREQ6). Updates the
+   portable-subset allowlist, generated `feedback-portable-subset.json`,
+   validator, and kit template verdicts in `agent-harbor` (the native TUI
+   `<video>` + sandboxed `<script>` renderer lives in `isonim-tui` FHA-M17).
+
+*** Deliverables
+    - [ ] `webui/shared/src/lib/feedback-portable-subset.ts` & `assets/feedback-kit/feedback-portable-subset.json` (via `just ui-kit-build`): admit `<video>`, `<source>`, their media attributes (`controls`, `poster`, `muted`, `loop`, `playsinline`, `autoplay`, `width`, `height`), and inline / content-directory `<script>` while still rejecting external `<script src="https://...">`, disallowed CSS properties/selectors, and unknown `ah-` classes.
+    - [ ] Update `webui/app/src/__tests__/question-kit.test.ts` and `assets/feedback-kit/feedback-kit.md` so `notice-video` and scripted templates with allowed markup/CSS validate as portable, and external script URLs / disallowed CSS remain rejected.
+
+*** Verification
+    #+begin_src yaml
+    - test_name: uik_m2b_portable_subset_admits_video_and_local_script
+      description: `just test-ui-kit` asserts `notice-video` and inline/local `<script>` forms pass `validatePortableForm`, while external `<script src="https://example.com/x.js">` and disallowed CSS properties still report violations.
+      status: pending
+      vacuity_guard: assert both `notice-video` and an inline-script form return `portable: true` with zero violations.
+      negative_control: external `<script src="https://...">` returns `portable: false` with a script-source violation.
+      falsifying_mutation: removing `video` or `script` from `FEEDBACK_PORTABLE_SUBSET` turns the test red.
+    #+end_src
+
 ** UIK-M3: The Extension Page Kit in the WebUI, Storybook and the TUI, and the authoring guide
    :PROPERTIES:
    :status: planned

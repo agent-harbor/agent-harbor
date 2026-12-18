@@ -136,6 +136,10 @@ comment thread and the person's draft, instead of arriving as a second request.
 _Observed:_ revising an open request reloads it in the WebUI and the terminal client
 within a second, with revision 2 shown and the draft in an unchanged field kept.
 
+### AFB-AREQ6: FastHTML supports `<video>` and allows author scripting
+
+The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-AREQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
+
 ## Feedback types
 
 There are **five types**. The first four are _structured_: the WebUI
@@ -1087,8 +1091,11 @@ without starting a web view. Such a client translates a portable form into its
 own controls, so the form appears as fast as the rest of its screen and
 looks like the client.
 
-The subset is the feedback kit plus static content, with no script of the
-form's own:
+The subset is the feedback kit plus static content, `<video>` media, and
+optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
+declarative markup and declarative charts stay the default; author script is
+allowed when interactivity strongly improves the operator's decision, and
+external script URLs remain disallowed):
 
 - **Elements.**
   - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
@@ -1096,17 +1103,22 @@ form's own:
     `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
     `figcaption`.
   - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
-  - Media: `img`, whose source is a file of the content directory or a
-    `data:` URL; `a`, which opens outside the form, except `a` with class
-    `ah-file-ref` and an `href` into `files/`, which opens the referenced file in
-    the client's sidebar ([Referenced files](#referenced-files)).
+  - Media: `img`, `video`, and `source`, whose source is a file of the content
+    directory or a `data:` URL (with `controls`, `poster`, `muted`, `loop`,
+    `playsinline`, `autoplay`, `width`, `height`, `type`); `a`, which opens
+    outside the form, except `a` with class `ah-file-ref` and an `href` into
+    `files/`, which opens the referenced file in the client's sidebar
+    ([Referenced files](#referenced-files)).
+  - Scripting: `script` (inline or referencing a file inside the content
+    directory; no external URLs), run within the surface's sandbox.
   - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
     `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
     `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
 - **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
   `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
-  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
-  `rowspan`, `open`, `style`.
+  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`,
+  `poster`, `controls`, `muted`, `loop`, `playsinline`, `autoplay`, `width`,
+  `height`, `href`, `colspan`, `rowspan`, `open`, `style`.
 - **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
   Author CSS, in a `<style>` element or a `style` attribute, is limited to:
   - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
@@ -1151,11 +1163,13 @@ violations, so an author who meant to stay portable sees why it did not.
 The WebUI keeps rendering every form in its sandboxed iframe, portable or
 not; nothing in this subsection changes how the WebUI renders a form.
 
-_Observed by:_ every kit template validates with its declared verdict (the
-portable decision portable; the others not, with their violations); a test form using
-each element, attribute and CSS property of the allowlist validates as
-portable, and adding a script element, a disallowed property or a disallowed
-selector makes it non-portable, with that violation reported.
+_Observed by:_ every kit template validates with its updated verdict under
+AFB-AREQ6 (`portable-decision`, `notice-video`, and scripted templates with
+allowed CSS/markup validate as portable; disallowed external script URLs,
+disallowed CSS properties or selectors, and unknown `ah-` classes report
+violations); a test form using each element, attribute and CSS property of the
+allowlist (including `<video>`/`<source>` and inline `<script>`) validates as
+portable.
 
 ### Who authors a custom form: a forked sub-agent
 
