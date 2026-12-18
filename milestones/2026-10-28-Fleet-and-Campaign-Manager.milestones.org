@@ -4534,7 +4534,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       sections: SH-AREQ1
       summary: A journaled session's handle names the journaled session; its answering forks are child sessions, so concurrent forks never contend for the handle.
       commits: c48e4ed28a
-      approval: pending
+      approval: approved 2026-12-18 by ZK (relayed by the campaign manager)
     - spec: specs/Glossary.md
       sections: Journaled Session
       summary: The term, pointing to Journaled-Sessions.md and to handles as the alias.
@@ -4544,15 +4544,17 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       sections: Conversation dispatch
       summary: A channel binding's target may be a journaled session's handle; its dispatch then delivers a turn to the turn router through the session prompt route, keeping the dispatch's durable row, ordering, drafts and receipts.
       commits: c48e4ed28a
-      approval: pending
+      approval: approved 2026-12-18 by ZK (relayed by the campaign manager)
 
 *** Implementation Notes
     - The operator's words (2026-12-18, verbatim) are in Journaled-Sessions.md § Summary, abridged, and in full in the campaign's queue. Related ruling of the same day: one event, one fork, with no batching without a strong relatedness signal (FM3 R1).
     - Coordination: =ah manager ask --agent= is FM28's; FM32 only widens the names it takes to journaled sessions' handles. Role aliases as handles are FM3's (pending); FM32's "the handle names the journaled session" answers FM3's open "a handle names one live session" if a role is served by one journaled session.
+    - Operator answers of 2026-12-18 (journaled sessions, situations 1 and 2): forks start from the records only, the setup reaching them through the charter and the entries it wrote; records may live in a git repository (any host, first-parent order) or in a plain directory (its host only, entry-timestamp order, no edit-versus-append distinction), chosen by the records configuration's =store= key. Situations 3 to 6, approved the same day: each Manager role is one journaled session (alias = handle, forks are child sessions); both =ah manager ask --agent <handle>= and =ah session prompt @handle= reach its main conversation; distillation is off for other journaled sessions unless their records name a prompt; turns are delivered through the ordinary session-prompt path, and a channel binding may target a handle. The approved passages are marked in the specs; the rest stays pending.
     - Slice 1 must not change the Manager's prefix: its derived records configuration reproduces today's seed byte for byte, which the parity test proves before any other slice lands.
 
 *** Deliverables
     - [ ] Slice 1: records-generic seed. A =RecordsConfig= (parse, validate, refuse naming the key) and a seed builder over resources (ordered, volatile excluded), journals (tail by tail-tokens, scope filter) and the delta part (entries and resource diffs in first-parent commit order), extracted from =seed.rs= / =seed_source.rs= into =crates/ah-journaled-session=. The Manager derives its RecordsConfig from its existing settings.
+    - [ ] Slice 1b: the directory store: entries ordered by their file-name timestamps, resource changes noticed at fork time against the content last delivered, and the host's change log from which the base context and the reset point are rebuilt after a restart.
     - [ ] Slice 2: the context reset generalized: reset.threshold-tokens over the delta part, each journal's tail-tokens, the refusal when the threshold does not exceed the tails' sum.
     - [ ] Slice 3: the server's journaled-session host: a registry of journaled sessions (id, handle, records configuration, mechanism), answering forks as child sessions =<handle>.f<n>=, the [answering] knobs per session, the FM-AREQ25 / FM27 router reused with the session's own settings. The Manager is registered through it.
     - [ ] Slice 4: =ah agent journaled enter= / =show= and =ah agent journal add=, the transition at the end of the calling turn (lineage frame, the session's stream becoming its main conversation), and =ah-lib/agents/Journaled-Session.md= and =Journaled-Session-Setup.md=.
@@ -4587,6 +4589,12 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
       allowed_mocks: none
       falsifying_mutation: rewrite the resource in place instead of appending a diff; the prefix assertion must go red
+    - test_name: a_directory_store_orders_by_entry_timestamp_and_survives_a_restart
+      file: crates/ah-journaled-session/tests/directory_store.rs
+      description: Slice 1b. Entries written out of name order are delivered in file-name timestamp order; a resource edit between two forks becomes one diff against the content last delivered; after the store is reopened from its change log the next base context is byte-identical; an entry edited after delivery produces no notification.
+      status: pending
+      allowed_mocks: none (a temporary directory on the real filesystem)
+      negative_control: the same records in a git store order by commit, not by file name
     - test_name: a_reset_at_the_threshold_folds_deltas_and_keeps_each_tail
       file: crates/ah-journaled-session/tests/context_reset.rs
       description: Slice 2. When the delta part would pass reset.threshold-tokens, the new base holds each resource as it stands after the folded deltas and each journal's tail within tail-tokens; the reset point is recomputed identically from the history alone.

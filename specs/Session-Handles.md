@@ -79,7 +79,7 @@ _Observed by:_ `sh_areq1_named_launch_registers_its_handle`,
 A journaled session's handle names the journaled session, not any of its
 answering forks, which are its child sessions under this rule
 ([Journaled-Sessions.md → Identity and handles](Journaled-Sessions.md#identity-and-handles);
-☐ proposed 2026-12-18, approval pending). So a session that serves through several
+_Approved 2026-12-18 by ZK (journaled sessions)._). So a session that serves through several
 live forks at once still holds one handle, which no fork contends for.
 
 ### SH-AREQ2: A name is a slug `[status:proposed]`

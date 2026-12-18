@@ -62,7 +62,8 @@ context reset threshold is reached." The name is the operator's.
 - **Journaled session.** A session operated by this strategy. It has one session
   id and one handle for its whole life, across every fork and every reset.
 - **Persisted records.** The files that are the session's memory: its watched
-  resources and its journals. They live in a git repository.
+  resources and its journals. They live in a git repository or in a plain
+  directory ([Where the records are stored](#where-the-records-are-stored)).
 - **Watched resource.** A file, or a directory of files, loaded **in full** into
   the base context at every reset. The Manager's Behavior Files and its
   Workspace Index are watched resources.
@@ -97,10 +98,10 @@ Beyond the operator's words of 2026-12-18, these parts are this spec's
 proposals and need his approval as such: the `charter`, `volatile`,
 `delta-order`, `delta-tag` and `distill-prompt` keys; the commands `ah session
 new --records`, `ah agent journaled show` and `ah agent journal add`; that the
-records are committed files in a git repository; that a voice app's `id` is its
+that a voice app's `id` is its
 handle; that a conversation other than the main one is a child session of the
-journaled session; that ACP offers ad-hoc journaled sessions; and that a
-chat or mail binding may target a journaled session.
+journaled session; and that ACP offers ad-hoc journaled sessions. The parts
+marked approved below are approved; the rest stays pending.
 
 ### JS-AREQ1: A journaled session is a session `[status:proposed]`
 
@@ -121,10 +122,12 @@ can lose any process at any time and lose nothing the next fork needs.
 ### JS-AREQ3: The records configuration declares the records `[status:proposed]`
 
 A journaled session's records are declared by its records configuration, a TOML
-file in the records' repository ([The records configuration](#the-records-configuration)).
-The base context is a pure function of the configuration and the repository's
-history: the same configuration and the same commits give the same seed, and so
-the same cached prefix.
+file in the records' root ([The records configuration](#the-records-configuration)).
+In a git store the base context is a pure function of the configuration and the
+repository's history: the same configuration and the same commits give the same
+seed, and so the same cached prefix. In a directory store it is a function of the
+configuration and the change log its host keeps
+([Where the records are stored](#where-the-records-are-stored)).
 
 ### JS-AREQ4: A running session can make itself a journaled session `[status:proposed]`
 
@@ -144,8 +147,9 @@ journal's `tail-tokens` ([The base context](#the-base-context)).
 
 ### JS-AREQ6: The base context learns of changes by delta notifications `[status:proposed]`
 
-Between two resets, each committed change to the records reaches the base
-context as a delta notification, appended in commit order: a new journal entry
+Between two resets, each change to the records reaches the base context as a
+delta notification, appended in the store's order (commit order in a git store,
+the order the host observed the changes in a directory store): a new journal entry
 verbatim, an edit to a watched resource as a diff. The base context is never
 rewritten in place between resets, so each fork shares the previous fork's
 prefix and pays only for the notifications since
@@ -192,8 +196,9 @@ fork, except as lineage in the stream
 
 ## The records configuration
 
-A records configuration is a TOML file in the git repository that holds the
-records. Paths in it are relative to that repository's root. The Manager's is
+A records configuration is a TOML file in the **records' root**: the git
+repository or the plain directory that holds the records. Paths in it are
+relative to that root. The Manager's is
 derived from its workspace configuration
 ([The Manager as a journaled session](#the-manager-as-a-journaled-session)); a
 voice app names its own (the Extension's `records` key), whose paths are
@@ -202,6 +207,7 @@ conventionally at `.ah/journaled/<handle>.toml`.
 
 ```toml
 version = 1
+store = "git"            # or "directory"
 
 # The session's charter: what it is for, what it answers, when it writes an
 # entry. Always loaded first among the watched resources.
@@ -235,6 +241,8 @@ busy-fork-policy = "new-fork"
 # distill-prompt = ".ah/journaled/release-watch/distill.md"   # off when absent
 ```
 
+- **`store`**: where the records are kept, `"git"` (the default) or
+  `"directory"` ([Where the records are stored](#where-the-records-are-stored)).
 - **`charter`** (required for an ad-hoc session): a watched resource that states
   the session's purpose, what it answers and when it writes an entry. It is the
   first resource loaded. The setup prompt has the session write it, so what the
@@ -264,7 +272,8 @@ busy-fork-policy = "new-fork"
   FM-AREQ28 step does.
 
 `ah agent journaled enter` and `ah lint` refuse a configuration naming a path
-outside the repository, a resource or journal directory that does not exist, a
+outside the records' root, a `store = "git"` root that is not a git
+repository, a resource or journal directory that does not exist, a
 journal directory inside a resource directory, or an unknown key, and name the
 key at fault.
 
@@ -289,9 +298,9 @@ fixed, the most stable parts first, so a provider's prefix cache serves it:
 The **delta part** follows the seed and holds the delta notifications since the
 reset. The journals' tails (part 4) and the delta part together are the
 **journal part**, which the reset threshold counts. What changes on every fork is outside the base context, in the fork's
-**input part**: the volatile resources, the records' uncommitted changes (new
-entries by file name, then each edited resource as one diff against the last
-commit), and the input itself.
+**input part**: the volatile resources, in a git store the records' uncommitted
+changes (new entries by file name, then each edited resource as one diff against
+the last commit), and the input itself.
 
 How a session comes to hold the base context (given whole to a fresh process,
 fed by the proxy, forked natively) is the agent's mechanism, chosen per agent
@@ -300,31 +309,65 @@ exactly as for the Manager, and every mechanism produces the same prefix
 
 ## Delta notifications
 
-A delta notification is one committed change to the records:
+A delta notification is one change to the records:
 
-- **A journal entry**, added by a commit: the entry verbatim, with its path as
-  its heading.
-- **An edit to a watched resource**, by a commit: the unified diff hunks of the
-  change, under the resource's `delta-tag`.
+- **A journal entry**: the entry verbatim, with its path as its heading.
+- **An edit to a watched resource**: the unified diff hunks of the change,
+  under the resource's `delta-tag`.
 
-The history of the records' repository is walked along first parents, oldest
+In a git store a change is a commit. The history of the records' repository is walked along first parents, oldest
 first, as the Manager's journal is read
 ([Manager-Agent.md → how the journal is read](Manager-Agent.md#the-seed-fixed-order-append-only)),
 and each commit yields its entries by path, then its resource edits in
 `delta-order`. That order is the same on every host that shares the history.
+In a directory store the order is the host's (below).
 A journal's `scope` filters its entries, committed and uncommitted alike;
 resource deltas reach every scope, and an entry that fails the journal's schema
 is kept in every scope, so a filter never hides an entry it cannot read.
 
 Notifications are delivered to the base context only. A live fork never gets
-one. A fork whose journal has moved on (a journal entry in its scope committed
-since the fork was made) takes no further input after its current one, as
+one. A fork whose journal has moved on (a journal entry in its scope added since
+the fork was made) takes no further input after its current one, as
 FM-AREQ25 and the turn router say for the Manager, so no fork acts on a journal
 older than the latest
 ([Answering](#answering)).
 
-An entry, once committed, is never edited. A correction is a new entry that
-names the one it corrects, and `ah lint` refuses an edit to a committed entry.
+An entry, once written, is never edited. A correction is a new entry that names
+the one it corrects. In a git store `ah lint` refuses an edit to a committed
+entry.
+
+<a id="where-the-records-are-stored"></a>
+
+### Where the records are stored
+
+_Approved 2026-12-18 by ZK (journaled sessions)._ The records configuration's
+`store` key chooses one of two stores:
+
+- **`git`** (the default). The records' root is a git repository. Only
+  committed records are in the base context; uncommitted ones reach each fork's
+  input part. The order of the changes is first-parent commit order, which is the
+  same on every host that shares the history, so a journaled session may run on
+  any host with a clone, and a commit that edits an entry is told apart from one
+  that adds an entry. The reset point is recomputed from the history alone, so
+  the store keeps no state of its own.
+- **`directory`**. The records' root is a plain directory on the host that runs
+  the journaled session. A journal's entries are ordered by the timestamp in
+  their file names (`<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`), then by name. The server
+  notices a change when it makes a fork: a new entry file is a journal-entry
+  notification, and a watched resource whose content differs from what was last
+  delivered is a resource notification, the diff against that content. The host
+  keeps a change log (the content last delivered for each resource and the
+  notifications since the reset), from which the base context and the reset point
+  are rebuilt after a server restart. A directory store gives up two things:
+  - **no cross-host order.** The order is the one host's, so the session runs only
+    on that host, and a copy of the directory on another host is a different
+    session's records;
+  - **no edit-versus-append distinction.** An entry file changed after it was
+    delivered is not noticed, and nothing refuses the edit; only the append-only
+    rule in the strategy prompt keeps entries unedited.
+
+`ah agent journaled enter` and `ah agent journal add` follow the store: in a git
+store they require and make commits; in a directory store they write files only.
 
 ## The context reset
 
@@ -341,8 +384,9 @@ resets reuses the prefix.
   entries that fit its `tail-tokens`. An entry that left the base context stays
   on disk, reachable with `oq` queries and plain reads; the strategy prompt names
   where each journal's tail begins.
-- **No state.** The reset point is a function of the ordered changes and the
-  configuration, recomputed for each fork, so a server restart moves nothing.
+- **No state.** In a git store the reset point is a function of the ordered
+  changes and the configuration, recomputed for each fork, so a server restart
+  moves nothing. A directory store rebuilds it from its host's change log.
 - **Other resets.** A change to seed parts 1 or 2 (an agent or Agent Harbor
   upgrade, a changed launch configuration) or a rewritten history also starts
   the prefix over, without moving any journal's tail.
@@ -380,6 +424,7 @@ bindings, with the fused stream and lineage of
 [A conversation is a session](Manager-Agent.md#a-conversation-is-a-session).
 The Manager runs its FM-AREQ28 distillation step on every operator turn; another
 journaled session runs one only when its configuration sets `distill-prompt`.
+_Approved 2026-12-18 by ZK (journaled sessions)._
 
 ## Becoming a journaled session
 
@@ -397,13 +442,13 @@ A session becomes a journaled session in one of three ways:
    user's statement of what the session is for. The setup prompt tells the
    session to work out which files it must always see in full and which logs it
    must keep, to write its charter, its journals' directories and its records
-   configuration, to commit them, and to call the command.
+   configuration, to commit them when the store is git, and to call the command.
 
 The transition keeps the session's id and handle. The session's history up to
 the call stays in its event stream, before a lineage frame that marks the
 transition, and is not part of the base context: the base is built from the
 records alone, so the setup conversation reaches later forks only through the
-charter and the entries it wrote. The session's own stream becomes its main
+charter and the entries it wrote. _Approved 2026-12-18 by ZK (journaled sessions)._ The session's own stream becomes its main
 conversation.
 
 <a id="ah-agent-journaled-enter"></a>
@@ -428,9 +473,9 @@ EXIT STATUS
   5  the daemon or server is unreachable
 ```
 
-The command refuses records that are not committed: the base context holds only
-committed work, and a transition whose charter is uncommitted would start from a
-seed without it. `ah agent journaled show` prints a journaled session's records
+In a git store the command refuses records that are not committed: the base
+context holds only committed work, and a transition whose charter is
+uncommitted would start from a seed without it. `ah agent journaled show` prints a journaled session's records
 configuration, its base context's plan and the forks it has live.
 
 <a id="ah-agent-journal-add"></a>
@@ -445,7 +490,7 @@ ah agent journal add [--journal <NAME>] --slug <SLUG> --scope <SCOPE>
 Writes one entry into the calling journaled session's journal (the first one
 by default), in the entry format and under the path the journal's `dir` gives,
 created exclusively, with a numeric suffix when the name is taken, validates it
-with the journal's schema, and commits that one path. The Manager's forks may
+with the journal's schema, and, in a git store, commits that one path. The Manager's forks may
 use it for the Manager Journal.
 
 ## Identity and handles
@@ -457,8 +502,8 @@ or a generated name. For a journaled session:
 - **The handle names the journaled session.** `@<handle>` resolves to the
   journaled session itself, never to one of its forks, so it is stable across
   forks, resets and process restarts, and two live forks never contend for it.
-  ☐ Open, with FM3: whether each Manager role is one journaled session whose
-  handle is the role's alias.
+  Each Manager role is one journaled session, whose handle is the role's
+  alias. _Approved 2026-12-18 by ZK (journaled sessions)._
 - **Forks are children.** An answering fork is a child session, named by the
   journaled session's handle and its suffix (`release-watch.f17`), as
   SH-AREQ1's child rule names a reviewer. It can be shown and inspected, and is
@@ -472,6 +517,10 @@ or a generated name. For a journaled session:
   context is the same seed.
 
 ## How users reach a journaled session
+
+_Approved 2026-12-18 by ZK (journaled sessions)._ This section, `ah session prompt @<handle>` and
+`ah manager ask --agent <handle>` reaching the main conversation, and a channel
+binding targeting a handle.
 
 A turn reaches a journaled session through the routing every conversation already
 uses. No surface has its own route or relay. Each surface is an **entry point**
@@ -504,8 +553,10 @@ into one pipeline:
 4. **Relay.** A journaled session on another server is reached as any session
    there is reached: the daemon relays the prompt to the hub over its fleet
    connection, and the hub relays it to the session's origin down the origin's
-   reverse stream. The origin's turn router decides. Nothing is added to the
-   relay.
+   reverse stream. The origin's turn router decides. The relayed prompt
+   names the asking session as `ah manager ask`'s forwarded call does (the hub
+   accepts it only for a session on the forwarding executor and records it as
+   `askedBy`); nothing else is added to the relay.
 5. **Reply.** The answer goes back through the entry point that took the turn:
    the HTTP response or event stream for the CLI, ACP and the WebUI, and the
    channel's delivery loop for a chat or mail channel, with its `seq` ordering,
