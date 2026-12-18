@@ -2067,6 +2067,21 @@ notifications`, and the full
   counts them apart from the other routes, so open streams never take the
   capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
   below).
+- `GET /api/v1/sessions/{id}/subprocesses` lists every live backgrounded /
+  taken-over subprocess managed by the session's Anti-Halting Monitor (the
+  recorder's `BackgroundProcessManager`). Answer `200`
+  `{"sessionId", "recorderAvailable", "subprocesses": [{ "id", "pid", "command", "takenOver", "hasTerminal", "withPersonSinceMs", "terminalWsPath", "ptySsePath", ... }]}`.
+- `GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` upgrades to a
+  bidirectional WebSocket attached directly to a taken-over interactive
+  subprocess's pseudo-terminal (via the recorder's background control
+  endpoint). `{commandId}` accepts the `cmd-…` id, a unique prefix, or the
+  subprocess OS PID. Reuses the exact permission gating (`mode=auto|rw|ro`),
+  JSON framing (`hello`, `resize`, `pty`, `exit`, `input`), and
+  `?framing=binary` (`TaskManagerMessage` length-prefixed SSZ) protocols
+  spoken by `WS /api/v1/sessions/{id}/terminal` and the WebUI `<TerminalPanel>`,
+  forwarding operator keystrokes (`TerminalInput`, with redacted `PersonKeys`)
+  and resize events (`ResizeTerminal`) directly into the subprocess PTY while
+  streaming live screen output back to the browser.
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the

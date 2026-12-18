@@ -9483,6 +9483,153 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it.
     OverloadResume(SessionOverloadResumeEvent),
+    /// A structured anti-halting timeline event projected from the live
+    /// Anti-Halting Monitor (diagnosis, timeout extension, stall conclusion,
+    /// interactive PTY backgrounding, termination, feedback injection, or
+    /// recovery confirmation). Appended last so every earlier SSZ union index
+    /// is unchanged; a reader that does not know it drops it.
+    AntiHalting(SessionAntiHaltingEvent),
+}
+
+/// A structured anti-halting event projected into the session timeline
+/// (`specs/Agent-Anti-Halting.md`).
+///
+/// Carried as an ordinary [`SessionEvent::AntiHalting`] so the Task Details
+/// session feed can render anti-halting diagnostics, recoveries, and live
+/// interactive subprocess terminals naturally alongside tool-use rows without
+/// affecting the prevented-halts metric's [`SessionEvent::AntiHaltingResumeConfirmed`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAntiHaltingEvent {
+    /// Anti-halting event kind in snake_case (e.g. `diagnostic_started`,
+    /// `diagnostic_complete`, `timeout_extended`, `stall_concluded`,
+    /// `stall_reminded`, `interactive_backgrounded`, `process_terminated`,
+    /// `feedback_generated`, `loop_detected`, `stall_detected`,
+    /// `resume_confirmed`). UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub kind: Vec<u8>,
+    /// Monitored / backgrounded command identifier (e.g. `cmd-...`), empty if
+    /// not command-scoped. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub command_id: Vec<u8>,
+    /// Process ID associated with the event (`0` if not process-scoped).
+    #[serde(default)]
+    pub pid: u32,
+    /// Command line or description when known. Written by the agent: data, not
+    /// instructions. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub command: Vec<u8>,
+    /// Classification category (e.g. `interactive`, `deadlock`,
+    /// `waiting_for_event`, `busy_loop`, `network`, `file_io`,
+    /// `resource_wait`, `legitimate_progress`, `command_loop`,
+    /// `analysis_paralysis`, `unknown`). UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub classification: Vec<u8>,
+    /// Classification confidence in basis points (`0..=10000`, e.g. `9200` =
+    /// 92.00%; `0` when not applicable).
+    #[serde(default)]
+    pub confidence_bps: u16,
+    /// Diagnostic escalation level (`L0`, `L1`, `L2`, `L3`), empty when not
+    /// applicable. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub diagnostic_level: Vec<u8>,
+    /// Concise summary of the detection, diagnosis, or recovery. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub summary: Vec<u8>,
+    /// Structured JSON evidence payload (e.g. `stdoutTail`, `blockedState`,
+    /// `processTree`, `bundlePath`, `diagnosisId`, `stalledForSecs`,
+    /// `extensionCount`, `degraded`, `signal`, `repetitionCount`). Empty when
+    /// none. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub evidence_json: Vec<u8>,
+    /// Recovery action taken (e.g. `backgrounded_interactive_pty`,
+    /// `timeout_extended`, `process_terminated`, `feedback_injected`,
+    /// `notified_monitor`, `resumed`, `cleared`). UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub recovery_action: Vec<u8>,
+    /// Feedback or guidance text delivered to the agent, if any. UTF-8.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub feedback: Vec<u8>,
+    /// Whether a live interactive subprocess PTY is attachable via
+    /// `/api/v1/sessions/{id}/subprocesses/{commandId}/terminal`.
+    #[serde(default)]
+    pub pty_attachable: bool,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: u64,
+}
+
+impl SessionAntiHaltingEvent {
+    /// One-line summary for log/text views.
+    #[must_use]
+    pub fn display_summary(&self) -> String {
+        let kind = String::from_utf8_lossy(&self.kind);
+        let summary = String::from_utf8_lossy(&self.summary);
+        if summary.is_empty() {
+            let class = String::from_utf8_lossy(&self.classification);
+            if class.is_empty() {
+                kind.into_owned()
+            } else {
+                format!("{kind} ({class})")
+            }
+        } else {
+            format!("{kind}: {summary}")
+        }
+    }
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -10136,6 +10283,7 @@ impl SessionEvent {
             SessionEvent::BudgetConstraintExpired(event) => event.timestamp,
             SessionEvent::ProxyOverloadHold(event) => event.timestamp,
             SessionEvent::OverloadResume(event) => event.timestamp,
+            SessionEvent::AntiHalting(event) => event.timestamp,
         }
     }
 
@@ -11229,6 +11377,11 @@ impl SessionEvent {
             stall_type: stall_type.into().into_bytes(),
             timestamp,
         })
+    }
+
+    /// Create a structured [`SessionEvent::AntiHalting`] timeline event.
+    pub fn anti_halting(event: SessionAntiHaltingEvent) -> Self {
+        Self::AntiHalting(event)
     }
 
     /// Create a `SessionLeadershipMigrated` event recording a `switch-os`

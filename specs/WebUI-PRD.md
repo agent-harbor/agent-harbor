@@ -1949,6 +1949,11 @@ in this section differs from them, they win.
           - **Status Indicators**: Pending (○), In Progress (●), Completed (✓) for each entry
           - **Priority Display**: High priority items may have visual emphasis
           - **Update Mode**: When `is_update=true`, shows as incremental update rather than full replacement
+        - **Anti-Halting Row (Native Expandable Feed Event)**: `anti_halting`, `command_handed_to_person`, and `command_returned` session events render inline within the activity feed using the same 24 px work-line density, token palette, and disclosure affordance as standard tool-use rows (never a separate demo or marketing panel).
+          - **Collapsed row**: Status shield icon, concise category badge (e.g. `Interactive Prompt`, `Deadlock`, `Stall`, `Timeout Extended`, `Resumed`), command/summary, right-aligned metadata (diagnostic level, confidence, timestamp), and standard expand chevron.
+          - **Expanded in-place**: Structured classification & confidence, diagnostic level (L0–L3), PID / `commandId`, recovery action taken, diagnostic evidence summary (blocked state, escalation ladder, stdout/stderr tail, process tree), and feedback delivered to the agent.
+          - **Inline Interactive Subprocess Terminal**: When a backgrounded interactive subprocess PTY is attachable (`ptyAttachable=true`), expanding the row embeds the shared live `<TerminalPanel>` bridged to `WS /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` alongside operator controls (**Send Ctrl+C**, **Hand back to agent**, **Kill**), letting the operator answer interactive prompts directly in Task Details and watch the agent seamlessly continue.
+          - **Optional Sidebar Inspector**: Rows carrying substantial evidence, process trees, or an active interactive terminal offer an **Inspect in sidebar** / **Open terminal in sidebar** trigger that opens a dismissible right-sidebar inspector without leaving the timeline.
       - **Hero Card (Active State)**: The currently executing action, always docked below the scroll area
         - **Position**: Always docked above the Instructions Card, outside the scrollable timeline. Not rendered inline in the timeline.
         - **Style**: A running bullet, bottom gradient line; no left accent border (Design-System.md, "Borders", rule 7). No status bar or badge.

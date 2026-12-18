@@ -9175,7 +9175,12 @@ async fn start_passthrough_anti_halting(
     let (setup, takeover) = with_takeover_transport(setup);
     let session_id = setup.session_id().to_owned();
     let mut config = CommandTraceBridgeConfig::new(socket.path())
-        .with_anti_halting(setup.with_session_events(events).with_agent_host(std::process::id()))
+        .with_anti_halting(
+            setup
+                .with_session_events(events)
+                .with_timeline_events(true)
+                .with_agent_host(std::process::id()),
+        )
         .with_agent_commands(AgentCommandsSetup {
             agent_host_pid: std::process::id(),
             session_id,
@@ -11801,7 +11806,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 // M11 phase 2b: hung foreground commands can be taken over.
                 let (setup, takeover) = with_takeover_transport(*setup);
                 (
-                    Some(setup.with_session_events(events_tx).with_agent_host(std::process::id())),
+                    Some(
+                        setup
+                            .with_session_events(events_tx)
+                            .with_timeline_events(true)
+                            .with_agent_host(std::process::id()),
+                    ),
                     Some(events_rx),
                     takeover,
                 )

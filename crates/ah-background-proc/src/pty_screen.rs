@@ -289,6 +289,36 @@ impl TerminalSession {
         }
     }
 
+    /// Resize the pseudo-terminal and its emulated screen to `cols`×`rows`.
+    ///
+    /// Clamps dimensions to `1..=500` to prevent invalid `TIOCSWINSZ` sizes.
+    /// For a pipe-backed process, updates only the emulated screen size.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error if `ioctl(TIOCSWINSZ)` fails on the PTY master.
+    pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        let cols = cols.clamp(1, 500);
+        let rows = rows.clamp(1, 500);
+        if let Input::Terminal(master) = &self.input {
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: `master` is a valid PTY master fd owned by `self` and
+            // `ws` is an initialized `libc::winsize` struct.
+            let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let mut state = self.screen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.parser.screen_mut().set_size(rows, cols);
+        Ok(())
+    }
+
     /// Type `keys`: on a terminal, their bytes (its line discipline does the
     /// rest); on pipes, what a terminal would have done with them (see the
     /// module documentation).

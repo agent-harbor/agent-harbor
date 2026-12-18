@@ -9,6 +9,8 @@
  */
 
 import type { ModelEntry } from '@agent-harbor/webui-shared/components/common/ModelsDropdown';
+import type { FeedItem } from '@agent-harbor/webui-shared/lib/activity-feed/feed-items';
+import type { InspectedAntiHalting } from '../../components/task-details/AntiHaltingInspectorPanel';
 import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { attachmentsNote, createComposerAttachments } from './composer-attachments';
 import { agentDisplayName, agentModelId } from '../../viewmodel/agent-display-name';
@@ -573,6 +575,9 @@ export function createTaskDetailsPageVM(
   // Click-to-open (M6): an unmodified file opened read-only in the sidebar from
   // an activity-text file link. Modified files open via the diff path instead.
   const [openedReadonlyFile, setOpenedReadonlyFile] = createSignal<OpenedReadonlyFile | null>(null);
+  const [inspectedAntiHalting, setInspectedAntiHalting] = createSignal<InspectedAntiHalting | null>(
+    null,
+  );
   const [diffError, setDiffError] = createSignal<string | null>(null);
   // Session-Analytics M4: recorded-changes browser panel (opened by the
   // "N changes recorded · S MB" chip) and a live footprint override applied
@@ -2950,6 +2955,15 @@ export function createTaskDetailsPageVM(
     modifiedFilesEmptyState,
     navigate,
     openedReadonlyFile,
+    inspectedAntiHalting,
+    setInspectedAntiHalting,
+    inspectAntiHalting: (item: FeedItem) => {
+      const sid = focusedSessionId();
+      if (!sid || !item.antiHalting) return;
+      setInspectedAntiHalting({ sessionId: sid, itemId: item.id, info: item.antiHalting });
+      setFilesVisible(true);
+    },
+    subprocessActions: services.subprocesses,
     pendingBranchPoint,
     pendingFeedbackCount,
     pendingFeedbackItems,

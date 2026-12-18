@@ -38,6 +38,7 @@ import type {
   ResolvePathRequest,
   ResolvePathResponse,
   SessionPriority,
+  SessionSubprocessesResponse,
   AdminCustomer,
   AdminCustomerDetail,
   AdminExecutorFleetItem,
@@ -1893,6 +1894,90 @@ export class ApiClient {
       return this.activeTeamUrl(`${origin}${rel}${query}`);
     }
     return this.activeTeamUrl(`${path}${query}`);
+  }
+
+  /**
+   * Builds the absolute `ws(s)://` URL for an interactive backgrounded
+   * subprocess terminal WebSocket
+   * (`GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal`).
+   */
+  getSubprocessTerminalWsUrl(
+    sessionId: string,
+    commandId: string,
+    opts?: { observer?: boolean },
+  ): string {
+    const path = `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/subprocesses/${encodeURIComponent(commandId)}/terminal`;
+    const query = opts?.observer ? '?mode=observer' : '?mode=auto';
+    if (/^https?:\/\//i.test(this.baseUrl)) {
+      return this.activeTeamUrl(`${path.replace(/^http/i, 'ws')}${query}`);
+    }
+    if (typeof window !== 'undefined' && window.location) {
+      const origin = window.location.origin.replace(/^http/i, 'ws');
+      const rel = path.startsWith('/') ? path : `/${path}`;
+      return this.activeTeamUrl(`${origin}${rel}${query}`);
+    }
+    return this.activeTeamUrl(`${path}${query}`);
+  }
+
+  /**
+   * Lists live backgrounded / taken-over subprocesses for a session
+   * (`GET /api/v1/sessions/{id}/subprocesses`).
+   */
+  async listSessionSubprocesses(sessionId: string): Promise<SessionSubprocessesResponse> {
+    return this.request<SessionSubprocessesResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/subprocesses`,
+      { method: 'GET' },
+    );
+  }
+
+  /**
+   * Sends raw keystrokes (base64-encoded bytes) to a command handed to a person
+   * (`POST /api/v1/sessions/{id}/commands/{commandId}/keys`).
+   */
+  async sendCommandKeys(
+    sessionId: string,
+    commandId: string,
+    base64Data: string,
+  ): Promise<{ commandId: string; bytes: number }> {
+    return this.request<{ commandId: string; bytes: number }>(
+      `/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandId)}/keys`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ data: base64Data }),
+      },
+    );
+  }
+
+  /**
+   * Terminates a command handed to a person
+   * (`POST /api/v1/sessions/{id}/commands/{commandId}/kill`).
+   */
+  async killCommand(
+    sessionId: string,
+    commandId: string,
+  ): Promise<{ commandId: string; survivors: number[] }> {
+    return this.request<{ commandId: string; survivors: number[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandId)}/kill`,
+      { method: 'POST' },
+    );
+  }
+
+  /**
+   * Hands a command back to the agent
+   * (`POST /api/v1/sessions/{id}/commands/{commandId}/hand-back`).
+   */
+  async handBackCommand(
+    sessionId: string,
+    commandId: string,
+  ): Promise<{ commandId: string; handedOverAtMs: number; autoTerminateInSecs: number }> {
+    return this.request<{
+      commandId: string;
+      handedOverAtMs: number;
+      autoTerminateInSecs: number;
+    }>(
+      `/sessions/${encodeURIComponent(sessionId)}/commands/${encodeURIComponent(commandId)}/hand-back`,
+      { method: 'POST' },
+    );
   }
 
   /**
