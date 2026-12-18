@@ -35,6 +35,8 @@ import json
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from brain_client import FakeBrainClient
 from test_call_server import next_json
 from test_engine_endpoint import EngineHarness, prepare_frame, speak, warmed
@@ -419,3 +421,27 @@ async def test_spoken_answers_are_kept_in_the_record(tmp_path):
         await asyncio.sleep(0.2)
         answers = json.loads(record_file(tmp_path, "verdict-answers.json"))
         assert [(a["n"], a["action"], a["source"]) for a in answers] == [(1, "confirm", "voice")]
+
+
+@pytest.mark.parametrize("action", ["discard", "later"])
+async def test_a_screen_answer_to_a_delegated_verdict_after_its_undo_acts_on_it(tmp_path, action):
+    """fleet-review-2's re-review, low 9: a delegated verdict "back" never reopened has no
+    revision. A screen discard after its undo window is a plain discard, not
+    revision_discarded, and "later" writes no copy of it as verdict-1.revision.md."""
+    items = [dict(i, delegated=True) for i in ITEMS]
+    frame = prepare_frame(kind="inbox", talker="minicpm", items=items, arm="long", order=[0, 1], review=PER_ITEM)
+    async with Call(["next"], frame=frame, tmp_path=tmp_path) as c:
+        await c.say()
+        assert (await next_json(c.hub, "verdict"))["delegated"] is True
+        await next_json(c.hub, "readback")  # "Recorded: ..."
+        assert (await next_json(c.hub, "item"))["n"] == 2  # the undo window is over
+        await c.hub.send_json({"type": "verdict_answer", "n": 1, "action": action})
+        state = "discarded" if action == "discard" else "later"
+        assert await next_json(c.hub, "verdict_state") == {"type": "verdict_state", "n": 1, "state": state}
+        await c.hub.send_json({"type": "hangup"})
+        await next_json(c.hub, "ended")
+        await asyncio.sleep(0.5)
+        assert record_file(tmp_path, "verdict-1.md") == VERDICT
+        assert record_file(tmp_path, "verdict-1.revision.md") is None
+        one = [v for v in json.loads(record_file(tmp_path, "call.json"))["verdicts"] if v["item"] == 1]
+        assert len(one) == 1 and "revision" not in one[0]

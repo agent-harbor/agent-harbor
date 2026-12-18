@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-17
+  :resolved: 2026-12-18
   :observed_in: call-demo-review-fixes @ 461a49efb695; fleet-review-2's re-review, low 8
   :area: PoC/voice-mode/conductor/verdict_review.py (=VerdictLedger.answer=)
   :spec: specs/Voice-Channel.md § The Inbox Voice Mode → Moving between items
@@ -25,3 +26,10 @@
   The spec says "the confirmed verdict stands" when a revision is discarded.
   Its fields stand with it: an undo restores =standing_fields= along with
   =standing=, so a later discard restores the confirmed verdict's fields.
+
+* Resolution
+
+  Resolved on branch call-demo-review-lows-2.
+  An undoable answer saves =standing_fields= with the rest, and its undo
+  restores them. Test: =test_an_undone_confirm_of_a_revision_keeps_the_standing_verdicts_fields=
+  (tests/test_verdict_review.py), which fails when the undo leaves them out.

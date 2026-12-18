@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-17
+  :resolved: 2026-12-18
   :observed_in: call-demo-review-fixes @ 461a49efb695; fleet-review-2's re-review, low 9
   :area: PoC/voice-mode/conductor/verdict_review.py (=_record_delegated=, =answer=, =kept=)
   :spec: specs/Voice-Channel.md § The Inbox Voice Mode → Moving between items
@@ -28,3 +29,25 @@
   doesn't treat the verdict as a revision of itself. Whether a screen answer
   may discard a delegated verdict after its undo at all is not stated. If that
   needs a rule, the operator decides it.
+
+* Resolution
+
+  Resolved on branch call-demo-review-lows-2.
+  =standing= now exists only while a revision is under review. It is set
+  when a reopened item's confirmed or delegated verdict gets a new one. It
+  is cleared when the revision becomes the verdict (confirmed, recorded as
+  delegated, or discarded, leaving the old one). A verdict that "back" never
+  reopened, delegated or confirmed, is discarded plainly, and "later" keeps
+  no revision. The same held for a confirmed verdict, which is fixed too.
+  =standing()= still names the verdict that stands.
+
+  Tests: =test_a_verdict_never_reopened_is_discarded_not_a_revision=,
+  =test_later_on_a_verdict_never_reopened_keeps_no_revision=,
+  =test_a_reopened_item_with_no_new_verdict_has_no_revision_to_discard=
+  (tests/test_verdict_review.py) and
+  =test_a_screen_answer_to_a_delegated_verdict_after_its_undo_acts_on_it=
+  (tests/test_engine_review.py). Each fails before the fix.
+
+  Still unstated: whether a screen answer may discard a delegated verdict
+  after its undo window at all. The engine allows it, as before VCP-M1j's
+  review fixes.

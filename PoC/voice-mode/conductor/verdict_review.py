@@ -227,12 +227,15 @@ class _Entry:
     text: str
     state: str  # to_confirm | confirmed | discarded | later | delegated
     delegated: bool
-    standing: str | None = None  # the confirmed text that stands while a reopened item is reviewed
+    # The verdict that stands while a revision of it (a reopened item's new verdict) is under
+    # review, and its fields; None when there is no revision, so a discard discards `text`.
+    standing: str | None = None
     fields: dict | None = None  # the verdict's review fields (confidence, delegated), as written
-    standing_fields: dict | None = None  # the standing verdict's
+    standing_fields: dict | None = None
     reopened: bool = False
     undo_until: float | None = None
-    before_undoable: tuple | None = None  # (state, standing, text, fields) an undo goes back to
+    # (state, standing, text, fields, standing_fields) an undo goes back to
+    before_undoable: tuple | None = None
 
 
 class VerdictLedger:
@@ -257,7 +260,11 @@ class VerdictLedger:
         old = self.entries.get(n)
         if old is not None and old.reopened:
             # The revision of a reopened item; a delegated one is recorded, with its undo,
-            # as the first was (Voice-Channel.md § Moving between items).
+            # as the first was (Voice-Channel.md § Moving between items). A confirmed or
+            # delegated verdict stands while it is reviewed; a revision written over an
+            # unanswered one keeps the verdict that already stands.
+            if old.state in ("confirmed", "delegated"):
+                old.standing, old.standing_fields = old.text, old.fields
             old.text, old.delegated, old.reopened, old.fields = text, delegated, False, fields
             old.state = "to_confirm"
             if delegated:
@@ -272,9 +279,9 @@ class VerdictLedger:
     def _record_delegated(self, entry):
         """A delegated verdict is recorded at once; an undo within UNDO_SECS makes it one to
         confirm (a reopened item's: its revision, with the verdict before still standing)."""
-        entry.before_undoable = ("to_confirm", entry.standing, entry.text, entry.fields)
+        entry.before_undoable = ("to_confirm", entry.standing, entry.text, entry.fields, entry.standing_fields)
         entry.state, entry.undo_until = "delegated", self.clock() + UNDO_SECS
-        entry.standing, entry.standing_fields = entry.text, entry.fields
+        entry.standing = entry.standing_fields = None  # it is the verdict now, not a revision
 
     def amended(self, n, text: str, fields: dict) -> list[dict]:
         """The thinking assistant amended verdict `n` with the user's correction."""
@@ -292,7 +299,7 @@ class VerdictLedger:
         if action == "undo":
             if entry.undo_until is None or self.clock() > entry.undo_until:
                 return []
-            entry.state, entry.standing, entry.text, entry.fields = entry.before_undoable
+            entry.state, entry.standing, entry.text, entry.fields, entry.standing_fields = entry.before_undoable
             entry.undo_until = entry.before_undoable = None
             if entry.state == "confirmed":
                 entry.state = "to_confirm"
@@ -303,14 +310,16 @@ class VerdictLedger:
         if action == "later":
             entry.state, entry.undo_until = "later", None
             return [self._frame(n, "later")]
-        entry.before_undoable = (entry.state, entry.standing, entry.text, entry.fields)
+        entry.before_undoable = (entry.state, entry.standing, entry.text, entry.fields, entry.standing_fields)
         entry.undo_until = self.clock() + UNDO_SECS
-        if action == "confirm":
-            entry.state, entry.standing, entry.standing_fields = "confirmed", entry.text, entry.fields
+        if action == "confirm":  # a revision confirmed is the verdict now
+            entry.state, entry.standing, entry.standing_fields = "confirmed", None, None
             return [self._frame(n, "confirmed")]
         if entry.standing is not None:  # a reopened item's new verdict discarded: the old one stands
-            entry.state, entry.text, entry.fields = "confirmed", entry.standing, entry.standing_fields
-            return [self._frame(n, "revision_discarded", text=entry.standing)]
+            text = entry.standing
+            entry.state, entry.text, entry.fields = "confirmed", text, entry.standing_fields
+            entry.standing = entry.standing_fields = None
+            return [self._frame(n, "revision_discarded", text=text)]
         entry.state = "discarded"
         return [self._frame(n, "discarded")]
 
@@ -327,7 +336,12 @@ class VerdictLedger:
         return self.entries[n].text
 
     def standing(self, n) -> str | None:
-        return self.entries[n].standing
+        """The verdict that stands for `n`: the confirmed or delegated one (kept while a
+        revision of it is reviewed), or None."""
+        entry = self.entries[n]
+        if entry.standing is not None:
+            return entry.standing
+        return entry.text if entry.state in ("confirmed", "delegated") else None
 
     def kept(self, n) -> tuple[str, str | None]:
         """What the call's record keeps for verdict `n`: the verdict that stands (the
