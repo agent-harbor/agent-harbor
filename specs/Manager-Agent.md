@@ -288,6 +288,12 @@ _Superseded (operator decision, 2026-11-13): this requirement delivered the delt
 live, by an `ah agent notifications` command in the canonical Manager session. There is no
 long-lived Manager session to deliver them to._
 
+☐ Proposed 2026-12-18, approval pending: the "delta notifications" of
+[Journaled-Sessions.md](Journaled-Sessions.md#delta-notifications) are these same
+entries and deltas, appended to the base context a mechanism keeps (the proxy-fed
+baseline's feed turns) or to the next fresh spawn's seed. The base context is the
+mechanism's, not a long-lived Manager session that takes events.
+
 ### FM-AREQ24: Zero-compaction rolling restart: when to start the cached prefix over
 
 The rolling restart is **the decision of when to throw away the cached prefix and
@@ -1691,6 +1697,13 @@ to discover specs or recent fleet activity. Unifying both capabilities directly 
 the Manager Agent's own cached prefix eliminates the standalone oracle tax and gives
 every spawned Manager session immediate awareness of both governing specs and recent
 fleet events.
+
+The Manager is a [journaled session](Journaled-Sessions.md) whose records are these
+three file groups: the Workspace Index and the Behavior Files are its watched resources and
+the Manager Journal is its journal
+([Journaled-Sessions.md → The Manager as a journaled session](Journaled-Sessions.md#the-manager-as-a-journaled-session);
+☐ proposed 2026-12-18, approval pending). This section and the next state the Manager's
+configuration of that strategy.
 
 Every spawned Manager session is seeded with **three file groups**, in the fixed
 order of [The seed](#the-seed-fixed-order-append-only) below:
@@ -3131,6 +3144,11 @@ and the WebUI and TUI list the active conversations at the top of the left tree
   - a seed with a journal;
   - a fork to answer each input;
   - a sticky session for a live back-and-forth.
+
+  ☐ Proposed 2026-12-18, approval pending: the strategy is the **journaled session**, specified
+  in [Journaled-Sessions.md](Journaled-Sessions.md): persisted records (watched resources and
+  journals) seed a base context, and a fork of it answers each input.
+
 - **What it carries.** Conversations as sessions, the fused stream, the turn router, the main
   conversation and the ACP facade
   ([ACP.md → Journal-mode agents as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
