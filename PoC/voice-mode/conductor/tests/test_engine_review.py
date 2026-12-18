@@ -79,9 +79,10 @@ PER_ITEM = {"verdict_review": "per_item", "read_back": True, "advance": "command
 class Call:
     """An answered inbox call over the hub socket, with the user's words scripted."""
 
-    def __init__(self, said, verdicts=(VERDICT,), review=PER_ITEM, frame=None, tmp_path=None, undo_secs=0.5):
+    def __init__(self, said, verdicts=(VERDICT,), review=PER_ITEM, frame=None, tmp_path=None, undo_secs=0.5,
+                 advance_secs=0.5):
         self.said, self.verdicts, self.review, self.frame, self.tmp_path = said, verdicts, review, frame, tmp_path
-        self.undo_secs = undo_secs
+        self.undo_secs, self.advance_secs = undo_secs, advance_secs
 
     async def __aenter__(self):
         self.talker_cm = Server("subset", canned="Noted.")
@@ -93,7 +94,8 @@ class Call:
         root = Path(self.tmpdir.name) if self.tmpdir is not None else self.tmp_path
         kw = {"records": root / "rec"}
         self.h = EngineHarness(self.talker, stt_texts=self.said, script=script(len(self.said)),
-                               brain=lambda: self.brain, review_undo_secs=self.undo_secs, auto_advance_secs=0.5, **kw)
+                               brain=lambda: self.brain, review_undo_secs=self.undo_secs,
+                               auto_advance_secs=self.advance_secs, **kw)
         await self.h.__aenter__()
         self.hub = await self.h.hub()
         await self.hub.send_json(self.frame or inbox(self.review))
