@@ -2754,8 +2754,9 @@ itself into a journaled session with `ah agent journaled enter`; `PROMPT` says w
 the session is for. `--records` starts one from a records configuration that already
 exists, and is refused with `--journaled`, `--seed-from` and `--prompt-mode`. A
 journaled session takes prompts through its turn router: `ah session prompt` to one
-posts a turn to its main conversation and prints the answer, and `--inline` and
-`--btw` are refused, since every input is already answered in a fork.
+posts a turn to its main conversation and prints the answer (_Approved
+2026-12-18 by ZK (journaled sessions)._), and `--inline` and `--btw` are
+refused, since every input is already answered in a fork.
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see

@@ -1417,7 +1417,7 @@ attention model and RBAC are unchanged and run first.
   two can post it again (at least once); a reply the network refuses is not
   recorded and is retried on the next pass.
 
-☐ Proposed 2026-12-18, approval pending: **a binding that targets a journaled
+_Approved 2026-12-18 by ZK (journaled sessions)._ **A binding that targets a journaled
 session.** A channel registration may name a [journaled session](Journaled-Sessions.md#how-users-reach-a-journaled-session)'s
 handle (`target`) in place of an execution profile. Its dispatch then creates no
 task: it delivers the message as a turn with the session prompt route, addressed
