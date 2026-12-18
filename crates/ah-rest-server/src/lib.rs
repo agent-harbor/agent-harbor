@@ -61,6 +61,7 @@ pub mod changes_source;
 pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
+pub mod cloud_capture;
 pub mod cloud_vm_image_launcher;
 pub(crate) mod coalesce;
 pub mod coding_history;

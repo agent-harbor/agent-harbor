@@ -22,6 +22,10 @@ ah-domain-types = { workspace = true }
 # A workspace's own access command is run through it, never std's
 # `Command::output` (clippy.toml, #681).
 ah-process-output = { workspace = true }
+# The canonical `SessionEvent` stream captured cloud events normalize into,
+# and the shared secret redaction the capture scrubber builds on
+# (specs/Cloud-Session-Event-Capture.md).
+ah-rest-api-contract = { workspace = true }
 # The `CloudService` trait's async methods (object-safe, `dyn CloudService`).
 async-trait = { workspace = true }
 # The Copilot service: file contents for GitHub's contents API (CENV-M6).
@@ -34,6 +38,8 @@ fs2 = { workspace = true }
 hex = { workspace = true }
 # Antigravity's agy runs in a pty: its remote agents have no headless mode.
 portable-pty = "0.8"
+# The capture scrubber's header, cookie and CDP-endpoint patterns.
+regex = "1"
 # The Cursor Cloud Agents API client (rustls, as every other API client
 # here; CENV-M5).
 reqwest = { workspace = true }
@@ -58,3 +64,5 @@ url = { workspace = true }
 axum = { version = "0.7", features = ["tokio"] }
 # The rendered Copilot workflow is checked to be YAML with the required job.
 serde_yaml = { workspace = true }
+# The SSZ golden round trip of the capture normalizer's output.
+ssz = { package = "ethereum_ssz", version = "0.8" }
