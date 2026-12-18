@@ -4,8 +4,8 @@
  *
  * Feed style `feed` — Feed (style B, activity-feed-gui.md §3, round 3).
  *
- * A conversation: humans speak in bubbles (`self` right-aligned, other
- * operators left-aligned with their name inline, FST-B-1), the agent
+ * A conversation: humans speak in bubbles (`self` right aligned, other
+ * operators left aligned with their name inline, FST-B-1), the agent
  * answers in open prose on the page (FST-B-2), and its work between two
  * messages is a quiet strip behind a 2 px guide (agent neutral, sub-agent
  * violet; FST-B-3). System rows are centred dividers (FST-B-5). The look is
@@ -46,6 +46,7 @@ import {
 } from 'solid-js';
 
 import { CommandLine } from '../task-details/cards/CommandLine.js';
+import { format, t, tn } from '../../l10n';
 
 import { CitationChips } from '../markdown/CitationChips.js';
 import { Markdown } from '../markdown/Markdown.js';
@@ -65,7 +66,13 @@ import {
 } from '../../lib/activity-feed/gui-styles.js';
 import { CodeLines, digitsOf } from './CodeLines.js';
 import { createRowVirtualizer } from '../../hooks/createRowVirtualizer.js';
-import { FeedDisclosure, feedRowProps, hasOpenContent } from './Disclosure.js';
+import {
+  FeedDisclosure,
+  collapseLabel,
+  expandLabel,
+  feedRowProps,
+  hasOpenContent,
+} from './Disclosure.js';
 import { FeedTime } from './FeedTime.js';
 import {
   groupTitleLadder,
@@ -77,7 +84,9 @@ import { newestItemId, walkItems, type FeedItem } from '../../lib/activity-feed/
 import {
   PipelinePanel,
   createPipelinePanel,
+  exitLabel,
   pipelineRecovered,
+  runningLabel,
   reserveHeaderSpace,
   toDisplayStages,
 } from './StagePanel.js';
@@ -125,6 +134,8 @@ interface Ctx {
   /** The text a row's file-path links index into, and the links (link_spans). */
   linked?: ((item: FeedItem) => LinkedText | undefined) | undefined;
   onOpenFileLink?: OpenFileLinkHandler | undefined;
+  renderSubprocessTerminal?: ((item: FeedItem) => JSX.Element | undefined) | undefined;
+  onInspectAntiHalting?: ((item: FeedItem) => void) | undefined;
 }
 
 // =============================================================================
@@ -139,6 +150,7 @@ const WORK_KINDS = new Set([
   'summary',
   'thought',
   'subagent',
+  'anti-halting',
   'technical',
 ]);
 
@@ -177,10 +189,24 @@ function gapBefore(item: FeedItem, previous: FeedItem | undefined): number {
 function formatDuration(ms: number): string {
   if (ms < 1000) return '';
   const s = ms / 1000;
-  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)} s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${Math.round(s - m * 60)}s`;
+  if (s < 60) {
+    const seconds = s < 10 ? s.toFixed(1) : String(Math.round(s));
+    return format(t({ comment: 'seconds: a duration in seconds' })`${seconds} s`);
+  }
+  const minutes = String(Math.floor(s / 60));
+  const seconds = String(Math.round(s - Math.floor(s / 60) * 60));
+  return format(
+    t({
+      comment: 'a duration: minutes and seconds (m and s are their unit symbols)',
+    })`${minutes}m ${seconds}s`,
+  );
 }
+
+/** "You": the signed-in person, as a bubble's or an answer's accessible name. */
+const youLabel = () => format(t({ ctx: 'the signed-in person' })`You`);
+
+/** "failed": a call's or command's state on its line. */
+const failedLabel = () => format(t({ ctx: 'command status' })`failed`);
 
 const join = (...parts: (string | false | undefined)[]) =>
   parts.filter((p): p is string => typeof p === 'string' && p.length > 0).join(' · ');
@@ -392,6 +418,20 @@ function Disclosure(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
+/** `… +N lines`: the lines a clamped text or output hides. */
+function moreLines(count: number): string {
+  return format(
+    tn(
+      '… +{$count} line',
+      '… +{$count} lines',
+      { count },
+      {
+        comment: 'count: the number of hidden lines; a click shows them',
+      },
+    ),
+  );
+}
+
 function MoreButton(props: { item: FeedItem; ctx: Ctx; more: number; label?: string }) {
   const full = () => props.ctx.expansion.isFull(props.item.id);
   return (
@@ -404,7 +444,9 @@ function MoreButton(props: { item: FeedItem; ctx: Ctx; more: number; label?: str
         props.ctx.expansion.toggleFull(props.item.id);
       }}
     >
-      {full() ? 'less' : (props.label ?? `… +${props.more} ${props.more === 1 ? 'line' : 'lines'}`)}
+      {full()
+        ? format(t({ ctx: 'collapse a clamped text' })`less`)
+        : (props.label ?? moreLines(props.more))}
     </button>
   );
 }
@@ -475,6 +517,8 @@ function Subject(props: {
       class="af-subject"
       classList={{ 'af-mono': props.mono === true }}
       title={props.title ?? props.text}
+      // Paths and commands read left to right; other subjects take their own direction.
+      dir={props.mono || props.middle ? 'ltr' : 'auto'}
     >
       {/* `white-space: pre` on both halves: a space at the cut is kept ("harbor-api -- -D"). */}
       <span class="min-w-0 overflow-hidden text-ellipsis whitespace-pre">
@@ -492,7 +536,7 @@ interface Part {
   sep?: string;
 }
 
-/** The right-side detail: parts in priority order; what does not fit drops whole (tooltip keeps all). */
+/** The right side detail: parts in priority order; what does not fit drops whole (tooltip keeps all). */
 function Detail(props: { parts: (Part | false | undefined)[]; title?: string }) {
   const parts = () => props.parts.filter((p): p is Part => !!p && p.text.length > 0);
   return (
@@ -672,6 +716,7 @@ function Prose(props: { source: string; variant?: 'sub' | 'thought' | 'exec' }) 
   return (
     <div
       class="af-prose"
+      dir="auto"
       classList={{
         'af-prose--exec': props.variant === 'exec',
         'af-prose--sub': props.variant === 'sub',
@@ -795,6 +840,9 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
       <Match when={props.item.kind === 'subagent'}>
         <SubagentRow item={props.item} ctx={props.ctx} />
       </Match>
+      <Match when={props.item.kind === 'anti-halting'}>
+        <AntiHaltingRow item={props.item} ctx={props.ctx} />
+      </Match>
       <Match when={props.item.kind === 'hidden'}>
         <HiddenDivider item={props.item} ctx={props.ctx} />
       </Match>
@@ -809,7 +857,7 @@ function RowBody(props: { item: FeedItem; ctx: Ctx }) {
 }
 
 /**
- * FST-B-1 / FST-B-40: bubbles, right-aligned, with no leading name (the
+ * FST-B-1 / FST-B-40: bubbles, right aligned, with no leading name (the
  * avatar names the author; its tooltip has the full name). The time sits
  * below the avatar, in the avatar column, so the bubble gets the width.
  */
@@ -826,7 +874,7 @@ function UserBubble(props: { item: FeedItem; ctx: Ctx }) {
       {/* First, so that as a float (FST-B-34) the bubble sits beside it. */}
       <Rail item={props.item} ctx={props.ctx} at="bubble" />
       <div class="af-bubble-row" data-self={self() ? '' : undefined}>
-        <div class="af-bubble" aria-label={self() ? 'You' : props.item.author.name}>
+        <div class="af-bubble" aria-label={self() ? youLabel() : props.item.author.name}>
           <Prose source={source()} />
           <Show when={props.item.moreLines > 0}>
             <div class="flex h-6 items-center">
@@ -857,6 +905,7 @@ function LinkedProse(props: { linked: LinkedText; ctx: Ctx; variant?: 'sub' | 't
   return (
     <div
       class="af-prose af-linked"
+      dir="auto"
       classList={{
         'af-prose--sub': props.variant === 'sub',
         'af-prose--thought': props.variant === 'thought',
@@ -907,7 +956,7 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
                 stroke-linejoin="round"
               />
             </svg>
-            Completed
+            {format(t({ ctx: 'the agent finished its task' })`Completed`)}
           </span>
         </Show>
         <Show
@@ -933,6 +982,20 @@ function MessageBlock(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
+/** `+N lines`: the lines of a thought after its first. */
+function moreThoughtLines(count: number): string {
+  return format(
+    tn(
+      '+{$count} line',
+      '+{$count} lines',
+      { count },
+      {
+        comment: "count: the number of further lines of the agent's thought",
+      },
+    ),
+  );
+}
+
 /** FEED-21: a one-line stub; open, the whole thought in muted italic prose. */
 function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
   const linked = () => props.ctx.linked?.(props.item);
@@ -954,14 +1017,14 @@ function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
           <Detail
             parts={[
               {
-                text: !full() && rest() > 0 ? `+${rest()} ${rest() === 1 ? 'line' : 'lines'}` : '',
+                text: !full() && rest() > 0 ? moreThoughtLines(rest()) : '',
               },
             ]}
           />
         }
       >
-        <span class="min-w-0 truncate italic" title={first()}>
-          <Show when={!full()} fallback="Thinking">
+        <span class="min-w-0 truncate italic" title={first()} dir="auto">
+          <Show when={!full()} fallback={format(t`Thinking`)}>
             <Show when={linked()} fallback={first()}>
               {l => (
                 <span data-testid="thought-content">
@@ -979,7 +1042,7 @@ function ThoughtRow(props: { item: FeedItem; ctx: Ctx }) {
         </span>
       </Line>
       <Show when={full() || multi()}>
-        <div class="pb-1 pl-5">
+        <div class="pb-1 ps-5">
           <Show
             when={full() && linked()}
             fallback={
@@ -1011,7 +1074,7 @@ function ToolRow(props: { item: FeedItem; ctx: Ctx }) {
         right={
           <Detail
             parts={[
-              item().state === 'failed' && { text: 'failed', cls: 'af-fail' },
+              item().state === 'failed' && { text: failedLabel(), cls: 'af-fail' },
               { text: said() },
               { text: size().lines },
               { text: formatDuration(item().durationMs) },
@@ -1058,15 +1121,31 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
   const status = (): Part[] => {
     if (bad()) {
       const stage = failedStage();
+      const exit = overall();
+      const stageNumber = failedIndex();
+      const code = stage?.exitCode ?? '?';
       const text =
-        overall() !== undefined
-          ? `exit ${overall()}`
+        exit !== undefined
+          ? exitLabel(exit)
           : stage
-            ? `stage ${failedIndex()}: exit ${stage.exitCode ?? '?'}`
-            : 'failed';
+            ? format(
+                t({
+                  comment: 'stageNumber: the failed stage (1, 2, …); code: its exit status',
+                })`stage ${stageNumber}: exit ${code}`,
+              )
+            : failedLabel();
       return [{ text, cls: 'af-fail' }];
     }
-    if (recovered()) return [{ text: `ok · stage ${failedIndex()} failed`, cls: 'af-warn' }];
+    if (recovered()) {
+      const stageNumber = failedIndex();
+      const text = format(
+        t({
+          comment:
+            'the command succeeded although a stage failed; stageNumber: that stage (1, 2, …)',
+        })`ok · stage ${stageNumber} failed`,
+      );
+      return [{ text, cls: 'af-warn' }];
+    }
     return [];
   };
   /** The size, minus the `Exit code N` lines the output no longer shows. */
@@ -1074,7 +1153,23 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
     const removed = item().allLines.filter(line => EXIT_LINE.test(line)).length;
     if (!removed) return sizeParts(item());
     const n = item().allLines.length - removed;
-    return { lines: n > 0 ? `${n} line${n === 1 ? '' : 's'}` : '', bytes: '' };
+    const count = n;
+    return {
+      lines:
+        count > 0
+          ? format(
+              tn(
+                '{$count} line',
+                '{$count} lines',
+                { count },
+                {
+                  comment: 'count: the number of lines of output',
+                },
+              ),
+            )
+          : '',
+      bytes: '',
+    };
   };
   /** The output without the `Exit code N` status line (it is on the header). */
   const output = () => {
@@ -1098,9 +1193,9 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
     item().state === 'running' || pipeStages().some(stage => stage.status === 'running');
   /** FEED-1's one cue after the line: nothing on success, `exit N` on failure, `running`. */
   const pipeCue = (): { text: string; tone: 'fail' | 'running' } | null => {
-    if (pipeRunning()) return { text: 'running', tone: 'running' };
+    if (pipeRunning()) return { text: runningLabel(), tone: 'running' };
     const exit = item().exitCode;
-    return exit !== undefined && exit !== 0 ? { text: `exit ${exit}`, tone: 'fail' } : null;
+    return exit !== undefined && exit !== 0 ? { text: exitLabel(exit), tone: 'fail' } : null;
   };
   return (
     <div class="af-card">
@@ -1140,7 +1235,7 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
           fallback={
             // A plain command in the pipeline line's grammar (highlighted, its
             // name in the status colour), cut with an ellipsis at the end.
-            <span class="af-subject af-shell" title={command()}>
+            <span class="af-subject af-shell" title={command()} dir="ltr">
               <CommandLine
                 command={multiline() && !open() ? `${firstLine()} …` : firstLine()}
                 status={item().state === 'running' ? 'running' : bad() ? 'failure' : 'success'}
@@ -1151,7 +1246,7 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
             </span>
           }
         >
-          <div class="af-pipe" ref={reserveHeaderSpace} data-pipeline-line="">
+          <div class="af-pipe" ref={reserveHeaderSpace} data-pipeline-line="" dir="ltr">
             <CommandLine
               command={
                 item().command ??
@@ -1185,7 +1280,8 @@ function CommandRow(props: { item: FeedItem; ctx: Ctx }) {
       </Show>
       <Show when={multiline() && open() && !pipeLine()}>
         <pre
-          class="af-mono pl-5 whitespace-pre-wrap text-primary"
+          class="af-mono ps-5 whitespace-pre-wrap text-primary"
+          dir="ltr"
           style={{ 'line-height': '18px', 'overflow-wrap': 'anywhere' }}
         >
           {command().split('\n').slice(1).join('\n')}
@@ -1245,7 +1341,9 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
             parts={
               diff()
                 ? [
-                    createdFile(item()) && { text: 'new' },
+                    createdFile(item()) && {
+                      text: format(t({ ctx: 'a file the session created' })`new`),
+                    },
                     { text: `+${diff()!.added}`, cls: 'af-add' },
                     diff()!.change !== 'added' && {
                       text: `−${diff()!.removed}`,
@@ -1258,7 +1356,7 @@ function EditRow(props: { item: FeedItem; ctx: Ctx }) {
           />
         }
       >
-        <span class="af-verb">{item().verb || 'Edit'}</span>
+        <span class="af-verb">{item().verb || format(t({ ctx: 'verb: a file edit' })`Edit`)}</span>
         <Subject
           text={diff()?.path ?? item().subject}
           title={item().fullPath ?? item().subject}
@@ -1437,6 +1535,20 @@ function FitTitle(props: { candidates: TitleCandidate[] }) {
   );
 }
 
+/** `N failed`: the calls of a group that failed. */
+function failedCount(count: number): string {
+  return format(
+    tn(
+      '{$count} failed',
+      '{$count} failed',
+      { count },
+      {
+        comment: 'count: the number of calls in the group that failed',
+      },
+    ),
+  );
+}
+
 /**
  * FEED-28 / AFP-AREQ3-4: one line; open, its members behind a hairline
  * guide — or, for a group of one call (FST-B-39a), that call's own content.
@@ -1459,7 +1571,7 @@ function GroupRow(props: { item: FeedItem; ctx: Ctx }) {
         right={
           <Detail
             parts={[
-              item().failed > 0 && { text: `${item().failed} failed`, cls: 'af-fail' },
+              item().failed > 0 && { text: failedCount(item().failed), cls: 'af-fail' },
               { text: formatDuration(item().durationMs) },
             ]}
           />
@@ -1517,6 +1629,20 @@ function subagentParts(detail: string, cls: string | undefined): Part[] {
   return [{ text: m[1]!, cls }, ...order.map(text => ({ text }))];
 }
 
+/** `Show N steps`: opens a sub-agent's steps. */
+function showSteps(count: number): string {
+  return format(
+    tn(
+      'Show {$count} step',
+      'Show {$count} steps',
+      { count },
+      {
+        comment: 'count: the number of steps the sub-agent took',
+      },
+    ),
+  );
+}
+
 /**
  * FEED-31: the sub-agent's call, its state and its report, in its own violet
  * strip; open (FST-B-44), its prompt and its whole response, then its steps.
@@ -1552,18 +1678,20 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
         whole response, as markdown, each under its label (then its steps).
       */}
       <Show when={open() && item().subagentPrompt}>
-        <div class="af-sub-io pl-5" data-subagent-io>
-          <div class="af-sub-label">Prompt</div>
+        <div class="af-sub-io ps-5" data-subagent-io>
+          <div class="af-sub-label">{format(t({ ctx: 'what a sub-agent was asked' })`Prompt`)}</div>
           <div data-subagent-prompt>
             <Prose source={item().subagentPrompt!} variant="sub" />
           </div>
-          <div class="af-sub-label">Response</div>
+          <div class="af-sub-label">
+            {format(t({ ctx: 'what a sub-agent answered' })`Response`)}
+          </div>
           <div data-subagent-response>
             <Show
               when={item().text.trim()}
               fallback={
                 <span class="text-[13px] text-secondary italic">
-                  {item().state === 'running' ? 'Still working…' : 'No response'}
+                  {item().state === 'running' ? format(t`Still working…`) : format(t`No response`)}
                 </span>
               }
             >
@@ -1573,7 +1701,7 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
         </div>
       </Show>
       <Show when={item().outputLines.length > 0 && !(open() && item().subagentPrompt)}>
-        <div class="pl-5">
+        <div class="ps-5">
           <Prose source={shownLines(item(), props.ctx.expansion).lines.join('\n')} variant="sub" />
           <Show when={item().moreLines > 0 && !open()}>
             <div class="flex h-6 items-center">
@@ -1587,17 +1715,17 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
         </div>
       </Show>
       <Show when={item().children.length > 0}>
-        <div class="pl-5">
+        <div class="ps-5">
           <Show
             when={open()}
             fallback={
               <button
                 type="button"
-                class="af-more ml-0"
+                class="af-more ms-0"
                 aria-expanded="false"
                 onClick={() => props.ctx.expansion.toggle(item().id)}
               >
-                Show {item().children.length} steps
+                {showSteps(item().children.length)}
               </button>
             }
           >
@@ -1609,6 +1737,413 @@ function SubagentRow(props: { item: FeedItem; ctx: Ctx }) {
       </Show>
     </div>
   );
+}
+
+function antiHaltingBadgeLabel(
+  kind: string,
+  classification: string,
+  ptyAttachable: boolean,
+): string {
+  if (ptyAttachable || kind === 'interactive_backgrounded' || kind === 'command_handed_to_person') {
+    return format(t({ ctx: 'anti-halting event badge' })`Interactive PTY`);
+  }
+  if (kind === 'command_returned')
+    return format(t({ ctx: 'anti-halting event badge' })`PTY returned`);
+  if (kind === 'timeout_extended' || classification === 'legitimate_progress') {
+    return format(t({ ctx: 'anti-halting event badge' })`Timeout extended`);
+  }
+  if (kind === 'resume_confirmed') return format(t({ ctx: 'anti-halting event badge' })`Resumed`);
+  if (kind === 'process_terminated')
+    return format(t({ ctx: 'anti-halting event badge' })`Terminated`);
+  if (kind === 'loop_detected')
+    return format(t({ ctx: 'anti-halting event badge' })`Loop detected`);
+  if (kind === 'loop_cleared' || kind === 'stall_cleared') {
+    return format(t({ ctx: 'anti-halting event badge' })`Cleared`);
+  }
+  if (kind === 'stall_detected')
+    return format(t({ ctx: 'anti-halting event badge' })`Thinking stall`);
+  if (kind === 'output_truncated')
+    return format(t({ ctx: 'anti-halting event badge' })`Output capped`);
+  if (kind === 'feedback_generated')
+    return format(t({ ctx: 'anti-halting event badge' })`Feedback`);
+  if (kind === 'diagnostic_started')
+    return format(t({ ctx: 'anti-halting event badge' })`Diagnosing`);
+  if (classification === 'deadlock')
+    return format(t({ ctx: 'anti-halting event badge' })`Deadlock`);
+  if (classification === 'busy_loop')
+    return format(t({ ctx: 'anti-halting event badge' })`Busy loop`);
+  if (classification === 'network')
+    return format(t({ ctx: 'anti-halting event badge' })`Network wait`);
+  if (classification === 'waiting_for_event') {
+    return format(t({ ctx: 'anti-halting event badge' })`Waiting`);
+  }
+  if (classification === 'interactive') {
+    return format(t({ ctx: 'anti-halting event badge' })`Interactive`);
+  }
+  return format(t({ ctx: 'anti-halting event badge' })`Anti-Halt`);
+}
+
+function antiHaltingClassificationLabel(classification: string): string {
+  switch (classification) {
+    case 'interactive':
+      return format(t({ ctx: 'anti-halting classification' })`Interactive prompt`);
+    case 'deadlock':
+      return format(t({ ctx: 'anti-halting classification' })`Deadlock / contention`);
+    case 'waiting_for_event':
+      return format(t({ ctx: 'anti-halting classification' })`Waiting for event`);
+    case 'busy_loop':
+      return format(t({ ctx: 'anti-halting classification' })`Busy loop`);
+    case 'network':
+      return format(t({ ctx: 'anti-halting classification' })`Network wait`);
+    case 'file_io':
+      return format(t({ ctx: 'anti-halting classification' })`File I/O wait`);
+    case 'resource_wait':
+      return format(t({ ctx: 'anti-halting classification' })`Resource wait`);
+    case 'legitimate_progress':
+      return format(t({ ctx: 'anti-halting classification' })`Legitimate progress`);
+    case 'command_loop':
+      return format(t({ ctx: 'anti-halting classification' })`Command loop`);
+    case 'analysis_paralysis':
+      return format(t({ ctx: 'anti-halting classification' })`Analysis paralysis`);
+    default:
+      return classification || format(t({ ctx: 'anti-halting classification' })`Unknown`);
+  }
+}
+
+function antiHaltingActionLabel(action: string): string {
+  switch (action) {
+    case 'backgrounded_interactive_pty':
+    case 'interactive_backgrounded':
+      return format(t({ ctx: 'anti-halting recovery action' })`Backgrounded to interactive PTY`);
+    case 'timeout_extended':
+      return format(t({ ctx: 'anti-halting recovery action' })`Extended timeout`);
+    case 'process_terminated':
+      return format(t({ ctx: 'anti-halting recovery action' })`Terminated process`);
+    case 'feedback_injected':
+      return format(t({ ctx: 'anti-halting recovery action' })`Injected agent feedback`);
+    case 'notified_monitor':
+      return format(t({ ctx: 'anti-halting recovery action' })`Notified agent monitor`);
+    case 'output_truncated':
+      return format(t({ ctx: 'anti-halting recovery action' })`Truncated output`);
+    case 'resumed':
+    case 'resume_confirmed':
+      return format(t({ ctx: 'anti-halting recovery action' })`Forward progress resumed`);
+    case 'handed_back':
+      return format(t({ ctx: 'anti-halting recovery action' })`Handed back to agent`);
+    case 'exited':
+      return format(t({ ctx: 'anti-halting recovery action' })`Subprocess exited`);
+    case 'killed':
+      return format(t({ ctx: 'anti-halting recovery action' })`Terminated by operator`);
+    case 'cleared':
+      return format(t({ ctx: 'anti-halting recovery action' })`Condition cleared`);
+    default:
+      return action;
+  }
+}
+
+function renderInlineCode(text: string): JSX.Element {
+  const parts = text.split(/(`[^`]+`)/g);
+  return (
+    <>
+      {parts.map(segment =>
+        segment.startsWith('`') && segment.endsWith('`') && segment.length > 2 ? (
+          <code class="af-ah-inline-code">{segment.slice(1, -1)}</code>
+        ) : (
+          segment
+        ),
+      )}
+    </>
+  );
+}
+
+function returnedBannerText(
+  outcome: 'handed_back' | 'exited' | 'killed',
+  exitStatus?: number,
+): string {
+  if (outcome === 'exited' && exitStatus !== undefined) {
+    const status = exitLabel(exitStatus);
+    return format(
+      t({
+        comment: 'status: formatted exit label such as exit 0',
+      })`Subprocess completed (${status}) — agent resumed`,
+    );
+  }
+  if (outcome === 'killed') {
+    return format(t`Subprocess terminated by operator`);
+  }
+  return format(t`Subprocess handed back to agent`);
+}
+
+/**
+ * Native expandable Anti-Halting work row in the session feed: matches the
+ * exact 24 px work-line grammar of tool/command rows at rest, and expands
+ * in-place to show classification, diagnostic evidence, agent feedback, and
+ * (when live) an interactive subprocess `<TerminalPanel>`.
+ */
+function AntiHaltingRow(props: { item: FeedItem; ctx: Ctx }) {
+  const item = () => props.item;
+  const ah = () => item().antiHalting;
+  const open = () => props.ctx.expansion.isExpanded(item().id);
+  const tone = () => ah()?.severity ?? 'info';
+  const badge = () => {
+    const info = ah();
+    if (!info) return format(t({ ctx: 'anti-halting event badge' })`Anti-Halt`);
+    if (info.returnedOutcome && info.eventKind === 'interactive_backgrounded') {
+      return info.returnedOutcome === 'killed'
+        ? format(t({ ctx: 'anti-halting event badge' })`PTY killed`)
+        : format(t({ ctx: 'anti-halting event badge' })`PTY done`);
+    }
+    return antiHaltingBadgeLabel(info.eventKind, info.classification, info.ptyAttachable);
+  };
+  const primaryText = () => {
+    const info = ah();
+    if (!info) return item().subject || item().title;
+    return info.command || info.summary || item().title;
+  };
+  const rightParts = (): Part[] => {
+    const info = ah();
+    if (!info) return [];
+    const parts: Part[] = [];
+    if (info.ptyAttachable) {
+      parts.push({
+        text: format(t({ ctx: 'live subprocess terminal status' })`PTY live`),
+        cls: 'af-warn',
+      });
+    } else if (info.returnedOutcome) {
+      parts.push({
+        text:
+          info.returnedOutcome === 'exited' && info.returnedExitStatus !== undefined
+            ? exitLabel(info.returnedExitStatus)
+            : antiHaltingActionLabel(info.returnedOutcome),
+        cls: info.returnedOutcome === 'killed' ? 'af-fail' : undefined,
+      });
+    } else if (info.eventKind === 'resume_confirmed') {
+      parts.push({ text: format(t({ ctx: 'anti-halting short status' })`Recovered`) });
+    } else if (info.recoveryAction && info.recoveryAction !== 'timeout_extended') {
+      const compactAction =
+        info.recoveryAction === 'process_terminated'
+          ? format(t({ ctx: 'anti-halting short status' })`Terminated`)
+          : antiHaltingActionLabel(info.recoveryAction);
+      parts.push({
+        text: compactAction,
+        cls: info.severity === 'danger' ? 'af-fail' : undefined,
+      });
+    }
+    if (info.confidencePct !== undefined && info.confidencePct > 0) {
+      parts.push({ text: `${info.confidencePct}%` });
+    }
+    if (info.diagnosticLevel) {
+      parts.push({ text: info.diagnosticLevel });
+    }
+    return parts;
+  };
+  const hasSubstantialEvidence = () => {
+    const info = ah();
+    if (!info) return false;
+    return Boolean(
+      info.ptyAttachable ||
+        (info.evidence?.processTree && info.evidence.processTree.length > 0) ||
+        info.evidence?.bundlePath ||
+        (info.evidence?.stdoutTail && info.evidence.stdoutTail.length > 4),
+    );
+  };
+  const wasInteractive = () => {
+    const info = ah();
+    return Boolean(
+      info &&
+        (info.ptyAttachable ||
+          info.eventKind === 'interactive_backgrounded' ||
+          info.eventKind === 'command_handed_to_person'),
+    );
+  };
+  return (
+    <div
+      class="af-card"
+      data-anti-halting-row
+      data-anti-halting-kind={ah()?.eventKind}
+      data-anti-halting-pty={
+        ah()?.ptyAttachable ? 'live' : ah()?.returnedOutcome ? 'done' : undefined
+      }
+    >
+      <Line
+        item={item()}
+        ctx={props.ctx}
+        lead={
+          <span class="af-ah-shield" data-tone={tone()} aria-hidden="true">
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            </svg>
+          </span>
+        }
+        right={<Detail parts={rightParts()} />}
+      >
+        <span class="af-ah-badge" data-tone={tone()}>
+          {badge()}
+        </span>
+        <Subject
+          text={primaryText()}
+          title={ah()?.command ? `${ah()!.command}\n${ah()!.summary}` : primaryText()}
+          mono={Boolean(ah()?.command)}
+        />
+      </Line>
+      <Show when={open() && ah()}>
+        {info => (
+          <div class="af-ah-body" data-testid="anti-halting-expanded">
+            <Show when={info().summary && info().summary !== primaryText()}>
+              <p class="af-ah-summary">{info().summary}</p>
+            </Show>
+            <div class="af-ah-grid">
+              <Show when={info().classification}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Classification`)}</span>
+                  <span class="af-ah-v">
+                    {antiHaltingClassificationLabel(info().classification)}
+                    {info().confidencePct !== undefined && info().confidencePct! > 0
+                      ? ` (${info().confidencePct}%)`
+                      : ''}
+                  </span>
+                </div>
+              </Show>
+              <Show when={info().diagnosticLevel}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Diagnostic level`)}</span>
+                  <span class="af-ah-v" data-mono>
+                    {info().diagnosticLevel}
+                  </span>
+                </div>
+              </Show>
+              <Show when={info().recoveryAction}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Recovery action`)}</span>
+                  <span class="af-ah-v">{antiHaltingActionLabel(info().recoveryAction!)}</span>
+                </div>
+              </Show>
+              <Show when={info().pid !== undefined || info().commandId}>
+                <div class="af-ah-kv">
+                  <span class="af-ah-k">{format(t`Process`)}</span>
+                  <span class="af-ah-v" data-mono>
+                    {[info().pid !== undefined ? `PID ${info().pid}` : '', info().commandId ?? '']
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+              </Show>
+            </div>
+            <Show when={info().evidence?.blockedState}>
+              <div class="af-ah-note">
+                <span class="af-ah-section-title">{format(t`Diagnostic evidence`)}</span>
+                <span class="af-ah-note-text">{info().evidence!.blockedState}</span>
+              </div>
+            </Show>
+            <Show when={info().evidence?.levels && info().evidence!.levels!.length > 0}>
+              <div class="af-ah-section">
+                <span class="af-ah-section-title">{format(t`Escalation ladder`)}</span>
+                <pre class="af-ah-pre">{info().evidence!.levels!.join('\n')}</pre>
+              </div>
+            </Show>
+            <Show
+              when={
+                info().evidence?.stdoutTail &&
+                info().evidence!.stdoutTail!.length > 0 &&
+                !wasInteractive()
+              }
+            >
+              <div class="af-ah-section">
+                <span class="af-ah-section-title">{format(t`Recent output`)}</span>
+                <pre class="af-ah-pre">{info().evidence!.stdoutTail!.join('\n')}</pre>
+              </div>
+            </Show>
+            <Show when={info().evidence?.processTree && info().evidence!.processTree!.length > 0}>
+              <div class="af-ah-section">
+                <div class="af-ah-section-head">
+                  <span class="af-ah-section-title">{format(t`Process tree`)}</span>
+                  <Show when={props.ctx.onInspectAntiHalting && hasSubstantialEvidence()}>
+                    <button
+                      type="button"
+                      class="af-ah-inspect-btn"
+                      data-testid="anti-halting-inspect-sidebar"
+                      onClick={e => {
+                        e.stopPropagation();
+                        props.ctx.onInspectAntiHalting?.(item());
+                      }}
+                    >
+                      {format(t`Inspect in sidebar`)}
+                    </button>
+                  </Show>
+                </div>
+                <pre class="af-ah-pre">{info().evidence!.processTree!.slice(0, 6).join('\n')}</pre>
+              </div>
+            </Show>
+            <Show when={info().feedback}>
+              <div class="af-ah-section">
+                <span class="af-ah-section-title">{format(t`Feedback delivered to agent`)}</span>
+                <p class="af-ah-feedback">{renderInlineCode(info().feedback!)}</p>
+              </div>
+            </Show>
+            <Show when={info().returnedOutcome && wasInteractive()}>
+              <div
+                class="af-ah-returned-banner"
+                data-tone={info().returnedOutcome === 'killed' ? 'danger' : 'success'}
+                data-testid="anti-halting-returned-banner"
+              >
+                {returnedBannerText(info().returnedOutcome!, info().returnedExitStatus)}
+              </div>
+            </Show>
+            <Show
+              when={
+                (info().ptyAttachable || (wasInteractive() && info().returnedOutcome)) &&
+                props.ctx.renderSubprocessTerminal
+              }
+            >
+              {render => (
+                <div class="af-ah-terminal-slot" data-testid="anti-halting-subprocess-terminal">
+                  <div class="af-ah-section-head">
+                    <span class="af-ah-section-title">
+                      {info().ptyAttachable
+                        ? format(t`Live interactive subprocess terminal`)
+                        : format(t`Interactive subprocess terminal`)}
+                    </span>
+                    <Show when={props.ctx.onInspectAntiHalting}>
+                      <button
+                        type="button"
+                        class="af-ah-inspect-btn"
+                        data-testid="anti-halting-open-terminal-sidebar"
+                        onClick={e => {
+                          e.stopPropagation();
+                          props.ctx.onInspectAntiHalting?.(item());
+                        }}
+                      >
+                        {format(t`Open in sidebar`)}
+                      </button>
+                    </Show>
+                  </div>
+                  {render()(item())}
+                </div>
+              )}
+            </Show>
+          </div>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+/** An answer's accessible name: who answered, then the answer. */
+function answerLabel(author: FeedItem['author'], answer: string): string {
+  if (author.role === 'self') {
+    return format(t({ comment: 'answer: the answer the signed-in person gave' })`You: ${answer}`);
+  }
+  const name = author.name;
+  return format(t({ comment: 'name: who answered; answer: their answer' })`${name}: ${answer}`);
 }
 
 /**
@@ -1632,11 +2167,10 @@ function AnswerReply(props: { question: FeedItem; ctx: Ctx }) {
           {/* FST-B-40: no leading name; the avatar beside the reply names the answerer. */}
           <span
             class="af-reply-text"
-            aria-label={
-              who() ? `${who()!.role === 'self' ? 'You' : who()!.name}: ${text()}` : undefined
-            }
+            aria-label={who() ? answerLabel(who()!, text()) : undefined}
+            dir="auto"
           >
-            {text() || 'Answered'}
+            {text() || format(t({ ctx: 'question state' })`Answered`)}
           </span>
         </div>
         <span class="af-fill" />
@@ -1686,8 +2220,10 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
               ctx={props.ctx}
               lead={<span class="af-lead af-qmark" aria-hidden="true" />}
             >
-              <span class="af-verb">Asked</span>
-              <span class="min-w-0 truncate" title={prompt()}>
+              <span class="af-verb">
+                {format(t({ ctx: 'verb: the agent asked a question' })`Asked`)}
+              </span>
+              <span class="min-w-0 truncate" title={prompt()} dir="auto">
                 {prompt()}
               </span>
             </Line>
@@ -1700,7 +2236,9 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
             <Rail item={props.item} ctx={props.ctx} at="bubble" />
             <div class="af-bubble-row af-bubble-row--question">
               <div class="af-bubble af-question" data-answered={answered() ? '' : undefined}>
-                <span class="af-question-label">Question</span>
+                <span class="af-question-label">
+                  {format(t({ ctx: 'label of a question the agent asked' })`Question`)}
+                </span>
                 <Show when={answered()}>
                   <span class="af-question-close">
                     <Disclosure item={props.item} ctx={props.ctx} />
@@ -1721,10 +2259,14 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
                         >
                           {choice.label}
                           <Show when={choice.recommended}>
-                            <span class="ml-1 text-[12px] text-secondary">(recommended)</span>
+                            <span class="ms-1 text-[12px] text-secondary">
+                              {format(t`(recommended)`)}
+                            </span>
                           </Show>
                           <Show when={q()?.answerChoice === i()}>
-                            <span class="ml-1 text-[12px] font-semibold">· chosen</span>
+                            <span class="ms-1 text-[12px] font-semibold">
+                              {format(t({ ctx: 'the answer that was picked' })`· chosen`)}
+                            </span>
                           </Show>
                         </button>
                       )}
@@ -1734,8 +2276,9 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
                 <Show when={(q()?.choices.length ?? 0) === 0 && !answered()}>
                   <input
                     type="text"
-                    aria-label="Your answer"
-                    placeholder="Type an answer…"
+                    aria-label={format(t`Your answer`)}
+                    placeholder={format(t`Type an answer…`)}
+                    dir="auto"
                     class="mt-2 mb-1 h-8 w-full rounded-md px-2 text-[13px] text-primary"
                     style={{
                       border: '1px solid var(--border-interactive)',
@@ -1753,6 +2296,34 @@ function QuestionBubble(props: { item: FeedItem; ctx: Ctx }) {
   );
 }
 
+/** `N hidden events`: the divider's label. */
+function hiddenEvents(count: number): string {
+  return format(
+    tn(
+      '{$count} hidden event',
+      '{$count} hidden events',
+      { count },
+      {
+        comment: 'count: the number of events the current detail level hides',
+      },
+    ),
+  );
+}
+
+/** `Show N hidden events`: the divider's tooltip. */
+function showHidden(count: number): string {
+  return format(
+    tn(
+      'Show {$count} hidden event',
+      'Show {$count} hidden events',
+      { count },
+      {
+        comment: 'count: the number of events the current detail level hides',
+      },
+    ),
+  );
+}
+
 /** FST-B-5 / FEED-29: `N hidden events`, centred on a rule across the whole column (FST-B-50); open, its technical rows. */
 function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
@@ -1765,10 +2336,10 @@ function HiddenDivider(props: { item: FeedItem; ctx: Ctx }) {
             type="button"
             class="af-divider-label"
             aria-expanded={open()}
-            title={open() ? 'Hide these events' : `Show ${count()} hidden events`}
+            title={open() ? format(t`Hide these events`) : showHidden(count())}
             onClick={() => props.ctx.expansion.toggle(props.item.id)}
           >
-            {count()} hidden {count() === 1 ? 'event' : 'events'}
+            {hiddenEvents(count())}
           </button>
         </div>
         <Rail item={props.item} ctx={props.ctx} noMark />
@@ -1794,7 +2365,11 @@ function TechnicalLine(props: { item: FeedItem; ctx: Ctx }) {
         </span>
       </Line>
       <Show when={full() && props.item.text}>
-        <pre class="af-out pl-5 whitespace-pre-wrap" style={{ 'overflow-wrap': 'anywhere' }}>
+        <pre
+          class="af-out ps-5 whitespace-pre-wrap"
+          dir="ltr"
+          style={{ 'overflow-wrap': 'anywhere' }}
+        >
           {props.item.text}
         </pre>
       </Show>
@@ -1867,6 +2442,46 @@ function RowList(props: {
   );
 }
 
+/** `This turn's N events`: the unfolded entries' accessible name. */
+function turnEvents(count: number): string {
+  return format(
+    tn(
+      "This turn's {$count} event",
+      "This turn's {$count} events",
+      { count },
+      {
+        comment: 'count: the number of events in the agent turn',
+      },
+    ),
+  );
+}
+
+/** `Hide the turn's N events`: folds an executive summary's entries. */
+function hideTurnEvents(count: number): string {
+  return format(
+    tn(
+      "Hide the turn's {$count} event",
+      "Hide the turn's {$count} events",
+      { count },
+      {
+        comment: 'count: the number of events in the agent turn',
+      },
+    ),
+  );
+}
+
+/** `Show everything in this turn (N events)`: unfolds an executive summary's entries. */
+function showTurnEvents(count: number): string {
+  return format(
+    tn(
+      'Show everything in this turn ({$count} event)',
+      'Show everything in this turn ({$count} events)',
+      { count },
+      { comment: 'count: the number of events in the agent turn' },
+    ),
+  );
+}
+
 /**
  * FST-B-19: the Executive placeholder that ends a finished agent turn — the
  * turn summary in the agent's prose styles with its model mark, then one
@@ -1879,11 +2494,10 @@ function ExecutiveSummary(props: {
   turn: { entries: FeedItem[]; count: number; markdown: string };
 }) {
   const open = () => props.ctx.expansion.isExpanded(props.item.id);
-  const n = () => props.turn.count;
-  const events = () => `${n()} ${n() === 1 ? 'event' : 'events'}`;
+  const count = () => props.turn.count;
   /** The turn's events unfold BELOW the expand row (the summary is read first and never moves). */
   const entries = (
-    <div class="af-exec-entries" aria-label={`This turn's ${events()}`}>
+    <div class="af-exec-entries" aria-label={turnEvents(count())}>
       {/* The summary carries the turn's mark; its entries do not repeat it.
           The entries are inside one conversation event (the turn), so no fork
           point stands between them (TDP-AREQ7): fork points are only between
@@ -1914,17 +2528,26 @@ function ExecutiveSummary(props: {
         aria-expanded={open()}
         onClick={() => props.ctx.expansion.toggle(props.item.id)}
       >
-        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" class="af-exec-chevron">
-          <path
-            d="M4.5 2.5 8 6l-3.5 3.5"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        {open() ? `Hide the turn's ${events()}` : `Show everything in this turn (${events()})`}
+        {/* Mirrored in right to left layouts on a wrapper, so it composes after the open rotation. */}
+        <span class="inline-flex rtl:-scale-x-100">
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 12 12"
+            aria-hidden="true"
+            class="af-exec-chevron"
+          >
+            <path
+              d="M4.5 2.5 8 6l-3.5 3.5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </span>
+        {open() ? hideTurnEvents(count()) : showTurnEvents(count())}
       </button>
       <Show when={open()}>{entries}</Show>
     </div>
@@ -1954,6 +2577,9 @@ function rowSignature(item: FeedItem): string {
     item.showMark,
     item.model?.id ?? '',
     item.question ? `${item.question.answered}|${item.question.answerItemId ?? ''}` : '',
+    item.antiHalting
+      ? `${item.antiHalting.ptyAttachable}|${item.antiHalting.returnedOutcome ?? ''}|${item.antiHalting.returnedExitStatus ?? ''}|${item.antiHalting.severity}`
+      : '',
     item.pipeline?.stages.map(stage => `${stage.status}:${stage.outputBytes}`).join(',') ?? '',
     groupKindsOf(item)?.join(',') ?? '',
     executiveOf(item)?.markdown ?? '',
@@ -2001,22 +2627,29 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
         returnTo: returnTo ?? (document.activeElement as HTMLElement | null),
         items: [
           ...(props.onOpenExchange
-            ? [{ label: 'Open in LLM', hint: id, rawLlm: true, run: () => openExchange(id) }]
+            ? [
+                {
+                  label: format(t`Open in LLM`),
+                  hint: id,
+                  rawLlm: true,
+                  run: () => openExchange(id),
+                },
+              ]
             : []),
           ...(openable(item)
             ? [
                 {
-                  label: level > 0 ? 'Collapse' : 'Expand',
+                  label: level > 0 ? collapseLabel() : expandLabel(),
                   run: () => props.expansion.setLevel(item.id, level > 0 ? 0 : 1),
                 },
               ]
             : []),
           {
-            label: 'Copy text',
+            label: format(t`Copy text`),
             run: () => {
               const text = item.command ?? (item.text || item.title);
               void navigator.clipboard?.writeText(text).catch(() => undefined);
-              toast.show('Copied');
+              toast.show(format(t`Copied`));
             },
           },
         ],
@@ -2117,6 +2750,12 @@ export function ActivityFeedView(props: ActivityFeedViewProps) {
     },
     get onOpenFileLink() {
       return props.onOpenFileLink;
+    },
+    get renderSubprocessTerminal() {
+      return props.renderSubprocessTerminal;
+    },
+    get onInspectAntiHalting() {
+      return props.onInspectAntiHalting;
     },
     actions,
   };

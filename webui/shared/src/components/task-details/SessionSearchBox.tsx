@@ -42,6 +42,7 @@ import {
   type JSX,
 } from 'solid-js';
 
+import { format, t } from '../../l10n';
 import {
   SEARCH_BOX_SHORTCUTS,
   matchSearchShortcut,
@@ -65,6 +66,7 @@ import {
 } from '../../lib/session-search-results.js';
 import { emptyHistoryFacets } from '../../lib/history-completion.js';
 import { HistorySearch } from './HistorySearch.js';
+import { noMatchesLabel, searchLabel, searchResultsLabel, searchingLabel } from './PageTopBar.js';
 
 export interface SessionSearchBoxProps {
   /** The kinds of item the box searches, in the order their hits are listed. */
@@ -90,6 +92,46 @@ type ResultsState =
   | { kind: 'done'; groups: SearchGroup[] };
 
 const DEFAULT_DEBOUNCE_MS = 200;
+
+/**
+ * A hit's kind as its tag shows it. The kind is a machine value (`session`); a
+ * kind this list does not know (a page's own) is shown as given.
+ */
+function hitKindLabel(kind: string): string {
+  switch (kind) {
+    case 'session':
+      return format(t({ ctx: 'search result kind' })`session`);
+    case 'recording':
+      return format(t({ ctx: 'search result kind' })`recording`);
+    case 'conversation':
+      return format(t({ ctx: 'search result kind' })`conversation`);
+    default:
+      return kind;
+  }
+}
+
+/** What a hit's badge says, as its tooltip names it; an unknown one is shown as given. */
+function badgeKindLabel(kind: string): string {
+  switch (kind) {
+    case 'source':
+      return format(t({ ctx: 'search result badge' })`source`);
+    case 'host':
+      return format(t({ ctx: 'search result badge' })`host`);
+    case 'agent':
+      return format(t({ ctx: 'search result badge' })`agent`);
+    default:
+      return kind;
+  }
+}
+
+/** One shortcut in the box's tooltip: what it does and its keys (`Search (Ctrl+K)`). */
+function shortcutTitle(action: string, keys: string): string {
+  return format(
+    t({
+      comment: 'action: what the shortcut does; keys: its key combination, such as Ctrl+K',
+    })`${action} (${keys})`,
+  );
+}
 
 export function SessionSearchBox(props: SessionSearchBoxProps): JSX.Element {
   let root: HTMLDivElement | undefined;
@@ -233,7 +275,7 @@ export function SessionSearchBox(props: SessionSearchBoxProps): JSX.Element {
   });
 
   const keysTitle = () =>
-    SEARCH_BOX_SHORTCUTS.map(s => `${s.label} (${searchShortcutKeys(s, mac)})`).join(' · ');
+    SEARCH_BOX_SHORTCUTS.map(s => shortcutTitle(s.label, searchShortcutKeys(s, mac))).join(' · ');
 
   return (
     <div
@@ -261,7 +303,7 @@ export function SessionSearchBox(props: SessionSearchBoxProps): JSX.Element {
           density="bar"
           noAdvanced
           placeholder={placeholder()}
-          inputLabel="Search"
+          inputLabel={searchLabel()}
           ariaKeyShortcuts={SEARCH_BOX_SHORTCUTS.map(s => searchShortcutAria(s, mac)).join(' ')}
           testId={`${testId()}-box`}
           inputTestId={`${testId()}-input`}
@@ -288,9 +330,9 @@ export function SessionSearchBox(props: SessionSearchBoxProps): JSX.Element {
       <Show when={resultsShown()}>
         <div
           id={resultsId}
-          class="popup-surface popup-list absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-[32rem] max-w-[calc(100vw-1rem)] overflow-y-auto"
+          class="popup-surface popup-list absolute end-0 top-full z-50 mt-1 max-h-[60vh] w-[32rem] max-w-[calc(100vw-1rem)] overflow-y-auto"
           role="region"
-          aria-label="Search results"
+          aria-label={searchResultsLabel()}
           aria-live="polite"
           data-testid={`${testId()}-results`}
           data-state={state().kind}
@@ -299,7 +341,7 @@ export function SessionSearchBox(props: SessionSearchBoxProps): JSX.Element {
         >
           <Show when={state().kind === 'loading'}>
             <div class="popup-item-meta px-2.5 py-1.5" role="status">
-              Searching…
+              {searchingLabel()}
             </div>
           </Show>
           <Show when={done()}>
@@ -316,6 +358,16 @@ export function SessionSearchBox(props: SessionSearchBoxProps): JSX.Element {
         </div>
       </Show>
     </div>
+  );
+}
+
+/** A kind's search that failed: its plural (`Sessions`) and the server's error. */
+function searchFailed(source: string, error: string): string {
+  return format(
+    t({
+      comment:
+        'source: the kind of item searched, a plural such as Sessions; error: the error the server sent',
+    })`${source}: the search failed: ${error}`,
   );
 }
 
@@ -342,18 +394,18 @@ function ResultGroups(props: {
             data-testid={`${props.testId}-error`}
             data-source={group.source.id}
           >
-            {group.source.label}: the search failed: {group.error}
+            {searchFailed(group.source.label, group.error ?? '')}
           </div>
         )}
       </For>
       <Show when={total() === 0 && failed().length < props.groups.length}>
         <div class="popup-item-meta px-2.5 py-1.5" data-testid={`${props.testId}-no-hits`}>
-          No matches
+          {noMatchesLabel()}
         </div>
       </Show>
       <Show when={props.groups.length === 0}>
         <div class="popup-item-meta px-2.5 py-1.5" data-testid={`${props.testId}-no-hits`}>
-          No kind of item takes these filters
+          {format(t`No kind of item takes these filters`)}
         </div>
       </Show>
       <For each={props.groups.filter(g => g.hits.length > 0)}>
@@ -419,7 +471,8 @@ function SearchHitRow(props: {
           fallback={
             <button
               type="button"
-              class="block w-full truncate text-left text-primary"
+              class="block w-full truncate text-start text-primary"
+              dir="auto"
               data-testid="search-hit-title"
               onClick={() => props.onOpen()}
             >
@@ -431,6 +484,7 @@ function SearchHitRow(props: {
             <a
               href={href()}
               class="block truncate text-primary hover:underline"
+              dir="auto"
               data-testid="search-hit-title"
               onClick={onTitleClick}
             >
@@ -440,7 +494,7 @@ function SearchHitRow(props: {
         </Show>
         <Show when={props.hit.excerpt}>
           {excerpt => (
-            <div class="popup-item-meta line-clamp-2" data-testid="search-hit-excerpt">
+            <div class="popup-item-meta line-clamp-2" dir="auto" data-testid="search-hit-excerpt">
               {excerpt()}
             </div>
           )}
@@ -452,7 +506,7 @@ function SearchHitRow(props: {
                 <span
                   class="chip chip-neutral normal-case"
                   data-badge={badge.kind}
-                  title={badge.kind}
+                  title={badgeKindLabel(badge.kind)}
                 >
                   {badge.label}
                 </span>
@@ -462,7 +516,7 @@ function SearchHitRow(props: {
               {link => (
                 <a
                   href={link.href}
-                  class="ml-1 text-xs text-brand hover:underline"
+                  class="ms-1 text-xs text-brand hover:underline"
                   data-link={link.kind}
                 >
                   {link.label}
@@ -473,7 +527,7 @@ function SearchHitRow(props: {
         </Show>
       </div>
       <span class="mt-0.5 flex-none rounded border border-bdr-subtle px-1 text-[11px] font-medium text-secondary">
-        {props.hit.kind}
+        {hitKindLabel(props.hit.kind)}
       </span>
     </li>
   );

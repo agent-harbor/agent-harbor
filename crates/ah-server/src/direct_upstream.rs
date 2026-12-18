@@ -84,6 +84,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::open_streams::{OpenStreams, UpstreamStreamKind};
 use crate::server_pool::{ConnectionState, ServerConnectionPool};
 
 /// What the daemon knows about one of its sessions, and how it reaches the
@@ -163,6 +164,18 @@ pub trait LocalSessions: Send + Sync {
         &self,
         _session_id: &str,
         _decision: ah_rest_server::daemon_channel::GateDecisionRelay,
+    ) -> DaemonDiffAnswer {
+        not_served()
+    }
+
+    /// Type a person's answer to the question the session's recorder holds
+    /// under `request_id`, as this machine's own answer route does (the
+    /// `questionAnswer` request). The default serves none.
+    async fn question_answer(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _response: serde_json::Value,
     ) -> DaemonDiffAnswer {
         not_served()
     }
@@ -3228,8 +3241,12 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 .open_event_stream_with_headers(&format!("/api/v1{DAEMON_CHANNEL_PATH}"), headers),
         )
         .await;
+        let open_streams = inner.pool.open_streams();
         let mut stream = match opened {
-            Ok(stream) => stream,
+            // Counted on the server's connection while it is open.
+            Ok(stream) => {
+                stream.holding(open_streams.open(&server, UpstreamStreamKind::ReverseStream))
+            }
             Err(err) => {
                 debug!(server = %server, error = %scrubbed_error(&err), "cannot open the reverse stream; retrying");
                 backoff = next_channel_backoff(backoff, &inner.config);
@@ -3315,6 +3332,7 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             };
             let stream = StreamContext {
                 client: &client,
+                open_streams: &open_streams,
                 device_id: &device_id,
                 server: &server,
                 same_server: &same_server,
@@ -3369,6 +3387,8 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
 /// recordings directory its uploads are recorded in.
 struct StreamContext<'a> {
     client: &'a RestClient,
+    /// Where an attachment's reply is counted while it streams.
+    open_streams: &'a OpenStreams,
     device_id: &'a str,
     server: &'a str,
     same_server: &'a [String],
@@ -3528,7 +3548,11 @@ fn handle_request(
             let local = local.clone();
             let headers = origin_headers(device_id);
             let inputs = inputs.clone();
+            // The reply is a request body streamed for the attachment's whole
+            // life, so it is counted on the server's connection until then.
+            let open = stream.open_streams.open(stream.server, UpstreamStreamKind::AttachReply);
             tokio::spawn(async move {
+                let _open = open;
                 serve_attach(&client, headers, &local, &id, &session_id, attach, input_rx).await;
                 lock(&inputs).remove(&id);
             });
@@ -3620,6 +3644,23 @@ fn handle_request(
             answer_json(client, device_id, id, "gate decision", async move {
                 prompt_for_server(sent_there, async move {
                     local.gate_decision(&session_id, decision).await
+                })
+                .await
+            });
+        }
+        DaemonChannelRequest::QuestionAnswer {
+            id,
+            session_id,
+            request_id,
+            response,
+        } => {
+            // A delivery, as a gate decision is, and only for a session this
+            // machine sends to this server. Never relayed further.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "question answer", async move {
+                prompt_for_server(sent_there, async move {
+                    local.question_answer(&session_id, &request_id, response).await
                 })
                 .await
             });
@@ -4791,6 +4832,28 @@ impl LocalSessions for AppStateLocalSessions {
             axum::Json(serde_json::json!({"id": request_id, "resolved": true})).into_response()
         });
         json_answer(decided).await
+    }
+
+    /// A relayed answer is typed into the session's terminal as this
+    /// machine's own answer route types it, after the same check that the
+    /// question is still held here, and is never relayed further.
+    async fn question_answer(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        response: serde_json::Value,
+    ) -> DaemonDiffAnswer {
+        use axum::response::IntoResponse as _;
+        let answered =
+            ah_rest_server::handlers::session_question_answer::answer_held_question_here(
+                &self.state,
+                session_id,
+                request_id,
+                response,
+            )
+            .await
+            .map(|body| axum::Json(body).into_response());
+        json_answer(answered).await
     }
 
     /// A relayed Manager decision is answered as this machine's own

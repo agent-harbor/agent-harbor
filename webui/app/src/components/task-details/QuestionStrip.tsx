@@ -26,10 +26,11 @@ import {
 } from 'solid-js';
 import type { JSX } from 'solid-js';
 import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import {
   QUESTIONS_PER_PAGE,
-  feedbackRequestKindLabel,
+  feedbackRequestKindText,
   questionPageCount,
   questionPageOf,
   questionPageSlice,
@@ -43,17 +44,23 @@ import { Present } from '@agent-harbor/webui-shared/components/common/Present';
  * two never read alike (the "All N" list).
  */
 function feedbackKindTextClass(type: string): string {
-  return feedbackRequestKindLabel(type) === 'Notice'
-    ? 'text-status-active-text'
-    : 'text-question-fg';
+  return type === 'information' ? 'text-status-active-text' : 'text-question-fg';
 }
 
 /** The kind word as a chip (the strip's rows): its colour on its own tint. */
 function feedbackKindChipClass(type: string): string {
-  return feedbackRequestKindLabel(type) === 'Notice'
+  return type === 'information'
     ? 'bg-status-active/15 text-status-active-text'
     : 'bg-question-chip-bg text-question-fg';
 }
+
+/** A row's unrecorded answer, with the server's reason. */
+const notSent = (reason: string): string =>
+  format(
+    t({
+      comment: "An answer the server did not record; reason is the server's message",
+    })`Not sent: ${reason}`,
+  );
 
 /** The form's least height before it falls back to a share of the window. */
 const MIN_FORM_HEIGHT_PX = 160;
@@ -71,6 +78,8 @@ function Chevron(props: { direction: 'left' | 'right' | 'down' | 'up' }): JSX.El
   return (
     <svg
       class="h-3.5 w-3.5"
+      // ‹ › point back and forward: they mirror in a locale written right to left.
+      classList={{ 'rtl:-scale-x-100': props.direction === 'left' || props.direction === 'right' }}
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
@@ -233,10 +242,11 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
           // A tinted row with no edge: a full frame on every row stacked
           // seven parallel lines in a hundred px, and a left bar is the
           // cliché the design avoids; the kind chip says "Question"
-          // (Design-System.md, "Borders", "No left-edge accent bars"). Open,
-          // it is the header of the grown row: it stays in place, and the
-          // question wraps in full under the same first line.
-          class="flex min-h-7 w-full min-w-0 items-start gap-2 rounded px-2 py-1 text-left text-[13px] leading-5 transition-colors focus-ring focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
+          // (Design-System.md, "Borders", and its rule against accent bars
+          // on the left edge). Open, it is the header of the grown row: it
+          // stays in place, and the question wraps in full under the same
+          // first line.
+          class="flex min-h-7 w-full min-w-0 items-start gap-2 rounded px-2 py-1 text-start text-[13px] leading-5 transition-colors focus-ring focus-visible:ring-offset-1 focus-visible:ring-offset-surface-section"
           classList={{
             'bg-question-bg hover:bg-question-bg-open': !mounted(),
             'bg-question-bg-open rounded-b-none': mounted(),
@@ -252,7 +262,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             class={`my-px flex-none rounded px-1.5 py-px text-[11px] font-medium leading-4 ${feedbackKindChipClass(props.item.type)}`}
             data-testid={`feedback-request-kind-${props.item.id}`}
           >
-            {feedbackRequestKindLabel(props.item.type)}
+            {feedbackRequestKindText(props.item.type)}
           </span>
           {/* A failed row in a narrow column gives the asker's room
             to the title (FB-30); the asker stays in the tooltip. */}
@@ -261,6 +271,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             classList={{ '@max-[35rem]:hidden': !!props.failed }}
             title={props.asker}
             data-testid={`feedback-request-asker-${props.item.id}`}
+            dir="auto"
           >
             {props.asker}
           </span>
@@ -272,6 +283,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
               'min-w-[30%]': !!props.failed,
             }}
             data-testid={`feedback-request-question-${props.item.id}`}
+            dir="auto"
           >
             {props.item.question}
           </span>
@@ -281,17 +293,18 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             {error => (
               <span
                 class="max-w-[45%] min-w-0 shrink truncate text-xs leading-5 text-status-error-text"
-                title={`Not sent: ${error().message}`}
+                title={notSent(error().message)}
                 role="alert"
                 data-testid={`feedback-request-row-error-${props.item.id}`}
               >
                 {/* Narrow: "Not sent" only; the reason is in the
                   tooltip and the open form's alert band. */}
-                Not sent<span class="@max-[35rem]:hidden">: {error().message}</span>
+                <span class="@max-[35rem]:hidden">{notSent(error().message)}</span>
+                <span class="hidden @max-[35rem]:inline">{format(t`Not sent`)}</span>
               </span>
             )}
           </Present>
-          <span class="ml-auto flex h-5 flex-none items-center text-secondary">
+          <span class="ms-auto flex h-5 flex-none items-center text-secondary">
             <Chevron direction={props.open ? 'up' : 'down'} />
           </span>
         </button>
@@ -304,7 +317,7 @@ function QuestionRow(props: QuestionRowProps): JSX.Element {
             data-testid={`feedback-request-retry-${props.item.id}`}
             onClick={() => props.onRetry()}
           >
-            {props.retrying ? 'Sending…' : 'Retry'}
+            {props.retrying ? format(t`Sending…`) : format(t`Retry`)}
           </button>
         </Show>
       </div>
@@ -518,7 +531,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
         classList={{ 'shadow-[var(--shadow-popup)]': openRows() > 0 }}
         role="group"
         data-testid="feedback-requests"
-        aria-label="Questions"
+        aria-label={format(t`Questions`)}
         // On a touch screen the rows and their forms' controls are 44 px
         // targets (WebUI-PRD.md WUI-PHONE-AREQ1; the rule is in app.css).
         data-touch-targets=""
@@ -529,7 +542,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
             data-testid="feedback-requests-pager"
           >
             <span
-              class="mr-auto tabular-nums"
+              class="me-auto tabular-nums"
               data-testid="feedback-requests-header"
               aria-live="polite"
             >
@@ -539,7 +552,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
               type="button"
               class={pageButton}
               disabled={shownPage() === 0}
-              aria-label="Previous questions"
+              aria-label={format(t`Previous questions`)}
               data-testid="feedback-requests-prev-page"
               onClick={() => setPage(shownPage() - 1)}
             >
@@ -549,7 +562,7 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
               type="button"
               class={pageButton}
               disabled={shownPage() >= pages() - 1}
-              aria-label="Next questions"
+              aria-label={format(t`Next questions`)}
               data-testid="feedback-requests-next-page"
               onClick={() => setPage(shownPage() + 1)}
             >
@@ -565,14 +578,17 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
               data-testid="feedback-requests-all"
               onClick={() => setListOpen(open => !open)}
             >
-              All {total()}
+              {(() => {
+                const count = total();
+                return format(tn('All {$count}', 'All {$count}', { count }));
+              })()}
             </button>
             <Show when={listOpen()}>
               <div
                 // As wide as the strip, so the titles keep their room.
                 class="popup-surface absolute inset-x-0 top-full z-40 mt-1 max-h-[60vh] overflow-auto p-1"
                 role="menu"
-                aria-label="All questions"
+                aria-label={format(t`All questions`)}
                 data-testid="feedback-requests-list"
               >
                 <For each={props.questions}>
@@ -593,24 +609,26 @@ export function QuestionStrip(props: QuestionStripProps): JSX.Element {
                       <span
                         class="h-1.5 w-1.5 flex-none self-center rounded-full"
                         classList={{ 'bg-brand-primary': inBar(item.id) }}
-                        title={inBar(item.id) ? 'In the bar' : undefined}
+                        title={inBar(item.id) ? format(t`In the bar`) : undefined}
                         data-testid={inBar(item.id) ? 'feedback-requests-list-in-bar' : undefined}
                       />
-                      <span class="w-6 flex-none text-right tabular-nums text-secondary">
+                      <span class="w-6 flex-none text-end tabular-nums text-secondary">
                         {index() + 1}.
                       </span>
                       <span
                         class={`w-16 flex-none font-medium ${feedbackKindTextClass(item.type)}`}
                       >
-                        {feedbackRequestKindLabel(item.type)}
+                        {feedbackRequestKindText(item.type)}
                       </span>
                       {/* The asker only when the askers differ. */}
                       <Show when={askersDiffer()}>
-                        <span class="max-w-[30%] flex-none truncate text-secondary">
+                        <span class="max-w-[30%] flex-none truncate text-secondary" dir="auto">
                           {props.asker(item)}
                         </span>
                       </Show>
-                      <span class="min-w-0 flex-1 truncate text-heading">{item.question}</span>
+                      <span class="min-w-0 flex-1 truncate text-heading" dir="auto">
+                        {item.question}
+                      </span>
                     </button>
                   )}
                 </For>

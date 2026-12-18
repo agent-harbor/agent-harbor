@@ -270,7 +270,6 @@ mod tests {
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
             AgentSoftware::Acp,
         ] {
             assert!(

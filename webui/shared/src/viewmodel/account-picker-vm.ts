@@ -32,6 +32,8 @@ import type {
   AccountPickerStrategy,
 } from '@agent-harbor/rest-client';
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Choice: what choosing an item means for a launch (ACCP-AREQ2)
 // =============================================================================
@@ -53,7 +55,27 @@ export type AccountPickerChoice =
  * 6.3.5: `Auto · balanced` for the default strategy). A launch that chose
  * nothing is the default strategy's launch (ACCP-AREQ2).
  */
-export const DEFAULT_ACCOUNT_CHOICE_LABEL = 'Auto · balanced';
+export function defaultAccountChoiceLabel(): string {
+  return format(
+    t({
+      comment: 'Automatic account selection with the default "balanced" strategy',
+    })`Auto · balanced`,
+  );
+}
+
+/** The word "Auto" that starts every strategy row, for the filter to match. */
+function autoWord(): string {
+  return format(t({ ctx: 'automatic account selection' })`Auto`);
+}
+
+/** `Auto · <strategy>`: an automatic account selection by the named strategy. */
+function autoStrategyLabel(strategy: string): string {
+  return format(
+    t({
+      comment: 'strategy: the name or title of an account-selection strategy (balanced, …)',
+    })`Auto · ${strategy}`,
+  );
+}
 
 /** The separator between the parts of a row ("Auto · balanced"). */
 const SEPARATOR = ' · ';
@@ -69,8 +91,8 @@ export const SETTING_ACCOUNTS_STRATEGY = 'accountsStrategy';
  * account's name. `null` (nothing chosen) is the default.
  */
 export function accountChoiceLabel(choice: AccountPickerChoice | null | undefined): string {
-  if (!choice) return DEFAULT_ACCOUNT_CHOICE_LABEL;
-  return choice.kind === 'account' ? choice.account : `Auto${SEPARATOR}${choice.strategy}`;
+  if (!choice) return defaultAccountChoiceLabel();
+  return choice.kind === 'account' ? choice.account : autoStrategyLabel(choice.strategy);
 }
 
 /**
@@ -120,32 +142,87 @@ export interface AccountPickerRow {
   matchedIndices: number[];
 }
 
+/** `<1m`: a span under a minute, abbreviated (shared with the account popup). */
+export function lessThanAMinuteShort(): string {
+  return format(t({ comment: 'less than one minute, abbreviated' })`<1m`);
+}
+
+/** `12m`: a whole number of minutes (under 60), abbreviated. */
+export function minutesShort(minutes: number): string {
+  return format(t({ comment: 'minutes: a number of minutes, abbreviated (12m)' })`${minutes}m`);
+}
+
+/** `3h`: a whole number of hours (under 24), abbreviated. */
+export function hoursShort(hours: number): string {
+  return format(t({ comment: 'hours: a number of hours, abbreviated (3h)' })`${hours}h`);
+}
+
+/** `2d`: a number of days, already worded as digits, abbreviated. */
+export function daysShort(days: string): string {
+  return format(t({ comment: 'days: a number of days, abbreviated (2d)' })`${days}d`);
+}
+
 /** A span the way the picker says it, in its two coarsest units. */
 export function formatSpanMs(remainingMs: number): string {
   const minutes = Math.floor(Math.max(0, remainingMs) / 60_000);
-  if (minutes === 0) return '<1m';
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes === 0) return lessThanAMinuteShort();
+  if (minutes < 60) return minutesShort(minutes);
   if (minutes < 1440) {
     const rest = minutes % 60;
-    return rest === 0 ? `${minutes / 60}h` : `${Math.floor(minutes / 60)}h ${rest}m`;
+    const hours = Math.floor(minutes / 60);
+    return rest === 0
+      ? hoursShort(hours)
+      : format(
+          t({
+            comment: 'hours, rest: a span in hours and minutes, abbreviated (1h 5m)',
+          })`${hours}h ${rest}m`,
+        );
   }
   const hours = Math.floor(minutes / 60) % 24;
-  const days = Math.floor(minutes / 1440);
-  return hours === 0 ? `${days}d` : `${days}d ${hours}h`;
+  // A string, so a span of 1,000 days or more keeps its English digits ungrouped.
+  const days = String(Math.floor(minutes / 1440));
+  return hours === 0
+    ? daysShort(days)
+    : format(
+        t({
+          comment: 'days, hours: a span in days and hours, abbreviated (2d 3h)',
+        })`${days}d ${hours}h`,
+      );
 }
 
 /** `64% left`, as the endpoint's remaining share states it. */
 export function percentLeft(remainingFraction: number): string {
-  return `${Math.round(Math.min(1, Math.max(0, remainingFraction)) * 100)}% left`;
+  const percent = percentOf(remainingFraction);
+  return format(
+    t({
+      comment: 'percent: the share of a usage limit still available, 0 to 100',
+    })`${percent}% left`,
+  );
+}
+
+/** The remaining share as a whole percentage, 0 to 100. */
+function percentOf(remainingFraction: number): number {
+  return Math.round(Math.min(1, Math.max(0, remainingFraction)) * 100);
+}
+
+/** What an account with no usage reading shows in place of its headroom. */
+export function noReadingLabel(): string {
+  return format(t({ comment: 'an account has no usage reading yet' })`no reading`);
+}
+
+/** `resets in 12m`: when a usage limit resets. */
+export function resetsInLabel(remainingMs: number): string {
+  const span = formatSpanMs(remainingMs);
+  return format(t({ comment: 'span: a time span such as 12m or 1h 5m' })`resets in ${span}`);
 }
 
 function strategyRow(strategy: AccountPickerStrategy): AccountPickerRow {
   return {
     id: strategyRowId(strategy.name),
     kind: 'strategy',
-    title: `Auto${SEPARATOR}${strategy.title}`,
+    title: autoStrategyLabel(strategy.title),
     details: [strategy.description],
-    matchFields: ['Auto', strategy.name, strategy.title],
+    matchFields: [autoWord(), strategy.name, strategy.title],
     disabled: null,
     choice: { kind: 'strategy', strategy: strategy.name, isDefault: strategy.default },
     matchedIndices: [],
@@ -156,14 +233,23 @@ function accountRow(account: AccountPickerAccount, nowMs: number): AccountPicker
   const details: string[] = [];
   if (account.plan) details.push(account.plan);
   if (account.headroom) {
-    details.push(`${account.headroom.window} ${percentLeft(account.headroom.remainingFraction)}`);
+    const window = account.headroom.window;
+    const percent = percentOf(account.headroom.remainingFraction);
+    details.push(
+      format(
+        t({
+          comment:
+            'window: a usage-limit window as the server names it (5h, weekly); percent: the share still available, 0 to 100',
+        })`${window} ${percent}% left`,
+      ),
+    );
     // A limited account's reason already says when it resets.
     if (account.resetsAtMs !== null && account.disabled?.reason !== 'limited') {
-      details.push(`resets in ${formatSpanMs(account.resetsAtMs - nowMs)}`);
+      details.push(resetsInLabel(account.resetsAtMs - nowMs));
     }
   } else {
     // Never a guess: an account with no reading says so.
-    details.push('no reading');
+    details.push(noReadingLabel());
   }
   return {
     id: accountRowId(account.account),

@@ -1532,6 +1532,13 @@ export interface InboxItem {
    */
   server?: string;
   /**
+   * The base URL of the connected server the item lives on, alongside
+   * `server` (any path prefix kept; no userinfo, query, fragment or trailing
+   * `/`). An item with no `session` opens under it: an `unreviewed_note` at
+   * `<serverOrigin>/notes?note=<id>`. Absent for the daemon's own items.
+   */
+  serverOrigin?: string;
+  /**
    * The request the agent parked under, when it named one: the feedback
    * request an answer to the item resolves (not an LLM request id).
    */
@@ -1558,7 +1565,7 @@ export interface InboxItem {
   command?: InboxInteractiveCommand;
   /** The call of a `call_verdict` item (not listed by the server yet). */
   call?: InboxCallVerdict;
-  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub. */
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub (under `serverOrigin` for a connected server's). */
   note?: InboxNote;
 }
 
@@ -2318,7 +2325,97 @@ export type SessionEvent =
   | WireToolResultEvent
   | LlmUsageEvent
   | SessionActivityObservationEvent
-  | SessionPreventedHaltsEvent;
+  | SessionPreventedHaltsEvent
+  | SessionAntiHaltingEvent
+  | SessionCommandHandedToPersonEvent
+  | SessionCommandReturnedEvent;
+
+/**
+ * Structured anti-halting timeline event emitted by the live Anti-Halting
+ * Monitor (`SessionEvent::AntiHalting`).
+ */
+export interface SessionAntiHaltingEvent {
+  type: 'anti_halting';
+  /** Event kind (e.g. `stall_concluded`, `interactive_backgrounded`, `timeout_extended`, `process_terminated`, `feedback_generated`, `diagnostic_started`, `diagnostic_complete`, `loop_detected`, `stall_detected`, `resume_confirmed`). */
+  kind: string;
+  /** Monitored/backgrounded command identifier (`cmd-...`) when applicable. */
+  commandId?: string;
+  /** Process ID (`0` when not process-scoped). */
+  pid?: number;
+  /** Command line or description when known. */
+  command?: string;
+  /** Classification category (`interactive`, `deadlock`, `waiting_for_event`, `busy_loop`, `network`, `file_io`, `resource_wait`, `legitimate_progress`, `command_loop`, `analysis_paralysis`, `unknown`). */
+  classification?: string;
+  /** Confidence in basis points (`0..=10000`, e.g. `9200` = 92%). */
+  confidenceBps?: number;
+  /** Diagnostic escalation level (`L0`..`L3`). */
+  diagnosticLevel?: string;
+  /** Concise human-readable summary. */
+  summary?: string;
+  /** Structured JSON evidence string (`stdoutTail`, `blockedState`, `processTree`, `bundlePath`, `diagnosisId`, `stalledForSecs`, `extensionCount`, `degraded`, `signal`, `repetitionCount`). */
+  evidenceJson?: string;
+  /** Recovery action taken (`backgrounded_interactive_pty`, `timeout_extended`, `process_terminated`, `feedback_injected`, `notified_monitor`, `resumed`, `cleared`). */
+  recoveryAction?: string;
+  /** Feedback delivered to the agent. */
+  feedback?: string;
+  /** Whether a live interactive subprocess PTY can be attached right now. */
+  ptyAttachable?: boolean;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+}
+
+/**
+ * A taken-over interactive command handed to a person (`ah agent ask-user` or
+ * fallback routing).
+ */
+export interface SessionCommandHandedToPersonEvent {
+  type: 'command_handed_to_person';
+  command: {
+    id: string;
+    commandLine: string;
+    classification?: string;
+    reason: string;
+    lastOutput: string[];
+    pty: string;
+  };
+  /** Unix timestamp in milliseconds. */
+  ts: number;
+}
+
+/**
+ * A command previously handed to a person that returned to the agent or ended.
+ */
+export interface SessionCommandReturnedEvent {
+  type: 'command_returned';
+  commandId: string;
+  outcome: 'handed_back' | 'exited' | 'killed';
+  exitStatus?: number;
+  lastOutput: string[];
+  /** Unix timestamp in milliseconds. */
+  ts: number;
+}
+
+/** Live backgrounded subprocess managed by a session's Anti-Halting Monitor. */
+export interface SessionSubprocessInfo {
+  id: string;
+  command: string;
+  pid: number;
+  takenOver: boolean;
+  hasTerminal: boolean;
+  ageSecs: number;
+  autoTerminateInSecs: number;
+  status: string;
+  withPersonSinceMs?: number;
+  terminalWsPath: string;
+  ptySsePath: string;
+}
+
+/** Response from `GET /api/v1/sessions/{id}/subprocesses`. */
+export interface SessionSubprocessesResponse {
+  sessionId: string;
+  recorderAvailable: boolean;
+  subprocesses: SessionSubprocessInfo[];
+}
 
 /**
  * The agent's reasoning as the server publishes it on
@@ -4758,6 +4855,27 @@ export interface AcceptInvitationResponse {
   message: string;
   /** Organization the invitee joined, when reported by the server. */
   orgId?: string;
+}
+
+/**
+ * An invitation as `GET /api/v1/auth/invite/:token` describes it, before it is
+ * accepted (the platform's `InvitationDetailsResponse`).
+ */
+export interface InvitationDetailsResponse {
+  /** The inviting organization's display name. */
+  orgName: string;
+  /** The inviting organization's slug. */
+  orgSlug: string;
+  /** The address the invitation was sent to. */
+  email: string;
+  /** The role the invitation grants on acceptance. */
+  role: string;
+  /** When the invitation expires, ISO-8601 UTC. */
+  expiresAt: string;
+  /** `pending` (acceptable), `accepted` (already used) or `expired`. */
+  status: 'pending' | 'accepted' | 'expired';
+  /** The inviter's display name, when the server reports it. */
+  inviterName?: string;
 }
 
 /**
@@ -7226,8 +7344,12 @@ export interface CreateFeedbackRequest {
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
   context?: unknown;
-  /** Optional session ID that created this request */
-  sessionId?: string;
+  /**
+   * The session that asks. Every feedback request names its session, so an
+   * async request is an inbox item of that session; the server refuses a
+   * request without it with `400`.
+   */
+  sessionId: string;
   /** Optional content directory metadata */
   contentDir?: string;
   /** Human-friendly timeout metadata */
@@ -8468,6 +8590,10 @@ export interface UserPreferences {
   agent_selection?: unknown;
   /** Theme preference (e.g. "light", "dark", "system") */
   theme?: string;
+  /** The WebUI's motion setting (`ui.motion`): "system", "on" or "off" */
+  motion?: string;
+  /** The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or "fast" */
+  motion_speed?: string;
   /** Preferred IDE for local `agent-harbor://task/...` Open IDE actions */
   open_ide_preference?: OpenIdePreference;
   /** Persisted WebUI voice settings */
@@ -10172,6 +10298,12 @@ export interface AccountResetCredits {
   device_id: string;
   /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
   confirmed?: boolean;
+  /** Every banked reset, usable now or not (Claude's grants; CLD-M10, AL-AREQ17). */
+  banked_count?: number | null;
+  /** When the soonest banked reset expires (Unix ms). */
+  expires_at_ms?: number | null;
+  /** The windows the soonest-expiring grant clears. */
+  expiring_window?: string | null;
 }
 
 /** One credential minted in an account (Q90). Never a secret. */

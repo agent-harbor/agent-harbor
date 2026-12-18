@@ -79,8 +79,6 @@ pub enum AgentSoftware {
     CloudCopilot,
     /// Cloud-based Cursor (via browser automation)
     CloudCursor,
-    /// Cloud-based Jules (via browser automation)
-    CloudJules,
 }
 
 /// Matching rule used by the canonical [`AgentSoftware`] alias registry.
@@ -321,11 +319,6 @@ const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
         software: AgentSoftware::CloudCursor,
         match_rule: AgentSoftwareAliasMatch::Normalized,
     },
-    AgentSoftwareAlias {
-        alias: "cloudjules",
-        software: AgentSoftware::CloudJules,
-        match_rule: AgentSoftwareAliasMatch::Normalized,
-    },
 ];
 
 impl std::fmt::Display for AgentSoftware {
@@ -406,7 +399,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -439,6 +431,10 @@ impl AgentSoftware {
             AgentSoftware::Goose,
             AgentSoftware::Qwen,
             AgentSoftware::Copilot,
+            // SAC-M15 (`specs/Credential-Automation.md` CRED-AREQ14): a Meta
+            // API key (`add`) or Muse's Meta-account login (`import`), which
+            // `ah muse` projects into its launch home's file backend.
+            AgentSoftware::Muse,
         ]
     }
 
@@ -467,7 +463,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
             AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
             AgentSoftware::CloudCursor => "cloud-cursor-adapter",
-            AgentSoftware::CloudJules => "cloud-jules-adapter",
         }
     }
 
@@ -500,7 +495,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => &[],   // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCopilot => &[], // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCursor => &[],  // Cloud adapters launch directly in ACP mode
-            AgentSoftware::CloudJules => &[],   // Cloud adapters launch directly in ACP mode
         }
     }
 
@@ -568,7 +562,6 @@ impl AgentSoftware {
                 | AgentSoftware::CloudCodex
                 | AgentSoftware::CloudCopilot
                 | AgentSoftware::CloudCursor
-                | AgentSoftware::CloudJules
         )
     }
 
@@ -623,7 +616,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -662,7 +654,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex => "Cloud Codex",
             AgentSoftware::CloudCopilot => "Cloud Copilot",
             AgentSoftware::CloudCursor => "Cloud Cursor",
-            AgentSoftware::CloudJules => "Cloud Jules",
         }
     }
 
@@ -694,8 +685,7 @@ impl AgentSoftware {
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => self.display_name(),
+            | AgentSoftware::CloudCursor => self.display_name(),
         }
     }
 
@@ -762,10 +752,9 @@ impl AgentSoftware {
         match self {
             AgentSoftware::Claude => Some("anthropic"),
             AgentSoftware::Codex | AgentSoftware::CloudCodex => Some("openai"),
-            AgentSoftware::Gemini
-            | AgentSoftware::AntiGravity
-            | AgentSoftware::Antigravity
-            | AgentSoftware::CloudJules => Some("google"),
+            AgentSoftware::Gemini | AgentSoftware::AntiGravity | AgentSoftware::Antigravity => {
+                Some("google")
+            }
             AgentSoftware::Grok => Some("xai"),
             AgentSoftware::Cursor | AgentSoftware::CursorCli | AgentSoftware::CloudCursor => {
                 Some("cursor")
@@ -814,7 +803,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ]
     }
 
@@ -1095,23 +1083,21 @@ impl AgentSoftware {
                 last_verified: "2026-07-17",
             },
 
-            Self::Acp
-            | Self::CloudCodex
-            | Self::CloudCopilot
-            | Self::CloudCursor
-            | Self::CloudJules => CredentialSwitchingCapability {
-                preferred_strategy: CredentialSwitchStrategy::FailClosed,
-                subscription_strategy: CredentialSwitchStrategy::FailClosed,
-                fallback_strategy: None,
-                proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
-                billing_model: CredentialBillingModel::Unknown,
-                subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
-                reload_behavior: CredentialReloadBehavior::Unknown,
-                source_available: false,
-                requires_fixed_version_impersonation: false,
-                verified_version: "not applicable",
-                last_verified: "2026-05-21",
-            },
+            Self::Acp | Self::CloudCodex | Self::CloudCopilot | Self::CloudCursor => {
+                CredentialSwitchingCapability {
+                    preferred_strategy: CredentialSwitchStrategy::FailClosed,
+                    subscription_strategy: CredentialSwitchStrategy::FailClosed,
+                    fallback_strategy: None,
+                    proxy_auth_scheme: ProxyCredentialAuthScheme::Unknown,
+                    billing_model: CredentialBillingModel::Unknown,
+                    subscription_protocol: SubscriptionCredentialProtocol::NotApplicable,
+                    reload_behavior: CredentialReloadBehavior::Unknown,
+                    source_available: false,
+                    requires_fixed_version_impersonation: false,
+                    verified_version: "not applicable",
+                    last_verified: "2026-05-21",
+                }
+            }
         }
     }
 
@@ -1258,15 +1244,13 @@ impl AgentSoftware {
             },
             // The generic ACP bridge and cloud browser-automation adapters have
             // no local materialization surface: a piece cannot be hosted here.
-            Self::Acp
-            | Self::CloudCodex
-            | Self::CloudCopilot
-            | Self::CloudCursor
-            | Self::CloudJules => ExtensionTranslationCapability {
-                plugins: ExtensionPieceSupport::Unsupported,
-                verified_version: "not applicable",
-                last_verified: "2026-07-13",
-            },
+            Self::Acp | Self::CloudCodex | Self::CloudCopilot | Self::CloudCursor => {
+                ExtensionTranslationCapability {
+                    plugins: ExtensionPieceSupport::Unsupported,
+                    verified_version: "not applicable",
+                    last_verified: "2026-07-13",
+                }
+            }
         }
     }
 
@@ -1443,10 +1427,14 @@ impl AgentSoftware {
         // never redirected to a caller-provided inference backend. The CLI
         // initializes its Unleash feature catalog before Cloud Code; that host
         // is likewise forward-only outside explicitly hermetic test routing.
+        // `agy --remote-agent` manages its cloud Remote Agents over HTTP/2
+        // gRPC on `aicode.googleapis.com` with the same Google login
+        // (RLP-AREQ9, [`REMOTE_PROXY_AGY_AICODE_HOST`]).
         const ANTIGRAVITY: &[ProviderHost] = &[
             ProviderHost::new("cloudcode-pa.googleapis.com", Prod),
             ProviderHost::new("daily-cloudcode-pa.googleapis.com", Prod),
             ProviderHost::new("businessaicode.googleapis.com", Prod),
+            ProviderHost::new(REMOTE_PROXY_AGY_AICODE_HOST, Prod),
             ProviderHost::forward_only("antigravity-unleash.goog", Prod),
             ProviderHost::forward_only("oauth2.googleapis.com", Prod),
             ProviderHost::forward_only("www.googleapis.com", Prod),
@@ -1476,10 +1464,9 @@ impl AgentSoftware {
             AgentSoftware::Antigravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
             // Generic ACP bridge and cloud browser-automation adapters have no
             // local provider host to connect-redirect at this layer.
-            AgentSoftware::Acp
-            | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => ProviderModel::BringYourOwnEndpoint,
+            AgentSoftware::Acp | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor => {
+                ProviderModel::BringYourOwnEndpoint
+            }
         }
     }
 
@@ -1495,7 +1482,6 @@ impl AgentSoftware {
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ]
     }
 }
@@ -1878,10 +1864,21 @@ pub const REMOTE_PROXY_DASHSCOPE_HOSTS: [&str; 5] = [
     "dashscope-us.aliyuncs.com",
 ];
 
+/// agy's cloud Remote Agents host (`agy --remote-agent`; HTTP/2 gRPC under
+/// `/google.gca.aicode.v1main.*`, `specs/Remote-LLM-Proxy.md` RLP-AREQ9),
+/// where the proxy presents agy's Google access token like on its Cloud Code
+/// hosts. An optional CA host ([`remote_proxy_optional_ca_hosts`]): it joined
+/// the intercepted set with RLP-AREQ9, so a CA from before then keeps serving
+/// agy's Cloud Code hosts and refuses a `CONNECT` to this host with
+/// `remote_proxy_ca_rotation_required` until it is rotated. Not
+/// session-scoped: like the Cloud Code hosts, nothing but agy uses it.
+pub const REMOTE_PROXY_AGY_AICODE_HOST: &str = "aicode.googleapis.com";
+
 /// The intercepted hosts that joined the set after the first remote proxy
-/// CAs were generated ([`REMOTE_PROXY_AUTH_HOSTS`] and
-/// [`REMOTE_PROXY_IDENTITY_HOSTS`]). A CA may lack any of them: the proxy
-/// then does not route that host and refuses the logins that need it with
+/// CAs were generated ([`REMOTE_PROXY_AUTH_HOSTS`],
+/// [`REMOTE_PROXY_IDENTITY_HOSTS`], and the provider hosts added since). A CA
+/// may lack any of them: the proxy then does not route that host and refuses
+/// the logins that need it, and a `CONNECT` to it, with
 /// `remote_proxy_ca_rotation_required` (decision Q26, per host since Q32),
 /// rather than refusing to start.
 pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
@@ -1892,6 +1889,7 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
             REMOTE_PROXY_GITHUB_COPILOT_HOST,
             REMOTE_PROXY_AMP_HOST,
             REMOTE_PROXY_OPENROUTER_HOST,
+            REMOTE_PROXY_AGY_AICODE_HOST,
         ])
         .chain(REMOTE_PROXY_DASHSCOPE_HOSTS)
 }
@@ -3085,6 +3083,7 @@ mod tests {
                 "cloudcode-pa.googleapis.com",
                 "daily-cloudcode-pa.googleapis.com",
                 "businessaicode.googleapis.com",
+                "aicode.googleapis.com",
                 "antigravity-unleash.goog",
                 "oauth2.googleapis.com",
                 "www.googleapis.com",
@@ -3101,7 +3100,6 @@ mod tests {
             AgentSoftware::Acp,
             AgentSoftware::CloudCopilot,
             AgentSoftware::CloudCursor,
-            AgentSoftware::CloudJules,
         ] {
             let model = agent.provider_model();
             assert_eq!(model, ProviderModel::BringYourOwnEndpoint, "{agent:?}");
@@ -3206,6 +3204,7 @@ mod tests {
                 "cloudcode-pa.googleapis.com",
                 "daily-cloudcode-pa.googleapis.com",
                 "businessaicode.googleapis.com",
+                "aicode.googleapis.com",
                 "antigravity-unleash.goog",
                 "oauth2.googleapis.com",
                 "www.googleapis.com",
@@ -3250,6 +3249,8 @@ mod tests {
         assert_eq!(
             hosts,
             vec![
+                // agy's cloud Remote Agents (RLP-AREQ9); an optional CA host.
+                "aicode.googleapis.com",
                 // Amp's HTTP API (G6); session-scoped and an optional CA
                 // host.
                 "ampcode.com",
@@ -3368,6 +3369,47 @@ mod tests {
         assert_eq!(all, sorted, "result must be sorted and deduplicated");
     }
 
+    /// RLP-AREQ9: agy's cloud Remote Agents host is a backend-serviced agy
+    /// host, intercepted (so the CA's name constraints cover it), an
+    /// optional CA host (a CA from before RLP-AREQ9 keeps serving agy's Cloud
+    /// Code hosts), and relayed for every session like the Cloud Code hosts.
+    #[test]
+    fn remote_proxy_intercept_hosts_includes_aicode_googleapis_com() {
+        let aicode = super::REMOTE_PROXY_AGY_AICODE_HOST;
+        assert_eq!(aicode, "aicode.googleapis.com");
+        for agent in [AgentSoftware::AntiGravity, AgentSoftware::Antigravity] {
+            let host = agent
+                .provider_model()
+                .production_redirect_hosts()
+                .find(|provider_host| provider_host.host == aicode)
+                .expect("agy routes aicode.googleapis.com in production");
+            assert!(
+                !host.forward_only,
+                "{agent:?}: {aicode} is backend-serviced"
+            );
+        }
+        assert!(super::remote_proxy_provider_hosts().contains(&aicode));
+        assert!(super::remote_proxy_intercept_hosts().contains(&aicode));
+        assert!(super::remote_proxy_optional_ca_hosts().any(|host| host == aicode));
+        assert!(!super::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(&aicode));
+        let none: [&str; 0] = [];
+        assert!(super::remote_proxy_relay_hosts(&none).contains(&aicode));
+        assert!(!super::remote_proxy_second_ca_hosts().any(|host| host == aicode));
+        // Negative control: no other agent routes it.
+        for agent in AgentSoftware::all() {
+            if matches!(
+                agent,
+                AgentSoftware::AntiGravity | AgentSoftware::Antigravity
+            ) {
+                continue;
+            }
+            assert!(
+                !agent.provider_model().connect_redirect_hosts().iter().any(|h| h.host == aicode),
+                "{agent:?} must not route {aicode}"
+            );
+        }
+    }
+
     /// Decision Q32: Google's OAuth and API hosts reach the proxy only for a
     /// session whose placeholder needs them; every other session's processes
     /// keep reaching them directly with the device's own credentials.
@@ -3469,6 +3511,7 @@ mod tests {
             "cloudcode-pa.googleapis.com",
             "daily-cloudcode-pa.googleapis.com",
             "businessaicode.googleapis.com",
+            "aicode.googleapis.com",
         ] {
             let provider_host = antigravity
                 .connect_redirect_hosts()
@@ -3868,14 +3911,15 @@ mod tests {
         assert!(muse.acp_args().is_empty());
         assert_eq!(muse.to_acp_command_string(), "muse");
 
-        // No ACP endpoint; resume by session id; no session writer/watcher,
-        // hooks or credential flow yet (M5, M7, M10); `ah muse` exists (M4).
+        // No ACP endpoint; resume by session id; no session writer/watcher
+        // or hooks yet (M5, M7); `ah muse` exists (M4); its Meta credentials
+        // are stored and synced since SAC-M15.
         assert!(!muse.supports_acp());
         assert!(!AgentSoftware::acp_capable_variants().contains(&muse));
         assert!(muse.supports_resume());
         assert!(muse.has_direct_launcher());
-        assert!(!muse.supports_credentials());
-        assert!(!AgentSoftware::credential_capable_variants().contains(&muse));
+        assert!(muse.supports_credentials());
+        assert!(AgentSoftware::credential_capable_variants().contains(&muse));
         assert!(!muse.has_session_writer());
         assert!(!muse.has_session_watcher());
         assert!(!muse.has_snapshot_hooks());

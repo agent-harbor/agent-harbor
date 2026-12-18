@@ -443,3 +443,17 @@
       file: crates/agentharborfs/tests/shared_fs_tests.rs
       description: A run with a deliberately unavailable transport must report it prominently, and must fail when that transport is required.
       status: pending
+
+** LEGACY-M7: AgentHarborFS subsystem legacy follow-ups
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Source and original verification evidence: [[file:../../docs/archive/milestone-status/AgentHarborFS/AgentHarborFS.md][AgentHarborFS subsystem historical record]].
+
+*** Deliverables
+    - [ ] Preserve unresolved M10–M12 control-plane, platform integration, security and acceptance gaps, outstanding FSKit packaging/approval and coverage from M13–M22, and the unverified backstore/interpose follow-ups. FSKit Transport Integration and Windows Interpose Parity own the overlap on their respective platforms.
+
+*** Verification
+    Unverified acceptance cases in the source remain pending. The recorded
+    results and the existing milestones' verification states retain their scope.

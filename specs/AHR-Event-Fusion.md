@@ -1900,3 +1900,7 @@ they should not become ordinary CI-gating tests.
 - `specs/LLM-Request-Capture.md` — LLM request capture, routing, trust injection, and provider parsing
 - [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the milestone that wires this fusion pipeline into the in-VM recorder; SC17 extends it with MITM + trace-shim observers
 - [Command-Execution-Tracing.md](Command-Execution-Tracing.md) — the shim that produces `CommandExecuted` events the fusion buffer correlates with `LlmRequest`
+
+## Related Specifications
+
+- [Cloud-Session-Event-Capture.md](Cloud-Session-Event-Capture.md) (`CACP-AREQ1..6`): writes normalized remote cloud-session and web-chat events into `events.ahr` through `AhrEventWriterRegistry` so cloud sessions share the same replay and WebUI SSE delivery path as locally fused sessions.

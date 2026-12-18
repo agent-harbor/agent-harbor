@@ -1,0 +1,60 @@
+#+TITLE: The Milestones renderer shows no change at all when a modified file's before is unknown (instead of marking it edited), and it has no "Changes only" toggle
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: webui/app/src/components/changes-sidebar/spec-renderers/milestones-source.ts (milestonesInput, diffMilestonePlans), webui/app/src/components/changes-sidebar/spec-renderers/MilestonesRenderer.tsx
+  :spec: =specs/Specialized-Spec-Renderers.md= "SSR-AREQ5: The session's change is shown inside the specialized view"; "SSR-AREQ14: Milestones and plan files" (SSR-AREQ5, SSR-AREQ14)
+  :severity: low
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  - =milestonesInput= (webui/app/src/components/changes-sidebar/spec-renderers/milestones-source.ts:145-158@56b0a9b1b7)
+    passes =before = undefined= when a modified file's patch did not apply
+    (=baseKnown= false), and =diffMilestonePlans= returns an empty map for an
+    undefined =before= (:106-111: =if (!before) return out;=). So no milestone gets
+    a chip, and the "This session" line is hidden (MilestonesRenderer.tsx:69-74
+    shows it only when =changedCount() > 0=). The renderer looks exactly like an
+    untouched file. The catalog renderer handles the same case by marking each
+    feature =edited= (catalog-source.ts:48-55, 60).
+  - MilestonesRenderer.tsx (:33-110) has no "Changes only" control; only the
+    filter box narrows the milestones (:35-43).
+  - Its summary line is "This session: N milestone(s) changed" (:71-72), with no
+    added / changed / removed split.
+
+* Expected
+  specs/Specialized-Spec-Renderers.md:120-134@56b0a9b1b7 (SSR-AREQ5, which
+  applies to every renderer): "a header line sums it up ("This session: 3 added · 2
+  changed ... · 1 removed"); a *Changes only* toggle narrows the view to the
+  changed items. When the file before the change is unknown (SSR-AREQ7), a changed
+  file's items are marked *edited* without fields, and the Diff view carries the
+  lines."
+
+  :317-322 (SSR-AREQ14): the Milestones renderer shows "the session's summary
+  line ... and SSR-AREQ5's chips with a detail line".
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+* Related
+  - issues/2026-12-11-the-feature-catalog-renderer-does-not-mark-a-feature-whose-criteria-were-ticked-or-whose-related-specs-changed.org
+    (the catalog side of SSR-AREQ5).
+  - Searched issues/ and the audit ledger for "MilestonesRenderer",
+    "milestones-source", "SSR-AREQ14": none.
+
+* Confirmation
+  Not yet confirmed. Test idea (spec-renderers.test.ts has the catalog
+  version, "a modified file whose patch does not apply is marked edited, without
+  fields", :171-190): build a loaded milestones document whose file is
+  =modified= with a patch that does not apply to the head; =milestonesInput= returns
+  an empty =changes= map, where every milestone (or at least the file) should read
+  =edited=. A second assertion that MilestonesRenderer renders a "Changes only"
+  control fails today too. Control: the catalog test at :171-190 passes on
+  the same unapplied-patch input, and a milestones file whose patch applies
+  yields chips.

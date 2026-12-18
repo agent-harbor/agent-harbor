@@ -106,6 +106,13 @@ pub enum SessionCommands {
     /// Recorded on the session's timeline as `priority_changed` and broadcast
     /// to every open view. See `specs/Inbox-Prioritization.md`.
     Priority(SessionPriorityArgs),
+    /// Append one notification to a session's channel, without a turn.
+    ///
+    /// For the operator's own tools (the fleet's question tool): the event is
+    /// appended to the session's queue, so an attached `ah agent
+    /// notifications` writes it as one line at once. No turn, fork or
+    /// snapshot. See `specs/Agent-Notification-Channel.md` ANC-AREQ8.
+    Notify(SessionNotifyArgs),
     /// Rename a live session: give it a new name in its handle's scope.
     ///
     /// The name is a slug (lowercase letters, digits, `.`, `_` and `-`, with
@@ -469,6 +476,71 @@ pub struct SessionPriorityArgs {
     /// The new level: urgent, high, normal or low.
     #[arg(value_enum)]
     pub level: ah_domain_types::SessionPriority,
+}
+
+/// Args for `ah session notify <SESSION_ID> --kind <KIND> --summary <TEXT>`
+/// (`specs/CLI/session.md` § ah session notify, ANC-AREQ8).
+#[derive(Args, Clone)]
+pub struct SessionNotifyArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to notify.
+    pub session_id: String,
+    /// fleet_ask.answered, fleet_ask.commented or fleet_ask.triage.
+    #[arg(long)]
+    pub kind: String,
+    /// One line saying what happened (at most 500 characters are kept).
+    #[arg(long)]
+    pub summary: String,
+    /// The command that turns the event into detail.
+    #[arg(long = "follow-up", value_name = "CMD")]
+    pub follow_up: Option<String>,
+    /// A JSON value (at most 4096 bytes); checked by the server, not streamed.
+    #[arg(long, value_name = "JSON")]
+    pub payload: Option<String>,
+    /// The tool sending it (the event's source is operator_tool:<NAME>).
+    #[arg(long, value_name = "NAME")]
+    pub source: Option<String>,
+    /// A retry with the same key appends nothing.
+    #[arg(long = "idempotency-key", value_name = "KEY")]
+    pub idempotency_key: Option<String>,
+}
+
+/// The request `ah session notify` sends: the flags as they were given, the
+/// payload parsed as JSON.
+pub fn session_notification_request(
+    args: &SessionNotifyArgs,
+) -> anyhow::Result<ah_rest_api_contract::SessionNotificationRequest> {
+    let payload = match args.payload.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            serde_json::from_str::<serde_json::Value>(raw)
+                .map_err(|error| anyhow::anyhow!("--payload is not JSON: {error}"))?,
+        ),
+    };
+    Ok(ah_rest_api_contract::SessionNotificationRequest {
+        kind: args.kind.clone(),
+        summary: args.summary.clone(),
+        follow_up: args.follow_up.clone(),
+        payload,
+        source: args.source.clone(),
+        idempotency_key: args.idempotency_key.clone(),
+    })
+}
+
+/// The line `ah session notify` prints without `--json`.
+#[must_use]
+pub fn format_session_notified(
+    answer: &ah_rest_api_contract::SessionNotificationResponse,
+) -> String {
+    let mut line = format!("notified {} event {}", answer.session_id, answer.event_id);
+    if answer.replayed {
+        line.push_str(" (already recorded)");
+    }
+    if !answer.reader_present {
+        line.push_str(" (no reader attached)");
+    }
+    line
 }
 
 /// `ah session rename <SESSION> <NAME>` (`specs/Session-Handles.md` SH-AREQ8).
@@ -1507,11 +1579,40 @@ pub async fn handle_session_command(
         SessionCommands::Prompt(args) => {
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
+            // ANC-AREQ7: inside a session, the session sends as itself to its
+            // own daemon, and a message to another server is tagged as the
+            // client's claim.
+            let sender = prompt_sender_from(
+                std::env::var("AH_SESSION_ID").ok().filter(|id| !id.trim().is_empty()),
+                &crate::rest_cli::resolve_target_endpoint(&args.rest, config),
+                crate::history_cmd::client::session_credentials_from_env()?,
+                &ah_domain_types::session_handle::this_host_qualifier(),
+            );
+            let prompt = match &sender {
+                PromptSender::Claim { tag } => format!("{tag}\n{prompt}"),
+                _ => prompt,
+            };
             let request = SessionPromptRequest {
                 prompt,
                 from,
                 operation_id: args.operation_id.clone(),
             };
+            if let PromptSender::OwnSession { base, token } = &sender {
+                let client = ah_rest_client::RestClient::from_url(
+                    base,
+                    ah_rest_client::AuthConfig {
+                        method: ah_rest_client::AuthMethod::SessionToken(token.to_string()),
+                        ..ah_rest_client::AuthConfig::default()
+                    },
+                )?;
+                let response = client.prompt_session(&args.session_id, &request).await?;
+                if json {
+                    print_json(&response)?;
+                } else if response.accepted {
+                    write_stdout_line(response.prompt_status.as_deref().unwrap_or("accepted"))?;
+                }
+                return prompt_outcome(&args.session_id, &response);
+            }
             // Federated-Remote-Daemon M3: a session on a connected server is
             // prompted through the local daemon's pooled connection.
             let brokered = Box::pin(crate::session_broker::broker_session_operation(
@@ -1665,6 +1766,20 @@ pub async fn handle_session_command(
                     "{} priority {}",
                     args.session_id, session.session.priority
                 ))
+            }
+        }
+        SessionCommands::Notify(args) => {
+            // `POST /api/v1/sessions/{id}/notifications` on the resolved
+            // server (ANC-AREQ8): the server appends to the session's queue
+            // and wakes its readers. Never a direct database write, so the
+            // daemon, a hub and a remote server behave alike.
+            let request = session_notification_request(&args)?;
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let answer = target.rest_client().notify_session(&args.session_id, &request).await?;
+            if json {
+                print_json_value(serde_json::to_value(&answer)?)
+            } else {
+                write_stdout_line(format_session_notified(&answer))
             }
         }
         SessionCommands::Rename(args) => {
@@ -2403,6 +2518,7 @@ fn session_id_slots(
             }
         }
         SessionCommands::Priority(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Notify(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Rename(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -3917,9 +4033,14 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // An async channel: this function runs on the runtime, and waiting here
     // must not take a worker thread from it.
     let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+    // Closed when the follower thread is done, its runtime and tasks
+    // dropped: the viewer's exit waits on it with a bound.
+    let (bridge_done_tx, bridge_done_rx) = tokio::sync::oneshot::channel::<()>();
     let bridge = std::thread::Builder::new()
         .name("ah-session-view-follower".to_string())
         .spawn(move || {
+            // Declared first, so it is dropped last.
+            let _bridge_done = bridge_done_tx;
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
@@ -4035,11 +4156,23 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // The event stream follows a live session indefinitely; the viewer is gone.
     event_feed.abort();
     moment_index_fetch.abort();
-    // The follower thread exits when its stdio pipes close (viewer dropped) or the
-    // remote session ends; join best-effort so we don't leak it.
-    join_bridge(bridge).await;
+    // The follower stops once the viewer is gone (its keystroke sender
+    // closed) or has already stopped with the session. Its end is waited for
+    // with a bound, so a follower that does not stop never keeps `ah` from
+    // exiting (`specs/CLI/session.md` § "Leaving the viewer").
+    match tokio::time::timeout(SESSION_VIEW_FOLLOWER_STOP_WAIT, bridge_done_rx).await {
+        Ok(_) => join_bridge(bridge).await,
+        Err(_) => tracing::warn!(
+            wait = ?SESSION_VIEW_FOLLOWER_STOP_WAIT,
+            "session view: the follower did not stop after the viewer closed; exiting without it"
+        ),
+    }
     result
 }
+
+/// How long `ah session view` waits, once its viewer has closed, for the
+/// follower to stop (`specs/CLI/session.md` § "Leaving the viewer").
+const SESSION_VIEW_FOLLOWER_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `session_id`'s agent and its version, from the session record; the viewer
 /// names the agent by its concise display name
@@ -4563,14 +4696,18 @@ pub async fn follow_session_view_stream(
         sent: Arc::clone(&chunks_sent),
     };
 
-    // Keystroke pump: crossbeam-free tokio mpsc → follower stdin.
-    let keystroke_pump = tokio::spawn(async move {
+    // Keystroke pump: crossbeam-free tokio mpsc → follower stdin. It returns
+    // `true` once every keystroke sender is gone, which is how the follower
+    // learns that the viewer has gone (`specs/CLI/session.md` § "Leaving the
+    // viewer"), and `false` when the follower stopped reading its stdin.
+    let mut keystroke_pump = tokio::spawn(async move {
         while let Some(bytes) = keystroke_rx.recv().await {
             if stdin_writer.write_all(&bytes).await.is_err() {
-                break;
+                return false;
             }
             let _ = stdin_writer.flush().await;
         }
+        true
     });
 
     // The follower reports a size after it wrote the output before it, so
@@ -4592,7 +4729,7 @@ pub async fn follow_session_view_stream(
         stdin: follower_stdin,
         stdout: follower_stdout,
     };
-    let result = run_follower_with_options(
+    let follower = run_follower_with_options(
         stream,
         stdio,
         FollowerOptions {
@@ -4608,8 +4745,24 @@ pub async fn follow_session_view_stream(
             request_screen_backlog: true,
             ..FollowerOptions::default()
         },
-    )
-    .await;
+    );
+    // The follower by itself ends only when the session does. A viewer that
+    // detaches from a quiet session gives it nothing to notice: its output
+    // channel fails only on the next write, and its stdin closing only stops
+    // its writer. So the viewer's leaving ends it here.
+    let viewer_gone = async {
+        match (&mut keystroke_pump).await {
+            Ok(true) => {}
+            _ => std::future::pending::<()>().await,
+        }
+    };
+    let result = tokio::select! {
+        result = follower => result,
+        () = viewer_gone => {
+            tracing::debug!("session view: the viewer has gone; stopping its follower");
+            Ok(())
+        }
+    };
     keystroke_pump.abort();
     result
 }
@@ -6276,6 +6429,46 @@ fn origin_busy_message(session_id: &str, retry_after: u64) -> String {
     )
 }
 
+/// How `ah session prompt` sends (ANC-AREQ7, "The fallback mimics the fleet
+/// tooling").
+#[derive(Debug, PartialEq, Eq)]
+enum PromptSender {
+    /// Inside a session, to the daemon that launched it: as the session
+    /// itself, with its capability token, through its session listener
+    /// (`base`). The server records the sender and tags the message.
+    OwnSession {
+        base: String,
+        token: zeroize::Zeroizing<String>,
+    },
+    /// Inside a session, to another server, where its token means nothing:
+    /// the text opens with `tag`, worded as the client's claim.
+    Claim { tag: String },
+    /// Not inside a session: a person's prompt, untagged.
+    Person,
+}
+
+/// [`PromptSender`] for a process whose session is `session_id` (its
+/// `AH_SESSION_ID`), sending to `target`, holding the session's listener and
+/// token (`credentials`) on host `host`.
+fn prompt_sender_from(
+    session_id: Option<String>,
+    target: &crate::rest_cli::TargetEndpoint,
+    credentials: Option<(String, zeroize::Zeroizing<String>)>,
+    host: &str,
+) -> PromptSender {
+    let Some(session_id) = session_id else {
+        return PromptSender::Person;
+    };
+    if matches!(target, crate::rest_cli::TargetEndpoint::LocalDaemon) {
+        if let Some((base, token)) = credentials {
+            return PromptSender::OwnSession { base, token };
+        }
+    }
+    PromptSender::Claim {
+        tag: ah_rest_api_contract::agent_message_claim_tag(&session_id, Some(host)),
+    }
+}
+
 /// Wait for the answer of the machine running a direct session to a prompt the
 /// server answered `relayed` for: follow the session's event stream for the
 /// `prompt_delivery` of `request.operation_id`. Once following, the prompt is
@@ -7378,6 +7571,69 @@ mod local_session_socket_dir_tests {
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are
 /// resolved on the server `ah session watch --server` names, the one its
 /// panes will follow them on.
+#[cfg(test)]
+mod prompt_sender_tests {
+    use super::*;
+    use crate::rest_cli::TargetEndpoint;
+
+    fn credentials() -> Option<(String, zeroize::Zeroizing<String>)> {
+        Some((
+            "http://127.0.0.1:7/".to_string(),
+            zeroize::Zeroizing::new("tok".to_string()),
+        ))
+    }
+
+    /// ANC-AREQ7: inside a session, a prompt to its own daemon is sent as
+    /// the session; one to another server is tagged as the client's claim;
+    /// outside a session it is a person's, untagged.
+    #[test]
+    fn a_session_sends_as_itself_at_home_and_as_a_claim_elsewhere() {
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::OwnSession {
+                base: "http://127.0.0.1:7/".to_string(),
+                token: zeroize::Zeroizing::new("tok".to_string()),
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses_a".to_string()),
+                &TargetEndpoint::Configured("https://hub".to_string()),
+                credentials(),
+                "lab-01"
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses_a (lab-01), as the sending client says; not typed \
+                      by the operator]"
+                    .to_string()
+            }
+        );
+        assert_eq!(
+            prompt_sender_from(
+                Some("ses]\n[a".to_string()),
+                &TargetEndpoint::LocalDaemon,
+                None,
+                ""
+            ),
+            PromptSender::Claim {
+                tag: "[agent message from ses___a (host not reported), as the sending client \
+                      says; not typed by the operator]"
+                    .to_string()
+            },
+            "no token: a claim, its names reduced"
+        );
+        assert_eq!(
+            prompt_sender_from(None, &TargetEndpoint::LocalDaemon, credentials(), "lab-01"),
+            PromptSender::Person
+        );
+    }
+}
+
 #[cfg(test)]
 mod relayed_prompt_tests {
     use super::*;
@@ -10342,7 +10598,15 @@ mod approve_budget_tests {
                     scope: ah_local_db::FragmentScope::Org,
                     scope_key: String::new(),
                     fragment_name: "m5b-org".to_string(),
-                    document: org(),
+                    // The campaign's $10.00 cap is the server's policy too:
+                    // a pause no current cap blocks is released, not refused
+                    // (`specs/Spend-Circuit-Breakers.md` § "Release when no
+                    // cap blocks").
+                    document: {
+                        let mut document = org();
+                        document["spend"] = serde_json::json!({ "per_campaign_usd": 10 });
+                        document
+                    },
                     enforced: Vec::new(),
                     updated_by: None,
                 },

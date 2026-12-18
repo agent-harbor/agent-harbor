@@ -822,24 +822,11 @@ pub(crate) fn layer_origin(
 
 /// Where the built-in defaults layer came from: the built-in Extensions that
 /// declared a default enablement, each with its `ah-lib://` reference and the
-/// overlay-chain tier it resolved from, and the shipped model tiers.
+/// overlay-chain tier it resolved from.
 fn builtin_defaults_origin(resolved: &crate::config::ConfigResult) -> Option<String> {
-    let (tiers, extensions): (Vec<_>, Vec<_>) = resolved
-        .builtin_defaults
-        .iter()
-        .partition(|(name, _)| name == crate::config::BUILTIN_MODEL_TIERS_DEFAULTS);
-    let mut parts = Vec::new();
-    if !extensions.is_empty() {
-        let listed: Vec<&str> = extensions.iter().map(|(_, origin)| origin.as_str()).collect();
-        parts.push(format!(
-            "built-in Extension defaults: {}",
-            listed.join(", ")
-        ));
-    }
-    for (_, origin) in tiers {
-        parts.push(format!("built-in model tiers: {origin}"));
-    }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    let listed: Vec<&str> =
+        resolved.builtin_defaults.iter().map(|(_, origin)| origin.as_str()).collect();
+    (!listed.is_empty()).then(|| format!("built-in Extension defaults: {}", listed.join(", ")))
 }
 
 /// The workspace configuration source and every layer's location and load

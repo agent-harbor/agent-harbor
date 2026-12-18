@@ -22,6 +22,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { OrgConfigPageView } from '~/pages/portal/OrgConfigPageView';
@@ -35,7 +36,7 @@ export default function OrgConfigRoute() {
   });
   return (
     <>
-      <Title>Organization &amp; People - Agent Harbor</Title>
+      <Title>{format(t`Organization & People - Agent Harbor`)}</Title>
       <OrgConfigPageView vm={vm} />
     </>
   );

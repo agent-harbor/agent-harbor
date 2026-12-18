@@ -1,0 +1,51 @@
+#+TITLE: The detach decision reads agents.detach without the global --config file, and ranks AH_DETACH_AGENTS above --config, contrary to the stated precedence chain
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-cli/src/detach.rs, crates/ah-cli/src/session_progress.rs, crates/ah-cli/src/common_agent_flags.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-cli::detach
+  :END:
+
+* Observed
+  Spec, specs/Auto-Daemonization.md § Choosing foreground or detached, lines 2064–2073@0abed1535a: "Resolved through
+  the standard chain in Configuration.md §"Configuration Layers and Precedence" — CLI flags > `--config` > `AH_*` env
+  > repo-user > repo > user > system", with `agents.detach` settable in "Config (any scope)".
+  (specs/Configuration.md:375–379 puts `--config` above environment variables.)
+
+  Code: `detach_requested` (crates/ah-cli/src/detach.rs:324–341@0abed1535a) passes
+  `config: crate::session_progress::config_string(repo_root, DETACH_CONFIG_KEY)`; `config_value`
+  (crates/ah-cli/src/session_progress.rs:1234–1236) calls `crate::config::load_config(repo, None, None)` — the
+  `cli_config` argument (the global `--config` path, `load_config` signature at crates/ah-cli/src/config.rs:697–701)
+  is `None`, so an `agents.detach` set in a `--config` file is never seen. And `resolve_detach`
+  (common_agent_flags.rs:1880–1885) takes `AH_DETACH_AGENTS` first and the config value only `or_else`, so even if
+  `--config` were loaded the environment would beat it.
+
+* Expected
+  `ah --config f.toml claude ...` with `agents.detach = "always"` in f.toml detaches; with `AH_DETACH_AGENTS=never`
+  also set, `--config` wins (spec line 2066).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read: detach.rs 318–342, session_progress.rs 1233–1257,
+  config.rs 697–703, main.rs 598–605 (where the global `cli.config` is loaded for other purposes),
+  common_agent_flags.rs 1866–1892.
+
+  Re-checked at f358c1fb7f: still present. =config_value= is now at session_progress.rs:1239–1241 and
+  =load_config= at config.rs:654–658; main.rs:603 still loads the global =cli.config= for other purposes.
+
+* Suggested direction
+  Thread the global `--config` path (and its precedence) into the detach inputs, e.g. resolve `agents.detach` from
+  the already-loaded `ConfigResult` in main and map `AH_DETACH_AGENTS` into the env layer, so one merge decides. Or
+  amend the spec to say `--config` is not consulted.
+
+* Related
+  specs/Configuration.md § Configuration Layers and Precedence.
+
+* Confirmation
+  Not yet confirmed. Integration test in crates/ah-cli/tests: write f.toml with `[agents] detach = "always"`, run
+  `ah --config f.toml claude --non-interactive "x"` with a stub agent and no TTY, no `AH_DETACH_AGENTS`; expected:
+  coordinate block, actual: foreground run. Second case: add `AH_DETACH_AGENTS=never` and f.toml `always`; expected
+  detach (--config > env). All platforms with the detach path (Unix).

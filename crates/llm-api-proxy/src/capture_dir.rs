@@ -5,8 +5,9 @@
 //! and its CA copy to (`specs/Remote-LLM-Proxy-Launch.md` § "The relay's tunnel
 //! log (decision Q104)", and decision Q115 for the directories above it).
 //!
-//! By default it is `$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`
-//! ([`default_out_dir`]). The session directory was always made owner-only,
+//! By default it is `<root>/<agent>/<session>/` ([`default_out_dir`]), the
+//! root on disk in the user's cache directory (LRC-AREQ8,
+//! [`default_capture_root`]). The session directory was always made owner-only,
 //! but the two above it were created with the process's umask, so on a
 //! macOS device `request-capture/` and `request-capture/claude/` were
 //! `drwxr-xr-x` and any local user could list the session ids under them.
@@ -16,9 +17,14 @@
 //! their own directories under it, and listing it shows only their names.
 //!
 //! The launch's long-lived process holds its directory with a BSD lock for
-//! the session's whole life ([`hold_launch_dir`]), so the `/tmp` cleaner,
-//! which ages files at ten days, does not delete the CA copy the agent's
+//! the session's whole life ([`hold_launch_dir`]), so an age-based cleaner
+//! (the `/tmp` cleaner where an operator moved the root there, or
+//! [`remove_expired_session_dirs`]) does not delete the CA copy the agent's
 //! trust variables name while the session still runs.
+//!
+//! A closed session's directory is removed once its last write is older
+//! than the retention period (LRC-AREQ8, `llm-proxy.capture-retention-days`),
+//! by the next launch ([`remove_expired_session_dirs`]).
 
 use std::io;
 use std::path::Path;
@@ -149,6 +155,139 @@ pub fn hold_launch_dir_or_warn(dir: &Path) -> Option<LaunchDirHold> {
             None
         }
     }
+}
+
+/// The per-request `plaintext/` writer as the capture wrapper
+/// (`raw-tls-mitm-launch`) configures it (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ8): the bodies it keeps capped at `max_bytes`, and an exchange's
+/// files removed once its events went to a connected recorder, unless the
+/// session asked for request fixtures (`--request-fixtures`).
+///
+/// The fixtures exception (operator decision of 2026-12-13): the request log
+/// keeps only inference requests, so the bodies of the other requests an
+/// agent sends exist only in `plaintext/` (Amp's thread-actor WebSocket,
+/// Cursor CLI's Connect RPC `BidiAppend`), and the fixtures' readers, the
+/// SAC-M8 agent matrix among them, read them there. The files are written
+/// with the capture's credential redaction (`specs/LLM-Request-Capture.md`
+/// § "Captured Data Model") and stay within the cap.
+pub fn launch_plaintext_artifacts(
+    dir: ah_config_types::monitoring::PlaintextArtifactDir,
+    max_bytes: u64,
+    request_fixtures: bool,
+) -> ah_config_types::monitoring::PlaintextArtifactDir {
+    let dir = dir.with_max_bytes(max_bytes);
+    if request_fixtures {
+        dir
+    } else {
+        dir.removing_recorded_exchanges()
+    }
+}
+
+/// Remove every session directory under `root` (`<root>/<agent>/<session>/`)
+/// whose last write is at least `retention` before `now`, and that no launch
+/// holds ([`hold_launch_dir`]): LRC-AREQ8's retention, run by each launch
+/// before it creates its own directory. Returns the directories removed.
+///
+/// The last write is the newest modification time of the directory and of
+/// the entries in it: appending to `captures.ndjson` moves the file's, and
+/// adding or removing a body moves `plaintext/`'s. A live session is
+/// recognised by its hold: the sweep takes the same exclusive lock an
+/// age-based cleaner takes, without waiting, and leaves a directory whose
+/// lock is refused. A symbolic link is never followed or removed, and an
+/// entry that cannot be read or removed is logged and left; the launch goes
+/// on either way.
+pub fn remove_expired_session_dirs(
+    root: &Path,
+    retention: std::time::Duration,
+    now: std::time::SystemTime,
+) -> Vec<std::path::PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(agents) = std::fs::read_dir(root) else {
+        return removed;
+    };
+    for agent in agents.flatten() {
+        if !agent.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(sessions) = std::fs::read_dir(agent.path()) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            if !session.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let dir = session.path();
+            let Some(last_write) = last_write(&dir) else {
+                continue;
+            };
+            let age = now.duration_since(last_write).unwrap_or_default();
+            if age < retention {
+                continue;
+            }
+            match remove_unless_held(&dir) {
+                Ok(true) => {
+                    tracing::info!(
+                        dir = %dir.display(),
+                        age_days = age.as_secs() / 86_400,
+                        "removed a closed session's capture directory past its retention"
+                    );
+                    removed.push(dir);
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    dir = %dir.display(),
+                    %error,
+                    "cannot remove a capture directory past its retention"
+                ),
+            }
+        }
+    }
+    removed
+}
+
+/// The newest modification time of `dir` and of its entries.
+fn last_write(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = std::fs::symlink_metadata(dir).and_then(|meta| meta.modified()).ok()?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
+                newest = newest.max(modified);
+            }
+        }
+    }
+    Some(newest)
+}
+
+/// Remove `dir` unless a launch holds it; `Ok(false)` when one does.
+#[cfg(unix)]
+fn remove_unless_held(dir: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(dir)?;
+    // SAFETY: `flock` on a descriptor this function owns, open for the call.
+    if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    // Removed while the lock is held, so a launch cannot take the directory
+    // between the check and the removal.
+    std::fs::remove_dir_all(dir)?;
+    Ok(true)
+}
+
+/// Remove `dir`: a platform without BSD locks has no hold to honour, and a
+/// live launch's open files make the removal fail there instead.
+#[cfg(not(unix))]
+fn remove_unless_held(dir: &Path) -> io::Result<bool> {
+    std::fs::remove_dir_all(dir)?;
+    Ok(true)
 }
 
 /// Make `dir` owner-only when it is a directory of this user (not a link)
@@ -317,6 +456,56 @@ mod tests {
         );
         drop(second);
         assert!(cleaner_could_lock(&dir), "released with the last hold");
+    }
+
+    /// LRC-AREQ8 retention: a closed session's directory whose last write
+    /// is older than the period is removed; one inside the period, and a
+    /// live one (held by its launch) however old, are kept.
+    #[test]
+    fn a_closed_session_directory_is_removed_after_the_retention_period() {
+        let temp = tempfile::tempdir().expect("dir");
+        let root = temp.path().join("request-capture");
+        let day = std::time::Duration::from_secs(86_400);
+        let now = std::time::SystemTime::now();
+        let make = |name: &str, age: std::time::Duration| {
+            let dir = root.join("claude").join(name);
+            create_private_dir_all_under(&dir.join("plaintext"), &root).expect("create");
+            std::fs::write(dir.join("captures.ndjson"), "{}\n").expect("write");
+            std::fs::write(dir.join("plaintext").join("0001.request.body"), "b").expect("write");
+            for path in [
+                dir.join("plaintext").join("0001.request.body"),
+                dir.join("plaintext"),
+                dir.join("captures.ndjson"),
+                dir.clone(),
+            ] {
+                std::fs::File::open(&path).expect("open").set_modified(now - age).expect("age");
+            }
+            dir
+        };
+        let expired = make("expired", 31 * day);
+        let recent = make("recent", 29 * day);
+        let live = make("live", 90 * day);
+        let touched = make("touched", 40 * day);
+        // A write inside the period to one file is the directory's last write.
+        std::fs::File::open(touched.join("captures.ndjson"))
+            .expect("open")
+            .set_modified(now - day)
+            .expect("touch");
+
+        let hold = hold_launch_dir(&live).expect("hold");
+        let removed = remove_expired_session_dirs(&root, 30 * day, now);
+        assert_eq!(removed, vec![expired.clone()]);
+        assert!(!expired.exists(), "past the period and closed: removed");
+        assert!(recent.exists(), "inside the period: kept");
+        assert!(
+            touched.exists(),
+            "its newest write is inside the period: kept"
+        );
+        assert!(live.exists(), "held by its launch: kept however old");
+
+        drop(hold);
+        let removed = remove_expired_session_dirs(&root, 30 * day, now);
+        assert_eq!(removed, vec![live.clone()], "closed now, so removed");
     }
 
     /// A launch directory that does not exist cannot be held, and says so

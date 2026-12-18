@@ -15,6 +15,10 @@ blake3 = { workspace = true }
 cpal = "0.17"
 dirs = { workspace = true }
 futures = { workspace = true }
+# The operating system's random number generator, for the read-back nonces of
+# the ambient commit gate (src/ambient_commit.rs); the version other crates
+# here use for secrets (ah-key-custody, ah-sudo-broker).
+getrandom = "0.3"
 hound = "3.5"
 libc = { workspace = true }
 serde = { workspace = true }

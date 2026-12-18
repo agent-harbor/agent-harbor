@@ -1,0 +1,60 @@
+#+TITLE: The SaaS connectors spec names the retired REST =extras.with= field and pre-rename paths
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/Department-SaaS-Connectors.md
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/Department-SaaS-Connectors.md:7104@3f2dea326c= (§ "=--with= Selection")
+  lists "the REST =extras.with= of a task" among the surfaces
+  taking =--with=. The REST server refuses that field:
+  =crates/ah-rest-server/src/handlers/tasks.rs:1001@3f2dea326c=
+  (=RETIRED_EXTRAS_KEY_REFUSAL=): "the per-task Extension overrides are the
+  field \"extensions\"; \"extras\" is its retired name and is not read". The
+  contract field is =CreateTaskRequest.extensions=
+  (=crates/ah-rest-api-contract/src/types.rs:2736=).
+
+  The same spec still names pre-rename symbols and files:
+
+  - =ExtraManifest= (:144, :1810, :7396) is now =ExtensionManifest= (=crates/ah-extensions/src/schema.rs:1795=).
+  - =crates/ah-cli/src/extras/gateway.rs= and =extras/connector_call.rs= (:2924, :7396, :7397, :7412, :7438-7440) are now =crates/ah-cli/src/extensions/...=; the =extras/= paths do not exist at the tip.
+  - :2638 says a hand-off sends the selection "as the target's =extras=".
+
+  Severity: low. Spec defect.
+
+* Expected
+
+  The spec should name the field the server reads (=extensions.with=)
+  and the current symbols and paths. The behaviour itself (refusing the
+  retired key) is what the Extensions rename decided.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item SAAS-2 in
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-11-28-drop-the-retired-extras-key-of-a-role-after-one-release.org= (the config-key rename, not this spec's wording).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: it is documentation text the code
+  has moved past. It is confirmed by an independent reader re-checking the
+  quotes in * Observed against the cited code at the current tip, and
+  closed by the edit to the document. The reader's checks:
+  =POST /api/v1/tasks= with ={"extras":{"with":["stripe-finance"]}}= is
+  refused with the message above, and
+  =git cat-file -e 3f2dea326c:crates/ah-cli/src/extras/gateway.rs= fails.

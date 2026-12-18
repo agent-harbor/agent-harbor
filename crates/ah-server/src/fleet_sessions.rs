@@ -212,7 +212,13 @@ impl UpstreamBroker {
         let stream = client
             .open_event_stream_with_headers(&path, headers)
             .await
-            .map_err(|error| upstream_error(server, error))?;
+            .map_err(|error| upstream_error(server, error))?
+            // Counted on the server's connection until the relay drops it.
+            .holding(
+                self.pool()
+                    .open_streams()
+                    .open(server, crate::open_streams::UpstreamStreamKind::FleetEvents),
+            );
         let frames = futures_util::stream::unfold(stream, |mut stream| async move {
             loop {
                 match stream.next().await? {
@@ -310,6 +316,24 @@ impl UpstreamBroker {
         let client = self.fleet_client(server)?;
         client
             .prompt_session(session_id, request)
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Answer the question `server`'s session `session_id` holds under
+    /// `request_id` (its `POST /api/v1/sessions/{id}/feedback/{request}/respond`)
+    /// over the pooled connection: an answer the daemon was sent for a fleet
+    /// session's inbox item.
+    pub async fn fleet_respond_to_question(
+        &self,
+        server: &str,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .respond_to_session_question(session_id, request_id, request)
             .await
             .map_err(|error| upstream_error(server, error))
     }

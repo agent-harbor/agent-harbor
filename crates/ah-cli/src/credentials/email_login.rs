@@ -51,6 +51,10 @@ use zeroize::Zeroizing;
 
 use super::email_forwarding::{RestLoginMailChannel, resolve_client};
 use super::email_forwarding_agent::TerminalOperator;
+use super::email_forwarding_apple_mail::{
+    AppleMailLoginLinkInbox, AppleMailStore, LOCAL_MAIL_HOST, LocalMailHost, MailHost,
+    OsascriptMailApp, RemoteMailHost,
+};
 use super::email_forwarding_imap::{
     FileImapReadAudit, IMAP_FACTOR_LABEL, ImapLoginLinkInbox, ImapTlsArg, load_factor,
     production_tls,
@@ -78,6 +82,9 @@ pub enum LoginChannelArg {
     LoginMailbox,
     /// The opt-in IMAP-read inbox (`setup --mode imap-read`).
     ImapRead,
+    /// Apple Mail's store on this Mac (the sign-in mail Mail.app already
+    /// syncs; needs Full Disk Access).
+    AppleMail,
 }
 
 /// The `login` options.
@@ -117,6 +124,21 @@ pub struct ClaudeLoginArgs {
     /// account's recorded server.
     #[arg(long)]
     pub server: Option<String>,
+    /// `--channel apple-mail`: the Macs whose Mail.app holds the account's
+    /// sign-in mail: `local` (this host, read by this process) and ssh
+    /// hosts, polled together (default: `local`).
+    #[arg(
+        long = "mail-host",
+        value_name = "HOST",
+        env = "AH_APPLE_MAIL_HOSTS",
+        value_delimiter = ','
+    )]
+    pub mail_hosts: Vec<String>,
+    /// Request the sign-in mail even when the profile looks signed in, on
+    /// Claude's re-authentication page (`/login?reauth=1`): what a re-login
+    /// does when the consent page asks the profile to sign in again.
+    #[arg(long)]
+    pub force_sign_in: bool,
 }
 
 /// Which channel a run takes its mail from.
@@ -129,6 +151,8 @@ pub enum ChannelChoice {
     },
     /// The IMAP-read inbox.
     ImapRead,
+    /// Apple Mail's stores on the listed hosts (`local` and ssh hosts).
+    AppleMail,
 }
 
 impl ChannelChoice {
@@ -137,6 +161,7 @@ impl ChannelChoice {
         match self {
             Self::LoginMailbox { .. } => "login-mailbox",
             Self::ImapRead => "imap-read",
+            Self::AppleMail => "apple-mail",
         }
     }
 }
@@ -161,6 +186,8 @@ pub struct LoginContext<'a> {
     pub profile: &'a dyn Fn(&str) -> Option<ProfileMetadata>,
     /// Whether the account has the IMAP-read factor.
     pub has_imap_factor: bool,
+    /// Whether this host has an Apple Mail store (macOS, `~/Library/Mail`).
+    pub has_apple_mail: bool,
 }
 
 /// The username a profile expects on `origin`, if one is recorded.
@@ -227,8 +254,14 @@ pub fn plan_claude_login(
             server: args.server.clone().or_else(|| account.login_mailbox_server.clone()),
         },
         LoginChannelArg::ImapRead => ChannelChoice::ImapRead,
+        LoginChannelArg::AppleMail => ChannelChoice::AppleMail,
         LoginChannelArg::Auto => {
-            if args.server.is_some() || account.login_mailbox_server.is_some() {
+            // Where Mail.app holds every account's sign-in mail, it is the
+            // channel (CLD-AREQ6); a named server still selects the login
+            // mailbox.
+            if (context.has_apple_mail || !args.mail_hosts.is_empty()) && args.server.is_none() {
+                ChannelChoice::AppleMail
+            } else if args.server.is_some() || account.login_mailbox_server.is_some() {
                 ChannelChoice::LoginMailbox {
                     server: args.server.clone().or_else(|| account.login_mailbox_server.clone()),
                 }
@@ -244,8 +277,16 @@ pub fn plan_claude_login(
             }
         }
     };
-    if channel == ChannelChoice::ImapRead && args.server.is_some() {
-        bail!("--server needs --channel login-mailbox (IMAP read uses no server)");
+    if matches!(channel, ChannelChoice::ImapRead | ChannelChoice::AppleMail)
+        && args.server.is_some()
+    {
+        bail!(
+            "--server needs --channel login-mailbox ({} uses no server)",
+            channel.name()
+        );
+    }
+    if channel != ChannelChoice::AppleMail && !args.mail_hosts.is_empty() {
+        bail!("--mail-host needs --channel apple-mail");
     }
     if channel != ChannelChoice::ImapRead && args.vault_passphrase.is_some() {
         bail!("--vault-passphrase needs --channel imap-read");
@@ -265,6 +306,7 @@ pub fn plan_claude_login(
         bail!("--step-up-timeout-seconds must be between 30 and 3600");
     }
     options.step_up_timeout = Some(Duration::from_secs(step_up));
+    options.force_sign_in = args.force_sign_in;
     Ok(ClaudeLoginPlan {
         browser_profile,
         channel,
@@ -283,22 +325,95 @@ pub async fn has_imap_factor(credentials_config: &CredentialsConfig, account: &s
     )
 }
 
+/// Whether this host has an Apple Mail store: macOS with a
+/// `~/Library/Mail` directory (whose existence is visible without Full Disk
+/// Access; reading it is not).
+pub fn has_apple_mail() -> bool {
+    cfg!(target_os = "macos") && AppleMailStore::user_mail_dir().is_some_and(|dir| dir.is_dir())
+}
+
 /// A profile's metadata by name, from the Agent Browser Profiles directory.
 pub fn read_profile(name: &str) -> Option<ProfileMetadata> {
     let dir = agent_browser_profiles::resolve_profile_dir(Some(name)).ok()?;
     agent_browser_profiles::load_profile(&dir).ok().map(|p| p.metadata)
 }
 
-/// The channel of `choice` for `account`. The IMAP-read factor is unlocked
-/// with `vault_passphrase` (flag → `AH_VAULT_PASSPHRASE` → prompt).
+/// The Apple Mail hosts of `names` (`local` and ssh hosts; `local` alone
+/// when empty), each proven readable. A host that is not is reported by its
+/// named failure (`full-disk-access-missing`, `mail-host-unreachable`, …)
+/// and left out; with none left, this fails before a window opens.
+pub async fn apple_mail_hosts(names: &[String]) -> Result<Vec<Arc<dyn MailHost>>> {
+    let names: Vec<String> = if names.is_empty() {
+        vec![LOCAL_MAIL_HOST.to_string()]
+    } else {
+        names.iter().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect()
+    };
+    let mut hosts: Vec<Arc<dyn MailHost>> = Vec::new();
+    let mut failures = Vec::new();
+    for name in names {
+        let host: Arc<dyn MailHost> = if name == LOCAL_MAIL_HOST {
+            let store = AppleMailStore::user_mail_dir()
+                .ok_or_else(|| anyhow!("no home directory (no-apple-mail-store)"))
+                .and_then(|dir| AppleMailStore::discover(&dir).map_err(|e| anyhow!("{e}")));
+            match store {
+                Ok(store) => Arc::new(LocalMailHost::new(
+                    store,
+                    Arc::new(OsascriptMailApp::default()),
+                )),
+                Err(error) => {
+                    failures.push(format!("{name}: {error}"));
+                    continue;
+                }
+            }
+        } else {
+            match RemoteMailHost::ssh(&name) {
+                Ok(host) => Arc::new(host),
+                Err(error) => {
+                    failures.push(format!("{name}: {error}"));
+                    continue;
+                }
+            }
+        };
+        match host.check_readable().await {
+            Ok(()) => hosts.push(host),
+            Err(error) => {
+                eprintln!("warning: Apple Mail host {name}: {error}");
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+    }
+    if hosts.is_empty() {
+        bail!("no Apple Mail host can be read: {}", failures.join("; "));
+    }
+    Ok(hosts)
+}
+
+/// The channel of `choice` for `account`, whose sign-in mail is addressed
+/// to `account_email` (the IMAP and Apple Mail reads take only mail to it).
+/// The IMAP-read factor is unlocked with `vault_passphrase` (flag →
+/// `AH_VAULT_PASSPHRASE` → prompt).
 pub async fn open_channel(
     config: &ConfigResult,
     credentials_config: &CredentialsConfig,
     account: &str,
+    account_email: &str,
     choice: &ChannelChoice,
     vault_passphrase: Option<String>,
+    mail_hosts: &[String],
 ) -> Result<Box<dyn LoginMailChannel>> {
     match choice {
+        ChannelChoice::AppleMail => {
+            let hosts = apple_mail_hosts(mail_hosts).await?;
+            let authenticator =
+                ah_bot_manager::adapters::email::authentication::InboundMailAuthenticator::with_system_dns()
+                    .map_err(|e| anyhow!("DNS for the DKIM check: {e}"))?;
+            Ok(Box::new(AppleMailLoginLinkInbox::new(
+                account,
+                account_email,
+                hosts,
+                authenticator,
+            )))
+        }
         ChannelChoice::LoginMailbox { server } => {
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
             Ok(Box::new(RestLoginMailChannel::new(client, account)))
@@ -322,14 +437,10 @@ pub async fn open_channel(
                 .storage_dir()
                 .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
             let audit = Arc::new(FileImapReadAudit::in_dir(&credentials_dir));
-            Ok(Box::new(ImapLoginLinkInbox::new(
-                account,
-                factor,
-                tls,
-                authenticator,
-                audit,
-                true,
-            )))
+            Ok(Box::new(
+                ImapLoginLinkInbox::new(account, factor, tls, authenticator, audit, true)
+                    .with_recipient(account_email),
+            ))
         }
     }
 }
@@ -438,14 +549,17 @@ pub async fn sign_in_account(
         &LoginContext {
             profile: &read_profile,
             has_imap_factor,
+            has_apple_mail: has_apple_mail(),
         },
     )?;
     let channel = open_channel(
         config,
         credentials_config,
         &local.name,
+        &plan.options.account_email,
         &plan.channel,
         args.vault_passphrase.clone(),
+        &args.mail_hosts,
     )
     .await?;
     let operator = TerminalOperator::default();
@@ -522,6 +636,157 @@ pub async fn run_login_command(
                 plan.channel.name()
             ),
         }
+    }
+    Ok(())
+}
+
+/// The outcome of [`apple_mail_check`] (no link, no address).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppleMailCheckReport {
+    /// Whether a sign-in mail for the address was found and accepted.
+    pub found: bool,
+    /// The mail host it was found on.
+    pub host: Option<String>,
+    /// Its authenticated sender domain.
+    pub sender_domain: Option<String>,
+    /// Whether it carried a sign-in link of the sender's shape.
+    pub link_found: bool,
+    /// The hosts that were read.
+    pub hosts: Vec<String>,
+    /// How long the check waited, in seconds.
+    pub waited_seconds: u64,
+}
+
+/// Find the Claude sign-in mail of `account_email` received since `since`
+/// on `hosts`, through the Apple Mail reader with every rule a sign-in
+/// applies (DKIM, the signed `To:`, the window, the link shape), polling
+/// every 2 seconds for at most `wait`. The link is wiped unread: nothing is
+/// printed or opened, so the sign-in is not spent.
+pub async fn apple_mail_check(
+    account_email: &str,
+    hosts: Vec<Arc<dyn MailHost>>,
+    since: chrono::DateTime<chrono::Utc>,
+    wait: Duration,
+) -> Result<AppleMailCheckReport> {
+    let names: Vec<String> = hosts.iter().map(|h| h.name().to_string()).collect();
+    let authenticator =
+        ah_bot_manager::adapters::email::authentication::InboundMailAuthenticator::with_system_dns(
+        )
+        .map_err(|e| anyhow!("DNS for the DKIM check: {e}"))?;
+    let inbox =
+        AppleMailLoginLinkInbox::new("apple-mail-check", account_email, hosts, authenticator);
+    check_with_inbox(&inbox, names, since, wait).await
+}
+
+/// [`apple_mail_check`] over a built `inbox` (tests supply their own
+/// authenticator).
+pub async fn check_with_inbox(
+    inbox: &AppleMailLoginLinkInbox,
+    hosts: Vec<String>,
+    since: chrono::DateTime<chrono::Utc>,
+    wait: Duration,
+) -> Result<AppleMailCheckReport> {
+    use ah_credentials::LoginMailChannelError;
+    use ah_credentials::claude_email_login::CLAUDE_SENDER_PROFILE;
+    let started = std::time::Instant::now();
+    let expires_at = chrono::Utc::now()
+        + chrono::Duration::from_std(wait).unwrap_or_else(|_| chrono::Duration::minutes(15));
+    let pending = inbox
+        .open_window(
+            CLAUDE_SENDER_PROFILE,
+            since,
+            expires_at,
+            super::email_forwarding_apple_mail::Baseline::Skip,
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    let mut report = AppleMailCheckReport {
+        found: false,
+        host: None,
+        sender_domain: None,
+        link_found: false,
+        hosts,
+        waited_seconds: 0,
+    };
+    loop {
+        match inbox.take(pending.nonce).await {
+            Ok(Some(mut resolved)) => {
+                report.found = true;
+                report.link_found = resolved.url.is_some();
+                report.sender_domain = Some(resolved.sender_domain.clone());
+                report.host = inbox.taken_from().await;
+                // The link is a bearer secret: wiped here, never shown.
+                if let Some(url) = resolved.url.as_mut() {
+                    zeroize::Zeroize::zeroize(url);
+                }
+                break;
+            }
+            Ok(None) | Err(LoginMailChannelError::Unavailable(_)) => {}
+            Err(LoginMailChannelError::Gone { .. }) => break,
+            Err(error) => bail!("{error}"),
+        }
+        if started.elapsed() >= wait {
+            let _ = inbox.close(pending.nonce).await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    report.waited_seconds = started.elapsed().as_secs();
+    Ok(report)
+}
+
+/// `ah credentials email-forwarding apple-mail-check`.
+pub async fn run_apple_mail_check(
+    account_email: &str,
+    mail_hosts: &[String],
+    since: Option<&str>,
+    wait_seconds: u64,
+    json: bool,
+) -> Result<()> {
+    if !(1..=900).contains(&wait_seconds) {
+        bail!("--wait-seconds must be between 1 and 900");
+    }
+    let now = chrono::Utc::now();
+    let since = match since {
+        Some(text) => chrono::DateTime::parse_from_rfc3339(text)
+            .map_err(|e| anyhow!("--since {text:?} is not an RFC 3339 time: {e}"))?
+            .with_timezone(&chrono::Utc),
+        None => now - chrono::Duration::minutes(10),
+    };
+    if since > now || now - since > chrono::Duration::hours(24) {
+        bail!("--since must be within the last 24 hours");
+    }
+    let hosts = apple_mail_hosts(mail_hosts).await?;
+    let report = apple_mail_check(
+        account_email,
+        hosts,
+        since,
+        Duration::from_secs(wait_seconds),
+    )
+    .await?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.found {
+        println!(
+            "Found the sign-in mail on {} (sender {}, link {}).",
+            report.host.as_deref().unwrap_or("?"),
+            report.sender_domain.as_deref().unwrap_or("?"),
+            if report.link_found {
+                "present"
+            } else {
+                "absent"
+            }
+        );
+    } else {
+        println!(
+            "No sign-in mail for the address on {} within {} s (no-login-mail).",
+            report.hosts.join(", "),
+            report.waited_seconds
+        );
+    }
+    if !report.found {
+        bail!("no sign-in mail found (no-login-mail)");
     }
     Ok(())
 }
@@ -636,6 +901,10 @@ impl crate::login_acquisition::UnattendedEmailLogin for ProfileEmailLogin {
         let has_imap = has_imap_factor(&self.credentials_config, &account.name).await;
         let args = ClaudeLoginArgs {
             browser_profile: Some(profile.to_string()),
+            // No command line here: the hosts come from the environment.
+            mail_hosts: std::env::var("AH_APPLE_MAIL_HOSTS")
+                .map(|hosts| hosts.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
             ..ClaudeLoginArgs::default()
         };
         let mut plan = match plan_claude_login(
@@ -644,6 +913,7 @@ impl crate::login_acquisition::UnattendedEmailLogin for ProfileEmailLogin {
             &LoginContext {
                 profile: &read_profile,
                 has_imap_factor: has_imap,
+                has_apple_mail: has_apple_mail(),
             },
         ) {
             Ok(plan) => plan,
@@ -663,8 +933,10 @@ impl crate::login_acquisition::UnattendedEmailLogin for ProfileEmailLogin {
             &self.config,
             &self.credentials_config,
             &account.name,
+            &plan.options.account_email,
             &plan.channel,
             passphrase,
+            &args.mail_hosts,
         )
         .await
         {
@@ -738,6 +1010,7 @@ mod tests {
         LoginContext {
             profile: &profile_with_user,
             has_imap_factor: imap,
+            has_apple_mail: false,
         }
     }
 
@@ -768,6 +1041,51 @@ mod tests {
         let plan = plan_claude_login(&imap_only, &ClaudeLoginArgs::default(), &context(true))
             .expect("plan");
         assert_eq!(plan.channel, ChannelChoice::ImapRead);
+        assert!(!plan.options.force_sign_in);
+    }
+
+    /// CLD-AREQ6: where Mail.app holds every account's sign-in mail, `auto`
+    /// reads it there, ahead of the login mailbox and the IMAP read; a named
+    /// `--server` still selects the login mailbox, and `--server` is refused
+    /// with `--channel apple-mail`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn auto_prefers_apple_mail_where_mail_app_holds_the_mail() {
+        let mac = LoginContext {
+            profile: &profile_with_user,
+            has_imap_factor: true,
+            has_apple_mail: true,
+        };
+        let plan =
+            plan_claude_login(&claude_account(), &ClaudeLoginArgs::default(), &mac).expect("plan");
+        assert_eq!(plan.channel, ChannelChoice::AppleMail);
+        assert_eq!(plan.channel.name(), "apple-mail");
+
+        let named_server = ClaudeLoginArgs {
+            server: Some("hub".into()),
+            ..ClaudeLoginArgs::default()
+        };
+        let plan = plan_claude_login(&claude_account(), &named_server, &mac).expect("plan");
+        assert!(matches!(plan.channel, ChannelChoice::LoginMailbox { .. }));
+
+        let refused = plan_claude_login(
+            &claude_account(),
+            &ClaudeLoginArgs {
+                channel: LoginChannelArg::AppleMail,
+                ..named_server
+            },
+            &mac,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("apple-mail uses no server"), "{refused}");
+
+        let forced = ClaudeLoginArgs {
+            force_sign_in: true,
+            ..ClaudeLoginArgs::default()
+        };
+        let plan = plan_claude_login(&claude_account(), &forced, &mac).expect("plan");
+        assert!(plan.options.force_sign_in);
     }
 
     #[test]
@@ -861,6 +1179,7 @@ mod tests {
             &LoginContext {
                 profile: &blank,
                 has_imap_factor: false,
+                has_apple_mail: false,
             },
         )
         .unwrap_err()

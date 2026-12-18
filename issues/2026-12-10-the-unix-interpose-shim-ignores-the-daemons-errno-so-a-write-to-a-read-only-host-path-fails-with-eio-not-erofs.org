@@ -1,0 +1,76 @@
+#+TITLE: The Unix interpose shim ignores the errno the daemon sends with a failed open, so a write open of a read-only host path fails with EACCES instead of EROFS
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/agentharborfs-interpose-shim/src/unix/mod.rs= (=send_fd_open_request_to_daemon=, =daemon_error_to_errno=); =crates/agentharborfs-daemon/src/daemon.rs= (=FdOpen= dispatch, =string_error_to_errno=); =crates/agentharborfs-core/src/vfs.rs= (=fd_open_inner=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS.md= (§ Path Policies); =specs/AgentHarborFS/AgentHarborFS-Core.md= (§ Path Categories and Access Policies, § FD Forwarding and Path Categories, § Interpose / FD forwarding control-plane)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  - The core refuses a write open of a read-only-passthrough path with the
+    string "Read-only filesystem: cannot write to path outside workspace"
+    (=crates/agentharborfs-core/src/vfs.rs:10532-10538@3ea0520f05=).
+  - The daemon turns that into the right errno and sends both:
+    =Response::error(format!("fd_open failed: {}", e), Some(errno))= with
+    =errno = string_error_to_errno(&e)=, which maps "Read-only filesystem"
+    to =EROFS= (=crates/agentharborfs-daemon/src/daemon.rs:5304-5311=,
+    =:799-816=).
+  - The Unix shim drops the errno. On =Response::Error(err)= it keeps only
+    the text, =format!("daemon error: {}", err.error)=
+    (=crates/agentharborfs-interpose-shim/src/unix/mod.rs:4188-4191=). It
+    then re-derives an errno with case-sensitive substring tests
+    (=daemon_error_to_errno=, =:197-276=). The EROFS rule tests for
+    lower-case "read-only filesystem" (=:213-216=), which "Read-only
+    filesystem" does not contain. The next rule, EACCES, tests for "path
+    outside workspace" (=:217-223=), which the message does contain, so the
+    shim sets =EACCES=. The open fails with =EACCES= ("Permission denied").
+  - The same loss hits the forwarding decline. The daemon sends
+    =FORWARDING_UNAVAILABLE_ERRNO= (66) for "ForwardingUnavailable"
+    (=daemon.rs:800-802=). The shim ignores it and maps the text to =EIO=.
+    "File too large for forwarding" becomes =ENOSPC=. See the companion
+    ladder draft.
+
+  Severity: wrong errno on a common path: every write to a system path outside
+  the workspace (=/usr=, =/etc=, ...) reports "Permission denied", which
+  programs treat as a permissions problem rather than a read-only location.
+
+* Expected
+
+  - =specs/AgentHarborFS/AgentHarborFS.md:239@3ea0520f05=: "*Read-only
+    passthrough*: ... writes are denied with =EROFS=."
+  - =specs/AgentHarborFS/AgentHarborFS-Core.md:126= ("Denied (EROFS)") and
+    =:144= ("Writes are rejected with =EROFS=").
+  - =AgentHarborFS-Core.md:64=: a decline is "surfaced as
+    =EFBIG=/=ERROR_NOT_SUPPORTED=".
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  - Fix: when =err.code= is present, use it (it is what the daemon
+    computed, and the wire protocol carries it for that reason). Keep the
+    substring mapper only as a fallback, and make it case-insensitive.
+  - The Windows shim already maps the structured errno
+    (=src/windows/error_map.rs=). Only the Unix shim parses text.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a Linux interpose sandbox session: =sh -c 'echo x > /usr/zz'; echo $?=
+  and =strace -e openat= the shell. Expected =EROFS= ("Read-only file
+  system"). Predicted =EACCES= ("Permission denied"). Unit level: feed
+  =daemon_error_to_errno= the daemon's exact message
+  ="daemon error: fd_open failed: Read-only filesystem: cannot write to path outside workspace"=.
+  It returns =EACCES=.

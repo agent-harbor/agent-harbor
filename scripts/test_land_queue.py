@@ -197,6 +197,7 @@ print("accepted")
 
 #: The recording gate (see the module docstring). Paths are filled in per test.
 GATE = r'''#!/usr/bin/env python3
+# reprobuild hook dispatcher (the recording gate stands in for it: the queue verifies this marker, #493)
 import subprocess, sys, time
 from pathlib import Path
 
@@ -207,7 +208,8 @@ def git(*a):
 refs = sys.stdin.read().split()
 sha = refs[1]
 tree = git("rev-parse", sha + "^{{tree}}").strip()
-files = git("ls-tree", "-r", "--name-only", sha).split()
+# Blobs only: a submodule's gitlink has no content to read here.
+files = [line.split("\t", 1)[1] for line in git("ls-tree", "-r", sha).splitlines() if line.split()[1] == "blob"]
 errors = []
 for f in files:
     if "LINT" in git("show", f"{{sha}}:{{f}}"):
@@ -348,6 +350,26 @@ LOCK_PUBLISH_500 = (
 )
 
 
+
+#: The gate log of 98cd8c77defb on nixos-ci-bare-004, 2026-12-15T13:33Z
+#: (trimmed): every gate hook passed; the repro hook's lock record was
+#: published (the store's ``latest`` had it), but the fetch right after the
+#: push still saw the old tip. reprobuild 0.2.38 also printed its certificates
+#: note, which the queue read as a dispatcher refusal.
+LOCK_PUBLISH_RACE = (
+    "repro hooks: certificates: no stored certificates for the 4 commit(s) this push introduces; nothing to propagate\n"
+    "repro check: committed solved-graph lock present (/q/agent-harbor/repro.lock)\n"
+    "safe remedy available: re-publish the workspace lock to the manifest repo \u2014 run `repro push`\n"
+    "repro check: lock publication failed: push completed but local backend HEAD is not reachable from the "
+    "fetched upstream tip\n"
+    "repro check: mode=pre-push project=agent-harbor branch=landing-queue-host\n"
+    "repro check: lock-publish-failure \u2014 run 'repro push' to publish the workspace lock to the manifest repo "
+    "and re-push [push completed but local backend HEAD is not reachable from the fetched upstream tip]\n"
+    "repro check: lock coherence is ADVISORY: nothing was blocked or changed\n"
+    "repro hooks: pre-push above was produced by /nix/store/s6hx-reprobuild-0.2.38/bin/reprobuild (resolved from installing-build).\n"
+    "error: failed to push some refs to 'https://github.com/agent-harbor/agent-harbor'\n"
+)
+
 class Harness:
     """Repositories, sessions and queue instances; shared by both test classes."""
 
@@ -421,14 +443,31 @@ class Harness:
         repo = self.clone(self.origin, f"session-{name}")
         self.run_git(repo, "checkout", "-q", "-b", name)
         if register:
-            lq.register(self.manager_store, name, f"host-{name}:{name}@mgr", "test")
+            lq.register(self.manager_store, name, f"host-{name}:{name}@mgr", "test", allow_unbound=True)
         return repo
 
-    def push(self, repo: Path, *files: tuple[str, str | None], message: str = "work") -> str:
+    def push(self, repo: Path, *files: tuple[str, str | None], message: str = "work", reviewed: bool = True) -> str:
+        """Commits ``files`` and pushes the branch; a registered branch's new tip is reviewed (#492) unless not ``reviewed``."""
+
         sha = self.write_commit(repo, dict(files), message)
         branch = self.out(repo, "symbolic-ref", "--short", "HEAD")
         self.run_git(repo, "push", "-q", "--no-verify", "origin", f"HEAD:refs/heads/{branch}")
+        if reviewed:
+            self.review(branch, sha)
         return sha
+
+    def review(self, branch: str, sha: str | None = None) -> None:
+        """Binds ``branch``'s registration to ``sha`` (default: its tip on origin), as its manager would (#492).
+
+        The longest review there is: some tests run the queue's clock a day ahead.
+        """
+
+        self.manager_store.refresh()
+        reg = self.manager_store.registration(branch)
+        if reg is None or reg.state != "active":
+            return
+        sha = sha or self.out(self.origin, "rev-parse", f"refs/heads/{branch}")
+        lq.review(self.manager_store, branch, sha, "host-boss:reviewer", "reviewer@test", ttl=lq.REVIEW_TTL_MAX_SECONDS)
 
     def agents(self) -> str:
         return self.out(self.origin, "rev-parse", "refs/heads/agents")
@@ -941,7 +980,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_notice_left_in_the_composer_is_not_sent_again_and_its_manager_is_told(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         sha = self.push(repo, ("one.rs", "x\n"))
         q = self.make_queue()
@@ -963,7 +1002,7 @@ class QueueTests(Harness, unittest.TestCase):
         on that pane and reads it back; once the transcript has the notice, it was delivered."""
 
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         (self.control / "submit-works").write_text("1")
         sha = self.push(repo, ("one.rs", "x\n"))
@@ -986,7 +1025,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_stuck_notice_is_pressed_again_until_its_pane_submits_it(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         (self.control / "submit-works").write_text("2")
         self.push(repo, ("one.rs", "x\n"))
@@ -1004,7 +1043,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_pane_that_never_submits_ends_stuck_and_its_manager_is_told(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         self.push(repo, ("one.rs", "x\n"))
         q = self.make_queue()
@@ -1030,7 +1069,7 @@ class QueueTests(Harness, unittest.TestCase):
         """The pane shows only its last lines: a turn the notice started can push it out of them."""
 
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         (self.control / "submit-works").write_text("1")
         (self.control / "submit-works-scrolls").write_text("")
@@ -1049,7 +1088,7 @@ class QueueTests(Harness, unittest.TestCase):
         """A menu or another draft in its place would take the Enter."""
 
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet-down").write_text("")
         sha = self.push(repo, ("one.rs", "x\n"))
         rule = "─" * 40
@@ -1082,7 +1121,7 @@ class QueueTests(Harness, unittest.TestCase):
         """Notices are one line: a paste placeholder there is someone else's draft, which Enter would submit."""
 
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", allow_unbound=True)
         (self.control / "fleet-down").write_text("")
         (self.control / "submit-works").write_text("1")
         self.push(repo, ("one.rs", "x\n"))
@@ -1095,7 +1134,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_no_enter_is_pressed_with_zero_tries(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         (self.control / "submit-works").write_text("1")
         self.push(repo, ("one.rs", "x\n"))
@@ -1106,7 +1145,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_pane_whose_screen_cannot_be_read_is_not_pressed(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         (self.control / "submit-works").write_text("1")
         self.push(repo, ("one.rs", "x\n"))
@@ -1119,7 +1158,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_no_enter_is_pressed_without_a_submit_template(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet.jsonl-stuck").write_text("one@mgr\n")
         self.push(repo, ("one.rs", "x\n"))
         q = self.make_queue(notify_submit=None)
@@ -1130,7 +1169,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_notice_the_hub_left_in_the_composer_is_submitted_too(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet-down").write_text("")
         (self.control / "submit-works").write_text("1")
         sha = self.push(repo, ("one.rs", "x\n"))
@@ -1146,7 +1185,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_notice_the_hub_typed_and_did_not_submit_is_found_in_the_composer(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "fleet-down").write_text("")
         sha = self.push(repo, ("one.rs", "x\n"))
         landing_line = f"landing queue: one @ {sha[:12]} landed on agents in"
@@ -1198,7 +1237,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_session_on_the_queue_s_host_is_told_through_its_window_before_its_daemon(self) -> None:
         repo = self.session("local", register=False)
-        lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test")
+        lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test", allow_unbound=True)
         q = self.make_queue()
         sha = self._land_local(repo, "one")
         self.assertTrue(q.step())
@@ -1299,7 +1338,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_with_no_window_route_a_session_on_the_queue_s_host_is_told_through_its_daemon(self) -> None:
         repo = self.session("local", register=False)
-        lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test")
+        lq.register(self.manager_store, "local", "Gate-Host.lan:local@mgr", "test", allow_unbound=True)
         q = self.make_queue(notify=None)
         sha = self._land_local(repo, "one")
         self.assertTrue(q.step())
@@ -1463,6 +1502,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
         self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
         fixed = self.out(s, "rev-parse", "HEAD")
+        self.review("feat", fixed)
         clock[0] += 60
         self.assertFalse(q.step())
         self.assertIsNone(self.bounce("feat", fixed))
@@ -2031,6 +2071,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "reset", "-q", "--hard", self.base)
         rewritten = self.write_commit(s, {"f.rs": "two\n"}, "rewritten")
         self.run_git(s, "push", "-q", "--force", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        self.review("feat", rewritten)
         q.step()
         self.assertEqual(self.bounce("feat", rewritten)["reason"], lq.R1)
         self.assertEqual(self.landed_snapshots(self.base), [first])
@@ -2046,6 +2087,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "pull", "-q", "--no-rebase", "--no-edit", "origin", "agents")
         fixed = self.out(s, "rev-parse", "HEAD")
         self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/feat")
+        self.review("feat", fixed)
         q.step()
         self.assertIn(fixed, self.landed_snapshots(self.base))
         self.assertEveryTipGated()
@@ -2172,6 +2214,7 @@ class QueueTests(Harness, unittest.TestCase):
         self.run_git(s, "commit", "-q", "-m", "bump platform to an unpublished commit")
         sha = self.out(s, "rev-parse", "HEAD")
         self.run_git(s, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/pin")
+        self.review("pin", sha)
         q = self.make_queue()
         q.step()
         record = self.bounce("pin", sha)
@@ -2227,7 +2270,7 @@ class QueueTests(Harness, unittest.TestCase):
         registered handle the hub did not know (404); its driver never heard."""
 
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "unknown").write_text("host-one:one@mgr")
         (self.control / "fleet-down").write_text("")
         bad = self.push(repo, ("bad.rs", "LINT\n"))
@@ -2240,7 +2283,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_notice_its_window_took_is_not_copied_to_the_manager(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "unknown").write_text("host-one:one@mgr")
         self.push(repo, ("one.rs", "x\n"))
         self.make_queue().step()
@@ -2249,7 +2292,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_landing_notice_the_session_missed_is_copied_too(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "unknown").write_text("host-one:one@mgr")
         (self.control / "fleet-down").write_text("")
         self.push(repo, ("one.rs", "x\n"))
@@ -2259,7 +2302,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_notice_that_may_have_arrived_is_not_copied(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         (self.control / "conflict").write_text("host-one:one@mgr")
         (self.control / "fleet-down").write_text("")
         self.push(repo, ("one.rs", "x\n"))
@@ -2268,7 +2311,7 @@ class QueueTests(Harness, unittest.TestCase):
 
     def test_a_delivered_notice_is_not_copied(self) -> None:
         repo = self.session("one", register=False)
-        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss")
+        lq.register(self.manager_store, "one", "host-one:one@mgr", "test", manager="host-boss:boss", allow_unbound=True)
         self.push(repo, ("one.rs", "x\n"))
         self.make_queue(remote_notify=None).step()
         self.assertEqual(len(self.sent("host-one:one@mgr")), 1)
@@ -2281,7 +2324,10 @@ class QueueTests(Harness, unittest.TestCase):
         if not ah.exists():
             ah.write_text(FAKE_AH.format(control=str(self.control), messages=str(self.messages)))
             ah.chmod(0o755)
-        argv = ["register", "--store", str(self.manager_store.path), "--branch", "reg", "--ah", str(ah), *extra]
+        # The branch is not pushed: registered unbound, its tip read from the
+        # temporary origin, never from this checkout's remote.
+        argv = ["register", "--store", str(self.manager_store.path), "--branch", "reg", "--ah", str(ah),
+                "--checkout", str(self.origin), "--remote", str(self.origin), "--allow-unbound", *extra]
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
             code = lq.main(argv)
         self.register_said = err.getvalue()
@@ -2495,6 +2541,44 @@ class QueueTests(Harness, unittest.TestCase):
         self.assertEqual(self.landed_snapshots(self.base), [one])
         self.assertIsNone(q.state.get("queue_error"))
         self.assertEqual(self.sent("ops-host:ops@mgr"), [])
+
+    def test_a_lock_publication_race_is_pushed_again_once_and_lands(self) -> None:
+        """2026-12-15T13:33Z, 98cd8c77defb: the repro hook's record was published
+        but the fetch after it saw the old tip; the queue filed a queue error and
+        paused instead of pushing the same tip again."""
+
+        (self.control / "refuse-own").write_text(LOCK_PUBLISH_RACE)
+        (self.control / "refuse-own-times").write_text("1")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr")
+        q.step()
+        self.assertEqual(self.landed_snapshots(self.base), [one], "the same tip is pushed again and lands")
+        self.assertIsNone(self.bounce("one", one))
+        self.assertIsNone(q.state.get("queue_error"))
+        self.assertEqual(self.sent("ops-host:ops@mgr"), [], "a race the retry cured alerts no one")
+
+    def test_a_second_lock_publication_race_in_one_gate_is_a_queue_error(self) -> None:
+        (self.control / "refuse-own").write_text(LOCK_PUBLISH_RACE)
+        (self.control / "refuse-own-times").write_text("2")
+        one = self.push(self.session("one"), ("one.rs", "x\n"))
+        q = self.make_queue(alert="ops-host:ops@mgr", remote_notify=None)
+        q.step()
+        self.assertIsNone(self.bounce("one", one), "a race is no candidate's red")
+        self.assertEqual(self.agents(), self.base)
+        self.assertEqual(len(self.gate_log()), 2, "pushed again once, not more")
+        self.assertEqual(q.state["queue_error"]["codes"], ["lock-publish-failure"])
+
+    def test_the_dispatchers_certificates_note_is_no_refusal(self) -> None:
+        self.assertEqual(lq.own_refusal(LOCK_PUBLISH_RACE)[0], ["lock-publish-failure"],
+                         "the repro check's refusal, not the dispatcher's")
+        self.assertTrue(lq.publish_race(LOCK_PUBLISH_RACE))
+        self.assertFalse(lq.publish_race(LOCK_PUBLISH_500), "a 500 is no race; it is retried as a server error")
+        self.assertFalse(lq.transient_push_failure(["lock-publish-failure"], LOCK_PUBLISH_RACE),
+                         "a race is not a server error: it is pushed again once, not on the growing schedule")
+        note_only = "repro hooks: certificates: propagated 2 certificate(s)\nerror: failed to push some refs\n"
+        self.assertIsNone(lq.own_refusal(note_only), "a note alone is no refusal of the queue's own")
+        refused = "repro hooks: cannot start the chained hook .git/hooks/pre-push.repro-local\n" + note_only
+        self.assertEqual(lq.own_refusal(refused)[0], ["repro_hooks_refused"], "a real dispatcher refusal still is one")
 
     def test_a_refusal_with_no_server_error_is_not_pushed_again(self) -> None:
         (self.control / "refuse-own").write_text(OWN_REFUSAL)
@@ -2860,7 +2944,7 @@ class QueueTests(Harness, unittest.TestCase):
         names = [f"r{i}" for i in range(6)]
         stores = [lq.Store(self.clone(self.records, f"writer-{name}", "latest")) for name in names]
         threads = [
-            threading.Thread(target=lq.register, args=(store, name, f"h:{name}", "t"))
+            threading.Thread(target=lq.register, args=(store, name, f"h:{name}", "t"), kwargs={"allow_unbound": True})
             for name, store in zip(names, stores)
         ]
         for t in threads:
@@ -2885,7 +2969,7 @@ class QueueTests(Harness, unittest.TestCase):
             "store = lq.Store(Path(sys.argv[1]))\n"
             "for round in range(4):\n"
             "    store.refresh()\n"
-            "    lq.register(store, f'{sys.argv[2]}-{round}', f'h:{sys.argv[2]}', 't')\n"
+            "    lq.register(store, f'{sys.argv[2]}-{round}', f'h:{sys.argv[2]}', 't', allow_unbound=True)\n"
         )
         # Git's repository pointers would aim the writers at another repository
         # (scripts/hook_test_env.py); the harness's identity and config stay.
@@ -2897,7 +2981,7 @@ class QueueTests(Harness, unittest.TestCase):
             for i in range(6)
         ]
         for round in range(4):  # the remote moves under them, from another clone
-            lq.register(mover, f"mover-{round}", "h:mover", "t")
+            lq.register(mover, f"mover-{round}", "h:mover", "t", allow_unbound=True)
         outputs = [w.communicate(timeout=300)[0] for w in writers]
         for writer, output in zip(writers, outputs):
             self.assertEqual(writer.returncode, 0, output)
@@ -3435,7 +3519,7 @@ class UnitFileTests(unittest.TestCase):
                 self.assertIn(f"{missing} is not set in /home/user/.config/land-queue/codetracer.env", ran.stderr)
 
     def test_land_queue_service_still_starts_today_s_queue(self) -> None:
-        """agent-harbor's own unit is untouched: its ExecStart parses to the same arguments as before."""
+        """agent-harbor's own unit is the one the gate host runs: its ExecStart parses to these arguments."""
 
         unit = read_unit(self.SERVICE)
         env = dict(value.partition("=")[::2] for value in unit_setting(unit, "Service", "Environment"))
@@ -3460,7 +3544,7 @@ class UnitFileTests(unittest.TestCase):
             "hub": "macbook-2012",
             "host": socket.gethostname(),
             "notify": "fleet-campaign send {host} {window} {message}",
-            "remote_notify": "",
+            "remote_notify": "/home/user/.local/bin/fleet-campaign send {host} {window} {message}",
             "notify_check": "fleet-campaign status {host} {window}",
             "notify_check_delay": 10.0,
             "notify_submit": "fleet-campaign send {host} {window} --keys --force Enter",
@@ -3472,9 +3556,13 @@ class UnitFileTests(unittest.TestCase):
             "no_lease": False,
             "no_hold": False,
             "no_gate_lease": False,
-            "gate_lease_memory": "14GiB",
-            "gate_lease_width": "4:8",
+            "gate_lease_memory": "22GiB",
+            "gate_lease_width": "4:4",
             "app_key": None,
+            "no_require_review": True,
+            "enforce_unbound_since": "2026-12-15T05:00:00Z",  # the grandfather cutoff (at or before the deploy)
+            "managed_hook_sha256": None,
+            "submodule_url": [],
         })
 
     def test_land_queue_service_caps_the_gate_s_memory(self) -> None:
@@ -3484,11 +3572,13 @@ class UnitFileTests(unittest.TestCase):
         git calls timed out (memory.pressure full ~88%, 2026-11-27 to -29), so
         the service has a hard limit only. At eight jobs the gate's compiles
         still starved the host (2026-12-04), and its clippy peaked at 17.7 GB,
-        so a 14 GB limit killed it even at four jobs: four jobs, 20 GB."""
+        so a 14 GB limit killed it even at four jobs. A cold whole-workspace
+        gate at four jobs then peaked at 19.2 GiB and was OOM-killed at 20 GB
+        nine times (2026-12-01 to -06): four jobs, 26 GB, a 22 GiB lease."""
 
         unit = read_unit(self.SERVICE)
         self.assertEqual(unit_setting(unit, "Service", "MemoryHigh"), [])
-        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["20G"])
+        self.assertEqual(unit_setting(unit, "Service", "MemoryMax"), ["26G"])
         self.assertEqual(unit_setting(unit, "Service", "MemorySwapMax"), ["0"])
         self.assertIn("CARGO_BUILD_JOBS=4", unit_setting(unit, "Service", "Environment"))
         self.assertNotIn("CARGO_BUILD_JOBS=8", unit_setting(unit, "Service", "Environment"))
@@ -3535,6 +3625,14 @@ class RealGateTests(Harness, unittest.TestCase):
     def make_queue(self) -> lq.Queue:
         checkout = self.clone(self.origin, "queue-checkout")
         self.fixture.sh(checkout, self.fixture.prek, "install", "--hook-type", "pre-push")
+        # The queue pushes only through reprobuild's managed dispatcher (#493);
+        # here a stand-in with its marker chains to prek's hook, as the
+        # dispatcher chains to pre-push.repro-local.
+        hooks = checkout / ".git" / "hooks"
+        (hooks / "pre-push").rename(hooks / "pre-push.repro-local")
+        (hooks / "pre-push").write_text('#!/bin/sh\n# reprobuild hook dispatcher (test stand-in)\n'
+                                        'exec "$(dirname "$0")/pre-push.repro-local" "$@"\n')
+        (hooks / "pre-push").chmod(0o755)
         store = self.clone(self.records, "queue-store", "latest")
         env = {**self.fixture.env, "CARGO_TARGET_DIR": str(self.target)}
         config = lq.Config(
@@ -3602,7 +3700,7 @@ class RealGateTests(Harness, unittest.TestCase):
         self.assertEqual(self.landed_snapshots(self.base), [first])
         landed = self.agents()
 
-        lq.register(self.manager_store, "driver", "host-driver:driver@mgr", "test")
+        lq.register(self.manager_store, "driver", "host-driver:driver@mgr", "test", allow_unbound=True)
         workspace = self.tmp / "driver-workspace"
         workspace.mkdir()
         self.run_git(self.tmp, "clone", "-q", "-b", "latest", str(self.records), str(workspace / ".repro" / "records"))
@@ -3622,6 +3720,7 @@ class RealGateTests(Harness, unittest.TestCase):
         self.assertEqual(set(self.gate.CHECKING.findall(output)), set(), output)
         self.assertEqual(passes(), before, "rule 0 recorded no pass")
 
+        self.review("driver", tip)
         q.step()
         self.assertEqual(self.landed_snapshots(landed), [tip])
         gated = self.last_log(q)

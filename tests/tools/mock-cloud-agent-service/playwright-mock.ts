@@ -55,7 +55,6 @@ async function run() {
   );
   await testProvider(frame, `${base}/copilot`, '[role="textbox"]', 'button');
   await testProvider(frame, `${base}/cursor`, '[data-testid="prompt-input"]', 'button');
-  await testProvider(frame, `${base}/jules`, '#input', 'button[type="submit"]');
 
   // Test the generic chat interface (M0.2)
   await testChatInterface(frame, `${base}/chat`);

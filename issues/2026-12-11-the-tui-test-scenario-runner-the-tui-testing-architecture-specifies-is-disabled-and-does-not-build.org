@@ -1,0 +1,86 @@
+#+TITLE: The =tui-test run= / =tui-test play= scenario runner that TUI-Testing-Architecture.md specifies is out of the workspace and does not build
+# cspell:ignore destructures
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: crates/ah-tui-test/src/main.rs, Cargo.toml (workspace members), crates/ah-rest-client-mock, specs/TUI-Testing-Architecture.md
+  :spec: specs/TUI-Testing-Architecture.md § Runners, § CLI, § Package & Code Layout, § Verification Strategy
+  :kind: stale
+  :severity: low
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  - The crate that holds the runner is not built. The workspace's member list
+    has =# "crates/ah-tui-test", # Temporarily disabled - needs updates for new
+    TUI architecture= (=Cargo.toml:418@56b0a9b1b=), and the dependency line is
+    commented out the same way (=Cargo.toml:773=).
+  - Its source would not compile as it stands: =main.rs= calls
+    =execute_scenario(client, &scenario, update_goldens)= and
+    =TestRuntime::new(...)= (=crates/ah-tui-test/src/main.rs:90=, =:120=,
+    =:371@56b0a9b1b=), and the import that provided them is commented out
+    (=:8-9=: "TODO: Update imports for new TUI architecture // use
+    ah_tui::{TestRuntime, execute_scenario, task::TaskState};"). No other
+    definition exists in the crate.
+  - Its CLI parses the spec's options but =Run= destructures only
+    =scenario_path= and =update_goldens= (=main.rs:78-82=, the rest dropped by
+    =..=), so =--start-step=, =--until-step=, =--terminal-width=,
+    =--terminal-height=, =--seed= and =--report= would do nothing; =Play=
+    ignores =--headless= (=:104=).
+  - =ah-rest-client-mock= is used by nothing else in the workspace
+    (=rg -l 'ah_rest_client_mock' crates= outside its own crate finds only
+    =ah-tui-test=). The TUI's scenario tests instead run as cargo tests over
+    the shared scenario format (=crates/ah-tui/tests/scenario_runner.rs=,
+    =scenario_render.rs=, =ah_scenario_format=).
+
+* Expected
+
+  =specs/TUI-Testing-Architecture.md:50-53@56b0a9b1b= (§ Runners): "Automated
+  Runner: consumes a scenario head-to-tail [...] Interactive Runner: starts at a
+  specified step (CLI option) or prompts; supports step-forward, jump-to-step,
+  and replay". =:101-134= (§ CLI) defines =tui-test run= with
+  =--start-step=, =--until-step=, =--update-goldens=, =--terminal-width=,
+  =--terminal-height=, =--seed=, =--report=, and =tui-test play= with
+  =--start-step=, =--jump=, =--headless=, =--trace=. =:149-150= (§ Verification
+  Strategy): "Scenario Tests: automated runner across curated scenarios in CI.
+  Interactive Debugging: use =ah tui-test play= to diagnose failures locally."
+  The spec does not mark any of this as planned or disabled.
+
+* Evidence
+
+  Found by reading code at 56b0a9b1b; nothing was run. Inferred from code, not
+  measured.
+
+  - Read =crates/ah-tui-test/Cargo.toml= (binary =tui-test=) and
+    =crates/ah-tui-test/src/main.rs= end to end; searched the crate for
+    =fn execute_scenario= and =struct TestRuntime= (none).
+  - =rg -n 'ah-tui-test' Cargo.toml= gives the two commented lines.
+
+* Suggested direction
+
+  Either restore the runner over the current scenario runner
+  (=crates/ah-tui/tests/scenario_runner.rs=) and put it back in the workspace,
+  or rewrite § Runners, § CLI and § Package & Code Layout around the cargo-test
+  runner that is in use, mark the interactive player as removed or planned,
+  and delete the dead crate.
+
+* Related
+
+  - specs/Testing-TUI-with-Ratatui-TestBackend.md (the TestBackend tests in use)
+  - specs/Testing-External-TUI-Programs.md (the PTY runner in use)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: putting =crates/ah-tui-test= back into the
+  workspace members and running =cargo check -p ah-tui-test=. The spec expects
+  it to build; today it would fail with unresolved =execute_scenario= and
+  =TestRuntime=. On the spec side, a review of § CLI against =tui-test --help=
+  once the crate builds. Control: =cargo check -p ah-tui= at the same commit,
+  which builds the TUI the crate depends on, is expected to pass, so a failure
+  of =ah-tui-test= belongs to that crate. Platform independent.

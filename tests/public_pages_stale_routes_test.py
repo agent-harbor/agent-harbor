@@ -149,8 +149,6 @@ ALLOWED = (
     Allowed("docs/Installing-And-Upgrading.md",
             'nix build "github:agent-harbor/agent-harbor/$rev#agent-harbor-macos-app"',
             "the Nix-built macOS app, for organisation members"),
-    Allowed("docs/vm-setup-guide.md", "nix build github:agent-harbor/agent-harbor#ah-followerd",
-            "a fleet-testing VM built by organisation members, not a user install"),
     # IS-M11 (milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org)
     # added these contributor guides for the PowerShell installer it is
     # building. They tell release engineers how to host and sign it, and say

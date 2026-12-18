@@ -92,7 +92,13 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// start live (it cleared a launcher's gates only on a refold before): a row
 /// folded before missed a command still with a person, and could keep the
 /// gates of an execution that ended.
-pub const WAIT_FOLD_VERSION: i64 = 3;
+///
+/// Raised to 4 when the fold began undoing native-TUI parks whose question
+/// is a terminal transcript row, and began ending a native question's wait
+/// at a later turn end (operator, 2026-12-18, R94): a row folded before
+/// lists such a recognizer false positive as a blocked question forever,
+/// since a question outlives its agent.
+pub const WAIT_FOLD_VERSION: i64 = 4;
 
 /// The event stream an event came from; each has its own high-water mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1185,6 +1191,7 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
         activity.awaiting_input_source = None;
         activity.state = Some(UNKNOWN_STATE.to_string());
         activity.state_source = None;
+        activity.state_reason = None;
         activity.state_since = None;
         activity.state_counts = None;
         activity.state_unobservable = None;
@@ -1200,6 +1207,12 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
     } else {
         activity.awaiting_input_source = None;
     }
+    // The wait's reason is its kind, as the projection names it.
+    activity.state_reason = if record.needs_input {
+        record.kind.clone()
+    } else {
+        None
+    };
     if record.state.is_some() {
         activity.state = record.state.clone();
         activity.state_source = record.state_source.clone();

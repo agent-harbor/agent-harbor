@@ -1,0 +1,48 @@
+#+TITLE: The planning risk register says non-convergence is never an exit code, while Iterative-Planning.md exits 5 for it
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =specs/Iterative-Planning-Risks.md= (R3), =specs/Iterative-Planning.md= (§ Exit codes)
+  :severity: low
+  :classification: CONTRADICTS
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  Neither rule is implemented: =ah plan= exits 0 or 1 only (see
+  2026-12-10-ah-plan-has-no-exit-codes-3-or-4-and-an-explicit-output-silently-overwrites-an-existing-file.org).
+  Exit =5= is planned as IP-M16 (milestones/Iterative-Planning.milestones.org:1225).
+
+* Expected
+
+  - specs/Iterative-Planning-Risks.md:85-87@0abed1535a (R3, Mitigation):
+    "Non-convergence is therefore visible in the file and the session's summary; it is
+    not an exit code (=ah plan='s exit codes cover input, dispatch and output-path errors
+    only)."
+  - specs/Iterative-Planning.md:236-237 and :244-246@0abed1535a (§ Exit codes): "=0= ...
+    under =auto=, the plan also passed its coherence gate"; "=5= — under =auto=,
+    refinement stopped before the plan passed its coherence gate".
+
+  Proposed: update R3 to the exit-5 rule IP-M16 implements.
+
+* Evidence
+
+  Spec reading at 0abed1535a, unchanged at 61eecd26de; re-checked at 61eecd26de, code
+  read, not run.
+
+* Related
+
+  - issues/2026-12-10-ah-plan-has-no-exit-codes-3-or-4-and-an-explicit-output-silently-overwrites-an-existing-file.org
+    (=ah plan= exits 0 or 1 only).
+  - milestones/Iterative-Planning.milestones.org IP-M16 (exit 5, planned).
+
+* Confirmation
+
+  Not yet confirmed. By reading: the cited lines at 0abed1535a show R3 in
+  specs/Iterative-Planning-Risks.md:85-87 saying non-convergence "is not an exit code",
+  while specs/Iterative-Planning.md:244-246 defines exit =5= for it; expected: both say
+  exit =5=, as IP-M16 plans. No program check is possible short of a lint over the two
+  exit-code lists.

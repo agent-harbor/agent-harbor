@@ -15,20 +15,29 @@
  *   at once, so the card holds the answer instead. With motion off
  *   (`ui.motion`), the countdown is text, not a shrinking bar.
  * - **Change** opens the verdict's text; Confirm then confirms the changed
- *   text.
+ *   text, and Back (Escape, or a remote's Back) closes it, sending nothing
+ *   (WCALL-AREQ10: Back closes an open editor first).
  *
  * Type is scaled with the viewport: 32 px body and 56 px decision on a
  * 1920 × 1080 CSS px viewport (1.667vw and 2.917vw). Text is drawn only in
- * `--text-primary` and `--text-secondary` on `--surface-*`, and a status
- * carries a word as well as its icon.
+ * `--text-primary` on `--surface-page`, at 7:1 in every theme
+ * (`__tests__/large-screen-tokens.test.ts`), and a status carries a word as
+ * well as its icon. Confirm, the primary action, is not a coloured fill
+ * (white on the brand is 1.26:1 in the dark theme): it carries a check and a
+ * `--brand-primary` edge, at least 3:1 on the page. The focus ring stands
+ * off from that edge, so the two never read as one.
  */
 
 import { Match, Show, Switch, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 
+import { format, t, tn, type Msg } from '@agent-harbor/webui-shared/l10n';
 import { motionEnabled } from '@agent-harbor/webui-shared/lib/motion';
 
 import type { CallVerdict, CallVerdictAction } from '~/lib/voice/calls/call';
+import { isBackKey } from '~/lib/voice/calls/keys';
 import { verdictSections } from '~/lib/voice/calls/verdict-sections';
+
+import { confidenceText } from '../VerdictCard';
 
 /** How long "Done" offers Undo before the answer is sent. */
 export const UNDO_SECS = 10;
@@ -51,13 +60,27 @@ type Phase =
   | { kind: 'done'; action: CallVerdictAction; text?: string | undefined; left: number };
 
 const button =
-  'inline-flex min-h-[3.75vw] items-center justify-center rounded-lg px-[1.5vw] text-[1.667vw] font-semibold focus-ring disabled:opacity-50';
+  'inline-flex min-h-[3.75vw] items-center justify-center gap-[0.5vw] rounded-lg bg-surface-page px-[1.5vw] text-[1.667vw] font-semibold text-primary focus-ring focus-visible:ring-offset-4 focus-visible:ring-offset-surface-page disabled:opacity-50';
 
-const DECIDED: Record<string, string> = {
-  confirmed: 'Confirmed',
-  discarded: 'Discarded',
-  delegated: 'Recorded as decided',
+/** Confirm, the primary action: a thick brand edge and a check, never a fill. */
+const primary = `${button} border-[0.3vw] border-brand`;
+
+/** Every other action: the control edge (`--border-interactive`, 3:1 on the page). */
+const secondary = `${button} border-[0.2vw] border-border-interactive`;
+
+const DECIDED: Record<string, Msg> = {
+  confirmed: t({ ctx: 'verdict state' })`Confirmed`,
+  discarded: t({ ctx: 'verdict state' })`Discarded`,
+  delegated: t({ ctx: 'verdict state' })`Recorded as decided`,
 };
+
+function stillOpenText(open: string): string {
+  return format(t({ comment: 'open is the verdict items still open' })`Still open: ${open}`);
+}
+
+function countdownText(count: number): string {
+  return format(tn('{$count} s left to undo', '{$count} s left to undo', { count }));
+}
 
 export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
   const [phase, setPhase] = createSignal<Phase>({ kind: 'review' });
@@ -106,26 +129,28 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
     >
       <Show when={props.verdict.state === 'to_confirm' && props.verdict.confidence === 'low'}>
         <p class="font-semibold text-primary" data-testid="large-verdict-confidence">
-          <span aria-hidden="true">⚠ </span>Low confidence
-          {props.verdict.confidenceTurns?.length
-            ? ` · turns ${props.verdict.confidenceTurns.join(', ')}`
-            : ''}
+          <span aria-hidden="true">⚠ </span>
+          {confidenceText('low', props.verdict.confidenceTurns)}
         </p>
       </Show>
-      <p class="text-[2.917vw] font-bold leading-tight" data-testid="large-verdict-decision">
+      <p
+        class="text-[2.917vw] font-bold leading-tight"
+        data-testid="large-verdict-decision"
+        dir="auto"
+      >
         {sections().decision ?? props.verdict.text}
       </p>
       <Show when={sections().conditions}>
         {conditions => (
-          <p class="whitespace-pre-wrap" data-testid="large-verdict-conditions">
+          <p class="whitespace-pre-wrap" data-testid="large-verdict-conditions" dir="auto">
             {conditions()}
           </p>
         )}
       </Show>
       <Show when={sections().open}>
         {open => (
-          <p class="whitespace-pre-wrap text-secondary" data-testid="large-verdict-open">
-            Still open: {open()}
+          <p class="whitespace-pre-wrap" data-testid="large-verdict-open" dir="auto">
+            {stillOpenText(open())}
           </p>
         )}
       </Show>
@@ -134,7 +159,9 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
         <Match when={props.verdict.state !== 'to_confirm'}>
           <p class="font-semibold" data-testid="large-verdict-status">
             <span aria-hidden="true">✓ </span>
-            {DECIDED[props.verdict.state] ?? props.verdict.state}
+            {DECIDED[props.verdict.state]
+              ? format(DECIDED[props.verdict.state]!)
+              : props.verdict.state}
           </p>
         </Match>
         <Match when={phase().kind === 'done' && phase()}>
@@ -143,24 +170,26 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
             return (
               <div class="space-y-[0.8vw]" data-testid="large-verdict-done">
                 <p class="font-semibold" role="status">
-                  <span aria-hidden="true">✓ </span>Done:{' '}
-                  {current().action === 'confirm' ? 'confirmed' : 'discarded'}
+                  <span aria-hidden="true">✓ </span>
+                  {current().action === 'confirm'
+                    ? format(t`Done: confirmed`)
+                    : format(t`Done: discarded`)}
                 </p>
                 <div class="flex items-center gap-[1vw]">
                   <button
                     ref={undoButton}
                     type="button"
-                    class={`${button} border-2 border-default bg-surface-page text-primary`}
+                    class={secondary}
                     onClick={undo}
                     data-testid="large-verdict-undo"
                   >
-                    Undo
+                    {format(t`Undo`)}
                   </button>
                   <Show
                     when={motion()}
                     fallback={
-                      <span class="text-secondary" data-testid="large-verdict-countdown-text">
-                        {current().left} s left to undo
+                      <span data-testid="large-verdict-countdown-text">
+                        {countdownText(current().left)}
                       </span>
                     }
                   >
@@ -181,10 +210,18 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
         </Match>
         <Match when={phase().kind === 'changing' && phase()}>
           {changing => (
-            <div class="space-y-[0.8vw]">
+            <div
+              class="space-y-[0.8vw]"
+              onKeyDown={event => {
+                if (!isBackKey(event)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                undo();
+              }}
+            >
               <textarea
                 class="input min-h-[12vw] w-full text-[1.667vw]"
-                aria-label="The verdict's text"
+                aria-label={format(t`The verdict's text`)}
                 value={(changing() as Extract<Phase, { kind: 'changing' }>).draft}
                 onInput={event => setPhase({ kind: 'changing', draft: event.currentTarget.value })}
                 data-testid="large-verdict-editor"
@@ -193,22 +230,23 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
                 <button
                   ref={confirmButton}
                   type="button"
-                  class={`${button} bg-brand text-white`}
+                  class={primary}
                   disabled={props.busy}
                   onClick={() =>
                     finish('confirm', (changing() as Extract<Phase, { kind: 'changing' }>).draft)
                   }
                   data-testid="large-verdict-confirm"
                 >
-                  Confirm
+                  <span aria-hidden="true">✓</span>
+                  {format(t({ ctx: 'verdict' })`Confirm`)}
                 </button>
                 <button
                   type="button"
-                  class={`${button} border-2 border-default bg-surface-page text-primary`}
+                  class={secondary}
                   onClick={undo}
                   data-testid="large-verdict-cancel-change"
                 >
-                  Cancel
+                  {format(t`Cancel`)}
                 </button>
               </div>
             </div>
@@ -219,30 +257,31 @@ export function LargeVerdictCard(props: LargeVerdictCardProps): JSX.Element {
             <button
               ref={confirmButton}
               type="button"
-              class={`${button} bg-brand text-white`}
+              class={primary}
               disabled={props.busy}
               onClick={() => finish('confirm')}
               data-testid="large-verdict-confirm"
             >
-              Confirm
+              <span aria-hidden="true">✓</span>
+              {format(t({ ctx: 'verdict' })`Confirm`)}
             </button>
             <button
               type="button"
-              class={`${button} border-2 border-default bg-surface-page text-primary`}
+              class={secondary}
               disabled={props.busy}
               onClick={() => setPhase({ kind: 'changing', draft: props.verdict.text ?? '' })}
               data-testid="large-verdict-change"
             >
-              Change
+              {format(t({ ctx: 'verdict' })`Change`)}
             </button>
             <button
               type="button"
-              class={`${button} border-2 border-default bg-surface-page text-primary`}
+              class={secondary}
               disabled={props.busy}
               onClick={() => finish('discard')}
               data-testid="large-verdict-discard"
             >
-              Discard
+              {format(t({ ctx: 'verdict' })`Discard`)}
             </button>
           </div>
         </Match>

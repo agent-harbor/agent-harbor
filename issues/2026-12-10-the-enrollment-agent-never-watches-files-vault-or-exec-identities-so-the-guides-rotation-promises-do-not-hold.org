@@ -1,0 +1,70 @@
+#+TITLE: The enrollment agent loads files/vault/exec identities once per connection and never watches them, so the guide's rotation promises (2/3-TTL Vault renewal, file-replace reconnect) do not hold
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a29
+  :area: crates/ah-cli/src/server/enrollment_pool.rs (ProductionConnector::connect); crates/ah-identity-provider/src/{lib,vault_provider,rotation}.rs
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-top-2, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ProductionConnector::connect= builds a provider and calls =load()= once
+  per connection attempt for each operator-supplied kind:
+  - Files: =crates/ah-cli/src/server/enrollment_pool.rs:3809-3811@0abed1535a29=
+    (=FilesIdentityProvider::new(...)=; =provider.load().await=).
+  - Vault: =enrollment_pool.rs:3927-3935@0abed1535a29= (=VaultIdentityProvider::new=, =provider.load().await=).
+  - Exec: =enrollment_pool.rs:~3988-3998@0abed1535a29= (=ExecIdentityProvider::new=, =provider.load().await=).
+  No caller outside =crates/ah-identity-provider= uses =IdentityProvider::watch()=
+  or =rotation::CertRotationManager= (=rg 'CertRotationManager|\.watch\(\)' crates/ah-cli=: none for identity).
+  =renewable_identity= (=enrollment_pool.rs:2452-2465=) renews only the
+  bootstrap-redeemed SPIFFE identity, and its doc says "Material an operator
+  supplies is rotated by whoever issued it".
+  Separately, the Vault provider's own watch loop renews at 50 %, not 2/3:
+  =crates/ah-identity-provider/src/vault_provider.rs:913@0abed1535a29=
+  =let sleep_secs = (expiry_secs / 2).max(10);=.
+
+  Severity: operators relying on the documented rotation keep an old (possibly
+  revoked or expiring) executor certificate on a live session until something
+  else forces a reconnect.
+
+* Expected
+
+  =specs/Credentials-Integration-Guide.md@0abed1535a29=:
+  - :247-249 (§3.3): "requests a fresh leaf from `pki/issue/ah-executor`, and
+    schedules renewal at 2/3 of the cert's TTL."
+  - :634-636 (§6.3): "The `FilesIdentityProvider` watches the cert file …
+    replacing the file is the rotation event. No daemon restart is needed."
+  - :647 (§6.4): "The watcher picks it up on the next inotify event."
+  - :699-703 (Cross-cutting § Rotation): "Vault PKI: renew at 2/3 of TTL.
+    Files: replace the file; the watcher reconnects. Exec: re-run on
+    `refresh_interval` (default 60 s)."
+
+* Evidence
+
+  Found by reading code at 0abed1535a29; nothing was run. Re-checked unchanged
+  at 3ea0520f0533.
+
+  Read the three connect branches and the Vault watch loop; grepped ah-cli
+  for =watch()= / =CertRotationManager= / =rotation::= on identity
+  providers (none). Inferred, not measured: an established QUIC session
+  keeps its handshake certificate, so a replaced file or a near-expiry
+  Vault leaf is picked up only on the next reconnect.
+
+* Related
+
+  specs/Executor-Enrollment.md §3; Credentials-Integration-Audit.md §1.1
+  (calls the Files watcher "polling"; it is =notify=-based, lib.rs:739).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: a pool test with a Files enrollment that swaps cert files while
+  connected and asserts a reconnect with the new serial within a bound (fails
+  today); and fix either the doc (rotation = on reconnect; Vault 50 %) or wire
+  =watch()= into the pool.

@@ -1,0 +1,49 @@
+#+TITLE: ZCode's goal-mode entry (--target, /goal) is not in the mode table, though capability obligation 6 is marked done
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents @ 0abed1535a29 (spec-vs-implementation audit, code reading; not run)
+  :area: =specs/3rd-Party-Agents/Zai-ZCode.md= (§ Agent-Question Automation & Capability-Model Obligations, item 6); ZCode's descriptors in =crates/ah-scenario-format/src/agent_question/modes.rs=
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-3p-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  The spec's obligation 6: "goal mode: =cli_flag= =--target= and
+  =slash_command= =/goal=. Record each per version in the mode table", with
+  "1, 2, 4, 5 and 6 done in M12". Its "Recorded (M12)" note lists only
+  =build= (default) and =plan= (=--mode plan=), and the same note says
+  =zcode --help= 0.18.0 lists =/goal=.
+
+  =modes.rs= at 0abed1535a29 has only ZCode's =build= and =plan=
+  descriptors; "goal" appears only as a tool name. =specs/Agent-Capability-Model.md=
+  names =goal= as a mode id with flag and slash-command entries.
+
+* Expected
+
+  Either a =goal= mode descriptor for ZCode (=LaunchFlag("--target")=,
+  =SlashCommand("/goal")=, per version), or the obligation reopened with a
+  reason (e.g. =--target= not measured).
+
+* Evidence
+
+  Inferred from reading at 0abed1535a29 (re-checked at 70a2eb2caeb7); nothing was run.
+
+  - =grep -n 'goal mode\|done in M12' specs/3rd-Party-Agents/Zai-ZCode.md=
+  - =grep -n -i 'zcode' crates/ah-scenario-format/src/agent_question/modes.rs=
+
+  Severity: low.
+
+* Related
+
+  - Audit ledger =docs/audits/2026-12-10-spec-impl-audit-ah-3p-c.md= (area 3p-c).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Test idea: assert a ZCode mode descriptor with id =goal= and both entry
+  mechanisms exists.

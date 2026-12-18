@@ -791,20 +791,30 @@ one beside it, and after asking an unreachable daemon to stop they confirm it is
 A client never replaces a running daemon because it is slow. After discovery, a
 command that reaches the local daemon over REST (`ah session list` and the other
 `ah session` commands among them) probes `/api/v1/healthz` and `/api/v1/readyz`, 5 s
-per attempt. A running daemon that has not answered is probed again every 0.5 s until
+per request (`AH_DAEMON_PROBE_TIMEOUT_SECS` sets it, below). A running daemon that has not answered is probed again every 0.5 s until
 the discovery timeout runs out, and the wait is announced once on stderr, so a slow
 daemon (a loaded host, a recorder) is used as soon as it answers. Between attempts the
 client re-reads the PID file, so it follows a hot upgrade to the successor's port; the
 window in which a daemon holds the instance lock but no PID file exists yet (the
 predecessor removed its file, the successor has not written one) is waited out within
-the same budget. Each attempt is two requests of at most 5 s, so the probing phase
-ends within the budget plus about 10 s; a wedged daemon therefore holds a command for
+the same budget. Each attempt is two requests of at most the probe timeout, so the
+probing phase ends within the budget plus two probe timeouts; a wedged daemon therefore holds a command for
 the whole budget before it reports. When the probe still fails, the client:
 
 - replaces the daemon only when the process the PID file records is gone (its PID
-  file is stale; nothing is killed), or when the daemon is running and answered
-  `/readyz` with HTTP 503 (its session schema is not ready) and the command is about
-  to create work. A read-only observer such as `ah session list` or
+  file is stale; nothing is killed), or when the daemon is running, answered
+  `/readyz` with HTTP 503 (its session schema is not ready), does not run this
+  client's own binary, and the command is about to create work. A running daemon
+  that runs the client's own binary (the same executable file, by device and inode:
+  `/proc/<pid>/exe`, else the PID file's `executable`) is never stopped by a
+  client, whatever it answers: `/readyz` answers 503 whenever its query of the
+  session database fails, which a daemon whose database is busy (write-locked by
+  its own startup passes, a pool waiting under a recorder) does as well as one whose
+  schema is missing, and a replacement from the same binary would run the same
+  migrations. Its 503 is probed again like a timeout until the discovery timeout
+  runs out. There is no flag or environment variable that lets a client stop such
+  a daemon: whoever wants it replaced stops it (`kill <pid>`), and the next command
+  starts a new one. A read-only observer such as `ah session list` or
   `ah session traffic` never replaces a running daemon. Before it replaces one, the
   client prints the reason on stderr whatever the log level, because replacing a
   daemon ends the sessions it runs. It stops only the daemon it judged: when the PID
@@ -817,7 +827,9 @@ the whole budget before it reports. When the probe still fails, the client:
   `AH_DAEMON_DISCOVERY_TIMEOUT`, `ah daemon status`, or `kill <pid>` for a wedged
   daemon. A daemon that misses a probe on a loaded host, or under a recorder or
   tracer, is slow, not dead; clients used to send it SIGTERM and then SIGKILL after a
-  single 5 s probe, which ended every session it served.
+  single 5 s probe, which ended every session it served, and later, while its
+  database was busy, after one 503 from `/readyz` (`ah session start` against a
+  recorded daemon, 2026-11-26).
 
 #### Startup: what the PID file waits for
 
@@ -858,6 +870,53 @@ daemon's cold start by an order of magnitude (a hub recorded under MCR took abou
 minutes to listen), sets it in the environment of both the daemon and its clients,
 for example `AH_DAEMON_DISCOVERY_TIMEOUT=2h`. A spawned daemon inherits it.
 
+A launch (`ah <agent>`, `ah review`, a detached start) waits for the local daemon to
+start or accept it before it registers its session, and goes on without the daemon
+when that wait runs out. The wait is 30 s while `AH_DAEMON_DISCOVERY_TIMEOUT` is
+unset, so a daemon stuck on its own database does not hold the user at a blank
+terminal for the full discovery timeout. While the variable is set, the wait is the
+discovery timeout, and its parsing and limits apply (an unusable value means the
+120 s default). A harness that raised the variable for a recorded daemon had its
+launches give up after 30 s, and those launches then opened the daemon's database
+themselves. When the wait runs out, the launch says on stderr and in the log only
+what it saw: which wait ran out and after how long, the pid the PID file records (or
+that there was no PID file), and the last readiness-probe error of the process, if
+one failed. It no longer guesses a cause; it used to print "the daemon is probably
+busy on its own database (daemon.sqlite is write-locked)" whatever the daemon was
+doing.
+
+Each readiness-probe request (`/api/v1/healthz`, then `/api/v1/readyz`) has its own
+budget, 5 s by default. The environment variable `AH_DAEMON_PROBE_TIMEOUT_SECS`
+sets it for every readiness probe a client makes of the local daemon, as a whole
+number of seconds from 1 to 31536000 (one year), with the rules of
+`AH_DB_ACQUIRE_TIMEOUT_SECS`: it is read once per process; unset or empty keeps
+5 s; a value that is set but unusable (zero, `2h`, `1.5`, `+5`, more than a year) is
+an error printed on stderr, naming the variable and the value, and logged, and 5 s
+applies. A daemon recorded under a tracer answers `/healthz` in tens of seconds, so
+with 5 s every attempt timed out, and `ah session list` gave up after the whole
+discovery timeout (about an hour) although the daemon was answering. A harness that
+records the daemon sets it beside the discovery timeout, for example
+`AH_DAEMON_PROBE_TIMEOUT_SECS=300`. The discovery timeout still bounds the whole
+wait, so it should be several probe timeouts long.
+
+The same slowdown also reaches the daemon's database pools. A pool waits a bounded time
+for a free connection (sqlx's acquire timeout): 30 s for every pool built from the
+default pool configuration (the daemon's own database, which it opens about ten times
+during startup with four connections each, and the REST server's), and 10 s for the
+read pools of a SQLite database, the read-only reader and the notification store.
+Under a recorder those waits run out during startup ("pool timed out while waiting for
+an open connection"), and the daemon exits before it writes its PID file. The
+environment variable `AH_DB_ACQUIRE_TIMEOUT_SECS` sets the acquire timeout of all of
+these pools at once, as a whole number of seconds from 1 to 31536000 (one year). It
+is read once per process. Unset or empty keeps each pool's default. A value that is
+set but unusable (zero, anything but a whole number of seconds such as `2h` or `1.5`,
+or more than a year) is an error: the process prints it on stderr, naming the
+variable and the value, logs it, and keeps the defaults. Pools that choose their own
+timeout explicitly (an explicit PostgreSQL pool configuration, the chat-history
+database) are not affected. A harness that records the
+daemon sets it beside the discovery timeout, for example
+`AH_DB_ACQUIRE_TIMEOUT_SECS=7200`; a spawned daemon and every `ah` it starts inherit it.
+
 A wait inside the daemon process for something the same process does is not a
 discovery wait and has no deadline. `ah server start` (the hub) runs its fleet QUIC
 listener beside the unified server, and the listener adds its bound endpoint
@@ -875,6 +934,42 @@ logged as a warning. A hot-upgrade successor also writes the step it is in as th
 `detail` of its `starting` hand-over record, so the coordinator's progress lines
 and its reports name it
 ([Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current implementation: signal-based hand-over_).
+
+### Clients and the daemon's database
+
+The daemon's database (`daemon.sqlite`) is the daemon's. A second process that
+opens it maps its WAL index (`daemon.sqlite-shm`) too, read-only opens included, and
+a daemon recorded under a tracer (CodeTracer's MCR keeps a private copy of that
+mapping) has its whole recording refused when another process does. Until every
+client reaches the daemon's data through its API, a client that would open the
+database itself first asks whether a daemon holds the instance lock:
+
+- a fallback, taken only because the daemon did not answer (the account limits a
+  `ah credentials status` reads when no daemon answers), is refused whenever a daemon
+  holds the lock: the daemon is running, so the database is its;
+- a primary path (a launch writing its session rows itself, which it does only when
+  the daemon does not perform the session writes for it, `ah session cost` and the
+  `ah review` account pick reading plan usage) is refused only when the environment
+  variable `AH_DAEMON_DB_DIRECT_OPEN` is `refuse`. Refused always, a launch whose
+  daemon predates the session writes would register no session row. A harness that
+  records the daemon sets it, beside `AH_DAEMON_DISCOVERY_TIMEOUT`; a launch still
+  registers its session through the daemon, goes on without its row when the daemon
+  does not perform the write, and the plan-usage reads report the refusal.
+
+A launch's optional opens are skipped under `refuse` with a warning, the way each
+already degrades when the database cannot be opened: the run's notification channel
+(queue and workspace feed: the run publishes no notifications), the write probe for the
+agent's own monitor (the Active Proxy note is withheld), account affinity (the launch
+scores accounts without live counts, and a resumed session re-runs selection), the
+prompt snapshot (not recorded), sub-session reporting (no report file), and the check
+of the session record before the monitor bootstrap (it cannot tell, so the bootstrap
+stays armed). Reading the affinity and recording the rest through the daemon are the
+later fix.
+
+A refusal says what was not opened and why, naming the daemon's pid and PID file (or
+its instance lock, before it has written a PID file). Without a daemon holding the
+lock nothing is refused, so a host that never started a daemon still registers its
+sessions.
 
 ### Sockets and ports
 
@@ -1204,17 +1299,20 @@ window when the last of them ends:
   needs this hold of its own.
 - An active fleet enrollment (above).
 
-**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its two
+**Tray traffic (mechanism, 2026-11-19).** The Background Process marks its
 requests with the header `X-AH-Client: tray`: the activity stream
-`GET /api/v1/metrics/tokens` and the feedback poll
-`GET /api/v1/feedback-deliveries?channel=tray`. The REST middleware that counts
-requests honours the tag only when **all** of these hold: the method is `GET`,
-the path is exactly one of those two (the poll only with `channel=tray`), the
-request is not a WebSocket upgrade, and the value is exactly `tray`. Anything
+`GET /api/v1/metrics/tokens`, the feedback poll
+`GET /api/v1/feedback-deliveries?channel=tray`, and the fleet popup's reads,
+`GET /api/v1/fleet/balance` and its stream `GET /api/v1/fleet/events`
+(_amended 2026-12-07 by agent-upgrades for FBAL-M3; the operator may
+overrule_). The REST middleware that counts requests honours the tag only when
+**all** of these hold: the method is `GET`, the path is exactly one of those
+four (the poll only with `channel=tray`), the request is not a WebSocket
+upgrade, and the value is exactly `tray`. Anything
 else carrying the header, a task creation, any other read, a `POST` to a feed
 path, a WebSocket, counts as an ordinary request. A header is a plain claim any
 local process can make, and the design accepts that: a process that spoofs it
-gets only the freedom to hold one of two read-only feeds open without keeping
+gets only the freedom to hold one of these read-only feeds open without keeping
 the daemon awake, which is the very privilege the tray has. It cannot hide a
 mutation, a session read, a launch, or a socket from the idle timer, so it
 cannot make the daemon exit under work. The tag is not authentication and
@@ -1744,6 +1842,25 @@ reconnect, so it decides in this order:
    `running` here, as it does when its origin goes away while this
    server runs.
 
+   Step 1 reads each recording from its end, newest block first
+   (`specs/ah-agent-record.md` § 5.1.4). It stops at the first status it
+   finds, noting any agent exit recorded after it: an exit alone settles
+   that the recording does not await its recorder, and the status before
+   it says whether step 2 interrupts the session. The start reads at most 4 MiB of each recording
+   and decodes at most 16 MiB of it, so the time to its REST endpoint does
+   not grow with the size of the recordings it judges. A recording whose
+   latest status or exit lies further back than that, or whose blocks it
+   cannot walk back, is left undecided: its row stays `running`, as one
+   that awaits its recorder does, and step 2 decides it after its grace
+   from the whole recording. If the whole recording shows that it does not
+   await its recorder, step 2 does what step 1 would have done: it
+   interrupts the row and, unless the recording records its agent's exit
+   or a terminal status, marks the interruption in the recording as the
+   start's own. Otherwise step 2 treats the session as it treats every
+   session that awaits its recorder.
+
+   _Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
+
    Step 1 judges only what a previous run left (G7, 2026-12-04):
    - A row that started after this start's reconciliation began is left
      `running`. It is a session launched while the daemon was starting,
@@ -1762,7 +1879,8 @@ reconnect, so it decides in this order:
      `daemon_restart_stopped` orchestration event, then `interrupted`. A
      session with no recording yet gets one holding these two events.
      A session whose recording records its agent's exit or a terminal
-     status is left unmarked. So a recorder that registers later for any
+     status is left unmarked, and so is one whose recording already ends
+     in `interrupted`: it keeps the mark it has, or its lack of one. So a recorder that registers later for any
      session step 1 interrupted adopts it by step 3.
 
    _Amended 2026-12-04 (G7, issue
@@ -1798,7 +1916,13 @@ reconnect, so it decides in this order:
    recording. Before the `stopped` status event the daemon writes an
    orchestration event of kind `daemon_restart_stopped`, which marks
    the stop as the start's own. A session whose agent's exit is
-   recorded is stopped without the mark.
+   recorded is stopped without the mark. A session whose recording
+   already ends in `interrupted` (an earlier start's, step 1's, or the
+   disconnect marker's) is not interrupted again: nothing is written to
+   its recording, and only a row of it that still reads `running` is
+   interrupted.
+
+   _Approved 2026-12-16 by ZK (daemon start reads recordings from the end)._
 
    _Proposed amendment 2026-11-30 (issue
    `2026-11-29-a-session-launched-while-the-daemon-starts-is-marked-interrupted-by-the-startup-grace-even-after-it-failed`):
@@ -2211,7 +2335,7 @@ When the user has one or more remote servers configured under `[servers]`:
 5. **Still hosts the local task-manager socket.** Foreground agents continue to report locally; the daemon then registers each of their sessions with, and re-emits their events to, every connected server, over that server's connection of item 1 (AD-AREQ1, AD-AREQ5). This is critical because:
    - The local terminal/multiplexer is the right place for the foreground agent regardless of remote/local mode.
    - The daemon's local recording aggregator can buffer events during transient network or server outages.
-6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
+6. **Serves its sessions to the server over a reverse stream** (Serves: AD-AREQ1, AD-AREQ4). A session registered with a server (§ AHR streaming upstream, step 0) is attached to and diffed _through that server_ from another machine, and the machine running it holds no inbound port. So the daemon keeps one more long-lived stream open on each server's connection of item 1, `GET /api/v1/daemon-channel` ([REST-Service/API.md](REST-Service/API.md)), on which the server sends it requests for those sessions: an attach (the enrollment channel's `AttachSessionTerminal`, with its mode, backlog and viewport, and its `AttachOk`/`AttachErr` answers), the attached client's input, a diff, the session's logs, and its files (the changed-file list, one file's metadata, raw content or diff — the `ah session files/file/diff` family). The daemon serves each from its own copy of the session — the terminal it already relays to local followers; the diff, the logs and the files its own `GET /api/v1/sessions/{id}/diff`, `…/logs`, `…/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}` answer (for an interactive agent, its terminal output; for an in-place session, its changes measured from the Git launch baseline only that machine records) — and answers on `POST /api/v1/daemon-channel/{requestId}`, the attach as a stream of follower-protocol frames. It enforces a read-only attachment itself. The stream is reopened with the connection; while it is down the server answers attach, diff, logs and files for the session `503 origin_unreachable`, and nothing local waits for it. On a hub that runs as several replicas the stream ends on one of them, which records it in a presence row; a request on another replica is forwarded to that one, and the daemon's answer reaches the request whichever replica it is posted to. When that replica stops, the daemon's reopened stream lands on a survivor, which takes the row over ([Durable-Execution-State-and-HA.md § 4](Durable-Execution-State-and-HA.md), "Requests for a connection another hub replica holds"; amended 2026-12-05 for FHA-M9). What the server learns of a session is only what step 0 and the upload send it — the agent with its version and model, the name of the machine it runs on, the operator's description of it, the times, the status and the session's events; never its working directory or prompt — plus the diffs, logs, files and terminal output a user on that server asks for. A message sent to the session through the server (`ah session prompt --server`) passes through it on the same stream (`prompt`): the daemon delivers it as its own `POST /api/v1/sessions/{id}/prompt` would, and the server keeps no copy beyond what the upload then carries. The session's participants and filesystem snapshots are asked the same way (`participants`, `fsSnapshots`), and answered `503 origin_unreachable` the same way: the daemon serves every attachment of the session — the terminal it was launched from, local attaches and the ones relayed through any server — so it alone knows who is attached, and counts each one while it is connected. The same stream tells it of a session the server deleted (`sessionDeleted`): the daemon deletes its own copy, as a local deletion would, and acknowledges once it holds none, and the server repeats an unacknowledged one on every later stream. The daemon deletes only a session it uploads to that server (under any catalog entry of the same address), and acknowledges a request naming any other with nothing deleted, so a server can delete only what it was given (amended 2026-11-14 when building it) (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6).
 
 The reverse stream of item 6 has three rules that settle how it is held:
 
@@ -2288,6 +2412,18 @@ AD-AREQ5):
    to that session's transcript: [AHR-Event-Fusion.md](AHR-Event-Fusion.md)
    § "Native Session Ownership Invariant"); a sub-agent's model and Claude
    Code's `<synthetic>` stand-in are never reported.
+   The registration is built without reading the session's history: from
+   the session's stored row, reconciled with its recording's folded summary
+   ([Session-Activity-States.md](Session-Activity-States.md) § "Recording
+   summaries are kept as recordings are written") by the rule the session
+   list applies, so it shows what the list shows. A session whose recording
+   has no summary yet is registered as stored, and again once the summary
+   changes what it shows. The daemon builds registrations on every upload
+   pass and after every reconnect, and a recording can be gigabytes:
+   decoding the whole history there grew daemons by gigabytes on each
+   reconnect, until the memory guard stopped them (gpu-server-002 and arch,
+   2026-12-09). A history read that its reader stops awaiting (a step's
+   timeout, an aborted task) also stops decoding, at its next block.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
    locally (to its own `recordings_dir/{session_id}/events.ahr`)

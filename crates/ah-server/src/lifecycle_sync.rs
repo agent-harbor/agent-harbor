@@ -66,6 +66,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::open_streams::{OpenStreams, UpstreamStreamKind};
 use crate::server_pool::{
     BackoffPolicy, Jitter, PoolEvent, ServerConnectionPool, WeakServerConnectionPool,
     describe_error,
@@ -332,8 +333,10 @@ async fn follow_server(
                 }
             }
         }
+        let open_streams = pool.upgrade().map(|pool| pool.open_streams());
         match follow_feed(
             &client,
+            open_streams.as_ref(),
             &server,
             &index,
             &config,
@@ -382,6 +385,7 @@ async fn wait_online(presence: &mut broadcast::Receiver<PoolEvent>, server: &str
 #[allow(clippy::too_many_arguments)]
 async fn follow_feed(
     client: &RestClient,
+    open_streams: Option<&OpenStreams>,
     server: &str,
     index: &RemoteSessionIndex,
     config: &LifecycleSyncConfig,
@@ -407,6 +411,8 @@ async fn follow_feed(
         }
         Err(error) => return FeedEnd::Ended(describe_error(&error)),
     };
+    // Counted on the server's connection while the feed is followed.
+    let _open = open_streams.map(|streams| streams.open(server, UpstreamStreamKind::LifecycleFeed));
     index.update_sync(server, |status| {
         status.live = true;
         status.stream_opens += 1;

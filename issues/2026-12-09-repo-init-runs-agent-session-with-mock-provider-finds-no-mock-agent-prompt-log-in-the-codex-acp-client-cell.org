@@ -1,0 +1,48 @@
+#+TITLE: =repo_init_runs_agent_session_with_mock_provider= finds no mock-agent prompt log in its Codex ACP-client cell
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agent-harbor @ e51759d9ca9 (origin/agents)
+  :area: crates/ah-cli/tests/repo_init_integration.rs
+  :found_by: SAC-M14 review round (Shared Agent Configuration), nixos-ci-bare-001
+  :END:
+
+* Observed
+
+  =repo_init_runs_agent_session_with_mock_provider=
+  (=crates/ah-cli/tests/repo_init_integration.rs=) fails on a clean worktree
+  detached at =origin/agents= =e51759d9ca9= (nixos-ci-bare-001, 2026-12-09,
+  =just test-rust-package-focused ah-cli -E '(binary(=repo_init_integration) &
+  test(=repo_init_runs_agent_session_with_mock_provider))'=, 36 s):
+
+  #+begin_example
+  repo_init_runs_agent_session_with_mock_provider_codex_ah_ui_uses_acp_client failed: mock-agent prompt log missing: No such file or directory (os error 2)
+  #+end_example
+
+  The cell's launch log (=fake-tmux-agent.log=) shows the ACP session running
+  to =completed=: the scenario writes =repo-init-marker.txt= and ends its turn
+  with =stopReason: end_turn=. The mock agent's prompt log
+  (=mock-agent.prompt.log=) and its own log were never written, so the check
+  at =repo_init_integration.rs:1165= (=cell.expect_prompt_log=) fails. The
+  session's behaviour comes from somewhere other than the mock agent the
+  cell expects to have been run.
+
+  =2026-10-09-agent-spawning-tests-starve-at-the-tail-of-a-full-run.md= names
+  this test, for a different failure (the background agent not exiting
+  before a timeout under a full run); this one fails alone, in 36 s.
+
+* Expected
+
+  The test's matrix: in the cell =codex= with =ah-ui= using the ACP client,
+  the launched session is the mock agent, which records the prompt it was
+  given in =mock-agent.prompt.log=, and the test reads that prompt. Either
+  the launch reaches the mock agent again, or, if the ACP-client path no
+  longer runs it by design, the cell's =expect_prompt_log= says so with the
+  spec that changed it.
+
+* Not fixed here
+
+  The SAC-M14 round does not touch =ah repo init= or the ACP client; the
+  owner of the repo-init flow investigates.

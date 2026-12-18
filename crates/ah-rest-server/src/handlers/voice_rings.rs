@@ -82,7 +82,7 @@ fn tenant_key(tenant: &TenantContext) -> String {
 /// helpers return it in their `Err`, where a whole `Response` would be large)
 /// and turned into the JSON response only at the handler's boundary.
 #[derive(Debug)]
-struct Refusal {
+pub(crate) struct Refusal {
     status: StatusCode,
     message: String,
 }
@@ -197,7 +197,7 @@ fn origin_checked(
     }
 }
 
-fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
+pub(crate) fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
     let id = required_line("surface.id", Some(surface.id))?;
     let label = required_line("surface.label", Some(surface.label))?;
     Ok(Surface { id, label })
@@ -572,6 +572,119 @@ pub async fn respond_urgent_call(
 }
 
 /// `GET /api/v1/voice/rings`: what rings now.
+/// `GET /voice/call-records`'s query: the oldest ring time to list.
+#[derive(Debug, Default, Deserialize)]
+pub struct CallRecordsQuery {
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The user's call records, newest first (API.md `GET /voice/call-records`).
+pub async fn list_call_records(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records.iter().map(crate::call_records::record_json).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /manager/urgent-calls/{callId}/mark`'s body.
+#[derive(Debug, Deserialize)]
+pub struct UrgentMark {
+    pub mark: String,
+}
+
+/// The user's "was this urgent?" mark of an urgent call: `yes` or `no`
+/// (Voice-Channel.md § Records; WebUI-PRD.md WCALL-AREQ7).
+pub async fn mark_urgent_call(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(body): Json<UrgentMark>,
+) -> Response {
+    if body.mark != "yes" && body.mark != "no" {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "mark must be yes or no" })),
+        )
+            .into_response();
+    }
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .set_urgent_mark(&tenant_key(&tenant), &call_id, &body.mark)
+        .await
+    {
+        Ok(true) => Json(json!({ "recordId": call_id, "urgentMark": body.mark })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such urgent call" })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the urgent call's mark was not written");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the mark could not be written" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The urgent-call records, newest first (API.md `GET /manager/urgent-calls`).
+pub async fn list_urgent_calls(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<CallRecordsQuery>,
+) -> Response {
+    let since_ms = query.since.map_or(0, |since| since.timestamp_millis());
+    match ah_local_db::CallRecordStore::for_database(&state.db)
+        .list_since(
+            &tenant_key(&tenant),
+            since_ms,
+            ah_local_db::MAX_CALL_RECORDS_PER_READ,
+        )
+        .await
+    {
+        Ok(records) => Json(json!({
+            "records": records
+                .iter()
+                .filter(|record| record.kind == "urgent_call")
+                .map(crate::call_records::record_json)
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "the urgent-call records could not be read");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "the urgent-call records could not be read" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn list_rings(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
@@ -584,6 +697,7 @@ fn frame(event: &RingEvent) -> Event {
         RingEvent::RingStarted { .. } => "ring_started",
         RingEvent::RingUpdated { .. } => "ring_updated",
         RingEvent::RingEnded { .. } => "ring_ended",
+        RingEvent::Display { .. } => "display",
     };
     let mut data = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
     if let Some(object) = data.as_object_mut() {
@@ -603,34 +717,40 @@ pub struct RingStreamQuery {
 /// still ringing, then every change of the caller's rings. A subscriber too
 /// slow to keep up is disconnected; it reconnects and gets the snapshot.
 /// `?surface=<id>` names the subscribing surface, which refreshes when it was
-/// last seen; a surface not declared yet is declared with
-/// `PUT /voice/surfaces/{surfaceId}` first.
+/// last seen and is online while the stream lasts; a surface not declared yet
+/// is declared with `PUT /voice/surfaces/{surfaceId}` first.
 pub async fn stream_ring_events(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<RingStreamQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let tenant = tenant_key(&tenant);
-    if let Some(surface) = query.surface.as_deref().filter(|surface| !surface.is_empty()) {
+    // The subscription counts its surface online until the stream ends: the
+    // guard lives in the stream's state and drops with it.
+    let online = query.surface.as_deref().filter(|surface| !surface.is_empty()).map(|surface| {
         state.voice_rings.surfaces.seen(&tenant, surface, Utc::now());
-    }
+        state.voice_rings.surfaces.open(&tenant, surface)
+    });
     let (snapshot, receiver) = state.voice_rings.rings.subscribe(&tenant);
     let snapshot = snapshot.into_iter().map(|ring| Ok(frame(&RingEvent::RingStarted { ring })));
-    let live = stream::unfold((receiver, tenant), |(mut receiver, tenant)| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(change) if change.tenant == tenant => {
-                    return Some((Ok(frame(&change.event)), (receiver, tenant)));
+    let live = stream::unfold(
+        (receiver, tenant, online),
+        |(mut receiver, tenant, online)| async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(change) if change.tenant == tenant => {
+                        return Some((Ok(frame(&change.event)), (receiver, tenant, online)));
+                    }
+                    Ok(_) => {}
+                    Err(RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "a ring stream subscriber fell behind; closing it");
+                        return None;
+                    }
+                    Err(RecvError::Closed) => return None,
                 }
-                Ok(_) => {}
-                Err(RecvError::Lagged(missed)) => {
-                    tracing::warn!(missed, "a ring stream subscriber fell behind; closing it");
-                    return None;
-                }
-                Err(RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
     Sse::new(stream::iter(snapshot).chain(live)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
 }
 

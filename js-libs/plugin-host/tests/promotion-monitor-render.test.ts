@@ -35,6 +35,7 @@ import { WIDE_MIN_COLS, renderTui } from '../plugins/promotion-monitor/render-tu
 import { INBOX_CONTRIBUTION, inboxItems } from '../plugins/promotion-monitor/inbox-items.mjs';
 import { activate } from '../plugins/promotion-monitor/index.mjs';
 import { InboxModel } from '../src/inbox.js';
+import { EMITTED_SGR_PARAMS } from '../src/tui-kit.js';
 
 // ---- per-test log file ------------------------------------------------------
 
@@ -203,15 +204,15 @@ describe('promotion-monitor web rendering', () => {
     // Every session in the snapshot is "not on hub": no session link at all.
     expect(html).not.toContain('open-session:');
     const owned = snapshot().repos.filter(r => r.session).length;
-    expect(
-      html.match(/<span class="ahpm-second ahpm-nowrap">\(not on hub\)<\/span>/g),
-    ).toHaveLength(owned);
+    expect(html.match(/<span class="ahpm-second ah-nowrap">\(not on hub\)<\/span>/g)).toHaveLength(
+      owned,
+    );
     // Each window and its note sit in one pair (one line above 48rem; below,
     // the note wraps under the window); the window breaks only before its
     // `@session` part, and the note not at all.
     expect(
       html.match(
-        /<span class="ahpm-pair"><span class="ahpm-second"[^>]*><span class="ahpm-win"><span>[^<@]+<\/span><wbr><span>@[^<]+<\/span><\/span><\/span> <span class="ahpm-second ahpm-nowrap">\(not on hub\)<\/span><\/span>/g,
+        /<span class="ahpm-pair"><span class="ahpm-second"[^>]*><span class="ahpm-win"><span>[^<@]+<\/span><wbr><span>@[^<]+<\/span><\/span><\/span> <span class="ahpm-second ah-nowrap">\(not on hub\)<\/span><\/span>/g,
       ),
     ).toHaveLength(owned);
     // No session awaits input: no marker and no awaiting-input line.
@@ -229,26 +230,26 @@ describe('promotion-monitor web rendering', () => {
       '<a href="/tasks/a1b2c3d4" data-ah-action="open-session:GuiAssert"><span class="ahpm-win"><span>promote-gui-assert</span><wbr><span>@promotions</span></span></a>',
     );
     expect(html).toContain(
-      '<span class="ahpm-pill ahpm-tone-warning"><span class="ahpm-dot" aria-hidden="true"></span><span class="ahpm-ink">awaiting input</span></span>',
+      '<span class="ah-badge ah-tone-waiting"><span class="ah-dot" aria-hidden="true"></span>awaiting input</span>',
     );
     expect(html).toContain('idle 9 h');
     // GuiAssert (stabilising) now needs someone too.
     expect(html).toContain('<b>12</b><span>need someone</span>');
-    // ... and shows in the first screen at every width: a pill leading the
+    // ... and shows in the first screen at every width: a badge leading the
     // pinned repository name (labelled, with a title; below 48rem only its dot
     // shows, see the style test), and a line under the figure.
     const mark =
-      '<span class="ahpm-pill ahpm-tone-warning ahpm-lead" role="img" aria-label="Awaiting input" title="Its session awaits input">' +
-      '<span class="ahpm-dot" aria-hidden="true"></span><span class="ahpm-ink">input</span></span>';
+      '<span class="ah-badge ah-tone-waiting ahpm-lead" role="img" aria-label="Awaiting input" title="Its session awaits input">' +
+      '<span class="ah-dot" aria-hidden="true"></span><span class="ahpm-word">input</span></span>';
     const gui = html.match(/<tr data-repo="GuiAssert"[\s\S]*?<\/tr>/)![0];
     expect(gui).toContain(
-      `<td class="ahpm-mono" title="GuiAssert: its session awaits input">${mark}<a href="https://github.com/`,
+      `<td class="ah-mono" title="GuiAssert: its session awaits input">${mark}<a href="https://github.com/`,
     );
     // The pinned cell is the row's first.
     expect(gui.indexOf(mark)).toBeLessThan(gui.indexOf('</td>'));
     expect(html.split(mark)).toHaveLength(2);
     expect(html).toMatch(
-      /<b>12<\/b><span>need someone<\/span>.*?<\/p><p class="ahpm-awaiting"><span class="ahpm-pill ahpm-tone-warning"[^>]*><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">1 awaiting input \(1 session\)<\/span><\/span><\/p>/,
+      /<b>12<\/b><span>need someone<\/span>.*?<\/p><p class="ahpm-awaiting"><span class="ah-badge ah-tone-waiting"[^>]*><span class="ah-dot" aria-hidden="true"><\/span>1 awaiting input \(1 session\)<\/span><\/p>/,
     );
   });
 
@@ -260,7 +261,7 @@ describe('promotion-monitor web rendering', () => {
     for (const [phase, n] of snapshotCounts()) {
       expect(html).toMatch(
         new RegExp(
-          `data-ah-action="filter:${phase}" aria-pressed="(true|false)"[^>]*>.*?<b>${n}</b></button>`,
+          `class="ah-chip" data-ah-action="filter:${phase}" aria-pressed="(true|false)"[^>]*>.*?<span class="ah-muted">${n}</span></button>`,
         ),
       );
     }
@@ -367,83 +368,70 @@ describe('promotion-monitor web rendering', () => {
     expect(hrefs).toEqual(['https://github.com/o/r/pull/7?a="b"&c=<d>']);
   });
 
-  it('uses design tokens only: no literal colour, size or font', () => {
+  it('reads kit tokens only: no literal colour, no WebUI token, no font of its own', () => {
+    // specs/Design-System/UI-Kit.md § The Extension Page Kit: the fragment
+    // opts in with `ah-kit` on its root, and its own <style> holds only what
+    // the kit lacks, reading `--ah-*` tokens only. (The WebUI's guard
+    // "first-party plugins use the kit" scans every story state of every
+    // plugin with the kit's own checker; this is the plugin's own check.)
     const html = renderWeb(realState());
+    expect(html).toMatch(/^<section class="ah-kit ah-panel ahpm" data-ah-panel="promotions"/);
     const raw = html.match(/<style>([\s\S]*?)<\/style>/)![1]!;
     log(raw);
-    // The one literal length: the narrow-box container query, the WebUI's `md`
-    // breakpoint (a query cannot read a custom property).
-    const query = '@container (max-width: 48rem){';
+    // The narrow-box container query (the kit panel's named container) and
+    // the scroll cue's keyframes and feature guard are the only at-rules.
+    const query = '@container ah-panel (max-width: 48rem){';
     expect(raw.split(query)).toHaveLength(2);
-    // The scroll cue's fade-out, the one keyframes rule: opacity only.
     const keyframes = '@keyframes ahpm-cue{0%,90%{opacity:1}100%{opacity:0}}';
     expect(raw.split(keyframes)).toHaveLength(2);
-    // The scroll cue's fade-out runs only where scroll-driven animations do
-    // (inside the query); the guard is a feature test, not a length.
     const guard = '@supports (animation-timeline: --ahpm-x){';
     expect(raw.split(guard)).toHaveLength(2);
     const style = raw.replace(query, '').replace(guard, '').replace(keyframes, '');
     expect(style).not.toContain('@');
-    expect(style).not.toContain('@keyframes');
+    // Every var() is a kit token; no colour literal of any kind.
+    const vars = [...style.matchAll(/var\((--[\w-]+)/g)].map(m => m[1]!);
+    expect(vars.length).toBeGreaterThan(5);
+    for (const v of vars) expect(v).toMatch(/^--ah-/);
     expect(style).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
-    expect(style).not.toMatch(/\b(rgb|rgba|hsl|hsla|oklch|oklab|lab|lch)\(/);
-    expect(style).not.toMatch(/\d(px|rem|em|pt|vh|vw|ch)\b/);
-    // Every font-family is the WebUI's own mono token; sizes are its scale.
-    for (const m of style.matchAll(/font-family:([^;}]*)/g))
-      expect(m[1]).toBe('var(--font-jetbrains-mono)');
+    expect(style).not.toMatch(/\b(rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/);
+    // No font family or weight scale of its own beyond the kit's; sizes are
+    // the kit's type scale.
+    expect(style).not.toContain('font-family');
     for (const m of style.matchAll(/font-size:([^;}]*)/g))
-      expect(m[1]).toMatch(/^var\(--text-(xs|sm|2xl)\)$/);
-    const weights = [...style.matchAll(/font-weight:([^;}]*)/g)].map(m => m[1]);
-    expect(weights.length).toBeGreaterThan(0);
-    for (const w of weights)
-      expect(w).toMatch(/^var\(--font-weight-(normal|medium|semibold|bold)\)$/);
-    // Every colour is a WebUI token, currentColor or transparent (a tint mixes
-    // them): once the tokens are taken out, a colour-bearing value may hold
-    // only these keywords, so a named colour (`red`, `white`) fails too.
+      expect(m[1]).toMatch(/^var\(--ah-text-(xs|sm|lg|xl|2xl)\)$/);
+    // Every colour-bearing value is a kit token, currentColor or transparent.
     const keywords = [
-      'calc',
-      'color-mix',
-      'in',
-      'oklab',
       'transparent',
       'currentColor',
       'linear-gradient',
       'to',
       'right',
-      'thin',
       'solid',
-      'separate',
+      'px',
+      'none',
+      'underline',
     ];
     const colourProps = [
       ...style.matchAll(
-        /(?:^|[;{])((?:color|background|border|outline)(?:-[a-z]+)*|box-shadow|fill|stroke|text-decoration-color|caret-color|accent-color):([^;}]*)/g,
+        /(?:^|[;{])((?:color|background|border|outline)(?:-[a-z]+)*|box-shadow|fill|stroke|text-decoration(?:-color)?):([^;}]*)/g,
       ),
     ];
-    expect(colourProps.length).toBeGreaterThan(20);
+    expect(colourProps.length).toBeGreaterThan(4);
     for (const m of colourProps) {
-      const v = m[2]!
-        .replace(/var\(--(surface|text|border|brand|status)-[a-z]+\)/g, '')
-        .replace(/var\(--(spacing|radius-[a-z0-9]+)\)/g, '');
-      expect(v, m[0]).toMatch(/^[\s\w%(),.*-]*$/);
-      expect(v, m[0]).not.toMatch(/var\(/);
+      const v = m[2]!.replace(/var\(--ah-[a-z0-9-]+\)/g, '').replace(/\d+/g, '');
       for (const word of v.match(/[A-Za-z][\w-]*/g) ?? []) expect(keywords, m[0]).toContain(word);
     }
-    expect(style).toContain('var(--status-error)');
-    expect(style).toContain('var(--surface-card)');
     // Every rule is scoped to the panel.
     for (const rule of style.split('}').filter(Boolean)) expect(rule.trim()).toMatch(/^\.ahpm/);
   });
 
-  it('words in a status tone reach 4.5:1 on the card in both themes (the app.css token values)', () => {
-    // Every toned word (the awaiting-input marker and pills, the banners, the
-    // checks verdict) is drawn by one rule, the tone mixed with the primary
-    // text; the dot, fill and border keep the pure tone.
-    const style = renderWeb(realState()).match(/<style>([\s\S]*?)<\/style>/)![1]!;
-    const ink = style.match(
-      /\.ahpm-ink\{color:color-mix\(in oklab, currentColor (\d+)%, var\(--text-primary\)\)\}/,
-    );
-    expect(ink, 'the .ahpm-ink rule').not.toBeNull();
-    const share = Number(ink![1]) / 100;
+  it('words in a status tone are kit badges and callouts (the kit holds their contrast)', () => {
+    // The word of a status is drawn by the kit in its tone's text colour
+    // (`--ah-tone-<state>-text`) on the tone's tint, whose contrast the kit's
+    // "ui-kit tone contrast" guard holds to 4.5:1 in every theme; the dot and
+    // the glyph take the tone itself. So each toned word sits directly in an
+    // `ah-badge` or `ah-callout` with an `ah-tone-*` class, after its dot or
+    // glyph, and the plugin's own style colours no word by tone.
     const sessions = fromPromotionStatus(
       (() => {
         const snap = snapshot();
@@ -461,146 +449,41 @@ describe('promotion-monitor web rendering', () => {
       renderWeb(panelState({ status: 'loading' })),
       renderWeb(panelState({ status: 'forge-error', message: 'HTTP 401' })),
     ].join('');
-    // Each toned text sits in an .ahpm-ink span directly inside its toned
-    // element (after its dot or glyph), never as bare text.
     for (const re of [
-      /ahpm-lead"[^>]*><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">input</,
-      /<p class="ahpm-awaiting"><span class="ahpm-pill ahpm-tone-warning"[^>]*><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">/,
-      /<span class="ahpm-pill ahpm-tone-warning"><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">awaiting input</,
-      /ahpm-banner ahpm-tone-warning" role="status"><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">The hub/,
-      /ahpm-banner ahpm-tone-active" role="status"><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">/,
-      /ahpm-banner ahpm-tone-error" role="alert"><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">/,
+      /ahpm-lead"[^>]*><span class="ah-dot" aria-hidden="true"><\/span><span class="ahpm-word">input</,
+      /<p class="ahpm-awaiting"><span class="ah-badge ah-tone-waiting"[^>]*><span class="ah-dot" aria-hidden="true"><\/span>1 awaiting input/,
+      /<span class="ah-badge ah-tone-waiting"><span class="ah-dot" aria-hidden="true"><\/span>awaiting input</,
+      /ah-callout ah-tone-warning ahpm-banner" role="status"><span class="ah-dot" aria-hidden="true"><\/span>The hub/,
+      /ah-callout ah-tone-active ahpm-banner" role="status"><span class="ah-dot" aria-hidden="true"><\/span>Reading/,
+      /ah-callout ah-tone-error ahpm-banner" role="alert"><span class="ah-dot" aria-hidden="true"><\/span>HTTP 401/,
+      /<span class="ah-badge ah-tone-success"><span aria-hidden="true">✓<\/span>passing<\/span>/,
     ])
       expect(markup).toMatch(re);
-    expect(markup).not.toMatch(
-      /class="ahpm-(pill|banner) ahpm-tone-\w+"[^>]*><span class="ahpm-dot" aria-hidden="true"><\/span>[^<]/,
-    );
-
-    // The token values, read from the WebUI's app.css (dark :root, light
-    // :root.light): the theme rule of each, the first rule whose selector list
-    // starts with that selector and that defines the surface tokens. A rule may
-    // list further selectors after it (`:root,\n:where([data-theme]) {`, since
-    // the WebUI's themes share the base blocks), and app.css has other rules
-    // on the same selector (the motion tokens' `:root {`), so neither the first
-    // match nor a bare `:root {` is the theme.
-    const css = readFileSync(
-      fileURLToPath(new URL('../../../webui/app/src/app.css', import.meta.url)),
-      'utf8',
-    );
-    const block = (sel: string) => {
-      const rules = [...css.matchAll(new RegExp(`\\n${sel}(?:,[^{]*)? \\{([^}]*)\\}`, 'g'))];
-      const theme = rules.map(m => m[1]!).find(b => b.includes('--surface-card:'));
-      expect(theme, `the ${sel} theme rule in app.css`).toBeDefined();
-      return theme!;
-    };
-    const token = (b: string, name: string) => {
-      const v = b.match(new RegExp(`--${name}: (#[0-9a-f]{6});`));
-      expect(v, name).not.toBeNull();
-      return [1, 3, 5].map(i => parseInt(v![1]!.slice(i, i + 2), 16) / 255);
-    };
-    // sRGB transfer functions and WCAG 2 relative luminance and contrast ratio
-    // (https://www.w3.org/TR/WCAG21/#dfn-relative-luminance,
-    // https://www.w3.org/TR/WCAG21/#dfn-contrast-ratio); the Oklab conversion
-    // the browser's `color-mix(in oklab, …)` interpolates in
-    // (https://bottosson.github.io/posts/oklab/,
-    // https://www.w3.org/TR/css-color-5/#color-mix).
-    const lin = (c: number) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-    const gam = (c: number) => (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
-    const toOklab = (rgb: number[]) => {
-      const [r, g, b] = rgb.map(lin) as [number, number, number];
-      const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-      const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-      const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
-      return [
-        0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
-      ];
-    };
-    const fromOklab = ([L, a, b]: number[]) => {
-      const l = (L! + 0.3963377774 * a! + 0.2158037573 * b!) ** 3;
-      const m = (L! - 0.1055613458 * a! - 0.0638541728 * b!) ** 3;
-      const s = (L! - 0.0894841775 * a! - 1.291485548 * b!) ** 3;
-      return [
-        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-        -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
-      ].map(x => Math.min(1, Math.max(0, gam(x))));
-    };
-    const mix = (a: number[], b: number[], p: number) => {
-      const A = toOklab(a);
-      const B = toOklab(b);
-      return fromOklab(A.map((x, i) => x * p + B[i]! * (1 - p)));
-    };
-    const over = (c: number[], bg: number[], alpha: number) =>
-      c.map((x, i) => x * alpha + bg[i]! * (1 - alpha));
-    const lum = (c: number[]) => {
-      const [r, g, b] = c.map(lin) as [number, number, number];
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    const contrast = (a: number[], b: number[]) => {
-      const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x) as [number, number];
-      return (hi + 0.05) / (lo + 0.05);
-    };
-    // The tones that carry words: warning (marker, pills, hub banner), error
-    // (failing checks, forge error), success (passing checks), the loading
-    // banner's and running checks' --brand-primary, no checks' --status-neutral.
-    const tones = [
-      'status-warning',
-      'status-error',
-      'status-success',
-      'brand-primary',
-      'status-neutral',
-    ];
-    for (const [theme, sel] of [
-      ['dark', ':root'],
-      ['light', ':root.light'],
-    ] as const) {
-      const b = block(sel.replace('.', '\\.'));
-      const card = token(b, 'surface-card');
-      const primary = token(b, 'text-primary');
-      for (const t of tones) {
-        const tone = token(b, t);
-        const text = mix(tone, primary, share);
-        // On the card, on a pill's 10 % fill and on a banner's 8 % fill.
-        for (const [where, alpha] of [
-          ['card', 0],
-          ['pill', 0.1],
-          ['banner', 0.08],
-        ] as const) {
-          const ratio = contrast(text, over(tone, card, alpha));
-          log(
-            `${theme} ${t} on ${where}: ${ratio.toFixed(2)} (pure tone ${contrast(tone, over(tone, card, alpha)).toFixed(2)})`,
-          );
-          expect(ratio, `${theme} ${t} on ${where}`).toBeGreaterThanOrEqual(4.5);
-        }
-      }
+    // No toned element other than the kit's marks, and no tone colour in the
+    // plugin's own rules.
+    for (const m of markup.matchAll(/class="([^"]*\bah-tone-[^"]*)"/g)) {
+      expect(m[1], m[0]).toMatch(/\b(ah-badge|ah-callout|ah-dot)\b|^ah-tone-[a-z]+$/);
     }
-    // The pure light warning, for the record, fails the 4.5:1 text contrast
-    // (3.2:1 on the card since the WebUI's 2026-11 light theme; under 3:1
-    // before): that is why the mix exists.
-    const light = block(':root\\.light');
-    expect(contrast(token(light, 'status-warning'), token(light, 'surface-card'))).toBeLessThan(
-      4.5,
-    );
+    const style = renderWeb(realState()).match(/<style>([\s\S]*?)<\/style>/)![1]!;
+    expect(style).not.toMatch(/--ah-tone/);
   });
 
   it('loading, forge error, hub unreachable and empty states', () => {
     const loading = renderWeb(panelState({ status: 'loading' }));
     expect(loading).toMatch(
-      /role="status"><span class="ahpm-dot" aria-hidden="true"><\/span><span class="ahpm-ink">Reading GitHub and the hub…<\/span><\/p>/,
+      /role="status"><span class="ah-dot" aria-hidden="true"><\/span>Reading GitHub and the hub…<\/p>/,
     );
     expect(loading).toContain('not refreshed yet');
     expect(loading).not.toContain('data-repo=');
 
     const error = renderWeb(panelState({ status: 'forge-error', message: 'HTTP 401' }));
     expect(error).toContain(
-      'role="alert"><span class="ahpm-dot" aria-hidden="true"></span><span class="ahpm-ink">HTTP 401</span></p>',
+      'role="alert"><span class="ah-dot" aria-hidden="true"></span>HTTP 401</p>',
     );
 
     const hub = renderWeb({ ...realState(), hub: 'unreachable' });
     expect(hub).toContain(
-      '<p class="ahpm-banner ahpm-tone-warning" role="status"><span class="ahpm-dot" aria-hidden="true"></span><span class="ahpm-ink">The hub (macbook-2012) is unreachable',
+      '<p class="ah-callout ah-tone-warning ahpm-banner" role="status"><span class="ah-dot" aria-hidden="true"></span>The hub (macbook-2012) is unreachable',
     );
     // The banner says it once; the rows carry no note (it wrapped the session
     // cell onto a second line), only a title, and no no-wrap pair.
@@ -609,7 +492,7 @@ describe('promotion-monitor web rendering', () => {
     // (Only the header's "refreshed <time>" unit is no-wrap.)
     const rows = hub.slice(hub.indexOf('<table'));
     expect(rows).toContain('<tr ');
-    expect(rows).not.toMatch(/ahpm-nowrap|ahpm-pair/);
+    expect(rows).not.toMatch(/ah-nowrap|ahpm-pair/);
     expect(hub).toContain(
       '<span class="ahpm-second" title="on nixos-ci-bare-002; hub unreachable, session state unknown"><span class="ahpm-win"><span>promote-small-libs</span><wbr><span>@promotions</span></span></span>',
     );
@@ -651,15 +534,14 @@ describe('promotion-monitor web table', () => {
     // A row without a pull request shows a dash in PR and in Checks, like the
     // other empty cells; the two green pull requests show "passing".
     const noPr = snapshot().repos.filter(r => !r.pr).length;
-    const dash = '<span class="ahpm-muted">—</span>';
-    expect(html.split(`<td class="ahpm-mono">${dash}</td><td>${dash}</td>`)).toHaveLength(noPr + 1);
+    const dash = '<span class="ah-muted">—</span>';
+    expect(html.split(`<td class="ah-mono">${dash}</td><td>${dash}</td>`)).toHaveLength(noPr + 1);
     const green = snapshot().repos.filter(r => r.pr?.checks === 'SUCCESS').length;
     expect(green).toBe(2);
-    // The verdict's glyph is in the tone, its word in the tone mixed with the
-    // primary text (see the contrast test).
+    // The verdict is a kit badge: its glyph and word on the tone's tint.
     expect(
       html.match(
-        /<span class="ahpm-tone-success"><span aria-hidden="true">✓<\/span> <span class="ahpm-ink">passing<\/span><\/span>/g,
+        /<span class="ah-badge ah-tone-success"><span aria-hidden="true">✓<\/span>passing<\/span>/g,
       ),
     ).toHaveLength(green);
     const red = snapshot().repos.filter(r =>
@@ -668,73 +550,60 @@ describe('promotion-monitor web table', () => {
     expect(red).toBeGreaterThan(0);
     expect(
       html.match(
-        /<span class="ahpm-tone-error"><span aria-hidden="true">✗<\/span> <span class="ahpm-ink">failing<\/span><\/span>/g,
+        /<span class="ah-badge ah-tone-error"><span aria-hidden="true">✗<\/span>failing<\/span>/g,
       ),
     ).toHaveLength(red);
   });
 
   it('stays inside its box: the table scrolls in its own container, the repository column pinned', () => {
-    const style = renderWeb(realState()).match(/<style>([\s\S]*?)<\/style>/)![1]!;
-    expect(style).toContain('.ahpm{display:flex;');
-    expect(style).toMatch(/\.ahpm\{[^}]*min-width:0/);
-    expect(style).toMatch(/\.ahpm-scroll\{overflow:auto;/);
-    expect(style).toMatch(/\.ahpm-table td:first-child\{position:sticky;left:0;/);
-    expect(style).toMatch(/\.ahpm\{[^}]*container-type:inline-size/);
-    // Below 48rem: the pinned column narrows; the awaiting-input marker keeps
-    // only its dot (its word hidden, the pill's frame dropped), so the name
-    // keeps the cell; the session column drops its 76-step minimum to 42
-    // steps (168 px, narrower than the room beside the pinned column at 390 px
-    // and in one 400 px cell) and its window-and-note pair wraps; the scroll
-    // box's right edge fades into the card (a cue that more columns follow),
-    // driven by the sideways scroll so that it fades out at the end; the
-    // pinned column's right edge is drawn only here, where columns scroll
-    // under it.
+    const html = renderWeb(realState());
+    const style = html.match(/<style>([\s\S]*?)<\/style>/)![1]!;
+    // The kit's panel is the query container (`container: ah-panel`) and
+    // never widens past its box (`min-width: 0`); the kit's `ah-scroll-x`
+    // pins the first column; the plugin adds the vertical scroll.
+    expect(html).toContain(
+      '<div class="ahpm-scrollbox"><div class="ah-scroll-x ahpm-scroll"><table class="ah-table">',
+    );
+    expect(style).toMatch(/\.ahpm-scroll\{overflow:auto;max-height:640px\}/);
+    // Below 48rem: the pinned column narrows with an edge the others scroll
+    // under; the awaiting-input marker keeps only its dot (its word hidden,
+    // the badge's fill dropped), so the name keeps the cell; the session
+    // column drops its 304 px minimum to 168 px (narrower than the room
+    // beside the pinned column at 390 px and in one 400 px cell) and its
+    // window-and-note pair wraps; the scroll box's right edge fades into the
+    // panel, driven by the sideways scroll so that it fades out at the end.
     expect(style).toContain(
-      '@container (max-width: 48rem){.ahpm-table th:first-child,.ahpm-table td:first-child{border-right:thin solid var(--border-subtle)}' +
-        '.ahpm-table td:first-child{max-width:calc(var(--spacing) * 32);overflow:hidden;text-overflow:ellipsis}' +
-        '.ahpm-lead{gap:0;padding:0;border-color:transparent;background:transparent}' +
-        '.ahpm-lead>.ahpm-ink{display:none}' +
-        '.ahpm-lead>.ahpm-dot{width:calc(var(--spacing) * 2);height:calc(var(--spacing) * 2)}' +
-        '.ahpm-table td:last-child{min-width:calc(var(--spacing) * 42)}' +
+      '@container ah-panel (max-width: 48rem){.ahpm table th:first-child,.ahpm table td:first-child{border-right:1px solid var(--ah-border-quiet)}' +
+        '.ahpm table td:first-child{max-width:128px;overflow:hidden;text-overflow:ellipsis}' +
+        '.ahpm-lead{gap:0;padding:0;background:transparent}' +
+        '.ahpm-lead>.ahpm-word{display:none}' +
+        '.ahpm td:last-child{min-width:168px}' +
         '.ahpm-pair{white-space:normal}' +
         '.ahpm-scroll{scroll-timeline:--ahpm-x x}' +
         '.ahpm-scrollbox{timeline-scope:--ahpm-x}' +
-        '.ahpm-scrollbox::after{content:"";position:absolute;top:0;right:0;bottom:0;width:calc(var(--spacing) * 8);pointer-events:none;background:linear-gradient(to right,transparent,var(--surface-card))}' +
+        '.ahpm-scrollbox::after{content:"";position:absolute;top:0;right:0;bottom:0;width:32px;pointer-events:none;background:linear-gradient(to right,transparent,var(--ah-page))}' +
         '@supports (animation-timeline: --ahpm-x){.ahpm-scrollbox::after{animation:ahpm-cue linear both;animation-timeline:--ahpm-x}}}',
     );
     // Above 48rem the session column keeps its width and the pair one line;
     // a window name breaks only before its `@session` part, the note never.
     const wide = style.slice(0, style.indexOf('@container'));
-    expect(wide).toContain(
-      '.ahpm-table td:last-child{white-space:normal;min-width:calc(var(--spacing) * 76)}',
-    );
+    expect(wide).toContain('.ahpm td:last-child{white-space:normal;min-width:304px}');
     expect(wide).toContain('.ahpm-pair{white-space:nowrap}');
     expect(wide).toContain('.ahpm-win>span{white-space:nowrap}');
-    expect(wide).toMatch(/\.ahpm-nowrap,\.ahpm-head time\{white-space:nowrap\}/);
-    // The pinned column, with no right edge above 48rem.
-    expect(wide).toContain(
-      '.ahpm-table th:first-child,.ahpm-table td:first-child{position:sticky;left:0;padding-left:0;background:var(--surface-card)}',
-    );
+    expect(wide).toContain('.ahpm table{white-space:nowrap}');
+    // The pinned column has no right edge above 48rem.
     expect(wide).not.toContain('border-right');
-    // The chip hover is the row hover's tint (visible in light, where
-    // --surface-hover equals the card).
-    expect(style).toContain(
-      '.ahpm-chip:hover{background:color-mix(in oklab, var(--text-primary) 5%, transparent)}',
-    );
     expect(style).toMatch(/\.ahpm-scrollbox\{position:relative;/);
-    // The header rule is --border-interactive, stronger than the rows'
-    // --border-subtle in both themes; the hover tint keeps the pinned cell opaque.
-    expect(style).toMatch(
-      /\.ahpm-table th\{[^}]*border-bottom:thin solid var\(--border-interactive\)/,
+    // The header, figure and filter row wrap rather than widen the panel
+    // (the kit's panel head and toolbar wrap; the figure is the plugin's).
+    expect(html).toContain(
+      '<header class="ah-panel-head"><h3>Promotions</h3><span class="ah-panel-meta">',
     );
-    expect(style).toMatch(/\.ahpm-table td\{[^}]*border-bottom:thin solid var\(--border-subtle\)/);
-    expect(style).toMatch(/\.ahpm-table tbody tr:hover td\{background-image:linear-gradient\(/);
-    // The header, summary and tabs wrap rather than widen the panel.
-    for (const cls of ['ahpm-head', 'ahpm-figure', 'ahpm-filter'])
-      expect(style).toMatch(new RegExp(`\\.${cls}\\{[^}]*flex-wrap:wrap`));
+    expect(html).toContain('<nav class="ah-toolbar" aria-label="Filter by phase">');
+    expect(style).toMatch(/\.ahpm-figure\{[^}]*flex-wrap:wrap/);
     // "refreshed <time>" wraps as one unit.
-    expect(renderWeb(realState())).toMatch(
-      /<span class="ahpm-nowrap">refreshed <time datetime="[^"]+">[^<]+<\/time><\/span>/,
+    expect(html).toMatch(
+      /<span class="ah-nowrap">refreshed <time datetime="[^"]+">[^<]+<\/time><\/span>/,
     );
   });
 
@@ -752,7 +621,7 @@ describe('promotion-monitor web table', () => {
     expect(outside).not.toMatch(/animation(-timeline)?:/);
     // The guard sits inside the narrow-box query.
     expect(style.indexOf('@supports')).toBeGreaterThan(
-      style.indexOf('@container (max-width: 48rem){'),
+      style.indexOf('@container ah-panel (max-width: 48rem){'),
     );
   });
 });
@@ -800,7 +669,7 @@ describe('promotion-monitor TUI rendering', () => {
     expect(total).toBe(83);
   });
 
-  it('only standard SGR colours and no injected escape sequences', () => {
+  it('only ah-tui-kit tones (its SGR indices and attributes) and no injected escape sequences', () => {
     const state = realState();
     const injected = panelState({
       rows: [{ ...state.rows[0]!, repo: 'evil\u001b]0;pwned\u0007\u001b[38;2;1;2;3mrepo' }],
@@ -812,7 +681,8 @@ describe('promotion-monitor TUI rendering', () => {
       renderTui(injected, { cols: 118, rows: 6 }),
     ]) {
       const params = [...frame.matchAll(SGR)].flatMap(m => m[1]!.split(';'));
-      const allowed = new Set(['0', '1', '31', '32', '33', '34', '35', '36', '39', '90']);
+      // The kit's tones only: TCT-AREQ2's role indices and bold, dim, reverse.
+      const allowed = new Set(EMITTED_SGR_PARAMS.map(String));
       for (const p of params) expect(allowed, `SGR parameter ${p}`).toContain(p);
       expect(plain(frame)).not.toContain('\u001b');
       expect(plain(frame)).not.toContain('\u0007');
@@ -859,7 +729,7 @@ describe('promotion-monitor TUI title keeps the last refresh in any box', () => 
     expect(tiny.endsWith('…')).toBe(true);
     // The web header shows the next read too, and no next read without one.
     expect(renderWeb(state)).toContain(
-      '<span class="ahpm-nowrap" data-ah-next-refresh>next <time datetime="2026-11-04T21:22:00.000Z">21:22 UTC</time></span>',
+      '<span class="ah-nowrap" data-ah-next-refresh>next <time datetime="2026-11-04T21:22:00.000Z">21:22 UTC</time></span>',
     );
     expect(renderWeb(realState())).not.toContain('data-ah-next-refresh');
   });

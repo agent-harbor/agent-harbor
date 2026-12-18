@@ -4,6 +4,7 @@
  */
 
 import type { OpenIdePreference } from '../api.js';
+import { format, t } from '../l10n';
 
 export type { OpenIdePreference };
 
@@ -47,6 +48,7 @@ export class OpenIdeDeepLinkError extends Error {
 
 export const DEFAULT_OPEN_IDE_PREFERENCE: OpenIdePreference = 'vscode';
 
+// The labels are product names, which stay untranslated (glossary).
 export const OPEN_IDE_OPTIONS = [
   { id: 'vscode', label: 'VS Code', cliCommand: 'code' },
   { id: 'cursor', label: 'Cursor', cliCommand: 'cursor' },
@@ -81,8 +83,9 @@ export function isLocalConnectionMode(mode: PlatformConnectionMode): boolean {
 function normalizeTaskId(taskId: string): string {
   const normalized = taskId.trim();
   if (!TASK_ID_PATTERN.test(normalized)) {
+    // Shown to the user by the Open in IDE button.
     throw new OpenIdeDeepLinkError(
-      'Task id must contain 6-128 letters, numbers, underscores, or hyphens.',
+      format(t`Task id must contain 6-128 letters, numbers, underscores, or hyphens.`),
     );
   }
   return normalized;

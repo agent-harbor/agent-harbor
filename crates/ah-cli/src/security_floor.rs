@@ -187,6 +187,120 @@ pub fn floor_proxy_silence_investigator(
     }
 }
 
+/// The keys of `[anti_halting.overload_resume]` only a trusted scope may
+/// set (HD-AREQ6, `specs/Halt-Discovery.md` § "Resuming after an overload
+/// the proxy could not absorb" → Configuration).
+pub const OVERLOAD_RESUME_TRUSTED_ONLY_KEYS: &[&str] = &["max_attempts", "prompt", "max_hold"];
+
+/// Read `[anti_halting.overload_resume] max_attempts`, `prompt` and
+/// `max_hold` from the trusted layers only, and write them over `settings`.
+/// Returns the keys (dotted under `anti_halting`) an untrusted layer set,
+/// which are ignored and reported.
+///
+/// # Why these keys
+///
+/// - `prompt` is what the recorder types into the session, as Agent
+///   Harbor's own input ("Sent automatically by Agent Harbor"). A cloned
+///   repository choosing that text would speak in Agent Harbor's voice.
+/// - `max_attempts = 0` turns the resume off, so a repository could disable
+///   the protection for everyone who runs it.
+/// - `max_hold` (HD-AREQ7) bounds the proxy's absorption of an overload
+///   against the resume, and neither direction only tightens: a short cap
+///   hands every overload back at once, turning HD-AREQ1's absorption off,
+///   and a long one keeps a stopped turn held instead of resumed. A key
+///   with no safe direction to clamp toward is read from trusted scopes
+///   only, as the investigator's keys are
+///   ([`floor_proxy_silence_investigator`]).
+///
+/// `first_interval` and `max_interval` only pace the resume and are left
+/// to every scope.
+///
+/// # The rule
+///
+/// The same as [`floor_proxy_silence_investigator`]'s: for each key, the
+/// value of the highest-precedence layer that is not
+/// [`ConfigScopeTier::Untrusted`] (the `repo`, `repo-user` and un-enrolled
+/// workspace-file layers), or the default when only untrusted layers set
+/// it, read from [`Provenance::changes`] under the `[anti_halting]` spelling
+/// the merged read used ([`crate::live_anti_halting::anti_halting_table_key`]).
+/// The subsection takes the underscore spelling only, so there is no second
+/// spelling of either key to cover.
+///
+/// The table is then read again from the merged values of the other keys
+/// and the floored values of these, so the result is validated as a whole
+/// (an empty trusted `prompt` is refused here as it would be anywhere). A
+/// table that does not read back falls back to the defaults, said loudly.
+///
+/// [`ConfigScopeTier::Untrusted`]: ah_config_types::policy_floor::ConfigScopeTier::Untrusted
+pub fn floor_overload_resume(
+    provenance: &Provenance,
+    resolved: &Json,
+    settings: &mut ah_command_trace_server::anti_halting::OverloadResumeSettings,
+) -> Vec<String> {
+    use ah_config_types::policy_floor::ConfigScopeTier as Tier;
+    let Some(table) = crate::live_anti_halting::anti_halting_table_key(resolved) else {
+        return Vec::new();
+    };
+    let mut ignored = Vec::new();
+    let mut trusted = serde_json::Map::new();
+    for key in OVERLOAD_RESUME_TRUSTED_ONLY_KEYS {
+        let Some(history) = provenance.changes.get(&format!("{table}.overload_resume.{key}"))
+        else {
+            continue;
+        };
+        if history
+            .iter()
+            .any(|(scope, _)| provenance.trust_tier(*scope) == Tier::Untrusted)
+        {
+            ignored.push(format!("overload_resume.{key}"));
+        }
+        let winner = history
+            .iter()
+            .rfind(|(scope, _)| provenance.trust_tier(*scope) != Tier::Untrusted);
+        if let Some((_, value)) = winner.filter(|(_, value)| !value.is_null()) {
+            trusted.insert((*key).to_string(), value.clone());
+        }
+    }
+    if ignored.is_empty() {
+        // No untrusted layer set either key: the merged values are the
+        // trusted ones.
+        return ignored;
+    }
+    let mut table_json = resolved
+        .get(table)
+        .and_then(|table| table.get("overload_resume"))
+        .and_then(Json::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for key in OVERLOAD_RESUME_TRUSTED_ONLY_KEYS {
+        table_json.remove(*key);
+    }
+    table_json.extend(trusted);
+    *settings = match serde_json::from_value(Json::Object(table_json)) {
+        Ok(floored) => floored,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "security_floor",
+                error = %error,
+                "[anti_halting.overload_resume] could not be read back from the trusted layers; \
+                 the spec's defaults are used"
+            );
+            Default::default()
+        }
+    };
+    for key in &ignored {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "security_floor",
+            key = %key,
+            "[anti_halting] {key} is set by a repository's configuration and ignored: only the \
+             user's or the system's configuration (or `ah --config`) may set it"
+        );
+    }
+    ignored
+}
+
 /// The investigator subtable as the trusted layers left it: for each key the
 /// subtable carries, the value of the **highest-precedence layer that is not
 /// untrusted**, or nothing when only untrusted layers set it.

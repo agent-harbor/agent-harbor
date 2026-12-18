@@ -253,6 +253,51 @@ describe('parseStatusFile', () => {
     expect(result.milestones[0]?.deliverables[0]?.description).toBe('Build bridge');
   });
 
+  it('parses PREFIX-<digits> milestone ids (Milestones-Files.md "Milestone ID Format")', () => {
+    const ids = ['DEL-4', 'CXP-EVM-6', 'YH-3a', 'M-S0L-12', 'P0-M1', 'IP-M1', 'M0b', 'F.13'];
+    const milestones = ids
+      .map(
+        id => `** ${id}: Milestone ${id}
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Work
+
+*** Verification
+    - test_name: t
+      description: d
+      status: pending
+`,
+      )
+      .join('\n');
+    // `9: ...` has a numeric core with no prefix: a heading, not a milestone.
+    const content = `#+TITLE: Prefix ids
+
+* Document
+  :PROPERTIES:
+  :current_milestone: DEL-4
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: exercise the milestone ID grammar
+  :related_specs:
+  :END:
+
+* Milestones
+
+${milestones}
+** 9: Not a milestone
+`;
+
+    const result = parseStatusFile(content);
+
+    expect(result.document.currentMilestone).toBe('DEL-4');
+    expect(result.milestones.map(m => m.id)).toEqual(ids);
+  });
+
   it('resolves milestone wiki roots through the ordered milestone index', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'milestones-file-wiki-'));
     const detailDir = path.join(tempDir, 'milestones');

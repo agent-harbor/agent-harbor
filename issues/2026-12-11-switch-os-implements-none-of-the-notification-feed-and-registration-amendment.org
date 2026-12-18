@@ -1,0 +1,75 @@
+#+TITLE: switch-os implements none of the notification feed and registration amendment
+# cspell:ignore supersed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/switch_os.rs (SwitchOsOrchestrator::handle_switch_os); crates/ah-cli/src/agent/command.rs (SwitchOsArgs::run_with_flusher)
+  :spec: =specs/Session-Leadership-Migration.md= "Notification feed and registration (amendment from fleet monitoring)"
+  :severity: low
+  :kind: gap
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  =SwitchOsOrchestrator::handle_switch_os=
+  (=crates/ah-rest-server/src/switch_os.rs:688@421bab188b=) authorizes,
+  checks the held history, plans the account, sets the session =Dormant=,
+  provisions the target, retires the source lease and emits the migration
+  event. =SwitchOsArgs::run_with_flusher=
+  (=crates/ah-cli/src/agent/command.rs@421bab188b=) flushes the AHR and
+  posts the request.
+
+  Neither touches the notification feed. =git grep -i
+  'supersed\|outbox\|registrant\|epoch'= over =switch_os.rs=,
+  =handlers/switch_os.rs=, =switch_os_materialize.rs= and =command.rs= finds
+  nothing. No crate has a "pending migration" mark or a "registrant" (=git
+  grep -i 'pending_migration\|registrant' origin/agents -- crates= finds only
+  database-migration code).
+
+* Expected
+  =specs/Session-Leadership-Migration.md:213-228@421bab188b= (§ Notification
+  feed and registration):
+  - "Step 1 (drain). Beside the AHR flush, the daemon's notification outbox
+    drains to the hub and blocks until acknowledged".
+  - "Step 2 (mark). ... the server marks a pending migration of the session."
+  - "Step 3 (supersede). When the local agent exits, the hub supersedes the
+    old registrant: it sends it =superseded=".
+  - "Step 6 (register is the move). The target daemon's registration ...
+    presented with the pending-migration mark, is the move. It takes an epoch
+    above the highest the hub has accepted".
+
+  The section is not marked planned. Only its "Known gap" (lines 232-237,
+  supersede and register not atomic) is called out.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading.
+
+  The amendment depends on the registrant and epoch model of
+  =specs/Fleet-Monitoring.md=, which is still "Draft, awaiting operator
+  approval" with every requirement =[status:proposed]=. So the right fix may
+  be to mark this section planned, not to build it now.
+
+* Related
+  - =specs/Fleet-Monitoring.md= § Known issues after review round 10, item 4
+    (the non-atomic supersede/register gap).
+  - =milestones/Session-Leadership-Migration.milestones.org=: M0-M3
+    completed, M4 (execution-epoch fence) planned; no milestone plans this
+    amendment. No Fleet-Monitoring milestones file exists.
+  - Searched =issues/= for =registrant=, =pending migration=, =supersede=,
+    =switch-os=; the audit claim ledger for =switch_os=.
+
+* Confirmation
+  Not yet confirmed. Test idea: run a switch-os handoff while the
+  source daemon has unsent notification events. Expected: the command blocks
+  until the hub acknowledges them, the hub records a pending migration, and
+  the old daemon receives =superseded=. Actual: none of these happen; the
+  flush covers only the AHR recording. Control: the same handoff does flush
+  the AHR and emits the migration event today, so the harness is exercising
+  the real path. If the owner marks the section planned instead (see
+  Evidence), a doc check that it carries the planned marker replaces the
+  test.

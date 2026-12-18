@@ -1,0 +1,59 @@
+#+TITLE: The Share popup and the executor fleet popover ignore Escape, and the executor popover also ignores outside clicks
+# cspell:ignore mousedown pointerdown taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/ShareControl.tsx= (=ShareControl=), =webui/app/src/components/layout/ExecutorSummary.tsx= (=ExecutorSummary=)
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-17 (Dialogs), POP-15 (Menus), §8 anti-pattern "Escape that does nothing"
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - Share popup (inventory #8). =ShareControl.tsx:575-577@70a2eb2cae= renders it as =role="dialog"=
+    =aria-label="Share session"=. It closes only on a =mousedown= outside its root (=:326-335@70a2eb2cae=,
+    =onMouseDown= → =closeMenu()=). The file has no =Escape= or =keydown= handling
+    (=git grep -n -i -E 'keydown|Esc' origin/agents -- …/ShareControl.tsx= finds none).
+    =webui/app/src/components/task-details/__tests__/ShareControl.test.tsx= has no Escape case.
+  - Executor fleet popover (inventory #39), mounted in the top bar (=webui/app/src/components/layout/Navbar.tsx:102@70a2eb2cae=).
+    =ExecutorSummary.tsx:46-69@70a2eb2cae=: =open= is toggled only by the trigger's =onClick=
+    (=setOpen(prev => !prev)=). There is no Escape handler and no outside-click handler. Focus does not return to
+    the trigger because nothing closes it from the keyboard.
+
+  Severity: medium. Keyboard users cannot dismiss two top-bar popups; the
+  executor popover stays open until its trigger is clicked again.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:167-175@70a2eb2cae= (POP-17): dialogs and anchored panels such as
+  Share: "Escape closes … focus returns to the trigger. Anchored panels that are not modal (Share, spend, context)
+  are =role="dialog"= **without** =aria-modal=". =:157-160@70a2eb2cae= (POP-15): "Escape closes and returns focus to the
+  trigger". =:472@70a2eb2cae= (§8): "Escape that does nothing" fails the review. POP-12 (=:123-124=) also expects a popup to close
+  on a click elsewhere.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of both files at the lines above.
+  - Inferred from source, not exercised.
+  - Repro: on any =pages-taskdetails--*= story open Share and press Escape; the popup stays. In the top bar, open
+    the executor fleet button, press Escape, then click elsewhere; it stays open both times.
+
+* Related
+
+  - =issues/2026-12-10-most-anchored-popups-are-placed-by-call-site-absolute-offsets-not-the-shared-popup-helper.org=
+    (the executor popover is also placed by =absolute … mt-2=).
+  - ah-ds-a's DASH-38 issues on the executor badge (=the-executor-badge-*.org=) cover its content, not its dismissal.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: in =ShareControl.test.tsx=, open the menu, dispatch =keydown= Escape on =document=, and assert
+    =share-menu= is gone and the trigger has focus. The same for =ExecutorSummary=, plus a =pointerdown= outside.

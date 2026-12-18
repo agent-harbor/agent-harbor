@@ -1,0 +1,55 @@
+#+TITLE: The full loop's leaf sends its model traffic past request capture: the mock never serves its first turn
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-09
+  :observed_in: agents 5228363f61 (after 27aa0c92ab, which gives the in-process server a session listener), Linux, nixos-ci-bare-001, Claude Code 2.1.322; tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs, every case run (an_ended_turn_is_continued_by_the_native_manager, ..._acp_manager, ..._agy_manager)
+  :area: the server executor's launch of a native Claude Code session with AH_REQUEST_CAPTURE=required (crates/ah-cli/src/agent/start.rs, crates/ah-agents/src/request_capture.rs), under the default =local= sandbox profile (specs/Sandbox-Profiles.md)
+  :END:
+
+* Observed
+
+  The leaf, a native TUI Claude Code session the harness's server launches
+  over =POST /api/v1/sessions= with no sandbox requested, starts, takes its
+  prompt and shows
+
+  #+begin_example
+  Remote managed settings key failed (authentication rejected (401))
+  Invalid API key · Fix external API key
+  #+end_example
+
+  The mock (=llm-api-proxy test-server=) receives no request at all: its
+  request log =llm-api-proxy-requests.jsonl= is never created, and its
+  process log shows only its start-up. No capture wrapper logs anything for
+  the leaf. The test's step "the mock served the leaf's first turn" times
+  out at 300 s. The leaf's launch reports its narrowed browser network
+  (=browser_network_narrowed= in the server log), so 27aa0c92ab's session
+  listener works; the failure comes after it.
+
+  The harness sets =AH_REQUEST_CAPTURE=required=,
+  =AH_REQUEST_CAPTURE_BACKEND= and =AH_REQUEST_CAPTURE_ROUTES=
+  (=api.anthropic.com= to the mock) and =ANTHROPIC_API_KEY=test-key-main_agent=.
+  Both 401s are what the real Anthropic API answers that key, so the leaf
+  appears to reach Anthropic directly, without the capture route and without
+  the refusal =required= asks for.
+
+  The same Claude Code version (2.1.322) passed this loop on 2026-12-05,
+  before ff04f2a5c4 (the SBP merge).
+
+* Cause (not confirmed)
+
+  - Since the SBP merge, a task with no sandbox runs under =local=
+    (27aa0c92ab's message). The capture route or its =required= check may
+    not reach a launch that takes the sandboxed branch.
+  - 27aa0c92ab reports =an_ended_turn_is_continued_by_the_native_manager=
+    passing; on this host and tip it fails as above. A host difference
+    (outbound network to api.anthropic.com, sandbox availability) may decide
+    which branch the launch takes.
+
+* Expected
+
+  A launch with =AH_REQUEST_CAPTURE=required= sends its agent's model
+  traffic through the capture route to the configured backend, or refuses to
+  start the agent; it never lets the agent reach the provider directly
+  (specs/Sandbox-Profiles.md, request capture).

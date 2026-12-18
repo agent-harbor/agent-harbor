@@ -162,9 +162,13 @@ pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
             "inbox item {item_id} is a call_verdict: the user confirms, edits or discards it, \
              POST /api/v1/voice/calls/{{callId}}/verdicts/{{n}}, or in the call's panel"
         ),
+        // A connected server's note opens on its own hub, under the item's
+        // `serverOrigin` (specs/Inbox-Prioritization.md § "A fleet's inbox
+        // through the local daemon", "Acting on an item").
         InboxItemKind::UnreviewedNote => anyhow::bail!(
             "inbox item {item_id} is an unreviewed_note: the user reviews it on the WebUI's Notes \
-             page, /notes?note={}",
+             page, {}/notes?note={}",
+            item.server_origin.as_deref().unwrap_or_default(),
             item.note.as_ref().map_or("<id>", |note| note.id.as_str())
         ),
         InboxItemKind::ApprovalRequest
@@ -227,6 +231,11 @@ pub struct InboxListArgs {
     /// interactive_command, browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<ListKind>,
+    /// Only the questions a running agent is blocked on now (`blockingLive`):
+    /// answering one unblocks the agent. They lead the inbox's order; a
+    /// question parked by an agent that has exited is left out.
+    #[arg(long)]
+    pub live_blocking: bool,
 }
 
 /// The kind name of a browser handoff in `ah inbox list` (`--kind`, and the
@@ -262,7 +271,8 @@ impl InboxListArgs {
     /// naming them, and no `--status` (a handoff is not a session item, so a
     /// session status selects none).
     fn wants_handoffs(&self) -> bool {
-        self.status.is_none()
+        !self.live_blocking
+            && self.status.is_none()
             && (self.kind.is_empty() || self.kind.contains(&ListKind::BrowserHandoff))
     }
 }
@@ -392,6 +402,9 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
     }
     if !args.kind.is_empty() {
         inbox.items.retain(|item| args.kind.contains(&ListKind::Item(item.kind)));
+    }
+    if args.live_blocking {
+        inbox.items.retain(|item| item.blocking_live);
     }
     Ok(inbox)
 }
@@ -590,6 +603,19 @@ pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
             let first = question.lines().next().unwrap_or_default();
             lines.push(format!("    ? {first}"));
         }
+        // The agent's own choices, with the ids an answer may name.
+        if let Some(payload) = item.question_payload.as_ref().filter(|p| !p.options.is_empty()) {
+            let choices: Vec<String> = payload
+                .options
+                .iter()
+                .enumerate()
+                .map(|(index, option)| match &option.id {
+                    Some(id) => format!("[{id}] {}", option.label),
+                    None => format!("[{}] {}", index + 1, option.label),
+                })
+                .collect();
+            lines.push(format!("    options: {}", choices.join("  ")));
+        }
         // The session's consent to the Manager, when the item carries it
         // (G4: the operator could not tell a consenting session's item apart).
         if let Some(manager) = &item.manager {
@@ -608,6 +634,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::EndedTurn => "turn ended",
         InboxItemKind::PermissionGate => "permission",
         InboxItemKind::LoginRequest => "login",
+        InboxItemKind::LoginExpired => "login expired",
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
         InboxItemKind::BudgetApprovalRequired => "budget approval",
@@ -735,6 +762,55 @@ mod tests {
         assert!(!json.to_string().contains("visual_handoff_url"), "{json}");
     }
 
+    /// `ah inbox approve` on an `unreviewed_note` names the page that
+    /// reviews it: this hub's `/notes?note=<id>`, or, for a connected
+    /// server's note on a daemon's merged inbox, that hub's page under the
+    /// item's `serverOrigin` (specs/Inbox-Prioritization.md § "A fleet's
+    /// inbox through the local daemon", "Acting on an item").
+    #[test]
+    fn a_note_is_refused_naming_the_page_on_its_own_hub() {
+        let note = |extra: serde_json::Value| -> InboxItem {
+            let mut wire = serde_json::json!({
+                "id": "note:n-1",
+                "kind": "unreviewed_note",
+                "priority": "low",
+                "effectivePriority": "low",
+                "position": 1,
+                "explanation": "Note · rotate the key",
+                "enteredAt": "2026-12-07T08:00:00Z",
+                "note": {
+                    "id": "n-1",
+                    "capturedAt": "2026-12-07T08:00:00Z",
+                    "surface": "phone-app",
+                    "excerpt": "rotate the key"
+                }
+            });
+            for (key, value) in extra.as_object().expect("object") {
+                wire[key] = value.clone();
+            }
+            serde_json::from_value(wire).expect("an InboxItem")
+        };
+        let refusal = |item: InboxItem| {
+            plan_approve(&[item], "note:n-1")
+                .expect_err("a note is not approved")
+                .to_string()
+        };
+        assert!(
+            refusal(note(serde_json::json!({}))).ends_with("Notes page, /notes?note=n-1"),
+            "{}",
+            refusal(note(serde_json::json!({})))
+        );
+        let remote = note(serde_json::json!({
+            "server": "hub",
+            "serverOrigin": "https://hub.example/ah"
+        }));
+        let message = refusal(remote);
+        assert!(
+            message.ends_with("Notes page, https://hub.example/ah/notes?note=n-1"),
+            "{message}"
+        );
+    }
+
     /// G4 of the Bridge Manager step-0 smoke (2026-12-04): two waiting
     /// questions, one from a session that consented to the Manager and one
     /// from a session that did not, listed identically. An item that
@@ -770,6 +846,9 @@ mod tests {
             cache_warmth: None,
             budget: None,
             server: None,
+            server_origin: None,
+            task_id: None,
+            task_title: None,
             request_id: None,
             manager,
             manager_role: None,
@@ -781,6 +860,9 @@ mod tests {
             note: None,
             last_message: None,
             manager_disposition: None,
+            blocking_live: false,
+            question_payload: None,
+            rotation: None,
         };
         let consenting = item(
             "a",

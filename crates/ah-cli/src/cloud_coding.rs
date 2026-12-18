@@ -167,13 +167,13 @@ impl StreamFormatter {
 ///
 /// NOTE: These commands were previously exposed as `ah task cloud submit/status/list/pull`
 /// but that interface is deprecated. The user-facing commands are now:
-/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor|cloud-jules`
+/// - `ah task --agent cloud-codex|cloud-copilot|cloud-cursor`
 /// - `ah agent follow-cloud-task <TASK_ID>`
 /// - `ah agent ask-expert`
 ///
-/// This enum is kept for backward compatibility with TypeScript adapters
-/// (jules-cloud-adapter.ts, cursor-cloud-adapter.ts) which still use these
-/// internal operations via the CLI wrapper.
+/// This enum is kept for backward compatibility with the TypeScript adapter
+/// (cursor-cloud-adapter.ts) which still uses these internal operations via
+/// the CLI wrapper.
 #[derive(Subcommand, Clone)]
 pub enum CloudCodingCommands {
     /// Submit a new task to a cloud coding agent
@@ -189,7 +189,7 @@ pub enum CloudCodingCommands {
 /// Arguments for submitting a cloud coding task
 #[derive(Args, Clone)]
 pub struct CloudTaskSubmitArgs {
-    /// Cloud coding agent to use (jules-cloud, cursor-cloud)
+    /// Cloud coding agent to use (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -212,16 +212,12 @@ pub struct CloudTaskSubmitArgs {
     /// For cursor-cloud: show browser window (opposite of headless)
     #[arg(long, conflicts_with = "headless")]
     pub show: bool,
-
-    /// For jules-cloud: number of parallel attempts
-    #[arg(long, value_name = "N")]
-    pub parallel: Option<u32>,
 }
 
 /// Arguments for getting cloud task status
 #[derive(Args, Clone)]
 pub struct CloudTaskStatusArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -233,7 +229,7 @@ pub struct CloudTaskStatusArgs {
 /// Arguments for listing cloud tasks
 #[derive(Args, Clone)]
 pub struct CloudTaskListArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 }
@@ -241,7 +237,7 @@ pub struct CloudTaskListArgs {
 /// Arguments for pulling cloud task results
 #[derive(Args, Clone)]
 pub struct CloudTaskPullArgs {
-    /// Cloud coding agent (jules-cloud, cursor-cloud)
+    /// Cloud coding agent (cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: String,
 
@@ -257,7 +253,7 @@ pub struct FollowCloudTaskArgs {
     #[arg(value_name = "SESSION_ID")]
     pub session_id: String,
 
-    /// Cloud coding agent (optional, will try to detect)
+    /// Cloud coding agent (optional; defaults to cursor-cloud)
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
 
@@ -2721,6 +2717,20 @@ impl ElectronRpcClient {
         stream_to_stderr: bool,
         timeout: Duration,
     ) -> Result<SubmitResearchBriefResponse> {
+        self.call_submit_research_brief_with(params, stream_to_stderr, timeout, &mut |_| {})
+    }
+
+    /// [`Self::call_submit_research_brief`], handing each streamed event
+    /// (`researchBriefEvent`'s `params.event`, a `ChatStreamEventJson`) to
+    /// `on_event` as JSON before it is formatted. `ah acp agent chat` maps
+    /// these to ACP updates (`ah_provider_acp::chat`).
+    pub(crate) fn call_submit_research_brief_with(
+        &mut self,
+        params: SubmitResearchBriefParams,
+        stream_to_stderr: bool,
+        timeout: Duration,
+        on_event: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<SubmitResearchBriefResponse> {
         let id = self.send_rpc_request("submitResearchBrief", serde_json::to_value(&params)?)?;
 
         let deadline = Instant::now() + timeout;
@@ -2757,6 +2767,9 @@ impl ElectronRpcClient {
                 match notification.method.as_str() {
                     "researchBriefEvent" => {
                         if let Some(params) = notification.params {
+                            if let Some(raw) = params.get("event") {
+                                on_event(raw);
+                            }
                             if let Ok(event) =
                                 serde_json::from_value::<ResearchBriefEvent>(params.clone())
                             {
@@ -3717,6 +3730,44 @@ fn query_chat_service_once(
     incognito: bool,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<SubmitResearchBriefResponse> {
+    submit_chat_turn(
+        question,
+        service,
+        profile_path,
+        timeout_secs,
+        stream,
+        deep_research,
+        thinking_level,
+        continuation,
+        browser_engine,
+        incognito,
+        display_session,
+        &mut |_| {},
+        &mut |_| {},
+    )
+}
+
+/// One chat turn through the automation host: spawn, ready, submit, collect,
+/// shut down. `on_spawn` is told the host's process id (its process group's
+/// id) once it runs, so a caller can end the turn by killing the group;
+/// `on_event` receives each streamed event as JSON. `ah ask` streams to
+/// stderr only; `ah acp agent chat` maps the events to ACP updates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn submit_chat_turn(
+    question: &str,
+    service: ChatService,
+    profile_path: &std::path::Path,
+    timeout_secs: u64,
+    stream: bool,
+    deep_research: bool,
+    thinking_level: ah_config_types::ask::ThinkingLevel,
+    continuation: &ChatContinuation,
+    browser_engine: &crate::browser_engine::BrowserEngine,
+    incognito: bool,
+    display_session: &crate::display_session::DisplaySession,
+    on_spawn: &mut dyn FnMut(u32),
+    on_event: &mut dyn FnMut(&serde_json::Value),
+) -> Result<SubmitResearchBriefResponse> {
     // Resolve the engine directive up-front so a misconfigured `--browser`
     // (e.g. no managed chromium profile) fails fast before spawning Electron.
     let engine = engine_directive_for(browser_engine, profile_path)?;
@@ -3725,6 +3776,7 @@ fn query_chat_service_once(
         .map_err(|e| anyhow!("The browser automation host cannot start: {}", e))?;
 
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
+    on_spawn(client.process_id());
     let ready_timeout = Duration::from_secs(
         std::env::var("AH_ELECTRON_READY_TIMEOUT_SECS")
             .ok()
@@ -3757,7 +3809,7 @@ fn query_chat_service_once(
     };
 
     let timeout = Duration::from_secs(timeout_secs);
-    let result = client.call_submit_research_brief(params, stream, timeout);
+    let result = client.call_submit_research_brief_with(params, stream, timeout, on_event);
 
     if let Err(e) = client.shutdown() {
         debug!(error = %e, "Error during Electron shutdown (non-fatal)");
@@ -4442,11 +4494,6 @@ impl CloudTaskSubmitArgs {
             args.push(branch.clone());
         }
 
-        if let Some(parallel) = self.parallel {
-            args.push("--parallel".to_string());
-            args.push(parallel.to_string());
-        }
-
         // For cursor-cloud, add headless flag
         if self.agent.to_lowercase().contains("cursor") {
             if self.show {
@@ -4613,15 +4660,9 @@ impl FollowCloudTaskArgs {
             validate_agent_name(&agent)?;
             agent
         } else {
-            // Try to detect agent from session ID format
-            // Jules uses "ses_" prefix, Cursor uses other formats
-            if self.session_id.starts_with("ses_") {
-                "jules-cloud".to_string()
-            } else {
-                // Default to asking user or use cursor-cloud
-                println!("⚠️  Agent not specified, defaulting to cursor-cloud");
-                "cursor-cloud".to_string()
-            }
+            // Cursor is the only agent these internal commands drive.
+            println!("⚠️  Agent not specified, defaulting to cursor-cloud");
+            "cursor-cloud".to_string()
         };
 
         println!();
@@ -4701,15 +4742,13 @@ impl FollowCloudTaskArgs {
 // Helper Functions
 // =============================================================================
 
-/// Validate agent name
-fn validate_agent_name(agent: &str) -> Result<()> {
+/// Validate the agent name of the internal cloud coding commands
+/// (case-insensitive `cursor-cloud` or `cursor`).
+pub fn validate_agent_name(agent: &str) -> Result<()> {
     let normalized = agent.to_lowercase();
-    if !matches!(
-        normalized.as_str(),
-        "jules-cloud" | "jules" | "cursor-cloud" | "cursor"
-    ) {
+    if !matches!(normalized.as_str(), "cursor-cloud" | "cursor") {
         anyhow::bail!(
-            "Invalid agent name: {}. Supported agents: jules-cloud, cursor-cloud",
+            "Invalid agent name: {}. Supported agents: cursor-cloud",
             agent
         );
     }

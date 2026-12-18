@@ -13,6 +13,7 @@
  * (`task`, `run_once`, `run_all`), `ConcurrencyPolicy` is the bare variant name.
  */
 
+import { format, t } from '../l10n';
 import type { ScheduleSpec } from '../services/scheduled-tasks-client.js';
 import type { ConcurrencyPolicy, MisfirePolicy, SchedulingState } from './scheduling-vm.js';
 
@@ -66,7 +67,10 @@ export function buildScheduledTaskBody(input: {
   name?: string;
 }): CreateScheduledTaskBody {
   const expression = input.state.cronExpression.trim();
-  if (!expression) throw new Error('Enter a schedule (a cron expression) to schedule the task.');
+  if (!expression) {
+    // Shown to the person by the launch dialog's submit path.
+    throw new Error(format(t`Enter a schedule (a cron expression) to schedule the task.`));
+  }
   const first = input.prompt.trim().split('\n')[0]?.trim() ?? '';
   return {
     name: input.name?.trim() || scheduledTaskName(input.prompt),

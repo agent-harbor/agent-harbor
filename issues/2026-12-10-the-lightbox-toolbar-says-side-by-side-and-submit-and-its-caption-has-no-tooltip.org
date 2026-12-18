@@ -1,0 +1,33 @@
+#+TITLE: The lightbox toolbar says "Side by side" and "Submit", its caption has no tooltip, and its text is 14 px and 12 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/FeedbackFullScreen.tsx= (=FeedbackFullScreen=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-16, FB-36
+  :severity: low -- labels and type size
+  :END:
+
+* Observed
+
+  The toggle reads "Side by side" (webui/app/src/components/task-details/FeedbackFullScreen.tsx:368-376@0abed1535a); the send action reads "Submit" (webui/app/src/components/task-details/FeedbackFullScreen.tsx:395-403@0abed1535a);
+  the caption =<span class="min-w-0 truncate text-overlay-text">= has no =title= (webui/app/src/components/task-details/FeedbackFullScreen.tsx:349-356@0abed1535a); the
+  position/label group is =text-sm= (14 px, line 323) and the controls =text-xs= (12 px, line 99).
+
+* Expected
+
+  FB-16 (specs/Design-System/WebUI/feedback.md:179-183@0abed1535a): "the caption (truncated with a tooltip), then ... Compare side by side ..., Fit/1:1, Choose `<label>` ..., Send (when a choice is made), Close". FB-36 (specs/Design-System/WebUI/feedback.md:336@0abed1535a): "Lightbox toolbar 13 px".
+
+* Evidence
+
+  Reads named above. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  vitest: the caption span has =title= equal to the caption; button texts match FB-16.
+
+* Related
+
+  —

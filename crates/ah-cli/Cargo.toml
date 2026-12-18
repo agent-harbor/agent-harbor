@@ -477,11 +477,16 @@ ah-claude-cloud = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }
+# `ah cloud env`: the declaration, renderers and CloudService core (CENV-M3).
+ah-cloud-sessions = { workspace = true }
 # SC13 — cloud VM adapters (AWS, GCP, Azure, OCI, Hetzner, DO, OVH, OpenStack).
 ah-cloud-vm = { workspace = true }
 # SBI-M4b: shared cmd-string renderer + allowlist matcher for the ptrace
 # execve-supervisor's routing policy (mirrors the command-trace shim).
 ah-cmdtrace-allowlist = { workspace = true }
+# `ah cloud codex env`: Codex Cloud environment configurations
+# (specs/Browser-Automation/Codex.md § Environment operations).
+ah-codex-cloud = { workspace = true }
 # SC21 A2: in-VM CommandTraceServer + shim event conversion.
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
@@ -497,6 +502,8 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+# `ah acp agent <provider>`: provider sessions as ACP agents (CLD-M13, CLD-M14).
+ah-provider-acp = { workspace = true }
 
 # Mock REST client for testing
 ah-egress-broker = { workspace = true }
@@ -660,6 +667,8 @@ ah-vcs-activity = { workspace = true }
 ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
+# The endpoint side of voice endpoint pairing (`ah voice endpoint`).
+ah-voice-endpoint = { workspace = true }
 ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true }
 ah-workspace-template = { workspace = true }

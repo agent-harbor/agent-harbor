@@ -1,0 +1,65 @@
+#+TITLE: The note capture page has no hold-to-record setting
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 421bab188b
+  :area: =webui/app/src/lib/notes/note-capture.ts=, =webui/app/src/pages/notes/NewNotePageView.tsx=, =webui/app/src/pages/settings/SettingsPageView.tsx=
+  :spec: =specs/Phone-PWA.md= § Voice Notes on the Phone
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-top-7, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =note-capture.ts= implements one design only: "One tap starts, one tap
+  stops" (webui/app/src/lib/notes/note-capture.ts:8@455b516656). No code
+  under =webui/app/src/pages/notes=, =webui/app/src/lib/notes= or the
+  settings page offers press-and-hold recording or a setting that selects
+  it (the settings' =hold-to-talk= at SettingsPageView.tsx:92 is the voice
+  input mode, not the note capture). PHN-M4 is marked completed without it
+  (milestones/2026-11-27-Agent-Harbor-Phone.milestones.org, PHN-M4
+  deliverables list only one-tap start/stop).
+
+* Expected
+
+  specs/Phone-PWA.md:168-169@455b516656: "one tap starts and one tap stops
+  (a second design, hold-to-record, is a setting)."
+
+* Evidence
+
+  Inferred from reading the specifications and the code at =agents=
+  455b516656 (line numbers without a commit suffix refer to it); nothing
+  was built or run. The cited files are unchanged between 421bab188b and
+  455b516656.
+
+  =git grep -n -i 'hold-to-record' origin/agents -- webui= finds nothing.
+
+* Suggested direction
+
+  Either build the setting (record while the button is held, stop on
+  release) or drop the parenthesis from the spec.
+
+* Related
+
+  - specs/Communication-Channels.md § Rough notes (the capture surface)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a WebUI component test of
+  the new-note page, in
+  =webui/app/src/pages/notes/__tests__/new-note-page.test.tsx= (beside
+  =webui/app/src/lib/notes/__tests__/note-capture.test.ts=), that turns on a hold-to-record
+  setting in the settings page, presses and holds the record button,
+  asserts that recording starts on press and stops on release, and asserts
+  that the setting is listed on the settings page next to the voice input
+  mode. It fails today: no such setting exists, so the test cannot select
+  the design.
+
+  Control: with the setting off (the default), one tap starts and one tap
+  stops recording, as =note-capture.ts= does today, and the settings'
+  =hold-to-talk= voice input mode keeps its current meaning. Pointer down
+  and up events in the component test; a Playwright check on a
+  touch-emulated phone viewport covers the real gesture.

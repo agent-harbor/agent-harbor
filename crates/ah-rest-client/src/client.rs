@@ -196,6 +196,10 @@ impl PersistentTransport {
     }
 }
 
+/// The media type of a chat-history bundle sent to the hub's chat-history
+/// ingestion route ([`RestClient::import_chat_history_bundle`]).
+pub const CHAT_HISTORY_BUNDLE_MEDIA_TYPE: &str = "application/vnd.agent-harbor.ahh";
+
 /// REST API client for agent-harbor service
 #[derive(Debug, Clone)]
 pub struct RestClient {
@@ -1058,6 +1062,42 @@ impl RestClient {
             return Err(response_to_client_error(response).await);
         }
         Ok(response.json::<CreateAgentHarborFsImportResponse>().await?)
+    }
+
+    /// Send one sealed `AHH1` chat-history bundle to the hub's chat-history
+    /// ingestion route, `POST /api/v1/chat-history/import[?dry_run=true]`
+    /// (`specs/Hub-Synced-Session-Search.md` § "The ingestion route"), as
+    /// [`CHAT_HISTORY_BUNDLE_MEDIA_TYPE`], naming the sending device in the
+    /// `X-AH-Device-Id` header when `device_id` is given.
+    ///
+    /// Returns the response **whatever its status**, its body unread: the
+    /// route's refusals carry codes (`{"error": {"code"}}`) and the
+    /// middleware's carry other bodies, which the caller maps itself. The
+    /// credential is renewed after a `401` and the request sent again once,
+    /// as for every other call, so an enrollment's expired
+    /// `chat_history_import` token is asked for again once per request.
+    pub async fn import_chat_history_bundle(
+        &self,
+        bundle: Vec<u8>,
+        device_id: Option<&str>,
+        dry_run: bool,
+    ) -> RestClientResult<Response> {
+        let mut url = self.base_url.join("/api/v1/chat-history/import")?;
+        if dry_run {
+            url.set_query(Some("dry_run=true"));
+        }
+        let mut request = self
+            .http_client
+            .post(url)
+            .header(CONTENT_TYPE, CHAT_HISTORY_BUNDLE_MEDIA_TYPE)
+            .body(bundle);
+        if let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+            request = request.header(
+                ah_rest_api_contract::SESSION_IMPORT_DEVICE_ID_HEADER,
+                device_id,
+            );
+        }
+        self.send_authenticated(request).await
     }
 
     /// Delete a local AgentHarborFS import.
@@ -2547,6 +2587,18 @@ impl RestClient {
         self.patch(&url, &request).await
     }
 
+    /// Append one notification to a session's channel, without a turn
+    /// (`POST /api/v1/sessions/{id}/notifications`,
+    /// `specs/Agent-Notification-Channel.md` ANC-AREQ8).
+    pub async fn notify_session(
+        &self,
+        session_id: &str,
+        request: &SessionNotificationRequest,
+    ) -> RestClientResult<SessionNotificationResponse> {
+        let url = format!("/api/v1/sessions/{}/notifications", session_id);
+        self.post(&url, request).await
+    }
+
     /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
     /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
     /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
@@ -2649,6 +2701,31 @@ impl RestClient {
         request: &SessionPromptRequest,
     ) -> RestClientResult<SessionPromptResponse> {
         let url = format!("/api/v1/sessions/{}/prompt", session_id);
+        self.post(&url, request).await
+    }
+
+    /// Answer the question `session_id` holds under `request_id`
+    /// (`POST /api/v1/sessions/{id}/feedback/{request}/respond`): the server's
+    /// answer body, `accepted: true`, or `accepted: false` with its `reason`
+    /// and `message`.
+    pub async fn respond_to_session_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> RestClientResult<serde_json::Value> {
+        // Each id one path segment, escaped as the URL parser escapes a
+        // segment (a request id is a producer's label).
+        let segment = |id: &str| {
+            url::form_urlencoded::byte_serialize(id.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20")
+        };
+        let url = format!(
+            "/api/v1/sessions/{}/feedback/{}/respond",
+            segment(session_id),
+            segment(request_id)
+        );
         self.post(&url, request).await
     }
 

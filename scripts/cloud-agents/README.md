@@ -10,54 +10,13 @@ Cloud coding agents are services that execute coding tasks in remote VMs, create
 
 ## Available Adapters
 
-### Jules Cloud Adapter
-
-**Status**: Implemented
-**File**: `jules-cloud-adapter.ts`
-**Service**: Google Jules (<https://jules.google.com>)
-
-Jules is Google's autonomous AI coding agent that runs tasks in Google's cloud VMs. It integrates with GitHub to clone repos, create branches, and submit PRs.
-
-**Key Features**:
-
-- Cloud execution (no local resources used)
-- Asynchronous operation (submit and check back later)
-- GitHub integration (automatic PR creation)
-- Parallel execution (run multiple attempts)
-- Powered by Gemini models
-
-**Documentation**: See `docs/JULES_CLOUD_ADAPTER.md`
-
-**Example Usage**:
-
-```typescript
-import { JulesCloudAdapter } from './jules-cloud-adapter.js';
-
-const jules = new JulesCloudAdapter();
-
-// Submit task
-const result = await jules.submitTask({
-  repo: 'username/repo',
-  prompt: 'Add unit tests for authentication module',
-});
-
-// Check status
-const status = await jules.getTaskStatus(result.sessionId);
-
-// Pull results when completed
-if (status.status === 'completed') {
-  const results = await jules.pullResults(result.sessionId);
-  console.log('PR:', results.prUrl);
-}
-```
-
 ### Cursor Cloud Adapter
 
 **Status**: Implemented
 **File**: `cursor-cloud-adapter.ts`
 **Service**: Cursor Cloud (<https://cursor.com/agents>)
 
-Cursor's cloud-based coding agent with browser automation for task management. Unlike Jules which provides a CLI, Cursor cloud tasks are managed through the web UI, requiring Playwright for programmatic access.
+Cursor's cloud-based coding agent with browser automation for task management. Cursor cloud tasks are managed through the web UI (there is no CLI), so programmatic access requires Playwright.
 
 **Key Features**:
 
@@ -138,7 +97,7 @@ interface ICloudCodingAgent {
 
 ```
 ┌─────────────┐
-│   SUBMIT    │ → jules.submitTask({ repo, prompt })
+│   SUBMIT    │ → adapter.submitTask({ repo, prompt })
 └──────┬──────┘
        │
        ↓
@@ -158,7 +117,7 @@ interface ICloudCodingAgent {
        │
        ↓
 ┌─────────────┐
-│  PULL       │ → jules.pullResults(sessionId)
+│  PULL       │ → adapter.pullResults(sessionId)
 └─────────────┘
 ```
 
@@ -238,14 +197,6 @@ try {
 
 Each adapter has a test file that verifies interface compliance without making actual API calls.
 
-**Run Jules tests**:
-
-```bash
-node scripts/test-jules-cloud-adapter.js
-# or
-tsx scripts/test-jules-cloud-adapter.ts
-```
-
 **Run Cursor tests**:
 
 ```bash
@@ -268,9 +219,9 @@ Integration tests require actual authentication and make real API calls. These a
 
 To test manually:
 
-1. Install and authenticate with the CLI
+1. Log in to cursor.com/agents once (see **Authentication** above)
 2. Connect a test repository
-3. Use the example script: `node scripts/cloud-agents/example-jules-usage.js`
+3. Drive the adapter through the CLI wrapper: `tsx scripts/cloud-agents/cli-wrapper.ts submit cursor-cloud <owner/repo> "<prompt>"`
 
 ## Development
 
@@ -319,8 +270,7 @@ export class MyAgentAdapter implements ICloudCodingAgent {
 ## References
 
 - **Interface Definition**: `scripts/cloud-coding-interfaces.ts`
-- **Jules Documentation**: `docs/JULES_CLOUD_ADAPTER.md`
-- **Jules Spec**: `specs/3rd-Party-Agents/Jules-Cloud.md`
+- **Cursor Cloud Documentation**: `docs/CURSOR_CLOUD_ADAPTER.md`
 
 ## License
 

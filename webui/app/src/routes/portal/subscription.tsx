@@ -20,6 +20,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { SubscriptionPageView } from '~/pages/portal/SubscriptionPageView';
@@ -34,7 +35,7 @@ export default function SubscriptionRoute() {
   });
   return (
     <>
-      <Title>Subscription Management - Agent Harbor</Title>
+      <Title>{format(t`Subscription Management - Agent Harbor`)}</Title>
       <SubscriptionPageView vm={vm} />
     </>
   );

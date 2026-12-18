@@ -48,6 +48,11 @@ pub struct InboxReadQuery {
     /// carries where it is and where its next presses go, without moving it
     /// (`specs/REST-Service/API.md` § Inbox cursors).
     pub cursor: Option<String>,
+    /// `true`: only the questions a running agent is blocked on now
+    /// (`blockingLive`), in the same order and with the same positions
+    /// (`specs/Inbox-Prioritization.md` § "Live blocking questions").
+    #[serde(default)]
+    pub live_blocking: Option<bool>,
 }
 
 #[utoipa::path(
@@ -91,6 +96,9 @@ pub async fn get_inbox(
             &item_ids(&inbox),
         ));
     }
+    if query.live_blocking == Some(true) {
+        inbox.items.retain(|item| item.blocking_live);
+    }
     Ok(Json(inbox))
 }
 
@@ -120,7 +128,7 @@ pub(crate) async fn read_caller_inbox(
         ..FilterQuery::default()
     };
     let notes = crate::inbox::NoteReader {
-        user: crate::handlers::voice_notes::note_user(state, principal),
+        caller: crate::handlers::voice_notes::note_caller(state, principal),
     };
     let inbox = crate::inbox::caller_inbox_for(
         state,
@@ -352,21 +360,24 @@ fn manager_of(manager: Option<&Extension<ManagerCaller>>) -> Option<&str> {
     manager.and_then(|Extension(caller)| caller.0.as_deref())
 }
 
-/// For a Manager token's claim: the session of the waiting item `item_id`, as
-/// [`waiting_item_session`] answers, once the item session's consent to the
-/// item's act is enforced ([`crate::manager_consent::act_for_item`],
+/// For a Manager token's claim: where the waiting item `item_id` waits, as
+/// [`waiting_item`] answers, once the item session's consent to the item's
+/// act is enforced ([`crate::manager_consent::act_for_item`],
 /// [`crate::manager_consent::enforce_manager_consent`], which also checks
 /// that the token names a Manager session of the caller's tenant). The item's
 /// kind is read from the caller's whole inbox, which is the one-item read's
 /// own fallback ([`crate::inbox::item_waits`]), so the two agree on whether it
-/// waits. `Ok(None)` when it does not wait (`404`).
-async fn consented_item_session(
+/// waits. `Ok(None)` when it does not wait (`404`). An `async_feedback` item
+/// that names no session waits on its task, and its consent is its task
+/// creator's default auto-answer set
+/// ([`crate::manager_consent::enforce_default_set_consent`], q7).
+async fn consented_item(
     state: &AppState,
     tenant_ctx: &TenantContext,
     team_ctx: &ah_local_db::TeamContext,
     manager: &ManagerCaller,
     item_id: &str,
-) -> ServerResult<Option<String>> {
+) -> ServerResult<Option<WaitingAt>> {
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
@@ -390,10 +401,22 @@ async fn consented_item_session(
             kind.as_str()
         )));
     };
-    // Every kind a Manager may claim is raised by a session; an item without
-    // one (an unreviewed note) was refused above as a person's.
+    // Every other kind a Manager may claim is raised by a session; an item
+    // without one (an unreviewed note) was refused above as a person's.
     let Some(session_id) = item.session.map(|session| session.id) else {
-        return Ok(None);
+        return match item.task_id {
+            Some(task_id) if act == crate::manager_consent::ActKind::AnswerFeedback => {
+                crate::manager_consent::enforce_default_set_consent(
+                    state,
+                    tenant_ctx,
+                    Some(manager),
+                    &task_id,
+                )
+                .await?;
+                Ok(Some(WaitingAt::Task(task_id)))
+            }
+            _ => Ok(None),
+        };
     };
     crate::manager_consent::enforce_manager_consent(
         state,
@@ -403,19 +426,66 @@ async fn consented_item_session(
         act,
     )
     .await?;
-    Ok(Some(session_id))
+    Ok(Some(WaitingAt::Session(session_id)))
 }
 
-/// The session of `item_id` when the item waits in this server's inbox, as
-/// the caller's inbox lists it (the session list's scoping); `None` when it
-/// does not. A claim is for a waiting item: an item that was answered, or
-/// never existed, has nothing to decide.
-async fn waiting_item_session(
+/// Where a waiting item waits: the session it is an item of, or, for a
+/// feedback request that names no session (an `async_feedback` item
+/// `feedback:<requestId>`, q6), its task. An item of a task is held on this
+/// server, which holds the request: it is never relayed to an origin.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitingAt {
+    Session(String),
+    Task(String),
+}
+
+impl WaitingAt {
+    /// The session, for an item of one.
+    fn session(&self) -> Option<&str> {
+        match self {
+            WaitingAt::Session(session_id) => Some(session_id),
+            WaitingAt::Task(_) => None,
+        }
+    }
+}
+
+/// The task of `item_id` when it is a feedback request that names no session
+/// (`feedback:<requestId>`) of `tenant_ctx`; `None` for any other id.
+async fn sessionless_feedback_task(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    item_id: &str,
+) -> ServerResult<Option<String>> {
+    let Some(request_id) = item_id
+        .strip_prefix(crate::inbox::FEEDBACK_ITEM_PREFIX)
+        .and_then(|id| id.parse::<i64>().ok())
+    else {
+        return Ok(None);
+    };
+    let record = ah_local_db::FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx)
+        .get(ah_local_db::FeedbackRequestId(request_id))
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("read feedback request {request_id}: {error}"))
+        })?;
+    Ok(record.filter(|record| record.session_id.is_none()).map(|record| record.task_id))
+}
+
+/// Where `item_id` waits ([`WaitingAt`]) when the item waits in this server's
+/// inbox, as the caller's inbox lists it (the session list's scoping); `None`
+/// when it does not. A claim is for a waiting item: an item that was
+/// answered, or never existed, has nothing to decide. A feedback request that
+/// names no session waits on its task only while its task creator's default
+/// auto-answer set lets a Manager answer it; otherwise it is the operator's
+/// alone, and its claim, release and stop answer `404`, as for an
+/// `unreviewed_note` (`specs/REST-Service/API.md` § A Manager session's own
+/// claim, q7).
+async fn waiting_item(
     state: &AppState,
     tenant_ctx: &TenantContext,
     team_ctx: &ah_local_db::TeamContext,
     item_id: &str,
-) -> ServerResult<Option<String>> {
+) -> ServerResult<Option<WaitingAt>> {
     let org_id = tenant_ctx.org_id().as_ref().to_string();
     let team = team_ctx.team().map(|team| team.as_str());
     let allow_unscoped = matches!(state.config.deployment_mode, DeploymentMode::SingleUser);
@@ -429,15 +499,25 @@ async fn waiting_item_session(
     ))
     .await
     .map_err(|error| ServerError::Internal(format!("the inbox could not be read: {error}")))?;
+    if !waits {
+        return Ok(None);
+    }
+    if let Some(task_id) = sessionless_feedback_task(state, tenant_ctx, item_id).await? {
+        let covered =
+            crate::manager_consent::task_creator_allows_feedback(state, tenant_ctx, &task_id)
+                .await?;
+        return Ok(covered.then_some(WaitingAt::Task(task_id)));
+    }
     // An item id names its session (`<session>@<millis>`), so the one-item
     // read (HHP-M3) answers which session waits without listing the inbox.
-    Ok(crate::inbox_claims::item_session(item_id).filter(|_| waits).map(str::to_string))
+    Ok(crate::inbox_claims::item_session(item_id)
+        .map(|session| WaitingAt::Session(session.to_string())))
 }
 
 /// Whether `item_id` is an item of the inbox of the caller's organization,
 /// whatever its team: what a feedback request's `reframes` must name
 /// (`specs/REST-Service/API.md` § Feedback, `reframes`; FM-AREQ55). The same
-/// one-item read a claim makes ([`waiting_item_session`]), at the
+/// one-item read a claim makes ([`waiting_item`]), at the
 /// organization's scope.
 pub(crate) async fn item_in_organization(
     state: &AppState,
@@ -501,7 +581,7 @@ fn now_ms(state: &AppState) -> u64 {
 /// A Manager session claims with its own token (`specs/REST-Service/API.md`
 /// § Claim an inbox item, "A Manager session's own claim"): under its session
 /// id ([`claimant_for`]), and only on an item whose session consented to the
-/// item's act ([`consented_item_session`]). Its body may leave the claimant
+/// item's act ([`consented_item`]). Its body may leave the claimant
 /// out, or be absent.
 pub async fn claim_inbox_item(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -533,12 +613,14 @@ pub async fn claim_inbox_item(
     // relays.
     let waiting = match manager.as_ref() {
         Some(Extension(caller)) if caller.0.is_some() => {
-            consented_item_session(&state, &tenant_ctx, &team_ctx, caller, &item_id).await
+            consented_item(&state, &tenant_ctx, &team_ctx, caller, &item_id).await
         }
-        _ => waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await,
+        _ => waiting_item(&state, &tenant_ctx, &team_ctx, &item_id).await,
     };
     let session_id = match waiting {
-        Ok(Some(session_id)) => session_id,
+        Ok(Some(WaitingAt::Session(session_id))) => session_id,
+        // A request with no session is held here, where it was raised.
+        Ok(Some(WaitingAt::Task(_))) => return claim_held_here(&state, &item_id, claimant),
         Ok(None) => return not_waiting(&item_id),
         Err(error) => return error.into_response(),
     };
@@ -597,12 +679,13 @@ pub async fn release_inbox_item_claim(
     // Only an item in the caller's inbox is released, as only such an item
     // is claimed: a caller outside its scope cannot free another
     // organization's item for a second Manager.
-    let session_id = match waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await {
-        Ok(Some(session_id)) => session_id,
+    let claimant = claimant.as_str();
+    let session_id = match waiting_item(&state, &tenant_ctx, &team_ctx, &item_id).await {
+        Ok(Some(WaitingAt::Session(session_id))) => session_id,
+        Ok(Some(WaitingAt::Task(_))) => return release_held_here(&state, &item_id, claimant),
         Ok(None) => return StatusCode::NO_CONTENT.into_response(),
         Err(error) => return error.into_response(),
     };
-    let claimant = claimant.as_str();
     match crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await {
         Ok(Some(direct)) => relayed(
             state
@@ -643,8 +726,10 @@ pub async fn claim_inbox_item_here(
     if claimant.is_empty() {
         return ServerError::BadRequest("a claim names its claimant".into()).into_response();
     }
-    match waiting_item_session(state, tenant_ctx, team_ctx, item_id).await {
-        Ok(Some(waiting)) if waiting == session_id => claim_held_here(state, item_id, claimant),
+    match waiting_item(state, tenant_ctx, team_ctx, item_id).await {
+        Ok(Some(waiting)) if waiting.session() == Some(session_id) => {
+            claim_held_here(state, item_id, claimant)
+        }
         Ok(_) => not_waiting(item_id),
         Err(error) => error.into_response(),
     }
@@ -662,8 +747,8 @@ pub async fn release_inbox_item_claim_here(
     item_id: &str,
     claimant: &str,
 ) -> Response {
-    match waiting_item_session(state, tenant_ctx, team_ctx, item_id).await {
-        Ok(Some(waiting)) if waiting == session_id => {
+    match waiting_item(state, tenant_ctx, team_ctx, item_id).await {
+        Ok(Some(waiting)) if waiting.session() == Some(session_id) => {
             release_held_here(state, item_id, claimant.trim())
         }
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -756,8 +841,10 @@ pub async fn stop_inbox_item_manager(
         )
         .into_response();
     }
-    match waiting_item_session(&state, &tenant_ctx, &team_ctx, &item_id).await {
-        Ok(Some(session_id)) => {
+    match waiting_item(&state, &tenant_ctx, &team_ctx, &item_id).await {
+        // A request with no session is held here, where it was raised.
+        Ok(Some(WaitingAt::Task(_))) => stop_held_here(&state, &item_id),
+        Ok(Some(WaitingAt::Session(session_id))) => {
             match crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id)
                 .await
             {
@@ -823,8 +910,10 @@ pub async fn stop_inbox_item_manager_here(
     session_id: &str,
     item_id: &str,
 ) -> Response {
-    match waiting_item_session(state, tenant_ctx, team_ctx, item_id).await {
-        Ok(Some(waiting)) if waiting == session_id => stop_held_here(state, item_id),
+    match waiting_item(state, tenant_ctx, team_ctx, item_id).await {
+        Ok(Some(waiting)) if waiting.session() == Some(session_id) => {
+            stop_held_here(state, item_id)
+        }
         Ok(_) => not_waiting(item_id),
         Err(error) => error.into_response(),
     }

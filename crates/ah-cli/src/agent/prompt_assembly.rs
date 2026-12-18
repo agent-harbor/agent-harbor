@@ -100,6 +100,16 @@ impl AgentStartArgs {
         Ok(self.resolved_prompt.snapshot.get_or_init(|| (inputs, resolved)).1.clone())
     }
 
+    /// Whether this launch runs one of Agent Harbor's provider-session
+    /// adapters ([`crate::acp::is_provider_session_adapter`]).
+    pub(crate) fn provider_session_adapter(&self) -> bool {
+        self.agent == ah_domain_types::AgentSoftware::Acp
+            && self
+                .acp_agent_cmd
+                .as_deref()
+                .is_some_and(crate::acp::is_provider_session_adapter)
+    }
+
     fn prompt_inputs(&self) -> PromptInputs {
         PromptInputs {
             agent: self.agent,
@@ -113,6 +123,14 @@ impl AgentStartArgs {
             return read_snapshot(path).map(Some);
         }
         let role = self.role.as_deref().map(str::trim);
+        // A provider-session adapter's agent runs in the provider's cloud,
+        // with no Agent Harbor tools, workspace or gates, so the base prompt
+        // would mislead it (cloud-mgr's decision of 2026-12-10,
+        // Claude-Code-Web.md § "Prompts and the sandbox"). An explicit
+        // `--role` is still assembled.
+        if role.is_none() && self.provider_session_adapter() {
+            return Ok(None);
+        }
         if let Some(snapshot) = take_handoff(role.unwrap_or_default())? {
             return Ok(Some(snapshot));
         }
@@ -458,6 +476,9 @@ async fn try_record_local_snapshot(
     if !db_path.exists() {
         return Ok(());
     }
+    if crate::daemon::direct_db_open::skip_direct_daemon_db_open("recording the prompt snapshot") {
+        return Ok(());
+    }
     // Best-effort, so bounded (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`).
     let db = ah_local_db::Database::open_sqlite_path_with_migration_lock_wait(
         &db_path,
@@ -481,4 +502,29 @@ async fn try_record_local_snapshot(
         })
         .await?;
     Ok(())
+}
+
+// The module's only test needs the Linux daemon support
+// (`RefusingDaemon`), so the module itself is Linux-only: on any other OS its
+// `use super::*` would be unused and fail `clippy -D warnings`.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, the prompt snapshot (best-effort) is not recorded in the
+    /// daemon's database, which a direct open would map.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_the_prompt_snapshot_does_not_open_a_running_daemons_database() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let snapshot: PromptSnapshot = serde_json::from_value(serde_json::json!({
+            "format": 1, "role": "worker", "tier": "full", "delivery": "append",
+            "system_text": "system", "system_sha256": "00",
+            "base_reference": "base", "role_reference": "role",
+        }))
+        .expect("a minimal prompt snapshot");
+        record_local_snapshot(Some("a-session"), &snapshot).await;
+        daemon.assert_untouched("record_local_snapshot");
+    }
 }

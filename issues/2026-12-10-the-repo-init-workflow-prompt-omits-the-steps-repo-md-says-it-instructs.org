@@ -1,0 +1,63 @@
+#+TITLE: The =repo-init.md= prompt omits the steps =repo.md= says =ah repo init= instructs, and one of them cannot happen in the non-interactive task
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =ah-lib/workflows/repo-init.md=, =crates/ah-cli/src/repo.rs= (=RepoInitArgs::plan=, =compose_prompt=)
+  :spec: =specs/CLI/repo.md= § "ah repo init", "Behavior and defaults", lines 314-322 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =RepoInitArgs::compose_prompt= (=crates/ah-cli/src/repo.rs:551-588@0abed1535a=)
+  fills =ah-lib/workflows/repo-init.md=. That prompt asks to "Add or update
+  Agent Harbor agent instructions", add build/test/lint/health commands,
+  and configure devcontainer and direnv. It does not mention: proposing
+  testing frameworks and linters and asking for approval, =AGENTS.md=,
+  relative per-agent symlinks to it added to VCS, initializing the VCS
+  when the directory is not a repository, skipping dev-env scaffolding
+  for =--devenv none=, or the =set shell := ["./scripts/nix-env.sh", "-c"]=
+  Justfile form for nix + just.
+
+  =RepoInitArgs::plan= (=repo.rs:514-549=) runs the task with
+  =non_interactive: true=, =assume_yes: true=.
+
+* Expected
+
+  =specs/CLI/repo.md:316-322@0abed1535a=: "The composed prompt instructs the
+  agent to: Propose testing frameworks and linters appropriate for the
+  project; ask the user for approval. Upon approval, generate an AGENTS.md
+  ... Post-initialization linking ... Relative symlinks; add to VCS ...
+  =--devenv no|none= skips dev env scaffolding. VCS: Initializes the
+  selected VCS if the directory is not yet a repository ... When =nix= and
+  =just= are enabled, uses the =set shell := [...]= trick".
+
+  Contradiction within the same section: line 314 delegates "in
+  non-interactive assume-yes mode", and lines 345-346 (Planned Changes)
+  say the delegated task "asks no ... question"; "ask the user for
+  approval" (line 317) cannot be answered there. The spec should say which
+  holds; the prompt should then carry the remaining steps.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Reading =ah-lib/workflows/repo-init.md= and =compose_prompt= at
+  0abed1535a.
+
+* Related
+
+  The per-agent linking command =ah repo instructions link= is
+  Provisional (=specs/CLI/repo.md:440-476=).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah repo init --dry-run "x"= prints the composed prompt; it contains no
+  =AGENTS.md=, symlink, approval, VCS-init or =nix-env.sh= instruction.

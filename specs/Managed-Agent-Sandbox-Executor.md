@@ -33,7 +33,7 @@ Adds a **third executor class** to the model spelled out in
   ([Cloud-VM-Bootstrap-Wire.md](Cloud-VM-Bootstrap-Wire.md)).
 - **Class 3 — Managed agent sandbox** _(this document)_: a
   third-party provider (Codex Cloud / OpenAI ChatGPT Codex, Google
-  Jules, GitHub Coding Agent, Claude.ai Code's hosted sandbox,
+  Antigravity Remote Agents, GitHub Coding Agent, Claude.ai Code's hosted sandbox,
   Cursor's hosted agents, etc.) owns the VM, owns its lifecycle,
   and runs an agent process inside it. **AH does not provision the
   VM and cannot inject credentials at boot.** The user can only
@@ -52,7 +52,7 @@ what _can't_ be recorded.
 In scope:
 
 - The persistent-environment setup snippet AH-aware users add to
-  their Codex Cloud / Jules / GitHub-Coding-Agent / Claude.ai-Code
+  their Codex Cloud / Antigravity / GitHub-Coding-Agent / Claude.ai-Code
   configuration (one-time per sandbox, cached).
 - The `ah agent inject-into-parent` command the agent itself invokes
   on every task to start instrumentation.
@@ -174,7 +174,7 @@ brokered LLM request succeeds with per-process trust and no root.
                                         │ → { session_id, ahr_stream_url, per_task_token }
                                         │
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ Managed sandbox (Codex Cloud / Jules / GitHub Coding Agent / Claude.ai) │
+│ Managed sandbox (Codex / Antigravity / GitHub Coding Agent / Claude.ai) │
 │                                                                         │
 │  ┌──────────────────────────────┐                                       │
 │  │  Persistent cached env       │   one-time setup-script artifacts:    │
@@ -186,7 +186,7 @@ brokered LLM request succeeds with per-process trust and no root.
 │  Per-task run starts here ↓                                             │
 │  ┌──────────────────────────────┐                                       │
 │  │  Provider's agent process    │                                       │
-│  │  (codex CLI / jules / claude │                                       │
+│  │  (codex CLI / agy / claude   │                                       │
 │  │   coding agent / cursor)     │                                       │
 │  │                              │                                       │
 │  │  Receives task prompt with   │                                       │
@@ -353,7 +353,7 @@ falls back. Implementation order:
 4. **macOS interpose**: SIP-permitted dylib injection is
    intentionally restricted; AH ships only the PATH-wrap fallback
    for macOS managed sandboxes. Providers running Linux containers
-   (the common case for Codex Cloud / Jules / Coding Agent) get
+   (the common case for Codex Cloud / Antigravity / Coding Agent) get
    ptrace + `LD_PRELOAD`.
 5. **Container/sandbox with no `ptrace` and no shell the agent can
    `eval` exports into** (so neither `LD_PRELOAD` nor the `PATH`
@@ -381,7 +381,7 @@ experimentation; subject to change):
 | Provider                    | OS / runtime                | `ptrace`?            | `LD_PRELOAD` re-exec? | PATH shim? | MITM proxy?         |
 | --------------------------- | --------------------------- | -------------------- | --------------------- | ---------- | ------------------- |
 | Codex Cloud (ChatGPT Codex) | Linux container             | yes                  | yes                   | yes        | yes (env var)       |
-| Google Jules                | Linux container             | check at probe time  | yes                   | yes        | check at probe time |
+| Antigravity Remote Agents   | KVM microVM (Ubuntu)        | check at probe time  | yes                   | yes        | check at probe time |
 | GitHub Coding Agent         | GitHub Actions Linux runner | no (Actions sandbox) | yes                   | yes        | yes                 |
 | Claude.ai Code (hosted)     | Linux container             | check                | yes                   | yes        | yes                 |
 | Cursor hosted agents        | check                       | check                | yes                   | yes        | check               |
@@ -561,7 +561,7 @@ Operator-facing surface, gated by the user's own session:
 
 - `POST /api/v1/users/me/managed-sandbox-tokens` — mint a new
   attach token. Request body declares scope:
-  `{ providers: ["codex-cloud","jules","github-coding-agent"],
+  `{ providers: ["codex-cloud","antigravity","github-coding-agent"],
 projects: ["acme/billing"]?, label: "my-laptop-codex" }`.
   Response carries the token _once_; not retrievable thereafter.
 - `GET /api/v1/users/me/managed-sandbox-tokens` — list tokens by
@@ -673,10 +673,10 @@ against an AH release-signing public key **pinned in the snippet**, and
 installs the binary only if the manifest signature and the binary digest
 both verify.
 
-### 6.2 Google Jules
+### 6.2 Antigravity Remote Agents
 
-Jules's per-project setup snippet uses the same shape; replace
-`provider_hint = "jules"`.
+Antigravity's project setup script (`env-setup.sh`) uses the same
+shape; replace `provider_hint = "antigravity"`.
 
 ### 6.3 GitHub Coding Agent
 
@@ -822,13 +822,13 @@ proceed in parallel with those tracks once QC is in place.
 Each provider needs its own proof-of-concept before the
 corresponding setup-snippet template (§6) ships:
 
-| Provider                    | Required PoC                                                                                                                                                             | Likely blockers                                                                                                                                                                      |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Codex Cloud (ChatGPT Codex) | Stage A install + Stage B `inject-into-parent` against the codex CLI process; record one shell command and one LLM API call; verify the coverage banner matches reality. | ptrace gated by container `--privileged` / `--cap-add SYS_PTRACE` posture; `HTTPS_PROXY` honored by the codex Rust client; ability to install a CA cert into the system trust store. |
-| Google Jules                | Same as above against the Jules agent process.                                                                                                                           | Whether the sandbox grants any of ptrace / LD_PRELOAD; whether the Jules agent's network stack respects env-var proxy; what setup-script lifecycle Jules exposes.                    |
-| GitHub Coding Agent         | Stage A as an Actions workflow step + Stage B against the agent process running in the GitHub Actions runner.                                                            | GitHub Actions runners run unprivileged; ptrace usually denied. Most likely landing site is PATH-shim only, with the coverage banner reflecting reduced capture.                     |
-| Claude.ai Code (hosted)     | Same as Codex Cloud against the Claude-Code agent.                                                                                                                       | Anthropic's sandbox posture is undocumented at time of writing; whether `LD_PRELOAD` is honored on the Node-based Claude-Code CLI is the key risk.                                   |
-| Cursor hosted agents        | Same as above against the Cursor agent.                                                                                                                                  | Cursor's hosted-agent surface is the newest of the five; sandbox primitives undocumented.                                                                                            |
+| Provider                    | Required PoC                                                                                                                                                             | Likely blockers                                                                                                                                                                              |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex Cloud (ChatGPT Codex) | Stage A install + Stage B `inject-into-parent` against the codex CLI process; record one shell command and one LLM API call; verify the coverage banner matches reality. | ptrace gated by container `--privileged` / `--cap-add SYS_PTRACE` posture; `HTTPS_PROXY` honored by the codex Rust client; ability to install a CA cert into the system trust store.         |
+| Antigravity Remote Agents   | Same as above against the Antigravity agent process.                                                                                                                     | Whether the microVM grants any of ptrace / LD_PRELOAD; whether the agent's network stack respects env-var proxy; which of `install` and `env-setup.sh` runs once and which per conversation. |
+| GitHub Coding Agent         | Stage A as an Actions workflow step + Stage B against the agent process running in the GitHub Actions runner.                                                            | GitHub Actions runners run unprivileged; ptrace usually denied. Most likely landing site is PATH-shim only, with the coverage banner reflecting reduced capture.                             |
+| Claude.ai Code (hosted)     | Same as Codex Cloud against the Claude-Code agent.                                                                                                                       | Anthropic's sandbox posture is undocumented at time of writing; whether `LD_PRELOAD` is honored on the Node-based Claude-Code CLI is the key risk.                                           |
+| Cursor hosted agents        | Same as above against the Cursor agent.                                                                                                                                  | Cursor's hosted-agent surface is the newest of the five; sandbox primitives undocumented.                                                                                                    |
 
 For each provider the PoC must measure:
 
@@ -841,7 +841,8 @@ For each provider the PoC must measure:
    silently reduced to zero and the WebUI banner must say so.
 3. **Setup-script lifecycle.** What the provider's "environment
    setup script" can and cannot do (Codex Cloud: bash; GitHub:
-   YAML steps; Jules: unclear; etc.). The §6 template body has to
+   YAML steps; Antigravity: `environment.json` `install`, then
+   `env-setup.sh`; etc.). The §6 template body has to
    be adapted per-provider.
 4. **Persistence semantics.** Whether `~/.config/agent-harbor/`
    survives across task invocations; whether installed CA certs

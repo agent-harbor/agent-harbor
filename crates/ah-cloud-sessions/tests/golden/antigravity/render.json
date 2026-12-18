@@ -1,0 +1,39 @@
+{
+  "artifacts": {
+    "settings/env-setup.sh": {
+      "destination": {
+        "kind": "setting",
+        "setting": "project setup script"
+      },
+      "sha256": "9b9240ac2b861db82b0f04aa5598834b096938c62287bf27814d394050edb7e9"
+    },
+    "settings/project.json": {
+      "destination": {
+        "kind": "setting",
+        "setting": "project"
+      },
+      "sha256": "11d093477d2f388fa9aeffcbdc39880cac6bf7b148c3c3f6e7fe46589a8c6873"
+    }
+  },
+  "bundle": {
+    "family": "devshell-reprobuild",
+    "selector": "reprobuild"
+  },
+  "credential_secret": "ARTIFACT_READER",
+  "credential_tier": "long-lived",
+  "digest": "sha256:bab4e16bfe54753da01a79228a58aabeb62359247cf9845144bab1cb10f4b523",
+  "environment": "reprobuild",
+  "network_hosts": [
+    "devshells.example.com"
+  ],
+  "network_level": "limited",
+  "repos": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ],
+  "secret_names": [
+    "ARTIFACT_READER"
+  ],
+  "service": "antigravity",
+  "service_name": "reprobuild"
+}

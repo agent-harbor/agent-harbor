@@ -1,0 +1,56 @@
+#+TITLE: =ah agent branch create --dry-run= ignores =--fs-snapshots= and always reports the auto-detected provider
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/branch.rs= (=create_branch=, =BranchCreateArgs::fs_snapshots=, =BranchArgs::run=)
+  :spec: =specs/CLI/server.md= § ah agent branch create, line 3929 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =BranchCreateArgs= declares =--fs-snapshots <TYPE>= (=branch.rs:63@0abed1535a=),
+  and =BranchArgs::run= receives the global selector as =_fs_snapshots= and
+  drops it. The dry-run branch of =create_branch= (=branch.rs:368-390=) calls
+  =ah_fs_snapshots::provider_for(&cwd)= unconditionally; =args.fs_snapshots=
+  is never read anywhere. So =--dry-run --fs-snapshots zfs= reports whatever
+  auto-detection picks (e.g. Git), and a named provider that is unusable is not
+  reported as failing.
+
+* Expected
+
+  =specs/CLI/server.md:3929-3931@0abed1535a=: "--fs-snapshots <TYPE>
+  Filesystem snapshot provider override (for --dry-run)"; "--dry-run  Report
+  what kind of snapshot would be created …". =specs/CLI-FS-Snapshot-Provider-Selection.md=
+  § Error semantics: an explicitly requested provider that scores 0 "MUST fail
+  with that provider's capability notes. It MUST NOT be silently replaced by a
+  different provider".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =grep -n fs_snapshots crates/ah-cli/src/agent/branch.rs=
+  shows only the field declaration (line 63) and the unused =_fs_snapshots=
+  parameter (line 112).
+
+* Related
+
+  - =crates/ah-cli/src/agent/fs.rs= =status= (uses =provider_for_kind= for a
+    named kind).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  In a Git checkout on a non-ZFS filesystem:
+  =ah agent branch create --dry-run --fs-snapshots zfs= prints
+  "Provider: Git" and exits 0 instead of reporting ZFS (or failing with ZFS's
+  notes). Fix idea: resolve with =provider_for_kind(&cwd, kind)= as
+  =ah agent fs status= does.

@@ -3540,16 +3540,132 @@ fn the_history_cursor_pages_past_a_seconds_era_trip_without_skipping() {
 }
 
 /// Events other than the two budget events are ordered by their own
-/// `timestamp`, unchanged, and a millisecond trip by its timestamp.
+/// millisecond `timestamp`, unchanged, and a millisecond trip by its
+/// timestamp. (A `timestamp` in whole seconds is keyed at its served
+/// millisecond time: `seconds_dated_events_are_keyed_by_their_served_milliseconds`.)
 #[test]
 fn chronological_keys_leave_other_events_and_millisecond_trips_alone() {
-    let status = SessionEvent::status(SessionStatus::Running, 1_700_000_000);
+    let status = SessionEvent::status(SessionStatus::Running, 1_794_968_480_000);
     let trip = budget_trip_event(CAP, 1_794_968_486_400, 1_794_968_486_400);
     let approval = budget_approval_event(1_794_968_486_500);
     assert_eq!(
         chronological_keys(&[status, trip, approval]),
-        vec![1_700_000_000, 1_794_968_486_400, 1_794_968_486_500]
+        vec![1_794_968_480_000, 1_794_968_486_400, 1_794_968_486_500]
     );
+}
+
+/// The badge and deep-research events dated in whole seconds
+/// (`SessionRepoInventorySample`, `SessionDeepResearchCompleted`, …; their
+/// specs keep that unit) are ordered by the millisecond time the history
+/// serves them with (`session_event_timestamp_ms`: the start of their
+/// second), not by the raw seconds, which are smaller than every
+/// millisecond time and sorted them ahead of the whole session
+/// (`specs/REST-Service/API.md` § "Paginated Event History": newest first
+/// by the served millisecond time).
+#[test]
+fn seconds_dated_events_are_keyed_by_their_served_milliseconds() {
+    let queued = SessionEvent::status(SessionStatus::Queued, 1_796_766_178_611);
+    let sample = ah_badge_attribution::inventory_event(
+        "s-inventory",
+        &"a".repeat(64),
+        &ah_badge_attribution::Inventory {
+            code_loc: 10,
+            doc_loc: 2,
+            test_count: None,
+        },
+        1_796_766_195,
+    );
+    let research = SessionEvent::session_deep_research_completed(
+        "s-inventory",
+        ah_rest_api_contract::DeepResearchProvider::Perplexity,
+        "brief-1",
+        1_796_766_196,
+    );
+    assert_eq!(
+        chronological_keys(&[queued, sample.clone(), research.clone()]),
+        vec![1_796_766_178_611, 1_796_766_195_000, 1_796_766_196_000]
+    );
+    for event in [&sample, &research] {
+        assert_eq!(
+            chronological_keys(std::slice::from_ref(event))[0],
+            session_event_timestamp_ms(event),
+            "the sort key is the served time of {event:?}"
+        );
+    }
+}
+
+/// A seconds-era approval takes the key of the event stored next only when
+/// that key is a millisecond time of its own. A seconds-dated event stored
+/// next in the same second is keyed at the start of that second, which says
+/// nothing about when within it the approval came: taking it would sort
+/// the approval before the trip of that second that it released (see
+/// `a_seconds_era_approval_sorts_at_the_end_of_its_second`), so the
+/// approval stays at the end of its second.
+#[test]
+fn a_seconds_era_approval_is_not_keyed_by_a_seconds_dated_event_stored_after_it() {
+    let trip = budget_trip_event(CAP, 1_794_968_486_400, 1_794_968_486);
+    let approval = budget_approval_event(1_794_968_486);
+    let sample = ah_badge_attribution::inventory_event(
+        "s-approval",
+        &"c".repeat(64),
+        &ah_badge_attribution::Inventory {
+            code_loc: 1,
+            doc_loc: 0,
+            test_count: None,
+        },
+        1_794_968_486,
+    );
+    let stored = vec![trip.clone(), approval.clone(), sample.clone()];
+    assert_eq!(
+        chronological_keys(&stored),
+        vec![1_794_968_486_400, 1_794_968_486_999, 1_794_968_486_000]
+    );
+    assert_eq!(
+        chronologically_sorted_session_events(stored),
+        vec![sample, trip, approval],
+        "the approval stays after the trip it released"
+    );
+}
+
+/// `issues/2026-11-20-session-events-dated-in-seconds-sort-ahead-of-every-
+/// millisecond-event-in-the-history.org`: a probe session's SQL
+/// rows hold its statuses, and its recording holds them and the
+/// repository inventory sample taken 16 s later, dated in whole seconds.
+/// The merged history puts the sample after the statuses it follows, and
+/// `GET …/events/history` serves it newest first with served timestamps
+/// that never increase down the page.
+#[test]
+fn a_seconds_dated_inventory_sample_is_ordered_after_the_events_it_follows() {
+    let queued = SessionEvent::status(SessionStatus::Queued, 1_796_766_178_611);
+    let failed = SessionEvent::status(SessionStatus::Failed, 1_796_766_179_389);
+    let sample = ah_badge_attribution::inventory_event(
+        "s-probe",
+        &"b".repeat(64),
+        &ah_badge_attribution::Inventory {
+            code_loc: 1,
+            doc_loc: 0,
+            test_count: None,
+        },
+        1_796_766_195,
+    );
+    let merged = merge_session_event_sources(
+        vec![queued.clone(), failed.clone()],
+        vec![queued.clone(), failed.clone(), sample.clone()],
+    );
+    assert_eq!(
+        merged,
+        vec![queued, failed, sample.clone()],
+        "the sample follows the statuses it was taken after"
+    );
+
+    let HistoryPage { page, .. } = session_history_page(merged, None, 200);
+    let served_newest_first: Vec<u64> = page.iter().rev().map(session_event_timestamp_ms).collect();
+    assert_eq!(
+        served_newest_first,
+        vec![1_796_766_195_000, 1_796_766_179_389, 1_796_766_178_611],
+        "the history is newest first by the served time"
+    );
+    assert_eq!(page.last(), Some(&sample));
 }
 
 /// A log line the agent wrote that only its recording holds (no SQL row),
@@ -3739,6 +3855,60 @@ fn the_history_cursor_pages_a_merged_history_with_a_seconds_era_approval() {
             seen, expected,
             "limit {limit}: every event is paged exactly once"
         );
+    }
+}
+
+/// A history drawn from one source alone is kept in that store's order
+/// ([`merge_session_event_sources`]), which need not be time order: here a
+/// seconds-dated event is stored before a millisecond status that is
+/// earlier than it. The paginated history still pages every event exactly
+/// once, newest first by the time it is served with, at every page size
+/// (`specs/REST-Service/API.md` § "Paginated Event History"). Paged in
+/// stored order, a `before` cursor taken from the seconds-dated event
+/// skipped the status stored after it.
+#[test]
+fn the_history_cursor_pages_a_single_source_history_stored_out_of_time_order() {
+    let queued = SessionEvent::status(SessionStatus::Queued, 1_796_766_178_611);
+    let research = SessionEvent::session_deep_research_completed(
+        "s-single-source",
+        ah_rest_api_contract::DeepResearchProvider::Perplexity,
+        "brief-1",
+        1_796_766_196,
+    );
+    let running = SessionEvent::status(SessionStatus::Running, 1_796_766_190_000);
+    let stored = vec![queued.clone(), research.clone(), running.clone()];
+    for single_source in [
+        merge_session_event_sources(stored.clone(), Vec::new()),
+        merge_session_event_sources(Vec::new(), stored.clone()),
+    ] {
+        assert_eq!(single_source, stored, "one source keeps its stored order");
+        let served_oldest_first = vec![queued.clone(), running.clone(), research.clone()];
+        for limit in 1..=2 {
+            let mut seen = Vec::new();
+            let mut before = None;
+            loop {
+                let HistoryPage {
+                    page,
+                    has_more,
+                    oldest_timestamp,
+                } = session_history_page(single_source.clone(), before, limit);
+                assert!(
+                    !page.is_empty(),
+                    "limit {limit}: a page before {before:?} is empty"
+                );
+                let mut older_first = page;
+                older_first.append(&mut seen);
+                seen = older_first;
+                if !has_more {
+                    break;
+                }
+                before = Some(oldest_timestamp);
+            }
+            assert_eq!(
+                seen, served_oldest_first,
+                "limit {limit}: every event is paged exactly once, in served-time order"
+            );
+        }
     }
 }
 
@@ -7060,4 +7230,68 @@ fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
 
     let owner = redact_rendered_export(rendered.clone(), RedactionPolicy::None);
     assert_eq!(owner, rendered, "None must leave the export unchanged");
+}
+
+/// A registration view (the daemon's upload `describe`, every pass and after
+/// every reconnect) reads no session history: it takes the session's row and
+/// its recording's folded summary, as the session list does, and agrees with
+/// the full view on what it shows. Decoding the whole recording there grew a
+/// daemon by gigabytes for a session of a 6 GB recording (gpu-server-002 and
+/// arch, 2026-12-09).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_registration_view_reads_no_history_and_agrees_with_the_full_view() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let state = recordings_state(&recordings_dir).await;
+    let id = "registered-from-summary".to_string();
+    let started = DateTime::from_timestamp(1_786_000_000, 0).expect("a time");
+    let internal = InternalSession {
+        created_from_request: false,
+        extensions_request: None,
+        manager_request: None,
+        provisioned_workspace_cleanup: None,
+        session: test_session(&id, SessionStatus::Running, started),
+        logs: Vec::new(),
+        events: Vec::new(),
+        observed_timeline: None,
+        output: None,
+        fleet_assignment: None,
+        completion_criteria: None,
+    };
+    state
+        .session_store
+        .insert_session(internal, None, None)
+        .await
+        .expect("the session row");
+    // Its recording says it completed.
+    record_status(&state_registry(&state), &id, SessionStatus::Running, 0);
+    record_status(&state_registry(&state), &id, SessionStatus::Completed, 1);
+    summary_maintainer(&state).settle().await;
+
+    let tenant = TenantContext::default();
+    let before = history_loads_of(&id);
+    let registration = session_view(&state, &tenant, &id, SessionDetail::Registration)
+        .await
+        .expect("the registration view");
+    assert_eq!(
+        history_loads_of(&id),
+        before,
+        "a registration view reads no history"
+    );
+    let full = session_view(&state, &tenant, &id, SessionDetail::Full)
+        .await
+        .expect("the full view");
+    assert!(
+        history_loads_of(&id) > before,
+        "control: the full view still reads the session's history"
+    );
+    assert_eq!(
+        registration.session.status,
+        SessionStatus::Completed,
+        "from the recording"
+    );
+    assert_eq!(registration.session.status, full.session.status);
+    assert_eq!(registration.session.ended_at, full.session.ended_at);
+    assert_eq!(registration.session.started_at, full.session.started_at);
 }

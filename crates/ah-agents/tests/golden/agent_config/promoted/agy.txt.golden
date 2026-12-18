@@ -10,6 +10,7 @@ environment:
 files:
 managed-home settings merged key by key:
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   checkpointing | unsupported | `checkpointing` is an unknown setting
   compaction.threshold | unsupported | Antigravity CLI has no compaction threshold
   compaction.auto | unsupported | `autoCompact` is an unknown setting

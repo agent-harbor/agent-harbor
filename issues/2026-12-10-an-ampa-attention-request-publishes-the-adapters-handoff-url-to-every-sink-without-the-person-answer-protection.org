@@ -1,0 +1,123 @@
+#+TITLE: An AMPA attention request publishes the adapter's handoff URL to every sink without the person-answer protection
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 85225edc19
+  :area: crates/ah-notification-routing/src/request_attention.rs, crates/ah-notification-routing/src/person_answer.rs, crates/ah-ampa-ui-adapter-sdk/src/lib.rs, specs/Agent-Messaging-and-Presence-Adapters.md, specs/UI-Automation-Adapter-Authoring.md
+  :kind: design
+  :severity: medium
+  :source: review-ah-p5, spec deep review, 2026-12-10
+  :class: security
+  :spec: specs/Agent-Messaging-and-Presence-Adapters.md § 5.2 (=inbound/human_attention= payload); specs/UI-Automation-Adapter-Authoring.md § "Adapter SDK" → "Surface", § "2. First-time login (human bootstrap)", § "6. Login-expired handoff"; specs/Notification-Routing.md (person-answered notifications); specs/Browser-Automation/README.md (handoff)
+  :END:
+
+* Observed
+
+  An AMPA attention request carries a handoff URL that the adapter supplies.
+  AMPA's payload has ="visual_handoff_url": "https://...optional",=
+  (Agent-Messaging-and-Presence-Adapters.md line 310).
+  UI-Automation-Adapter-Authoring.md § "Surface" says "the SDK populates the
+  =visual_handoff_url= automatically when constructing the
+  =inbound/human_attention= notification" (lines 205-207). § 2 step 3 sends
+  "the CDP screencast / RustDesk URL to the operator via Notification
+  Routing" (lines 233-235), and § 6 tells the operator to "Open the screencast
+  URL and re-authenticate" (line 378). That URL is a live view of the bot's
+  logged-in browser or desktop.
+
+  Neither AMPA nor UI-Automation says who may see or answer it. For the
+  browser handoff, the rest of the project treats the URL as a secret:
+
+  - Notification-Routing.md (lines 1236-1240): "A publisher can mark a
+    notification as one only the person may answer
+    (=RequestHumanAttentionOpts::answer_by_person= ...); the browser handoff
+    does. Its =visual_handoff_url= is then the secret the person's answer is
+    bound to."
+  - Browser-Automation/README.md (lines 443-449): "the request is published
+    person-answered ... every other answer is refused, and the view's URL,
+    the secret the answer is bound to, is kept from everyone else".
+
+  The in-tree AMPA path cannot set that protection. =AmpaAttentionOpts=
+  (crates/ah-notification-routing/src/request_attention.rs lines 648-690) has
+  no =answer_by_person= field; only =RequestHumanAttentionOpts= has it
+  (line 145). The URL is copied into the notification's extras (lines
+  730-735). The UI SDK's =request_human_attention= publishes through
+  =ampa_request_human_attention= (crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+  lines 549-577). The redaction step passes any notification that is not
+  person-answered to every sink unchanged
+  (crates/ah-notification-routing/src/person_answer.rs lines 228-229).
+
+  Trigger: the operator routes AMPA attention notifications to a team chat
+  channel or a webhook sink. A Mastodon UI adapter's login expires, and the
+  remote-control link to the bot's logged-in browser is posted to everyone
+  in the channel. Any of them can open it, and through the ordinary response
+  path, answer the request.
+
+  Code exists for half of the path and none of it is in use. The bridge
+  (=ampa_request_human_attention=) and the SDK wrapper are built, but
+  nothing outside their own tests calls either: =ah-cli= depends on the SDK
+  only for its primitive traits (crates/ah-cli/src/credentials/refresh.rs,
+  refresh_adapter.rs). The SDK's browser and desktop primitives are stubs
+  that return =NotAvailable= (crates/ah-ampa-ui-adapter-sdk/src/lib.rs
+  lines 24-37), the SDK never fills =visual_handoff_url= itself (its only
+  assignment is =None=, in a test, line 938), and no AMPA host runs adapters.
+
+* Expected
+
+  Browser-Automation/README.md's handoff rule: only the person answers, and
+  the view's URL is kept from everyone else. Proposed: an AMPA attention
+  request whose handoff is a live view of an automation session is published
+  person-answered, so the URL appears only in the person's inbox and every
+  other sink gets a redacted copy. Preferably the host, not the adapter,
+  makes the URL, from the browser or desktop host it runs, so an adapter
+  cannot put an arbitrary link in an Agent Harbor notification. AMPA § 5.2
+  and UI-Automation § "Surface", § 2 and § 6 state the rule.
+  =AmpaAttentionOpts= gains the flag, and the SDK sets it whenever it
+  attaches a handoff URL.
+
+* Evidence
+
+  Inferred from reading at agents 85225edc19. Nothing was run. Searched AMPA
+  and UI-Automation for "person", "redact" and "secret" and found nothing on
+  who may answer. =rg -n 'answer_by' crates/ah-notification-routing/src/request_attention.rs=
+  finds no hit inside =AmpaAttentionOpts=.
+
+  An independent reader (a separate sub-agent, given only the claim and its
+  citations) re-read every cite at 85225edc and upheld the finding, narrowed.
+  Notification-Routing.md makes person-answer each publisher's choice, and
+  its lines 1271-1275 have sinks embed the handoff URL as a link. The URL is
+  documented as a secret only for the browser handoff, not for every handoff.
+  The "generated by the host" wording at Notification-Routing.md line 1271
+  means the automation host, which an adapter also drives. The reader rated
+  it medium because the path is not in use. It noted that the webhook sink
+  gets the full JSON with extras and can answer inline
+  (crates/ah-notification-routing/src/sinks/webhook.rs lines 258-269).
+
+* Related
+
+  - issues/2026-12-10-ampa-defines-no-message-that-carries-the-hosts-answer-to-an-inbound-human-attention-request-though-its-milestone-is-completed.org
+  - issues/2026-11-30-no-ampa-host-process-manager-exists-or-is-planned-so-nothing-keeps-a-third-party-adapter-to-one-tenant-or-off-the-none-sandbox.org
+  - docs/audits/2026-12-10-spec-deep-review-review-ah-p5.md
+
+* Confirmation
+
+  Not yet confirmed. Owner: agent-harbor, crate =ah-notification-routing=
+  (tests beside the existing person-answer tests).
+
+  Test: publish an AMPA attention request through
+  =ampa_request_human_attention= with =visual_handoff_url= set, against a
+  router with the WebUI inbox sink and a webhook sink. Two assertions:
+  (1) the webhook sink's payload does not contain the URL; (2) an answer
+  through =record_response= without the person's UI credential is refused.
+  Both fail today. The test encodes the proposal above and says so in its
+  header.
+
+  Control: the same publication through =request_human_attention= with
+  =answer_by_person= set. The webhook copy is redacted and the plain answer
+  is refused (passes today).
+
+  The test demonstrates a security weakness, so until the fix ships it is
+  kept as a patch in a tracker the public cannot read, not committed to a
+  public repository (ah-lib/guides/Provisional-Issues.md § "Where the
+  failing test lives").

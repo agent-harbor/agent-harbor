@@ -25,7 +25,7 @@
 use ah_domain_types::AgentSoftware;
 
 use super::{Basis, ConfigFacetEntry, ConfigSupport, NativeForm};
-use crate::agent_question::capabilities::{VersionScope, resolve_version_scoped};
+use crate::agent_question::capabilities::VersionScope;
 
 /// `agent-config.effort` (and its per-agent form `agents.<agent>.effort`).
 pub const EFFORT: &str = "effort";
@@ -380,7 +380,7 @@ const ANY: VersionScope = VersionScope::Any;
 const GOOSE_V: VersionScope = VersionScope::From("1.61.1");
 
 /// The agents the launcher hands a model and an environment to, with the
-/// scope of their records and their `--agent` spelling (a per-agent key is
+/// scope of their records and their configuration name (a per-agent key is
 /// spelled with it, as `ConfigKey::for_agent` does).
 macro_rules! launcher_records {
     ($(($agent:expr, $scope:expr, $cli:literal)),* $(,)?) => {
@@ -410,7 +410,7 @@ const LAUNCHER_RECORDS: [ConfigFacetEntry; 24] = launcher_records!(
     (Grok, GROK_V, "grok"),
     (Muse, MUSE_V, "muse"),
     (MinimaxCode, MINIMAX_V, "minimax-code"),
-    (AntiGravity, AGY_V, "agy"),
+    (AntiGravity, AGY_V, "antigravity-cli"),
     (Qwen, ANY, "qwen"),
     (Goose, GOOSE_V, "goose"),
 );
@@ -1575,7 +1575,7 @@ pub const SESSION_SETTINGS_FACETS: &[ConfigFacetEntry] = &[
     rec(
         AntiGravity,
         AGY_V,
-        "agents.agy.effort",
+        "agents.antigravity-cli.effort",
         SUPPORTED,
         Some(SessionForm::Effort {
             target: Target::Flag("--effort"),
@@ -1782,61 +1782,15 @@ pub fn acp_launch_flags(agent: AgentSoftware) -> Option<&'static [&'static str]>
         .map(|(_, flags)| *flags)
 }
 
-/// The effort levels one model advertises, in the agent's own names.
-#[derive(Debug, Clone)]
-pub struct ModelEffortLevels {
-    /// The agent.
-    pub agent: AgentSoftware,
-    /// The agent versions whose catalog this is.
-    pub versions: VersionScope,
-    /// The model, as the agent names it.
-    pub model: &'static str,
-    /// Its levels.
-    pub levels: &'static [&'static str],
-    /// What the record rests on.
-    pub basis: Basis,
-}
-
-const CODEX_TO_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const CODEX_TO_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
-
-const fn codex_model(model: &'static str, levels: &'static [&'static str]) -> ModelEffortLevels {
-    ModelEffortLevels {
-        agent: Codex,
-        versions: CODEX_V,
-        model,
-        levels,
-        basis: measured_m7("0.167.1"),
-    }
-}
-
-/// The per-model levels known for the agents whose effort is per model
-/// (Codex 0.167.1's built-in model catalog, `supported_reasoning_levels`).
-pub const MODEL_EFFORT_LEVELS: &[ModelEffortLevels] = &[
-    codex_model("gpt-5.5", &["low", "medium", "high", "xhigh"]),
-    codex_model("gpt-5.6-luna", CODEX_TO_MAX),
-    codex_model("gpt-5.6-sol", CODEX_TO_ULTRA),
-    codex_model("gpt-5.6-terra", CODEX_TO_ULTRA),
-    codex_model("gpt-6-astra", CODEX_TO_ULTRA),
-    codex_model("gpt-6-luna", CODEX_TO_MAX),
-    codex_model("gpt-6-sol", CODEX_TO_ULTRA),
-    codex_model("gpt-6.1-sol", CODEX_TO_ULTRA),
-    codex_model("gpt-6.1-terra", CODEX_TO_ULTRA),
-    codex_model("codex-auto-review", CODEX_TO_MAX),
-];
-
 /// The levels `model` advertises in `agent` at `version` (a version string as
-/// the agent prints it), when the model's catalog is recorded.
+/// the agent prints it), when the version's built-in model catalog records
+/// them ([`super::model_catalog`]: Codex's `supported_reasoning_levels`).
 pub fn model_effort_levels(
     agent: AgentSoftware,
     version: Option<&str>,
     model: &str,
 ) -> Option<&'static [&'static str]> {
-    let normalized = version.and_then(super::normalize_agent_version);
-    let entries = MODEL_EFFORT_LEVELS
-        .iter()
-        .filter(move |entry| entry.agent == agent && entry.model == model);
-    resolve_version_scoped(entries, normalized, |entry| &entry.versions).map(|entry| entry.levels)
+    super::model_catalog::model_catalog(agent, version)?.model(model)?.effort_levels
 }
 
 #[cfg(test)]

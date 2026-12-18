@@ -1,0 +1,108 @@
+#+TITLE: Twenty-three TUI dashboard scenarios marked AUTO-PASS name tests that exist nowhere in the tree, several of them for behaviour the code no longer has
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 56b0a9b1b
+  :area: specs/TUI-Dashboard-Test-Scenarios.md, crates/ah-tui/tests, crates/ah-core/src/local_task_manager.rs, crates/ah-cli/src/tui.rs
+  :spec: specs/TUI-Dashboard-Test-Scenarios.md § Legend (=AUTO-PASS=), maintenance rule; sections A, C, E, F, G, P
+  :kind: stale
+  :severity: medium
+  :source: audit-ah-top-10, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+
+  The master list names 273 test references. Twenty test functions it names
+  for 23 scenarios marked =AUTO-PASS= are not defined, or even mentioned, in
+  =crates/=, =tests/=, =scripts/= or =webui/= (=rg -w <name>= finds nothing):
+
+  | Scenario (spec line)                   | Named test                                                              | Named file                                 |
+  |----------------------------------------+-------------------------------------------------------------------------+--------------------------------------------|
+  | DS-002 (28)                            | =dashboard_grid_uses_three_columns_when_width_allows=                   | =crates/ah-tui/tests/dashboard_grid_render.rs= |
+  | DS-043, DS-071 (219, 345)              | =raw_acp_end_turn_marks_task_completed=                                 | =crates/ah-tui/tests/event_processing_tests.rs= |
+  | DS-044 (222)                           | =raw_acp_non_terminal_stop_reason_keeps_task_running=                   | same                                       |
+  | DS-047, DS-070, DS-072 (231, 342, 348) | =login_prompt_log_marks_task_completed_for_reprompt=                    | same                                       |
+  | DS-048, DS-070 (234, 342)              | =codex_login_prompt_log_marks_task_completed_for_reprompt=              | same                                       |
+  | DS-068 (323)                           | =tmux_mouse_enable_targets_session_instead_of_window=                   | =crates/ah-core/src/local_task_manager.rs= |
+  | DS-069, DS-086, DS-089, DS-161         | =install_tmux_mouse_bindings_prevent_click_forwarding=                  | =crates/ah-cli/src/tui.rs=                 |
+  | DS-096 (458)                           | =codex_idle_prompt_triggers_paused=, =codex_working_spinner_triggers_running= | =crates/ah-core/src/local_task_manager.rs= |
+  | DS-097 (462)                           | =claude_code_idle_prompt_triggers_paused=, =claude_code_separator_line_triggers_paused= | same                     |
+  | DS-098 (466)                           | =initial_prompt_emits_paused=                                           | same                                       |
+  | DS-105 (564)                           | =test_f1_returns_from_stale_dashboard_session=                          | =crates/ah-tui/tests/session_viewer_model_tests.rs= |
+  | DS-107 (572)                           | =clear_button_invokes_task_manager_clear=                               | =crates/ah-tui/tests/stop_task_tests.rs=   |
+  | DS-136 (822)                           | =test_tab_not_claimed_in_live_recording=                                | =crates/ah-tui/tests/session_viewer_model_tests.rs= |
+  | DS-137 (827)                           | =test_up_arrow_not_claimed_in_live_recording=, =test_down_arrow_not_claimed_in_live_recording= | same                |
+  | DS-139 (839)                           | =test_qa_script_env_propagation=                                        | =crates/ah-tui/tests/qa_env_propagation_tests.rs= |
+  | DS-182 (759)                           | =settings_default_is_non_interactive_arena=                             | =crates/ah-tui/src/view_model/task_execution.rs= |
+  | DS-210 (727)                           | =default_settings_are_non_interactive_arena=                            | =crates/ah-tui/tests/arena_lifecycle_tests.rs= |
+
+  Several of these scenarios describe behaviour the code has since changed,
+  which is likely why their tests are gone:
+
+  - DS-002 expects a third column; =MAX_COLUMNS= is 2
+    (=crates/ah-tui/src/view/dashboard_view.rs:402@56b0a9b1b=) and
+    TUI-Dashboard-MVP R1 caps the grid at two columns.
+  - DS-043, DS-047, DS-048, DS-070 to DS-072 expect =end_turn= and login
+    prompts to make a card =Completed= / =Clear=; DS-098 in the same list says
+    =stop_reason= gives =Paused=, not =Completed=, and the dashboard shows a
+    paused card as "Idle" with "Kill" (=dashboard_view.rs:919-963=).
+  - DS-182 and DS-210 expect =Settings::default()= to be a non-interactive
+    arena; the default is now interactive (TUI-PRD § Arena "Interactive Mode
+    (Default: =arena-non-interactive = false=)").
+  - DS-136 and DS-137 expect Tab and arrows to reach the agent in the live
+    recorder; the live recorder now routes Agent Harbor's keys through the
+    leader (ah-agent-record.md §6.0.5).
+
+  A further 19 references name tests that exist in a different file than the
+  one given (for example the =tmux_*= launch tests, now in
+  =crates/ah-tui-multiplexer/tests/session_launcher_integration.rs=, and the
+  paste tests, now in =crates/ah-tui/src/record/paste_payload_tests.rs=).
+
+* Expected
+
+  =specs/TUI-Dashboard-Test-Scenarios.md:19@56b0a9b1b= (Legend): "=AUTO-PASS=:
+  automated test exists and is currently passing." The maintenance rule
+  (=:13-15=): "For every bug/regression/issue fix, add at least one scenario
+  entry here. If automated, include test name + file." The list calls itself
+  "the canonical running list of dashboard-related test scenarios" (=:9=).
+
+* Evidence
+
+  Found by reading the spec and the tree at 56b0a9b1b; nothing was run.
+
+  - A script parsed every =Test:= / =Tests:= / =Proptest:= reference (test
+    name in backticks followed by its file) of the 246 =DS-*= entries, looked
+    for =fn <name>= in the named file and then anywhere under =crates/= and
+    =tests/=, and listed what was not found. Each of the 20 names was then
+    searched with =rg -l -w <name> crates tests scripts webui= (no hit).
+  - Inferred from the tree, not measured: whether the remaining 227 named
+    tests pass today was not checked.
+
+* Suggested direction
+
+  For each row above, either point the scenario at the test that now covers
+  it, rewrite the scenario for the current behaviour (Paused instead of
+  Completed, two columns, the interactive arena default, the leader in the
+  live recorder) with a new test, or mark it =GAP=. A lint that checks that
+  every =AUTO-PASS= test name exists would keep the list honest.
+
+* Related
+
+  - issues/2026-12-10-the-tui-dashboard-shows-a-session-whose-event-stream-dropped-as-completed-and-its-clear-force-terminates-the-still-running-agent.org (DS-042, DS-099, DS-112 and R2/R10)
+  - issues/2026-11-01-ah-tui-model-and-arena-tests-expect-claude-opus-and-gpt-5-2-codex-but-the-model-defaults-name-claude-fable-and-gpt-6-astra.org (DS-024, DS-025, DS-030 tests that exist but fail)
+  - specs/TUI-Dashboard-MVP.md R1, R2, R10
+
+* Confirmation
+
+  Not yet confirmed.
+
+  What would demonstrate it: running each named test by name in its crate
+  (for example =just test-rust-package-focused ah-tui raw_acp_end_turn_marks_task_completed=)
+  reports zero tests matched for every row of the table, where the Legend's
+  =AUTO-PASS= expects each to run one test that passes. Control: the same
+  command for a reference that exists (=test_dashboard_grid_renders_as_2x2=)
+  runs one test.
+  A small script over the spec, as used for this record, can become the lint
+  that keeps the claim true. Platform independent.

@@ -21,6 +21,7 @@ import {
   type RepositoryAutocompleteQuery,
   type RepositoryAutocompleteResponse,
 } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { canonicalRepositoryUrl } from '@agent-harbor/webui-shared/state/repository-catalog';
 import type {
   CompletionContext,
@@ -163,9 +164,14 @@ export function createRestComposerAutocomplete(
     try {
       repositoryId = await repositoryFor(request.context);
     } catch (error) {
+      const detail = describe(error);
       return {
         status: 'unavailable',
-        reason: `Could not list the repositories: ${describe(error)}`,
+        reason: format(
+          t({
+            comment: 'detail: the error the server or browser reported, verbatim',
+          })`Could not list the repositories: ${detail}`,
+        ),
       };
     }
     if (!repositoryId) {
@@ -173,8 +179,10 @@ export function createRestComposerAutocomplete(
         status: 'unavailable',
         reason:
           request.context.mode === 'session'
-            ? "This session's repository is not indexed on the server, and the server has no session completion yet."
-            : 'No indexed repository to complete from.',
+            ? format(
+                t`This session's repository is not indexed on the server, and the server has no session completion yet.`,
+              )
+            : format(t`No indexed repository to complete from.`),
       };
     }
     const response = await client.repositoryAutocomplete(
@@ -244,7 +252,7 @@ export function createRestComposerAutocomplete(
         return {
           status: 'unavailable',
           reason: routeMissing(error)
-            ? 'The server has no prompt history yet (GET /api/v1/prompt-history).'
+            ? format(t`The server has no prompt history yet (GET /api/v1/prompt-history).`)
             : describe(error),
         };
       }

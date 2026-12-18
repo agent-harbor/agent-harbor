@@ -1,0 +1,104 @@
+#+TITLE: An agent that prints an endless DEC-private CSI grows the recorder's and the daemon hub's memory without bound
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ f358c1fb7f
+  :area: crates/ah-recorder/src/screen_snapshot.rs, crates/ah-recorder/src/passthrough_recorder.rs, crates/ah-rest-server/src/task_socket.rs, crates/ah-rest-server/src/terminal_snapshot.rs
+  :kind: divergence
+  :severity: medium
+  :source: tm-ah-tui, threat-model audit, 2026-12-10
+  :class: security
+  :actor: a sandboxed or prompt-injected agent (any process that writes to the session's PTY)
+  :END:
+
+* Observed
+
+  =ScreenModel::process= feeds every PTY byte both to the bounded vt100 parser
+  and to a separate scanner, =FocusReporting::scan=
+  (=crates/ah-recorder/src/screen_snapshot.rs:151-158@f358c1fb7f=). Inside a
+  DEC-private CSI, that scanner keeps the parameters it has read in
+  =ScanState::DecPrivate { params: Vec<u16>, .. }= and appends one entry per
+  parameter separator until the sequence's final byte arrives
+  (=screen_snapshot.rs:278-303@f358c1fb7f=, the =params.push(..)= arm). There
+  is no cap on =params= and no limit on the length of the sequence, so a
+  DEC-private CSI that never ends grows the vector for as long as the output
+  lasts. vt100's own CSI parameters are capped by vte; this scanner runs on
+  its own and is not.
+
+  Every =ScreenModel= runs it:
+  - the recorder's session backlog (=SessionBacklog::record_output=,
+    =crates/ah-recorder/src/passthrough_recorder.rs:702-704@f358c1fb7f=), in the
+    recorder process outside the agent's sandbox;
+  - the daemon or executor hub, which models every session's terminal from its
+    =PtyData= and =CommandChunk= frames
+    (=crates/ah-rest-server/src/task_socket.rs:118,151,391-397@f358c1fb7f=,
+    =ScreenTracker::data= -> =ScreenModel::process=);
+  - the hub's screen snapshots (=crates/ah-rest-server/src/terminal_snapshot.rs:159,194-195@f358c1fb7f=).
+
+  The memory grows in the recorder and the hub, not in the sandbox, so the
+  sandbox's memory limit does not apply. The process memory guard stops the
+  process at its cap, which for the daemon hub ends the operator's other
+  sessions it serves, and for the recorder ends the session.
+
+  Severity: medium; a security weakness: a sandboxed agent's output exhausts
+  memory in processes outside its sandbox, including the hub that serves the
+  operator's other sessions.
+
+* Expected
+
+  =specs/Process-Memory-Bounds.md:41-49@f358c1fb7f= (PMB-AREQ1): "No agent
+  wrapper and no daemon holds memory that grows with the volume of input it
+  has processed ... Every structure that accumulates input has a bound and a
+  documented policy for what happens at the bound." The same spec's
+  § "Terminal parser OSC payload" (=:152-183=) records the incident that made
+  terminal parsing bounded: an agent's output stream drove an =ah claude=
+  recorder from 628 MB to 2.9 GB in 80 s through an unbounded OSC buffer.
+  That buffer is now capped at 64 KiB in Agent Harbor's vt100 fork.
+
+* Evidence
+
+  Found by reading code at f358c1fb7f; nothing was run.
+
+  A second independent reader re-read the finding before it was filed. The
+  cited files are unchanged at agents b52caa772a. A PTY carries output at
+  tens to hundreds of MB/s, and the vector grows with every parameter, so
+  the growth is fast. The memory-budget test that protects the OSC limit
+  (=crates/ah-recorder/tests/terminal_state_memory_budget.rs=) feeds
+  =TerminalState= only, not =ScreenModel=.
+
+  At the current origin/agents (021fbcf905) no commit after f358c1fb7f
+  touches =screen_snapshot.rs=, and the unbounded =params.push(..)= arm is
+  still there (=screen_snapshot.rs:278-303@021fbcf905=). The later recorder
+  change =4b51a7bb072= ("shed the frame scrollback when the memory guard
+  sheds") neither fixes nor narrows this record: at the soft limit and at
+  the cap the recorder now drops its frame scrollback, but the scanner's
+  parameter vector is not among what it sheds, so the growth continues, and
+  the daemon hub's =ScreenModel= is not covered by that change at all.
+
+* Suggested direction
+
+  Bound =FocusReporting='s parameters as vte does (keep at most 32, ignore the
+  rest, still end the sequence at its final byte), or track only the
+  parameter values it cares about (1004) without storing the list. Add a
+  memory-budget test that feeds =ScreenModel= an endless DEC-private CSI, and
+  list the scanner under PMB's bounded structures.
+
+* Related
+
+  - =docs/audits/2026-12-10-threat-audit-tm-ah-tui.md= (the audit ledger, finding 4).
+  - =specs/Process-Memory-Bounds.md= § "Terminal parser OSC payload" (the earlier bound).
+
+* Confirmation
+
+  Not yet confirmed. In =crates/ah-recorder/tests/=, beside
+  =terminal_state_memory_budget.rs=, add a memory-budget test that feeds a
+  =ScreenModel= a DEC-private CSI with a very large number of parameters and
+  no final byte, in chunks, and asserts that the scanner's retained memory
+  stays under a small fixed bound (for example 32 parameters) however many
+  are fed. Today it grows with the input. Control: the same parameters in a
+  terminated sequence that enables focus reporting (1004) still turn focus
+  reporting on, and a short ordinary DEC-private sequence is recognised as
+  before. Exact comparison of the focus-reporting state; platform
+  independent.

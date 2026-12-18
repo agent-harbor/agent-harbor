@@ -1422,3 +1422,108 @@ async fn append_commits_are_grouped_body() {
     handle.abort();
     drop(db);
 }
+
+/// The value of `series` (`name{labels}`) in the hub's metrics text, 0 when
+/// the series is not there yet. Read from the rendered text, as `/metrics`
+/// serves it.
+fn hub_series(series: &str) -> u64 {
+    ah_hub_metrics::hub()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// `ah_hub_recording_appended_events_total{kind}` and
+/// `ah_hub_recording_appended_event_bytes_total{kind}`: each record a
+/// recording append writes is counted once under its kind (an agent event's
+/// session event kind, `undecoded` for a payload that is not a session
+/// event), with its payload bytes; a retransmitted batch the high-water mark
+/// drops adds nothing.
+#[test]
+fn appended_records_are_counted_by_kind_and_a_retransmission_is_not() {
+    on_big_stacks(appended_records_are_counted_by_kind_body());
+}
+
+async fn appended_records_are_counted_by_kind_body() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (base_url, db, handle) = spawn_recording_server(tmp.path()).await;
+    let session_id = "appended-kinds";
+    register_session_for_recording(&db, session_id).await;
+
+    let usage = |source: &str, request_id: &str| {
+        serde_json::to_vec(&ah_rest_api_contract::SessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent {
+                source: source.as_bytes().to_vec(),
+                request_id: request_id.as_bytes().to_vec(),
+                session_id: Some(session_id.as_bytes().to_vec()),
+                ..Default::default()
+            },
+        ))
+        .expect("encode a usage record")
+    };
+    let log = serde_json::to_vec(&ah_rest_api_contract::SessionEvent::log(
+        ah_rest_api_contract::SessionLogLevel::Info,
+        "an appended log line".to_string(),
+        None,
+        3,
+    ))
+    .expect("encode a log event");
+    let payloads = [
+        usage("gap", ""),
+        usage("remote-proxy", "req-1"),
+        log,
+        b"not a session event".to_vec(),
+    ];
+    let usage_bytes = (payloads[0].len() + payloads[1].len()) as u64;
+    let records: Vec<Record> = payloads
+        .iter()
+        .zip(1u32..)
+        .map(|(payload, seq)| agent_record(seq, payload))
+        .collect();
+
+    let kinds = ["llm_usage", "log", "undecoded"];
+    let counts = || {
+        kinds.map(|kind| {
+            hub_series(&format!(
+                "ah_hub_recording_appended_events_total{{kind=\"{kind}\"}}"
+            ))
+        })
+    };
+    let usage_bytes_series = "ah_hub_recording_appended_event_bytes_total{kind=\"llm_usage\"}";
+    let (before, bytes_before) = (counts(), hub_series(usage_bytes_series));
+
+    let client = Client::new();
+    let headers = [("X-AH-Last-Event-Seq", "4"), ("X-AH-Frame-Count", "4")];
+    let frames = encode_frames(&records);
+    let status = post_binary(&client, &base_url, session_id, frames.clone(), &headers).await;
+    assert_eq!(status, StatusCode::OK);
+    let after = counts();
+    assert_eq!(
+        [
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2]
+        ],
+        [2, 1, 1],
+        "written records by kind {kinds:?}"
+    );
+    assert_eq!(
+        hub_series(usage_bytes_series) - bytes_before,
+        usage_bytes,
+        "the usage records' payload bytes"
+    );
+
+    // The same batch again: every record is at or below the high-water mark.
+    let status = post_binary(&client, &base_url, session_id, frames, &headers).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        counts(),
+        after,
+        "a retransmission writes nothing and counts nothing"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+    db.pool().close().await;
+}

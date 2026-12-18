@@ -247,6 +247,21 @@ impl AgentConfigSessionGuard {
     }
 }
 
+/// What [`apply_to_launch`] leaves the launch: the guard of the delivered
+/// files, and what the proxy the agent's traffic passes is to deliver.
+#[derive(Default)]
+pub struct AppliedAgentConfig {
+    /// The delivered files, removed when the session ends; `None` when
+    /// nothing was written.
+    pub guard: Option<AgentConfigSessionGuard>,
+    /// The report keys of the values for which the proxy turns Antigravity
+    /// CLI's `enable-customization-kind-rule` on
+    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md` § "Antigravity
+    /// CLI's experiment flag"); empty: no edit. The launch hands them to the
+    /// capture wrapper as its `ProxyDeliverySpec`.
+    pub experiment_flag: Vec<String>,
+}
+
 /// Write the report where the session's records live:
 /// `<recordings root>/<session id>/agent-config-report.json`.
 fn record_report(report: &LaunchReport, session_id: Option<&str>) {
@@ -330,15 +345,30 @@ pub struct LaunchFacts<'a> {
     pub extensions: &'a [ResolvedExtension],
     /// The `ah` hook registrations run and the command execution shell.
     pub hook_runtime: HookRuntime,
+    /// The prompt the user gave a headless (one-shot) launch that composes
+    /// its first turn from it, as given: its one turn is whatever the launch
+    /// puts in front of it followed by this line
+    /// ([`report_headless_command_prompt`]). `None` for an interactive
+    /// launch, a continuation and a launch without a prompt.
+    pub headless_launch_prompt: Option<&'a str>,
+    /// The ah-lib overlay chain the task's trusted layers select: the model
+    /// tiers read ah-lib's world data through it
+    /// (`specs/Shared-Agent-Configuration/Session-Settings.md` § Model and
+    /// reasoning effort).
+    pub world_data: ah_lib_loader::AhLib,
+    /// Whether an LLM API proxy relays the agent's model traffic
+    /// (`ah_agents::agent_config::LaunchFacts::proxy_in_path`).
+    pub proxy_in_path: bool,
 }
 
 /// Shared Agent Configuration for one launch: plan, report, refuse a launch
 /// with an undeliverable required item, deliver, and add rule 1's arguments,
-/// variables and default model to `config`. Returns the guard that tears delivery down when the session ends.
+/// variables and default model to `config`. Returns the guard that tears
+/// delivery down when the session ends, and what the proxy is to deliver.
 pub async fn apply_to_launch(
     facts: LaunchFacts<'_>,
     config: &mut AgentLaunchConfig,
-) -> anyhow::Result<Option<AgentConfigSessionGuard>> {
+) -> anyhow::Result<AppliedAgentConfig> {
     // Rule 2 writes only into a home Agent Harbor manages: `--home-isolation
     // isolated` AND a launch home that is not the caller's own (the adapters'
     // own test, `AgentLaunchConfig::uses_isolated_home`).
@@ -375,6 +405,8 @@ pub async fn apply_to_launch(
         // A flag only one launch mode takes (`mcode exec --max-steps`) is
         // reported unsupported in the other; the value never changes.
         non_interactive: Some(config.output_config.non_interactive || !config.interactive),
+        world_data: Some(facts.world_data.clone()),
+        proxy_in_path: Some(facts.proxy_in_path),
     };
     let mut planned = plan_launch(
         facts.layers,
@@ -406,13 +438,21 @@ pub async fn apply_to_launch(
         }
     }
     let plan = planned.plan;
-    let report = if facts.remote {
+    let mut report = if facts.remote {
         for_remote_executor(plan.report.clone())
     } else {
         plan.report.clone()
     };
+    if let Some(typed) = facts.headless_launch_prompt {
+        report_headless_command_prompt(
+            &mut report,
+            typed,
+            config.prompt.as_deref(),
+            plan.delivery.first_turn.is_some(),
+        );
+    }
     if report.is_empty() {
-        return Ok(None);
+        return Ok(AppliedAgentConfig::default());
     }
     if facts.show {
         // `--show-agent-config` is the operator asking for the report on the
@@ -429,8 +469,17 @@ pub async fn apply_to_launch(
     if let Some(error) = required_failure(&report) {
         return Err(error);
     }
+    // The proxy's part: a remote executor's agent passes no local proxy.
+    let experiment_flag = if facts.remote {
+        Vec::new()
+    } else {
+        plan.delivery.experiment_flag.clone()
+    };
     if facts.remote || !plan.delivery.affects_launch() {
-        return Ok(None);
+        return Ok(AppliedAgentConfig {
+            guard: None,
+            experiment_flag,
+        });
     }
     let delivered = plan.deliver().context("delivering agent-config to the agent")?;
     config.agent_config_args.extend(plan.launch_args().iter().cloned());
@@ -452,7 +501,57 @@ pub async fn apply_to_launch(
     // the session guard of a registration in a shared managed home is one
     // of the variables above.
     config.agent_config_hooks = plan.delivery.launch_hooks.clone();
-    Ok(Some(AgentConfigSessionGuard { delivered }))
+    Ok(AppliedAgentConfig {
+        guard: Some(AgentConfigSessionGuard { delivered }),
+        experiment_flag,
+    })
+}
+
+/// A command named by the launch prompt of a headless launch whose one turn
+/// carries text in front of that line is `partial`, not `delivered`
+/// (operator decision, 2026-12-09;
+/// `specs/Shared-Agent-Configuration/Commands.md` "A command as the launch
+/// prompt"). A headless launch has no running session for the recorder to
+/// type the line into, so the line follows the session preamble (and any
+/// other launch-time text) in the same turn, where an agent that recognises a
+/// command only at the start of a turn does not expand it: the command is in
+/// the agent, but the launch prompt does not run it.
+///
+/// `typed` is the prompt as the user gave it; the line names the command
+/// whose `native_name` (`/review`, `/prompts:review`) is its first word.
+/// `composed` is the first turn the launch built, and `first_turn_text`
+/// whether the delivery plan prepends instructions to it as well. Text is in
+/// front of the line when either holds: the composed turn is more than the
+/// line, or the plan adds to it. An agent with a system-prompt channel
+/// (`lite`, `full`) gets the system text there, so its composed turn is the
+/// line alone and, with no first-turn instructions, its command stays
+/// `delivered`: the line starts its turn and is expanded.
+pub(crate) fn report_headless_command_prompt(
+    report: &mut LaunchReport,
+    typed: &str,
+    composed: Option<&str>,
+    first_turn_text: bool,
+) {
+    let line = typed.trim();
+    let Some(word) = line.split_whitespace().next().filter(|word| word.starts_with('/')) else {
+        return;
+    };
+    let in_front = first_turn_text || composed.is_some_and(|composed| composed.trim() != line);
+    if !in_front {
+        return;
+    }
+    for item in report.lines.iter_mut().filter(|item| {
+        item.kind == "command"
+            && item.result == ReportResult::Delivered
+            && item.native_name.as_deref() == Some(word)
+    }) {
+        item.result = ReportResult::Partial;
+        item.detail = format!(
+            "the headless launch's prompt {word:?} follows Agent Harbor's session preamble in \
+             its one turn, and an agent that recognises a command only at the start of a turn \
+             does not expand it there"
+        );
+    }
 }
 
 /// Hand the plan's text to the launch: the text appended to the system
@@ -527,9 +626,14 @@ impl start::AgentStartArgs {
     /// item cannot be delivered, and deliver the rest
     /// (`apply_to_launch`).
     ///
-    /// The agent's version is probed only when there is something to report:
-    /// a launch without `[agent-config]` or Extension pieces costs one
-    /// configuration read and nothing else.
+    /// Every local launch is planned, whether or not any layer has an
+    /// `[agent-config]` section or an Extension contributes a piece: the
+    /// default `agents-md = true` applies to it, and its report has the
+    /// `agents-md` line (`specs/Shared-Agent-Configuration/README.md`
+    /// § "Capability facets and the launch report"; SAC-AREQ6). Every other
+    /// concept plans nothing without a section or a piece. A remote launch
+    /// with neither is not planned: delivery inside a remote executor is not
+    /// implemented, so it would only report that.
     pub(crate) async fn apply_agent_config(
         &self,
         agent_software: AgentSoftware,
@@ -562,17 +666,36 @@ impl start::AgentStartArgs {
                 .get(ah_config_types::agent_config::AGENT_CONFIG_SECTION)
                 .is_some()
         });
-        if !has_pieces && !has_section {
+        if !has_pieces && !has_section && self.is_remote_executor_launch() {
             return Ok(None);
         }
+        // Whether a proxy that can carry the proxy delivery relays the
+        // agent's model traffic, as the launch decides it for the proxy's own
+        // work: the `agents-md` chain takes its last resort without one
+        // (Proxy-Delivery.md § Where proxy delivery ranks).
+        let proxy_in_path = self.agent_config_proxy_in_path(agent_software);
         // A ZCode probe may open its GUI; its facet does not depend on the
-        // version.
+        // version. The version the launch already probed (its notification
+        // hook, its monitor bootstrap) is reused; one probed here is kept for
+        // request capture, which would otherwise probe again.
+        let known = config
+            .notification_hook
+            .as_ref()
+            .map(|hook| hook.agent_version.clone())
+            .or_else(|| {
+                self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+            });
         let version = if agent_software == AgentSoftware::Zcode {
             None
+        } else if let Some(known) = known {
+            known
         } else {
-            start::probe_agent_version(executor, start::AGENT_VERSION_PROBE_TIMEOUT).await
+            let probed =
+                start::probe_agent_version(executor, start::AGENT_VERSION_PROBE_TIMEOUT).await;
+            let _ = self.agent_config_probed_version.set(probed.clone());
+            probed
         };
-        apply_to_launch(
+        let applied = apply_to_launch(
             LaunchFacts {
                 target: TargetAgent::new(agent_software, version),
                 managed_home: self.home_isolation.enabled(),
@@ -586,10 +709,24 @@ impl start::AgentStartArgs {
                 layers: config_result.effective.layers(),
                 extensions,
                 hook_runtime: hook_runtime(&config_result),
+                headless_launch_prompt: self.prompt.as_deref().filter(|_| {
+                    self.launch_is_one_shot(agent_software) && self.composes_first_turn()
+                }),
+                world_data: crate::extensions_resolve::builtin_ah_lib(
+                    &config_result.resolved_json,
+                    &config_result.provenance,
+                ),
+                proxy_in_path,
             },
             config,
         )
-        .await
+        .await?;
+        // Handed to the capture wrapper with the launch's
+        // `ProxyDeliverySpec` (Proxy-Delivery.md § Start and lifecycle).
+        if !applied.experiment_flag.is_empty() {
+            let _ = self.agent_config_experiment_flag.set(applied.experiment_flag);
+        }
+        Ok(applied.guard)
     }
 }
 
@@ -754,8 +891,15 @@ impl PreviewArgs {
             &context,
             SessionPolicy::from_env(),
             db.as_ref(),
-            // A preview names no model and is not an ACP launch.
-            &ah_agents::agent_config::LaunchFacts::default(),
+            // A preview names no model and is not an ACP launch; its model
+            // tiers read the world data of the chain its layers select.
+            &ah_agents::agent_config::LaunchFacts {
+                world_data: Some(crate::extensions_resolve::builtin_ah_lib(
+                    &config.resolved_json,
+                    &config.provenance,
+                )),
+                ..Default::default()
+            },
             &hook_runtime(&config),
         )
         .await
@@ -842,6 +986,82 @@ mod tests {
         assert_eq!(system.text, "INSTRUCTIONS");
         assert!(system.append);
         assert!(config.prompt.is_none());
+    }
+
+    /// A headless launch whose prompt names a delivered command reports it
+    /// `partial` when its one turn carries anything in front of the line
+    /// (operator decision, 2026-12-09; Commands.md "A command as the launch
+    /// prompt"); the line alone keeps `delivered`, and every other line is
+    /// left as it was.
+    #[test]
+    fn a_headless_command_prompt_behind_the_preamble_is_partial() {
+        const TYPED: &str = "/review src/lib.rs";
+        let other = |name: &str, result| ReportLine {
+            key: format!("agent-config.commands.{name}"),
+            name: name.into(),
+            native_name: Some(format!("/{name}")),
+            ..line(result, false)
+        };
+        let report = || {
+            let mut report = LaunchReport::new("gemini", None);
+            report.push(line(ReportResult::Delivered, true));
+            report.push(other("deploy", ReportResult::Delivered));
+            report.push(ReportLine {
+                kind: "rule".into(),
+                native_name: Some("/review".into()),
+                ..line(ReportResult::Delivered, false)
+            });
+            report
+        };
+        let behind = format!("# Agent Harbor Environment System Instructions\n\n{TYPED}");
+
+        let mut partial = report();
+        report_headless_command_prompt(&mut partial, TYPED, Some(&behind), false);
+        assert_eq!(partial.lines[0].result, ReportResult::Partial);
+        assert!(
+            partial.lines[0].detail.contains("session preamble")
+                && partial.lines[0].detail.contains("\"/review\""),
+            "{}",
+            partial.lines[0].detail
+        );
+        assert!(
+            required_failure(&partial).is_none(),
+            "a partial command reached the agent"
+        );
+        assert_eq!(
+            partial.lines[1].result,
+            ReportResult::Delivered,
+            "another command"
+        );
+        assert_eq!(
+            partial.lines[2].result,
+            ReportResult::Delivered,
+            "not a command"
+        );
+
+        // Only first-turn instructions in front: partial too.
+        let mut instructions = report();
+        report_headless_command_prompt(&mut instructions, TYPED, Some(TYPED), true);
+        assert_eq!(instructions.lines[0].result, ReportResult::Partial);
+
+        // The line alone (an agent with a system-prompt channel): delivered.
+        for alone in [TYPED, " /review src/lib.rs\n"] {
+            let mut bare = report();
+            report_headless_command_prompt(&mut bare, TYPED, Some(alone), false);
+            assert_eq!(bare, report(), "{alone:?}");
+        }
+        // A prompt that names no command, or another one, changes nothing.
+        for typed in ["review src/lib.rs", "/missing src/lib.rs", "  "] {
+            let mut untouched = report();
+            report_headless_command_prompt(&mut untouched, typed, Some(&behind), true);
+            assert_eq!(untouched, report(), "{typed:?}");
+        }
+        // A command already reported otherwise keeps its line.
+        let mut unsupported = LaunchReport::new("copilot", None);
+        unsupported.push(line(ReportResult::Unsupported, false));
+        let before = unsupported.clone();
+        report_headless_command_prompt(&mut unsupported, TYPED, Some(&behind), true);
+        assert_eq!(unsupported, before);
     }
 
     #[test]

@@ -27,9 +27,6 @@ export interface TaskSubmitOptions {
 
   /** Optional branch name (if not auto-generated) */
   branch?: string;
-
-  /** Number of parallel attempts (for services that support it) */
-  parallel?: number;
 }
 
 /**
@@ -176,11 +173,11 @@ export interface TaskResults {
 
 /**
  * Base interface for cloud coding agents
- * Each cloud coding service (Jules, Cursor Cloud, etc.) implements this interface
+ * Each cloud coding service (e.g. Cursor Cloud) implements this interface
  */
 export interface ICloudCodingAgent {
   /**
-   * Service name (e.g., "Jules", "Cursor Cloud")
+   * Service name (e.g., "Cursor Cloud")
    */
   readonly name: string;
 
@@ -290,7 +287,7 @@ export interface CliOptions {
  * Service configuration
  */
 export interface ServiceConfig {
-  /** CLI command name (e.g., "jules", "cursor") */
+  /** CLI command name (e.g., "cursor") */
   cliCommand: string;
 
   /** Default timeout for CLI operations (ms) */

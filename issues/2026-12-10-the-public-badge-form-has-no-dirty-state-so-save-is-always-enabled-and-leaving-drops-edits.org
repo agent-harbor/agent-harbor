@@ -1,0 +1,70 @@
+#+TITLE: The Public Badge form has no dirty state: Save is always enabled and leaving the tab drops unsaved edits without asking
+# cspell:ignore beforeunload
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/telemetry/TelemetryBadgePanel.tsx= (=TelemetryBadgePanel=, =Toggle=), =webui/shared/src/viewmodel/telemetry-badge-vm.ts=, =webui/app/src/components/telemetry/TelemetryBadgeSettings.tsx=
+  :spec: =specs/Design-System/WebUI/settings.md= SET-22 (Save model, explicit save), SET-58 (Public Badge)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  - Save (=TelemetryBadgePanel.tsx:254-263=) is
+    =<button class="btn btn-primary" disabled={props.saving} ...>=: disabled
+    only while a save is in flight, enabled on an untouched form.
+  - Neither the panel, its VM (=telemetry-badge-vm.ts=) nor the app wrapper
+    (=TelemetryBadgeSettings.tsx=) tracks whether the draft differs from the
+    saved config: =git grep -n -i "dirty\|beforeunload\|useBeforeLeave"= over
+    the three finds nothing. Switching to another Settings tab unmounts the
+    panel (=SettingsPageView.tsx:298-305=, a =<Show>=) and the draft with it;
+    leaving the page does the same, with no prompt.
+  - The story =pages-settings--public-badge-dirty= (=stories/SettingsPage.stories.tsx:145-153=)
+    is described as "An unsaved edit: the handle changed, Save enabled", but
+    Save is enabled before the edit as well, so the story shows no
+    difference between clean and dirty.
+  - The per-category controls are =<input type="checkbox">= (=Toggle=,
+    =TelemetryBadgePanel.tsx:99-126=), where SET-58 asks for one switch per
+    category.
+
+  Severity: medium. Edits to a public, opt-in telemetry badge are lost
+  silently when the user switches tab or page; the form gives no sign that
+  anything is unsaved.
+
+* Expected
+
+  =settings.md:193-196= SET-22, explicit save: "one primary Save per form at
+  its end, disabled until the form is dirty, "Saving…" while in flight,
+  "Saved" after, an error banner (SET-8) on failure that keeps the edits;
+  leaving a dirty form asks first."
+
+  =settings.md:361-369= SET-58: "enabled checkbox, handle, default window and
+  theme selects, forge-verified-only, one switch per category (all off by
+  default), explicit Save (SET-22), (...) States: loading, load error,
+  disabled (no preview), enabled, dirty, saving, saved, save error".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - =git show origin/agents:webui/shared/src/components/telemetry/TelemetryBadgePanel.tsx | sed -n 254,263p=.
+
+* Related
+
+  - The same "leaving asks first" rule is unmet on the API key-created
+    modal (=window.confirm=), filed separately on 2026-12-10.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas (inferred from source, not run): render the panel with the
+    loaded fixture; assert Save is =disabled=; change the handle; assert it
+    is enabled; change it back; assert disabled again. In the page, change
+    the handle and click the Telemetry tab; expect a confirm step (in-app,
+    not =window.confirm=) before the draft is dropped.

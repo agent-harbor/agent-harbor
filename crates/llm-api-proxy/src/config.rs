@@ -531,6 +531,11 @@ pub struct ScenarioConfig {
     /// "Runtime Placeholders"): one JSON object, read each time a response
     /// that uses it is served. `llm-api-proxy test-server --scenario-vars`.
     pub vars_file: Option<PathBuf>,
+
+    /// Model ids the scenario server's model catalog (`GET /models`,
+    /// `/v1/models`) lists after its default model (Scenario-Format.md
+    /// "Model catalog"). `llm-api-proxy test-server --catalog-model`.
+    pub catalog_models: Vec<String>,
 }
 
 impl ProxyConfig {

@@ -10,6 +10,7 @@
  */
 
 import { Show, type JSX } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { TeamPage } from '@agent-harbor/platform-contract/team';
 
 import { PlatformOnly } from '../../components/platform/PlatformOnly';
@@ -18,8 +19,8 @@ import type { TeamPageVM } from './team-page-vm';
 
 export function TeamPageView(props: { vm: TeamPageVM }): JSX.Element {
   return (
-    <PlatformOnly feature="teams" featureLabel="Team Management">
-      <Show when={props.vm.orgId()} fallback={<NoOrganization title="Organization members" />}>
+    <PlatformOnly feature="teams" featureLabel={format(t`Team Management`)}>
+      <Show when={props.vm.orgId()} fallback={<NoOrganization title={t`Organization members`} />}>
         {orgId => (
           <TeamPage
             api={props.vm.api}

@@ -23,7 +23,7 @@ wiki convention, the mechanisms are cross-linked, not restated here — the new,
 non-duplicated content is the cleanup policy in [Normative cleanup policies](#normative-cleanup-policies).
 
 **Consumers:** the GARM `garm-provider-agentharbor` adapter and the direct
-(no-agent) sandbox-launch endpoints added to the [REST Service](../milestones/REST-Service/REST-Service.status.md)
+(no-agent) sandbox-launch endpoints added to the [REST Service](../docs/archive/milestone-status/REST-Service/REST-Service.md)
 (see [Direct Sandbox Launch](REST-Service/Direct-Sandbox-Launch.md), which maps
 the cleanup policies below onto concrete endpoint semantics), specified in the
 fleet campaign `reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`.
@@ -33,9 +33,9 @@ fleet campaign `reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`.
 - **Per-job process/network isolation → many jobs per host, not one VM per job.**
   Each job runs in its own sandbox whose process tree is invisible to every other
   job's, so mutually-distrusting jobs share a host cheaply. Details:
-  [Local Sandboxing — Linux](../milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md),
-  [macOS](../milestones/Local-Sandboxing-on-macOS.status.md),
-  [Windows](../milestones/Sandboxing/Local-Sandboxing-on-Windows.status.md),
+  [Local Sandboxing — Linux](../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Linux.md),
+  [macOS](../docs/archive/milestone-status/Local-Sandboxing-on-macOS.md),
+  [Windows](../docs/archive/milestone-status/Sandboxing/Local-Sandboxing-on-Windows.md),
   [Sandbox Profiles](Sandbox-Profiles.md). The load-bearing invariants — process
   enumeration/kill invisibility, the same-port illusion, filesystem isolation —
   are precisely what CI concurrency needs.

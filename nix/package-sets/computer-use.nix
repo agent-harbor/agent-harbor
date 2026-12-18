@@ -111,6 +111,32 @@
             exit 1
           fi
 
+          # SEC-828: the Mac2 driver builds WebDriverAgentMac from these
+          # sources at session start, so the server's request handling is
+          # patched here: it sends no CORS headers and answers 403 to any
+          # request carrying an Origin header, a cross-site/same-site
+          # Sec-Fetch-Site header, or a Host other than 127.0.0.1:<port> /
+          # localhost:<port>.  The patch is written against
+          # appium-mac2-driver ${appiumMac2DriverVersion} (the pin checked
+          # above); a driver bump must refresh it, and the build stops here
+          # if it no longer applies exactly or no longer has its effect.
+          mac2Routing="$mac2Root/WebDriverAgentMac/WebDriverAgentLib/Routing"
+          if ! patch -p1 --batch --forward --fuzz=0 --no-backup-if-mismatch \
+               -d "$mac2Root" <${../patches/webdriveragentmac-sec828-origin-host.patch}; then
+            echo "SEC-828: webdriveragentmac-sec828-origin-host.patch does not apply" \
+                 "to appium-mac2-driver $mac2Version" >&2
+            exit 1
+          fi
+          if grep -rq 'Access-Control-Allow-' "$mac2Root/WebDriverAgentMac"; then
+            echo "SEC-828: WebDriverAgentMac still sets Access-Control-Allow-* headers" >&2
+            exit 1
+          fi
+          if ! grep -q 'isAllowedLoopbackRequestWithHeaderFields:requestHeaders' \
+               "$mac2Routing/AMHTTPServer.m"; then
+            echo "SEC-828: AMHTTPServer.m lacks the Origin/Host check" >&2
+            exit 1
+          fi
+
           # Generate Appium's extension manifest while the store path is still
           # writable.  Appium auto-discovers extensions from APPIUM_HOME the
           # first time it runs without one, so pointing it at the freshly

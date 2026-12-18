@@ -1,0 +1,69 @@
+#+TITLE: The SAC-M8 matrix launches native agents uncaptured, to their real providers, when the target has no command-trace shim
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-15
+  :observed_in: gpu-server-002 (x86-64 Linux), agent-harbor =sac= at =9995ac788bef= plus the SAC-M8 round of 2026-12-13 (branch =sac-m8-verify= in =~/sac-verify/agent-harbor=), a fresh =CARGO_TARGET_DIR=; Claude Code 2.1.322, Codex 0.167.1, MiniMax Code 0.7.6
+  :area: =Justfile= (=test-agent-config-e2e=); =crates/ah-cli/src/agent_launchers.rs= (=find_native_command_trace_shim_for_proxy=, the capture wrapper's build); =crates/ah-cli/tests/agent_config_sac_m8.rs=
+  :END:
+
+* Observed
+
+  =AH_SAC_M8_AGENTS=claude,codex,gemini,cursor-agent,opencode,amp,grok,muse,zcode,mcode,agy just test-agent-config-e2e=
+  in a fresh target directory (unit =sac-matrix=, 2026-12-15 15:5xZ;
+  evidence =gpu-server-002:~/sac-verify/evidence-1215/e7542b85-a056-475e-af4e-82c3b14c3735/=).
+  The recipe builds =llm-api-proxy= only. The target held no
+  =libah_command_trace_shim.so=, so for every agent that needs the native
+  connect shim, =ah= found no shim to preload, started no capture wrapper
+  and launched the agent directly (=ah.log=: "Command trace shim library not
+  found; shim injection skipped", then "Request capture never attached to
+  this session"; the capture directory stayed empty). =AH_REQUEST_CAPTURE=required=
+  did not stop it. The agents then reached their real providers with the
+  matrix's dummy keys: Claude Code printed "Invalid API key · Fix external
+  API key", Codex failed to connect its Responses WebSocket, and MiniMax Code
+  got "BYOK provider minimax_api upstream error: 401 login fail". Claude
+  Code, Codex, OpenCode, Amp, Grok Build and MiniMax Code failed. Gemini CLI,
+  Cursor CLI and Antigravity CLI, which use the Node connect shim, were
+  captured and passed. The run was stopped after its first test. No real
+  credential was involved: every row holds dummy values only.
+
+* Expected
+
+  - =specs/Shared-Agent-Configuration/README.md= § Key Integration Tests
+    (SAC-M8): the capture "routes every host of the agent's provider model
+    to a local stand-in provider ... and refuses every other outside
+    connection of a process its connect shim loads into". The Justfile
+    recipe's comment says the matrix's launches are routed through the
+    capture, and the operator rule for SAC-M8 is dummy credentials sent to
+    the stand-in, never to a real provider.
+  - =specs/LLM-Request-Capture.md= § "When capture runs" makes capture the
+    default, and =AH_REQUEST_CAPTURE=required= "changes no outcome". So a
+    launch whose wrapper cannot start going uncaptured is what that section
+    specifies. Whether =required= should refuse such a launch is not
+    specified. Proposed: it should, or at least the matrix should refuse to
+    launch a row whose capture cannot attach.
+
+* Notes
+
+  - Fixed in the recipe the same day: =test-agent-config-e2e= also builds
+    =ah-command-trace-shim= (=CARGO_BUILD_AH_COMMAND_TRACE_SHIM=). The
+    earlier runs passed because arch's shared target directory already held
+    the shim from other builds.
+  - The matrix fails closed the same day: =capture_shim= in
+    =agent_config_sac_m8.rs= refuses to start any row, not even for its
+    =--version= probe, when the build directory and its =deps/= hold no
+    shim, and the launch pins the shim it found through
+    =AH_CMDTRACE_SHIM_PATH= (unit test
+    =harness_tests::a_launch_needs_the_capture_shim_beside_ah=). Re-run on
+    gpu-server-002 with both fixes: 30 passed, exit 0, every native row
+    captured.
+  - Still open, so the issue stays open: an =ah= launch with
+    =AH_REQUEST_CAPTURE=required= still goes uncaptured when its wrapper
+    cannot start. Whether it should refuse is a product decision.
+  - The hosts the dummy keys reached in the first run: =api.anthropic.com=
+    (Claude Code); =api.openai.com/v1/responses= and
+    =chatgpt.com/backend-api/codex/models= (Codex, both 401), plus a
+    =wss://api.openai.com/v1/responses= attempt that failed to connect; Amp's
+    own service (Amp: "Invalid or missing API key"); MiniMax's API (MiniMax
+    Code, 401). OpenCode and Grok Build showed no provider error.

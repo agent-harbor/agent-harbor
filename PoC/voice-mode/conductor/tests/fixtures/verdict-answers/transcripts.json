@@ -1,0 +1,142 @@
+{
+ "recorded": "2026-12-18",
+ "speech": "macOS say -o, 16 kHz mono PCM16; nothing played, no audio kept here",
+ "stt": {
+  "what": "the cascade's speech service (OpenAI-compatible /v1/audio/transcriptions)",
+  "model": "deepdml/faster-whisper-large-v3-turbo-ct2",
+  "language": "en",
+  "prompt": null
+ },
+ "transcripts": [
+  {
+   "id": "confirm-yes",
+   "voice": "Samantha",
+   "transcript": "Yes."
+  },
+  {
+   "id": "confirm-yes",
+   "voice": "Daniel",
+   "transcript": "Yes."
+  },
+  {
+   "id": "confirm-correct",
+   "voice": "Samantha",
+   "transcript": "Correct."
+  },
+  {
+   "id": "confirm-correct",
+   "voice": "Daniel",
+   "transcript": "Correct."
+  },
+  {
+   "id": "confirm-ok-go-ahead",
+   "voice": "Samantha",
+   "transcript": "Okay, go ahead."
+  },
+  {
+   "id": "confirm-ok-go-ahead",
+   "voice": "Daniel",
+   "transcript": "Okay, go ahead."
+  },
+  {
+   "id": "confirm-word",
+   "voice": "Samantha",
+   "transcript": "Confirm."
+  },
+  {
+   "id": "confirm-word",
+   "voice": "Daniel",
+   "transcript": "Confirm."
+  },
+  {
+   "id": "change-friday",
+   "voice": "Samantha",
+   "transcript": "Change it to Friday."
+  },
+  {
+   "id": "change-friday",
+   "voice": "Daniel",
+   "transcript": "Change it to Friday."
+  },
+  {
+   "id": "change-not-alice-bob",
+   "voice": "Samantha",
+   "transcript": "Not Alice. Bob."
+  },
+  {
+   "id": "change-not-alice-bob",
+   "voice": "Daniel",
+   "transcript": "Not Alice. Bob."
+  },
+  {
+   "id": "discard",
+   "voice": "Samantha",
+   "transcript": "discard"
+  },
+  {
+   "id": "discard",
+   "voice": "Daniel",
+   "transcript": "Discard"
+  },
+  {
+   "id": "discard-drop-it",
+   "voice": "Samantha",
+   "transcript": "Drop it."
+  },
+  {
+   "id": "discard-drop-it",
+   "voice": "Daniel",
+   "transcript": "Drop it."
+  },
+  {
+   "id": "later",
+   "voice": "Samantha",
+   "transcript": "Later."
+  },
+  {
+   "id": "later",
+   "voice": "Daniel",
+   "transcript": "Later."
+  },
+  {
+   "id": "undo",
+   "voice": "Samantha",
+   "transcript": "Undo."
+  },
+  {
+   "id": "undo",
+   "voice": "Daniel",
+   "transcript": "Undo."
+  },
+  {
+   "id": "doubt-not-sure",
+   "voice": "Samantha",
+   "transcript": "Hmm, I'm not sure."
+  },
+  {
+   "id": "doubt-not-sure",
+   "voice": "Daniel",
+   "transcript": "Um, I'm not sure."
+  },
+  {
+   "id": "doubt-question",
+   "voice": "Samantha",
+   "transcript": "What was the second part?"
+  },
+  {
+   "id": "doubt-question",
+   "voice": "Daniel",
+   "transcript": "What was the second part?"
+  },
+  {
+   "id": "next",
+   "voice": "Samantha",
+   "transcript": "Next"
+  },
+  {
+   "id": "next",
+   "voice": "Daniel",
+   "transcript": "Next."
+  }
+ ]
+}

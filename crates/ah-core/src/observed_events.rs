@@ -827,8 +827,7 @@ impl AgentType {
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => return None,
+            | AgentSoftware::CloudCursor => return None,
         })
     }
 

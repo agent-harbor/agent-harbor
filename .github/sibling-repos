@@ -44,3 +44,21 @@ metacraft-labs/reprobuild-llm-agent-packages=6648b29c86b5d677caa1c1f0ada32e81fed
 # metacraft-github-actions). Each job checks the sibling out at the commit its
 # installer reports for that pin ("Check out the reprobuild sibling at the
 # pinned commit" in ci.yml and release.yml), so no revision is written here.
+
+# The sibling-first Nim packages the reprobuild engine's `config.nims`
+# registers (`addSiblingFirstPackagePath`), at the revisions that engine pins
+# for them. `setup-dev-env` runs `repro exec`, which compiles `repro.nim`
+# against them; on the prebuilt-repro path nothing else provisions them
+# (metacraft-github-actions
+# issues/2026-12-16-a-prebuilt-repro-leaves-the-engine-s-sibling-first-sources-unprovisioned.md).
+# Workflows follow metacraft-github-actions `dev` (operator decision, 2026-12-01),
+# so the engine, and the siblings it needs, can change without a commit here:
+# tests/release_engine_siblings_contract.py reads `dev`'s engine pin and that
+# engine's `config.nims`, and fails when this list falls behind. Release dry run
+# 49732715414 stopped at "no acceptable source for SHM_GSET_SRC ... CLI_SPEC_SRC"
+# without the first two.
+metacraft-labs/nim-shm-gset=d0bef92147533b0767246dc37f0340c358c91e0d
+metacraft-labs/nim-cli-spec=4b25b3fda304a567be036dfadbe4ef42b0c93924
+metacraft-labs/nim-entrypoints=d7edafaa9df1c7ae77d469754a463d4a512ec928
+metacraft-labs/nim-exec-protocols=48f0ebdb90c9a723fc33df15d1198bfad37045f1
+metacraft-labs/nim-confutils=7ac80e942f9d63fd58097c356ef5c64fa2987109

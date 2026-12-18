@@ -50,6 +50,9 @@ jobs:
   windows-x64:
     name: ReproOS provider | windows-x64
     runs-on: [self-hosted, windows, x64]
+    concurrency:
+      group: ${{ github.workflow }}-windows-x64-${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') && github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/stable' && github.ref != 'refs/heads/agents' && !startsWith(github.ref, 'refs/heads/agents-to-dev-') && !startsWith(github.ref, 'refs/heads/pin/')) && format('sha-{0}', github.sha) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: true
     timeout-minutes: 90
     steps:
       - name: Generate token for internal submodules

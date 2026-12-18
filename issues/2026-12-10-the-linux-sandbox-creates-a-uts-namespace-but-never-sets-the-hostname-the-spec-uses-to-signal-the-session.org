@@ -1,0 +1,57 @@
+#+TITLE: The Linux sandbox creates a UTS namespace but never sets the hostname the spec uses to signal the session
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: crates/ah-cli/src/sandbox.rs (=create_sandbox=); crates/sandbox-core/src/namespaces/mod.rs (=NamespaceManager::enter_namespaces=); crates/sandbox-core/src/process/setup_helper.rs
+  :spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md § 4 Isolation requirements, § 16 Namespace bootstrap (step 4)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-sandboxing, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =create_sandbox= sets =uts_ns: true=, and =enter_namespaces= adds
+  =CLONE_NEWUTS= to the =unshare=. Nothing then sets a hostname: no call to
+  =sethostname= exists in sandbox-core, the setup helper or ah-cli. The new
+  UTS namespace starts as a copy of the host's, so =hostname= and =uname -n=
+  inside print the host's name, and nothing tells a tool or a person at a
+  shell prompt that it runs in a session sandbox. (The environment variable
+  =container=agent-harbor-sandbox= is set; the hostname is not.)
+
+* Expected
+
+  specs/Sandboxing/Local-Sandboxing-on-Linux.md § 4: "UTS namespace: custom
+  hostname to signal session context." § 16 step 4:
+  "=unshare(CLONE_NEWUTS|CLONE_NEWIPC|CLONE_NEWTIME)=; set hostname;
+  optionally skew time."
+
+  Either the sandbox sets a hostname derived from the session (for example
+  =ah-<session-id-prefix>=), or the spec drops the requirement and says the
+  host's name is kept.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - crates/ah-cli/src/sandbox.rs:5533-5543 (=uts_ns: true=).
+  - crates/sandbox-core/src/namespaces/mod.rs:96-98 (=CLONE_NEWUTS=).
+  - =git grep sethostname= at 3ea0520f05 over crates/: no hit.
+  - specs/Sandboxing/Local-Sandboxing-on-Linux.md:83, 656.
+
+* Related
+
+  - None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah sandbox -- hostname= prints a session-specific name that differs from
+  =hostname= on the host. Today it prints the host's name. Negative control:
+  =ah sandbox -- sh -c 'echo $container'= prints =agent-harbor-sandbox=,
+  showing the session marker that does exist.

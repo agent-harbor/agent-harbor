@@ -1,0 +1,46 @@
+#+TITLE: E2E-Test-Migration-Report contradicts itself and E2E-Test-Remaining-Work on counts and completion
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3f2dea326c
+  :area: specs/E2E-Test-Migration-Report.md
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-top-3, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =specs/E2E-Test-Migration-Report.md@3f2dea326c=: :5 "Analyzed 26 failing
+  ... 16 browser-dependent" vs the :11-19 table "Total 25" vs :231 / :340
+  "Remaining E2E Tests: 15"; :92 "12 E2E tests fail" vs
+  E2E-Test-Remaining-Work :19 "10 failing tests"; :297-298 marks "Add test
+  data fixtures" and "Fix Chromium installation" done while the companion
+  report (same date) says fixtures are missing. The migrated unit tests it
+  names do exist.
+
+* Expected
+
+  Reconcile or archive both reports together.
+
+* Evidence
+
+  Found by reading code at 3f2dea326c; nothing was run.
+
+  Read only. Audit item E2E-5 of
+  =docs/audits/2026-12-10-spec-impl-audit-ah-top-3.md=.
+
+* Related
+
+  - =issues/2026-12-10-e2e-test-remaining-work-describes-test-infrastructure-that-does-not-exist.org= (E2E-4).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  No program run can demonstrate this: two statements in the project's documents
+  disagree. It is confirmed by an independent reader re-checking the quotes in *
+  Observed against both documents at the current tip, and closed by the edit
+  that makes them agree.

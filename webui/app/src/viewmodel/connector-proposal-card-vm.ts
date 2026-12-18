@@ -40,6 +40,7 @@ import type {
   ConnectorProposalListResponse,
   ConnectorProposalStatus,
 } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 // =============================================================================
 // Arguments
@@ -56,7 +57,13 @@ export interface ArgumentRow {
 }
 
 /** The label of a scalar (non-object, non-array) arguments root. */
-const ROOT_PATH = '(arguments)';
+const rootPath = (): string =>
+  format(
+    t({
+      comment:
+        'Shown in the parameter-path column in place of a path when the whole call takes one plain value.',
+    })`(arguments)`,
+  );
 
 /** The most leaves a card renders; the rest are counted, not dropped silently. */
 export const MAX_ARGUMENT_ROWS = 200;
@@ -84,7 +91,7 @@ export function flattenArguments(value: unknown, amountPath?: string): ArgumentR
         return;
       }
     }
-    const label = path === '' ? ROOT_PATH : path;
+    const label = path === '' ? rootPath() : path;
     rows.push({
       path: label,
       value: node === undefined ? 'undefined' : JSON.stringify(node),
@@ -219,13 +226,15 @@ export function spendEnvelope(proposal: ConnectorProposal): SpendEnvelopeSummary
   if (amount === undefined) {
     return {
       kind: 'not-applicable',
-      reason: 'No amount: no spend envelope applies to this call',
+      reason: format(t`No amount: no spend envelope applies to this call`),
     };
   }
   if (proposal.routing.outcome === 'unrestricted') {
     return {
       kind: 'not-applicable',
-      reason: 'No spend envelopes are configured (a workspace without an org); the owner approves',
+      reason: format(
+        t`No spend envelopes are configured (a workspace without an org); the owner approves`,
+      ),
     };
   }
   const shown = formatUsd(amount);
@@ -236,26 +245,58 @@ export function spendEnvelope(proposal: ConnectorProposal): SpendEnvelopeSummary
       .filter(level => level.role !== GRANT_HOLDERS_LEVEL)
       .map(level => {
         const covers = level.role_covers === true;
+        const role = level.role;
         return {
-          role: level.role,
+          role,
           covers,
-          label: `${level.role}'s per-request envelope ${covers ? 'covers' : 'does not cover'} ${shown}`,
+          label: covers
+            ? format(
+                t({
+                  comment:
+                    'The first placeholder is an org role identifier (finance_lead), the second a USD amount.',
+                })`${role}'s per-request envelope covers ${shown}`,
+              )
+            : format(
+                t({
+                  comment:
+                    'The first placeholder is an org role identifier (finance_lead), the second a USD amount.',
+                })`${role}'s per-request envelope does not cover ${shown}`,
+              ),
         };
       }),
   };
 }
 
-/** How each recorded local-owner proof is named on the card. */
-const CREDENTIAL_LABELS: Record<string, string> = {
-  approver_token: 'the approver credential (ah proposals)',
-  gui_token: 'the desktop app',
-  webui_session: 'the WebUI',
-};
-
-/** The card's name for a decision's `credential`; an unknown one is shown as sent. */
+/**
+ * The card's name for a decision's `credential` (how the local owner proved
+ * it); an unknown one is shown as sent.
+ */
 export function credentialLabel(credential: string | undefined): string | undefined {
-  if (credential === undefined) return undefined;
-  return CREDENTIAL_LABELS[credential] ?? credential;
+  switch (credential) {
+    case undefined:
+      return undefined;
+    case 'approver_token':
+      return format(
+        t({
+          comment:
+            'Completes "Decided by … with …": the owner decided with the approver credential of the `ah proposals` command.',
+        })`the approver credential (ah proposals)`,
+      );
+    case 'gui_token':
+      return format(
+        t({
+          comment: 'Completes "Decided by … with …": the owner decided from the desktop app.',
+        })`the desktop app`,
+      );
+    case 'webui_session':
+      return format(
+        t({
+          comment: 'Completes "Decided by … with …": the owner decided from the WebUI.',
+        })`the WebUI`,
+      );
+    default:
+      return credential;
+  }
 }
 
 /** Build the card of one proposal. */
@@ -372,7 +413,7 @@ export async function loadProposalQueue(
     if (errorStatus(error) === 404) return { kind: 'unavailable' };
     return {
       kind: 'error',
-      message: error instanceof Error ? error.message : 'Failed to load proposals',
+      message: error instanceof Error ? error.message : format(t`Failed to load proposals`),
     };
   }
 }
@@ -408,13 +449,32 @@ export type ProposalDecisionOutcome =
  * until there is one.
  */
 export function feedbackError(feedback: string): string | undefined {
-  return feedback.trim() === '' ? 'Say why, for the agent that proposed it' : undefined;
+  return feedback.trim() === ''
+    ? format(
+        t({
+          comment:
+            'Why a rejection cannot be sent yet: the feedback, which goes to the agent, is blank.',
+        })`Say why, for the agent that proposed it`,
+      )
+    : undefined;
 }
 
 /** The confirmation an approval asks for: the call runs as soon as it is approved. */
 export function approveConfirmation(card: ProposalCard): string {
-  const amount = card.amountUsd !== undefined ? ` for ${formatUsd(card.amountUsd)}` : '';
-  return `Approve and run ${card.tool}${amount} now? It runs once, exactly as shown.`;
+  const tool = card.tool;
+  if (card.amountUsd === undefined) {
+    return format(
+      t({
+        comment: 'The placeholder is the connector tool identifier the approval runs.',
+      })`Approve and run ${tool} now? It runs once, exactly as shown.`,
+    );
+  }
+  const amount = formatUsd(card.amountUsd);
+  return format(
+    t({
+      comment: 'The first placeholder is the connector tool identifier, the second a USD amount.',
+    })`Approve and run ${tool} for ${amount} now? It runs once, exactly as shown.`,
+  );
 }
 
 /** The server's reason, when the error carries one beyond its status line. */
@@ -434,21 +494,27 @@ export function refusalMessage(status: number | undefined, detail: string | unde
   const lead = (() => {
     switch (status) {
       case 400:
-        return 'The server refused the request';
+        return format(t`The server refused the request`);
       case 401:
       case 403:
-        return 'Not allowed to decide this proposal';
+        return format(t`Not allowed to decide this proposal`);
       case 404:
-        return 'This proposal is not served here';
+        return format(t`This proposal is not served here`);
       case 409:
-        return 'Already decided: another decision came first';
+        return format(t`Already decided: another decision came first`);
       case 422:
-        return 'It cannot run: no integration action is registered for the tool';
+        return format(t`It cannot run: no integration action is registered for the tool`);
       default:
-        return 'The decision failed';
+        return format(t`The decision failed`);
     }
   })();
-  return detail ? `${lead}: ${detail}` : lead;
+  if (!detail) return lead;
+  return format(
+    t({
+      comment:
+        'A refused decision: the card sentence (Not allowed to decide this proposal, say), then the server reason, verbatim.',
+    })`${lead}: ${detail}`,
+  );
 }
 
 /**

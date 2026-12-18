@@ -24,13 +24,13 @@ mod scratch_user_env;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
-    AgentHarborFsOverlayConfig, MountNamespaceScope, PinnedDirectory, ProcessConfig,
+    AgentHarborFsOverlayConfig, EgressNetwork, MountNamespaceScope, PinnedDirectory, ProcessConfig,
     ProcessEnvironmentPolicy, ProcessManager, SLIRP_HOST_ADDR, SandboxOutput, SandboxedChild,
     exit_code_for_exec_failure,
 };
 pub use session::{
     DEFAULT_SESSION_PATH, DEFAULT_SESSION_READABLE_PATHS, SessionCommand, SessionNetwork,
-    SessionSandbox, SessionSandboxConfig, default_readable_paths,
+    SessionSandbox, SessionSandboxConfig, default_readable_paths, hidden_outside_readable,
 };
 
 /// Nested sandboxes: the delegation marker and its in-place detection
@@ -91,10 +91,14 @@ pub struct Sandbox {
     host_loopback_ports: Vec<u16>,
     /// See [`Sandbox::with_egress_port_restrictions`].
     egress_port_restrictions: Vec<std::net::SocketAddr>,
+    /// See [`Sandbox::with_egress_allowlist_networks`].
+    egress_allowlist_networks: Vec<process::EgressNetwork>,
     /// See [`Sandbox::with_agent_harbor_daemon_dir`].
     agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// See [`Sandbox::allowing_nested_sandboxes`].
     nested_sandboxes: bool,
+    /// See [`Sandbox::with_namespace_creation_denied`].
+    deny_namespace_creation: bool,
 }
 
 impl Default for Sandbox {
@@ -158,8 +162,10 @@ impl Sandbox {
             die_with_launcher: false,
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
+            egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
+            deny_namespace_creation: false,
         }
     }
 
@@ -197,8 +203,10 @@ impl Sandbox {
             die_with_launcher: false,
             host_loopback_ports: Vec::new(),
             egress_port_restrictions: Vec::new(),
+            egress_allowlist_networks: Vec::new(),
             agent_harbor_daemon_dir: None,
             nested_sandboxes: false,
+            deny_namespace_creation: false,
         }
     }
 
@@ -260,6 +268,19 @@ impl Sandbox {
         if let Some(config) = self.cgroup_config.clone() {
             self.cgroup_manager = Some(self.new_cgroup_manager(config));
         }
+        self
+    }
+
+    /// Deny the workload the creation of namespaces, a user namespace in
+    /// particular, when `deny` is true: the sandbox of a launch whose
+    /// `containers` setting is off
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §9). See
+    /// [`process::ProcessManager::with_namespace_creation_denied`]. A sandbox
+    /// that also allows nesting ([`Self::allowing_nested_sandboxes`]) is
+    /// refused at launch: a nested sandbox starts by creating a user
+    /// namespace.
+    pub fn with_namespace_creation_denied(mut self, deny: bool) -> Self {
+        self.deny_namespace_creation = deny;
         self
     }
 
@@ -384,6 +405,13 @@ impl Sandbox {
     /// [`process::ProcessManager::with_egress_port_restrictions`]).
     pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
         self.egress_port_restrictions = allowed;
+        self
+    }
+
+    /// Admit these address ranges through the egress allowlist (see
+    /// [`process::ProcessManager::with_egress_allowlist_networks`]).
+    pub fn with_egress_allowlist_networks(mut self, networks: Vec<process::EgressNetwork>) -> Self {
+        self.egress_allowlist_networks = networks;
         self
     }
 
@@ -622,7 +650,8 @@ impl Sandbox {
         let mut process_manager = process::ProcessManager::with_config(self.process_config.clone())
             .with_namespace_config(self.namespace_config.clone())
             .with_environment_policy(self.process_environment_policy)
-            .with_mount_namespace_scope(self.mount_namespace_scope);
+            .with_mount_namespace_scope(self.mount_namespace_scope)
+            .with_namespace_creation_denied(self.deny_namespace_creation);
         if self.launcher_lifecycle {
             process_manager = process_manager.with_launcher_lifecycle();
         } else if self.die_with_launcher {
@@ -632,6 +661,8 @@ impl Sandbox {
             process_manager.with_host_loopback_ports(self.host_loopback_ports.clone());
         process_manager =
             process_manager.with_egress_port_restrictions(self.egress_port_restrictions.clone());
+        process_manager =
+            process_manager.with_egress_allowlist_networks(self.egress_allowlist_networks.clone());
         process_manager =
             process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
         if let Some(placement) = nested {

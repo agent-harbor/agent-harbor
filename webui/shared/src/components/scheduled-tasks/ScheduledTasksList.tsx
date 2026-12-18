@@ -22,7 +22,50 @@
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { ScheduledTasksListVM } from '../../viewmodel/scheduled-tasks-list-vm.js';
-import { managedByLabel, type ScheduledTaskDto } from '../../services/scheduled-tasks-client.js';
+import {
+  type ScheduledTaskDto,
+  type ScheduledTaskStatus,
+} from '../../services/scheduled-tasks-client.js';
+import { format, t } from '../../l10n';
+
+// Labels shared by the list and the detail view (ScheduledTaskDetail).
+export const pauseLabel = () => format(t({ ctx: 'verb' })`Pause`);
+export const resumeLabel = () => format(t({ ctx: 'verb' })`Resume`);
+export const deleteLabel = () => format(t({ ctx: 'verb' })`Delete`);
+export const scheduleLabel = () => format(t({ ctx: 'noun' })`Schedule`);
+export const statusLabel = () => format(t`Status`);
+export const nextFireLabel = () => format(t`Next fire`);
+export const lastFireLabel = () => format(t`Last fire`);
+export const actionsLabel = () => format(t({ ctx: 'column header' })`Actions`);
+
+/** A status shown to a person; the status itself stays the server's key. */
+export function scheduledTaskStatusLabel(status: ScheduledTaskStatus): string {
+  switch (status) {
+    case 'Enabled':
+      return format(t({ ctx: 'scheduled task status' })`Enabled`);
+    case 'Paused':
+      return format(t({ ctx: 'scheduled task status' })`Paused`);
+    case 'Disabled':
+      return format(t({ ctx: 'scheduled task status' })`Disabled`);
+    default:
+      return status;
+  }
+}
+
+/**
+ * "Managed by practice <title>" for a practice-owned task (the Extension's
+ * title, else its name, as `managedByLabel` names it), one whole message.
+ */
+export function managedByText(task: Pick<ScheduledTaskDto, 'owner'>): string | undefined {
+  const owner = task.owner;
+  if (!owner) return undefined;
+  const practice = owner.extension_title ?? owner.extension;
+  return format(
+    t({
+      comment: 'practice: the title (or name) of the Extension that manages the task',
+    })`Managed by practice ${practice}`,
+  );
+}
 
 export interface ScheduledTasksListProps {
   vm: ScheduledTasksListVM;
@@ -52,25 +95,25 @@ export function ScheduledTasksList(props: ScheduledTasksListProps) {
       </Show>
       <Show when={state().loading && state().items.length === 0}>
         <div data-testid="scheduled-tasks-loading" class="text-sm text-secondary">
-          Loading scheduled tasks…
+          {format(t`Loading scheduled tasks…`)}
         </div>
       </Show>
       <Show when={!state().loading && state().items.length === 0}>
         <div data-testid="scheduled-tasks-empty" class="text-sm text-secondary">
-          No scheduled tasks configured.
+          {format(t`No scheduled tasks configured.`)}
         </div>
       </Show>
       <Show when={state().items.length > 0}>
         <table class="w-full table-auto border-collapse text-sm">
           <thead>
-            <tr class="text-left text-xs uppercase tracking-wider text-secondary">
-              <th class="px-3 py-2">Name</th>
-              <th class="px-3 py-2">Schedule</th>
-              <th class="px-3 py-2">Status</th>
-              <th class="px-3 py-2">Next fire</th>
-              <th class="px-3 py-2">Last fire</th>
-              <th class="px-3 py-2">Last run</th>
-              <th class="px-3 py-2 text-right">Actions</th>
+            <tr class="text-start text-xs uppercase tracking-wider text-secondary">
+              <th class="px-3 py-2">{format(t({ ctx: 'column header' })`Name`)}</th>
+              <th class="px-3 py-2">{scheduleLabel()}</th>
+              <th class="px-3 py-2">{statusLabel()}</th>
+              <th class="px-3 py-2">{nextFireLabel()}</th>
+              <th class="px-3 py-2">{lastFireLabel()}</th>
+              <th class="px-3 py-2">{format(t`Last run`)}</th>
+              <th class="px-3 py-2 text-end">{actionsLabel()}</th>
             </tr>
           </thead>
           <tbody>
@@ -106,32 +149,37 @@ function Row(props: {
       <td class="px-3 py-2 font-medium text-heading">
         <button
           type="button"
-          class="text-left underline-offset-2 hover:underline"
+          class="text-start underline-offset-2 hover:underline"
+          dir="auto"
           onClick={() => props.onOpenDetail?.(props.row.id)}
           data-testid={`open-detail-${props.row.id}`}
         >
           {props.row.name}
         </button>
-        <Show when={managedByLabel(props.row)}>
-          {label => (
+        <Show when={managedByText(props.row)}>
+          {text => (
             <span
               data-testid={`managed-badge-${props.row.id}`}
-              class="ml-2 inline-flex rounded-full bg-status-active-bg px-2 py-0.5 text-xs text-status-active-text"
-              title="Its schedule, target and concurrency come from the practice's options"
+              class="ms-2 inline-flex rounded-full bg-status-active-bg px-2 py-0.5 text-xs text-status-active-text"
+              title={format(
+                t`Its schedule, target and concurrency come from the practice's options`,
+              )}
             >
-              Managed by {label()}
+              {text()}
             </span>
           )}
         </Show>
       </td>
-      <td class="px-3 py-2 text-secondary">{summary()}</td>
+      <td class="px-3 py-2 text-secondary" dir="auto">
+        {summary()}
+      </td>
       <td class="px-3 py-2">
         <StatusBadge status={props.row.status} />
       </td>
       <td class="px-3 py-2 text-secondary">{props.row.next_fire_at ?? '—'}</td>
       <td class="px-3 py-2 text-secondary">{props.row.last_fire_at ?? '—'}</td>
       <td class="px-3 py-2 text-secondary">{props.row.last_run_state ?? '—'}</td>
-      <td class="px-3 py-2 text-right">
+      <td class="px-3 py-2 text-end">
         <div class="inline-flex gap-2">
           <Show when={props.row.status !== 'Paused'}>
             <button
@@ -141,7 +189,7 @@ function Row(props: {
               disabled={props.pending}
               onClick={() => void props.vm.pause(props.row.id)}
             >
-              Pause
+              {pauseLabel()}
             </button>
           </Show>
           <Show when={props.row.status === 'Paused'}>
@@ -152,7 +200,7 @@ function Row(props: {
               disabled={props.pending}
               onClick={() => void props.vm.resume(props.row.id)}
             >
-              Resume
+              {resumeLabel()}
             </button>
           </Show>
           <button
@@ -162,7 +210,7 @@ function Row(props: {
             disabled={props.pending}
             onClick={() => void props.vm.trigger(props.row.id)}
           >
-            Trigger
+            {format(t({ ctx: 'verb' })`Trigger`)}
           </button>
           <button
             type="button"
@@ -171,7 +219,7 @@ function Row(props: {
             disabled={props.pending}
             onClick={() => void props.vm.delete(props.row.id)}
           >
-            Delete
+            {deleteLabel()}
           </button>
         </div>
       </td>
@@ -179,7 +227,7 @@ function Row(props: {
   );
 }
 
-function StatusBadge(props: { status: 'Enabled' | 'Paused' | 'Disabled' }) {
+function StatusBadge(props: { status: ScheduledTaskStatus }) {
   const tone = () => {
     switch (props.status) {
       case 'Enabled':
@@ -192,7 +240,7 @@ function StatusBadge(props: { status: 'Enabled' | 'Paused' | 'Disabled' }) {
   };
   return (
     <span class={`inline-flex rounded-full px-2 py-0.5 text-xs font-semibold ${tone()}`}>
-      {props.status}
+      {scheduledTaskStatusLabel(props.status)}
     </span>
   );
 }
@@ -206,16 +254,32 @@ export function describeScheduleSpec(spec: { trigger: unknown; timezone: string 
   const trigger = spec.trigger as Record<string, unknown>;
   const kind = trigger['kind'];
   switch (kind) {
-    case 'cron':
-      return `cron ${trigger['expression'] as string} (${spec.timezone})`;
+    case 'cron': {
+      const expression = trigger['expression'] as string;
+      const timezone = spec.timezone;
+      return format(
+        t({
+          comment: 'expression: a cron expression; timezone: an IANA time zone name',
+        })`cron ${expression} (${timezone})`,
+      );
+    }
     case 'interval': {
-      const secs = Number(trigger['every_secs'] ?? 0);
-      return `every ${secs}s`;
+      // A string, not a number: MessageFormat 2 would group its digits.
+      const secs = String(Number(trigger['every_secs'] ?? 0));
+      return format(t({ comment: 'secs: a number of seconds' })`every ${secs}s`);
     }
     case 'r_rule':
-    case 'rrule':
-      return `RRULE ${(trigger['rule'] as string) ?? ''} (${spec.timezone})`;
+    case 'rrule': {
+      const rule = (trigger['rule'] as string) ?? '';
+      const timezone = spec.timezone;
+      return format(
+        t({
+          comment: 'rule: an iCalendar RRULE; timezone: an IANA time zone name',
+        })`RRULE ${rule} (${timezone})`,
+      );
+    }
     default:
+      // An unknown trigger shape: its raw JSON.
       return JSON.stringify(spec.trigger);
   }
 }

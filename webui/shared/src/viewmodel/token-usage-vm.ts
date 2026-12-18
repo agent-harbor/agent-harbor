@@ -33,6 +33,8 @@
  * ```
  */
 
+import { format, t } from '../l10n';
+
 // =============================================================================
 // Types and Interfaces
 // =============================================================================
@@ -241,7 +243,12 @@ export class TokenUsageVM {
    * @returns Formatted percentage string (e.g., "Context: 45%")
    */
   get displayText(): string {
-    return `Context: ${this.percentage}%`;
+    const percentage = this.percentage;
+    return format(
+      t({
+        comment: 'Footer token meter; percentage: share of the context window used (0-100)',
+      })`Context: ${percentage}%`,
+    );
   }
 
   /**
@@ -273,12 +280,34 @@ export class TokenUsageVM {
    */
   get tooltipContent(): string {
     const b = this.breakdown;
+    // Token counts are pre-formatted with toLocaleString(), as before, so the
+    // messages receive strings and the digits keep their grouping.
+    const total = b.totalTokens.toLocaleString();
+    const max = this._maxTokens.toLocaleString();
+    const percentage = b.percentage;
+    const input = b.inputTokens.toLocaleString();
+    const output = b.outputTokens.toLocaleString();
+    const remaining = b.remainingTokens.toLocaleString();
+    const turns = String(b.turnCount);
     return [
-      `Token Usage: ${b.totalTokens.toLocaleString()} / ${this._maxTokens.toLocaleString()} (${b.percentage}%)`,
-      `Input: ${b.inputTokens.toLocaleString()} tokens`,
-      `Output: ${b.outputTokens.toLocaleString()} tokens`,
-      `Remaining: ${b.remainingTokens.toLocaleString()} tokens`,
-      `Turns: ${b.turnCount}`,
+      format(
+        t({
+          comment:
+            'Token tooltip line; total: tokens used, max: context window size, percentage: share used (0-100)',
+        })`Token Usage: ${total} / ${max} (${percentage}%)`,
+      ),
+      format(
+        t({ comment: 'Token tooltip line; input: input token count' })`Input: ${input} tokens`,
+      ),
+      format(
+        t({ comment: 'Token tooltip line; output: output token count' })`Output: ${output} tokens`,
+      ),
+      format(
+        t({
+          comment: 'Token tooltip line; remaining: tokens left in the context window',
+        })`Remaining: ${remaining} tokens`,
+      ),
+      format(t({ comment: 'Token tooltip line; turns: number of agent turns' })`Turns: ${turns}`),
     ].join('\n');
   }
 

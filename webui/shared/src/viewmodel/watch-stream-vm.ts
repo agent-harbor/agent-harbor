@@ -38,6 +38,8 @@ import type {
   SessionWatchHandlers,
   SessionWatchLevel,
 } from '@agent-harbor/rest-client';
+
+import { format, t } from '../l10n';
 import { APPROXIMATE_MARK, formatMicroUsd, labelledFigure, selectedFigure } from './cost-figures';
 
 /** The client's cap on concurrent watch streams per page (REST-Service/API.md § Limits). */
@@ -316,8 +318,19 @@ export function compactCostChip(
     `${approximate ? APPROXIMATE_MARK : ''}${formatMicroUsd(micro)}`,
     figure,
   );
-  const basis = figure === 'api-equivalent' ? ' (API-rate equivalent)' : '';
-  return { text, title, ariaLabel: `Session cost ${text}${basis}` };
+  const ariaLabel =
+    figure === 'api-equivalent'
+      ? format(
+          t({
+            comment: 'Accessible name of a cost chip; text: the dollar figure the chip shows',
+          })`Session cost ${text} (API-rate equivalent)`,
+        )
+      : format(
+          t({
+            comment: 'Accessible name of a cost chip; text: the dollar figure the chip shows',
+          })`Session cost ${text}`,
+        );
+  return { text, title, ariaLabel };
 }
 
 /**

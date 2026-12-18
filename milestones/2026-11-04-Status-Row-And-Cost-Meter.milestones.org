@@ -461,6 +461,78 @@
       description: with =usage-retention-days= 1, a row written two days ago (clock-controlled) is deleted by the sweep and a row written today is kept; deleting the session deletes its rows.
       status: passing 2026-12-04 (=llm_proxy_tokens.rs=; the sweep's clock is its parameter). Mutation "no delete with the session" red ("its rows go with it")
 
+** M2h: A session's local capture directory is on disk and bounded (LRC-AREQ8)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2g
+   :executor: the M16 driver
+   :END:
+
+   From =issues/2026-12-09-the-local-request-capture-keeps-two-full-copies-of-every-request-body-in-tmp-and-fills-a-hosts-ram.org= (main-manager, 2026-12-09: arch's RAM-backed =/tmp= 22 of 32 GB full, 17 GB of it capture directories; 2026-12-10: the per-user =/tmp= quota exhausted at 01:13-02:05 and 05:35, writes failed with =EDQUOT= and sessions got =502=s). The capture wrapper kept two full copies of every request body per session, =plaintext/= and the =body= of =requests.jsonl=, in =$TMPDIR=, unbounded and never removed. LLM-Request-Capture.md LRC-AREQ8. The operator decided its choices on 2026-12-10: no request bodies in an ordinary session (only with fixtures asked for), a 2 GiB cap per session with the oldest evicted first and each eviction logged, a 30-day retention removed by the next launch, no delta storage; "Everything could be configurable", so each is an =[llm-proxy]= key beside =persist-usage=. Top priority from 2026-12-10, ahead of M9k. Every heavy build and test of it runs on bare-003.
+
+*** Deliverables
+    - [X] 1. The capture root is on disk: the user's cache directory (=ah_domain_types::capture_dir::default_capture_root=: =$XDG_CACHE_HOME/agent-harbor/request-capture=, =~/Library/Caches/…= on macOS, the on-disk =%TEMP%= on Windows), never =$TMPDIR= on Linux, and not under the state roots a sandboxed agent cannot see. =llm-proxy.capture-dir= moves it (exported as =AH_REQUEST_CAPTURE_ROOT=, so every reader finds the same directory); =AH_REQUEST_CAPTURE_OUT_DIR= still overrides one launch; the =0700= / =0600= modes and the Q115 checks hold there.
+    - [X] 2. =requests.jsonl= carries =body= only when fixtures are asked for (=llm-proxy.request-fixtures=, =AH_REQUEST_FIXTURES=1=, =raw-tls-mitm-launch --request-fixtures=); otherwise each line is the metadata record. =Agent-Request-Fixtures.md= says how to ask.
+    - [X] 3. An ordinary session writes no per-request =plaintext/= files at all (the launcher passes =--plaintext-artifacts= only with fixtures asked for), so its file count is constant (ah-status-row, 2026-12-10: about 190,000 such files exhausted arch's btrfs metadata). When the writer runs, an exchange's files are removed once its events went to a connected recorder; a session without one keeps them for the recorder's fallback.
+    - [X] 4. A per-session cap (=llm-proxy.capture-max-bytes=, default 2 GiB, =raw-tls-mitm-launch --capture-dir-max-bytes=) evicts the oldest bodies first, each logged in =body-evictions.ndjson= and the wrapper's log; the fallback reports a request it can no longer rebuild by =seq= and rebuilds the rest.
+    - [X] 5. A closed session's directory is removed 30 days after its last write (=llm-proxy.capture-retention-days=) by the next launch; a live one (held by its launch) never is.
+    - [X] 6. The four keys apply only from the operator's layers, and each has a configuration test.
+
+    Notes (2026-12-12, the M16 driver):
+    - Landed on =agents= as b000f6c942d8 (implementation 5659ebf352; the =record.rs= fallback readers moved to =crates/ah-tui/src/record/capture_artifacts.rs= to keep =record.rs= under the 1 MiB limit). Deployed on arch in =ah= 0.6.28 (main-manager, 2026-12-12).
+    - Measured on arch after the relaunch onto 0.6.28 (2026-12-12): =~/.cache/agent-harbor/request-capture= holds 5 session directories, 124 KiB, 25 files in all, none of them =plaintext/=, =requests.jsonl= or =body-evictions.ndjson=. These five are remote-mode launches (relay files only); a local-capture session's constant file count is the =a_default_session_writes_a_constant_number_of_files= test below.
+    - Test runs on bare-003 (2026-12-10/11, one step at a time under heavy-slot): =capture_dir_bounded= 3/3; the existing capture-wrapper tests (=collection_mode=, =t_m20_data_handling=) 7/7; the =ah-cli= launcher and =llm_proxy_client= unit tests; =config_command_integration=; =ah-tui= =record::= 229/230. The one failure, =foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector=, is outside M2h: a preloaded hook library on bare-003 prints =[stackable-hooks]= lines into the child's output the test compares; =ah-domain-types= =model_defaults::default_model_ids_have_one_source_of_truth= failed likewise on files M2h does not touch. Neither was re-run on =origin/agents=.
+    - arch runs M2h with the default cap: 2 GiB per session, bodies off (=AH_REQUEST_CAPTURE_MAX_BYTES=2147483648= in a session relaunched on 0.6.28). Dotfiles af89dfc set a 256 MiB override (=config/llm-proxy.json= =hosts.arch.captureMaxBytes=; =ah config get llm-proxy.capture-max-bytes= printed 268435456 at 10:13 on 2026-12-12, ah-status-row), and dotfiles 335ca42 (10:39) dropped it again: the 0.6.22 processes still on arch reject the whole user layer over the key they do not know, losing =[servers]= and =[llm-proxy]= (=issues/2026-12-12-a-key-a-newer-ah-adds-to-the-user-config-makes-an-older-ah-reject-the-whole-user-layer.org=). The override returns once no 0.6.22 process remains on arch.
+    - Follow-up recorded separately: a host-wide total cap (LRC-AREQ9, milestone M2i, on =status-bar-m9k= until it lands).
+
+*** Verification
+    - test_name: the_capture_root_is_the_users_cache_directory
+      file: crates/ah-domain-types/src/capture_dir.rs
+      description: With =XDG_CACHE_HOME=, =HOME= and the temporary directory distinct, the root is under the cache directory (=~/.cache= without =XDG_CACHE_HOME=; =~/Library/Caches= on macOS); only a process with no home falls back to the temporary directory.
+      status: passing
+      allowed_mocks: none
+    - test_name: a_default_session_writes_a_constant_number_of_files
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs
+      description: Without fixtures a session of 10 requests and one of 60 leave the same files (at most two) and no =plaintext/=; control: with the writer on, four files per request.
+      status: passing
+      allowed_mocks: the mock LLM provider only
+    - test_name: request_capture_wrapper_asks_for_bodies_only_with_fixtures
+      file: crates/ah-cli/src/agent_launchers.rs
+      description: Without fixtures the launcher passes neither =--plaintext-artifacts= nor =--request-fixtures= and passes the 2 GiB cap; =AH_REQUEST_FIXTURES=1= asks for both.
+      status: passing
+      allowed_mocks: none
+    - test_name: recorded_exchanges_leave_no_body_behind
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs
+      description: With the writer on and a recorder connected no =plaintext/= body is left and a log without fixtures has no =body=; with =--request-fixtures= the log keeps every request body byte for byte; without a connected recorder =plaintext/= keeps its bodies.
+      status: passing
+      allowed_mocks: the mock LLM provider only
+      falsifying_mutation: the plaintext writer not removing a recorded exchange's files fails it.
+    - test_name: a_session_past_its_cap_keeps_its_newest_bodies
+      file: crates/llm-api-proxy/tests/capture_dir_bounded.rs
+      description: With the writer on, a small cap and no recorder connected, =plaintext/= stays within the cap plus one measuring step, the newest bodies are kept, each eviction is in =body-evictions.ndjson=.
+      status: passing
+      allowed_mocks: the mock LLM provider only
+    - test_name: a_closed_session_directory_is_removed_after_the_retention_period
+      file: crates/llm-api-proxy/src/capture_dir.rs
+      description: A closed session's directory whose last write is older than the period is removed; one inside the period, one with a recent write to a single file, and a live (held) one however old are kept.
+      status: passing
+      allowed_mocks: none
+    - test_name: llm_proxy_local_capture_keys_validate_and_select_nothing
+      file: crates/ah-config-types/src/llm_proxy.rs
+      description: Each key's default (2 GiB, 30 days, no bodies, the platform root) and its refusals (0, a string, a relative directory).
+      status: passing
+      allowed_mocks: none
+    - test_name: the_local_capture_keys_apply_only_from_the_operators_layers
+      file: crates/ah-cli/src/llm_proxy_client.rs
+      description: The keys apply from the user's layer; a repository that sets them changes nothing.
+      status: passing
+      allowed_mocks: none
+    - test_name: config_sets_and_refuses_the_local_capture_keys
+      file: crates/ah-cli/tests/config_command_integration.rs
+      description: =ah config= sets and reads back each key with its type, and refuses an invalid value without writing it.
+      status: passing
+      allowed_mocks: none
+
 ** M3: True and clickable N% ctx, context breakdown overlay (LRC-AREQ3, SVSB-AREQ3)
    :PROPERTIES:
    :status: completed
@@ -1454,6 +1526,41 @@
       vacuity_guard: =url-handler.log= shows =delivered= with a viewer id, and the viewer's screen shows the popup, so the link reached that viewer and not a fallback.
       negative_control: With no viewer of the session the same link yields =no-viewer= and the fallback (AUL-AREQ4), not a popup.
 
+** M9k: A sandboxed peer's access to viewers and dashboards follows its sandbox profile, and Windows registers viewers (SBP-AREQ7)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M9i M17
+   :executor: the M16 driver
+   :END:
+
+   The operator's decision of 2026-12-09, recorded as Sandbox-Profiles.md SBP-AREQ7 and cross-linked from Handling-AH-URL-Scheme.md § The primary dashboard and Intents.md § Open a session popup: whether a sandboxed process may register as a session viewer or a dashboard, and so receive popups and intents, is the =agent-harbor-ui= permission of its named sandbox profile, on every platform; unsandboxed peers of the user are allowed; the built-in profiles keep today's refusal. It also fixes =issues/2026-12-04-on-windows-the-daemon-refuses-every-dashboard-and-viewer-registration-so-no-link-or-intent-reaches-a-viewer.org=, which blocks M9j. Heavy builds and tests run on bare-003 (main-manager, 2026-12-09); the Windows checks run on eli-pc.
+
+   Progress (2026-12-12): the parts that do not depend on the operator's two default decisions are pushed to =status-bar-m9k= at f442dccfbc08 (READY-MOVE for the Windows check on eli-pc, M9j): the =agent-harbor-ui= profile field, the =claim-sandbox= op and the daemon's claim table, the Linux, macOS and Windows launchers' claims, the Windows =GetProcessTimes= reader and named-pipe peer. Open: the policy-floor pin and a built-in =manager= profile (decision 1); the interpose-DLL corroboration on Windows.
+
+*** Deliverables
+    - [ ] 1. =agent-harbor-ui= (=allowed= | =refused=, default =refused=) in the sandbox profile schema and resolution (Sandbox-Profile-Catalog.md), tightening =allowed= → =refused=, =refused= in every built-in and pinned by the policy floor in =third_party_native_minimal_v1=.
+    - [ ] 2. The launcher's claim: the process that starts a sandbox tells the daemon, on its attested connection, the session, the resolved profile's =agent-harbor-ui= and the sandbox's identity (Linux: the PID namespace; macOS: the root pid and its start time; Windows: the job object's name). The daemon keeps the claims in memory, per connection, dropped when the launcher's connection closes.
+    - [ ] 3. The registries (=ah-server/src/dashboards.rs=, the viewer lease) admit a peer that is unsandboxed, or whose sandbox a launcher claimed with =allowed=; they refuse every other sandboxed peer =not-authorized=, as today.
+    - [ ] 4. Windows: =OsProcessTable::start_time= reads the creation time (=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)=, =GetProcessTimes=); =PeerProcess= gets a Windows source for a named-pipe client (=GetNamedPipeClientProcessId=, the client token's user SID against the daemon's, its AppContainer, restricted and integrity marks, membership of a claimed =ah-sandbox-*= job, the interpose DLL), so an unsandboxed same-user peer is attested =Unsandboxed= and a sandboxed one is attributed to its launcher's claim. Unit tests are =cfg=-gated; the crate is checked for =x86_64-pc-windows-msvc= where the toolchain allows. Pushed to =status-bar-m9k= as READY-MOVE for the live check on eli-pc (M9j).
+
+*** Verification
+    - test_name: a profile decides whether its sandboxed viewer registers
+      file: crates/ah-server tests (Linux, a real sandbox via sandbox-core)
+      description: A session viewer started inside a sandbox whose profile has =agent-harbor-ui = "allowed"= registers and receives a delivered popup; the same viewer under a built-in profile is refused =not-authorized=; an unsandboxed viewer registers.
+      status: pending
+      allowed_mocks: none
+      falsifying_mutation: ignoring the claim (today's rule) fails the allowed case.
+    - test_name: an unclaimed sandboxed peer is refused
+      file: crates/ah-server tests
+      description: A peer in a sandbox no launcher claimed is refused, whatever it says about itself.
+      status: pending
+      allowed_mocks: none
+    - test_name: Windows reads a process's start time and attests a same-user pipe peer
+      file: crates/ah-server and crates/ah-ipc, cfg(windows) tests
+      description: The creation time of this process and of a child is read and stays the same across reads; a child connecting to a named pipe is attested =Unsandboxed=, and one in a claimed =ah-sandbox-*= job is attributed to it. Run on eli-pc.
+      status: pending
+      allowed_mocks: none
+
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:
    :status: completed
@@ -1819,6 +1926,123 @@
       status: passing (2026-12-03, arch: failed under the negative control that offers it everywhere; passes with the gate)
       vacuity_guard: The same session and template in every case; only the snapshot mode or the environment differs.
       negative_control: Supplying the widget regardless of the multiplexer fails the first case.
+
+** M16b: The status-row tests build their viewers without indexing the checkout
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M16
+   :executor: the M16 driver
+   :END:
+
+   From =issues/2026-12-13-four-status-row-tests-run-past-nextests-60-second-limit-on-agents.org= (clk-mgr's CLK2, 2026-12-13, on =agents= 033f783bd8). Four status-row tests passed but ran past nextest's 60-second limit. On =agents= 732bd38a6d (gpu-server-002, 2026-12-13, each test alone, from its built binary, no timeout):
+   - =m16_default_priorities_reproduce_the_drop_order=: 164 s;
+   - =native_live_row_narrows_in_the_specified_order=: 427 s;
+   - =status_row_tools_widget_lists_configured_tools=: 108 s;
+   - the popup suite failed its 45-second wait for the contributed widget.
+
+   The cause is the tests' fixtures, not the narrowing or priority code. Every session the tests build indexed the agent-harbor checkout, twice. The viewer helper of each test file gave the task entry an enumerator of the working directory (=ah_repo::VcsRepo::new(".")=). The Agent Activity model was given no autocomplete dependencies, so it fell back to =viewer::default_autocomplete_dependencies=, which indexes the working directory too. =DefaultWorkspaceTermsEnumerator= builds an FST of every tracked path in the background for each. A perf profile of the tools test (199 Hz) has 98.9% of its samples on those indexing threads (=fst::raw::*=, memmove, BTree search). The drop-order scan builds about 160 sessions, the narrowing test 404, the popup suite one per case; in the popup suite (=#[tokio::test]=, one thread) the index ran on the test's own thread. The tests did not get slower by a change to their code: the checkout's tracked files went from 13,212 (2026-11-01) to 15,912 (11-15), 20,853 (12-01) and 24,661 (12-13).
+
+   With the index gone the popup suite still took 47 s: 156 cases one after another, each waiting on the plugin host's first widget frame and on the version popup's hubs. It is split into one test per view, each with every case of its view.
+
+*** Deliverables
+    - [X] 1. The viewers and Agent Activity models of =status_row_template.rs=, =status_row_layout.rs= and =status_row_popup.rs= get their autocomplete dependencies from one helper, =tests/support/viewer_dependencies.rs=: the ones =ah session view= gives a viewer outside any repository (=AutocompleteDependencies::without_repository=), so none indexes the checkout.
+    - [X] 2. Two guards, each red first: the helper enumerates no workspace file, and twenty live sessions are built, drawn and dropped in under 5 s.
+    - [X] 3. The popup suite runs as one test per view, each with every case of its view.
+    - [X] 4. Each of the slow tests runs well inside nextest's 60-second limit on the baseline's host. No timeout was raised and no case skipped.
+
+    Notes (2026-12-13, the M16 driver): bare-003 was unreachable, so every run was on gpu-server-002, one step at a time under heavy-slot, debug build. The baseline was =agents= 732bd38a6d, each test alone from its built binary with no timeout. The final run was M16b's change on =agents= 3827d193c6, =just test-rust-package ah-tui= over the three binaries: 32 of 32 passed in 50 s. Closes =issues/2026-12-13-four-status-row-tests-run-past-nextests-60-second-limit-on-agents.org= (CLK2), removed with this change.
+
+*** Verification
+    - test_name: the_status_row_fixtures_do_not_index_the_checkout
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The helper's workspace file stream is empty and its term index is ready within 10 s. Red first: against the helper's old body it failed with =left: 24661, right: 0= (gpu-server-002, 2026-12-13); green in 22 ms.
+      status: passing
+      allowed_mocks: none
+      falsifying_mutation: the helper enumerating the working directory (=ah_repo::VcsRepo::new(".")=, the fixtures' code before M16b) fails the first assertion with the checkout's tracked-file count.
+    - test_name: twenty_live_status_row_sessions_take_seconds_not_minutes
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: Twenty live sessions are built, drawn and dropped in under 5 s. Red first: with the Activity model given no dependencies they took 20.4 s; green in 0.22 s.
+      status: passing
+      allowed_mocks: none
+      falsifying_mutation: =make_activity= passing no autocomplete dependencies fails it.
+    - test_name: m16_default_priorities_reproduce_the_drop_order
+      file: crates/ah-tui/tests/status_row_template.rs
+      description: Passes in 0.48 s under nextest (164 s before).
+      status: passing
+      allowed_mocks: none
+    - test_name: native_live_row_narrows_in_the_specified_order
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: Passes in 3.5 s under nextest (428 s before).
+      status: passing
+      allowed_mocks: none
+    - test_name: status_row_tools_widget_lists_configured_tools
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: Passes in 0.95 s under nextest (95 s before).
+      status: passing
+      allowed_mocks: none
+    - test_name: the_shared_popup_behaves_the_same_for_every_popup_in_the_live_native_view
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: Every case for every popup in the live native view, in 13.5 s under nextest (the single suite took 164 s before M16b, 47 s with the index gone).
+      status: passing
+      allowed_mocks: none
+    - test_name: the_shared_popup_behaves_the_same_for_every_popup_in_the_live_activity_view
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: The same cases in the live Agent Activity view, in 15.7 s.
+      status: passing
+      allowed_mocks: none
+    - test_name: the_shared_popup_behaves_the_same_for_every_popup_in_the_replay_viewer
+      file: crates/ah-tui/tests/status_row_popup.rs
+      description: The same cases in the replay viewer, its version popup included, in 14.2 s.
+      status: passing
+      allowed_mocks: none
+
+*** Follow-up Tasks
+    - 34 other =ah-tui= test files build viewers over =VcsRepo::new(".")= the same way, and Activity models with no dependencies index it through =viewer::default_autocomplete_dependencies=. Each builds few, so none is near the limit today, but the cost grows with the checkout. They can move to the same helper.
+
+** M17: The leader is a widget, and =then= is template text (SVSB-AREQ20)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M16
+   :executor: the M16 driver
+   :END:
+
+   The operator's decision of 2026-12-09, recorded as Session-Viewer-Status-Bar.md SVSB-AREQ20 (amending SVSB-AREQ14, § Layout, the segment table's Leader caption row and § Configuration's template grammar), with ah-agent-record.md LRK-AREQ5 and CLI/direct-launchers.md following it: the ={leader}= widget shows the leader key alone, a template may write text between its entries, and the default templates begin ={leader:5} then {new:20} {help:40} …=, so the row reads =Ctrl+6 then n New conversation • ? All shortcuts …=. Every test is written first and seen to fail on the base before the code that makes it pass. The WebUI's status row has no leader caption (TDP-AREQ21), so no WebUI text changes.
+
+*** Deliverables
+    - [X] 1. The template grammar (=crates/ah-config-types/src/status_bar_template.rs=) reads text between entries as the text of the entry before it (=TemplateItem::text=): trimmed, each whitespace run one space, whitespace alone none; ={{= and =}}= write a brace; text before the first entry or right after a ={spacer}=, and a =}= not doubled in text, are template faults naming the text. The text of a widget named twice is dropped with it. =ah config= reports the new faults as layer faults, as before.
+    - [X] 2. The row (=crates/ah-tui/src/view/status_bar.rs=): the =leader= widget has one form, the key (=StatusShortcuts::leader_captions= and =live_keys::leader_caption= / =leader_caption_short= are gone); =StatusRow::from_template= gives each widget its entry's text, drawn after it one space away in the muted color, in the hit zone of the widget's last piece; a widget followed by text is set off from the next by one space; the first shortening step turns every text to =…=; text is shown and dropped with its widget (not supplied, meaningless in the view, given up by priority, the leader with the last leader command). =StatusView::default_template_text()= writes =then= after ={leader:5}= in all three templates.
+    - [X] 3. The tests, goldens and snapshots that pinned =Ctrl+6 then key= / =Ctrl+6 …  = are updated to the new row, and no other row changes.
+      Notes for the reviewer (2026-12-09, arch):
+      - Spec: SVSB-AREQ20 records the decision with its design: the text belongs to the entry before it and is shown and dropped with it (a widget not supplied, meaningless in the view, given up by priority, the leader with its last command); one space after text; text trimmed with whitespace runs collapsed; =…= as the text's compact form, the row's first shortening step, so =Ctrl+6 then= reads =Ctrl+6 …= where =Ctrl+6 …= was shown before and the 80-column rows keep All shortcuts; ={{= / =}}= for braces; text before the first entry or after a ={spacer}= and a lone =}= are errors. SVSB-AREQ1, SVSB-AREQ14, § Layout (templates and the three example rows, recomputed), the segment table, § Colors, § "When the row is too narrow" step 1 and § Configuration's grammar are amended; ah-agent-record.md LRK-AREQ5, CLI/direct-launchers.md (which also said "right end") and Configuration.md follow.
+      - Grammar: =parse_prioritized_template= reads text between entries (=take_text=, =normalized_text=) into =TemplateItem::text=; =TextOutsideBraces= is replaced by =TextWithoutWidget= and =UnmatchedCloseBrace=; ={a}{b}= is now valid (no text between). =config-core='s layer test checks the new fault text.
+      - Row: =StatusWidget::leader(key, …)= has one form; =with_text= gives a widget its entry's text, which adds one row form (row form 0 the own form 0 with the text whole, row form n the own form n−1 with =…=), so =Plan= stays a form index per widget; step 1 is =Level::TextCompact= on every widget with text; the separator after a widget with text is one space; the text is drawn muted in the hit zone of the widget's last piece. =StatusShortcuts::leader_captions=, =live_keys::leader_caption= and =leader_caption_short= are removed.
+      - Tests whose own templates or rows had the leader last keep the old wording as the template's text (=status_row_account='s runway templates and the =status_bar= unit rows write =\{leader\} then key=), which also shows a user template can keep it. M16's =m16_default_rows_at_80_120_and_200_columns= is renamed =m17_default_rows_at_80_120_and_200_columns= with the new rows; at 120 columns both Claude Code's and Codex's gutters now keep the changes' disk size, since =Ctrl+6 … = is a column narrower than =Ctrl+6 …  =.
+      - The WebUI's status row (TDP-AREQ21) has no leader caption: no WebUI text changes. Only =webui/app/src/stories/fixtures/workspace-index.generated.json=, a generated fixture frozen at 2026-11-23, quotes the old spec text; it is left as generated.
+      - One snapshot (=status_bar_60_cols_live_recorder=) changes: =Ctrl+6 …  ?= becomes =Ctrl+6 … ?=; no golden showed the caption.
+      - Gates (2026-12-09, arch): =ah-config-types= =status_bar_template= 8/8; =config-core= =status_bar_template_layer= 3/3; =ah-tui= (=status_row_layout=, =status_row_template=, =status_row_account=, =status_row_version=, =replay_viewer_leader=, =live_recorder_leader_key=, =runtime_ui_switch=, =snapshot_session_viewer_status_bar= and the =status_bar= / =live_keys= unit tests) 142/142 after the replay test's separator and the snapshot were brought to the new row; =ah-cli= =recorder_terminal_input_e2e= and =workspace_tools_e2e= 22/24, the two failures not M17's: =real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes= (the real Claude agent had taken the turn, "Blanching…", when the test's wait for Enter's effect ran out) and =ssh_from_a_recorded_session_is_intact= (the installed =ah= 0.6.22 command-trace shim leaked into the stand-in's =LD_PRELOAD= from this host session's environment); both screens show the new row =Ctrl+6 then ? All shortcuts • t Shell  e Editor=.
+
+*** Verification
+    - test_name: m17_template_text_grammar
+      file: crates/ah-config-types/src/status_bar_template.rs
+      description: Text between entries belongs to the entry before it, normalised; ={{= and =}}= are braces; text before the first entry, after a ={spacer}=, and a lone =}= are faults naming the text; a duplicate widget's text is dropped with it; the default templates parse with =then= on the leader.
+      status: passing (2026-12-09, arch: 1/1, with the module's 8/8. Red on the base by compile (no =TemplateItem::text=, no =TextWithoutWidget=); the falsifying mutation, the parser dropping the text, fails it, restored with its sha256 checked)
+      allowed_mocks: none
+      vacuity_guard: The test asserts the parsed text of each entry, not only that parsing succeeds.
+      falsifying_mutation: dropping the text (or reverting to the old "text outside braces" fault) fails it.
+    - test_name: m17_default_rows_at_80_120_and_200_columns
+      file: crates/ah-tui/tests/status_row_layout.rs
+      description: The native live recorder's default row for Claude Code and Codex, snapshots on and off, at 80, 120 and 200 columns, cell for cell: =Ctrl+6 then n New conversation • ? All shortcuts= at 200, =Ctrl+6 … n New conversation • ? All shortcuts= at 120, the indicators alone at 80 with snapshots and =Ctrl+6 … ? All shortcuts= without; the word =key= appears nowhere.
+      status: passing (2026-12-09, arch: red on the base, the row read =Ctrl+6 …  n New conversation= docked and dropped the disk size at 120; green after the change)
+      allowed_mocks: none
+      vacuity_guard: The rows are compared whole, gutters and spacer included.
+      falsifying_mutation: the old caption widget (=Ctrl+6 then key=, docked) fails it.
+    - test_name: m17_template_text_is_shown_and_dropped_with_its_entry
+      file: crates/ah-tui/tests/status_row_template.rs
+      description: A user template's text after a widget is drawn with it and goes with it: after a widget the view does not supply (the post-record viewer's ={leader}=), after one given up by priority on a narrow row, and with the leader when the last leader command drops; a click on =then= enters leader mode.
+      status: passing (2026-12-09, arch: red on the base, which rejected the template as "text outside braces" and drew the default row; green after the change, with the click on =then= entering leader mode)
+      allowed_mocks: none
+      vacuity_guard: Each case also shows the text while its widget is shown.
+      falsifying_mutation: drawing text whatever its widget fails it.
 
 ** M11: Per-agent side-call catalogue (LRC-AREQ1)
    :PROPERTIES:

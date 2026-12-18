@@ -1,0 +1,123 @@
+SEC-828: WebDriverAgentMac sends no CORS headers and serves only loopback Host requests
+
+Applies to appium-mac2-driver 4.3.5 (the version pinned in
+nix/package-sets/computer-use.nix), relative to the package root:
+
+    patch -p1 -d "$mac2Root" < webdriveragentmac-sec828-origin-host.patch
+
+- FBWebServer.m: drop the Access-Control-Allow-Origin and
+  Access-Control-Allow-Headers default response headers.
+- AMHTTPServer.m: right after a request's header block is parsed, and before
+  its body is read or a route runs, answer 403 Forbidden and close the
+  connection when the request carries an Origin header, carries a
+  Sec-Fetch-Site header of cross-site or same-site, has no Host header, or has
+  a Host whose host part is not 127.0.0.1 or localhost (case-insensitive) or
+  whose port is not the port the listener is bound to. A repeated Host
+  header is answered with 400, as RFC 7230 section 5.4 requires. 403 gets its
+  reason phrase.
+
+The Appium Mac2 driver addresses the server as http://127.0.0.1:<port>
+(USE_HOST/systemHost default), so its requests carry Host: 127.0.0.1:<port>
+and no Origin header, and are unaffected.
+
+diff -ruN a/WebDriverAgentMac/WebDriverAgentLib/Routing/AMHTTPServer.m b/WebDriverAgentMac/WebDriverAgentLib/Routing/AMHTTPServer.m
+--- a/WebDriverAgentMac/WebDriverAgentLib/Routing/AMHTTPServer.m
++++ b/WebDriverAgentMac/WebDriverAgentLib/Routing/AMHTTPServer.m
+@@ -361,7 +361,10 @@
+     NSString *normalizedName = name.lowercaseString;
+     // RFC 7230 (3.3.3): repeated framing fields are unrecoverable. Last-wins would let an empty
+     // "Transfer-Encoding:" mask an earlier "chunked", and the last Content-Length drive parsing.
+-    if (([normalizedName isEqualToString:@"content-length"] || [normalizedName isEqualToString:@"transfer-encoding"])
++    // RFC 7230 (5.4): a request with more than one Host field MUST be answered with 400, and the
++    // SEC-828 Host check below relies on there being exactly one.
++    if (([normalizedName isEqualToString:@"content-length"] || [normalizedName isEqualToString:@"transfer-encoding"]
++         || [normalizedName isEqualToString:@"host"])
+         && nil != requestHeaders[normalizedName]) {
+       [self respondBadRequestToClient:client];
+       return nil;
+@@ -412,6 +415,49 @@
+   return YES;
+ }
+ 
++// SEC-828: the server only serves clients on this host that address it by its loopback name.
++// A request is accepted only when it has no Origin header, no Sec-Fetch-Site header saying
++// cross-site or same-site, and exactly one Host header whose host part is 127.0.0.1 or
++// localhost (case-insensitive) and whose port is the port the listener is actually bound to.
++- (BOOL)isAllowedLoopbackRequestWithHeaderFields:(NSDictionary<NSString *, NSString *> *)requestHeaders
++{
++  if (nil != requestHeaders[@"origin"]) {
++    return NO;
++  }
++  NSString *fetchSite = requestHeaders[@"sec-fetch-site"].lowercaseString;
++  if ([fetchSite isEqualToString:@"cross-site"] || [fetchSite isEqualToString:@"same-site"]) {
++    return NO;
++  }
++  NSString *host = requestHeaders[@"host"];
++  if (nil == host) {
++    return NO;
++  }
++  NSRange portSeparator = [host rangeOfString:@":" options:NSBackwardsSearch];
++  if (NSNotFound == portSeparator.location) {
++    return NO;
++  }
++  NSString *hostName = [host substringToIndex:portSeparator.location].lowercaseString;
++  NSString *hostPort = [host substringFromIndex:portSeparator.location + 1];
++  // The socket reports the port the listener is bound to, which is also what the Appium Mac2
++  // driver connects to and therefore what it sends in its Host header.
++  NSString *boundPort = [NSString stringWithFormat:@"%u", (unsigned int)self.socket.port];
++  if (![hostPort isEqualToString:boundPort]) {
++    return NO;
++  }
++  return [hostName isEqualToString:@"127.0.0.1"] || [hostName isEqualToString:@"localhost"];
++}
++
++- (void)respondForbiddenToClient:(nw_connection_t)client
++{
++  RouteResponse *forbidden = [RouteResponse new];
++  id<FBResponsePayload> payload = FBResponseWithStatus([FBCommandStatus invalidArgumentErrorWithMessage:@"Forbidden"
++                                                                                              traceback:nil]);
++  [payload dispatchWithResponse:forbidden];
++  // No FBCommandStatus maps to 403, so the W3C error body is kept and only the HTTP status set.
++  forbidden.statusCode = kHTTPStatusCodeForbidden;
++  [self failClient:client withResponse:forbidden];
++}
++
+ // Parses the request line and headers of the request at the head of the buffer. Returns nil
+ // while the header block is still incomplete, and for a rejected one, which is answered here.
+ - (nullable AMPendingHTTPRequestHeader *)parsedRequestHeaderFromBuffer:(NSMutableData *)buffer
+@@ -440,6 +486,11 @@
+   if (nil == requestHeaders) {
+     return nil;
+   }
++  // SEC-828: refuse before any body is read or any route runs, and close the connection.
++  if (![self isAllowedLoopbackRequestWithHeaderFields:requestHeaders]) {
++    [self respondForbiddenToClient:client];
++    return nil;
++  }
+   NSUInteger contentLength = 0;
+   if (![self resolveBodyLength:&contentLength fromHeaderFields:requestHeaders forClient:client]) {
+     return nil;
+@@ -609,6 +660,8 @@
+     return @"OK";
+   } else if (kHTTPStatusCodeBadRequest == statusCode) {
+     return @"Bad Request";
++  } else if (kHTTPStatusCodeForbidden == statusCode) {
++    return @"Forbidden";
+   } else if (kHTTPStatusCodeNotFound == statusCode) {
+     return @"Not Found";
+   } else if (kHTTPStatusCodeMethodNotAllowed == statusCode) {
+diff -ruN a/WebDriverAgentMac/WebDriverAgentLib/Routing/FBWebServer.m b/WebDriverAgentMac/WebDriverAgentLib/Routing/FBWebServer.m
+--- a/WebDriverAgentMac/WebDriverAgentLib/Routing/FBWebServer.m
++++ b/WebDriverAgentMac/WebDriverAgentLib/Routing/FBWebServer.m
+@@ -65,8 +65,9 @@
+   [self.server setRouteQueue:dispatch_get_main_queue()];
+   [self.server setInterface:FBConfiguration.sharedConfiguration.serverInterface];
+   [self.server setDefaultHeader:@"Server" value:@"WebDriverAgent/1.0"];
+-  [self.server setDefaultHeader:@"Access-Control-Allow-Origin" value:@"*"];
+-  [self.server setDefaultHeader:@"Access-Control-Allow-Headers" value:@"Content-Type, X-Requested-With"];
++  // SEC-828: no CORS headers are sent; AMHTTPServer answers 403 to any request that carries
++  // an Origin header, a cross-site/same-site Sec-Fetch-Site header, or a Host other than the
++  // loopback address and port it is bound to.
+ 
+   [self registerRouteHandlers:[self.class collectCommandHandlerClasses]];
+   [self registerServerKeyRouteHandlers];

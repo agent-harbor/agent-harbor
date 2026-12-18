@@ -1,0 +1,31 @@
+#+TITLE: The dashboard's Show more button is 24 px tall where DASH-25 requires ≥ 28 px
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx= (=TaskFeedSessionsSection=)
+  :spec: =specs/Design-System/WebUI/dashboard.md= DASH-25
+  :severity: low -- one size value
+  :END:
+
+* Observed
+
+  =webui/app/src/components/task-feed/session/TaskFeedSessionsSection.tsx:110-117@0abed1535a= uses =class="btn btn-secondary btn-sm"=; =.btn-sm= is =height: 1.5rem= (=webui/app/src/app.css:2520-2523@0abed1535a=).
+
+* Expected
+
+  specs/Design-System/WebUI/dashboard.md:189-191@0abed1535a (DASH-25): "the button is a recognisable secondary button (≥ 28 px tall, 12–14 px label, visible border)."
+
+* Evidence
+
+  Read of the two locations. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Story =pages-dashboard--show-more= (missing): =sessions-show-more= height ≥ 28.
+
+* Related
+
+  —

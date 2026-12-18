@@ -14,9 +14,14 @@ description = "One-shot LLM calls: one short question to the user's own agent CL
 # `installed_version`: the binary an `ah` launch of the agent runs, and its
 # version, which picks the per-agent table row.
 ah-agents = { workspace = true }
+# The operator's resolved agent configuration, whose `model-tiers` the
+# tier resolver reads first (SAC-M14).
+ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # The per-agent table ships in ah-lib (`agent-config/one-shot.toml`).
 ah-lib-loader = { workspace = true }
+# The model tiers a call names (`ModelTier`), resolved from ah-lib's world data.
+ah-world-data = { workspace = true }
 # The answer is validated against the caller's schema, as the REST server
 # validates a declared output shape (crates/ah-rest-server/src/output_schema.rs).
 jsonschema = "0.29"

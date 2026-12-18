@@ -1,0 +1,57 @@
+#+TITLE: Review-bench says the results store records the per-finding costs that inform lambda, but the store has no place for them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: specs only
+  :spec: specs/Review-Bench/Scoring.md § How the collected data informs lambda; specs/Review-Bench/Results-Store.md (records)
+  :kind: gap
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  Scoring.md:116-125: "The results store records, per finding, what dismissing
+  or acting on it cost":
+  - "the supervisor's tokens and turns spent deciding rejected findings, against
+    those spent on accepted ones";
+  - "the reviewer's own tokens spent producing findings that were rejected, and
+    the merge conflicts their fixes caused";
+  - "accepted findings whose fix was later reverted, with the cost of the revert".
+  =ah review bench report lambda= estimates λ "from these records".
+
+* Expected
+
+  The store's record list (Results-Store.md:14-24) has none of these:
+  - per-finding supervisor tokens or turns;
+  - per-finding reviewer tokens. =bench_contestant_runs= has one consumption
+    figure per contestant run;
+  - merge conflicts per fix;
+  - the cost of a revert. =bench_outcomes= records only that a revert happened.
+  Supervisor tokens are not attributable per finding at all from a single
+  supervisor session, so the page also needs to say how they are apportioned.
+  Results-Store should gain the fields (or Scoring should name the inputs
+  =report lambda= really has).
+
+* Evidence
+
+  Found by reading the specifications at 3ea0520f05; nothing was run.
+  Review-bench is planned and not implemented.
+
+  At agents 3ea0520f05:
+  - specs/Review-Bench/Scoring.md:116-129.
+  - specs/Review-Bench/Results-Store.md:14-24.
+
+* Related
+
+  - issues/2026-12-10-review-bench-makes-any-lambda-change-a-new-methodology-version-but-lets-score-lambda-publish-set-lambda-per-snapshot.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Spec check: every input Scoring lists for =report lambda= maps to a field of a
+  record in Results-Store.md.

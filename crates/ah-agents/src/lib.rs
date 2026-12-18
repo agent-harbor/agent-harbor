@@ -176,6 +176,7 @@ pub mod notification_capability;
 pub mod oauth_key_exchange;
 pub mod one_shot;
 pub mod os_keyring;
+pub mod overload_timing;
 pub mod passthrough_args;
 pub(crate) mod paths;
 pub mod pending_request;
@@ -1220,8 +1221,7 @@ mod tests {
             // Browser-automation agents: no CLI adapter drives them.
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => None,
+            | AgentSoftware::CloudCursor => None,
         }
     }
 

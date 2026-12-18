@@ -46,7 +46,6 @@ pub fn question_agent_of(software: AgentSoftware) -> Option<QuestionAgent> {
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules
         | AgentSoftware::Antigravity
         | AgentSoftware::Cursor => return None,
         // Muse's question capability axis (MSP `request_user_input`) joins
@@ -252,7 +251,7 @@ mod tests {
         assert!(g.message().unwrap().contains("goal"));
 
         // A cloud agent has no native mode-driving surface.
-        let c = resolve_session_feature(AgentSoftware::CloudJules, "latest", "plan", "");
+        let c = resolve_session_feature(AgentSoftware::CloudCursor, "latest", "plan", "");
         assert!(matches!(c, SessionFeatureOutcome::Unsupported { .. }));
         assert_ne!(c.exit_code(), 0);
     }

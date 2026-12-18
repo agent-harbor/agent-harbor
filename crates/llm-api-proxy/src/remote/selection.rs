@@ -409,12 +409,123 @@ pub struct LimitBook {
     health: super::health::AccountHealthMonitor,
 }
 
+/// Identifies which hold slot of an account is held back from selection.
+///
+/// Account-wide plan windows (`scope.is_empty() && ah_account_limits::is_plan_limit`)
+/// have independent slots keyed by [`WindowKind`], so partial recovery on one
+/// window clears or shortens only that window without lifting a sibling window
+/// that is still limited. Windowless limits (`LimitWithoutReset`, body-only or
+/// `Retry-After`-only resets, and account-level `403` backoffs) use
+/// [`Self::Windowless`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoldKey {
+    /// An account-wide plan window (`scope == ""`, `window_kind != WindowKind::Overage`).
+    Window(WindowKind),
+    /// A hold without a specific account-wide plan window.
+    Windowless,
+}
+
+/// Wall-clock and optional monotonic timestamp of a request start or response
+/// observation.
+///
+/// When both sides carry an [`std::time::Instant`] (live proxy traffic inside
+/// one process), the monotonic `Instant` resolves sub-millisecond ordering and
+/// tolerates wall-clock adjustments. Otherwise (unit tests with synthetic Unix
+/// milliseconds and cross-host `LimitView` comparisons) `timestamp_ms` decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservationTime {
+    /// Unix timestamp in milliseconds.
+    pub timestamp_ms: i64,
+    /// Optional monotonic instant captured in this process.
+    pub instant: Option<std::time::Instant>,
+}
+
+impl ObservationTime {
+    /// Create a timestamp from Unix milliseconds alone (no monotonic instant).
+    pub fn from_ms(timestamp_ms: i64) -> Self {
+        Self {
+            timestamp_ms,
+            instant: None,
+        }
+    }
+
+    /// Capture the current wall-clock and monotonic time.
+    pub fn now() -> Self {
+        Self {
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            instant: Some(std::time::Instant::now()),
+        }
+    }
+
+    /// Combine a Unix millisecond timestamp with an optional monotonic instant.
+    pub fn from_parts(timestamp_ms: i64, instant: Option<std::time::Instant>) -> Self {
+        Self {
+            timestamp_ms,
+            instant,
+        }
+    }
+
+    /// Whether `self` is strictly newer than `other`.
+    pub fn is_strictly_after(self, other: Self) -> bool {
+        match (self.instant, other.instant) {
+            (Some(a), Some(b)) => a > b,
+            _ => self.timestamp_ms > other.timestamp_ms,
+        }
+    }
+
+    /// Whether `self` is at least as new as `other`.
+    pub fn is_at_or_after(self, other: Self) -> bool {
+        match (self.instant, other.instant) {
+            (Some(a), Some(b)) => a >= b,
+            _ => self.timestamp_ms >= other.timestamp_ms,
+        }
+    }
+}
+
+/// Per-window summary returned by [`LimitBook::account_plan_window_states`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanWindowState {
+    /// Latest observation timestamp (Unix ms) across `windows` and `holds`.
+    pub observed_at_ms: i64,
+    /// Active hold deadline (Unix ms) if this window is currently held.
+    pub hold_until_ms: Option<i64>,
+}
+
+/// Snapshot of an account's local plan-window and windowless holds at one
+/// instant, used by `account_limited_until` to reconcile symmetrically with a
+/// synced `LimitView`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountHoldState {
+    /// Account-wide plan windows (`scope == ""`, excluding `overage`).
+    pub plan_windows: HashMap<WindowKind, PlanWindowState>,
+    /// Active windowless hold deadline (Unix ms), if any.
+    pub windowless_until_ms: Option<i64>,
+}
+
+/// One timestamped hold entry inside [`LimitBook`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldRecord {
+    /// When the fault or limiting reading that recorded this hold was observed.
+    pub recorded_at: ObservationTime,
+    /// Until when (Unix ms) this hold keeps the account out of selection.
+    pub until_ms: i64,
+}
+
 #[derive(Debug, Default)]
 struct BookInner {
-    /// `<agent>:<name>` -> Unix ms until which the account is held back.
-    limited_until: HashMap<String, i64>,
+    /// `<agent>:<name>` -> hold slot -> timestamped hold record.
+    holds: HashMap<String, HashMap<HoldKey, HoldRecord>>,
     /// `<agent>:<name>` -> (window kind, scope) -> latest values.
     windows: HashMap<String, HashMap<(WindowKind, String), WindowValues>>,
+    /// `<agent>:<name>` -> (window kind, scope) -> `started_at` of the request
+    /// whose response populated `windows`, guarding against out-of-order slow
+    /// responses overwriting newer readings while still accepting normal
+    /// overlapping concurrent requests (`t0 < t1 < t2 < t3`).
+    window_started_at: HashMap<String, HashMap<(WindowKind, String), ObservationTime>>,
+    /// `<agent>:<name>` -> `started_at` of the latest successful (`2xx`)
+    /// inference request, preventing a late/slow `429` or `403` from
+    /// resurrecting a windowless hold after a newer inference succeeded.
+    last_inference_success_started: HashMap<String, ObservationTime>,
     /// `<agent>:<name>` -> the account's closed state of the five-hour
     /// admission gate (`account_gate_state`, in memory at the proxy host:
     /// `specs/Credentials-Management.md` § Five-hour admission). No row is
@@ -499,12 +610,244 @@ impl LimitBook {
         self.health.is_unhealthy(agent, name)
     }
 
-    /// Hold `name` of `agent` back from selection until `until_ms` (a later
-    /// mark wins; an earlier one never shortens it).
+    /// Hold `name` of `agent` back from selection until `until_ms` in the
+    /// windowless slot with monotonic semantics (same-timestamp marks never
+    /// shorten an active windowless hold). Production callers with an
+    /// observation clock should prefer [`Self::mark_window_limited_for_request`],
+    /// [`Self::mark_windowless_limited_for_request`], or
+    /// [`Self::mark_time_bounded_limit`].
     pub fn mark_limited(&self, agent: AgentSoftware, name: &str, until_ms: i64) {
+        let zero = ObservationTime::from_ms(0);
+        self.mark_windowless_limited_for_request(agent, name, until_ms, zero, zero);
+    }
+
+    /// Record a hold for an account-wide plan window `kind` of `name` of
+    /// `agent` until `until_ms` at `recorded_at` (with `started_at = recorded_at`).
+    pub fn mark_window_limited(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        kind: WindowKind,
+        until_ms: i64,
+        recorded_at: ObservationTime,
+    ) {
+        self.mark_window_limited_for_request(agent, name, kind, until_ms, recorded_at, recorded_at);
+    }
+
+    /// Record a hold for an account-wide plan window `kind` of `name` of
+    /// `agent` until `until_ms` from a request that started at `started_at`
+    /// and was observed at `recorded_at`.
+    ///
+    /// Non-plan windows ([`WindowKind::Overage`]) and already-expired resets
+    /// (`until_ms <= recorded_at.timestamp_ms`) are ignored. If a request that
+    /// started strictly after `started_at` has already recorded a reading for
+    /// this window (e.g. a recovery `200 OK` completed while this `429` body
+    /// was buffering), this stale fault does not resurrect or overwrite it.
+    pub fn mark_window_limited_for_request(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        kind: WindowKind,
+        until_ms: i64,
+        started_at: ObservationTime,
+        recorded_at: ObservationTime,
+    ) {
+        if kind == WindowKind::Overage || until_ms <= recorded_at.timestamp_ms {
+            return;
+        }
+        let id = account_id(agent, name);
         let mut inner = self.lock();
-        let entry = inner.limited_until.entry(account_id(agent, name)).or_insert(until_ms);
-        *entry = (*entry).max(until_ms);
+        let superseded_by_newer_window = inner
+            .window_started_at
+            .get(&id)
+            .and_then(|times| times.get(&(kind, String::new())))
+            .is_some_and(|prev_started| prev_started.is_strictly_after(started_at));
+        if superseded_by_newer_window {
+            return;
+        }
+        let account = inner.holds.entry(id).or_default();
+        let key = HoldKey::Window(kind);
+        match account.get_mut(&key) {
+            Some(existing) => {
+                if started_at.is_strictly_after(existing.recorded_at) {
+                    *existing = HoldRecord {
+                        recorded_at,
+                        until_ms,
+                    };
+                } else if recorded_at.is_at_or_after(existing.recorded_at) {
+                    existing.until_ms = existing.until_ms.max(until_ms);
+                    if recorded_at.is_strictly_after(existing.recorded_at) {
+                        existing.recorded_at = recorded_at;
+                    }
+                }
+            }
+            None => {
+                account.insert(
+                    key,
+                    HoldRecord {
+                        recorded_at,
+                        until_ms,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Record a windowless hold (`LimitWithoutReset`, body-only/`Retry-After`
+    /// limit, or account-level `403` back-off) for `name` of `agent` until
+    /// `until_ms` at `recorded_at` (with `started_at = recorded_at`).
+    pub fn mark_windowless_limited(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        until_ms: i64,
+        recorded_at: ObservationTime,
+    ) {
+        self.mark_windowless_limited_for_request(agent, name, until_ms, recorded_at, recorded_at);
+    }
+
+    /// Record a windowless hold from a request that started at `started_at`
+    /// and was observed at `recorded_at`.
+    ///
+    /// Already-expired marks (`until_ms <= recorded_at.timestamp_ms`) and
+    /// faults superseded by an inference `2xx` that started strictly after
+    /// `started_at` are ignored so a late fault never resurrects a cleared
+    /// hold. Active windowless holds extend monotonically; only a newer
+    /// inference `2xx` clears them early.
+    pub fn mark_windowless_limited_for_request(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        until_ms: i64,
+        started_at: ObservationTime,
+        recorded_at: ObservationTime,
+    ) {
+        if until_ms <= recorded_at.timestamp_ms {
+            return;
+        }
+        let id = account_id(agent, name);
+        let mut inner = self.lock();
+        let superseded_by_newer_inference = inner
+            .last_inference_success_started
+            .get(&id)
+            .is_some_and(|prev_started| prev_started.is_strictly_after(started_at));
+        if superseded_by_newer_inference {
+            return;
+        }
+        let account = inner.holds.entry(id).or_default();
+        match account.get_mut(&HoldKey::Windowless) {
+            Some(existing) => {
+                if recorded_at.is_at_or_after(existing.recorded_at) {
+                    let active = existing.until_ms > recorded_at.timestamp_ms;
+                    existing.until_ms = if active {
+                        existing.until_ms.max(until_ms)
+                    } else {
+                        until_ms
+                    };
+                    existing.recorded_at = recorded_at;
+                }
+            }
+            None => {
+                account.insert(
+                    HoldKey::Windowless,
+                    HoldRecord {
+                        recorded_at,
+                        until_ms,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Record holds from a classified [`ah_credentials::LimitReset`] and the
+    /// response `headers` that produced it, using the request's `started_at`
+    /// and header receipt time `recorded_at`.
+    ///
+    /// Window-header limits are stored per account-wide plan window
+    /// (`scope.is_empty() && window_kind != WindowKind::Overage`) so later
+    /// headers or a newer `LimitView` reading can clear or shorten each window
+    /// independently. Non-plan (`overage`) and model-scoped windows never hold
+    /// the whole account. Body-only, `Retry-After`-only, and per-minute API
+    /// counter limits are stored in [`HoldKey::Windowless`], which a newer
+    /// inference `2xx` clears.
+    pub fn mark_time_bounded_limit<'h>(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        reset: &ah_credentials::LimitReset,
+        headers: impl IntoIterator<Item = (&'h str, &'h str)>,
+        started_at: ObservationTime,
+        recorded_at: ObservationTime,
+    ) {
+        let reset_at_ms = i64::try_from(reset.reset_at_ms).unwrap_or(i64::MAX);
+        match reset.source {
+            ah_credentials::ResetSource::WindowHeaders => {
+                let provider = limit_provider_for(agent, None);
+                let parsed = parse_limit_headers(provider, headers, recorded_at.timestamp_ms);
+                let mut marked_plan_window = false;
+                let mut has_per_minute_limit = false;
+                for window in &parsed {
+                    if window.status != ah_account_limits::WindowStatus::Limited {
+                        continue;
+                    }
+                    let Some(until_ms) = window.reset_at_ms else {
+                        continue;
+                    };
+                    if until_ms <= recorded_at.timestamp_ms {
+                        continue;
+                    }
+                    if window.scope.is_empty() && window.window_kind != WindowKind::Overage {
+                        self.mark_window_limited_for_request(
+                            agent,
+                            name,
+                            window.window_kind,
+                            until_ms,
+                            started_at,
+                            recorded_at,
+                        );
+                        marked_plan_window = true;
+                    } else if window.window_kind == WindowKind::PerMinute {
+                        has_per_minute_limit = true;
+                    }
+                }
+                if !marked_plan_window && has_per_minute_limit {
+                    self.mark_windowless_limited_for_request(
+                        agent,
+                        name,
+                        reset_at_ms,
+                        started_at,
+                        recorded_at,
+                    );
+                }
+            }
+            ah_credentials::ResetSource::CachedTelemetry => {
+                // Only add a windowless fallback if no existing hold already
+                // covers the cached reset; avoids duplicating a window hold
+                // that a newer LimitView or header reading should be able to
+                // clear per window.
+                let already_covered = self
+                    .limited_until(agent, name, recorded_at.timestamp_ms)
+                    .is_some_and(|until| until >= reset_at_ms);
+                if !already_covered {
+                    self.mark_windowless_limited_for_request(
+                        agent,
+                        name,
+                        reset_at_ms,
+                        started_at,
+                        recorded_at,
+                    );
+                }
+            }
+            ah_credentials::ResetSource::Body | ah_credentials::ResetSource::RetryAfter => {
+                self.mark_windowless_limited_for_request(
+                    agent,
+                    name,
+                    reset_at_ms,
+                    started_at,
+                    recorded_at,
+                );
+            }
+        }
     }
 
     /// Whether `name` of `agent` is held back at `now_ms`.
@@ -513,22 +856,44 @@ impl LimitBook {
     }
 
     /// Until when (Unix ms) `name` of `agent` is held back, when it is held
-    /// back at `now_ms`.
+    /// back at `now_ms`: the maximum active hold across all hold slots.
     pub fn limited_until(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> Option<i64> {
         self.lock()
-            .limited_until
-            .get(&account_id(agent, name))
-            .copied()
+            .holds
+            .get(&account_id(agent, name))?
+            .values()
+            .map(|hold| hold.until_ms)
             .filter(|until| *until > now_ms)
+            .max()
+    }
+
+    /// Active hold slots of `name` of `agent` at `now_ms` (`until_ms > now_ms`).
+    pub fn active_holds(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        now_ms: i64,
+    ) -> Vec<(HoldKey, HoldRecord)> {
+        self.lock()
+            .holds
+            .get(&account_id(agent, name))
+            .map(|holds| {
+                holds
+                    .iter()
+                    .filter(|(_, hold)| hold.until_ms > now_ms)
+                    .map(|(key, hold)| (*key, *hold))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The accounts of `agent` held back at `now_ms`, by name.
     pub fn limited_names(&self, agent: AgentSoftware, now_ms: i64) -> HashSet<String> {
         let prefix = format!("{}:", agent.cli_arg());
         self.lock()
-            .limited_until
+            .holds
             .iter()
-            .filter(|(_, until)| **until > now_ms)
+            .filter(|(_, holds)| holds.values().any(|hold| hold.until_ms > now_ms))
             .filter_map(|(id, _)| id.strip_prefix(&prefix).map(str::to_string))
             .collect()
     }
@@ -551,6 +916,66 @@ impl LimitBook {
         let holds = values.status == ah_account_limits::WindowStatus::Limited
             && values.reset_at_ms.is_some_and(|reset| reset > now_ms);
         Some((values.observed_at_ms, holds))
+    }
+
+    /// Snapshot of every account-wide plan window this book knows for
+    /// `(agent, name)` at `now_ms`, plus any active windowless hold.
+    ///
+    /// Used by `account_limited_until` to reconcile `LimitBook` and `LimitView`
+    /// in a single symmetric pass with one consistent timestamp per window.
+    pub fn account_plan_window_states(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        now_ms: i64,
+    ) -> AccountHoldState {
+        let id = account_id(agent, name);
+        let inner = self.lock();
+        let mut plan_windows: HashMap<WindowKind, PlanWindowState> = HashMap::new();
+        let mut windowless_until_ms: Option<i64> = None;
+
+        if let Some(windows) = inner.windows.get(&id) {
+            for ((kind, scope), values) in windows {
+                if scope.is_empty() && *kind != WindowKind::Overage {
+                    plan_windows.insert(
+                        *kind,
+                        PlanWindowState {
+                            observed_at_ms: values.observed_at_ms,
+                            hold_until_ms: None,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(holds) = inner.holds.get(&id) {
+            for (key, hold) in holds {
+                let active_until = (hold.until_ms > now_ms).then_some(hold.until_ms);
+                match key {
+                    HoldKey::Windowless => {
+                        windowless_until_ms = active_until;
+                    }
+                    HoldKey::Window(kind) if *kind != WindowKind::Overage => {
+                        plan_windows
+                            .entry(*kind)
+                            .and_modify(|state| {
+                                state.observed_at_ms =
+                                    state.observed_at_ms.max(hold.recorded_at.timestamp_ms);
+                                state.hold_until_ms = active_until;
+                            })
+                            .or_insert(PlanWindowState {
+                                observed_at_ms: hold.recorded_at.timestamp_ms,
+                                hold_until_ms: active_until,
+                            });
+                    }
+                    HoldKey::Window(_) => {}
+                }
+            }
+        }
+
+        AccountHoldState {
+            plan_windows,
+            windowless_until_ms,
+        }
     }
 
     /// The closed-state rows of `accounts` (`(account agent, name)`), by
@@ -668,8 +1093,13 @@ impl LimitBook {
     }
 
     /// Record the limit headers of one response presented as `name` of
-    /// `agent` (the AL2 header table), and return the observations recorded.
-    /// Only numbers, statuses and window names are kept.
+    /// `agent` (the AL2 header table), reconcile per-window account-wide holds
+    /// when `now_ms` is strictly later than an existing hold, and return the
+    /// observations recorded. Only numbers, statuses and window names are kept.
+    ///
+    /// Windowless holds (`HoldKey::Windowless`) are not cleared here because
+    /// this helper does not know whether the response came from an inference
+    /// endpoint; live proxy responses call [`Self::observe_response`].
     pub fn observe_headers<'h>(
         &self,
         agent: AgentSoftware,
@@ -677,26 +1107,161 @@ impl LimitBook {
         headers: impl IntoIterator<Item = (&'h str, &'h str)>,
         now_ms: i64,
     ) -> Vec<WindowObservation> {
+        let at = ObservationTime::from_ms(now_ms);
+        self.observe_response(
+            agent,
+            name,
+            ResponseObservationContext {
+                status: 200,
+                is_inference: false,
+                started_at: at,
+                observed_at: at,
+            },
+            headers,
+        )
+    }
+
+    /// Record the limit headers of an upstream response presented as `name` of
+    /// `agent` and reconcile the account's holds:
+    ///
+    /// - Responses that refuse the credential (`401`/`403`,
+    ///   [`crate::account_limits::response_refuses_credential`]) never clear or
+    ///   modify holds and are not recorded into `windows`.
+    /// - Out-of-order responses whose upstream request started before a newer
+    ///   observation or hold was recorded (`!started_at.is_strictly_after(...)`)
+    ///   never clear or overwrite newer holds or readings.
+    /// - For each account-wide plan window (`scope.is_empty() &&
+    ///   ah_account_limits::is_plan_limit`), a strictly newer reading clears
+    ///   that window's hold when `status != Limited` (or `reset_at_ms <=
+    ///   observed_at`), and updates/supersedes its `until_ms` when
+    ///   `status == Limited` with a future reset. Non-plan (`overage`) and
+    ///   model-scoped windows are ignored for holds.
+    /// - For a windowless hold (`LimitWithoutReset`, body-only/`Retry-After`,
+    ///   or account-level `403` backoff), only a `2xx` answer to an actual
+    ///   inference endpoint whose request started strictly after the hold was
+    ///   recorded clears it.
+    pub fn observe_response<'h>(
+        &self,
+        agent: AgentSoftware,
+        name: &str,
+        ctx: ResponseObservationContext,
+        headers: impl IntoIterator<Item = (&'h str, &'h str)>,
+    ) -> Vec<WindowObservation> {
+        if crate::account_limits::response_refuses_credential(ctx.status) {
+            return Vec::new();
+        }
         let observed = ObservedAccount {
             account_id: account_id(agent, name),
             agent: agent.cli_arg().to_string(),
             limit_provider: limit_provider_for(agent, None),
         };
-        let windows = parse_limit_headers(observed.limit_provider, headers, now_ms);
-        if windows.is_empty() {
-            return Vec::new();
-        }
+        let windows = parse_limit_headers(
+            observed.limit_provider,
+            headers,
+            ctx.observed_at.timestamp_ms,
+        );
         let observations: Vec<WindowObservation> = windows
             .into_iter()
-            .map(|window| window.into_observation(&observed, LIMIT_BOOK_DEVICE, now_ms))
+            .map(|window| {
+                window.into_observation(&observed, LIMIT_BOOK_DEVICE, ctx.observed_at.timestamp_ms)
+            })
             .collect();
         let mut inner = self.lock();
-        let entry = inner.windows.entry(observed.account_id.clone()).or_default();
-        for observation in &observations {
-            let values = observation.values.clone();
-            entry.insert((values.window_kind, values.scope.clone()), values);
+        let mut fresh_observations = Vec::with_capacity(observations.len());
+
+        for observation in observations {
+            let values = &observation.values;
+            let win_key = (values.window_kind, values.scope.clone());
+            // Reject truly out-of-order responses whose request started
+            // strictly before the request that populated `windows`. Normal
+            // overlapping concurrent requests (`t0 < t1 < t2 < t3`) satisfy
+            // `started_at >= prev_started` and are accepted.
+            let stale_window = inner
+                .window_started_at
+                .get(&observed.account_id)
+                .and_then(|times| times.get(&win_key))
+                .is_some_and(|prev_started| !ctx.started_at.is_at_or_after(*prev_started));
+            if stale_window {
+                continue;
+            }
+            // Additionally, an overlapping non-limiting reading for an
+            // account-wide plan window whose request started at or before an
+            // active hold was recorded must neither clear that hold nor
+            // clobber `windows` with stale `allowed` data.
+            let is_account_plan_window =
+                values.scope.is_empty() && ah_account_limits::is_plan_limit(values);
+            if is_account_plan_window {
+                let incoming_holds = values.status == ah_account_limits::WindowStatus::Limited
+                    && values.reset_at_ms.is_none_or(|r| r > ctx.observed_at.timestamp_ms);
+                if !incoming_holds {
+                    let blocked_by_newer_hold = inner
+                        .holds
+                        .get(&observed.account_id)
+                        .and_then(|holds| holds.get(&HoldKey::Window(values.window_kind)))
+                        .is_some_and(|hold| {
+                            hold.until_ms > ctx.observed_at.timestamp_ms
+                                && !ctx.started_at.is_strictly_after(hold.recorded_at)
+                        });
+                    if blocked_by_newer_hold {
+                        continue;
+                    }
+                }
+            }
+            inner
+                .windows
+                .entry(observed.account_id.clone())
+                .or_default()
+                .insert(win_key.clone(), values.clone());
+            inner
+                .window_started_at
+                .entry(observed.account_id.clone())
+                .or_default()
+                .insert(win_key, ctx.started_at);
+
+            if is_account_plan_window {
+                let hold_key = HoldKey::Window(values.window_kind);
+                reconcile_window_hold(
+                    &mut inner.holds,
+                    &observed.account_id,
+                    hold_key,
+                    values.status,
+                    values.reset_at_ms,
+                    ctx.started_at,
+                    ctx.observed_at,
+                );
+            }
+            fresh_observations.push(observation);
         }
-        observations
+
+        // Only a 2xx answer from an actual inference endpoint may clear a
+        // windowless hold, and only when the request started strictly after
+        // the hold was recorded. Also record the latest successful inference
+        // start time so a late/buffering fault started earlier cannot
+        // resurrect a cleared windowless hold.
+        if (200..300).contains(&ctx.status) && ctx.is_inference {
+            inner
+                .last_inference_success_started
+                .entry(observed.account_id.clone())
+                .and_modify(|prev| {
+                    if ctx.started_at.is_strictly_after(*prev) {
+                        *prev = ctx.started_at;
+                    }
+                })
+                .or_insert(ctx.started_at);
+            if let Some(account_holds) = inner.holds.get_mut(&observed.account_id) {
+                let clear_windowless = account_holds
+                    .get(&HoldKey::Windowless)
+                    .is_some_and(|hold| ctx.started_at.is_strictly_after(hold.recorded_at));
+                if clear_windowless {
+                    account_holds.remove(&HoldKey::Windowless);
+                }
+                if account_holds.is_empty() {
+                    inner.holds.remove(&observed.account_id);
+                }
+            }
+        }
+
+        fresh_observations
     }
 
     /// The account-wide windows of `name` of `agent` that `observations` (one
@@ -780,10 +1345,16 @@ impl LimitBook {
     pub fn observed(&self, now_ms: i64) -> LimitBookSnapshot {
         let inner = self.lock();
         let mut limited: Vec<(String, i64)> = inner
-            .limited_until
+            .holds
             .iter()
-            .filter(|(_, until)| **until > now_ms)
-            .map(|(id, until)| (id.clone(), *until))
+            .filter_map(|(id, holds)| {
+                let max_until = holds
+                    .values()
+                    .map(|hold| hold.until_ms)
+                    .filter(|until| *until > now_ms)
+                    .max()?;
+                Some((id.clone(), max_until))
+            })
             .collect();
         limited.sort();
         let mut windows: Vec<WindowValues> =
@@ -803,14 +1374,211 @@ impl LimitBook {
     /// The latest windows, as the selection's and the switcher's
     /// `LimitSnapshotSource`.
     pub fn snapshots(&self) -> StoreLimitSnapshots {
+        self.snapshots_with_view(None)
+    }
+
+    /// The latest windows reconciled against a synced `LimitView` (Q86): any
+    /// local window superseded by a strictly newer reading of the same
+    /// `(account_id, window_kind, scope)` in `view` reflects the view's newer
+    /// status, utilization, reset, and observation time (clearing stale raw
+    /// `used`/`limit_value` counters), and account-wide plan windows present
+    /// only in `view` are included so selection's `LimitSnapshotSource` agrees
+    /// with `account_limited_until`.
+    pub fn snapshots_with_view(
+        &self,
+        view: Option<&ah_credentials::account_limits::view::LimitView>,
+    ) -> StoreLimitSnapshots {
         let inner = self.lock();
-        StoreLimitSnapshots::from_windows(
-            inner
-                .windows
-                .values()
-                .flat_map(|windows| windows.values().cloned())
-                .collect::<Vec<_>>(),
-        )
+        let mut windows: Vec<WindowValues> =
+            inner.windows.values().flat_map(|w| w.values().cloned()).collect();
+        if let Some(view) = view {
+            let mut latest_view: HashMap<
+                (&str, WindowKind, &str),
+                &ah_credentials::account_limits::view::ViewWindow,
+            > = HashMap::new();
+            for vw in &view.windows {
+                let Ok(kind) = WindowKind::parse(&vw.window_kind) else {
+                    continue;
+                };
+                if ah_account_limits::is_load_window(kind, &vw.scope) {
+                    continue;
+                }
+                let key = (vw.account_id.as_str(), kind, vw.scope.as_str());
+                latest_view
+                    .entry(key)
+                    .and_modify(|existing| {
+                        if vw.observed_at_ms > existing.observed_at_ms {
+                            *existing = vw;
+                        }
+                    })
+                    .or_insert(vw);
+            }
+            let mut present_keys: HashSet<(String, WindowKind, String)> =
+                HashSet::with_capacity(windows.len());
+            for values in &mut windows {
+                present_keys.insert((
+                    values.account_id.clone(),
+                    values.window_kind,
+                    values.scope.clone(),
+                ));
+                let key = (
+                    values.account_id.as_str(),
+                    values.window_kind,
+                    values.scope.as_str(),
+                );
+                if let Some(vw) = latest_view.get(&key) {
+                    if vw.observed_at_ms > values.observed_at_ms {
+                        if let Ok(status) = ah_account_limits::WindowStatus::parse(&vw.status) {
+                            values.status = status;
+                            values.used_percent = vw.used_percent;
+                            values.used = None;
+                            values.limit_value = None;
+                            values.reset_at_ms = vw.reset_at_ms;
+                            values.observed_at_ms = vw.observed_at_ms;
+                        }
+                    }
+                }
+            }
+            for ((account_id_str, kind, scope_str), vw) in latest_view {
+                if !scope_str.is_empty() || kind == WindowKind::Overage {
+                    continue;
+                }
+                if present_keys.contains(&(account_id_str.to_string(), kind, scope_str.to_string()))
+                {
+                    continue;
+                }
+                let Ok(status) = ah_account_limits::WindowStatus::parse(&vw.status) else {
+                    continue;
+                };
+                let agent_str = account_id_str.split_once(':').map_or("", |(a, _)| a);
+                let limit_provider = agent_str
+                    .parse::<AgentSoftware>()
+                    .map_or(ah_account_limits::LimitProvider::Unknown, |agent| {
+                        limit_provider_for(agent, None)
+                    });
+                let seed = format!("{account_id_str}:{kind}:{scope_str}:{}", vw.observed_at_ms);
+                windows.push(WindowValues {
+                    account_id: account_id_str.to_string(),
+                    agent: agent_str.to_string(),
+                    limit_provider,
+                    window_kind: kind,
+                    scope: scope_str.to_string(),
+                    label: None,
+                    used_percent: vw.used_percent,
+                    used: None,
+                    limit_value: None,
+                    unit: None,
+                    status,
+                    reset_at_ms: vw.reset_at_ms,
+                    window_seconds: kind.bucket_ms().map(|ms| ms / 1000),
+                    observed_at_ms: vw.observed_at_ms,
+                    source: ah_account_limits::LimitSource::ProviderApi,
+                    source_detail: None,
+                    device_id: vw.device_id.clone(),
+                    observation_id: ah_account_limits::ObservationId::derived(
+                        vw.observed_at_ms,
+                        seed.as_bytes(),
+                    ),
+                });
+            }
+        }
+        StoreLimitSnapshots::from_windows(windows)
+    }
+}
+
+/// Metadata of an upstream response passed to [`LimitBook::observe_response`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponseObservationContext {
+    /// Upstream HTTP status code.
+    pub status: u16,
+    /// Whether the request targeted an actual LLM inference endpoint.
+    pub is_inference: bool,
+    /// When the upstream request attempt started.
+    pub started_at: ObservationTime,
+    /// When the upstream response was observed.
+    pub observed_at: ObservationTime,
+}
+
+/// Reconcile a single account-wide plan window's hold in `holds` against a new
+/// header observation.
+fn reconcile_window_hold(
+    holds: &mut HashMap<String, HashMap<HoldKey, HoldRecord>>,
+    account_id: &str,
+    hold_key: HoldKey,
+    status: ah_account_limits::WindowStatus,
+    reset_at_ms: Option<i64>,
+    started_at: ObservationTime,
+    observed_at: ObservationTime,
+) {
+    if status == ah_account_limits::WindowStatus::Limited {
+        match reset_at_ms {
+            Some(reset_ms) if reset_ms > observed_at.timestamp_ms => {
+                let account_holds = holds.entry(account_id.to_string()).or_default();
+                match account_holds.get_mut(&hold_key) {
+                    Some(existing) => {
+                        if started_at.is_strictly_after(existing.recorded_at) {
+                            // Strictly newer reading of the same window supersedes the
+                            // older reset timestamp (allowing shortening or extension).
+                            *existing = HoldRecord {
+                                recorded_at: observed_at,
+                                until_ms: reset_ms,
+                            };
+                        } else if started_at.is_at_or_after(existing.recorded_at) {
+                            existing.until_ms = existing.until_ms.max(reset_ms);
+                            if observed_at.is_strictly_after(existing.recorded_at) {
+                                existing.recorded_at = observed_at;
+                            }
+                        }
+                    }
+                    None => {
+                        account_holds.insert(
+                            hold_key,
+                            HoldRecord {
+                                recorded_at: observed_at,
+                                until_ms: reset_ms,
+                            },
+                        );
+                    }
+                }
+            }
+            Some(_) => {
+                // Reset already passed (`reset_ms <= observed_at`): clear if strictly newer.
+                if let Some(account_holds) = holds.get_mut(account_id) {
+                    let clear = account_holds
+                        .get(&hold_key)
+                        .is_some_and(|existing| started_at.is_strictly_after(existing.recorded_at));
+                    if clear {
+                        account_holds.remove(&hold_key);
+                    }
+                    if account_holds.is_empty() {
+                        holds.remove(account_id);
+                    }
+                }
+            }
+            None => {
+                // Limited without a reset timestamp: keep the existing hold and
+                // advance its recorded_at if this observation is strictly newer
+                // so `holds` stays in sync with `windows`.
+                if let Some(existing) = holds.get_mut(account_id).and_then(|h| h.get_mut(&hold_key))
+                {
+                    if started_at.is_strictly_after(existing.recorded_at) {
+                        existing.recorded_at = observed_at;
+                    }
+                }
+            }
+        }
+    } else if let Some(account_holds) = holds.get_mut(account_id) {
+        // Window is no longer limited: clear if the observation started strictly
+        // after the hold was recorded.
+        let clear = account_holds
+            .get(&hold_key)
+            .is_some_and(|existing| started_at.is_strictly_after(existing.recorded_at));
+        if clear {
+            account_holds.remove(&hold_key);
+        }
+        if account_holds.is_empty() {
+            holds.remove(account_id);
+        }
     }
 }
 
@@ -846,6 +1614,12 @@ pub struct OrderInputs<'a> {
     pub session_affinity_live: bool,
     /// The proxy's record of the agent conversation the session continues.
     pub native_session_affinity: Option<&'a str>,
+    /// The affinity record of the parent a fork child names in
+    /// `forked_from` (ABG-M1, step 2 after the conversation record): bound
+    /// with reason `session_affinity`, but a new session on its account,
+    /// held to the bound and the admission stage like the other hints;
+    /// [`Self::session_affinity_live`] never applies to it.
+    pub forked_from_affinity: Option<&'a str>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<&'a str>,
     /// Accounts never to return (a runtime switch's current account).
@@ -1731,24 +2505,37 @@ fn rank_candidates(
     // below (a last resort). With no free account, they still lead.
     let any_free = permitted.iter().any(|c| !inputs.limited.contains(&c.account.name));
     let hint_applies = |name: &str| !(any_free && inputs.limited.contains(name));
-    let hints: Vec<(&str, SelectionReason)> = if inputs.alternates_only {
+    // Each hint with its reason and whether it is the AH session's own
+    // record, the only one that can continue a live session (`MAS-INV5`).
+    let hints: Vec<(&str, SelectionReason, bool)> = if inputs.alternates_only {
         Vec::new()
     } else {
         [
-            (inputs.session_affinity, SelectionReason::SessionAffinity),
+            (
+                inputs.session_affinity,
+                SelectionReason::SessionAffinity,
+                true,
+            ),
             (
                 inputs.native_session_affinity,
                 SelectionReason::NativeSessionAffinity,
+                false,
+            ),
+            (
+                inputs.forked_from_affinity,
+                SelectionReason::SessionAffinity,
+                false,
             ),
             (
                 inputs.associated_account,
                 SelectionReason::AssociatedAccount,
+                false,
             ),
         ]
         .into_iter()
-        .filter_map(|(hint, reason)| {
+        .filter_map(|(hint, reason, own)| {
             hint.filter(|name| is_permitted(name) && hint_applies(name))
-                .map(|name| (name, reason))
+                .map(|name| (name, reason, own))
         })
         .collect()
     };
@@ -1796,10 +2583,8 @@ fn rank_candidates(
     // accounts stage 2 refused: the AH session's own continuing affinity
     // always (it is no new session, `MAS-INV5`); any other hint only below
     // its account's bound and when stage 2 did not refuse it.
-    let honoured = |name: &str, reason: SelectionReason, denied: &HashSet<String>| -> bool {
-        if new_binding.is_none()
-            || (reason == SelectionReason::SessionAffinity && inputs.session_affinity_live)
-        {
+    let honoured = |name: &str, own: bool, denied: &HashSet<String>| -> bool {
+        if new_binding.is_none() || (own && inputs.session_affinity_live) {
             return true;
         }
         !denied.contains(name)
@@ -1813,8 +2598,8 @@ fn rank_candidates(
     // accounts stage 2 refused.
     let mut hints_placed = false;
     let place_hints = |order: &mut Vec<(String, SelectionReason)>, denied: &HashSet<String>| {
-        for (name, reason) in &hints {
-            if honoured(name, *reason, denied) {
+        for (name, reason, own) in &hints {
+            if honoured(name, *own, denied) {
                 push(order, name, *reason);
             } else {
                 tracing::info!(
@@ -2281,6 +3066,7 @@ mod tests {
                 session_affinity: None,
                 session_affinity_live: false,
                 native_session_affinity: None,
+                forked_from_affinity: None,
                 associated_account: None,
                 exclude: &[],
                 alternates_only: false,
@@ -2768,6 +3554,806 @@ mod tests {
         assert_eq!(
             binding_headroom(&ah_credentials::AccountLimits::default()),
             None
+        );
+    }
+
+    #[test]
+    fn limit_book_early_lift_clears_stale_window_holds() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let reset_5h_s = t0 / 1000 + 5 * 3600;
+        let reset_7d_s = t0 / 1000 + 3 * 86_400;
+        let reset_5h_str = reset_5h_s.to_string();
+        let reset_7d_str = reset_7d_s.to_string();
+
+        book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 429,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t0),
+                observed_at: ObservationTime::from_ms(t0),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-5h-reset",
+                    reset_5h_str.as_str(),
+                ),
+                ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-7d-reset",
+                    reset_7d_str.as_str(),
+                ),
+            ],
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "alpha", t0),
+            Some(reset_7d_s * 1000)
+        );
+        assert!(book.limited_names(AgentSoftware::Claude, t0).contains("alpha"));
+        assert!(
+            book.observed(t0)
+                .limited
+                .contains(&("claude:alpha".to_string(), reset_7d_s * 1000))
+        );
+
+        // Early recovery: 200 OK with allowed headers clears the hold before reset.
+        let t1 = t0 + 1_000;
+        book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t1),
+                observed_at: ObservationTime::from_ms(t1),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.10"),
+                (
+                    "anthropic-ratelimit-unified-5h-reset",
+                    reset_5h_str.as_str(),
+                ),
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-utilization", "0.54"),
+                (
+                    "anthropic-ratelimit-unified-7d-reset",
+                    reset_7d_str.as_str(),
+                ),
+            ],
+        );
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "alpha", t1), None);
+        assert!(!book.is_limited(AgentSoftware::Claude, "alpha", t1));
+        assert!(!book.limited_names(AgentSoftware::Claude, t1).contains("alpha"));
+        assert!(book.observed(t1).limited.is_empty());
+    }
+
+    #[test]
+    fn limit_book_multi_window_partial_recovery_both_ways() {
+        let t0 = 1_800_000_000_000_i64;
+        let reset_5h_s = t0 / 1000 + 5 * 3600;
+        let reset_7d_s = t0 / 1000 + 3 * 86_400;
+        let reset_5h_str = reset_5h_s.to_string();
+        let reset_7d_str = reset_7d_s.to_string();
+
+        // Way 1: 5h recovers while 7d stays limited -> must NOT over-clear.
+        let book = LimitBook::default();
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "a",
+            WindowKind::Rolling5h,
+            reset_5h_s * 1000,
+            ObservationTime::from_ms(t0),
+        );
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "a",
+            WindowKind::Weekly,
+            reset_7d_s * 1000,
+            ObservationTime::from_ms(t0),
+        );
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "a",
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-7d-reset",
+                    reset_7d_str.as_str(),
+                ),
+            ],
+            t0 + 1_000,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0 + 1_000),
+            Some(reset_7d_s * 1000),
+            "5h recovery must not clear a still-limited weekly window"
+        );
+        // Also when 7d is omitted entirely from the 5h-only headers:
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "a",
+            [("anthropic-ratelimit-unified-5h-status", "allowed")],
+            t0 + 2_000,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0 + 2_000),
+            Some(reset_7d_s * 1000),
+            "omitting weekly headers must leave weekly hold intact"
+        );
+
+        // Way 2: 7d recovers while 5h stays limited -> MUST shorten to 5h reset.
+        let book2 = LimitBook::default();
+        book2.mark_window_limited(
+            AgentSoftware::Claude,
+            "b",
+            WindowKind::Rolling5h,
+            reset_5h_s * 1000,
+            ObservationTime::from_ms(t0),
+        );
+        book2.mark_window_limited(
+            AgentSoftware::Claude,
+            "b",
+            WindowKind::Weekly,
+            reset_7d_s * 1000,
+            ObservationTime::from_ms(t0),
+        );
+        book2.observe_headers(
+            AgentSoftware::Claude,
+            "b",
+            [
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-5h-reset",
+                    reset_5h_str.as_str(),
+                ),
+            ],
+            t0 + 1_000,
+        );
+        assert_eq!(
+            book2.limited_until(AgentSoftware::Claude, "b", t0 + 1_000),
+            Some(reset_5h_s * 1000),
+            "lifting the longer weekly window shortens limited_until to the 5h reset"
+        );
+    }
+
+    #[test]
+    fn limit_book_same_episode_monotonicity_across_distinct_windows() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let reset_5h_ms = t0 + 5 * 3600 * 1000;
+        let reset_7d_ms = t0 + 3 * 86_400 * 1000;
+
+        // First 429 holds weekly until +3d; second 429 holds 5h until +5h with
+        // no clearing reading for weekly: weekly hold must stand.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "a",
+            WindowKind::Weekly,
+            reset_7d_ms,
+            ObservationTime::from_ms(t0),
+        );
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "a",
+            WindowKind::Rolling5h,
+            reset_5h_ms,
+            ObservationTime::from_ms(t0 + 500),
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0 + 500),
+            Some(reset_7d_ms),
+            "distinct-window 429 must keep the longer weekly hold"
+        );
+    }
+
+    #[test]
+    fn limit_book_same_window_reset_shortened_by_newer_observation() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let far_s = t0 / 1000 + 3 * 86_400;
+        let closer_s = t0 / 1000 + 86_400;
+        let past_s = t0 / 1000 - 1;
+
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "a",
+            WindowKind::Weekly,
+            far_s * 1000,
+            ObservationTime::from_ms(t0),
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0),
+            Some(far_s * 1000)
+        );
+
+        // Newer limited observation of the same window with an earlier reset
+        // supersedes the older reset timestamp.
+        let closer_str = closer_s.to_string();
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "a",
+            [
+                ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d-reset", closer_str.as_str()),
+            ],
+            t0 + 1_000,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0 + 1_000),
+            Some(closer_s * 1000)
+        );
+
+        // Newer limited observation whose reset has already passed clears it.
+        let past_str = past_s.to_string();
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "a",
+            [
+                ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                ("anthropic-ratelimit-unified-7d-reset", past_str.as_str()),
+            ],
+            t0 + 2_000,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0 + 2_000),
+            None
+        );
+    }
+
+    #[test]
+    fn limit_book_ignores_overage_rejected_and_model_scoped_windows() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let reset_7d_s = t0 / 1000 + 3 * 86_400;
+        let reset_30d_s = t0 / 1000 + 30 * 86_400;
+        let reset_7d_str = reset_7d_s.to_string();
+        let reset_30d_str = reset_30d_s.to_string();
+
+        // Fresh account seeing overage=rejected + model-scoped 7d_opus=rejected
+        // must never be held account-wide.
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "fresh",
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-overage-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-overage-reset",
+                    reset_30d_str.as_str(),
+                ),
+                ("anthropic-ratelimit-unified-7d_opus-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-7d_opus-reset",
+                    reset_7d_str.as_str(),
+                ),
+            ],
+            t0,
+        );
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "fresh", t0), None);
+
+        // Held account receiving allowed 5h/7d alongside overage=rejected and
+        // 7d_opus=rejected must clear completely.
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "held",
+            WindowKind::Weekly,
+            reset_7d_s * 1000,
+            ObservationTime::from_ms(t0),
+        );
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "held",
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                ("anthropic-ratelimit-unified-overage-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-overage-reset",
+                    reset_30d_str.as_str(),
+                ),
+                ("anthropic-ratelimit-unified-7d_opus-status", "rejected"),
+                (
+                    "anthropic-ratelimit-unified-7d_opus-reset",
+                    reset_7d_str.as_str(),
+                ),
+            ],
+            t0 + 1_000,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "held", t0 + 1_000),
+            None
+        );
+    }
+
+    #[test]
+    fn limit_book_headerless_non_inference_vs_inference_200_windowless_hold() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let backoff_until = t0 + 300_000;
+        let weekly_until = t0 + 3 * 86_400 * 1000;
+
+        // Windowless hold (LimitWithoutReset / body-only reset) + separate weekly hold.
+        book.mark_windowless_limited(
+            AgentSoftware::Claude,
+            "windowless",
+            backoff_until,
+            ObservationTime::from_ms(t0),
+        );
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "windowed",
+            WindowKind::Weekly,
+            weekly_until,
+            ObservationTime::from_ms(t0),
+        );
+
+        // Headerless 200 OK on a non-inference endpoint (e.g. /api/event_logging/v2/batch
+        // or /api/oauth/profile) MUST NOT clear either hold.
+        for name in ["windowless", "windowed"] {
+            book.observe_response(
+                AgentSoftware::Claude,
+                name,
+                ResponseObservationContext {
+                    status: 200,
+                    is_inference: false,
+                    started_at: ObservationTime::from_ms(t0 + 1_000),
+                    observed_at: ObservationTime::from_ms(t0 + 1_000),
+                },
+                std::iter::empty::<(&str, &str)>(),
+            );
+        }
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "windowless", t0 + 1_000),
+            Some(backoff_until),
+            "headerless non-inference 200 must not clear windowless hold"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "windowed", t0 + 1_000),
+            Some(weekly_until),
+            "headerless non-inference 200 must not clear windowed hold"
+        );
+
+        // Headerless 200 OK on an inference endpoint clears the windowless hold
+        // (started strictly after the hold), while leaving a windowed hold alone.
+        for name in ["windowless", "windowed"] {
+            book.observe_response(
+                AgentSoftware::Claude,
+                name,
+                ResponseObservationContext {
+                    status: 200,
+                    is_inference: true,
+                    started_at: ObservationTime::from_ms(t0 + 2_000),
+                    observed_at: ObservationTime::from_ms(t0 + 2_000),
+                },
+                std::iter::empty::<(&str, &str)>(),
+            );
+        }
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "windowless", t0 + 2_000),
+            None,
+            "headerless inference 200 must clear windowless hold"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "windowed", t0 + 2_000),
+            Some(weekly_until),
+            "headerless inference 200 without headers leaves windowed hold intact"
+        );
+    }
+
+    #[test]
+    fn limit_book_out_of_order_slow_200_does_not_clear_newer_429_hold() {
+        let book = LimitBook::default();
+        let t_start_slow = 1_800_000_000_000_i64;
+        let t_429 = t_start_slow + 50;
+        let t_finish_slow = t_start_slow + 200;
+        let reset_s = t_429 / 1000 + 3600;
+        let reset_str = reset_s.to_string();
+
+        // Fast 429 records both a windowed hold and a windowless hold at t_429.
+        book.observe_response(
+            AgentSoftware::Claude,
+            "a",
+            ResponseObservationContext {
+                status: 429,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t_429 - 10),
+                observed_at: ObservationTime::from_ms(t_429),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        book.mark_windowless_limited(
+            AgentSoftware::Claude,
+            "b",
+            t_429 + 300_000,
+            ObservationTime::from_ms(t_429),
+        );
+
+        // Slow 200 OK started BEFORE t_429 finishes afterward: must NOT clear
+        // either hold and must NOT overwrite `windows` with stale allowed data.
+        book.observe_response(
+            AgentSoftware::Claude,
+            "a",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t_start_slow),
+                observed_at: ObservationTime::from_ms(t_finish_slow),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.10"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        book.observe_response(
+            AgentSoftware::Claude,
+            "b",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t_start_slow),
+                observed_at: ObservationTime::from_ms(t_finish_slow),
+            },
+            std::iter::empty::<(&str, &str)>(),
+        );
+
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t_finish_slow),
+            Some(reset_s * 1000),
+            "slow 200 started before 429 must not clear windowed hold"
+        );
+        assert_eq!(
+            book.window_reading("claude:a", "rolling_5h", "", t_finish_slow),
+            Some((t_429, true)),
+            "slow 200 started before 429 must not overwrite newer window reading"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "b", t_finish_slow),
+            Some(t_429 + 300_000),
+            "slow inference 200 started before 429 must not clear windowless hold"
+        );
+    }
+
+    #[test]
+    fn limit_book_refused_401_403_guard_and_health_isolation() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let reset_ms = t0 + 3_600_000;
+
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "a",
+            WindowKind::Rolling5h,
+            reset_ms,
+            ObservationTime::from_ms(t0),
+        );
+        book.mark_windowless_limited(
+            AgentSoftware::Claude,
+            "a",
+            t0 + 300_000,
+            ObservationTime::from_ms(t0),
+        );
+
+        // 401 and 403 carrying allowed headers MUST NOT clear any holds.
+        for status in [401_u16, 403_u16] {
+            let obs = book.observe_response(
+                AgentSoftware::Claude,
+                "a",
+                ResponseObservationContext {
+                    status,
+                    is_inference: true,
+                    started_at: ObservationTime::from_ms(t0 + 1_000),
+                    observed_at: ObservationTime::from_ms(t0 + 1_000),
+                },
+                [("anthropic-ratelimit-unified-5h-status", "allowed")],
+            );
+            assert!(
+                obs.is_empty(),
+                "refused {status} must produce no window observations"
+            );
+            assert_eq!(
+                book.limited_until(AgentSoftware::Claude, "a", t0 + 1_000),
+                Some(reset_ms),
+                "refused {status} must not clear holds"
+            );
+        }
+
+        // Unhealthy account (Q95 / organization refusal) stays unhealthy even
+        // when its quota limit holds are cleared by a later 200 OK.
+        book.health().record_organization_refusal(
+            AgentSoftware::Claude,
+            "a",
+            &HealthSettings::default(),
+        );
+        assert!(book.is_unhealthy(AgentSoftware::Claude, "a"));
+        book.observe_response(
+            AgentSoftware::Claude,
+            "a",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t0 + 2_000),
+                observed_at: ObservationTime::from_ms(t0 + 2_000),
+            },
+            [("anthropic-ratelimit-unified-5h-status", "allowed")],
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", t0 + 2_000),
+            None,
+            "quota hold cleared"
+        );
+        assert!(
+            book.is_unhealthy(AgentSoftware::Claude, "a"),
+            "Q95 unhealthy mark remains independent of quota-limit clearing"
+        );
+    }
+
+    #[test]
+    fn limit_book_agent_namespace_isolation_and_exact_timestamp_boundary() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let reset_ms = t0 + 3_600_000;
+
+        book.mark_window_limited(
+            AgentSoftware::Claude,
+            "shared",
+            WindowKind::Rolling5h,
+            reset_ms,
+            ObservationTime::from_ms(t0),
+        );
+        book.mark_window_limited(
+            AgentSoftware::Codex,
+            "shared",
+            WindowKind::Rolling5h,
+            reset_ms,
+            ObservationTime::from_ms(t0),
+        );
+
+        // Exact timestamp boundary: started_at == recorded_at MUST NOT clear.
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "shared",
+            [("anthropic-ratelimit-unified-5h-status", "allowed")],
+            t0,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "shared", t0),
+            Some(reset_ms),
+            "observation at exact recorded_at timestamp must not clear hold"
+        );
+
+        // Strictly newer (+1 ms) clears claude:shared, leaving codex:shared held.
+        book.observe_headers(
+            AgentSoftware::Claude,
+            "shared",
+            [("anthropic-ratelimit-unified-5h-status", "allowed")],
+            t0 + 1,
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "shared", t0 + 1),
+            None,
+            "strictly newer observation (+1 ms) clears hold"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Codex, "shared", t0 + 1),
+            Some(reset_ms),
+            "clearing claude:shared must not affect codex:shared"
+        );
+        // Expiration boundary: until_ms - 1 holds, until_ms releases.
+        assert_eq!(
+            book.limited_until(AgentSoftware::Codex, "shared", reset_ms - 1),
+            Some(reset_ms)
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Codex, "shared", reset_ms),
+            None
+        );
+    }
+
+    #[test]
+    fn limit_book_overlapping_concurrent_requests_do_not_drop_later_429() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let t1 = t0 + 2_000;
+        let t2 = t0 + 10_000;
+        let t3 = t0 + 11_000;
+        let reset_s = t3 / 1000 + 3600;
+        let reset_str = reset_s.to_string();
+
+        // Req 1 (200 OK): started at t0, finished at t2.
+        let obs1 = book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t0),
+                observed_at: ObservationTime::from_ms(t2),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.98"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        assert_eq!(obs1.len(), 1);
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "alpha", t2), None);
+
+        // Req 2 (429): started at t1 (after t0, before t2), finished at t3 (after t2).
+        // Normal overlapping concurrent request: MUST update windows, holds,
+        // and return non-empty observations for server reporting.
+        let obs2 = book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 429,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t1),
+                observed_at: ObservationTime::from_ms(t3),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                ("anthropic-ratelimit-unified-5h-utilization", "1.0"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        assert_eq!(
+            obs2.len(),
+            1,
+            "overlapping concurrent 429 must be returned for server reporting"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "alpha", t3),
+            Some(reset_s * 1000),
+            "overlapping concurrent 429 must establish hold"
+        );
+        assert_eq!(
+            book.window_reading("claude:alpha", "rolling_5h", "", t3),
+            Some((t3, true)),
+            "overlapping concurrent 429 must update windows"
+        );
+
+        // Req 3 (overlapping slow 200 OK started at t1+500 <= t3, finished at t3+5000):
+        // must NOT clobber the active 429 hold or overwrite `windows` with allowed.
+        let obs3 = book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t1 + 500),
+                observed_at: ObservationTime::from_ms(t3 + 5_000),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.90"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        assert!(
+            obs3.is_empty(),
+            "overlapping 200 started before 429 was recorded must not clobber windows"
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "alpha", t3 + 5_000),
+            Some(reset_s * 1000)
+        );
+        assert_eq!(
+            book.window_reading("claude:alpha", "rolling_5h", "", t3 + 5_000),
+            Some((t3, true))
+        );
+    }
+
+    #[test]
+    fn limit_book_late_429_does_not_resurrect_hold_cleared_by_newer_200() {
+        let book = LimitBook::default();
+        let t0 = 1_800_000_000_000_i64;
+        let t1 = t0 + 10;
+        let t2 = t0 + 20;
+        let t3 = t0 + 30;
+        let reset_s = t0 / 1000 + 3600;
+        let reset_str = reset_s.to_string();
+
+        // Scenario 1: interleaved recovery during buffer_fault_body on a windowed 429.
+        // 429 headers arrive at t1 (started at t0).
+        book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 429,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t0),
+                observed_at: ObservationTime::from_ms(t1),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "alpha", t1),
+            Some(reset_s * 1000)
+        );
+
+        // Fresh recovery 200 OK starts at t2 (> t1), completes at t3, clearing the hold.
+        book.observe_response(
+            AgentSoftware::Claude,
+            "alpha",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t2),
+                observed_at: ObservationTime::from_ms(t3),
+            },
+            [
+                ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+        );
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "alpha", t3), None);
+
+        // Now decide_replay finishes buffering the old 429 body and calls
+        // mark_time_bounded_limit with the original (started_at = t0, recorded_at = t1):
+        // it MUST NOT resurrect the already-cleared hold!
+        let reset = ah_credentials::LimitReset {
+            reset_at_ms: (reset_s * 1000) as u64,
+            exhausted: vec![ah_credentials::ExhaustedWindow {
+                window: ah_credentials::LimitWindow::FiveHour,
+                reset_at_ms: (reset_s * 1000) as u64,
+            }],
+            source: ah_credentials::ResetSource::WindowHeaders,
+        };
+        book.mark_time_bounded_limit(
+            AgentSoftware::Claude,
+            "alpha",
+            &reset,
+            [
+                ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                ("anthropic-ratelimit-unified-5h-reset", reset_str.as_str()),
+            ],
+            ObservationTime::from_ms(t0),
+            ObservationTime::from_ms(t1),
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "alpha", t3),
+            None,
+            "late decide_replay for an older 429 must not resurrect a cleared windowed hold"
+        );
+
+        // Scenario 2: slow windowless 429 started at t0 completes after a newer
+        // inference 200 OK started at t2 succeeded -> must NOT create a windowless hold.
+        book.observe_response(
+            AgentSoftware::Claude,
+            "beta",
+            ResponseObservationContext {
+                status: 200,
+                is_inference: true,
+                started_at: ObservationTime::from_ms(t2),
+                observed_at: ObservationTime::from_ms(t3),
+            },
+            std::iter::empty::<(&str, &str)>(),
+        );
+        book.mark_windowless_limited_for_request(
+            AgentSoftware::Claude,
+            "beta",
+            t3 + 300_000,
+            ObservationTime::from_ms(t0),
+            ObservationTime::from_ms(t3 + 5),
+        );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "beta", t3 + 5),
+            None,
+            "late windowless 429 started before a newer inference 200 must not resurrect a hold"
         );
     }
 }

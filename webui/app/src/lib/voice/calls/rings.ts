@@ -19,6 +19,7 @@
 import { batch, createSignal, type Accessor } from 'solid-js';
 
 import type {
+  VoiceInboxModeStart,
   VoiceRing,
   VoiceRingEvent,
   VoiceRingKind,
@@ -62,6 +63,11 @@ export interface CallsServices {
   respond(ring: Ring, response: RingResponse, laterUntil?: string): Promise<RespondResult>;
   /** Asks for the microphone, from the user's action. */
   requestMicrophone(): Promise<MicrophoneResult>;
+  /** Turns the inbox voice mode on for `surface` (WCALL-AREQ6); absent, the
+   * toggle is not offered. */
+  startInboxMode?(surface: Surface): Promise<VoiceInboxModeStart>;
+  /** Turns it off: the ended call's id, or `undefined` when it was off. */
+  stopInboxMode?(): Promise<string | undefined>;
   /** Waits `ms`; stand-ins and tests make it instant. */
   wait(ms: number): Promise<void>;
 }
@@ -89,6 +95,8 @@ export interface AnsweredCall {
   releaseMicrophone: () => void;
   /** Its stream, which the call captures from, so it is opened once. */
   microphone?: MediaStream;
+  /** The inbox voice mode's call ("Inbox by voice", WCALL-AREQ6), which never rang. */
+  inbox?: true;
 }
 
 /** Whether a shown ring still rings: no notice, or one that leaves it ringing
@@ -134,6 +142,12 @@ export interface RingsVM {
 export interface RingsVMOptions {
   /** Called with the call an answer from this surface opened. */
   onAnswered?: (call: AnsweredCall) => void;
+  /**
+   * Called with a call Show on… sent to this surface (WCALL-AREQ9): the
+   * shell opens it as the companion display. A call shown on another surface
+   * is not this tab's.
+   */
+  onDisplay?: (call: { callId: string; title: string }) => void;
   /** The current time; tests fix it. */
   now?: () => Date;
 }
@@ -171,6 +185,12 @@ export function createRingsVM(services: CallsServices, options: RingsVMOptions =
             a.ring.ringEndsAt.localeCompare(b.ring.ringEndsAt),
           ),
         );
+      }
+      return;
+    }
+    if (frame.event === 'display') {
+      if (frame.surface === services.surface.id) {
+        options.onDisplay?.({ callId: frame.callId, title: frame.title });
       }
       return;
     }

@@ -1,0 +1,59 @@
+#+TITLE: SC15 scenarios look for a JSON status "agent_exited" that ah codex never prints, so no scenario can pass
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: tests/sc15-incus/scenarios/lib.sh (scenario_assert_status_agent_exited)
+  :spec: =specs/SC15-NixOS-Incus-E2E.md= "Scenarios"
+  :severity: medium
+  :kind: divergence
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  Each live scenario runs =ah codex --sandbox-type vm ... --output-format json
+  2>&1= inside =ah-host= and keeps the merged output
+  (=tests/sc15-incus/scenarios/k8s-real-k3s.sh:39-48@421bab188b=; same in
+  =kubevirt-real.sh=, =nomad-real.sh=, =devcontainer-direct.sh=). Then
+  =scenario_assert_status_agent_exited= runs
+  =jq -e '.status == "agent_exited"'= on it
+  (=tests/sc15-incus/scenarios/lib.sh:34@421bab188b=).
+
+  =ah codex= never prints that object. On =status == "agent_exited"= the
+  launcher (=crates/ah-cli/src/agent/start.rs:19836-19904@421bab188b=)
+  writes the guest's stdout text, the guest's stderr text and SSE =data:=
+  lines, then exits with the agent's code. That branch never reads
+  =output_format=. The guest's stdout is the line
+  =[SC8 in-VM recording] ...= (=crates/ah-cli/src/server/in_vm_local_services.rs:6594=).
+  With =2>&1= the tracing log is mixed in too. =jq= fails to parse that
+  text, so the scenario prints "FAIL — expected status=agent_exited" and
+  exits 1, even after a good run.
+
+* Expected
+  specs/SC15-NixOS-Incus-E2E.md:108-112@421bab188b: each scenario "Launches
+  =ah codex --sandbox-type vm= ... Asserts =status="agent_exited"= AND an AHR
+  file showed up ... Returns a one-line =PASS sc15:<scenario>=".
+  =tests/sc15-incus/SC27-LIVE-VERIFICATION.md= says the scenarios "will run
+  to PASS without any further harness changes" once the base images exist.
+
+* Evidence
+  Read at agents 421bab188b; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading. A fix can assert on =ah codex='s exit code and
+  the AHR file, or give the VM path a real =--output-format json= result.
+
+* Related
+  The live PASS matrix is deferred in =specs/Linux-Build-Host-Required-Work.md=
+  §2; that defers running it, not this assertion. Searched issues/ for
+  "sc15", "agent_exited", "incus"; no hit.
+
+* Confirmation
+  Not yet confirmed. On a host with the role images built, run
+  =./tests/sc15-incus/run.sh nomad-real=. Expected: =PASS sc15:nomad-real=.
+  Actual (inferred): =FAIL sc15:nomad-real (exit 1)= with the "expected
+  status=agent_exited" line. Quick check without Incus: pipe
+  =printf '[SC8 in-VM recording] uploaded ...\n'= into the same =jq -e=
+  filter; it exits non-zero. Control: piping ={"status": "agent_exited"}=
+  into that filter exits 0, so the failure is the missing JSON object.

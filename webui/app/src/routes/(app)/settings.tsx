@@ -8,6 +8,7 @@
  */
 
 import { Title, Meta } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { SettingsPageView } from '../../pages/settings/SettingsPageView';
 import { useSettingsServices } from '../../pages/settings/services-context';
@@ -20,10 +21,12 @@ export default function Settings(props: { initialTab?: TabId }) {
   );
   return (
     <>
-      <Title>Agent Harbor — Settings</Title>
+      <Title>{format(t`Agent Harbor — Settings`)}</Title>
       <Meta
         name="description"
-        content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
+        content={format(
+          t`Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration`,
+        )}
       />
       <SettingsPageView vm={vm} />
     </>

@@ -18,6 +18,7 @@ managed-home settings merged key by key:
   -- <root>/home/.grok/config.toml (Toml, merged by the launcher's rewrite)
      {"tools":{"respect_gitignore":false},"ui":{"status_line":{"command":"ah agent status-line --format 'short line'","type":"command"}}}
 report:
+  instructions.agents-md | ignored | no AGENTS.md between the repository root <root>/workspace and the start directory <root>/workspace
   effort | delivered | `--reasoning-effort high`; the model's levels are not recorded, so the level is passed as asked and the agent decides
   env.SAC_M7_PROBE | delivered | SAC_M7_PROBE set in the agent's environment
   context.ignore /secrets/ | delivered | `--deny Read(./secrets/**)`

@@ -112,7 +112,16 @@ struct Launch {
 
 impl Launch {
     fn new(managed: bool, files: &[(&str, &str)]) -> Self {
-        let root = tempfile::tempdir().expect("tempdir");
+        // Outside the operator's home where there is a `/tmp`: Claude Code's
+        // `agents-md` condition walks every ancestor of the workspace for a
+        // `CLAUDE.md`, and the test runner's temporary root is inside the
+        // home, below the operator's `~/.claude/CLAUDE.md` (SAC-M16).
+        let root = if cfg!(unix) && Path::new("/tmp").is_dir() {
+            tempfile::Builder::new().prefix("ah-sac-m3-").tempdir_in("/tmp")
+        } else {
+            tempfile::tempdir()
+        }
+        .expect("tempdir");
         let home = root.path().join("home");
         let workspace = root.path().join("workspace");
         fs::create_dir_all(&home).unwrap();
@@ -521,9 +530,12 @@ fn sac_m3_agents_md_read_by_gemini_and_claude() {
         );
         let planned = launch.plan(&resolution, AgentSoftware::Gemini, Some("0.68.0"));
         let agents_md = line(&planned, "setting", "instructions.agents-md");
-        assert_eq!(agents_md.result, ReportResult::Unsupported, "{agents_md:?}");
+        // The setting is not written, and the chain goes on to the first
+        // user turn (SAC-M16, Instructions-and-Rules.md § `agents-md`).
+        assert_eq!(agents_md.result, ReportResult::Partial, "{agents_md:?}");
         assert!(
-            agents_md.detail.contains("location-occupied"),
+            agents_md.detail.contains("location-occupied")
+                && agents_md.detail.starts_with("first user turn only"),
             "{agents_md:?}"
         );
         assert!(
@@ -555,7 +567,7 @@ fn sac_m3_agents_md_read_by_gemini_and_claude() {
         let before = launch.snapshot();
         let planned = launch.plan(&resolution, AgentSoftware::Gemini, Some("0.68.0"));
         let agents_md = line(&planned, "setting", "instructions.agents-md");
-        assert_eq!(agents_md.result, ReportResult::Unsupported, "{agents_md:?}");
+        assert_eq!(agents_md.result, ReportResult::Partial, "{agents_md:?}");
         assert!(
             agents_md.detail.contains("location-occupied"),
             "{agents_md:?}"
@@ -588,11 +600,18 @@ fn sac_m3_agents_md_read_by_gemini_and_claude() {
         let claude_md = fs::read_to_string(launch.home.join(".claude/CLAUDE.md"))
             .expect("the delivered user-level CLAUDE.md");
         let import = format!("@{}", launch.workspace.join("AGENTS.md").display());
-        assert!(
-            claude_md.lines().any(|line| line == import),
-            "the import names the workspace's AGENTS.md by absolute path: {claude_md}"
-        );
         assert!(claude_md.contains("Answer in English."), "{claude_md}");
+        // The import is text about this workspace: it goes in a CLAUDE.md of
+        // the session's own `--add-dir` directory, never the shared home's
+        // (SAC-M16).
+        assert!(!claude_md.contains("AGENTS.md"), "{claude_md}");
+        let session_claude_md =
+            fs::read_to_string(launch.context.session_dir.join("claude-add-dir/CLAUDE.md"))
+                .expect("the session's CLAUDE.md");
+        assert!(
+            session_claude_md.lines().any(|line| line == import),
+            "the import names the workspace's AGENTS.md by absolute path: {session_claude_md}"
+        );
         delivered.teardown();
         assert_eq!(launch.snapshot(), before, "the tracked files are untouched");
 
@@ -608,11 +627,20 @@ fn sac_m3_agents_md_read_by_gemini_and_claude() {
         assert!(!String::from_utf8_lossy(&file.contents).contains("AGENTS.md"));
 
         // A host-home launch: the instructions go to the system prompt, which
-        // cannot carry an import, and the report says so.
+        // cannot carry an import; AGENTS.md's import goes in the session's
+        // own `--add-dir` directory all the same (SAC-M16).
         let launch = Launch::new(false, &tracked);
         let planned = launch.plan(&resolution, AgentSoftware::Claude, Some("2.1.322"));
         log.record("claude host-home report", &planned.report);
-        assert!(planned.delivery.files.is_empty(), "{:?}", planned.delivery);
+        assert!(
+            planned
+                .delivery
+                .files
+                .iter()
+                .all(|file| file.path.starts_with(&launch.context.session_dir)),
+            "{:?}",
+            planned.delivery
+        );
         let text = line(&planned, "instructions", "text");
         assert_eq!(text.result, ReportResult::Delivered, "{text:?}");
         assert!(text.detail.starts_with("system prompt"), "{text:?}");
@@ -626,7 +654,17 @@ fn sac_m3_agents_md_read_by_gemini_and_claude() {
             planned.delivery
         );
         let agents_md = line(&planned, "setting", "instructions.agents-md");
-        assert_eq!(agents_md.result, ReportResult::Unsupported, "{agents_md:?}");
+        assert_eq!(agents_md.result, ReportResult::Delivered, "{agents_md:?}");
+        assert!(agents_md.detail.starts_with("import: "), "{agents_md:?}");
+        assert!(
+            !planned
+                .delivery
+                .system_prompt
+                .as_deref()
+                .is_some_and(|prompt| prompt.contains("Use tabs.")),
+            "{:?}",
+            planned.delivery
+        );
     }
 }
 
@@ -674,12 +712,14 @@ fn sac_m3_instructions_fall_back_to_the_first_turn() {
 
 /// The launch report's `agents-md` line agrees with the configuration facet
 /// for every agent the facet seeds (SAC-AREQ5: the facet is the only source
-/// of support). A record that does not deliver gets an `unsupported` line
-/// with the record's own reason, for the default `true` as well as an
-/// explicit one; a record that delivers never gets an `unsupported` line.
-/// Qwen Code is the case this guards: its record said `supported` while the
-/// launcher, having no settings document of the session's own, reported it
-/// `unsupported` on every launch.
+/// of support). Every plan has exactly one line (SAC-M16: the default is
+/// reported for every launch); a record that delivers (`supported`,
+/// `partial`) never gets an `unsupported` line, and a record that does not
+/// establish the agent's support (`unverified`) delivers nothing and gets an
+/// `unsupported` line with the record's own reason, for the default `true`
+/// as well as an explicit one. Qwen Code is the case this guards: its record once said
+/// `supported` while the launcher, having no settings document of the
+/// session's own, could deliver nothing.
 #[test]
 fn sac_m3_agents_md_report_agrees_with_the_facet() {
     use ah_scenario_format::agent_question::config_facet::ConfigSupport;
@@ -707,35 +747,31 @@ fn sac_m3_agents_md_report_agrees_with_the_facet() {
                 .support;
             let launch = Launch::new(true, &tracked);
             let planned = launch.plan(&resolution, agent, version);
-            let found = planned
+            let found: Vec<_> = planned
                 .report
                 .lines
                 .iter()
-                .find(|line| line.kind == "setting" && line.name == "instructions.agents-md");
+                .filter(|line| line.kind == "setting" && line.name == "instructions.agents-md")
+                .collect();
             let context =
                 format!("{agent:?} {version:?} explicit={explicit}: {support:?}, {found:?}");
             log.record(&context, ());
+            assert_eq!(found.len(), 1, "one agents-md line: {context}");
+            let line = found[0];
             match support {
+                // A record that says AGENTS.md reaches the agent never gets
+                // an `unsupported` line: the launcher delivers what the
+                // facet promises.
                 ConfigSupport::Supported | ConfigSupport::Partial(_) => {
-                    if let Some(line) = found {
-                        assert_ne!(line.result, ReportResult::Unsupported, "{context}");
-                    }
-                }
-                ConfigSupport::Unsupported(reason) => {
-                    let line = found.unwrap_or_else(|| panic!("a line: {context}"));
-                    assert_eq!(line.result, ReportResult::Unsupported, "{context}");
-                    assert_eq!(line.detail, reason, "the facet's reason: {context}");
+                    assert_ne!(line.result, ReportResult::Unsupported, "{context}");
                 }
                 ConfigSupport::Unverified(reason) => {
-                    // An unverified record is reported when a layer set it.
-                    if explicit {
-                        let line = found.unwrap_or_else(|| panic!("a line: {context}"));
-                        assert_eq!(line.result, ReportResult::Unsupported, "{context}");
-                        assert_eq!(line.detail, format!("unverified: {reason}"), "{context}");
-                    } else {
-                        assert!(found.is_none(), "{context}");
-                    }
+                    assert_eq!(line.result, ReportResult::Unsupported, "{context}");
+                    assert_eq!(line.detail, format!("unverified: {reason}"), "{context}");
                 }
+                // The chain goes on past an `unsupported` record (the proxy
+                // step, the last resort), so its line names the step taken.
+                ConfigSupport::Unsupported(_) => {}
             }
         }
     }
@@ -747,7 +783,7 @@ fn sac_m3_agents_md_report_agrees_with_the_facet() {
         .map(str::to_string);
     let qwen = TargetAgent::new(AgentSoftware::Qwen, qwen_version).facet(INSTRUCTIONS_AGENTS_MD);
     assert!(
-        matches!(qwen.support, ConfigSupport::Unsupported(_)),
+        !qwen.support.delivers(),
         "Qwen Code's agents-md record matches what the launcher can deliver: {qwen:?}"
     );
 }

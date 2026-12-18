@@ -31,6 +31,7 @@ import {
 } from 'solid-js';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
 
 import { ActivityFeedView } from '@agent-harbor/webui-shared/components/activity-feed/ActivityFeedView';
 import { StickyMessage } from '@agent-harbor/webui-shared/components/activity-feed/StickyMessage';
@@ -89,6 +90,7 @@ import {
   forkComposerEdge,
   type ForkComposerEdge,
 } from '@agent-harbor/webui-shared/lib/activity-feed/fork-composer';
+import { SubprocessTerminalEmbed, type SubprocessTerminalActions } from './SubprocessTerminalEmbed';
 
 /**
  * The pending fork's place in the feed (TDP-AREQ7, FST-B-57): the element the
@@ -172,6 +174,10 @@ export interface ActivityFeedProps {
    * last reply is not a completion summary (FEED-34).
    */
   conversation?: boolean;
+  /** Interactive subprocess terminal actions (WS URL + Ctrl+C / hand-back / kill). */
+  subprocessActions?: SubprocessTerminalActions | undefined;
+  /** Opens substantial anti-halting evidence or subprocess terminal in the sidebar. */
+  onInspectAntiHalting?: ((item: FeedItem) => void) | undefined;
 }
 
 function initialEventsFrom(props: ActivityFeedProps): SessionEvent[] {
@@ -697,7 +703,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
    */
   const handleAnswerQuestion = async (request: string, answer: AgentQuestionAnswer) => {
     const deliver = props.onAnswerQuestion;
-    if (!deliver) throw new Error('Answer delivery is no longer available.');
+    if (!deliver) throw new Error(format(t`Answer delivery is no longer available.`));
     await deliver(request, answer);
     for (const card of timelineVM.cards) {
       const content = card.content as Record<string, unknown>;
@@ -886,8 +892,12 @@ export function ActivityFeed(props: ActivityFeedProps) {
   );
   const unseenEventCount = () =>
     isAutoFollowPaused() ? Math.max(0, presentedEvents().length - eventsWhenPaused()) : 0;
-  const jumpLabel = () =>
-    unseenEventCount() > 0 ? `Jump to latest (${unseenEventCount()} new)` : 'Jump to latest';
+  const jumpLabel = () => {
+    const count = unseenEventCount();
+    return count > 0
+      ? format(tn('Jump to latest ({$count} new)', 'Jump to latest ({$count} new)', { count }))
+      : format(t`Jump to latest`);
+  };
 
   // `?at=<ms>` and the activity strip's seek (TDP-AREQ7): the view brings the
   // first top-level row at or after the moment to the top, outlined briefly.
@@ -927,18 +937,42 @@ export function ActivityFeed(props: ActivityFeedProps) {
       (count, previous) => {
         if (previous === undefined || count <= previous) return;
         const latest = items()[count - 1];
-        if (latest) setAnnouncement(`New activity: ${latest.title}`);
+        if (latest) {
+          const title = latest.title;
+          setAnnouncement(
+            format(
+              t({
+                comment: 'Announced to screen readers; title is the new row’s title.',
+              })`New activity: ${title}`,
+            ),
+          );
+        }
       },
     ),
   );
 
   const empty = () => presentedEvents().length === 0;
   const elapsed = () => {
-    const seconds = Math.floor(heroElapsedMs() / 1000);
-    if (seconds < 60) return `${seconds}s`;
-    const minutes = Math.floor(seconds / 60);
-    if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
-    return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+    const total = Math.floor(heroElapsedMs() / 1000);
+    if (total < 60) {
+      const seconds = total;
+      return format(t({ comment: 'A short duration: seconds, abbreviated.' })`${seconds}s`);
+    }
+    const totalMinutes = Math.floor(total / 60);
+    if (totalMinutes < 60) {
+      const minutes = totalMinutes;
+      const seconds = total % 60;
+      return format(
+        t({
+          comment: 'A short duration: minutes and seconds, abbreviated.',
+        })`${minutes}m ${seconds}s`,
+      );
+    }
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return format(
+      t({ comment: 'A short duration: hours and minutes, abbreviated.' })`${hours}h ${minutes}m`,
+    );
   };
 
   // `isolate`: the feed is its own stacking context, so nothing inside it
@@ -967,7 +1001,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
         data-testid="activity-timeline-scroll-container"
         data-activity-feed
         role="feed"
-        aria-label="Agent activity"
+        aria-label={format(t`Agent activity`)}
         aria-busy={isLoading()}
         tabindex={-1}
         onScroll={event => {
@@ -992,7 +1026,7 @@ export function ActivityFeed(props: ActivityFeedProps) {
             fallback={
               <Show when={!isLoading()}>
                 <p class="px-4 py-6 text-sm text-secondary" data-testid="activity-feed-empty">
-                  No activity yet.
+                  {format(t`No activity yet.`)}
                 </p>
               </Show>
             }
@@ -1014,6 +1048,30 @@ export function ActivityFeed(props: ActivityFeedProps) {
               linked={linked}
               onOpenFileLink={props.onOpenFileLink}
               onOpenInRawLlm={props.onOpenInRawLlm}
+              renderSubprocessTerminal={
+                props.subprocessActions && props.sessionId
+                  ? item => {
+                      const info = item.antiHalting;
+                      if (
+                        (!info?.ptyAttachable && !info?.returnedOutcome) ||
+                        !info.commandId ||
+                        !props.sessionId
+                      ) {
+                        return undefined;
+                      }
+                      return (
+                        <SubprocessTerminalEmbed
+                          sessionId={props.sessionId}
+                          commandId={info.commandId}
+                          command={info.command}
+                          actions={props.subprocessActions!}
+                          readOnly={props.readOnly || !info.ptyAttachable}
+                        />
+                      );
+                    }
+                  : undefined
+              }
+              onInspectAntiHalting={props.onInspectAntiHalting}
               onOpenExchange={
                 props.onOpenInRawLlm
                   ? (exchangeId: string) => props.onOpenInRawLlm?.(Date.now(), exchangeId)
@@ -1025,15 +1083,24 @@ export function ActivityFeed(props: ActivityFeedProps) {
           <Show when={heroCardId() !== null && heroIsRunning() && !props.readOnly}>
             <div class="af-running" data-testid="activity-running">
               <span class="af-running-dot" aria-hidden="true" />
-              <span>Working · {elapsed()}</span>
+              <span>
+                {(() => {
+                  const duration = elapsed();
+                  return format(
+                    t({
+                      comment: 'The agent is running; duration is how long, such as 2m 5s.',
+                    })`Working · ${duration}`,
+                  );
+                })()}
+              </span>
               <button
                 type="button"
                 class="af-running-stop"
                 data-testid="hero-stop-button"
-                aria-label="Stop the agent"
+                aria-label={format(t`Stop the agent`)}
                 onClick={() => handleHeroStop()}
               >
-                Stop
+                {format(t({ ctx: 'verb', comment: 'Stops the running agent.' })`Stop`)}
               </button>
             </div>
           </Show>
@@ -1043,20 +1110,27 @@ export function ActivityFeed(props: ActivityFeedProps) {
         <div
           class="absolute inset-0 z-10 flex items-center justify-center"
           role="status"
-          aria-label="Loading activity"
+          aria-label={format(t`Loading activity`)}
           data-testid="loading-indicator"
         >
-          <span class="text-sm text-secondary">Loading activity…</span>
+          <span class="text-sm text-secondary">{format(t`Loading activity…`)}</span>
         </div>
       </Show>
       <Show when={error()}>
         {err => (
           <div
-            class="absolute right-2 top-2 z-10 rounded bg-status-error-bg px-2 py-1 text-xs text-status-error-text"
+            class="absolute end-2 top-2 z-10 rounded bg-status-error-bg px-2 py-1 text-xs text-status-error-text"
             role="status"
             data-testid="connection-status-badge"
           >
-            Connection error: {err().message}
+            {(() => {
+              const message = err().message;
+              return format(
+                t({
+                  comment: 'message is the error the event stream reported.',
+                })`Connection error: ${message}`,
+              );
+            })()}
           </div>
         )}
       </Show>

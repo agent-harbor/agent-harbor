@@ -1,0 +1,45 @@
+#+TITLE: =ah task create= routed to a server prints no task ID unless =--json= or =--follow= is given
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=format_loop_driver_create_output=, the REST branch of =TaskCreateArgs::run=)
+  :spec: =specs/CLI/task.md= § "4.1 ah task", Remote vs Local Execution line 762, Runtime line 918, flowchart line 729 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  After =launch_task_via_rest= succeeds, the task ID goes only to
+  =tracing::info!= (=crates/ah-cli/src/task.rs:2087-2091@0abed1535a=).
+  =format_loop_driver_create_output= (=:1542-1568=) returns =None= when
+  neither =json= nor =follow= is set, so =ah task create --remote-server
+  URL --prompt x= prints nothing on stdout and exits 0. The caller has no
+  ID for =ah task get= / =ah task sessions=.
+
+* Expected
+
+  =specs/CLI/task.md:762@0abed1535a=: the server "returns a =taskId=
+  immediately"; line 918: "the CLI MUST return/display the =taskId=";
+  flowchart line 729: "Return task ID and exit".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading of the REST branch (=:2060-2104=).
+
+* Related
+
+  =2026-12-10-ah-task-create-follow-prints-a-hint-instead-of-opening-the-ui.org=.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Against a local daemon: =ah task create --execution server --prompt x
+  --agent mock= prints nothing; with =--json= it prints the response.

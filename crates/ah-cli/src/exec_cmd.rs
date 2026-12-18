@@ -256,7 +256,9 @@ impl ChildRestCredential {
             ah_rest_client::AuthMethod::Bearer(token) => ("AH_BEARER", token),
             // A recording-upload token authorizes one session's recording
             // routes only; it is never a credential for a workflow run.
-            ah_rest_client::AuthMethod::RecordingUpload(_) | ah_rest_client::AuthMethod::None => {
+            ah_rest_client::AuthMethod::RecordingUpload(_)
+            | ah_rest_client::AuthMethod::SessionToken(_)
+            | ah_rest_client::AuthMethod::None => {
                 return None;
             }
         };

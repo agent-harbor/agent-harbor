@@ -2815,13 +2815,14 @@ fn request_capture_env_zero_disables_default_capture() {
     );
 }
 
-/// A launch that points the agent at an endpoint of its own keeps it: the
-/// default does not wrap it, because capture routes only production hosts
-/// and Claude's wrapper would replace `ANTHROPIC_BASE_URL`. Requiring
-/// capture still wraps it, which hermetic tests rely on.
+/// A launch that points the agent at an endpoint of its own is captured by
+/// default, and its traffic goes to that endpoint (HL24,
+/// specs/LLM-Request-Capture.md § "When capture runs"); a launch given an
+/// Agent Harbor proxy (`--llm-api-proxy-url`) is not wrapped, since that proxy
+/// captures itself, and requiring capture does not change either.
 #[test]
 #[serial_test::serial(env)]
-fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
+fn request_capture_default_wraps_a_launch_with_its_own_endpoint() {
     let _env = crate::test_env::EnvSnapshot::take();
     let _log = create_test_log("request-capture-default-own-endpoint");
     let _env = clear_request_capture_env();
@@ -2829,20 +2830,16 @@ fn request_capture_default_keeps_a_launch_with_its_own_endpoint() {
     let llm_api = capture_test_args("claude", &["--llm-api", "http://127.0.0.1:18081"]);
     let proxy_url = capture_test_args("claude", &["--llm-api-proxy-url", "http://127.0.0.1:18082"]);
     let plain = capture_test_args("claude", &[]);
-    assert!(!llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
     assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
     {
         let _base = EnvVarGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18083");
-        assert!(!plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
-        // Another agent's base-URL variable is not this agent's endpoint.
-        assert!(
-            capture_test_args("codex", &[]).request_capture_should_wrap_agent(AgentSoftware::Codex)
-        );
+        assert!(plain.request_capture_should_wrap_agent(AgentSoftware::Claude));
     }
 
     let _required = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
     assert!(llm_api.request_capture_should_wrap_agent(AgentSoftware::Claude));
-    assert!(proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
+    assert!(!proxy_url.request_capture_should_wrap_agent(AgentSoftware::Claude));
 }
 
 #[test]
@@ -4250,6 +4247,36 @@ fn sandbox_environment_keeps_the_developers_tool_cache_locations() {
         Some("/home/dev/.cache/ah/cargo-target/0123"),
         "FSS-AREQ-WARM5: the launcher's build-output location is preserved unchanged"
     );
+}
+
+/// HD-AREQ7: the recorder's cap on one turn's total overload hold reaches
+/// the capture proxy inside the Linux sandbox, beside its declaration that
+/// it reads the overload notices.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::parallel(env)]
+fn sandbox_environment_keeps_the_recorders_overload_declarations() {
+    let parent = [
+        (
+            ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV,
+            "3600000",
+        ),
+        ("AH_NOTIFICATION_OVERLOAD_HOLD", "/run/notify/events.sock"),
+        ("AH_NOTIFICATION_LOGIN_REJECTED", "/run/notify/events.sock"),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()));
+    let environment: HashMap<String, String> =
+        build_sandbox_process_environment(parent, std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        environment
+            .get(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+            .map(String::as_str),
+        Some("3600000")
+    );
+    assert!(environment.contains_key("AH_NOTIFICATION_OVERLOAD_HOLD"));
+    assert!(environment.contains_key("AH_NOTIFICATION_LOGIN_REJECTED"));
 }
 
 /// Exercise launch resolution, not just the native-policy helper.
@@ -7401,6 +7428,7 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
         (AgentSoftware::Grok, ".grok/auth.json"),
         (AgentSoftware::Gemini, ".credentials/gemini.json"),
         (AgentSoftware::Goose, ".credentials/goose.json"),
+        (AgentSoftware::Muse, ".config/muse/auth.json"),
     ] {
         assert_eq!(
             AgentStartArgs::agent_home_credential_relative_path(agent),
@@ -7412,6 +7440,83 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
             "{agent:?} must not gain a mirror"
         );
     }
+}
+
+/// SAC-M15 (CRED-AREQ14): Muse's projection target is the adapter's own
+/// credential path, the file wraps the stored Meta entry and unwraps to it,
+/// a logged-out or foreign file is never re-imported, and a launch never
+/// reads the operator's own Muse login.
+#[test]
+#[serial_test::parallel(env)]
+fn muse_projection_wraps_the_stored_entry_in_muses_document() {
+    let _log = create_test_log("muse-projection-document");
+    assert_eq!(
+        vec![AgentStartArgs::agent_home_credential_relative_path(
+            AgentSoftware::Muse
+        )],
+        ah_agents::muse::credential_paths()
+    );
+    let entry = serde_json::json!({"api_key": "k"});
+    let file = AgentStartArgs::agent_home_file_from_stored(AgentSoftware::Muse, &entry)
+        .expect("Muse's file is a document of its own");
+    assert_eq!(
+        file,
+        serde_json::json!({"schema_version": 1, "providers": {"meta": {"api_key": "k"}}})
+    );
+    assert_eq!(
+        AgentStartArgs::stored_from_agent_home_file(
+            AgentSoftware::Muse,
+            file,
+            Path::new("auth.json")
+        ),
+        Some(entry.clone())
+    );
+    for unusable in [
+        serde_json::json!({"schema_version": 1, "providers": {}}),
+        serde_json::json!({"schema_version": 2, "providers": {"meta": {"api_key": "k"}}}),
+        serde_json::json!({"api_key": "k"}),
+    ] {
+        assert_eq!(
+            AgentStartArgs::stored_from_agent_home_file(
+                AgentSoftware::Muse,
+                unusable.clone(),
+                Path::new("auth.json")
+            ),
+            None,
+            "{unusable}"
+        );
+    }
+    // Other agents' files are their stored payloads.
+    assert!(AgentStartArgs::agent_home_file_from_stored(AgentSoftware::Grok, &entry).is_none());
+    assert_eq!(
+        AgentStartArgs::stored_from_agent_home_file(
+            AgentSoftware::Grok,
+            entry.clone(),
+            Path::new("auth.json")
+        ),
+        Some(entry)
+    );
+    assert!(
+        AgentStartArgs::external_host_credential_candidate_paths(AgentSoftware::Muse).is_empty()
+    );
+    // An API-key account never takes a login from its home, nor the reverse.
+    let login = serde_json::json!({"mechanism": "oauth", "obtained_via": "x", "access_token": "a"});
+    let key = serde_json::json!({"api_key": "k"});
+    assert!(!AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &key,
+        &login
+    ));
+    assert!(!AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &login,
+        &key
+    ));
+    assert!(AgentStartArgs::credential_shapes_compatible(
+        AgentSoftware::Muse,
+        &login,
+        &login
+    ));
 }
 
 /// A remote agy launch receives the projected login under both of agy's
@@ -8539,6 +8644,9 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -8697,6 +8805,9 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -12550,6 +12661,9 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
+        launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
         launch_stop_signals: None,
@@ -16131,6 +16245,7 @@ async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socke
         agent_version: Some("2.1.272".into()),
         boundary: Some(InjectionBoundary::NextTurn),
         reason: None,
+        idle_backstop: None,
     };
     let recorder = tokio::spawn(async move {
         let mut seen = Vec::new();
@@ -20030,6 +20145,112 @@ async fn the_seeded_launch_never_chooses_a_disabled_account() {
     );
 }
 
+/// SAC-M8 (operator decision, 2026-12-09; Commands.md "A command as the
+/// launch prompt"): a headless launch whose prompt names a delivered command
+/// reports it `partial` exactly when the first turn the launch composes
+/// carries the session preamble in front of the line. Claude Code has a
+/// system-prompt channel, so its headless turn is the line alone and the
+/// command stays `delivered`; Codex and Gemini CLI have none, so the
+/// preamble precedes the line and the command is `partial`. The compositions
+/// are the launch's own (`build_agent_config`), not restated.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_headless_command_prompt_is_partial_only_behind_the_preamble() {
+    use ah_agents::agent_config::report::{LaunchReport, ReportLine, ReportResult};
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    const TYPED: &str = "/review src/lib.rs";
+    for (agent, name, expected) in [
+        (AgentSoftware::Claude, "claude", ReportResult::Delivered),
+        (AgentSoftware::Codex, "codex", ReportResult::Partial),
+        (AgentSoftware::Gemini, "gemini", ReportResult::Partial),
+    ] {
+        let args = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            name,
+            "--prompt",
+            TYPED,
+            "--non-interactive",
+        ])
+        .args;
+        assert!(args.launch_is_one_shot(agent), "{name}: headless");
+        let config = args
+            .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+            .await
+            .unwrap();
+        let mut report = LaunchReport::new(name, None);
+        report.push(ReportLine {
+            key: "agent-config.commands.review".into(),
+            kind: "command".into(),
+            name: "review".into(),
+            result: ReportResult::Delivered,
+            detail: "written".into(),
+            native_name: Some("/review".into()),
+            layer: "user layer".into(),
+            required: false,
+        });
+        crate::agent_config_launch::report_headless_command_prompt(
+            &mut report,
+            TYPED,
+            config.prompt.as_deref(),
+            false,
+        );
+        assert_eq!(
+            report.lines[0].result, expected,
+            "{name}: first turn {:?}",
+            config.prompt
+        );
+    }
+}
+
+/// SAC-M8 (operator decision, 2026-12-09; `specs/Configuration.md` § "The
+/// launch prompt of an `assembly` launch"): the launch that handed the
+/// recorder its prompt tells it when the agent starts, with the token the
+/// recorder handed it, so the prompt's hold starts then. A launch that handed
+/// over nothing sends nothing.
+#[tokio::test]
+async fn the_recorder_holding_the_launch_prompt_learns_when_the_agent_starts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let socket = tmp.path().join("recorder.sock");
+    let (server, mut commands) = ah_recorder::ipc::IpcServer::start(
+        ah_recorder::ipc::IpcServerConfig {
+            socket_path: socket.clone(),
+            daemon_spawner: None,
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+    .expect("start the recorder's IPC server");
+    let recorder = tokio::spawn(async move {
+        let mut tokens = Vec::new();
+        while let Some(command) = commands.recv().await {
+            match command {
+                ah_recorder::ipc::IpcCommand::LaunchPromptAgentStarted { token, response_tx } => {
+                    tokens.push(token);
+                    let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, 0));
+                }
+                ah_recorder::ipc::IpcCommand::Shutdown => break,
+                other => panic!("unexpected request {other:?}"),
+            }
+        }
+        tokens
+    });
+    report_agent_start_to_recorder(None).await;
+    report_agent_start_to_recorder(Some(&(socket.clone(), "token-1".to_string()))).await;
+    server.shutdown().await;
+    assert_eq!(
+        recorder.await.expect("recorder task"),
+        vec!["token-1".to_string()]
+    );
+}
+
 /// SAC-M8 (`specs/Configuration.md` § "The launch prompt of an `assembly`
 /// launch"): which launches have their prompt typed as a user message of its
 /// own after the session preamble's turn.
@@ -20134,8 +20355,13 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
         launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.40"), true),
         Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot))
     );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Copilot)),
+        "the highest verified version (measured in SAC-M8 against the stand-in)"
+    );
     assert!(
-        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.105"), true).is_err(),
+        launch_prompt_turn_signal(AgentSoftware::Copilot, Some("1.0.106"), true).is_err(),
         "a version outside the verified range"
     );
     assert!(
@@ -20154,6 +20380,24 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
     assert!(
         launch_prompt_turn_signal(AgentSoftware::Amp, Some("0.0.1794369644"), true).is_err(),
         "no contract for Amp"
+    );
+    // Grok Build's turn signal is its installed hooks, verified from 1.0.40
+    // to the installed 1.0.77 (measured in SAC-M8: the recorder saw its first
+    // turn end through them and typed the prompt as a turn of its own); a
+    // later release is not verified, so it keeps the prompt behind the
+    // preamble.
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.52"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok))
+    );
+    assert_eq!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.77"), true),
+        Ok(TuiTurnSignal::Install(TurnHookFormat::Grok)),
+        "Grok Build 1.0.77, the highest verified version"
+    );
+    assert!(
+        launch_prompt_turn_signal(AgentSoftware::Grok, Some("1.0.78"), true).is_err(),
+        "a Grok Build release after the verified range"
     );
 
     // Only a turn that ends with the prompt, on a line of its own, behind
@@ -20180,4 +20424,44 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
         None
     );
     assert_eq!(first_turn_without_launch_prompt("BASE\n\n", ""), None);
+}
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the launch does not probe the daemon's database for writes (a
+/// `BEGIN IMMEDIATE` on it): the agent's own monitor is taken as unable to
+/// record, so the Active Proxy note is withheld, as when the probe fails.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_write_probe_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let can_record = own_monitor_can_record(false, daemon.database()).await;
+    daemon.assert_untouched("own_monitor_can_record");
+    assert!(
+        !can_record,
+        "the agent's monitor may not write the daemon's database"
+    );
+}
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the check before the monitor bootstrap does not open the daemon's
+/// database (the key probe, then a read-write pool): it cannot tell, and
+/// leaves the bootstrap armed, as for a database this process cannot read.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_bootstrap_check_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let binding = notification_hook_binding(
+        Some("ses_unregistered"),
+        Ok(daemon.database().to_path_buf()),
+        "org_a",
+    )
+    .expect("bindable");
+    let declined = bootstrapped_monitor_cannot_resolve(&binding).await;
+    daemon.assert_untouched("bootstrapped_monitor_cannot_resolve");
+    assert!(
+        declined.is_none(),
+        "the check cannot tell, so the bootstrap stays armed: {declined:?}"
+    );
 }

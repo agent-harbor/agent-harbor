@@ -3,6 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { format, t } from '../l10n';
+
+/** The starting-point card title and detail label, shared with the starting-point event. */
+export function startingPointLabel(): string {
+  return format(t`Starting point`);
+}
+
 type OptionalString = string | null | undefined;
 
 export interface TaskDetailsStartingPointBaseSnapshot {
@@ -92,7 +99,7 @@ export function buildTaskDetailsStartingPointSummary(
 
   const summary: TaskDetailsStartingPointSummaryVM = {
     kind: 'starting-point-summary',
-    title: 'Starting point',
+    title: startingPointLabel(),
   };
   if (selectionKind !== undefined) {
     summary.selectionKind = selectionKind;

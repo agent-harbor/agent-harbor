@@ -93,6 +93,35 @@ describe('the answered call services', () => {
     expect(client.answerVoiceCallVerdict).toHaveBeenCalledWith('call-1', 1, 'confirm', 'Edited.');
   });
 
+  it('wcall_areq9_offer_show_on_without_this_surface_which_carries_the_audio', async () => {
+    const seen = '2026-12-12T10:00:00Z';
+    const client = {
+      ...api(),
+      listVoiceSurfaces: vi.fn(async () => [
+        {
+          id: 'web-1',
+          label: 'Firefox on Linux',
+          screen: 'desktop' as const,
+          lastSeenAt: seen,
+          online: true,
+        },
+        {
+          id: 'tv-1',
+          label: 'Living room TV',
+          screen: 'large' as const,
+          lastSeenAt: seen,
+          online: true,
+        },
+      ]),
+      showVoiceCallOn: vi.fn(async () => undefined),
+    };
+    const showOn = createApiAnsweredCallServices(client, surface).showOn;
+    expect(await showOn?.targets()).toEqual([{ id: 'tv-1', label: 'Living room TV' }]);
+    await showOn?.show('call-1', 'tv-1');
+    expect(client.showVoiceCallOn).toHaveBeenCalledWith('call-1', 'tv-1');
+    expect(createApiAnsweredCallServices(api(), surface).showOn).toBeUndefined();
+  });
+
   it('have no media without the browser objects (server rendering, stories)', () => {
     expect(createApiAnsweredCallServices(api(), surface).startMedia).toBeUndefined();
   });

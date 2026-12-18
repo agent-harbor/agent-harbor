@@ -22,6 +22,8 @@
  * THM-5a.
  */
 
+import { format, t } from '../l10n';
+
 export type ThemeBase = 'dark' | 'light';
 
 export interface ThemeInfo {
@@ -35,19 +37,98 @@ export interface ThemeInfo {
   readonly inspiredBy?: string;
 }
 
-/** Every theme, in the order the menus list them. */
+/**
+ * Every theme, in the order the menus list them. `name` is a getter, so it
+ * reads in the current locale whenever it is read; `inspiredBy` names another
+ * product's colour scheme and stays as it is.
+ */
 export const THEMES = [
-  { id: 'dark', name: 'Neon Cyan', base: 'dark' },
-  { id: 'light', name: 'Figma Clean', base: 'light' },
-  { id: 'nocturne', name: 'Nocturne', base: 'dark', inspiredBy: 'Dracula' },
-  { id: 'fjord', name: 'Fjord', base: 'dark', inspiredBy: 'Nord' },
-  { id: 'onyx', name: 'Onyx', base: 'dark', inspiredBy: 'One Dark' },
-  { id: 'graphite', name: 'Graphite', base: 'dark', inspiredBy: 'Dark Modern' },
-  { id: 'charcoal', name: 'Charcoal', base: 'dark', inspiredBy: 'New UI Dark' },
-  { id: 'dusk', name: 'Dusk', base: 'dark', inspiredBy: 'Dark Dimmed' },
-  { id: 'solar-dark', name: 'Solar Dark', base: 'dark', inspiredBy: 'Solarized Dark' },
-  { id: 'solar-light', name: 'Solar Light', base: 'light', inspiredBy: 'Solarized Light' },
-  { id: 'daylight', name: 'Daylight', base: 'light', inspiredBy: 'Primer' },
+  {
+    id: 'dark',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Neon Cyan`);
+    },
+    base: 'dark',
+  },
+  {
+    id: 'light',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Figma Clean`);
+    },
+    base: 'light',
+  },
+  {
+    id: 'nocturne',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Nocturne`);
+    },
+    base: 'dark',
+    inspiredBy: 'Dracula',
+  },
+  {
+    id: 'fjord',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Fjord`);
+    },
+    base: 'dark',
+    inspiredBy: 'Nord',
+  },
+  {
+    id: 'onyx',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Onyx`);
+    },
+    base: 'dark',
+    inspiredBy: 'One Dark',
+  },
+  {
+    id: 'graphite',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Graphite`);
+    },
+    base: 'dark',
+    inspiredBy: 'Dark Modern',
+  },
+  {
+    id: 'charcoal',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Charcoal`);
+    },
+    base: 'dark',
+    inspiredBy: 'New UI Dark',
+  },
+  {
+    id: 'dusk',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Dusk`);
+    },
+    base: 'dark',
+    inspiredBy: 'Dark Dimmed',
+  },
+  {
+    id: 'solar-dark',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Solar Dark`);
+    },
+    base: 'dark',
+    inspiredBy: 'Solarized Dark',
+  },
+  {
+    id: 'solar-light',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Solar Light`);
+    },
+    base: 'light',
+    inspiredBy: 'Solarized Light',
+  },
+  {
+    id: 'daylight',
+    get name() {
+      return format(t({ ctx: 'colour theme name' })`Daylight`);
+    },
+    base: 'light',
+    inspiredBy: 'Primer',
+  },
 ] as const satisfies readonly ThemeInfo[];
 
 export type ThemeId = (typeof THEMES)[number]['id'];
@@ -66,7 +147,17 @@ export const SYSTEM_LIGHT_THEME: ThemeId = 'light';
 
 export const DEFAULT_THEME_SETTING: ThemeSetting = 'system';
 
-/** The label of the `system` choice. */
+/** The label of the `system` choice, in the current locale. */
+export function systemThemeLabel(): string {
+  return format(t`System (dark/light)`);
+}
+
+/**
+ * The English label of the `system` choice.
+ *
+ * @deprecated A constant cannot follow the locale: call {@link systemThemeLabel}
+ * at render time instead.
+ */
 export const SYSTEM_THEME_LABEL = 'System (dark/light)';
 
 export const THEME_IDS: readonly ThemeId[] = THEMES.map(theme => theme.id);
@@ -88,7 +179,15 @@ export function themeInfo(id: ThemeId): ThemeInfo {
 
 /** A menu's label: "Fjord (Nord-inspired)", "Neon Cyan". */
 export function themeLabel(theme: ThemeInfo): string {
-  return theme.inspiredBy ? `${theme.name} (${theme.inspiredBy}-inspired)` : theme.name;
+  const name = theme.name;
+  const inspiredBy = theme.inspiredBy;
+  if (!inspiredBy) return name;
+  return format(
+    t({
+      comment:
+        'name: a colour theme name; inspiredBy: the editor colour scheme it is modelled on (Nord, Dracula)',
+    })`${name} (${inspiredBy}-inspired)`,
+  );
 }
 
 function prefersLight(): boolean {

@@ -9,6 +9,8 @@
 
 import { Show, type JSX } from 'solid-js';
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import { AnalyticsScreen } from '@agent-harbor/webui-shared/components/analytics/AnalyticsScreen';
 import type { SessionAnalyticsPageVM } from './session-analytics-page-vm';
 
@@ -21,7 +23,7 @@ export function SessionAnalyticsPageView(props: { vm: SessionAnalyticsPageVM }):
           class="flex h-full items-center justify-center bg-surface-page text-sm text-muted"
           data-testid="session-analytics-loading"
         >
-          Loading analytics…
+          {format(t`Loading analytics…`)}
         </div>
       }
     >

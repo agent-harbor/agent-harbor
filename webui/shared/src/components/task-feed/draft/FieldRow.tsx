@@ -21,7 +21,7 @@ export const INPUT_BASE =
 export const TEXT_INPUT = `w-full ${INPUT_BASE}`;
 
 /** A select (app.css draws it), the column's width. */
-export const SELECT = 'w-full py-1.5 pl-3 text-sm';
+export const SELECT = 'w-full py-1.5 ps-3 text-sm';
 
 export function FieldRow(props: { label: string; children: JSX.Element }): JSX.Element {
   return (

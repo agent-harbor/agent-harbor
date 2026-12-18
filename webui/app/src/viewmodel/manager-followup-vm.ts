@@ -22,6 +22,7 @@
 import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import type { SessionRole } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import type { TaskSessionInfo } from '@agent-harbor/rest-client';
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 // =============================================================================
 // Configuration
@@ -179,7 +180,7 @@ export class ManagerFollowupVM {
     if (!trimmed) return false;
     if (!this._submitter) {
       this._submissionState = 'error';
-      this._lastError = 'No manager instruction submitter configured';
+      this._lastError = format(t`No manager instruction submitter configured`);
       return false;
     }
 
@@ -266,6 +267,35 @@ export function deriveActiveAgents(sessions: readonly TaskSessionInfo[]): Active
   return out;
 }
 
+/** A session's role, named in a session label when its prompt gives none. */
+const ROLE_NAME: Record<SessionRole, Msg> = {
+  manager: t({ ctx: 'session role' })`Manager`,
+  startup: t({ ctx: 'session role' })`Startup`,
+  implementation: t({ ctx: 'session role' })`Implementation`,
+  coordinator: t({ ctx: 'session role' })`Coordinator`,
+  reviewer: t({ ctx: 'session role' })`Reviewer`,
+  supervisor: t({ ctx: 'session role' })`Supervisor`,
+  synthesizer: t({ ctx: 'session role' })`Synthesizer`,
+  research: t({ ctx: 'session role' })`Research`,
+  planning: t({ ctx: 'session role' })`Planning`,
+};
+
+/** The name of `role`; a role this client does not know is shown as sent, capitalised. */
+function roleName(role: string | undefined): string {
+  if (role === undefined) {
+    return format(
+      t({
+        ctx: 'session role',
+        comment: 'The label of a session whose role is not known',
+      })`Session`,
+    );
+  }
+  if (Object.prototype.hasOwnProperty.call(ROLE_NAME, role)) {
+    return format(ROLE_NAME[role as SessionRole]);
+  }
+  return role.replace(/^./, c => c.toUpperCase());
+}
+
 /**
  * Best-effort display label for a session. Prefers the prompt's first line,
  * falls back to "{Role} (iter N)" or "{Role}".
@@ -277,6 +307,13 @@ function deriveSessionLabel(s: TaskSessionInfo): string {
       return firstLine.length <= 60 ? firstLine : `${firstLine.slice(0, 57)}…`;
     }
   }
-  const roleLabel = (s.role ?? 'session').replace(/^./, c => c.toUpperCase());
-  return s.iteration !== undefined ? `${roleLabel} (iter ${s.iteration})` : roleLabel;
+  const role = roleName(s.role);
+  const iteration = s.iteration;
+  return iteration !== undefined
+    ? format(
+        t({
+          comment: 'A session label: its role and its iteration number ("Reviewer (iter 2)").',
+        })`${role} (iter ${iteration})`,
+      )
+    : role;
 }

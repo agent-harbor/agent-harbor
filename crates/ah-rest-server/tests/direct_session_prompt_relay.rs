@@ -123,6 +123,7 @@ async fn prompt(state: AppState, payload: SessionPromptRequest) -> Response {
     sessions::prompt_session(
         Extension(TenantContext::default()),
         Extension(RequestPrincipal(None)),
+        None,
         State(state),
         Path(SESSION.to_string()),
         Json(payload),

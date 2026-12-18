@@ -10,10 +10,28 @@
  * Shows the feature name and a link to learn more about Agent Harbor Platform.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+import { aroundLink, LINK_MARK } from '../common/message-link';
 import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task-feed/session/SessionCardView';
 
 export interface UpgradeCTAProps {
   featureLabel: string;
+}
+
+/**
+ * The availability sentence, one message with the feature name as a
+ * placeholder; the formatted text is split around it so the name keeps its
+ * own <strong> element wherever a translation puts it.
+ */
+function availableText(): [before: string, after: string] {
+  const feature = LINK_MARK;
+  return aroundLink(
+    format(
+      t({
+        comment: 'feature is a feature name such as Third-party grants',
+      })`${feature} is available with Agent Harbor Platform. Upgrade to unlock this and other commercial features.`,
+    ),
+  );
 }
 
 export function UpgradeCTA(props: UpgradeCTAProps) {
@@ -35,12 +53,20 @@ export function UpgradeCTA(props: UpgradeCTAProps) {
         </div>
 
         <h2 class="mt-6 text-xl font-semibold text-heading">
-          This feature requires Agent Harbor Platform
+          {format(t`This feature requires Agent Harbor Platform`)}
         </h2>
 
         <p class="mt-2 max-w-md text-secondary">
-          <strong class="text-primary">{props.featureLabel}</strong> is available with Agent Harbor
-          Platform. Upgrade to unlock this and other commercial features.
+          {(() => {
+            const [before, after] = availableText();
+            return (
+              <>
+                {before}
+                <strong class="text-primary">{props.featureLabel}</strong>
+                {after}
+              </>
+            );
+          })()}
         </p>
 
         <a
@@ -49,8 +75,13 @@ export function UpgradeCTA(props: UpgradeCTAProps) {
           rel="noopener noreferrer"
           class="btn btn-primary mt-8 h-10 px-6 text-sm"
         >
-          Learn More
-          <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          {format(t`Learn More`)}
+          <svg
+            class="h-4 w-4 rtl:-scale-x-100"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
             <path
               stroke-linecap="round"
               stroke-linejoin="round"

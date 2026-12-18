@@ -713,6 +713,12 @@ pub struct SessionViewerViewModel {
     /// a step focuses a pane.
     pub navigation_notice: Option<String>,
 
+    /// What the status row says about a launch prompt the live recorder did
+    /// not type (`specs/Configuration.md` § "The launch prompt of an
+    /// `assembly` launch"): the person who launched the session has to type
+    /// it again. `None` otherwise.
+    pub launch_prompt_notice: Option<String>,
+
     /// Whether the status row leaves the switch affordance out: in the live
     /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
     /// switch is reached through the leader (`Tab`, or `F4`) and the command
@@ -878,6 +884,7 @@ impl SessionViewerViewModel {
             footer_model: None,
             switch_hidden_in_row: false,
             navigation_notice: None,
+            launch_prompt_notice: None,
             status_shortcuts: crate::view::status_bar::StatusShortcuts::without_leader(
                 crate::live_keys::primary_key_label(
                     &crate::Settings::default().keymap(),
