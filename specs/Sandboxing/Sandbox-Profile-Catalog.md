@@ -107,7 +107,12 @@ validation error. To customize one, define a new name with `extends`.
 `third_party_native_minimal_v1` is `kind = "local"` with the confinement
 profile, `network = "brokered"`, `host-view = "none"`, `mode = "static"`, and
 `debug`, `containers`, `vm`, `allow-kvm` and `allow-escape` all `false`; its
-`overrides` is `tighten-only`, and the floor pins the rest. Built-in definitions
+`overrides` is `tighten-only`, and the floor pins the rest. On a Linux host
+the `local` launchers refuse `allow-escape = false` until they enforce it,
+so a launch under `default-tight` or `third_party_native_minimal_v1` is
+refused there, naming `--no-escape` and `allow-escape`
+([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission);
+SEC-892). Built-in definitions
 are attributed to a `built-in` origin of the configured tier. `disabled` takes
 overrides as `any` does; they have no effect on the host.
 

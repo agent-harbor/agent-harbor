@@ -842,15 +842,22 @@
       that sets nothing holds them): =kvm = false= (=/dev/kvm= opens on both
       paths), =vms = true= (read by no launcher) and =escape = allowed= (no
       escape hatch exists). The slices above close them.
-    - Blocked (needs an operator decision): refusing =escape = denied=
-      (=--no-escape=). The REST =local-sandbox= substrate passes =--no-escape=
-      to every job (=SandboxJobOptions::to_cli_args=), as
-      =specs/REST-Service/Direct-Sandbox-Launch.md= requires ("Jobs always run
-      in =static= mode with the escape hatch disabled (=--no-escape=)"), so
-      refusing it would refuse every sandbox job. Linux =local= admits both
-      values of =escape= until that specification is amended (or the
-      launchers read =escape=); then the substrate stops passing it and the
-      =escape= cell refuses =denied= like the others.
+    - Decided 2026-12-18 (SEC-892): the Linux =local= launchers refuse
+      =escape = denied= (=--no-escape=, =allow-escape = false=) until they
+      enforce it, and the REST =local-sandbox= substrate passes =--no-escape=
+      only off Linux (=SandboxJobOptions::to_cli_args=;
+      =specs/REST-Service/Direct-Sandbox-Launch.md= amended). Every refusal
+      of =vms=, =mmap_exec= and =escape= names the flag and the
+      configuration key. The harmless values stay admitted: =vms = true=,
+      the =mmap_exec= policy =allow= with no allowlist, and =escape =
+      allowed=.
+      Widened the same day (SEC-892): =allow-kvm = false= is refused when
+      any source sets it and admitted as the unset default; the per-value
+      states live in one enforcement table (=ah_sandbox::enforcement=), which
+      the capability report will read; the refusal is made at creation too
+      (=ah task create=, =POST /api/v1/tasks=, =POST /api/v1/sessions=), and
+      REST refuses unknown =sandbox= keys, a =profile= other than =local= or
+      =disabled=, and the keys its launch path does not carry.
     - macOS and Windows: the new rows read "☐ measure" there; their launch
       paths still apply or ignore those fields as before. Their admission is
       SBP-M5 and SBP-M6.

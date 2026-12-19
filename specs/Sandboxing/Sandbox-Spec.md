@@ -97,6 +97,12 @@ Validation rules, each a typed parse error naming the offending key:
 - Backend-specific fields (`image`, `orchestrator`, `guest_os`) are accepted only
   for the backend that uses them.
 
+`nesting`, `process` and `escape` are carried for every backend. Which of
+their values a backend runs is decided by [backend admission](#backend-admission):
+on Linux `local`, `vms = false`, a restricted `mmap_exec` and
+`escape = denied` are refused until a launcher there enforces them
+(SEC-892).
+
 Seccomp-based dynamic file access is `filesystem.access = dynamic`; it is not a
 separate `ProcessPolicy` switch. Host patterns are stored lowercase, and an
 allowlist's hosts and CIDRs are sorted and de-duplicated, so equal allowlists
@@ -198,7 +204,7 @@ capability.
 | `network: Brokered`                          | ✓ egress broker                                     | ☐ measure     | ☐ measure       | refused        | refused |
 | `nesting` (`containers`, `vms`, `kvm`)       | refused: `vms` off ¹                                | ☐ measure     | ☐ measure       | refused        | refused |
 | `process` (`debug`, `mmap_exec`)             | refused: `debug` off, any `mmap_exec` restriction ¹ | ☐ measure     | ☐ measure       | refused        | refused |
-| `escape`                                     | admitted, either value ¹                            | ☐ measure     | ☐ measure       | refused        | refused |
+| `escape`                                     | refused: `denied` ¹                                 | ☐ measure     | ☐ measure       | refused        | refused |
 | `limits` (`pids_max`, `memory_*`, `cpu_max`) | ✓ cgroups v2                                        | ☐ measure     | ✓ Job Objects   | refused        | refused |
 | `limits.io_max`                              | refused                                             | ☐ measure     | ☐ measure       | refused        | refused |
 | `confinement`                                | ✓ (gated)                                           | refused       | refused         | refused        | refused |
@@ -227,21 +233,22 @@ Linux `local` has two launch paths, which apply different fields of a spec:
 `ah sandbox` (with the REST `local-sandbox` substrate, which runs it) and
 `ah agent start` (with the direct launchers and `ah task create`, which run
 it). Each refuses, before anything is launched, a value other than the
-default of a field it does not enforce, `escape` excepted (below), with
+default of a field it does not enforce, with
 `sandbox_field_not_enforced`: the refusal names the field and the value,
-says that the value is not enforced on this backend yet, and names the
-default it would admit. It never ignores the value. A value a path enforces
-is admitted on that path.
+says that the value is not enforced on this backend yet, names the default
+it would admit, and names the flag, the `AH_SANDBOX_*` variable where there
+is one, and the configuration key that set the field (SEC-892). It never
+ignores the value. A value a path enforces is admitted on that path.
 
 | Field                   | `ah sandbox`                                       | `ah agent start` |
 | ----------------------- | -------------------------------------------------- | ---------------- |
 | `filesystem.tmpfs_size` | ✓ every value                                      | ✓ every value    |
 | `nesting.containers`    | ✓ both values                                      | ✓ both values    |
 | `nesting.vms`           | refused: `false`                                   | refused: `false` |
-| `nesting.kvm`           | `true` admitted                                    | `true` admitted  |
+| `nesting.kvm`           | `true` admitted; `false` refused when set          | the same         |
 | `process.debug`         | refused: `false`                                   | refused: `false` |
 | `process.mmap_exec`     | refused: a policy other than `allow`, an allowlist | the same         |
-| `escape`                | both values admitted; no launcher reads it         | the same         |
+| `escape`                | refused: `denied`                                  | the same         |
 
 On both paths `tmpfs_size` is the size of the private `/tmp`: a write
 beyond it fails, and the same write succeeds at the default, which is half
@@ -253,11 +260,46 @@ any namespace: `unshare -U` fails, and a raw `unshare` or `clone` with a
 `CLONE_NEW*` flag fails with `EPERM`
 ([Local-Sandboxing-on-Linux § 9](Local-Sandboxing-on-Linux.md#9-nested-virtualization-optional-capability)).
 
-`escape` is the one field Linux `local` admits whatever its value, although
-no launcher reads it. Neither launch path has an escape hatch, so `allowed`
-grants nothing and `denied` holds. The REST `local-sandbox` substrate runs
-every job with `--no-escape`
-([Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md)).
+No Linux `local` launcher reads `nesting.vms`, `process.mmap_exec` or
+`escape`. Until one does, both paths admit only the value that asks for
+nothing beyond what every launch already does, and refuse the others
+(SEC-892):
+
+- `nesting.vms`: `true`, the default, is admitted. No launch path stops a
+  workload from running a nested VM, so `true` asks for nothing more.
+  `false` (`--allow-vms no`, `AH_SANDBOX_VM=no`, the `vm` key) asks for a
+  denial no launcher makes, and is refused.
+- `process.mmap_exec`: the policy `allow` with no allowlist, the default, is
+  admitted. `deny`, `deny-with-allowlist`, and an allowlist under any policy
+  (`--mmap-exec-policy`, `--mmap-exec-allow`, the `mmap-exec-policy` and
+  `mmap-exec-allowlist` keys) are refused.
+- `escape`: `allowed`, the default, is admitted. Neither path has an escape
+  hatch, so it grants nothing. `denied` (`--no-escape`, the `allow-escape`
+  key, a profile that sets it such as `default-tight`) is refused. So the
+  REST `local-sandbox` substrate passes `--no-escape` to a job only off
+  Linux ([Direct-Sandbox-Launch](../REST-Service/Direct-Sandbox-Launch.md)).
+  Once a Linux launcher enforces `escape`, `denied` is admitted again and
+  the substrate passes `--no-escape` on Linux too.
+- `nesting.kvm`: `true` is admitted: both paths leave the host's `/dev/kvm`
+  reachable, as asked. `false` is the `local` default, and neither path
+  hides `/dev/kvm` yet
+  ([Local-Sandboxing-on-Linux § 23.2](Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusapproved)),
+  so `false` set by anything (`--allow-kvm no`, `AH_SANDBOX_ALLOW_KVM=no`,
+  the `allow-kvm` key, a profile field, a REST `allow-kvm`) is refused. A
+  spec in which nothing set it holds `false` only as the default; that is
+  admitted, by the rule below (SEC-892).
+
+**Defaults that are not enforced (SEC-892).** Admission never refuses a
+value that holds only because nothing set it: refusing the default would
+refuse every launch that sets nothing. A value the launch path does not
+enforce is refused when any source sets it — a flag, an `AH_SANDBOX_*`
+variable, a configuration key, a profile field (a built-in profile's
+included) or a REST key — even when it equals the default. When nothing
+set it, it is admitted, and the [enforcement table](#the-enforcement-table)
+reports it as _admitted-unenforced_. Which fields a source set comes from
+the resolver's provenance of the spec. A spec handed to a child with
+`--resolved-sandbox-spec` carries no provenance; the parent that resolved
+it admitted it, so the child treats each default as unset.
 
 The Linux `local` column is realized by sandbox-core
 ([Local-Sandboxing-on-Linux](Local-Sandboxing-on-Linux.md)):
@@ -304,6 +346,48 @@ The lowering from `SandboxSpec` to each backend's native configuration
 (`sandbox_core::SessionSandboxConfig`, the Seatbelt profile, the AppContainer
 and Job Object settings, the devcontainer and VM launch requests) lives in a
 library crate beside that backend, not in `ah-cli`.
+
+### The enforcement table
+
+Admission's per-value decisions, its refusal messages and the capability
+report read one table (`ah_sandbox::enforcement`, SEC-892). It has one row
+per `[sandbox]` setting:
+
+- the configuration key, which is also the REST `sandbox` key, and the spec
+  field it sets;
+- the flag and the `AH_SANDBOX_*` variable that set it, where there is one;
+- the resolved default of the built-in `local` profile;
+- the state of each value on Linux `local`: _enforced_ (an end-to-end test
+  observes it from inside the sandbox), _unmeasured_ (no test has
+  measured it), _admitted-unenforced_ (admitted although no launcher
+  enforces it, because it asks for nothing beyond what every launch already
+  does) or _refused_;
+- whether the REST launch path carries the key to the agent's launcher:
+  _carried_, _carried except over ACP_ (`ah acp client` takes no sandbox
+  posture) or _not carried_.
+
+A refused value is refused unless it holds only as the unset default (the
+rule above). Admission reads a field's value states only for the rows whose
+matrix cell is until-enforced (`nesting`, `process`, `escape`); the other
+rows' cells are decided by the matrix above. The table lists those rows'
+states too, so that a report can read every setting from one place. A unit
+test checks that the two agree.
+
+**Create-time refusal (SEC-892).** A refusal is made when the launch is
+created, not only when it starts, on the command line and over REST:
+
+- `ah sandbox`, `ah agent start`, the direct launchers and `ah task create`
+  admit the spec before they create anything (`ah task create` before it
+  creates the task), with exit code `2`.
+- `POST /api/v1/tasks`, `POST /api/v1/sessions` and the ACP `session/new`
+  (whose `_meta.sandbox` is carried into the session) admit the spec their
+  `sandbox` resolves to before they create anything, with `400` (an error
+  for ACP) naming the spec field and the REST key
+  ([REST API § `sandbox`](../REST-Service/API.md)). Before that they refuse,
+  with `400`, a `sandbox` key that is not a sandbox setting, a `profile`
+  other than `local` or `disabled` (no other profile is forwarded to the
+  launch), and a key the REST launch path does not carry to the agent's
+  launcher.
 
 ## Crossing process boundaries
 
@@ -476,6 +560,43 @@ Windows admission is SBP-M5 and SBP-M6.
   workload creates a user namespace (`unshare -U`, a raw `clone` and
   `unshare` with `CLONE_NEWUSER` fail with `EPERM`) while `ptrace` still
   works, and with `containers = true` and on the host it creates one.
+- `allow_vms_no_is_refused_on_both_paths_naming_the_flag`,
+  `a_mmap_exec_restriction_is_refused_on_both_paths_naming_the_flag`,
+  `no_escape_is_refused_on_both_paths_naming_the_flag` and
+  `the_harmless_values_still_launch_on_both_paths` (same file), and
+  `t_ah_rest_job_refuses_settings_not_enforced_on_linux`
+  ([`sandbox_jobs_rest.rs`](../../crates/ah-cli/tests/sandbox_jobs_rest.rs))
+  (SEC-892): through the real `ah` binary, `ah sandbox`, `ah agent start`
+  and a REST `local-sandbox` job each refuse `vms = false`, a restricted
+  `mmap_exec` and `escape = denied`, from a flag or the configuration, with
+  a non-zero exit and an error naming the flag, and the command never runs;
+  `--allow-vms yes`, `--mmap-exec-policy allow` and the escape default
+  launch, and so does a job with no setting.
+- `allow_kvm_no_is_refused_when_set_and_admitted_as_the_default` and
+  `ah_task_create_refuses_before_creating_the_task` (same file) (SEC-892):
+  `allow-kvm = false` from a flag, a variable or the configuration is
+  refused on both paths naming `--allow-kvm`, while a launch that sets
+  nothing, whose `kvm` is `false` only as the default, and
+  `--allow-kvm yes` launch; `ah task create` refuses before it creates the
+  task.
+- `unknown_sandbox_keys_are_refused_naming_them`,
+  `a_sandbox_profile_other_than_local_or_disabled_is_refused_naming_it`,
+  `sandbox_keys_the_rest_path_does_not_carry_are_refused_naming_them` and
+  `values_the_linux_launcher_refuses_are_refused_at_creation`
+  ([`sandbox_create_time_refusals.rs`](../../crates/ah-rest-server/tests/sandbox_create_time_refusals.rs))
+  (SEC-892): through the real server over HTTP, `POST /api/v1/tasks` and
+  `POST /api/v1/sessions` answer `400` naming the key or field, and create
+  nothing, while the same request without it is created.
+- `session_new_carries_its_sandbox_into_the_session` and
+  `session_new_refuses_sandbox_settings_it_cannot_enforce_naming_them`
+  ([`sandbox_config_propagation.rs`](../../crates/ah-rest-server/tests/sandbox_config_propagation.rs))
+  (SEC-892): the ACP `session/new` stores the sandbox it is sent, under
+  `_meta.sandbox` and `params.sandbox`, and refuses by name what the launch
+  cannot enforce.
+- `the_enforcement_table_agrees_with_the_matrix`
+  ([`enforcement.rs`](../../crates/ah-sandbox/src/enforcement.rs)) (SEC-892):
+  every setting whose matrix cell is not until-enforced has the states the
+  cell implies.
 
 ## Workspace write boundary
 

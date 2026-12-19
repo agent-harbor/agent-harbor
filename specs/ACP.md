@@ -434,6 +434,7 @@ three parts) needs the operator's decision before it is specified.
 ## Behavioral Guarantees (What to Test)
 
 - `session/new` creates a sandboxed, path-preserving workspace when CoW is available; falls back to worktree or in-place per config.
+- `session/new` carries the sandbox the caller asks for (`_meta.sandbox`, or `params.sandbox` from older clients; the keys of the REST `sandbox`) into the session it creates, or refuses it with an error naming the key, before anything is created: the same create-time checks as `POST /api/v1/sessions` (SEC-892; [Sandbox-Spec § Backend admission](Sandboxing/Sandbox-Spec.md#backend-admission)).
 - `terminal/create` returns a `show-sandbox-execution` follower command and the sandboxed process is recorded via passthrough recorder.
 - `fs/*` methods mutate only the session workspace branch; snapshots remain isolated from the user’s original tree.
 - Model list is aggregated and prefixed; routing honors the prefix.

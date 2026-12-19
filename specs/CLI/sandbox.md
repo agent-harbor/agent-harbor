@@ -146,10 +146,14 @@ OVERRIDES (every launching command; applied over the profile under its
   values of `allow-containers`. It refuses, with
   `sandbox_field_not_enforced`, each value it does not enforce, naming the
   field and the value: `allow-vms no`, `debug no`, a `mmap-exec` policy
-  other than `allow` and a `mmap-exec` allowlist on both `ah sandbox` and
-  `ah agent start`. The defaults are always admitted, and so is
-  `allow-kvm yes`. Both values of `allow-escape` are admitted, though no
-  launcher reads it. It refuses an `io-max` throttle and a `confinement`
+  other than `allow`, a `mmap-exec` allowlist and `allow-escape = false`
+  (`--no-escape`) on both `ah sandbox` and `ah agent start`, and on the
+  REST `local-sandbox` jobs that run `ah sandbox`; the refusal also names
+  the flag and the configuration key (SEC-892). The defaults are always
+  admitted, and so is `allow-kvm yes`. `allow-kvm = false` is refused when
+  anything sets it, and admitted as the unset default (SEC-892). Every
+  launching command admits the spec before it creates anything:
+  `ah task create` before it creates the task (SEC-892). It refuses an `io-max` throttle and a `confinement`
   profile (which runs only through the grant router). The refusal applies
   however the value was set: a flag, an `AH_SANDBOX_*` variable, a
   configuration key or a profile.
@@ -258,11 +262,11 @@ as `ah sandbox` documents them.
 - `--allow-containers <BOOL>`:
   Enable rootless container runtime device access inside the sandbox (`/dev/fuse`, container storage directories). Host Docker sockets are never exposed. Defaults to the profile's `containers` (`true` for the built-in `local`). On Linux `local`, under both `ah sandbox` and `ah agent start` (with the launchers built on it), `yes` exposes the host's `/dev/fuse` and lets the workload create user namespaces, as a rootless runtime needs, and `no` hides `/dev/fuse` and denies the workload, and everything it starts, the creation of any namespace: `unshare -U` fails, and `unshare(2)` or `clone(2)` with a `CLONE_NEW*` flag fails with `EPERM` ([Local-Sandboxing-on-Linux § 9](../Sandboxing/Local-Sandboxing-on-Linux.md#9-nested-virtualization-optional-capability)). Nothing else the workload may do changes with it: `ptrace`, for one, follows `--debug`.
 - `--allow-vms <BOOL>`:
-  Permit nested virtual machine workloads inside the sandbox using user-mode networking. Defaults to the profile's `vm` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): no launcher reads it.
+  Permit nested virtual machine workloads inside the sandbox using user-mode networking. Defaults to the profile's `vm` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`), naming `--allow-vms`: no launcher reads it. `yes`, the default, is admitted: no Linux launch path stops a nested VM, so it asks for nothing more (SEC-892).
 - `--docker-api <BOOL>` `[status:approved]`:
   Start a Docker-compatible API for the sandbox (Linux, default `no`): a per-launch `podman system service` at `/run/docker.sock`. The workload gets `DOCKER_HOST`, `CONTAINER_HOST` and `DOCKER_CONFIG` pointing at it ([Local-Sandboxing-on-Linux § 23.1](../Sandboxing/Local-Sandboxing-on-Linux.md#231-a-docker-compatible-api-in-a-static-mode-sandbox-statusproposed)). It requires `--allow-containers yes`, and with `--allow-containers no` it fails with exit code `2`. On a host without podman, `newuidmap`/`newgidmap`, or a subordinate id range for the caller, the launch fails with exit code `1`, naming what is missing. Its container state lives in a fresh directory under `$XDG_STATE_HOME/agent-harbor/sandbox-containers/`, which is removed when the sandbox exits. With `--via-daemon` it is forwarded as the job's `sandbox.dockerApi`, and the state lives in the job's directory instead. The hidden `--container-state-dir <DIR>` flag, through which the daemon names that directory, is written only by the daemon and refused with `--via-daemon`, like the `--notification-drain-*` flags.
 - `--allow-kvm <BOOL>`:
-  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). `[status:approved]`, offered once the host-`/dev` exposure is fixed ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`. With `no`, `/dev/kvm` is hidden, and opening it in the sandbox fails. Today `no` hides nothing ([Local-Sandboxing-on-Linux § 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed)). Neither value exposes `vhost` or `vsock` devices. For `--via-daemon` jobs, an omitted value means `no`.
+  Expose `/dev/kvm` hardware acceleration device nodes when permitted (Linux). `[status:approved]`, offered once the host-`/dev` exposure is fixed ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)). Off unless the profile, the configuration or this flag turns it on (`sandbox.allow-kvm` defaults to `false`); it implies `--allow-vms yes`. With `no`, `/dev/kvm` is hidden, and opening it in the sandbox fails. Today `no` hides nothing ([Local-Sandboxing-on-Linux § 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed)), so on Linux `local` `--allow-kvm no`, and `allow-kvm = false` from a variable, a configuration key or a profile, is refused with exit code `2` (`sandbox_field_not_enforced`), naming `--allow-kvm`; the default, which nothing set, is admitted and reported as not enforced (SEC-892). Neither value exposes `vhost` or `vsock` devices. For `--via-daemon` jobs, an omitted value means `no`.
 - `--allow-nested-sandbox <BOOL>` `[status:proposed]`:
   Let the workload start its own `ah sandbox` (Linux, default `no`; an `ah sandbox` flag, not one of the shared override flags, since no other launching command offers nesting). The sandbox delegates a cgroup subtree below its own limits, in a cgroup namespace of its own, with a writable `cgroup2` at `/sys/fs/cgroup`; an `ah` inside detects it and uses it instead of the user manager, and its limits stay within this sandbox's ([Local-Sandboxing-on-Linux § 31](../Sandboxing/Local-Sandboxing-on-Linux.md#31-nested-sandboxes-statusproposed)). Only the outer sandbox's creator can allow it; there is no configuration key or environment variable. Without it, an `ah sandbox` inside fails, naming this flag. On a host whose cgroup v2 hierarchy is not mounted with `nsdelegate`, with `--allow-containers no` (a nested sandbox starts by creating the user namespace it denies), and on macOS and Windows, `yes` is refused; the refusal under `--allow-containers no` exits `2` (`sandbox_keys_conflict`) before anything starts. With `--via-daemon` it is forwarded as the job's `sandbox.allowNestedSandbox`.
 - `--seccomp <BOOL>`:
@@ -275,14 +279,14 @@ as `ah sandbox` documents them.
 - `--debug <BOOL>`:
   Allow in-sandbox debugging operations (e.g., `ptrace`, `/proc/<pid>/mem`). Confined strictly to child processes inside the sandbox session. Defaults to the profile's `debug` (`true` for the built-in `local`). On Linux `local`, `no` is refused with exit code `2` (`sandbox_field_not_enforced`): no seccomp filter denies `ptrace` there.
 - `--no-escape`:
-  Disable the supervisor-mediated escape hatch. Guarantees no interactive privilege escalation can be requested (recommended for CI pipelines and automated test runs). On Linux `local` both values are admitted; no launcher there reads it.
+  Disable the supervisor-mediated escape hatch. Guarantees no interactive privilege escalation can be requested. On Linux `local` no launcher reads it yet, so it is refused with exit code `2` (`sandbox_field_not_enforced`), naming `--no-escape` and the `allow-escape` key, and so is `allow-escape = false` from the configuration or a profile (`default-tight` among them). The default, the escape hatch allowed, is admitted there and grants nothing: no Linux launcher offers an escape hatch. With `--via-daemon` on Linux the flag is refused before the daemon is contacted. On macOS and Windows it is accepted as before (SEC-892).
 
 ### Memory & Executable Protection
 
-- `--mmap-exec-policy <deny-all|deny-with-allowlist|allow-all>`:
-  Policy governing executable memory mappings (`file-map-executable`). On Linux `local` a policy other than `allow` is refused with exit code `2` (`sandbox_field_not_enforced`): no launcher there reads it.
+- `--mmap-exec-policy <allow|deny-with-allowlist|deny>`:
+  Policy governing executable memory mappings (`file-map-executable`). On Linux `local` a policy other than `allow` is refused with exit code `2` (`sandbox_field_not_enforced`), naming `--mmap-exec-policy`: no launcher there reads it. `allow`, the default, is admitted (SEC-892).
 - `--mmap-exec-allow <PATH>`:
-  Allowlist paths permitted for executable mmaps when policy is set to `deny-with-allowlist`. May be repeated. On Linux `local` it is refused the same way.
+  Allowlist paths permitted for executable mmaps when policy is set to `deny-with-allowlist`. May be repeated. On Linux `local` it is refused the same way, under any policy, naming `--mmap-exec-allow` (SEC-892).
 
 ### Filesystem Isolation & Snapshots
 
@@ -329,8 +333,10 @@ The command is launched as a **sandbox job**, its stdout and stderr are
 streamed to this terminal, and `ah sandbox` exits with the job's exit status.
 Ctrl-C destroys the job. Piped (non-terminal) stdin of up to 1 MiB and this
 process's environment are forwarded to the job. The daemon runs the job
-through the same sandbox launcher as the direct path, always in static mode
-with the escape hatch disabled.
+through the same sandbox launcher as the direct path, always in static mode.
+Off Linux the job runs with the escape hatch disabled (`--no-escape`). On
+Linux, where `--no-escape` is refused until a launcher enforces it, the job
+runs with the default, which grants no escape hatch there (SEC-892).
 
 - `--via-daemon`:
   Run as a sandbox job of the local daemon (auto-started). Environment: `AH_SANDBOX_VIA_DAEMON=1`.

@@ -447,7 +447,9 @@ fails with `EROFS`, and passes after.
     accepted and ignored
     ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
     So is a `mmap-exec` policy other than `allow`, or an allowlist, which no
-    Linux launcher reads (`process.mmap_exec`).
+    Linux launcher reads (`process.mmap_exec`); the policy `allow`, the
+    default, is admitted, and the refusal names `--mmap-exec-policy` or
+    `--mmap-exec-allow` (SEC-892).
 
 - Prevent tracing/inspection of the supervisor/helper (they run outside and are non‑dumpable).
 
@@ -501,8 +503,15 @@ fails with `EROFS`, and passes after.
 - **Disabling VMs is refused.** `vms = false` (`--allow-vms no`) is read by
   no launcher, so on both `ah sandbox` and `ah agent start` it is refused
   before launch with exit code `2` (`sandbox_field_not_enforced`), naming
-  `nesting.vms` ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
-  `--allow-kvm yes` is admitted.
+  `nesting.vms` and `--allow-vms` ([Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
+  `vms = true`, the default, is admitted: no launch path stops a nested VM,
+  so it asks for nothing more (SEC-892). `--allow-kvm yes` is admitted.
+  `--allow-kvm no` is refused the same way, naming `nesting.kvm` and
+  `--allow-kvm`, because neither path hides `/dev/kvm` yet (§23.2); so is
+  `allow-kvm = false` from a variable, a configuration key or a profile.
+  The `local` default, `false`, is admitted when nothing set it: refusing
+  it would refuse every launch. It stays refused until §23.2's hiding lands
+  (SEC-892).
 
 - `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
   its container runtime.** (A nested `ah sandbox` is served by the opt‑in
@@ -595,9 +604,14 @@ fails with `EROFS`, and passes after.
 
 - **Refused toggles.** A value no Linux launch path enforces is refused
   before launch with exit code `2` (`sandbox_field_not_enforced`), naming the
-  field and the value, never ignored: `--debug no`, `--allow-containers no`,
-  `--allow-vms no`, a `--mmap-exec-policy` other than `allow` and
-  `--mmap-exec-allow` on every launch path. Both `ah sandbox` and
+  field and the value, never ignored: `--debug no`, `--allow-vms no`, a
+  `--mmap-exec-policy` other than `allow`, `--mmap-exec-allow` and
+  `--no-escape` on every launch path. The refusal names the flag and the
+  configuration key; `--allow-vms yes`, `--mmap-exec-policy allow` and the
+  escape default are admitted (SEC-892). `--allow-kvm no` is refused too,
+  and `allow-kvm = false` from any source; the unset default is admitted
+  (SEC-892). `--allow-containers no` is
+  enforced (§9), not refused. Both `ah sandbox` and
   `ah agent start` apply `--tmpfs-size`. The same values are refused from
   `AH_SANDBOX_*` variables, configuration keys and profiles
   ([CLI/sandbox.md](../CLI/sandbox.md),
@@ -891,6 +905,8 @@ fails with `EROFS`, and passes after.
 **VM mode**
 
 - QEMU with `-netdev user` by default; optional pass‑through of `/dev/kvm` when `--allow-kvm` is set; never expose arbitrary devices.
+
+- No launcher reads `vms` yet: a launch sets up nothing for it and stops no nested VM. So `vms = true`, the default, is admitted, and `vms = false` (`--allow-vms no`) is refused before launch, naming `--allow-vms` (§9; SEC-892).
 
 - Pre‑allow VM images dir; throttle via cgroups; keep snapshots in RW area.
 
@@ -1219,6 +1235,12 @@ networking. Everything else follows §23.2.
 `--allow-kvm no`. NixOS creates it `0666`. M8's `kvm_device_tester` passes
 whether the device is reachable or not
 ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
+
+**Until the hiding lands (SEC-892).** `--allow-kvm no`, and
+`allow-kvm = false` from any other source, is refused before launch on both
+`ah sandbox` and `ah agent start`, and at REST task creation, naming
+`--allow-kvm`. The unset default is admitted and reported as not enforced
+(§9; [Sandbox-Spec § Backend admission](Sandbox-Spec.md#backend-admission)).
 
 **Amended behavior.**
 

@@ -58,7 +58,8 @@ Non-goals:
 
 - Interactive terminals (PTY attach) and dynamic-mode read-approval prompts for
   sandbox jobs. Jobs are non-interactive: they always run in `static` sandbox
-  mode with the supervisor escape hatch disabled.
+  mode, and with no supervisor escape hatch: off Linux it is disabled
+  (`--no-escape`), and no Linux launcher offers one (SEC-892).
 - Re-implementing GARM's job/webhook/JIT model. The caller supplies the command.
 - Artifact storage. Logs are retained only for the tombstone window.
 
@@ -505,8 +506,15 @@ Signing rules:
 - `labels` — string map, ≤ 64 entries; keys `[a-z0-9._/-]{1,63}`, values ≤ 256
   chars. Used for filtering and as owner tags (R1).
 - `sandbox` — the non-interactive subset of the `ah sandbox` options.
-  Jobs always run in `static` mode with the escape hatch disabled
-  (`--no-escape`); dynamic mode is rejected. `[status:approved]` It gains
+  Jobs always run in `static` mode; dynamic mode is rejected. Off Linux they
+  also run with the escape hatch disabled (`--no-escape`). On Linux the
+  launcher refuses `--no-escape` until it enforces it, so a job runs with
+  the escape default, which grants nothing there: no Linux launcher offers
+  an escape hatch. A daemon whose configuration sets `allow-escape = false`,
+  `vm = false` or a restricted `mmap-exec` policy has each job refused by
+  its launcher, naming the flag, before the job's command runs
+  ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission);
+  SEC-892). `[status:approved]` It gains
   `dockerApi` (`--docker-api`), and an omitted `allowKvm` means `false` for a
   job (see [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved)).
   `[status:proposed]` `allowNestedSandbox` (`--allow-nested-sandbox`, default
@@ -970,7 +978,9 @@ status are specified in the CLI specification
   `CreateSandboxJobRequest` a REST caller sends. The `local-sandbox`
   substrate turns every job into a sandbox-launcher invocation through a
   single translation (`SandboxJobOptions` → launcher options). That
-  translation always enforces static mode and a disabled escape hatch.
+  translation always enforces static mode, and off Linux a disabled escape
+  hatch (on Linux the launcher refuses `--no-escape` until it enforces it;
+  SEC-892).
 - **One launcher.** The substrate runs the same sandbox launcher the
   in-process path uses, with the sanitized environment described in
   [Launch](#launch). A job launched from the CLI through the daemon, one
