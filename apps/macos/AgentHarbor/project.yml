@@ -11,6 +11,13 @@ options:
   tabWidth: 4
   usesTabs: false
 
+packages:
+  # The FSKit extension's open-record table, a local SwiftPM package beside the
+  # extension's sources (specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md
+  # § Open Records).
+  AgentHarborFSOpenRecords:
+    path: ../../../adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSOpenRecords
+
 targets:
   AgentHarbor:
     type: application
@@ -75,6 +82,7 @@ targets:
     dependencies:
       - framework: FSKit.framework
         embed: false
+      - package: AgentHarborFSOpenRecords
 
 schemes:
   AgentHarbor:

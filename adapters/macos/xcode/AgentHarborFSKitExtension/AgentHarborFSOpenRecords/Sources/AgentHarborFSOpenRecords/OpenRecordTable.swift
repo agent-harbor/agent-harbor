@@ -182,8 +182,9 @@ public struct OpenRecordTable: Sendable {
     }
 
     /// Retire every record of `item` and return them, oldest first. Used when
-    /// the item is reclaimed or removed: the caller closes each returned handle
-    /// in the core under the record's `registeredPid`.
+    /// the item is reclaimed; removing or renaming over an item retires none
+    /// of its records. The caller closes each returned handle in the core
+    /// under the record's `registeredPid`.
     public mutating func retireAll(of item: ItemKey) -> [OpenRecord] {
         recordsByItem.removeValue(forKey: item) ?? []
     }

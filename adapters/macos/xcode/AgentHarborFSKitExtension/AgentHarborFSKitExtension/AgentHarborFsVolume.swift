@@ -3,6 +3,7 @@
 @preconcurrency import FSKit
 import os
 import Darwin
+import AgentHarborFSOpenRecords
 
 @_silgen_name("af_register_process")
 func af_register_process(_ fs: UInt64, _ pid: UInt32, _ parent_pid: UInt32, _ uid: UInt32, _ gid: UInt32, _ out_pid: UnsafeMutablePointer<UInt32>?) -> Int32
@@ -161,17 +162,26 @@ func af_set_memory_limit(_ fs: UInt64, _ max_bytes: UInt64) -> Int32
 func af_capacity_bytes(_ fs: UInt64) -> UInt64
 
 @available(macOS 15.4, *)
-private struct ProcessIdentityKey: Hashable {
-    let pid: pid_t
-    let pidVersion: UInt32
-}
-
-@available(macOS 15.4, *)
 private struct ProcessIdentity {
     let pid: pid_t
     let pidVersion: UInt32
     let uid: uid_t
     let gid: gid_t
+
+    /// The key the caller's open records and its core registration are kept
+    /// under: `(pid, pidversion)`, so a later process that reuses the PID is a
+    /// different caller.
+    var key: CallerIdentityKey {
+        CallerIdentityKey(pid: pid, pidVersion: pidVersion)
+    }
+}
+
+/// The caller of one FSKit call, resolved once for that call: its identity
+/// key and the PID the core registered for it.
+@available(macOS 15.4, *)
+private struct ResolvedCaller {
+    let identity: CallerIdentityKey
+    let registeredPid: UInt32
 }
 
 @available(macOS 15.4, *)
@@ -201,18 +211,30 @@ class AgentHarborFsVolume: FSVolume {
         return output
     }
 
-    private func obtainHandle(for item: AgentHarborFsItem, wantsWrite: Bool) throws -> (handle: UInt64, pid: UInt32, transient: Bool) {
-        if let existing = handleStateQueue.sync(execute: { () -> (UInt64, UInt32?)? in
-            guard let handle = opensByItem[item.attributes.fileID]?.last else { return nil }
-            return (handle, handleToPid[handle])
+    /// The handle a read or write by the current caller runs on, the PID to run
+    /// it under, and whether the handle is transient (§ Open Records).
+    ///
+    /// The caller's own open record whose modes include `needed` serves the
+    /// operation, under the registered PID that opened it. A record of another
+    /// caller identity never serves it, whatever its modes. With no such
+    /// record, a transient handle is opened under the caller's registered PID
+    /// with exactly `needed`; `read` and `write` close a transient handle on
+    /// every exit path.
+    private func obtainHandle(
+        for item: AgentHarborFsItem,
+        needing needed: OpenRecordModes
+    ) throws -> (handle: UInt64, pid: UInt32, transient: Bool) {
+        let caller = resolveCaller()
+        let key = openRecordKey(of: item)
+        if let record = handleStateQueue.sync(execute: {
+            openRecords.selectRecord(for: key, identity: caller.identity, needing: needed)
         }) {
-            let pid = existing.1 ?? getCallingPid()
-            return (existing.0, pid, false)
+            return (record.handle, record.registeredPid, false)
         }
 
         var handle: UInt64 = 0
-        let pid = getCallingPid()
-        let optionsJson = "{\"read\":true,\"write\":\(wantsWrite)}"
+        let pid = caller.registeredPid
+        let optionsJson = needed.coreOpenOptionsJSON
         var result = {
             optionsJson.withCString { options_cstr in
                 af_open_by_id(fsHandle, pid, item.attributes.fileID.rawValue, options_cstr, &handle)
@@ -432,10 +454,13 @@ class AgentHarborFsVolume: FSVolume {
     private let logger = Logger(subsystem: "com.agentharbor.AgentHarborFS", category: "AgentHarborFsVolume")
 
     private let root: AgentHarborFsItem
-    private var processCache: [ProcessIdentityKey: UInt32] = [:] // caller identity -> registered PID
+    private var processCache: [CallerIdentityKey: UInt32] = [:] // caller identity -> registered PID
     private let processCacheLock = NSLock()
-    private var handleToPid: [UInt64: UInt32] = [:] // Map from handle ID to registered PID
-    private var opensByItem: [FSItem.Identifier: [UInt64]] = [:]
+    /// Every open core handle of a regular file: one record per FSKit open,
+    /// with the caller identity that opened it, its registered PID and its
+    /// modes (§ Open Records). It is the only store of open handles; `FSItem`
+    /// holds none. Read and written only on `handleStateQueue`.
+    private var openRecords = OpenRecordTable()
     private let handleStateQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.handleState")
 
     /// Item cache: FSKit requires the SAME FSItem object for the same file across
@@ -516,7 +541,7 @@ class AgentHarborFsVolume: FSVolume {
 
     /// Get or register a process and return the registered PID.
     private func getRegisteredPid(for identity: ProcessIdentity) -> UInt32 {
-        let key = ProcessIdentityKey(pid: identity.pid, pidVersion: identity.pidVersion)
+        let key = identity.key
 
         // Check cache under lock
         processCacheLock.lock()
@@ -560,19 +585,36 @@ class AgentHarborFsVolume: FSVolume {
         return registeredPid
     }
 
-    /// Get the registered PID for a handle.
-    private func getPidForHandle(_ handle: UInt64) -> UInt32 {
-        if let pid = handleStateQueue.sync(execute: { handleToPid[handle] }) {
-            return pid
-        }
-        let identity = getCallingProcessIdentity()
-        return getRegisteredPid(for: identity)
-    }
-
     /// Get the calling process PID, registering it if necessary.
     fileprivate func getCallingPid() -> UInt32 {
         let identity = getCallingProcessIdentity()
         return getRegisteredPid(for: identity)
+    }
+
+    /// Resolve the caller of the current FSKit call once: the identity its open
+    /// records are kept under and the PID the core registered for it.
+    private func resolveCaller() -> ResolvedCaller {
+        let identity = getCallingProcessIdentity()
+        return ResolvedCaller(identity: identity.key, registeredPid: getRegisteredPid(for: identity))
+    }
+
+    /// The key of `item`'s open records: the raw value of its file ID.
+    private func openRecordKey(of item: AgentHarborFsItem) -> OpenRecordTable.ItemKey {
+        item.attributes.fileID.rawValue
+    }
+
+    /// Close the handles of retired open records in the core, each under the
+    /// registered PID that opened it, whichever caller's call retired it.
+    /// `operation` names the FSKit call for the log.
+    private func closeRetiredRecords(_ records: [OpenRecord], operation: String) {
+        for record in records {
+            let result = af_close(fsHandle, record.registeredPid, record.handle)
+            if result != 0 {
+                logger.warning("\(operation, privacy: .public): failed to close handle \(record.handle), error: \(result)")
+            } else {
+                logger.debug("\(operation, privacy: .public): closed handle \(record.handle) under PID \(record.registeredPid)")
+            }
+        }
     }
 
 }
@@ -1090,22 +1132,11 @@ extension AgentHarborFsVolume: FSVolume.Operations {
             }
         }
 
-        let handlesToClose = handleStateQueue.sync { () -> [(UInt64, UInt32?)] in
-            let handles = opensByItem.removeValue(forKey: agentItem.attributes.fileID) ?? []
-            return handles.map { handle in
-                let pid = handleToPid.removeValue(forKey: handle)
-                return (handle, pid)
-            }
-        }
-        agentItem.userData = nil
-
-        for (handle, storedPid) in handlesToClose {
-            let pidForHandle = storedPid ?? getCallingPid()
-            let result = af_close(fsHandle, pidForHandle, handle)
-            if result != 0 {
-                logger.warning("reclaimItem: failed to close handle \(handle), error: \(result)")
-            }
-        }
+        // A reclaimed item has no opens left in the kernel: retire every
+        // record it still has.
+        let key = openRecordKey(of: agentItem)
+        let retired = handleStateQueue.sync { openRecords.retireAll(of: key) }
+        closeRetiredRecords(retired, operation: "reclaimItem")
 
         agentItem.data = nil
     }
@@ -1216,11 +1247,11 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         // we cannot hand the kernel a usable item. Swallowing the failure left
         // `createdNodeId` at 0, which produced an uncached item with
         // `fileID == .invalid` — and every such item aliases onto the single
-        // `opensByItem[.invalid]` bucket, so `obtainHandle` could return a handle
-        // belonging to a different file. We just created this item, so the core
-        // must be able to resolve it; failing here means genuine inconsistency,
-        // and reporting EIO is safer than publishing a poisoned identity. A later
-        // `lookupItem` re-resolves the item cleanly.
+        // `.invalid` key of the open-record table, so `obtainHandle` could
+        // select a record belonging to a different file. We just created this
+        // item, so the core must be able to resolve it; failing here means
+        // genuine inconsistency, and reporting EIO is safer than publishing a
+        // poisoned identity. A later `lookupItem` re-resolves the item cleanly.
         var createdNodeId: UInt64 = 0
         var _parentId: UInt64 = 0
         let createdResolveResult: Int32 = {
@@ -1290,7 +1321,8 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         // Resolve node ID and cache the new symlink item.
         //
         // Same contract as `createItem`: identity is not optional, and a
-        // swallowed failure aliases this item onto `opensByItem[.invalid]`.
+        // swallowed failure aliases this item onto the open-record table's
+        // `.invalid` key.
         var symlinkNodeId: UInt64 = 0
         var symlinkParentId: UInt64 = 0
         let symlinkResolveResult: Int32 = {
@@ -1409,10 +1441,10 @@ extension AgentHarborFsVolume: FSVolume.Operations {
 
         // Drop the adapter's cached view of the item we just removed.
         //
-        // `itemCache` and `opensByItem` are adapter-owned state; the core has no
-        // way to invalidate them. Nothing did: `itemDeactivationPolicy` opts into
-        // `deactivateItem` for removed items but that callback only logs, and
-        // neither `removeItem` nor `renameItem` touched the caches. A stale entry
+        // `itemCache` is adapter-owned state; the core has no way to invalidate
+        // it. Nothing did: `itemDeactivationPolicy` opts into `deactivateItem`
+        // for removed items but that callback only logs, and neither
+        // `removeItem` nor `renameItem` touched the cache. A stale entry
         // then RESURRECTS a deleted file — `unlink()` returns 0 and the very next
         // `stat()` still succeeds, because the lookup is answered from cache
         // instead of reaching the core's whiteout. Overlay makes this worse: a
@@ -1421,23 +1453,21 @@ extension AgentHarborFsVolume: FSVolume.Operations {
         forgetCachedItem(agentItem)
     }
 
-    /// Forget all adapter-side state for `item`, so the next lookup re-resolves
+    /// Forget the item cache's entry for `item`, so the next lookup re-resolves
     /// it through the core rather than answering from a stale cache.
+    ///
+    /// The item's open records stay. A file removed while open stays open for
+    /// the processes that hold it, as POSIX requires of an unlinked file: the
+    /// core keeps the node while a handle to it is open, the holders' reads
+    /// and writes keep running on their own records, their closes retire
+    /// those records, and reclaiming the item retires any that are left.
     ///
     /// Safe to call for an item that was never cached.
     private func forgetCachedItem(_ item: AgentHarborFsItem) {
-        let fileID = item.attributes.fileID
         let nodeId = item.id
         itemCacheQueue.sync {
             if itemCache[nodeId] === item {
                 itemCache.removeValue(forKey: nodeId)
-            }
-        }
-        handleStateQueue.sync {
-            if let handles = opensByItem.removeValue(forKey: fileID) {
-                for handle in handles {
-                    handleToPid.removeValue(forKey: handle)
-                }
             }
         }
     }
@@ -1682,12 +1712,13 @@ extension AgentHarborFsVolume: FSVolume.Operations {
                 if resolveRes != 0 || nodeId == 0 {
                     // Do NOT pack the entry with `.invalid`. Every entry that did
                     // so shared one identity, so the kernel bound them to one
-                    // vnode and `opensByItem[.invalid]` could serve a handle for a
-                    // different file — silently wrong content, which is worse than
-                    // an omission. The entry came from the core's own enumeration
-                    // and `af_getattr` above already answered for it, so a failure
-                    // here is a genuine internal inconsistency: log it loudly and
-                    // skip rather than publish a poisoned identity.
+                    // vnode and the open records under `.invalid` could serve a
+                    // handle for a different file — silently wrong content,
+                    // which is worse than an omission. The entry came from the
+                    // core's own enumeration and `af_getattr` above already
+                    // answered for it, so a failure here is a genuine internal
+                    // inconsistency: log it loudly and skip rather than publish
+                    // a poisoned identity.
                     let debugPath = String(decoding: entryPathBytes, as: UTF8.self)
                     logger.error(
                         "enumerateDirectory: af_resolve_id failed for \(debugPath) (result=\(resolveRes), nodeId=\(nodeId)); skipping entry rather than packing an invalid identity"
@@ -1816,21 +1847,18 @@ extension AgentHarborFsVolume: FSVolume.OpenCloseOperations {
             return
         }
 
-        let callingPid = getCallingPid()
+        // One open(2), one record (§ Open Records): the caller is resolved once,
+        // the core handle is opened under its registered PID with exactly the
+        // requested modes, and the record keeps all three. `FSVolume.OpenModes`
+        // and `OpenRecordModes` share FSKit's raw values (read 1, write 2).
+        let caller = resolveCaller()
+        let requested = OpenRecordModes(rawValue: modes.rawValue)
+        let optionsJson = requested.coreOpenOptionsJSON
 
-        // Map FSVolume.OpenModes to options JSON for FFI
         var handle: UInt64 = 0
-        let wantsRead = modes.contains(.read)
-        let wantsWrite = modes.contains(.write)
-        // Honor create/truncate intent when applicable: for FSKit, creation was done in createItem.
-        // Keep defaults false here.
-        let wantsCreate = false
-        let wantsTruncate = false
-        let optionsJson = "{\"read\":\(wantsRead),\"write\":\(wantsWrite),\"create\":\(wantsCreate),\"truncate\":\(wantsTruncate)}"
-
         let result: Int32 = withNullTerminatedCStr(agentItem.pathBytes) { cPath in
             optionsJson.withCString { options_cstr in
-                af_open(fsHandle, callingPid, cPath, options_cstr, &handle)
+                af_open(fsHandle, caller.registeredPid, cPath, options_cstr, &handle)
             }
         }
 
@@ -1843,17 +1871,15 @@ extension AgentHarborFsVolume: FSVolume.OpenCloseOperations {
             }
         }
 
-        let shouldSetUserData = handleStateQueue.sync { () -> Bool in
-            handleToPid[handle] = callingPid
-            var list = opensByItem[agentItem.attributes.fileID] ?? []
-            list.append(handle)
-            opensByItem[agentItem.attributes.fileID] = list
-            return list.count == 1
-        }
-        if shouldSetUserData {
-            agentItem.userData = handle
-        }
-        logger.debug("open: opened handle \(handle) for id=\(agentItem.attributes.fileID.rawValue) with PID \(callingPid)")
+        let record = OpenRecord(
+            handle: handle,
+            identity: caller.identity,
+            registeredPid: caller.registeredPid,
+            modes: requested
+        )
+        let key = openRecordKey(of: agentItem)
+        handleStateQueue.sync { openRecords.add(record, to: key) }
+        logger.debug("open: opened handle \(handle) for id=\(key) with PID \(caller.registeredPid)")
     }
 
     func closeItem(_ item: FSItem, modes: FSVolume.OpenModes) async throws {
@@ -1876,30 +1902,25 @@ extension AgentHarborFsVolume: FSVolume.OpenCloseOperations {
             return
         }
 
-        let popped = handleStateQueue.sync { () -> (UInt64, UInt32?, UInt64?)? in
-            guard var list = opensByItem[agentItem.attributes.fileID], let h = list.popLast() else {
-                return nil
-            }
-            opensByItem[agentItem.attributes.fileID] = list.isEmpty ? nil : list
-            let pid = handleToPid.removeValue(forKey: h)
-            let next = list.last
-            return (h, pid, next)
+        // `modes` is the union of the modes the item KEEPS open after this
+        // close, not the modes being closed (FSKit SDK header `FSVolume.h`,
+        // `closeItem:keepingModes:`); keeping no mode is the item's final
+        // close. The table picks the record this close ends from the kept
+        // modes and the closing caller (§ Open Records), and each retired
+        // handle is closed under the PID that opened it. Only the caller's
+        // identity is needed here, so the close registers nothing with the core.
+        let closingIdentity = getCallingProcessIdentity().key
+        let kept = OpenRecordModes(rawValue: modes.rawValue)
+        let key = openRecordKey(of: agentItem)
+        let retired = handleStateQueue.sync {
+            openRecords.retireOnClose(of: key, closingIdentity: closingIdentity, keeping: kept)
         }
-
-        guard let record = popped else {
-            logger.debug("close: no handle to close")
-            return
+        if retired.isEmpty {
+            logger.debug("close: no open record for id=\(key)")
         }
-        agentItem.userData = record.2
-
-        let pidForHandle = record.1 ?? getCallingPid()
-        let result = af_close(fsHandle, pidForHandle, record.0)
-
-        if result != 0 {
-            logger.warning("close: failed to close handle \(record.0), error: \(result)")
-            // Don't throw here as the item should still be considered closed
-        }
-        logger.debug("close: closed handle \(record.0)")
+        // A failed core close is logged, not thrown: the kernel has closed the
+        // file either way.
+        closeRetiredRecords(retired, operation: "close")
     }
 }
 
@@ -1941,7 +1962,7 @@ extension AgentHarborFsVolume: FSVolume.ReadWriteOperations {
 
         logger.debug("Read operation: \(agentItem.name), offset: \(offset), length: \(length)")
 
-        let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, wantsWrite: false)
+        let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, needing: .neededForRead)
         defer {
             if transient {
                 _ = af_close(fsHandle, pidForHandle, handle)
@@ -2019,7 +2040,7 @@ extension AgentHarborFsVolume: FSVolume.ReadWriteOperations {
 
         logger.debug("Write operation: \(agentItem.name), offset: \(offset), length: \(data.count)")
 
-        let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, wantsWrite: true)
+        let (handle, pidForHandle, transient) = try obtainHandle(for: agentItem, needing: .neededForWrite)
         defer {
             if transient {
                 _ = af_close(fsHandle, pidForHandle, handle)
