@@ -72,7 +72,11 @@ impl BackgroundControl for ManagedControl {
 fn spawn_interactive_subprocess(prompt: &str) -> (std::process::Child, u32, TerminalSession) {
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
-    let ws = libc::winsize {
+    // `mut` only for the pointer below: the libc crate declares openpty's
+    // `winp` as `*const winsize` on Linux (src/unix/linux_like) and as
+    // `*mut winsize` on macOS (src/unix/bsd/apple), and a `*mut` pointer
+    // satisfies both, where `&ws` compiles on Linux only.
+    let mut ws = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
@@ -85,7 +89,7 @@ fn spawn_interactive_subprocess(prompt: &str) -> (std::process::Child, u32, Term
             &raw mut slave_raw,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &ws,
+            &raw mut ws,
         )
     };
     assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
