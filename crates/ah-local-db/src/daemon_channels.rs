@@ -29,6 +29,22 @@ use sqlx::{AnyPool, Row};
 use crate::db_time::{db_now, db_now_plus};
 use crate::dialect::portable;
 
+/// The hub HA relations a hosted database keeps out of the request login's
+/// reach (SEC-890; `specs/Hosted-Tenant-Isolation.md`, "Hub HA relations",
+/// class N): the presence rows, the executor route rows and the
+/// pre-warm claims. Multi-replica mode runs only on a single-owner hub, so no
+/// hosted serving path reads or writes them.
+///
+/// `ah-migrate` revokes every privilege of the request login and of PUBLIC on
+/// each, and the real-hosted boot (`ah-rest-server`'s dependency builder)
+/// refuses to start while the request login holds any table or column
+/// privilege on one of them.
+pub const HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES: [&str; 3] = [
+    "daemon_channels",
+    "executor_session_routes",
+    "prewarm_claims",
+];
+
 /// The replica holding a daemon's reverse stream, as its live row says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonChannelOwner {
