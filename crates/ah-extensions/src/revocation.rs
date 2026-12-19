@@ -146,6 +146,11 @@ impl RevocationList {
     /// Add (or replace) a revocation for `(name, version[, content_hash])`,
     /// de-duplicating by the same match key, and persist to `dir`'s
     /// `revocations.toml`. Returns the resulting list.
+    ///
+    /// Single-tenant hosts only, such as the CLI: nothing here knows whose
+    /// revocation it is. A multi-tenant server writes through
+    /// [`crate::tenant_store::ServerExtensionStores`], which chooses the list
+    /// per tenant, or refuses, first.
     pub fn revoke_and_save(
         dir: &Path,
         name: &str,
@@ -194,6 +199,11 @@ impl RevocationList {
     ///   propagation) always survives;
     /// - **write-only-on-change** — the file is left untouched when nothing new
     ///   is added, so a re-install performs no spurious write.
+    ///
+    /// Single-tenant hosts only, such as the CLI: nothing here knows whose
+    /// revocation it is. A multi-tenant server writes through
+    /// [`crate::tenant_store::ServerExtensionStores`], which chooses the list
+    /// per tenant, or refuses, first.
     pub fn merge_entries_for_name(
         dir: &Path,
         incoming: &RevocationList,

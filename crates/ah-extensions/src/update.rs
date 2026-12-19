@@ -272,6 +272,11 @@ fn resolve_policies(
 /// because a plan is a description of a moment: another install may have moved
 /// the record, and the artifact handed to this call is not necessarily the one
 /// that was evaluated.
+///
+/// Single-tenant hosts only, such as the CLI: nothing here knows whose write
+/// this is. A multi-tenant server writes through
+/// [`crate::tenant_store::ServerExtensionStores`], which chooses the root per
+/// tenant, or refuses, first.
 pub fn apply_update(
     plan: &PlannedUpdate,
     request: InstallRequest<'_>,

@@ -446,6 +446,11 @@ impl InstallOutcome {
 /// Every validation that can refuse the whole artifact happens before a single
 /// byte is written. After that the commit is a rename sequence with a journal;
 /// see the module documentation for the exact failure behaviour.
+///
+/// Single-tenant hosts only, such as the CLI: nothing here knows whose write
+/// this is. A multi-tenant server writes through
+/// [`crate::tenant_store::ServerExtensionStores`], which chooses the root per
+/// tenant, or refuses, first.
 pub fn install_verified_extension(
     request: InstallRequest<'_>,
 ) -> Result<InstallOutcome, InstallError> {

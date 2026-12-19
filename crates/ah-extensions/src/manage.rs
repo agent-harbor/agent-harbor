@@ -449,7 +449,7 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extension> {
 /// Installation is host-specific, unlike structural Marketplace inspection.
 /// This preflight occurs before store/config mutation; it does not implement
 /// atomic installation, approve requests, or assert runtime availability.
-fn validate_host_compatibility(extra: &Extension) -> Result<()> {
+pub(crate) fn validate_host_compatibility(extra: &Extension) -> Result<()> {
     for part in extra.active_proxy_inspection() {
         if !crate::active_proxy::host_compatible(&part.manifest) {
             bail!(
@@ -581,6 +581,11 @@ pub fn write_extras_default(
 /// Add `name` to the `[extensions] default` set at `scope`. When `from` is set, the
 /// tree is added-from-file into the store first; otherwise `name` must already
 /// exist in the store.
+///
+/// Single-tenant hosts only, such as the CLI: it writes the host's own
+/// configuration and the server-wide store, which every tenant of a
+/// multi-tenant server reads. A multi-tenant server enables, installs and
+/// purges for a tenant through [`crate::tenant_store::ServerExtensionStores`].
 pub fn add_extra(
     paths: &Paths,
     name: &str,
@@ -625,6 +630,11 @@ pub fn add_extra(
 
 /// Remove `name` from the `[extensions] default` set at `scope`, optionally purging
 /// the Extension's files from the store.
+///
+/// Single-tenant hosts only, such as the CLI: it writes the host's own
+/// configuration and the server-wide store, which every tenant of a
+/// multi-tenant server reads. A multi-tenant server enables, installs and
+/// purges for a tenant through [`crate::tenant_store::ServerExtensionStores`].
 pub fn remove_extra(
     paths: &Paths,
     name: &str,
@@ -650,6 +660,11 @@ pub fn remove_extra(
 ///    its Ed25519 signature verified against the registry trust anchor *before*
 ///    it reduces to add-from-file. No separate download-and-apply code.
 /// 3. neither — an error explaining how to supply a source.
+///
+/// Single-tenant hosts only, such as the CLI: it writes the host's own
+/// configuration and the server-wide store, which every tenant of a
+/// multi-tenant server reads. A multi-tenant server enables, installs and
+/// purges for a tenant through [`crate::tenant_store::ServerExtensionStores`].
 pub fn install_extra(
     paths: &Paths,
     spec: &str,

@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Tenancy for the installed Extension store and the launch revocation list.
+//! Tenancy for the installed Extension store, the launch revocation list, the
+//! enablement configuration and the staged UI plugins.
 //!
 //! # Why this exists
 //!
@@ -11,11 +12,19 @@
 //! a launch runs whatever the store holds under that name when the session
 //! starts (`specs/REST-Service/API.md`: a relaunch "resolves the stored request
 //! again against the Extension store of that moment"). With one tenant, that is
-//! the intended model. On a multi-tenant server the store (`$AH_HOME/extensions`)
-//! and its revocation list are **server-wide**. An install or a revocation
-//! written there for one organization would change what every organization
-//! launches, and one organization's administrator could withdraw an Extension
-//! for all of them.
+//! the intended model. On a multi-tenant server, three things an install writes
+//! are **server-wide**, and every organization reads them:
+//!
+//! - the store (`$AH_HOME/extensions`) and its revocation list: an install or a
+//!   revocation for one organization would change what every organization
+//!   launches, and one organization's administrator could withdraw an Extension
+//!   for all of them;
+//! - the server's own configuration, whose `[extensions] default` set every
+//!   organization's sessions merge: enabling an Extension there for one
+//!   organization enables it for all;
+//! - the plugin host's plugins directory, where a UI plugin is staged under its
+//!   plugin id: one organization's plugin would replace, or block, another's of
+//!   the same id.
 //!
 //! # Writes
 //!
@@ -39,11 +48,41 @@
 //!   write is **refused** with [`TenantStoreError::PerTenantStoreRequired`],
 //!   because the only store is the one every tenant launches from. This is what
 //!   `specs/Extensions.md` promises today ("installing an Extension on a
-//!   multi-tenant server is not offered yet"). The per-tenant store is opt-in
-//!   so that a server turns it on only once its launch path reads it;
+//!   multi-tenant server is not offered yet");
 //! - a write to the server-wide store is the **server operator's** alone; a
 //!   tenant's administrator is refused with
 //!   [`TenantStoreError::ServerWideRequiresOperator`].
+//!
+//! # Enablement
+//!
+//! Enabling an Extension is configuration. [`ServerExtensionStores::enablement_target`]
+//! says where it goes. On a single-tenant server, and for the operator
+//! enabling an Extension for every tenant, that is the server's own
+//! configuration ([`crate::manage::add_extra`]). A tenant on a multi-tenant
+//! server enables in **its own** `extensions` configuration fragment
+//! ([`ServerExtensionStores::enable_for_tenant`],
+//! [`ServerExtensionStores::disable_for_tenant`]): the same per-organization
+//! fragment an install records its grants in, which only that tenant's sessions
+//! merge. The name is resolved the way the tenant's launches resolve it, its
+//! own store first, so a tenant enables, and is warned about, its own copy of
+//! an Extension and never another tenant's.
+//!
+//! # UI plugins
+//!
+//! A UI plugin of an Extension in the server-wide store is staged at
+//! `<plugins dir>/<plugin id>`, where the plugin host discovers it. One of a
+//! tenant's own Extensions is staged at
+//! `<plugins dir>/.tenants/<tenant id>/<plugin id>`
+//! ([`ServerExtensionStores::plugin_stage_root`],
+//! [`ServerExtensionStores::stage_ui_plugins`],
+//! [`ServerExtensionStores::unstage_ui_plugin`]). Staging and unstaging touch
+//! that one directory: two tenants' plugins of one id never replace or block
+//! each other, and an operator's plugin is never replaced by a tenant's. A
+//! plugin id that is not one plain path component is refused, so no id reaches
+//! another tenant's directory. The plugin host discovers only
+//! `<plugins dir>/<plugin id>`, so a tenant's staged plugin is inert until the
+//! host serves each tenant its own plugins first and then the server-wide ones
+//! ([`ServerExtensionStores::plugin_roots`]).
 //!
 //! # Launch
 //!
@@ -60,14 +99,29 @@
 //! so no name resolves outside the root it is looked up in
 //! ([`crate::store::DirExtensionStore`]).
 //!
-//! The install and revocation entry points that take a bare root
+//! # What a multi-tenant server must do
+//!
+//! The entry points that take a bare root or the server's own configuration
 //! ([`crate::install_verified_extension`], [`crate::apply_update`],
 //! [`RevocationList::revoke_and_save`],
-//! [`RevocationList::merge_entries_for_name`]) keep their meaning for a
-//! single-tenant host such as the CLI. A server that may run multi-tenant writes
-//! through the methods here, which choose the root, or refuse, first, and
-//! launches from [`ServerExtensionStores::launch_roots`] and
-//! [`ServerExtensionStores::launch_revocations`].
+//! [`RevocationList::merge_entries_for_name`], [`crate::manage::add_extra`],
+//! [`crate::manage::remove_extra`], [`crate::manage::install_extra`]) keep
+//! their meaning for a single-tenant host such as the CLI. A multi-tenant
+//! server must not call them for a tenant: nothing in them knows whose write it
+//! is. It writes, enables and stages through the methods here, which choose
+//! the place, or refuse, first, and launches from
+//! [`ServerExtensionStores::launch_roots`] and
+//! [`ServerExtensionStores::launch_revocations`]. Until every one of those
+//! paths does, the per-tenant store stays [`PerTenantStore::Disabled`], so
+//! each tenant write is refused rather than half-isolated.
+//!
+//! Turning the per-tenant store on does not move what is already server-wide.
+//! A server that ran multi-tenant before these rules may hold trees, enablement
+//! and revocations that tenants wrote to the server-wide store, and those now
+//! bind every tenant as the operator's. Its operator reviews the server-wide
+//! store, the server's `[extensions]` configuration and the plugins directory
+//! first; each organization's install records (`extensions.<name>.installed`
+//! in its fragment) say which organization installed which name.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -78,7 +132,8 @@ use anyhow::Context;
 
 use crate::grants::{RepositoryNarrowing, RuntimeSupport, TrustedGrants};
 use crate::install::{
-    FragmentStore, InstallError, InstallOutcome, InstallRequest, install_verified_extension,
+    FragmentGeneration, FragmentStore, InstallError, InstallOutcome, InstallRequest,
+    install_verified_extension,
 };
 use crate::market::VerifiedArtifact;
 use crate::revocation::RevocationList;
@@ -228,6 +283,13 @@ pub enum PerTenantStore {
     Disabled,
     /// Each tenant writes, and launches from, its own store under the server
     /// root, over the operator's server-wide store.
+    ///
+    /// Safe only once the server writes, enables, stages UI plugins and
+    /// launches for tenants through [`ServerExtensionStores`] and nothing else,
+    /// and once its operator has reviewed what tenants may already have written
+    /// server-wide (the module documentation, "What a multi-tenant server must
+    /// do"). Before that, a tenant's install would be isolated in the store but
+    /// not in the configuration or the plugins directory.
     Enabled,
 }
 
@@ -239,6 +301,36 @@ pub enum StoreScope {
     OwnTenant,
     /// The server-wide store that every tenant launches from.
     ServerWide,
+}
+
+/// Where an Extension's enablement is written
+/// ([`ServerExtensionStores::enablement_target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnablementTarget {
+    /// The server's own configuration (`[extensions] default` in its config
+    /// files, [`crate::manage::add_extra`]). Every tenant of a multi-tenant
+    /// server merges it, so only a single-tenant server and the operator
+    /// write it.
+    ServerConfig,
+    /// The tenant's own `extensions` configuration fragment
+    /// (`extensions.<name>.enabled`, [`ServerExtensionStores::enable_for_tenant`]),
+    /// which only that tenant's sessions merge.
+    TenantFragment(TenantId),
+}
+
+/// What [`ServerExtensionStores::enable_for_tenant`] enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantEnablement {
+    /// The tenant whose fragment now enables the Extension.
+    pub tenant: TenantId,
+    /// The directory the tenant's launches resolve the Extension to: its own
+    /// store's copy when it has one, else the server-wide copy.
+    pub store_dir: PathBuf,
+    /// Whether that copy is privileged ([`crate::Extension::is_privileged`]),
+    /// for the caller's warning.
+    pub privileged: bool,
+    /// The fragment's generation once the enablement is in it.
+    pub generation: FragmentGeneration,
 }
 
 /// Why a store write was refused before anything was written.
@@ -309,9 +401,43 @@ pub enum TenantWriteError {
     /// The update was refused or failed ([`crate::update`]).
     #[error(transparent)]
     Update(#[from] UpdateError),
+    /// No store searched holds an Extension of that name; nothing was written.
+    #[error("{}", not_installed_phrase(.name, .tenant, .server_wide))]
+    NotInstalled {
+        /// The Extension name asked for.
+        name: String,
+        /// The tenant whose own store was searched, if one was.
+        tenant: Option<TenantId>,
+        /// Whether the server-wide store was searched.
+        server_wide: bool,
+    },
+    /// The Extension or UI plugin is installed but cannot be used as asked
+    /// (an unloadable manifest, a part this host cannot run, a UI plugin id
+    /// that cannot name a directory); nothing was written.
+    #[error("{0:#}")]
+    Invalid(anyhow::Error),
+    /// Reading or committing the tenant's `extensions` configuration fragment
+    /// failed; a conflict means another write committed first and nothing of
+    /// this one was kept ([`crate::install::FragmentStore`]).
+    #[error(transparent)]
+    Fragment(InstallError),
     /// Reading or writing the store or a revocation list failed.
     #[error("{0:#}")]
     Store(anyhow::Error),
+}
+
+/// How a [`TenantWriteError::NotInstalled`] names what was searched.
+fn not_installed_phrase(name: &str, tenant: &Option<TenantId>, server_wide: &bool) -> String {
+    match (tenant, server_wide) {
+        (Some(tenant), true) => format!(
+            "Extension '{name}' is installed neither in the store of tenant '{tenant}' nor in \
+             the server-wide store"
+        ),
+        (Some(tenant), false) => {
+            format!("Extension '{name}' is not installed in the store of tenant '{tenant}'")
+        }
+        (None, _) => format!("Extension '{name}' is not installed in the server-wide store"),
+    }
 }
 
 impl TenantWriteError {
@@ -368,6 +494,15 @@ impl<'a> TenantInstallRequest<'a> {
 /// contains a `.`, so no store lookup or listing of the server-wide root can
 /// reach it ([`crate::store::DirExtensionStore`]).
 pub const TENANTS_DIR: &str = ".tenants";
+
+/// Whose place a write may change, as [`ServerExtensionStores::placement`]
+/// decides it.
+enum Placement {
+    /// The server-wide store (and the server-wide plugin directory).
+    ServerWide,
+    /// The given tenant's own store (and its own plugin directory).
+    Tenant(TenantId),
+}
 
 /// The installed Extension store of one server, with the tenancy rules that say
 /// where each write may land and what each launch reads.
@@ -446,28 +581,28 @@ impl ServerExtensionStores {
         self.server_root.join(TENANTS_DIR).join(tenant.as_str())
     }
 
-    /// The store root a write by `caller` for `scope` lands in: the directory an
-    /// install materializes `<name>/` into, and whose `revocations.toml` a
-    /// revocation edits. Refused when the write would reach a store the caller
-    /// may not change.
-    pub fn write_root(
+    /// Whose store a write by `caller` for `scope` may change: the one decision
+    /// that [`Self::write_root`] and [`Self::plugin_stage_root`] project onto a
+    /// directory, so the installed tree, its revocations and its staged UI
+    /// plugins can never land in different tenants' places.
+    fn placement(
         &self,
         caller: &StoreCaller,
         scope: StoreScope,
-    ) -> Result<PathBuf, TenantStoreError> {
+    ) -> Result<Placement, TenantStoreError> {
         match self.tenancy {
             // One tenant: the server-wide store is that tenant's store.
-            ServerTenancy::SingleTenant => Ok(self.server_root.clone()),
+            ServerTenancy::SingleTenant => Ok(Placement::ServerWide),
             ServerTenancy::MultiTenant => match scope {
                 // What every tenant launches is the operator's to change.
-                StoreScope::ServerWide if caller.is_operator() => Ok(self.server_root.clone()),
+                StoreScope::ServerWide if caller.is_operator() => Ok(Placement::ServerWide),
                 StoreScope::ServerWide => Err(TenantStoreError::ServerWideRequiresOperator {
                     tenant: caller.tenant().cloned(),
                 }),
                 StoreScope::OwnTenant => {
                     let tenant = caller.tenant().ok_or(TenantStoreError::TenantRequired)?;
                     match self.per_tenant {
-                        PerTenantStore::Enabled => Ok(self.tenant_root(tenant)),
+                        PerTenantStore::Enabled => Ok(Placement::Tenant(tenant.clone())),
                         // No store of its own: the write would land in the
                         // store every tenant launches from.
                         PerTenantStore::Disabled => Err(TenantStoreError::PerTenantStoreRequired {
@@ -479,15 +614,270 @@ impl ServerExtensionStores {
         }
     }
 
-    /// The tenant store a launch for `tenant` reads before the server-wide one:
-    /// only a multi-tenant server with the per-tenant store enabled has one.
-    fn tenant_launch_root(&self, tenant: Option<&TenantId>) -> Option<PathBuf> {
-        match (self.tenancy, self.per_tenant, tenant) {
-            (ServerTenancy::MultiTenant, PerTenantStore::Enabled, Some(tenant)) => {
-                Some(self.tenant_root(tenant))
+    /// The store root a write by `caller` for `scope` lands in: the directory an
+    /// install materializes `<name>/` into, and whose `revocations.toml` a
+    /// revocation edits. Refused when the write would reach a store the caller
+    /// may not change.
+    pub fn write_root(
+        &self,
+        caller: &StoreCaller,
+        scope: StoreScope,
+    ) -> Result<PathBuf, TenantStoreError> {
+        Ok(self.store_root_of(&self.placement(caller, scope)?))
+    }
+
+    /// The store root of `placement`.
+    fn store_root_of(&self, placement: &Placement) -> PathBuf {
+        match placement {
+            Placement::ServerWide => self.server_root.clone(),
+            Placement::Tenant(tenant) => self.tenant_root(tenant),
+        }
+    }
+
+    /// The directory, under the plugin host's `plugins_dir`, that `caller`'s UI
+    /// plugins for `scope` are staged in: `plugins_dir` itself for the
+    /// server-wide store, `<plugins_dir>/.tenants/<tenant id>` for a tenant's
+    /// own store. Refused exactly when [`Self::write_root`] is, since a plugin
+    /// is staged from the tree that write installed.
+    pub fn plugin_stage_root(
+        &self,
+        caller: &StoreCaller,
+        scope: StoreScope,
+        plugins_dir: &Path,
+    ) -> Result<PathBuf, TenantStoreError> {
+        Ok(plugin_root_of(&self.placement(caller, scope)?, plugins_dir))
+    }
+
+    /// The plugin directories a plugin host serves to `tenant`'s sessions,
+    /// highest priority first: the tenant's own staged plugins (multi-tenant,
+    /// per-tenant store enabled), then the server-wide ones in `plugins_dir`.
+    /// A plugin id staged in both is the tenant's own for that tenant, as a
+    /// tenant's Extension shadows the server-wide one of its name
+    /// ([`Self::launch_roots`]). No tenant is ever served another's.
+    pub fn plugin_roots(&self, tenant: Option<&TenantId>, plugins_dir: &Path) -> Vec<PathBuf> {
+        let mut roots = Vec::with_capacity(2);
+        roots.extend(
+            self.own_store_tenant(tenant)
+                .map(|tenant| plugin_root_of(&Placement::Tenant(tenant.clone()), plugins_dir)),
+        );
+        roots.push(plugins_dir.to_path_buf());
+        roots
+    }
+
+    /// Stage the UI plugins of the Extension `name`, as installed in the store
+    /// `caller` may write for `scope`, where the plugin host finds them: each
+    /// plugin's directory is copied to `<stage root>/<plugin id>`
+    /// ([`Self::plugin_stage_root`]), replacing what that one directory held.
+    /// Returns the staged directories by plugin id.
+    ///
+    /// The tree staged is the one in that same store, never another store's: a
+    /// tenant stages its own copy of `name`, the operator the server-wide copy.
+    /// Every plugin id must name one directory: a single portable path
+    /// component that does not start with `.`, which keeps [`TENANTS_DIR`], `..`
+    /// and hidden entries out of reach. One that does not refuses the whole
+    /// call before anything is staged. Only regular files and directories are
+    /// copied, and a plugin whose copy fails is removed rather than left half
+    /// staged. Plugins that a previous revision of `name` staged and this one
+    /// dropped are the caller's to remove ([`Self::unstage_ui_plugin`]).
+    pub fn stage_ui_plugins(
+        &self,
+        caller: &StoreCaller,
+        scope: StoreScope,
+        name: &str,
+        plugins_dir: &Path,
+    ) -> Result<BTreeMap<String, PathBuf>, TenantWriteError> {
+        let placement = self.placement(caller, scope)?;
+        check_extension_name(name)?;
+        let store_dir = DirExtensionStore::new(vec![self.store_root_of(&placement)])
+            .extension_dir(name)
+            .ok_or_else(|| TenantWriteError::NotInstalled {
+                name: name.to_string(),
+                tenant: match &placement {
+                    Placement::Tenant(tenant) => Some(tenant.clone()),
+                    Placement::ServerWide => None,
+                },
+                server_wide: matches!(placement, Placement::ServerWide),
+            })?;
+        let extension = crate::load_extension(&store_dir)
+            .with_context(|| {
+                format!(
+                    "failed to load Extension '{name}' from {}",
+                    store_dir.display()
+                )
+            })
+            .map_err(TenantWriteError::Invalid)?;
+        let plugins = extension.ui_plugin_ids();
+        for plugin_id in plugins.values() {
+            check_plugin_id(plugin_id)?;
+        }
+        let stage_root = plugin_root_of(&placement, plugins_dir);
+        let mut staged = BTreeMap::new();
+        for (path, plugin_id) in plugins {
+            let dest = stage_root.join(plugin_id);
+            replace_tree(&store_dir.join(path), &dest)
+                .with_context(|| {
+                    format!(
+                        "failed to stage UI plugin '{plugin_id}' of '{name}' into {}",
+                        dest.display()
+                    )
+                })
+                .map_err(TenantWriteError::Store)?;
+            staged.insert(plugin_id.clone(), dest);
+        }
+        Ok(staged)
+    }
+
+    /// Remove the UI plugin staged as `plugin_id` from the plugin directory
+    /// `caller` may write for `scope` ([`Self::plugin_stage_root`]), and nothing
+    /// else: no other tenant's plugin and, for a tenant, no server-wide one.
+    /// Returns whether one was staged there. `plugin_id` is checked as
+    /// [`Self::stage_ui_plugins`] checks it.
+    pub fn unstage_ui_plugin(
+        &self,
+        caller: &StoreCaller,
+        scope: StoreScope,
+        plugins_dir: &Path,
+        plugin_id: &str,
+    ) -> Result<bool, TenantWriteError> {
+        let stage_root = self.plugin_stage_root(caller, scope, plugins_dir)?;
+        check_plugin_id(plugin_id)?;
+        let dir = stage_root.join(plugin_id);
+        remove_entry(&dir)
+            .with_context(|| {
+                format!(
+                    "failed to unstage UI plugin '{plugin_id}' from {}",
+                    dir.display()
+                )
+            })
+            .map_err(TenantWriteError::Store)
+    }
+
+    /// Where `caller`'s enablement of an Extension for `scope` is written.
+    ///
+    /// Enabling is configuration, not a store write, so it follows its own
+    /// rule. On a single-tenant server, and for the operator enabling an
+    /// Extension for every tenant, it is the server's own configuration
+    /// ([`EnablementTarget::ServerConfig`], [`crate::manage::add_extra`]). A
+    /// tenant on a multi-tenant server enables in its own `extensions`
+    /// configuration fragment ([`EnablementTarget::TenantFragment`],
+    /// [`Self::enable_for_tenant`]), whether or not it has a store of its own:
+    /// enabling an operator's Extension for one tenant changes nothing for the
+    /// others, while a write to the server's configuration would enable it for
+    /// all of them.
+    pub fn enablement_target(
+        &self,
+        caller: &StoreCaller,
+        scope: StoreScope,
+    ) -> Result<EnablementTarget, TenantStoreError> {
+        match (self.tenancy, scope) {
+            (ServerTenancy::SingleTenant, _) => Ok(EnablementTarget::ServerConfig),
+            (ServerTenancy::MultiTenant, StoreScope::ServerWide) if caller.is_operator() => {
+                Ok(EnablementTarget::ServerConfig)
             }
+            (ServerTenancy::MultiTenant, StoreScope::ServerWide) => {
+                Err(TenantStoreError::ServerWideRequiresOperator {
+                    tenant: caller.tenant().cloned(),
+                })
+            }
+            (ServerTenancy::MultiTenant, StoreScope::OwnTenant) => caller
+                .tenant()
+                .cloned()
+                .map(EnablementTarget::TenantFragment)
+                .ok_or(TenantStoreError::TenantRequired),
+        }
+    }
+
+    /// Enable the Extension `name` for the tenant `caller` acts for, in that
+    /// tenant's own `extensions` configuration fragment.
+    ///
+    /// `name` is resolved the way the tenant's launches resolve it
+    /// ([`Self::launch_store`]): the tenant's own store first, then the
+    /// server-wide store. The Extension found there is loaded and checked
+    /// against this host before anything is written, and the result says which
+    /// copy was found and whether it is privileged. Then
+    /// `extensions.<name>.enabled = true` is committed to `fragment`, the
+    /// caller's tenant's fragment ([`crate::fragment`]), by compare-and-swap,
+    /// retried a few times when a concurrent write moved it. The server's own
+    /// configuration is never read or written, so no other tenant's enabled set
+    /// changes.
+    ///
+    /// Refused with [`TenantStoreError::TenantRequired`] for a caller that acts
+    /// for no tenant. Which fragment to pass is the server's to get right: the
+    /// one its sessions for `caller`'s tenant merge.
+    pub fn enable_for_tenant(
+        &self,
+        caller: &StoreCaller,
+        name: &str,
+        fragment: &dyn FragmentStore,
+    ) -> Result<TenantEnablement, TenantWriteError> {
+        let tenant = caller.tenant().ok_or(TenantStoreError::TenantRequired)?;
+        check_extension_name(name)?;
+        let store_dir = self.launch_store(Some(tenant)).extension_dir(name).ok_or_else(|| {
+            TenantWriteError::NotInstalled {
+                name: name.to_string(),
+                tenant: self.own_store_tenant(Some(tenant)).cloned(),
+                server_wide: true,
+            }
+        })?;
+        let extension = crate::load_extension(&store_dir)
+            .with_context(|| {
+                format!(
+                    "failed to load Extension '{name}' from {}",
+                    store_dir.display()
+                )
+            })
+            .and_then(|extension| {
+                crate::manage::validate_host_compatibility(&extension)?;
+                Ok(extension)
+            })
+            .map_err(TenantWriteError::Invalid)?;
+        let generation = edit_fragment(fragment, name, |document, _| {
+            crate::fragment::per_extra_entry(document, name)
+                .insert("enabled".to_string(), serde_json::Value::Bool(true));
+        })?;
+        Ok(TenantEnablement {
+            tenant: tenant.clone(),
+            store_dir,
+            privileged: extension.is_privileged(),
+            generation,
+        })
+    }
+
+    /// Withdraw the tenant's own enablement of `name`: remove
+    /// `extensions.<name>.enabled` (and its pin, if any) from `fragment`, the
+    /// tenant's `extensions` configuration fragment, by compare-and-swap.
+    /// Returns whether the fragment carried an enablement for `name`. Like
+    /// [`Self::enable_for_tenant`], it never touches the server's configuration
+    /// or another tenant's fragment, and it needs no installed copy of `name`.
+    pub fn disable_for_tenant(
+        &self,
+        caller: &StoreCaller,
+        name: &str,
+        fragment: &dyn FragmentStore,
+    ) -> Result<bool, TenantWriteError> {
+        caller.tenant().ok_or(TenantStoreError::TenantRequired)?;
+        check_extension_name(name)?;
+        let mut had = false;
+        edit_fragment(fragment, name, |document, enforced| {
+            had = crate::fragment::has_enabled_key(document, name);
+            crate::fragment::remove_enabled(document, enforced, name);
+        })?;
+        Ok(had)
+    }
+
+    /// The tenant whose own store, and own staged plugins, a launch for
+    /// `tenant` reads before the server-wide ones: only a multi-tenant server
+    /// with the per-tenant store enabled keeps them.
+    fn own_store_tenant<'t>(&self, tenant: Option<&'t TenantId>) -> Option<&'t TenantId> {
+        match (self.tenancy, self.per_tenant) {
+            (ServerTenancy::MultiTenant, PerTenantStore::Enabled) => tenant,
             _ => None,
         }
+    }
+
+    /// The tenant store a launch for `tenant` reads before the server-wide one.
+    fn tenant_launch_root(&self, tenant: Option<&TenantId>) -> Option<PathBuf> {
+        self.own_store_tenant(tenant).map(|tenant| self.tenant_root(tenant))
     }
 
     /// The store roots a launch for `tenant` resolves Extension names in,
@@ -597,6 +987,163 @@ impl ServerExtensionStores {
             .with_context(|| format!("failed to purge store dir {}", dir.display()))
             .map_err(TenantWriteError::Store)?;
         Ok(true)
+    }
+}
+
+/// Refuse a name that cannot be an Extension's: one that no store lookup
+/// resolves ([`crate::store::DirExtensionStore`]), or one of the `[extensions]`
+/// section's own keys (`default`, `trust`), whose `extensions.<name>` entry is
+/// not an Extension's.
+fn check_extension_name(name: &str) -> Result<(), TenantWriteError> {
+    if crate::store::is_store_name(name)
+        && !ah_config_types::extensions::is_reserved_extension_name(name)
+    {
+        Ok(())
+    } else {
+        Err(TenantWriteError::Invalid(anyhow::anyhow!(
+            "'{name}' cannot name an Extension"
+        )))
+    }
+}
+
+/// The directory UI plugins of `placement`'s store are staged in, under the
+/// plugin host's `plugins_dir`: `plugins_dir` itself for the server-wide store,
+/// `<plugins_dir>/.tenants/<tenant id>` for a tenant's own store.
+///
+/// The host discovers a plugin as `<plugins_dir>/<entry>/ah-plugin.json`, so it
+/// never mistakes [`TENANTS_DIR`] for a plugin, and no plugin id can name it
+/// ([`check_plugin_id`]).
+fn plugin_root_of(placement: &Placement, plugins_dir: &Path) -> PathBuf {
+    match placement {
+        Placement::ServerWide => plugins_dir.to_path_buf(),
+        Placement::Tenant(tenant) => plugins_dir.join(TENANTS_DIR).join(tenant.as_str()),
+    }
+}
+
+/// Refuse a UI plugin id (`ah-plugin.json`'s `id`) that cannot name exactly one
+/// directory in a plugin stage root: anything but a single portable path
+/// component ([`crate::payload::validate_component`]), or one starting with `.`,
+/// which would reach [`TENANTS_DIR`], `.`, `..` or a hidden entry.
+fn check_plugin_id(plugin_id: &str) -> Result<(), TenantWriteError> {
+    let checked = if plugin_id.starts_with('.') {
+        Err(anyhow::anyhow!("it starts with '.'"))
+    } else {
+        crate::payload::validate_component(plugin_id)
+    };
+    checked
+        .with_context(|| format!("UI plugin id '{plugin_id}' cannot name a plugin directory"))
+        .map_err(TenantWriteError::Invalid)
+}
+
+/// Copy the directory `src` to `dest`, replacing what `dest` held. A copy that
+/// fails removes what it wrote, so no plugin is left half staged.
+fn replace_tree(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    remove_entry(dest)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    copy_plain_tree(src, dest).inspect_err(|_| {
+        // Best effort: the copy's own error is the one to report.
+        let _ = remove_entry(dest);
+    })
+}
+
+/// Copy the directory `src` to the new directory `dest`, refusing anything that
+/// is neither a regular file nor a directory. Unlike the CLI's copy of a local
+/// source ([`crate::manage`]), it never follows a symbolic link, so a stage
+/// reads nothing outside the installed tree.
+fn copy_plain_tree(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    let metadata = std::fs::symlink_metadata(src)
+        .with_context(|| format!("failed to read {}", src.display()))?;
+    anyhow::ensure!(metadata.is_dir(), "{} is not a directory", src.display());
+    std::fs::create_dir(dest).with_context(|| format!("failed to create {}", dest.display()))?;
+    for entry in
+        std::fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))?
+    {
+        let entry = entry.with_context(|| format!("failed to read {}", src.display()))?;
+        let (from, to) = (entry.path(), dest.join(entry.file_name()));
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("failed to read {}", from.display()))?;
+        if kind.is_dir() {
+            copy_plain_tree(&from, &to)?;
+        } else if kind.is_file() {
+            std::fs::copy(&from, &to).with_context(|| {
+                format!("failed to copy {} to {}", from.display(), to.display())
+            })?;
+        } else {
+            anyhow::bail!(
+                "{} is neither a regular file nor a directory",
+                from.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Remove `path`, whether a directory tree, a file or a symbolic link (never
+/// its target). Returns whether there was anything to remove.
+fn remove_entry(path: &Path) -> anyhow::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+        }
+    };
+    if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+    .with_context(|| format!("failed to remove {}", path.display()))?;
+    Ok(true)
+}
+
+/// How many times a tenant fragment edit re-reads and re-applies itself when a
+/// concurrent write moved the fragment between its read and its commit. Each
+/// edit here is idempotent, so a retry is safe; the bound keeps a busy fragment
+/// from spinning forever and then fails closed with the conflict.
+const FRAGMENT_EDIT_ATTEMPTS: u32 = 4;
+
+/// Apply `edit` to the `extensions` fragment in `fragment` by compare-and-swap
+/// ([`FragmentStore::commit`]) and return the generation it leaves. An edit that
+/// changes nothing commits nothing.
+///
+/// The stored document is checked first: a fragment whose `extensions` table,
+/// or whose entry for `name`, is not an object is reported rather than edited,
+/// so corrupt configuration fails the write instead of the server.
+fn edit_fragment(
+    fragment: &dyn FragmentStore,
+    name: &str,
+    mut edit: impl FnMut(&mut serde_json::Value, &mut Vec<String>),
+) -> Result<FragmentGeneration, TenantWriteError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let loaded = fragment.load().map_err(TenantWriteError::Fragment)?;
+        let document = &loaded.fragment.document;
+        let extensions = document.get("extensions");
+        let entry = extensions.and_then(|extensions| extensions.get(name));
+        if !document.is_object()
+            || extensions.is_some_and(|value| !value.is_object())
+            || entry.is_some_and(|value| !value.is_object())
+        {
+            return Err(TenantWriteError::Fragment(InstallError::Fragment(format!(
+                "the stored fragment's `extensions.{name}` is not a table; refusing to edit it"
+            ))));
+        }
+        let mut next = loaded.fragment.clone();
+        edit(&mut next.document, &mut next.enforced);
+        if next == loaded.fragment {
+            return Ok(loaded.generation);
+        }
+        match fragment.commit(loaded.generation, &next) {
+            Ok(()) => return Ok(loaded.generation.next()),
+            Err(InstallError::FragmentConflict { .. }) if attempt < FRAGMENT_EDIT_ATTEMPTS => {}
+            Err(error) => return Err(TenantWriteError::Fragment(error)),
+        }
     }
 }
 
@@ -755,6 +1302,52 @@ mod tests {
     }
 
     #[test]
+    fn a_tenant_enables_in_its_own_fragment_and_only_the_operator_in_the_servers_config() {
+        let acme = StoreCaller::tenant_admin(tenant("acme"));
+        let operator = StoreCaller::operator();
+        // One tenant: the server's configuration is that tenant's configuration.
+        let single = ServerExtensionStores::new("/srv/ext", ServerTenancy::SingleTenant);
+        for caller in [&acme, &operator] {
+            for scope in [StoreScope::OwnTenant, StoreScope::ServerWide] {
+                assert_eq!(
+                    single.enablement_target(caller, scope),
+                    Ok(EnablementTarget::ServerConfig),
+                    "{caller:?} {scope:?}"
+                );
+            }
+        }
+        // Several tenants: a tenant enables in its own fragment whether or not
+        // it has a store of its own, and only the operator in the server's.
+        for per_tenant in [PerTenantStore::Disabled, PerTenantStore::Enabled] {
+            let multi = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant)
+                .with_per_tenant_store(per_tenant);
+            assert_eq!(
+                multi.enablement_target(&acme, StoreScope::OwnTenant),
+                Ok(EnablementTarget::TenantFragment(tenant("acme"))),
+                "{per_tenant:?}"
+            );
+            assert_eq!(
+                multi.enablement_target(&acme, StoreScope::ServerWide),
+                Err(TenantStoreError::ServerWideRequiresOperator {
+                    tenant: Some(tenant("acme"))
+                })
+            );
+            assert_eq!(
+                multi.enablement_target(&operator, StoreScope::ServerWide),
+                Ok(EnablementTarget::ServerConfig)
+            );
+            assert_eq!(
+                multi.enablement_target(&operator, StoreScope::OwnTenant),
+                Err(TenantStoreError::TenantRequired)
+            );
+            assert_eq!(
+                multi.enablement_target(&StoreCaller::new(None, false), StoreScope::ServerWide),
+                Err(TenantStoreError::ServerWideRequiresOperator { tenant: None })
+            );
+        }
+    }
+
+    #[test]
     fn a_tenant_launch_reads_its_own_store_over_the_server_wide_roots() {
         let legacy = vec![PathBuf::from("/srv/extras")];
         let per_tenant = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant)
@@ -779,6 +1372,97 @@ mod tests {
             assert_eq!(
                 stores.with_legacy_roots(legacy.clone()).launch_roots(Some(&tenant("acme"))),
                 server_wide
+            );
+        }
+    }
+
+    #[test]
+    fn a_tenant_ui_plugin_is_staged_in_its_own_plugin_directory() {
+        let plugins = Path::new("/srv/plugins");
+        let acme = StoreCaller::tenant_admin(tenant("acme"));
+        let operator = StoreCaller::operator();
+        // One tenant: the host's plugins directory is that tenant's.
+        let single = ServerExtensionStores::new("/srv/ext", ServerTenancy::SingleTenant);
+        for caller in [&acme, &operator] {
+            for scope in [StoreScope::OwnTenant, StoreScope::ServerWide] {
+                assert_eq!(
+                    single.plugin_stage_root(caller, scope, plugins),
+                    Ok(plugins.to_path_buf()),
+                    "{caller:?} {scope:?}"
+                );
+            }
+        }
+        assert_eq!(
+            single.plugin_roots(Some(&tenant("acme")), plugins),
+            [plugins]
+        );
+
+        // Several tenants with a store each: a tenant stages in its own
+        // directory, and only the operator in the server-wide one.
+        let multi = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant)
+            .with_per_tenant_store(PerTenantStore::Enabled);
+        let acme_plugins = PathBuf::from("/srv/plugins/.tenants/acme");
+        assert_eq!(
+            multi.plugin_stage_root(&acme, StoreScope::OwnTenant, plugins),
+            Ok(acme_plugins.clone())
+        );
+        assert_eq!(
+            multi.plugin_stage_root(&acme, StoreScope::ServerWide, plugins),
+            Err(TenantStoreError::ServerWideRequiresOperator {
+                tenant: Some(tenant("acme"))
+            })
+        );
+        assert_eq!(
+            multi.plugin_stage_root(&operator, StoreScope::ServerWide, plugins),
+            Ok(plugins.to_path_buf())
+        );
+        assert_eq!(
+            multi.plugin_stage_root(&operator, StoreScope::OwnTenant, plugins),
+            Err(TenantStoreError::TenantRequired)
+        );
+        assert_eq!(
+            multi.plugin_roots(Some(&tenant("acme")), plugins),
+            [acme_plugins, plugins.to_path_buf()]
+        );
+        assert_eq!(multi.plugin_roots(None, plugins), [plugins]);
+
+        // Several tenants sharing one store: no tenant stages anything.
+        let shared = ServerExtensionStores::new("/srv/ext", ServerTenancy::MultiTenant);
+        assert_eq!(
+            shared.plugin_stage_root(&acme, StoreScope::OwnTenant, plugins),
+            Err(TenantStoreError::PerTenantStoreRequired {
+                tenant: tenant("acme")
+            })
+        );
+        assert_eq!(
+            shared.plugin_roots(Some(&tenant("acme")), plugins),
+            [plugins]
+        );
+    }
+
+    #[test]
+    fn a_tenant_ui_plugin_id_names_exactly_one_directory() {
+        for id in ["notes-ui", "com.example.notes", "Notes_UI 2", "a"] {
+            assert!(check_plugin_id(id).is_ok(), "{id:?}");
+        }
+        for id in [
+            "",
+            ".",
+            "..",
+            TENANTS_DIR,
+            ".hidden",
+            "../acme",
+            "a/b",
+            "a\\b",
+            "C:",
+            "notes.",
+            " notes",
+            "NUL",
+            "caf\u{e9}",
+        ] {
+            assert!(
+                matches!(check_plugin_id(id), Err(TenantWriteError::Invalid(_))),
+                "{id:?}"
             );
         }
     }
