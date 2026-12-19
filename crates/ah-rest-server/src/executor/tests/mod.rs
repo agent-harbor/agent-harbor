@@ -8298,8 +8298,8 @@ async fn pty_stream_backlog_and_live_updates_are_recorded() -> anyhow::Result<()
 /// arrives on the task executor's own socket is stored through the daemon's
 /// heartbeat ledger, as on the aggregator's: the ledger the routes hold sees
 /// each beat (a handler that stored without it leaves the ledger empty, and
-/// this fails) and judges the runner alive. No obligation row exists here, so
-/// no beat is marked written: the ledger is observed, not the database. That
+/// this fails) and judges the runner alive. The obligation takes the first beat
+/// and the second (unchanged but for its send time) is held, unwritten. That
 /// the ledger holds an unchanged beat and writes a changed one is
 /// `session_supervision_runner_report_is_stored_from_the_attested_runner`
 /// (step 3c), which stores through the same `store_carried`.
@@ -8315,6 +8315,10 @@ async fn executor_socket_stores_a_runner_report_through_the_heartbeat_ledger() -
     let db = Arc::new(Database::open_in_memory().await?);
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+    // An open obligation: a beat that names none is refused and forgotten.
+    ah_local_db::SessionObligationStore::for_database(&db, &TenantContext::default())
+        .admit_start(&supervised_settlement::managed_obligation(&session_id))
+        .await?;
     let routes = RecorderRoutes::for_tests(
         Arc::new(Mutex::new(HashMap::new())),
         Arc::new(crate::task_socket::TaskSocketHub::new()),
@@ -8348,7 +8352,7 @@ async fn executor_socket_stores_a_runner_report_through_the_heartbeat_ledger() -
         schema: RUNNER_REPORT_SCHEMA,
         kind: RunnerReportKind::Heartbeat,
         session_id: session_id.clone(),
-        execution_epoch: Some(1),
+        execution_epoch: Some(0),
         runner_pid: 4242,
         host_boot_id: "boot-fixture".to_string(),
         sent_at_ms,
@@ -8386,9 +8390,9 @@ async fn executor_socket_stores_a_runner_report_through_the_heartbeat_ledger() -
         "the executor's handler did not store the runner's beats through the ledger"
     );
     assert_eq!(
-        ledger.unwritten().len(),
+        ledger.unwritten(std::time::Instant::now()).len(),
         1,
-        "the latest beat is held, unwritten (no obligation took it)"
+        "the second beat differs only in its send time: held in memory, unwritten"
     );
     recorder.shutdown().await?;
     let _ = timeout(Duration::from_secs(5), handler).await;

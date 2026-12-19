@@ -3533,6 +3533,14 @@ impl TaskExecutor {
         }
     }
 
+    /// Write the runners' latest heartbeats this executor holds in memory
+    /// (Agent Session Supervision §3.3 rule 3), with the time they arrived.
+    /// The per-user daemon flushes its shared ledger itself; a server that
+    /// runs this executor on its own calls this at its shutdown.
+    pub async fn flush_runner_beats(&self) {
+        self.runner_beats.flush(self.db.pool()).await;
+    }
+
     /// [`Self::with_runner_beats`] for a ledger given or not.
     #[must_use]
     pub fn with_runner_beats(

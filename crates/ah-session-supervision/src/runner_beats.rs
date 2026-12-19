@@ -29,13 +29,18 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::runner_reports::{CarriedReport, store_carried_report};
+use crate::runner_reports::{CarriedReport, store_carried_report, store_carried_report_aged};
 use ah_domain_types::session_supervision::{
     RUNNER_HEARTBEAT_INTERVAL, RUNNER_STALE_AFTER, RunnerReport, RunnerReportKind,
 };
 
 /// The longest a live runner's stored beat is left unwritten.
 pub const COARSE_MARK: Duration = Duration::from_secs(60);
+
+/// How long a session that sent no beat stays in the ledger. Its stored beat
+/// is at most [`COARSE_MARK`] behind its last one, so dropping the entry loses
+/// nothing a reader needs, and the ledger's size follows the live sessions.
+pub const FORGET_AFTER: Duration = Duration::from_secs(600);
 
 /// What the ledger knows of a runner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +72,8 @@ fn content(report: &RunnerReport) -> String {
 pub struct RunnerBeatLedger {
     started: Instant,
     entries: Mutex<HashMap<String, Entry>>,
+    /// When the entries were last swept for sessions that went quiet.
+    swept: Mutex<Instant>,
 }
 
 impl RunnerBeatLedger {
@@ -74,6 +81,7 @@ impl RunnerBeatLedger {
         Self {
             started: now,
             entries: Mutex::default(),
+            swept: Mutex::new(now),
         }
     }
 
@@ -85,6 +93,13 @@ impl RunnerBeatLedger {
     /// it, and call [`Self::written`] once it is committed.
     pub fn admit(&self, report: &RunnerReport, now: Instant) -> bool {
         let mut entries = self.lock();
+        {
+            let mut swept = self.swept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if now.saturating_duration_since(*swept) >= COARSE_MARK {
+                entries.retain(|_, e| now.saturating_duration_since(e.arrived) < FORGET_AFTER);
+                *swept = now;
+            }
+        }
         let entry = entries.entry(report.session_id.clone()).or_insert_with(|| Entry {
             latest: report.clone(),
             arrived: now,
@@ -119,9 +134,20 @@ impl RunnerBeatLedger {
         entry.unwritten = false;
     }
 
-    /// The latest beat of every session whose latest was not written.
-    pub fn unwritten(&self) -> Vec<RunnerReport> {
-        self.lock().values().filter(|e| e.unwritten).map(|e| e.latest.clone()).collect()
+    /// The latest beat of every session whose latest was not written, with
+    /// how long ago it arrived at `now`.
+    pub fn unwritten(&self, now: Instant) -> Vec<(RunnerReport, Duration)> {
+        self.lock()
+            .values()
+            .filter(|e| e.unwritten)
+            .map(|e| (e.latest.clone(), now.saturating_duration_since(e.arrived)))
+            .collect()
+    }
+
+    /// Forget `session_id`: its obligation refused the report (no row, another
+    /// epoch, terminal), so the beat is no evidence of a live runner.
+    pub fn forget(&self, session_id: &str) {
+        self.lock().remove(session_id);
     }
 
     /// Whether the runner of `session_id` is stale at `now`.
@@ -164,6 +190,23 @@ impl RunnerBeatLedger {
             }
         }
         let stored = store_carried_report(pool, session_id, report_json).await?;
+        // A refusal says the beat names no open obligation of this epoch: the
+        // ledger keeps no entry for it (a later beat that is taken starts one).
+        if gated.is_some()
+            && matches!(
+                stored,
+                CarriedReport::NoSessionRow
+                    | CarriedReport::Recorded(
+                        ah_local_db::RunnerReportRecording::NoEpoch
+                            | ah_local_db::RunnerReportRecording::NoObligation
+                            | ah_local_db::RunnerReportRecording::Terminal
+                            | ah_local_db::RunnerReportRecording::OtherEpoch { .. }
+                            | ah_local_db::RunnerReportRecording::EndAlreadyRecorded
+                    )
+            )
+        {
+            self.forget(session_id);
+        }
         // Only a report the obligation holds now (stored, or already the stored
         // one) is a write the next beats may skip: a refusal (no row yet,
         // another epoch, a terminal obligation) is asked again by each beat.
@@ -183,11 +226,13 @@ impl RunnerBeatLedger {
 
     /// Write every beat held and not written (the daemon's shutdown).
     pub async fn flush(&self, pool: &ah_local_db::AnyPool) {
-        for report in self.unwritten() {
+        for (report, age) in self.unwritten(Instant::now()) {
             let Ok(json) = report.to_json() else {
                 continue;
             };
-            match store_carried_report(pool, &report.session_id, json.as_bytes()).await {
+            // Stored with the time it arrived, not now: a runner that died
+            // hours ago without an end record must still read stale.
+            match store_carried_report_aged(pool, &report.session_id, json.as_bytes(), age).await {
                 Ok(_) => self.written(&report.session_id, Instant::now()),
                 Err(error) => tracing::warn!(
                     session_id = %report.session_id,
@@ -268,7 +313,7 @@ mod tests {
         let t3 = t0 + Duration::from_secs(15);
         assert!(ledger.admit(&beat("s", RunnerReportKind::Ended, 15001, 1), t3));
         ledger.written("s", t3);
-        assert!(ledger.unwritten().is_empty());
+        assert!(ledger.unwritten(t3).is_empty());
     }
 
     #[test]
@@ -288,9 +333,14 @@ mod tests {
         ledger.written("s", t0);
         let t1 = t0 + Duration::from_secs(5);
         assert!(!ledger.admit(&beat("s", RunnerReportKind::Heartbeat, 5001, 0), t1));
-        let pending = ledger.unwritten();
+        let pending = ledger.unwritten(t1 + Duration::from_secs(7));
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].sent_at_ms, 5001);
+        assert_eq!(pending[0].0.sent_at_ms, 5001);
+        assert_eq!(
+            pending[0].1,
+            Duration::from_secs(7),
+            "its age is how long ago it arrived"
+        );
     }
 
     #[test]
@@ -312,5 +362,25 @@ mod tests {
             Judgement::Alive
         );
         assert_eq!(ledger.judge("s", t1 + RUNNER_STALE_AFTER), Judgement::Stale);
+    }
+
+    #[test]
+    fn a_session_that_went_quiet_is_forgotten_and_a_refused_one_is_dropped() {
+        let t0 = Instant::now();
+        let ledger = RunnerBeatLedger::new(t0);
+        ledger.admit(&beat("quiet", RunnerReportKind::Heartbeat, 1, 0), t0);
+        ledger.admit(&beat("refused", RunnerReportKind::Heartbeat, 1, 0), t0);
+        ledger.forget("refused");
+        assert_eq!(
+            ledger.unwritten(t0).len(),
+            1,
+            "a refused session's beat is not kept"
+        );
+        // A beat of another session, long after the quiet one's last: the
+        // sweep drops the quiet session, so the ledger's size follows the live ones.
+        let later = t0 + FORGET_AFTER + COARSE_MARK + Duration::from_secs(1);
+        ledger.admit(&beat("live", RunnerReportKind::Heartbeat, 2, 0), later);
+        let kept: Vec<_> = ledger.unwritten(later).into_iter().map(|(r, _)| r.session_id).collect();
+        assert_eq!(kept, vec!["live".to_string()]);
     }
 }
