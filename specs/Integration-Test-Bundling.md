@@ -1,0 +1,121 @@
+# Integration Test Bundling
+
+How a crate's integration tests (`tests/*.rs`) are grouped into test
+binaries. Cargo's default makes every file under `tests/` its own test
+target, and every target links its own copy of the crate and of its whole
+dependency closure. In this workspace that was 2,780 integration-test
+binaries, `ah-cli` alone 565 of them at about 119 MiB each, so most of a test
+build's link time and most of its target directory were copies of the same
+code. This spec states how the tests are linked instead.
+
+The mechanical conversion is `scripts/bundle_integration_tests.py`. The
+target directory those binaries land in, and what removes them, is
+[Cargo-Target-Lifetime.md](Cargo-Target-Lifetime.md).
+
+## Measured, 2026-12-19
+
+`ah-credentials`, 33 integration-test files, on a 32-thread host with
+`cargo build --tests -j 8`, `CARGO_INCREMENTAL=0`, `debug = 0`, dependencies
+already built. Wall times include Cargo's freshness checks of the ~660
+dependency units.
+
+| quantity                                       | 33 binaries | 1 binary |
+| ---------------------------------------------- | ----------- | -------- |
+| test binaries, total size                      | 994 MiB     | 117 MiB  |
+| rebuild of the crate's lib and tests, wall     | 134 s       | 71 s     |
+| — sum of the crate's unit times                | 844 s       | 76 s     |
+| `src/lib.rs` touched, wall                     | 202 s       | 67 s     |
+| — sum of the crate's unit times                | 1,232 s     | 75 s     |
+| one test file touched, that file's binary only | 9–12 s      | 14 s     |
+| tests listed by nextest (same tests, renamed)  | 944         | 945      |
+
+Bundling costs a few seconds on the edit-one-test loop and saves most of
+every other build: the binary that loop rebuilds compiles all 33 files, but
+the link, which dominates, happens once.
+
+## Requirements
+
+IDs in this document use the namespace `ITB` (Integration Test Bundling).
+
+### ITB-AREQ1: Bundling granularity is chosen from measurements
+
+How many test binaries a crate's integration tests link into is decided per
+crate from measured build numbers, balancing (1) the speed of an agent's
+edit-and-rerun loop, (2) CI speed and (3) the end-user experience. The
+numbers behind each choice are recorded in this document. Operator
+decision q-20261218T215637-4eb49f (2026-12-18).
+
+## Design
+
+### One bundle per crate by default
+
+A crate with two or more files under `tests/` sets `autotests = false` and
+declares one `[[test]]` target, `tests/integration.rs`, which declares every
+other `tests/*.rs` file as a `#[path]` module. Each test then runs as
+`<package>::integration <file stem>::<test path>` where it used to run as
+`<package>::<file stem> <test path>`. nextest still runs every test in its
+own process, so isolation does not change.
+
+### An undeclared test file fails a test
+
+With `autotests = false`, Cargo compiles a file under `tests/` only when a
+bundle declares it. The first bundle root carries
+`every_test_file_is_bundled`, which fails while a `tests/*.rs` file is
+declared by no bundle, so a new file cannot silently stop running.
+
+### References to a bundled file's old binary move with it
+
+A file's old binary name stops existing, so every reference to it moves to
+the bundle in the same change: nextest filtersets, `--test <stem>` in
+recipes, scripts and CI workflows, and run instructions in comments and
+living documentation. Milestone status lines and issues record what was run
+at the time and are not rewritten.
+
+`scripts/bundled_filters.py` rewrites a nextest configuration's filtersets
+predicate by predicate: `binary(<m>)` gains
+`binary_id(=<pkg>::<bundle>) & test(/^<stem>::/)` for each bundled file
+whose old binary `<m>` matched, and a `test()` matcher that the new
+`<stem>::` prefix could fool (an exact name, an anchored regex, a substring)
+is applied after that prefix inside the bundles. For each filterset it keeps
+the smallest rewrite under which the old filterset over the old test ids and
+the new one over the bundled ids select the same tests, and reports any
+filterset it cannot rewrite exactly.
+
+### Tests that re-run their own binary
+
+A test that starts its own executable to run one test in a child process
+(`current_exe()` with `--exact <name>`) must pass the name with its module
+path, derived from `module_path!()`, so the child runs that test whether the
+file is its own binary or a module of a bundle. The script refuses a crate
+until its tests do this.
+
+### Large crates get several bundles
+
+`ah-cli` and `ah-rest-server` hold about 870k lines of integration tests.
+One bundle each would put every test file into one compilation unit, whose
+front end is serial, so a one-line test edit would recompile hundreds of
+thousands of lines. They are split into K bundles each; K and its numbers
+are recorded below once measured.
+
+### Focused runs build one bundle
+
+`just test-rust-package-focused` and the `dev-bin/cargo` guard
+(`scripts/focused_test_targets.py`) bound a filter naming a bundle
+(`binary(<bundle>)`) to `--test <bundle>`, as for any test target.
+
+People and agents keep naming a file's old binary. The guard rewrites
+`--test <stem>`, `binary(<stem>)` and `binary_id(<pkg>::<stem>)` of a
+bundled file to the bundle that holds it, confined to
+`test(/^<stem>::/)`, and says so on standard error; without that, Cargo
+would stop at an unknown target and a filterset would select nothing. A
+package counts as too heavy to build whole for a filtered run by its number
+of test files, not of test targets, so bundling does not lift that guard.
+
+The scripts' own tests run with `just test-integration-test-bundling`.
+
+## Out of scope
+
+- Unit tests in `src/` (`#[cfg(test)]`), which are already one binary per
+  crate.
+- Benchmarks and examples.
+- Crates under `platform/`, a separate workspace with its own pin.

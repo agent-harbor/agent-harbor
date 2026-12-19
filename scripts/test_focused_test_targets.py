@@ -33,7 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from focused_test_targets import (  # noqa: E402
-    NARROWED, PASS, REFUSED, Targets, Unbounded, guard, target_options,
+    NARROWED, PASS, REFUSED, Targets, Unbounded, bundled_modules, guard, target_options, translate,
 )
 
 TARGETS = Targets(
@@ -185,6 +185,115 @@ class Guard(unittest.TestCase):
         self.assertEqual(
             decide("nextest", "run", "-p", "ah-cli", "-E", "test(x)", AH_ALLOW_FULL_PACKAGE_BUILD="1")[0], PASS,
         )
+
+
+# A crate whose tests/*.rs files are modules of bundle targets
+# (specs/Integration-Test-Bundling.md): `alpha` and `beta` live in the
+# `integration` binary, `gamma` still is a target of its own.
+BUNDLED = Targets(
+    lib="creds",
+    tests=frozenset({"integration", "gamma"}),
+    bins=frozenset({"tool"}),
+    bundled=(("alpha", "integration"), ("beta", "integration")),
+)
+# A heavy crate bundled into few targets: heavy by its files, not its targets.
+HEAVY_BUNDLED = Targets(
+    lib="ah_cli",
+    tests=frozenset({"it_a", "it_b"}),
+    bins=frozenset(),
+    bundled=tuple((f"t{n}", "it_a" if n < 100 else "it_b") for n in range(200)),
+)
+
+
+def decide_bundled(*cargo: str, **environ: str):
+    packages = {"creds": BUNDLED, "ah-cli": HEAVY_BUNDLED}
+    return guard(list(cargo), targets_of=lambda name: packages[name], environ=environ)
+
+
+class BundledFiles(unittest.TestCase):
+    """An old per-file binary name of a bundled file runs that module's tests."""
+
+    def test_the_old_test_option_runs_the_module_in_its_bundle(self) -> None:
+        self.assertEqual(
+            translate("creds", ["--test", "alpha"], BUNDLED),
+            (["--test=integration", "-E", "(binary_id(=creds::integration) & test(/^alpha::/))"], ["alpha"]),
+        )
+        # Confined to the module, then to the caller's own filter.
+        self.assertEqual(
+            translate("creds", ["--test=alpha", "--test", "gamma", "-E", "test(x)", "--no-fail-fast"], BUNDLED),
+            (
+                ["--test=integration", "--test=gamma", "--no-fail-fast", "-E",
+                 "((binary_id(=creds::integration) & test(/^alpha::/)) | binary(=gamma)) & (test(x))"],
+                ["alpha"],
+            ),
+        )
+        # Two modules of one bundle build it once.
+        new, names = translate("creds", ["--test", "alpha", "--test", "beta"], BUNDLED)
+        self.assertEqual(new[0:2], ["--test=integration", "-E"])
+        self.assertEqual(names, ["alpha", "beta"])
+
+    def test_old_binary_names_in_a_filter_name_the_module(self) -> None:
+        self.assertEqual(
+            translate("creds", ["-E", "binary(=alpha) & test(=x)", "-E", "binary_id(creds::beta)"], BUNDLED),
+            (
+                ["-E", "((binary_id(=creds::integration) & test(/^alpha::/)) & test(=x)) | "
+                 "((binary_id(=creds::integration) & test(/^beta::/)))"],
+                ["alpha", "beta"],
+            ),
+        )
+        # Another package's same-named binary, and a target that still
+        # exists, are left alone.
+        self.assertIsNone(translate("creds", ["-E", "binary_id(other::alpha) | binary(gamma)"], BUNDLED))
+        self.assertIsNone(translate("creds", ["--test", "gamma"], BUNDLED))
+        self.assertIsNone(translate("small", ["--test", "alpha"], LIGHT))
+
+    def test_a_broad_target_option_keeps_only_the_filter_rewrite(self) -> None:
+        self.assertEqual(
+            translate("creds", ["--tests", "-E", "binary(alpha)"], BUNDLED),
+            (["--tests", "-E", "(binary_id(=creds::integration) & test(/^alpha::/))"], ["alpha"]),
+        )
+
+    def test_the_focused_recipe_bounds_an_old_name_to_its_bundle(self) -> None:
+        self.assertEqual(target_options("creds", ["-E", "binary(=alpha)"], BUNDLED), ["--test=integration"])
+        self.assertEqual(target_options("creds", ["-E", "binary_id(=creds::beta)"], BUNDLED), ["--test=integration"])
+
+    def test_the_guard_rewrites_even_a_light_package(self) -> None:
+        decision, new, note = decide_bundled("nextest", "run", "-p", "creds", "--test", "alpha")
+        self.assertEqual(decision, NARROWED)
+        self.assertEqual(
+            new,
+            ["nextest", "run", "-p", "creds", "--test=integration", "-E",
+             "(binary_id(=creds::integration) & test(/^alpha::/))"],
+        )
+        self.assertIn("alpha of creds are modules of a bundled test binary", note)
+        # What the focused recipe hands on: its bound plus the old filter.
+        decision, new, _ = decide_bundled("nextest", "run", "--test=integration", "-p", "creds", "-E", "binary(alpha)")
+        self.assertEqual(decision, NARROWED)
+        self.assertEqual(
+            new[-1], "(binary(=integration)) & ((binary_id(=creds::integration) & test(/^alpha::/)))",
+        )
+        self.assertEqual(decide_bundled("nextest", "run", "-p", "creds", "--test", "gamma")[0], PASS)
+
+    def test_a_heavy_bundled_package_is_heavy_by_its_files(self) -> None:
+        self.assertEqual(HEAVY_BUNDLED.test_files, 200)
+        decision, _, reason = decide_bundled("nextest", "run", "-p", "ah-cli", "-E", "test(/x/)")
+        self.assertEqual(decision, REFUSED)
+        self.assertIn("(200 test files)", reason)
+        decision, new, _ = decide_bundled("nextest", "run", "-p", "ah-cli", "-E", "binary(t150) & test(=y)")
+        self.assertEqual(decision, NARROWED)
+        self.assertEqual(new[2], "--test=it_b")
+
+    def test_bundle_roots_are_read_from_the_source(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bundle-root-") as scratch:
+            root = Path(scratch) / "integration.rs"
+            root.write_text(
+                '#[path = "alpha.rs"]\nmod alpha;\n#[path = "beta.rs"]\nmod beta;\n'
+                '#[path = "other.rs"]\nmod renamed;\nmod inline {}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(bundled_modules(str(root)), ["alpha", "beta"])
+            self.assertEqual(bundled_modules(str(Path(scratch) / "missing.rs")), [])
+        self.assertEqual(bundled_modules(None), [])
 
 
 ROOT = Path(__file__).resolve().parent.parent
