@@ -9,9 +9,7 @@
   read-back questions (approved 2026-12-12 by ZK; agents a688de5a7, Voice-Channel.md §
   Moving between items): "back" to a confirmed verdict reopens the item, and a
   delegated verdict is read back once as "Recorded: …";
-- Voice-Read-Back.md's wording of the delegated rule, approved 2026-12-16 by ZK
-  (call-demo q21; voice-mgr's transcript m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl,
-  line 50916).
+- Voice-Read-Back.md's wording of the delegated rule (operator decision, 2026-12-16; q21).
 
 The hub chooses how verdicts are reviewed, because only it knows the surface and
 the user's settings. Its `prepare` carries `review` (ReviewSettings). The engine

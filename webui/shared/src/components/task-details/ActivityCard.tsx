@@ -43,6 +43,7 @@ export type ActivityCardTypeLabel =
   | 'completed'
   | 'feedback'
   | 'agent-question'
+  | 'anti-halting'
   | 'sub-agent'
   | 'delegation'
   | 'orchestration'
@@ -122,6 +123,7 @@ const CARD_ICON_PATHS: Record<ActivityCardTypeLabel, string> = {
   completed: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm-3 10 2 2 4-4',
   feedback: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z',
   'agent-question': 'M7.9 20A9 9 0 1 0 4 16.1L2 22ZM9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01',
+  'anti-halting': 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
   'sub-agent':
     'M12 8V4H8M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2ZM2 14h2M20 14h2M15 13v2M9 13v2',
   delegation:
@@ -159,6 +161,8 @@ function cardKindLabel(type: ActivityCardTypeLabel): string {
       return format(t({ ctx: 'activity card kind' })`Feedback`);
     case 'agent-question':
       return format(t({ ctx: 'activity card kind' })`Question`);
+    case 'anti-halting':
+      return format(t({ ctx: 'activity card kind' })`Anti-Halt`);
     case 'sub-agent':
       return format(t({ ctx: 'activity card kind' })`Sub-agent`);
     case 'delegation':
@@ -209,6 +213,7 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     // The agent is STOPPED on this question: the question accent, apart
     // from an async feedback card (teal).
     'agent-question': 'text-question-fg',
+    'anti-halting': 'text-status-warning-text',
     'sub-agent': 'text-[var(--lane-10)]',
     delegation: 'text-[var(--lane-9)]',
     orchestration: 'text-[var(--lane-3)]',

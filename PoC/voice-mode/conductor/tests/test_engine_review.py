@@ -11,9 +11,7 @@ items 1-6, built on the operator's go of 2026-12-12).
   read-back questions (approved 2026-12-12 by ZK; agents a688de5a7, Voice-Channel.md §
   Moving between items): "back" to a confirmed verdict reopens the item, and a
   delegated verdict is read back once as "Recorded: …";
-- Voice-Read-Back.md's wording of the delegated rule, approved 2026-12-16 by ZK
-  (call-demo q21; voice-mgr's transcript m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl,
-  line 50916).
+- Voice-Read-Back.md's wording of the delegated rule (operator decision, 2026-12-16; q21).
 
 The hub sends `prepare` with `review` ({verdict_review, read_back, advance}).
 With per_item, an item's verdict is written and sent when the item ends, before
@@ -81,9 +79,10 @@ PER_ITEM = {"verdict_review": "per_item", "read_back": True, "advance": "command
 class Call:
     """An answered inbox call over the hub socket, with the user's words scripted."""
 
-    def __init__(self, said, verdicts=(VERDICT,), review=PER_ITEM, frame=None, tmp_path=None, undo_secs=0.5):
+    def __init__(self, said, verdicts=(VERDICT,), review=PER_ITEM, frame=None, tmp_path=None, undo_secs=0.5,
+                 advance_secs=0.5):
         self.said, self.verdicts, self.review, self.frame, self.tmp_path = said, verdicts, review, frame, tmp_path
-        self.undo_secs = undo_secs
+        self.undo_secs, self.advance_secs = undo_secs, advance_secs
 
     async def __aenter__(self):
         self.talker_cm = Server("subset", canned="Noted.")
@@ -95,7 +94,8 @@ class Call:
         root = Path(self.tmpdir.name) if self.tmpdir is not None else self.tmp_path
         kw = {"records": root / "rec"}
         self.h = EngineHarness(self.talker, stt_texts=self.said, script=script(len(self.said)),
-                               brain=lambda: self.brain, review_undo_secs=self.undo_secs, auto_advance_secs=0.5, **kw)
+                               brain=lambda: self.brain, review_undo_secs=self.undo_secs,
+                               auto_advance_secs=self.advance_secs, **kw)
         await self.h.__aenter__()
         self.hub = await self.h.hub()
         await self.hub.send_json(self.frame or inbox(self.review))

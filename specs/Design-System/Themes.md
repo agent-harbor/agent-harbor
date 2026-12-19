@@ -210,6 +210,12 @@ Checked for every theme by `webui/app/src/__tests__/theme-contrast.test.ts`
   action's fill and its hover >= 4.5:1;
 - status words (`--status-<state>-text`) >= 4.5:1 and status dots
   (`--status-<state>`) >= 3:1 on page, section, card, popup and hover;
+- a status chip's word on its tint >= 4.5:1 over the page, section,
+  chrome, card, elevated, popup and hover surfaces. The tint is the
+  state's tone at `--status-tint` (9 %, one share for every theme and the
+  UI kit's `--ah-tint`) over the surface, for both the `.chip-<state>`
+  classes and the `bg-status-<state>-bg` utilities. The neutral chip
+  (`.chip-neutral`) is its secondary text on its own 20 % tint of that text;
 - status colours distinct (OKLab distance, L in 0–1): every pair of the six
   coloured states (active, queued, waiting, warning, error, success) and the
   two greys (paused, skipped) at least **0.08** apart — about where a 6 px

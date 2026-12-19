@@ -892,9 +892,12 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   request names (its `Host` header, or the request target's authority under
   HTTP/2) before anything else: the REST listener, its TLS listener, the
   daemon's token-only session listener and the ACP WebSocket gateway. It
-  answers only a host that names it: an IP literal, `localhost` or a name
-  under `.localhost`, this machine's host name, the host of the configured
-  public base URL or canonical origin, the hosted front door's
+  answers only a host that names it: an IP literal, exactly `localhost` (a
+  name under it only when listed: not every browser or resolver keeps those
+  off DNS), this machine's host name on a request that came over the
+  server's own TLS (over plain HTTP a search domain or an outside resolver
+  could give that name to a page), the host of the configured public base
+  URL or canonical origin, the hosted front door's
   origin-ingress hosts (`AH_FRONT_DOOR_ORIGIN_HOSTS`), a name in
   `AH_TLS_SANS` (the names the hub's certificate covers), or a name listed
   in `AH_DAEMON_ALLOWED_HOSTS` (comma-separated). Any other host is answered
@@ -913,6 +916,41 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
   request and its front door owns its host policy, so it does not apply
   this check. The metrics listener (`--metrics-listen`), which serves
   read-only counters to a collector, does not check the host.
+- **Origin**: every listener of the REST server (its REST and TLS
+  listeners, the daemon's session listener and the ACP gateway) in every
+  deployment (a WebUI cookie is an ambient credential in each) refuses,
+  with `403 Forbidden`, a request a
+  browser page of another origin sent that changes state (any method but
+  `GET`, `HEAD` and `OPTIONS`), upgrades to a WebSocket, asks for an event
+  stream, or is a `GET` with a side effect (a delivery operation marked
+  retrieved, the AREQ ledger recomputed, a chat integration's install flow
+  started). "Another origin" is any `Origin` but the request host's own
+  (over `http` or `https`, whatever scheme the listener itself serves, so
+  that a daemon behind a TLS-terminating proxy without a configured public
+  URL keeps its WebUI), the configured public base URL's and canonical
+  origin and those listed in `AH_DAEMON_ALLOWED_ORIGINS` (comma-separated);
+  `Origin: null`, which a sandboxed frame or a `file:`
+  or `data:` page sends, is always another origin. A request without
+  `Origin` whose `Sec-Fetch-Site` is `cross-site` or `same-site` (a
+  top-level navigation from another site sends no `Origin`) counts as one
+  too. A request with neither header is not a browser's (the CLI, the TUI,
+  an SDK, a server) and is not refused for it. Exempt are the routes that
+  authenticate a cross-site browser caller themselves: the browser-handoff
+  view's WebSocket (its sandboxed page sends `Origin: null` with a ticket)
+  and the SAML assertion consumer. CORS answers a preflight only from the
+  origins this check accepts; a server started with `--cors` (a development
+  and test switch, which the WebUI development server needs) also accepts
+  any loopback origin, never any origin, and a server without it accepts no
+  other loopback origin. As a
+  second wall, every route that parses a raw body as JSON (task creation
+  first) refuses a state-changing request whose body's media type is not
+  `application/json` or `application/*+json` with
+  `415 Unsupported Media Type`, whatever its origin and whether or not the
+  request declares its body's length, so no cross-site form or
+  `text/plain` POST reaches them. A
+  side-effecting `GET`'s query is read decoded, as its route reads it. The
+  checks are the shared `ah-http-guard` crate's, applied by those
+  listeners.
 - **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
@@ -2067,6 +2105,21 @@ notifications`, and the full
   counts them apart from the other routes, so open streams never take the
   capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
   below).
+- `GET /api/v1/sessions/{id}/subprocesses` lists every live backgrounded /
+  taken-over subprocess managed by the session's Anti-Halting Monitor (the
+  recorder's `BackgroundProcessManager`). Answer `200`
+  `{"sessionId", "recorderAvailable", "subprocesses": [{ "id", "pid", "command", "takenOver", "hasTerminal", "withPersonSinceMs", "terminalWsPath", "ptySsePath", ... }]}`.
+- `GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` upgrades to a
+  bidirectional WebSocket attached directly to a taken-over interactive
+  subprocess's pseudo-terminal (via the recorder's background control
+  endpoint). `{commandId}` accepts the `cmd-…` id, a unique prefix, or the
+  subprocess OS PID. Reuses the exact permission gating (`mode=auto|rw|ro`),
+  JSON framing (`hello`, `resize`, `pty`, `exit`, `input`), and
+  `?framing=binary` (`TaskManagerMessage` length-prefixed SSZ) protocols
+  spoken by `WS /api/v1/sessions/{id}/terminal` and the WebUI `<TerminalPanel>`,
+  forwarding operator keystrokes (`TerminalInput`, with redacted `PersonKeys`)
+  and resize events (`ResizeTerminal`) directly into the subprocess PTY while
+  streaming live screen output back to the browser.
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
@@ -2459,12 +2512,51 @@ session, obligation, workspace or process:
 }
 ```
 
+_Manager decision 2026-12-19, open to the operator's veto._ With
+`supervision.retain-one-off-keys` off, a locked vault does not refuse the
+creation: the key will not be held, so the task is created and the response
+warns `one-off-key-retention-disabled`.
+
 _Operator decision 2026-12-10._ On a device with no vault, or with
 `supervision.retain-one-off-keys` off, the task is created without retaining
 the key, and the `201 Created` response carries a warning that the session
-cannot recover unattended. The warning's shape (proposed: a `warnings` array
-of `{ "code": "one-off-key-not-retained", "message" }`) is pending the
-operator's review.
+cannot recover unattended.
+
+_Operator decisions 2026-12-18._ The warning is an entry of the response's
+`warnings` array:
+
+- `warnings` (optional): array of `{ "code", "message" }`. `code` is
+  `one-off-key-not-retained` on a device with no vault, and
+  `one-off-key-retention-disabled` when `supervision.retain-one-off-keys` is
+  off; `message` is a sentence for the user.
+
+_Manager decisions 2026-12-19, open to the operator's veto._ The body leaves
+out `warnings` when there is nothing to warn about, so a creation with no
+one-off-key warning gets the body without the field. On a device with no
+vault and with `supervision.retain-one-off-keys` off, the only warning is
+`one-off-key-retention-disabled`, not `one-off-key-not-retained`.
+
+```json
+{
+  "task_id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "session_ids": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+  "status": "queued",
+  "warnings": [
+    {
+      "code": "one-off-key-not-retained",
+      "message": "This device has no vault, so the session's one-off key is not held for recovery. The session cannot recover unattended."
+    }
+  ],
+  "links": {
+    "self": "/api/v1/sessions/01HVZ6K9T1...",
+    "events": "/api/v1/sessions/01HVZ6K9T1.../events",
+    "logs": "/api/v1/sessions/01HVZ6K9T1.../logs"
+  }
+}
+```
+
+A supervised launch's `SupervisedLaunchReply` carries the same warnings to
+the CLI, which prints each on stderr.
 
 #### Create Task / Session: the Manager's baseline conversation
 
@@ -7876,13 +7968,16 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`, and ☐ for a voice app with characters the speaking `character`, [Voice-Apps.md → Characters](../Voice-Apps.md#characters); _Approved 2026-12-12 by ZK (VA-I8 segment tags)_), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
+- ☐ `POST /api/v1/voice/calls/{callId}/microphone` — `{ "muted": true | false }`: mute or unmute the microphone of the surface that carries the call's audio, from that surface or from a companion display. The hub keeps the state and sends it as a `microphone` event (`muted`) on the call's event stream, which replays it on connect. The audio surface applies it to its microphone, and every page shows it. The audio surface sends its own mute and unmute this way too, so all of them agree. Refused: `404` for an unknown call or one that is over, `422` for a body without a boolean `muted`. The response is `202`, since the hub cannot know that the audio surface applied it. _Approved 2026-12-17 by ZK (large-screen Mute and Hang up; large-screen call controls, [WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed))._
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
-- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). ☐ Proposed (2026-12-14): starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-AREQ25](../Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call.
-- ☐ `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (Proposed, 2026-12-14).
+- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). Starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-AREQ25](../Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
+- `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ✓ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
+- ☐ `GET /api/v1/voice/surfaces/{surfaceId}/display` — for a page that polls instead of subscribing to the ring stream ([WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed), the display-only page): the call shown on that surface now, `{ "callId", "title" }`, or `204` when there is none. The hub keeps the latest `POST /voice/calls/{callId}/display` for each surface until that call is over. A poll counts the surface online for 10 s after it ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). `404` for a surface the hub does not know. _Approved 2026-12-17 by ZK (old-TV display page)._
+- ☐ `GET /api/v1/voice/calls/{callId}/events` with `Accept: application/json` — the same events as the stream, for a page that polls: `{ "events": [...], "next": <n> }`, every event so far, or with `?after=<n>` only those after the `next` an earlier poll returned. _Approved 2026-12-17 by ZK (old-TV display page)._
 - Voice endpoints ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)). _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
   - `POST /api/v1/voice/endpoints/pairings` — an unpaired endpoint starts pairing: `{ "deviceName", "publicKey", "surface", "nonce" }` (the key and nonce base64url); returns `201 { "pairingId", "hubNonce", "expiresAt" }`. No user session: it is limited per source address, and refused (`409`) for a key already paired or (`429`) beyond 5 waiting from that address.
   - `GET /api/v1/voice/endpoints/pairings/{pairingId}` — the endpoint asks about its pairing, signed with the key it named: `{ "state": "pending" | "paired" | "cancelled", "endpointId"? }`.

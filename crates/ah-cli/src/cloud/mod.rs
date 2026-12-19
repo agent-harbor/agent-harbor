@@ -30,6 +30,7 @@
 
 pub mod acp_agent;
 pub mod antigravity;
+pub mod attach;
 pub mod aws;
 pub mod codex;
 pub mod commands;

@@ -16,8 +16,20 @@
  * - {@link validatePortableForm} checks one page against it and reports
  *   `{ conforms, violations }`, each violation with its file and line.
  *
- * A form outside the subset still works in the WebUI's iframe: script is
- * allowed there, rarely (UIK-AREQ4); such a form is `portable: false`.
+ * Media and vector graphics (AFB-AREQ7): `<audio>` with `<source>` whose
+ * source is a file of the content directory or a `data:` URL, and inline
+ * `<svg>` limited to {@link FeedbackPortableSubset.svg}'s safe vector subset
+ * (no script, `foreignObject`, animation, filter, image, external reference
+ * or event handler). A FastHTML client renders them through add-on modules it
+ * compiles in only where needed.
+ *
+ * The subset admits `<video>` media and author `<script>` (AFB-AREQ6): an
+ * inline script, or one whose `src` is a file of the content directory, runs
+ * within the surface's sandbox. Agents still prefer markup and declarative
+ * charts and write script only when interactivity strongly improves the
+ * operator's decision (UIK-AREQ4). External script and media URLs stay
+ * outside the subset. A form outside the subset still works in the WebUI's
+ * iframe; such a form is `portable: false`.
  *
  * The validator reads a parsed `Document` (a browser's DOMParser, or jsdom)
  * and, for line numbers, the page's source text.
@@ -88,6 +100,10 @@ export interface FeedbackPortableSubset {
   documentElements: string[];
   /** Attributes any admitted element may carry. */
   attributes: string[];
+  /** Attributes only the named element may carry, beyond {@link attributes} (media). */
+  elementAttributes: Record<string, string[]>;
+  /** Enumerated attributes and their values (`preload`). */
+  attributeValues: Record<string, string[]>;
   /** ARIA attributes (the states the kit styles, and a label) and their values. */
   aria: Record<string, string[] | null>;
   /** `role` values. */
@@ -98,9 +114,29 @@ export interface FeedbackPortableSubset {
   kitClasses: string[];
   /** Class names a kit class reads on its children (`ah-diff`'s lines, `num` cells). */
   kitChildClasses: string[];
-  /** The only stylesheet and script a portable page links: the kit's own. */
+  /**
+   * The only stylesheet a portable page links, and the kit's helper script
+   * (other scripts are inline or files of the content directory).
+   */
   kitStylesheet: string;
   kitScript: string;
+  /**
+   * The safe vector subset of inline SVG (AFB-AREQ7; FastHTML Standard § 5).
+   * Names are case-sensitive, as an HTML parser leaves them in the SVG
+   * namespace (`clipPath`, `viewBox`).
+   */
+  svg: {
+    /** Elements an `<svg>` may hold (the root included). */
+    elements: string[];
+    /** Attributes they may carry. A `url()` in a value may only name a fragment (`url(#clip)`). */
+    attributes: string[];
+    /**
+     * Named so a client and an author see why: never admitted inside `<svg>`
+     * (any element not in {@link elements} is outside the subset too).
+     * `animate*` stands for every element whose name starts with `animate`.
+     */
+    forbidden: string[];
+  };
   css: {
     /** Properties author CSS (a `<style>` element or a `style` attribute) may set. */
     properties: string[];
@@ -114,7 +150,7 @@ export interface FeedbackPortableSubset {
 }
 
 export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object.freeze({
-  version: 1,
+  version: 2,
   elements: [
     // Text and structure.
     'div',
@@ -169,9 +205,17 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
     'tr',
     'th',
     'td',
-    // Media and links.
+    // Media and links (audio and video: AFB-AREQ6/7; sources: files of the
+    // content directory or data: URLs).
     'img',
+    'audio',
+    'video',
+    'source',
     'a',
+    // Inline vector graphics; what it holds is checked against svg below.
+    'svg',
+    // Author script (AFB-AREQ6): inline, or a file of the content directory.
+    'script',
     // Controls.
     'form',
     'label',
@@ -189,7 +233,7 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
     // Author CSS (checked against css below).
     'style',
   ],
-  documentElements: ['html', 'head', 'body', 'meta', 'title', 'link', 'script'],
+  documentElements: ['html', 'head', 'body', 'meta', 'title', 'link'],
   attributes: [
     'name',
     'value',
@@ -237,11 +281,20 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
     'data-ah-chart',
     'data-ah-annotatable',
   ],
+  elementAttributes: {
+    audio: ['controls', 'preload', 'muted', 'loop'],
+    video: ['poster', 'controls', 'muted', 'loop', 'playsinline', 'autoplay'],
+    source: [],
+  },
+  attributeValues: {
+    preload: ['none', 'metadata', 'auto'],
+  },
   aria: {
     'aria-selected': ['true', 'false'],
     'aria-pressed': ['true', 'false', 'mixed'],
     'aria-sort': ['ascending', 'descending', 'none', 'other'],
     'aria-expanded': ['true', 'false'],
+    'aria-hidden': ['true', 'false'],
     'aria-label': null,
   },
   roles: [
@@ -272,6 +325,86 @@ export const FEEDBACK_PORTABLE_SUBSET: Readonly<FeedbackPortableSubset> = Object
   kitChildClasses: ['add', 'del', 'hunk', 'file', 'num'],
   kitStylesheet: '/api/v1/feedback-kit.css',
   kitScript: '/api/v1/feedback-client.js',
+  svg: {
+    elements: [
+      'svg',
+      'g',
+      'defs',
+      'clipPath',
+      'rect',
+      'line',
+      'polyline',
+      'polygon',
+      'circle',
+      'ellipse',
+      'path',
+      'text',
+      'tspan',
+    ],
+    attributes: [
+      // Frame.
+      'viewBox',
+      'preserveAspectRatio',
+      'clipPathUnits',
+      'xmlns',
+      'width',
+      'height',
+      // Geometry.
+      'x',
+      'y',
+      'x1',
+      'y1',
+      'x2',
+      'y2',
+      'cx',
+      'cy',
+      'r',
+      'rx',
+      'ry',
+      'd',
+      'points',
+      'dx',
+      'dy',
+      // Paint and stroke.
+      'fill',
+      'stroke',
+      'stroke-width',
+      'stroke-linecap',
+      'stroke-linejoin',
+      'stroke-dasharray',
+      'opacity',
+      'fill-opacity',
+      'stroke-opacity',
+      'transform',
+      'clip-path',
+      // Text.
+      'text-anchor',
+      'dominant-baseline',
+      'font-family',
+      'font-size',
+      'font-weight',
+      // Identity and accessibility.
+      'id',
+      'class',
+      'role',
+      'aria-label',
+      'aria-hidden',
+    ],
+    forbidden: [
+      'script',
+      'foreignObject',
+      'animate*',
+      'set',
+      'filter',
+      'image',
+      'use',
+      'a',
+      'style',
+      'on* attributes',
+      'href',
+      'xlink:href',
+    ],
+  },
   css: {
     properties: [
       'display',
@@ -395,8 +528,13 @@ const SKELETON_ATTRIBUTES: Record<string, Set<string>> = {
   meta: new Set(['charset', 'name', 'content', 'http-equiv']),
   title: new Set(),
   link: new Set(['rel', 'href']),
-  script: new Set(['src']),
 };
+
+/** The attributes a `script` may carry: its source, a classic or data type, and an id (a data block's). */
+const SCRIPT_ATTRIBUTES = new Set(['src', 'type', 'id']);
+
+/** `script` types a sandboxed page runs as a classic script, or keeps as data. */
+const SCRIPT_TYPES = new Set(['', 'text/javascript', 'application/json']);
 
 const SELECTOR_PART = /^(?:[a-z][a-z0-9-]*|\*)?(?:[.#][A-Za-z_-][\w-]*)*$/;
 
@@ -535,14 +673,84 @@ function linkProblem(href: string): string | null {
   return null;
 }
 
-/** Whether `src` is a file of the content directory or a data: image. */
-function imageSourceProblem(src: string): string | null {
+/**
+ * Whether `src` is a file of the content directory, or a `data:` URL of one
+ * of the `dataTypes` media types (`image/`, `audio/`, `video/`, …; none for a
+ * script). Anything with a scheme (`https:`, `javascript:`), a
+ * protocol-relative (`//host`) or root-relative (`/x`) path, or a `..` step is
+ * outside it: a native client resolves sources against the content directory
+ * only, and the form's CSP forbids CDNs.
+ */
+function contentSourceProblem(src: string, dataTypes: readonly string[]): string | null {
   const s = src.trim();
-  if (/^data:image\//i.test(s)) return null;
+  if (s === '') return 'empty source';
+  const data = /^data:([a-z]+\/)/i.exec(s);
+  if (data) {
+    return dataTypes.includes(data[1]!.toLowerCase())
+      ? null
+      : 'not a file of the content directory';
+  }
   if (/^[a-z][a-z0-9+.-]*:/i.test(s) || s.startsWith('//') || s.startsWith('/')) {
     return 'not a file of the content directory';
   }
-  if (s.split(/[/?#]/).includes('..')) return 'leaves the content directory';
+  if (s.split(/[/?#\\]/).includes('..')) return 'leaves the content directory';
+  return null;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** What a media element's `src` may be a `data:` URL of. */
+const MEDIA_DATA_TYPES: Record<string, readonly string[]> = {
+  img: ['image/'],
+  audio: ['audio/'],
+  video: ['video/'],
+  source: ['audio/', 'video/'],
+};
+
+/** A script's `src` is a file of the content directory, never a `data:` URL. */
+const SCRIPT_DATA_TYPES: readonly string[] = [];
+
+/** The media elements a `source` may sit in. */
+const SOURCE_PARENTS = new Set(['audio', 'video']);
+
+/**
+ * Why an element inside `<svg>` is outside the safe vector subset, or null.
+ * An HTML parser puts everything under `<svg>` in the SVG namespace until a
+ * `foreignObject` or an HTML breakout tag, so this sees each SVG element.
+ */
+function svgElementProblem(subset: Readonly<FeedbackPortableSubset>, tag: string): string | null {
+  if (subset.svg.elements.includes(tag)) return null;
+  const forbidden =
+    subset.svg.forbidden.includes(tag) ||
+    (tag.startsWith('animate') && subset.svg.forbidden.includes('animate*'));
+  return forbidden ? 'forbidden in svg' : 'not in the safe SVG subset';
+}
+
+/** Why an SVG attribute is outside the subset, or null. Names are case-sensitive. */
+function svgAttributeProblem(
+  subset: Readonly<FeedbackPortableSubset>,
+  name: string,
+  value: string,
+): { name: string; detail?: string } | null {
+  if (/^on/i.test(name)) return { name, detail: 'event handler' };
+  if (!subset.svg.attributes.includes(name)) {
+    return /^(?:xlink:)?href$/i.test(name) ? { name, detail: 'external reference' } : { name };
+  }
+  if (name === 'role' && !subset.roles.includes(value)) return { name, detail: value };
+  if (name in subset.aria) {
+    const values = subset.aria[name];
+    if (values && !values.includes(value)) return { name, detail: value };
+  }
+  // The namespace declaration is the one value that is a URL: only SVG's own.
+  if (name === 'xmlns') return value === SVG_NS ? null : { name, detail: value };
+  // Paint and clip references may name a fragment of this page, nothing else.
+  for (const m of value.matchAll(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi)) {
+    if (!m[2]!.startsWith('#')) return { name, detail: 'url() outside the page' };
+  }
+  // No allowed attribute takes a URL; one that holds a scheme is a smuggled reference.
+  if (name !== 'aria-label' && /\b(?:javascript|vbscript|data|https?):/i.test(value)) {
+    return { name, detail: 'URL' };
+  }
   return null;
 }
 
@@ -575,14 +783,67 @@ export function validatePortableForm(
     violations.push({ file, line, ...v });
   };
 
+  // A script: inline, the kit's helper, or a file of the content directory;
+  // never an external URL. Its text is the author's and is not checked.
+  const scriptProblems = (el: Element, index: number) => {
+    for (const attr of [...el.attributes]) {
+      if (!SCRIPT_ATTRIBUTES.has(attr.name.toLowerCase())) {
+        report(el, index, { kind: 'attribute', name: attr.name.toLowerCase() });
+      }
+    }
+    const type = (el.getAttribute('type') ?? '').trim().toLowerCase();
+    if (!SCRIPT_TYPES.has(type)) {
+      report(el, index, { kind: 'attribute', name: 'type', detail: type });
+    }
+    const src = el.getAttribute('src');
+    if (src === null || src === subset.kitScript) return;
+    const problem = contentSourceProblem(src, SCRIPT_DATA_TYPES);
+    if (problem) {
+      report(el, index, { kind: 'element', name: 'script', detail: `src ${src}: ${problem}` });
+    }
+  };
+
   const all = doc.documentElement
     ? [doc.documentElement, ...doc.documentElement.querySelectorAll('*')]
     : [];
+  // An SVG element reported as outside the subset: its content is not read
+  // (a `foreignObject`'s HTML, a `script`'s text), one violation says it all.
+  const dropped: Element[] = [];
   for (const el of all) {
     const tag = el.localName;
     const index = seenTags.get(tag) ?? 0;
     seenTags.set(tag, index + 1);
+    if (dropped.some(root => root.contains(el))) continue;
     const inHead = el.closest('head') !== null;
+
+    // Inline vector graphics (AFB-AREQ7). Checked before the skeleton, whose
+    // `script` and `title` would otherwise claim an SVG element of that name.
+    // The `<svg>` root itself is an admitted body element.
+    if (el.namespaceURI === SVG_NS) {
+      const inSvg = el.parentElement?.namespaceURI === SVG_NS;
+      const problem = inSvg || tag !== 'svg' ? svgElementProblem(subset, tag) : null;
+      if (problem || (tag === 'svg' && !inSvg && (inHead || !elements.has('svg')))) {
+        report(el, index, { kind: 'element', name: tag, ...(problem ? { detail: problem } : {}) });
+        dropped.push(el);
+        continue;
+      }
+      for (const attr of [...el.attributes]) {
+        const bad = svgAttributeProblem(subset, attr.name, attr.value);
+        if (bad) report(el, index, { kind: 'attribute', ...bad });
+      }
+      for (const cls of el.classList) {
+        if (cls.startsWith('ah-') && !kitClasses.has(cls))
+          report(el, index, { kind: 'class', name: cls });
+      }
+      continue;
+    }
+    // HTML inside an svg (an HTML breakout ends the svg, so this is a
+    // foreignObject's content, already dropped, or a parser quirk).
+    if (el.parentElement?.namespaceURI === SVG_NS) {
+      report(el, index, { kind: 'element', name: tag, detail: 'HTML inside svg' });
+      dropped.push(el);
+      continue;
+    }
 
     // The page skeleton: html, head, body, and in the head the charset and
     // viewport, a title, the kit's stylesheet and its helper.
@@ -597,17 +858,6 @@ export function validatePortableForm(
             name: 'link',
             detail: el.getAttribute('href') ?? '',
           });
-      } else if (tag === 'script') {
-        const src = el.getAttribute('src');
-        if (src !== subset.kitScript) {
-          report(el, index, {
-            kind: 'element',
-            name: 'script',
-            detail: src ? `src ${src}` : 'inline script',
-          });
-        } else if ((el.textContent ?? '').trim() !== '') {
-          report(el, index, { kind: 'element', name: 'script', detail: 'inline script' });
-        }
       } else if ((tag === 'meta' || tag === 'title') && !inHead) {
         report(el, index, { kind: 'element', name: tag });
       }
@@ -619,12 +869,17 @@ export function validatePortableForm(
       }
       continue;
     }
-    if (inHead && tag !== 'style') {
+    if (inHead && tag !== 'style' && tag !== 'script') {
       report(el, index, { kind: 'element', name: tag });
       continue;
     }
     if (!elements.has(tag)) {
       report(el, index, { kind: 'element', name: tag });
+      continue;
+    }
+
+    if (tag === 'script') {
+      scriptProblems(el, index);
       continue;
     }
 
@@ -642,8 +897,11 @@ export function validatePortableForm(
             report(el, index, { kind: 'attribute', name, detail: attr.value });
           }
         }
-      } else if (!attributes.has(name)) {
+      } else if (!attributes.has(name) && !subset.elementAttributes[tag]?.includes(name)) {
         report(el, index, { kind: 'attribute', name });
+      } else if (name in subset.attributeValues) {
+        if (!subset.attributeValues[name]!.includes(attr.value.toLowerCase()))
+          report(el, index, { kind: 'attribute', name, detail: attr.value });
       }
     }
 
@@ -664,9 +922,19 @@ export function validatePortableForm(
       if (type !== 'button' && type !== 'submit')
         report(el, index, { kind: 'attribute', name: 'type', detail: type });
     }
-    if (tag === 'img') {
-      const problem = imageSourceProblem(el.getAttribute('src') ?? '');
+    const dataTypes = MEDIA_DATA_TYPES[tag];
+    if (dataTypes && (tag === 'img' || tag === 'source' || el.hasAttribute('src'))) {
+      // An img or a source needs its file; audio and video may take theirs
+      // from their source children.
+      const problem = contentSourceProblem(el.getAttribute('src') ?? '', dataTypes);
       if (problem) report(el, index, { kind: 'attribute', name: 'src', detail: problem });
+    }
+    if (tag === 'video' && el.hasAttribute('poster')) {
+      const problem = contentSourceProblem(el.getAttribute('poster') ?? '', ['image/']);
+      if (problem) report(el, index, { kind: 'attribute', name: 'poster', detail: problem });
+    }
+    if (tag === 'source' && !SOURCE_PARENTS.has(el.parentElement?.localName ?? '')) {
+      report(el, index, { kind: 'element', name: 'source', detail: 'outside audio or video' });
     }
     if (tag === 'a') {
       const problem = linkProblem(el.getAttribute('href') ?? '');

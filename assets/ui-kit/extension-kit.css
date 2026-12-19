@@ -1,0 +1,114 @@
+/*
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The Extension Page Kit's layer over the shared foundation
+ * (specs/Design-System/UI-Kit.md § The Extension Page Kit): what is particular
+ * to an extension page in the WebUI. The source is written as plain rules; the
+ * build (webui/app/scripts/build-ui-kit.ts) confines every rule to `.ah-kit`
+ * inside `@layer ah-kit`, as it does the foundation, and writes
+ * assets/ui-kit/built/extension-kit.css, which the WebUI and Storybook load
+ * after ah-ui-kit.scoped.css.
+ *
+ * Rules of the source, as the foundation's:
+ * - it reads --ah-* only: no WebUI token, no colour literal;
+ * - no nested rules, no @import;
+ * - the border rule of Design-System.md: one boundary per separation.
+ *
+ * A web panel receives no size (specs/Plugin-Framework.md § Box size), so the
+ * narrow layout follows the panel's own width through a container query, not
+ * the viewport's.
+ */
+
+/* ------------------------------------------------------------ panel ----- */
+
+/* The Analytics tile surface: <section class="ah-kit ah-panel">. The panel is
+   the query container its narrow layout reads. */
+.ah-panel {
+  container: ah-panel / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ah-gap);
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--ah-border-quiet);
+  border-radius: var(--ah-radius-lg);
+  background: var(--ah-card);
+  color: var(--ah-text);
+}
+.ah-panel > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+/* The header row: the title, meta such as "refreshed 12:04", and actions.
+   <header class="ah-panel-head"><h3>Title</h3><span class="ah-panel-meta">…</span>
+   <div class="ah-panel-actions"><button>…</button></div></header> */
+.ah-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--ah-gap);
+  min-width: 0;
+}
+.ah-panel-head h2,
+.ah-panel-head h3,
+.ah-panel-head h4 {
+  margin: 0;
+  color: var(--ah-heading);
+  font-size: var(--ah-text-sm);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.ah-panel-meta {
+  color: var(--ah-text-muted);
+  font-size: var(--ah-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.ah-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ah-gutter);
+  margin-left: auto;
+}
+
+/* A panel's sections after the first read as one surface: a quiet rule
+   between them, no second card edge. */
+.ah-panel-section + .ah-panel-section {
+  padding-top: var(--ah-gap);
+  border-top: 1px solid var(--ah-border-quiet);
+}
+
+/* ------------------------------------------------------ narrow panel ---- */
+
+/* Under 40ch of panel width: the header stacks (actions under the title),
+   the headline figures take two columns, the split and the toolbar stack,
+   and a wide table scrolls sideways inside its .ah-scroll-x box. */
+@container ah-panel (max-width: 40ch) {
+  .ah-panel-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .ah-panel-actions {
+    margin-left: 0;
+  }
+  .ah-kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--ah-gutter);
+  }
+  .ah-kpi-strip dd {
+    font-size: var(--ah-text-xl);
+  }
+  .ah-split {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ah-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ah-hide-narrow {
+    display: none;
+  }
+}

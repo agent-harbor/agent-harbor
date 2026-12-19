@@ -4,9 +4,12 @@
 #
 # The UI kit's browser checks (milestones/2026-12-16-Shared-UI-Kit.milestones.org,
 # UIK-M1: "ui-kit scoped build does not leak", "ui-kit catalog visual
-# snapshots"): starts a Storybook dev server on its own port, runs
+# snapshots"; UIK-M3: "extension panel follows a theme switch"; UIK-M4: the first-party
+# monitors, `--checks monitors`): starts a Storybook dev server on its own port, runs
 # webui/app/scripts/ui-kit-visual-check.ts against it, and stops the server it
 # started (only that process tree).
+#
+# Arguments are passed to the check (e.g. `--checks extension` runs that one only).
 #
 # Environment (optional):
 #   AH_UI_KIT_STORYBOOK_URL  use an already running Storybook instead
@@ -52,4 +55,4 @@ if [[ -z "$url" ]]; then
 fi
 
 cd "$root_dir/webui/app"
-"$root_dir/node_modules/.bin/tsx" scripts/ui-kit-visual-check.ts --storybook-url "$url" --out "$out"
+"$root_dir/node_modules/.bin/tsx" scripts/ui-kit-visual-check.ts --storybook-url "$url" --out "$out" "$@"

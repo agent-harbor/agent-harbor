@@ -2325,7 +2325,97 @@ export type SessionEvent =
   | WireToolResultEvent
   | LlmUsageEvent
   | SessionActivityObservationEvent
-  | SessionPreventedHaltsEvent;
+  | SessionPreventedHaltsEvent
+  | SessionAntiHaltingEvent
+  | SessionCommandHandedToPersonEvent
+  | SessionCommandReturnedEvent;
+
+/**
+ * Structured anti-halting timeline event emitted by the live Anti-Halting
+ * Monitor (`SessionEvent::AntiHalting`).
+ */
+export interface SessionAntiHaltingEvent {
+  type: 'anti_halting';
+  /** Event kind (e.g. `stall_concluded`, `interactive_backgrounded`, `timeout_extended`, `process_terminated`, `feedback_generated`, `diagnostic_started`, `diagnostic_complete`, `loop_detected`, `stall_detected`, `resume_confirmed`). */
+  kind: string;
+  /** Monitored/backgrounded command identifier (`cmd-...`) when applicable. */
+  commandId?: string;
+  /** Process ID (`0` when not process-scoped). */
+  pid?: number;
+  /** Command line or description when known. */
+  command?: string;
+  /** Classification category (`interactive`, `deadlock`, `waiting_for_event`, `busy_loop`, `network`, `file_io`, `resource_wait`, `legitimate_progress`, `command_loop`, `analysis_paralysis`, `unknown`). */
+  classification?: string;
+  /** Confidence in basis points (`0..=10000`, e.g. `9200` = 92%). */
+  confidenceBps?: number;
+  /** Diagnostic escalation level (`L0`..`L3`). */
+  diagnosticLevel?: string;
+  /** Concise human-readable summary. */
+  summary?: string;
+  /** Structured JSON evidence string (`stdoutTail`, `blockedState`, `processTree`, `bundlePath`, `diagnosisId`, `stalledForSecs`, `extensionCount`, `degraded`, `signal`, `repetitionCount`). */
+  evidenceJson?: string;
+  /** Recovery action taken (`backgrounded_interactive_pty`, `timeout_extended`, `process_terminated`, `feedback_injected`, `notified_monitor`, `resumed`, `cleared`). */
+  recoveryAction?: string;
+  /** Feedback delivered to the agent. */
+  feedback?: string;
+  /** Whether a live interactive subprocess PTY can be attached right now. */
+  ptyAttachable?: boolean;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+}
+
+/**
+ * A taken-over interactive command handed to a person (`ah agent ask-user` or
+ * fallback routing).
+ */
+export interface SessionCommandHandedToPersonEvent {
+  type: 'command_handed_to_person';
+  command: {
+    id: string;
+    commandLine: string;
+    classification?: string;
+    reason: string;
+    lastOutput: string[];
+    pty: string;
+  };
+  /** Unix timestamp in milliseconds. */
+  ts: number;
+}
+
+/**
+ * A command previously handed to a person that returned to the agent or ended.
+ */
+export interface SessionCommandReturnedEvent {
+  type: 'command_returned';
+  commandId: string;
+  outcome: 'handed_back' | 'exited' | 'killed';
+  exitStatus?: number;
+  lastOutput: string[];
+  /** Unix timestamp in milliseconds. */
+  ts: number;
+}
+
+/** Live backgrounded subprocess managed by a session's Anti-Halting Monitor. */
+export interface SessionSubprocessInfo {
+  id: string;
+  command: string;
+  pid: number;
+  takenOver: boolean;
+  hasTerminal: boolean;
+  ageSecs: number;
+  autoTerminateInSecs: number;
+  status: string;
+  withPersonSinceMs?: number;
+  terminalWsPath: string;
+  ptySsePath: string;
+}
+
+/** Response from `GET /api/v1/sessions/{id}/subprocesses`. */
+export interface SessionSubprocessesResponse {
+  sessionId: string;
+  recorderAvailable: boolean;
+  subprocesses: SessionSubprocessInfo[];
+}
 
 /**
  * The agent's reasoning as the server publishes it on

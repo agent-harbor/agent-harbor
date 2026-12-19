@@ -63,8 +63,8 @@ An item ends once its decision is confirmed or the user says "next"
 (call_mode.wants_next); the call ends after the last item (agent_completed).
 The long arm keeps one talker conversation and one assistant session, and
 gives each next item as a new brief and a transition. The reset arm gives
-each item a fresh talker and a fresh assistant session (prepared ahead
-where the talker allows it), a "so far" stitch, and the earlier items'
+each item a fresh talker and a fresh assistant session (prepared ahead,
+with the item's opening made ahead, where the talker allows it), a "so far" stitch, and the earlier items'
 transcripts in items-so-far.md for the assistant to read on demand. Each
 item gets its own verdict (verdict-<n>.md: the one that stands, so the confirmed one
 while a reopened item's new verdict is reviewed; that revision is
@@ -140,11 +140,15 @@ the loopback only. One call at a time, labs or engine.
                                         and the verdict records a decision (verdict_fields.py). With
                                         review per_item, an item's verdict is sent when the item ends,
                                         before the next opens; at_end with read_back, after the last
-                                        item, before the call ends
+                                        item, before the call ends. A call request's or urgent call's
+                                        (n null), with read_back, after an end phrase, before the call
+                                        ends (Voice-Read-Back.md § What Is Read Back, "When a call's
+                                        verdict is read back"); hang up meanwhile leaves it to confirm
       {"type": "readback", "n": null|item, "text"}   the engine's words, said by the talker word for
                                         word: a verdict read back (the short form; "Recorded: …" for a
                                         delegated one), "Done. Say undo to take it back.", a question
-                                        after doubt or "next", or "Next, item k of N: <title>"
+                                        after doubt or "next", "Next, item k of N: <title>", or "One
+                                        moment: noting the decision." before a single call's verdict
       {"type": "verdict_state", "n", "state": "confirmed"|"discarded"|"later"|"amended"|"undone"|
        "revision_discarded", "text"?, "confidence"?, "delegated"?}
                                         a verdict's review: amended carries the new text and fields
@@ -235,6 +239,7 @@ class Parts:
     detector: object
     timeline: object
     warm: dict | None = None  # what preparing these parts took (CallServer._prepare)
+    opening_prepared: bool = False  # an opening was made ahead on this talker (CallServer._prepare_opening)
 
     async def close(self, keep_brain=False):
         """Close every part; with keep_brain, all but the brain (its verdict is still to come)."""
@@ -522,14 +527,17 @@ class CallServer:
                 self.log(f"keep-warm failed: {e}")
             await asyncio.sleep(self.keep_warm_every)
 
-    async def _prepare(self, ring, brief=None) -> Parts:
+    async def _prepare(self, ring, brief=None, opening=None) -> Parts:
         """The call's parts, made and warmed while it rings: the talker
         connected with the brief prefilled (and, for a cascaded talker, its
         model's prompt cache and TTS woken). Raises what the factory raises.
 
         With `brief`, an inbox call's next item, prepared while the current one
         is discussed: the pages are not told, and what warming took is kept on
-        the parts (`parts.warm`) for that item's record."""
+        the parts (`parts.warm`) for that item's record. With `opening` too (the
+        reset arm's next item), that item's opening is made ahead from this note
+        (Voice-Channel.md, "The prepared opening": "a later item's opening is made
+        while the item before it is discussed")."""
         t0 = time.monotonic()
         announce = brief is None
         brief = brief or ring.brief
@@ -559,8 +567,8 @@ class CallServer:
             if hasattr(parts.talker, "warm"):
                 warm.update(await parts.talker.warm())
             warm["ok"] = "error" not in warm
-            if announce:
-                await self._prepare_opening(ring, parts, warm, t0)
+            if announce or opening is not None:
+                await self._prepare_opening(ring, parts, warm, t0, note=opening)
             return parts
         except Exception as e:
             warm["error"] = f"{type(e).__name__}: {e}"[:300]
@@ -578,18 +586,25 @@ class CallServer:
         """The system item the call opens with: an inbox call's first item's, else the kind's."""
         return self._first_item_opening(ring) if ring.items else self._language(ring.talker).opening(ring.kind)
 
-    async def _prepare_opening(self, ring, parts, warm, t0):
-        """Make the call's opening while it rings (Voice-Channel.md, "The prepared opening",
-        approved 2026-11-28): its words and speech, unheard until Answer releases them. A
-        talker that cannot (MiniCPM-o, no separate TTS) opens live, as before. The opening's
-        state goes into `warm` and, once made, to the pages as one more `warming`."""
+    async def _prepare_opening(self, ring, parts, warm, t0, note=None):
+        """Make an opening ahead (Voice-Channel.md, "The prepared opening", approved
+        2026-11-28): its words and speech, unheard until the conductor releases them. A
+        talker that cannot (MiniCPM-o, no separate TTS) opens live, as before.
+
+        Without `note`, the call's opening, made while it rings: its state also goes to
+        the pages as one more `warming`. With `note`, the reset arm's next item's
+        opening, made from that note while the item before it is discussed: its state
+        stays in `warm`, the item's record. `parts.opening_prepared` says whether the
+        conductor that runs on these parts has an opening to release."""
         prepare = getattr(parts.talker, "prepare_response", None)
         if prepare is None or not warm["ok"]:
             warm["opening"] = "none" if prepare is None else "failed"
             return
-        await parts.talker.inject_text(self._call_opening(ring), role="system", respond=False)
+        await parts.talker.inject_text(note or self._call_opening(ring), role="system", respond=False)
         await prepare()
-        ring.opening_prepared = True
+        parts.opening_prepared = True
+        if note is None:
+            ring.opening_prepared = True
         warm["opening"] = "preparing"
 
         async def made():
@@ -599,6 +614,8 @@ class CallServer:
                 await asyncio.sleep(0.05)
             warm["opening"] = "failed" if parts.talker.prepared_failed() else "ready"
             warm["opening_secs"] = round(time.monotonic() - t0, 3)
+            if note is not None:
+                return
             if self.ring is ring or ring.conductor is None:
                 await self._tell(ring, {"type": "warming", "state": "ready", "talker": ring.talker,
                                         "secs": warm.get("secs"), "opening": warm["opening"],
@@ -866,8 +883,7 @@ class CallServer:
 
     async def _on_item_brief(self, ws, ring, m):
         """A later brief for an inbox call's item (Voice-Channel.md § The Inbox Voice Mode →
-        Briefs, approved 2026-12-17 by ZK, recorded by call-surfaces; the approval is in
-        voice-mgr's transcript, m4:/Users/zahary/.claude/projects/-Users-zahary-ah-voice-campaign/b0fa0530-ffcd-4c80-9aad-f22e64105a39.jsonl):
+        Briefs; operator decision, 2026-12-17):
         the hub passes each brief on as it is written.
         An item that has not opened takes it, and whatever was prepared from the old brief
         is prepared again; an item already open stays on what it opened with. Either way
@@ -908,7 +924,7 @@ class CallServer:
             # The reset arm's next item, prepared ahead from the old brief.
             task, ring.next_prepared = ring.next_prepared, None
             await self._release_task(task)
-            ring.next_prepared = asyncio.create_task(self._prepare(ring, brief=new))
+            ring.next_prepared = asyncio.create_task(self._prepare_ahead(ring, n - 1))
 
     async def _on_verdict_answer(self, ring, m):
         """A verdict answered on a screen or a remote. While its read-back is pending, the
@@ -1046,9 +1062,13 @@ class CallServer:
         if ring.items:
             self._prepare_next_item(ring)
 
-    async def _start_conductor(self, ring, parts, *, primed, at, opening=None, stitch=None):
+    async def _start_conductor(self, ring, parts, *, primed, at, opening=None, stitch=None, opening_prepared=None):
         """Run a conductor on `parts` for the ring's current brief, and answer it.
-        An inbox call's reset arm starts one per item, each from its own talker."""
+        An inbox call's reset arm starts one per item, each from its own talker.
+        `opening_prepared`: whether `parts` hold an opening made ahead (default: the
+        call's own opening, made while it rang, for the call's first conductor)."""
+        if opening_prepared is None:
+            opening_prepared = ring.opening_prepared and opening is None
         brief = ring.items[ring.item_idx] if ring.items else ring.brief
         max_duration = self.max_duration
         if max_duration and ring.answered_at:
@@ -1060,14 +1080,16 @@ class CallServer:
                                   multi=bool(ring.items),
                                   opening=opening if opening is not None or not ring.items
                                   else self._first_item_opening(ring),
-                                  stitch=stitch, opening_prepared=ring.opening_prepared and opening is None)
-        ring.opening_prepared = False  # only the call's first opening is made while it rings
+                                  stitch=stitch, opening_prepared=opening_prepared)
+        ring.opening_prepared = False  # the call's own opening is released once
         ring.parts = parts
         ring.conductor = conductor
         ws = ring.answered_by
         ring.output = WsOutput(conductor.player, lambda pcm: self._send_bytes(ws, pcm))
         ring.output.start()
         conductor.commands = ring.review is not None
+        if not ring.items:
+            conductor.before_end = lambda: self._read_back_before_close(ring)
         ring.item_tasks = [asyncio.create_task(conductor.talker_loop()), asyncio.create_task(conductor.ticker())]
         if parts.brain is not None:
             ring.item_tasks.append(asyncio.create_task(conductor.brain_loop()))
@@ -1154,7 +1176,13 @@ class CallServer:
             ring.tasks.append(asyncio.create_task(session()))
         chosen = find(self.talkers, ring.talker)
         if chosen is not None and chosen.kind == "cascade":
-            ring.next_prepared = asyncio.create_task(self._prepare(ring, brief=ring.items[ring.item_idx + 1]))
+            ring.next_prepared = asyncio.create_task(self._prepare_ahead(ring, ring.item_idx + 1))
+
+    def _prepare_ahead(self, ring, idx):
+        """Item `idx` (0-based) of the reset arm, prepared while the one before it is
+        discussed: its talker, with its brief and its opening made ahead."""
+        return self._prepare(ring, brief=ring.items[idx],
+                             opening=self._language(ring.talker).next_item(idx + 1, len(ring.items)))
 
     async def _prepare_after_close(self, ring, brief, tries=3, wait=1.0):
         """The next item's parts, made just after the last item's talker closed: a
@@ -1254,7 +1282,8 @@ class CallServer:
                                   for i in ring.item_info], idx + 1, len(ring.items))
         await self._open_item(ring, idx, parts)
         await self._start_conductor(ring, parts, primed=True, at=time.time(),
-                                    opening=language.next_item(idx + 1, len(ring.items)), stitch=stitch)
+                                    opening=language.next_item(idx + 1, len(ring.items)), stitch=stitch,
+                                    opening_prepared=parts.opening_prepared)
         self._prepare_next_item(ring)
 
     # -- the verdict reviewed in the call (VCP-M1j; verdict_review.py) -----------------
@@ -1280,7 +1309,12 @@ class CallServer:
         ring.written[n] = outcome
 
     def _item_inputs(self, ring, n):
+        """Item `n`'s transcript, decisions and open items; a single call's (n None) are the
+        whole call's, as its verdict after the call is asked with (_verdict)."""
         data = ring.record.data if ring.record is not None else {}
+        if n is None and not ring.items and ring.conductor is not None:
+            return (list(data.get("transcript", [])), list(ring.conductor.decisions),
+                    list(ring.conductor.open_items))
         return ([e for e in data.get("transcript", []) if e.get("item") == n],
                 [d for d in data.get("decisions", []) if d.get("item") == n],
                 [o for o in data.get("open", []) if o.get("item") == n])
@@ -1300,6 +1334,26 @@ class CallServer:
             ring.reopened.discard(n)
             if outcome.get("status") == "written" and ring.review.read_back:
                 await self._read_back(ring, n)
+
+    async def _read_back_before_close(self, ring):
+        """A call request's or urgent call's verdict, read back before the call closes
+        (Voice-Read-Back.md § What Is Read Back, "When a call's verdict is read back",
+        approved 2026-12-18 by ZK, q25): run after the talker's reply to an end phrase,
+        when the surface reads verdicts back (the review's read_back, as it is now). The
+        call's end follows (call_mode). Hang up meanwhile ends the call at once; the
+        verdict written by then stays to confirm, and is not asked again after the call."""
+        brain = ring.parts.brain if ring.parts is not None else None
+        if (ring.review is None or not ring.review.read_back or ring.conductor is None or ring.conductor.ended
+                or brain is None or getattr(brain, "verdict", None) is None or ring.record is None):
+            return
+        # The user's words while the verdict is written are not a turn: the talker has
+        # said goodbye, and must not answer them.
+        ring.conductor.listening = lambda text: None
+        try:
+            await self._say(ring, None, "One moment: noting the decision.")
+            await self._review(ring, [None])
+        finally:
+            self._stop_listening(ring)
 
     async def _say(self, ring, n, text):
         """The engine's words in the call: told to the hub as a `readback` event, and said by the talker."""
@@ -1505,6 +1559,9 @@ class CallServer:
                         outcome["revision"] = f"verdict-{n}.revision.md"
                     outcomes.append(outcome)
                 record.data["verdicts"] = outcomes
+            elif None in ring.written:
+                # Written and read back in the call, before it closed: that is the verdict.
+                record.data["verdict"] = ring.written[None]
             else:
                 record.data["verdict"] = await self._one_verdict(
                     ring, brain, item=None, transcript=list(record.data.get("transcript", [])),

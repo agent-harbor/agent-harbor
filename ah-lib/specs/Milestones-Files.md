@@ -935,13 +935,13 @@ Each of the four is one milestone subsection:
       approval: approved 2026-10-21 by operator (feedback fb-81c2)
 ```
 
-| Field      | Required | Meaning                                                                                                                                                                                                    |
-| ---------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                    |
-| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                  |
-| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                          |
-| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                              |
-| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)` or `approved <date> by <who> (relayed by <relay>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
+| Field      | Required | Meaning                                                                                                                                                                                                                                                                                                                 |
+| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                                                                                                                                 |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                                                                                                                               |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                                                                                                                                       |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                                                                                                                                           |
+| `approval` | Yes      | `pending`; `approved <date> by <who>`, optionally followed by one space and a parenthesised note `(<note>)` of free text that is not checked (for example the decision's id, `relayed by <relay>` or `feedback <id>`); or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
 
 The value grammar is the Verification entries' (raw to end-of-line). Keep brackets,
 Org markup, embedded colons and quotes in the stored values. For approval
@@ -952,13 +952,18 @@ spec changed by two milestones has an entry in each.
 
 **Approval.** A spec change the operator has not approved is not done.
 `approval: pending` records this state; it is valid during planning and active
-implementation and is not a structural lint failure. An async feedback request
-names the entry and its response supplies `(feedback <id>)`. An approval given
-outside that channel records its genuine relay as `(relayed by <relay>)`; do not
-invent a feedback id. The date is exactly ten ASCII characters in `YYYY-MM-DD`
-form — a four-digit unsigned year, two-digit month and day — naming a real
-calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are malformed);
-`who`, `id` and `relay` are non-empty. For example, a relayed operator decision can read
+implementation and is not a structural lint failure. An approved value reads
+`approved <date> by <who>` or `approved <date> by <who> (<note>)`: the word
+`approved`, a space, the date, a space, the word `by`, a space, then either
+`<who>` alone or `<who>` followed by a space and `(` and ending in `)`. `<who>`
+is the text before the first space followed by `(`; it is non-empty after
+trimming and contains no `(` or `)`. The parenthesised note is free text that
+is never interpreted: it can name the decision, the feedback request
+(`feedback <id>`), the relay (`relayed by <relay>`) or anything else that helps
+a reader find the approval. The date is exactly ten ASCII characters in
+`YYYY-MM-DD` form — a four-digit unsigned year, two-digit month and day —
+naming a real calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are
+malformed). For example, a relayed operator decision can read
 `approved 2026-11-04 by operator (relayed by fm-mgr)`.
 
 An approval covers the change the operator was shown: the commits the entry lists

@@ -29,6 +29,7 @@ pub mod chat_rooms;
 pub mod chat_test;
 pub mod chat_tools;
 pub mod chat_webhook;
+pub mod cloud_capture;
 pub mod cloud_sessions;
 pub mod config_reload;
 pub mod connector_catalog;

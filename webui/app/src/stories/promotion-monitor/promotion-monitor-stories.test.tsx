@@ -176,7 +176,7 @@ describe("promotion-monitor stories render the plugin's own output", () => {
     const box = expectBoxHoldsFrame(key, container, args);
     expect(args.span ?? 'cell').toBe(key === 'RealOneCell' ? 'cell' : 'row');
     // The rows are the plugin's table, wherever there are rows to show.
-    expect(box.querySelector('table.ahpm-table') !== null).toBe(args.state.rows.length > 0);
+    expect(box.querySelector('table.ah-table') !== null).toBe(args.state.rows.length > 0);
   });
 
   it('the real snapshot story has 83 rows, and a phase chip re-renders through the plugin', () => {

@@ -1889,13 +1889,16 @@ version = "0.6.29"
 dependencies = [
  "ah-domain-types",
  "ah-process-output",
+ "ah-rest-api-contract",
  "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
+ "ethereum_ssz",
  "fs2",
  "hex",
  "portable-pty",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3110,6 +3113,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-http-guard"
+version = "0.6.29"
+dependencies = [
+ "http 1.4.2",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "ah-hub-loadgen"
 version = "0.6.29"
 dependencies = [
@@ -3259,6 +3274,7 @@ dependencies = [
 name = "ah-key-custody"
 version = "0.6.29"
 dependencies = [
+ "ah-domain-types",
  "ah-process-output",
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -3277,6 +3293,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tss-esapi",
+ "windows-sys 0.60.2",
  "zeroize",
 ]
 
@@ -4619,6 +4636,7 @@ dependencies = [
  "ah-breakage-report",
  "ah-cache-algebra",
  "ah-cli",
+ "ah-cloud-sessions",
  "ah-command-trace-proto",
  "ah-composer-complete",
  "ah-config-types",
@@ -4646,6 +4664,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-git-remote-identity",
  "ah-history-adapters",
+ "ah-http-guard",
  "ah-hub-metrics",
  "ah-inbox",
  "ah-intents",
@@ -4926,6 +4945,7 @@ dependencies = [
 name = "ah-sandbox-windows-e2e-tests"
 version = "0.6.29"
 dependencies = [
+ "ah-key-custody",
  "ah-process-output",
  "ah-sandbox-supervisor-proto",
  "ah-sandbox-windows",

@@ -1912,6 +1912,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::ProxySilence(_)
         | SessionEvent::ProxyOverloadHold(_)
         | SessionEvent::OverloadResume(_)
+        | SessionEvent::AntiHalting(_)
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)

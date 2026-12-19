@@ -55,6 +55,7 @@ pub mod bundle;
 pub mod bundled_oq;
 pub mod capabilities_cmd;
 pub mod chat_acp_agent;
+pub(crate) mod chat_attach;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_hub_credentials;

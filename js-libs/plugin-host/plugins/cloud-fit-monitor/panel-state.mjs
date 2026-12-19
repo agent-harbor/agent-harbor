@@ -106,17 +106,22 @@ export const SEARCH_MODEL = 'search';
 export const RENT_HOURS_MODEL = 'rent-hours';
 export const RENT_VMS_MODEL = 'rent-vms';
 
-/** Each verdict's tone (the web maps it to a token, the TUI to an ANSI colour). */
+/**
+ * Each verdict's tone: one of the UI kit's nine states
+ * (specs/Design-System/UI-Kit.md § Tones), written as `ah-tone-<state>` on the
+ * web and as the same `ah-tui-kit` tone in the TUI. `queued` is a verdict
+ * still waiting for a measurement, `skipped` one with no figure.
+ */
 export const VERDICT_TONE = Object.freeze({
   'does-not-fit': 'error',
   'fits-with-tuning': 'warning',
-  incomplete: 'quiet',
+  incomplete: 'queued',
   fits: 'success',
-  unmeasured: 'plain',
+  unmeasured: 'skipped',
 });
 
-/** Each freshness state's tone. */
-export const FRESH_TONE = Object.freeze({ stale: 'warning', unmeasured: 'plain', fresh: 'success' });
+/** Each freshness state's tone (a UI kit state, as {@link VERDICT_TONE}). */
+export const FRESH_TONE = Object.freeze({ stale: 'warning', unmeasured: 'skipped', fresh: 'success' });
 
 /** What each verdict means, for tooltips. */
 export const VERDICT_HINT = Object.freeze({
@@ -132,7 +137,7 @@ export const VERDICT_HINT = Object.freeze({
  * @returns {string}
  */
 export function verdictTone(v) {
-  return Object.hasOwn(VERDICT_TONE, v) ? VERDICT_TONE[/** @type {Verdict} */ (v)] : 'plain';
+  return Object.hasOwn(VERDICT_TONE, v) ? VERDICT_TONE[/** @type {Verdict} */ (v)] : 'skipped';
 }
 
 /**

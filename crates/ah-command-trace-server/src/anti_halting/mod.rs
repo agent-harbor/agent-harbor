@@ -79,9 +79,9 @@ pub use config::{
     parse_settings_duration, settings_notices,
 };
 pub use events::{
-    AntiHaltingEvent, BehaviourEventForwarder, BroadcastEventEmitter, ChannelEventEmitter,
-    EventEmitter, LadderEventForwarder, LoggingEventEmitter, RecoveryAction, StallIncident,
-    stall_type_for,
+    AntiHaltingEvent, AntiHaltingTimelineContext, BehaviourEventForwarder, BroadcastEventEmitter,
+    ChannelEventEmitter, EventEmitter, LadderEventForwarder, LoggingEventEmitter, RecoveryAction,
+    StallIncident, stall_type_for,
 };
 pub use feedback::{
     AgentFeedback, FeedbackKind, feedback_from_classification, feedback_from_loop_pattern,

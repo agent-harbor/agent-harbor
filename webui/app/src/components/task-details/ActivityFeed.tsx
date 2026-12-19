@@ -90,6 +90,7 @@ import {
   forkComposerEdge,
   type ForkComposerEdge,
 } from '@agent-harbor/webui-shared/lib/activity-feed/fork-composer';
+import { SubprocessTerminalEmbed, type SubprocessTerminalActions } from './SubprocessTerminalEmbed';
 
 /**
  * The pending fork's place in the feed (TDP-AREQ7, FST-B-57): the element the
@@ -173,6 +174,10 @@ export interface ActivityFeedProps {
    * last reply is not a completion summary (FEED-34).
    */
   conversation?: boolean;
+  /** Interactive subprocess terminal actions (WS URL + Ctrl+C / hand-back / kill). */
+  subprocessActions?: SubprocessTerminalActions | undefined;
+  /** Opens substantial anti-halting evidence or subprocess terminal in the sidebar. */
+  onInspectAntiHalting?: ((item: FeedItem) => void) | undefined;
 }
 
 function initialEventsFrom(props: ActivityFeedProps): SessionEvent[] {
@@ -1043,6 +1048,30 @@ export function ActivityFeed(props: ActivityFeedProps) {
               linked={linked}
               onOpenFileLink={props.onOpenFileLink}
               onOpenInRawLlm={props.onOpenInRawLlm}
+              renderSubprocessTerminal={
+                props.subprocessActions && props.sessionId
+                  ? item => {
+                      const info = item.antiHalting;
+                      if (
+                        (!info?.ptyAttachable && !info?.returnedOutcome) ||
+                        !info.commandId ||
+                        !props.sessionId
+                      ) {
+                        return undefined;
+                      }
+                      return (
+                        <SubprocessTerminalEmbed
+                          sessionId={props.sessionId}
+                          commandId={info.commandId}
+                          command={info.command}
+                          actions={props.subprocessActions!}
+                          readOnly={props.readOnly || !info.ptyAttachable}
+                        />
+                      );
+                    }
+                  : undefined
+              }
+              onInspectAntiHalting={props.onInspectAntiHalting}
               onOpenExchange={
                 props.onOpenInRawLlm
                   ? (exchangeId: string) => props.onOpenInRawLlm?.(Date.now(), exchangeId)
