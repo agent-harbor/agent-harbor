@@ -4,7 +4,7 @@
  *
  * JSON-RPC 2.0 server for Electron automation mode.
  *
- * This module implements an RPC server that allows external processes (like cloud-worker)
+ * This module implements an RPC server that allows external processes (such as `ah browser`)
  * to control the Electron app for browser automation sessions. Communication is done over
  * stdio using newline-delimited JSON (NDJSON).
  *
@@ -101,6 +101,16 @@ import {
   STEALTH_INIT_SCRIPT,
 } from './real-chromium';
 import { SetupBrowserFailure, SetupBrowserSessions } from './setup-browser';
+import {
+  AttachRequestError,
+  AttachedSessionTable,
+  LiveTurnDiffer,
+  conversationIdOf,
+  historyItems,
+  validateAttachSessionRequest,
+  validateDetachSessionRequest,
+  type ObservedTurn,
+} from './browser-automation/session-attach';
 import {
   ChatServiceAdapter,
   ChatError,
@@ -280,14 +290,7 @@ export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
 // ============================================================================
 
 /** Supported cloud provider identifiers. */
-export type ProviderType =
-  | 'chatgpt'
-  | 'claude'
-  | 'gemini'
-  | 'grok'
-  | 'copilot'
-  | 'cursor'
-  | 'jules';
+export type ProviderType = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'copilot' | 'cursor';
 
 /** Provider URL mappings. */
 export const PROVIDER_URLS: Record<ProviderType, string> = {
@@ -297,7 +300,6 @@ export const PROVIDER_URLS: Record<ProviderType, string> = {
   grok: 'https://x.com/i/grok',
   copilot: 'https://copilot.microsoft.com',
   cursor: 'https://cursor.com',
-  jules: 'https://jules.ai',
 };
 
 /**
@@ -398,6 +400,9 @@ async function preparePageForProviderChecks(page: Page, timeoutMs: number): Prom
 /**
  * Request parameters for starting a new automation session.
  */
+/** How often an attached conversation's page is polled for changes. */
+const ATTACH_OBSERVE_INTERVAL_MS = 1500;
+
 export interface StartSessionRequest {
   /** Cloud provider identifier. */
   provider: ProviderType;
@@ -1227,6 +1232,15 @@ export class AutomationRpcServer {
     { resolve: (result: unknown) => void; reject: (error: unknown) => void }
   >();
   private hostRequestSeq = 0;
+  /**
+   * Conversations attached for live observation (`attachSession`,
+   * `specs/Cloud-Session-Event-Capture.md`): one hidden page and one
+   * observer per `(profile, conversation URL)`.
+   */
+  private readonly attachedSessions = new AttachedSessionTable<{
+    instanceId: string;
+    timer: ReturnType<typeof setInterval> | null;
+  }>();
 
   constructor(options: AutomationRpcServerOptions = {}) {
     this.stdio = options.stdio ?? new AutomationStdioLink();
@@ -1258,6 +1272,8 @@ export class AutomationRpcServer {
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
+      ['attachSession', this.handleAttachSession.bind(this)],
+      ['detachSession', this.handleDetachSession.bind(this)],
       ['listConversationEnvelopes', this.handleListConversationEnvelopes.bind(this)],
       ['fetchConversations', this.handleFetchConversations.bind(this)],
       ['setupBrowserOpen', params => this.runSetupCall(() => this.setupBrowsers.open(params))],
@@ -2354,6 +2370,225 @@ export class AutomationRpcServer {
     } finally {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
     }
+  }
+
+  /**
+   * `attachSession`: open (or reuse) a hidden, profile-bound page on an
+   * existing conversation, verify its login, answer the rendered history
+   * after `cursor`, and start streaming `observeSessionEvents` notifications
+   * of what changes (`specs/Cloud-Session-Event-Capture.md` § Electron/CDP
+   * Attach & Live Observation Protocol).
+   *
+   * A signed-out profile is `-32003` with `data.code: "login_required"` and
+   * the handoff a person signs in through (`awaitLogin`, whose CDP remote
+   * view the CLI opens); no page is left open behind it.
+   */
+  private async handleAttachSession(params: unknown): Promise<{
+    automationSessionId: string;
+    resolvedUrl: string;
+    conversationId: string;
+    reused: boolean;
+    initialHistory: ReturnType<typeof historyItems>;
+  }> {
+    let req: ReturnType<typeof validateAttachSessionRequest>;
+    try {
+      req = validateAttachSessionRequest(params, isValidProvider);
+    } catch (e) {
+      if (e instanceof AttachRequestError) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, e.message);
+      }
+      throw e;
+    }
+    const provider = req.service as ProviderType;
+    const profilePath = resolveAgentBrowserProfilePath(req.profilePath);
+    const adapter = this.createAdapter(provider);
+    const conversationId = conversationIdOf(req.targetUrlOrId);
+    const resolvedUrl = adapter.conversationUrl(conversationId);
+    const timeoutMs = Math.max(15000, (req.timeout ?? 120) * 1000);
+
+    const existing = this.attachedSessions.find(profilePath, resolvedUrl);
+    if (existing) {
+      const instance = this.browserInstances.get(existing.handle.instanceId);
+      const turns = instance ? await this.observedTurns(adapter, instance, timeoutMs) : [];
+      return {
+        automationSessionId: existing.automationSessionId,
+        resolvedUrl,
+        conversationId,
+        reused: true,
+        initialHistory: historyItems(turns, req.cursor),
+      };
+    }
+
+    const instance = await this.openBrowserAutomationInstance(profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: resolvedUrl,
+      timeout: timeoutMs,
+      width: 1600,
+      height: 1000,
+    });
+    let attached = false;
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+      const loginStatus = await this.pollLoginStatus(adapter, frame);
+      if (loginStatus.status !== 'authenticated') {
+        throw new RpcError(
+          JsonRpcErrorCode.AuthenticationFailed,
+          `Not authenticated with ${provider}. ${signInAdvice(provider, profileNameOf(profilePath))}`,
+          {
+            code: 'login_required',
+            provider,
+            loginStatus,
+            handoff: {
+              kind: 'cdp_remote_view',
+              method: 'awaitLogin',
+              params: { provider, profilePath: req.profilePath },
+            },
+          },
+        );
+      }
+      await adapter.openConversation(frame, conversationId);
+      await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => undefined);
+      const turns = await this.observedTurns(adapter, instance, timeoutMs);
+      const automationSessionId = `attach-${randomUUID()}`;
+      const handle = {
+        instanceId: instance.id,
+        timer: null as ReturnType<typeof setInterval> | null,
+      };
+      this.attachedSessions.add({ automationSessionId, profilePath, resolvedUrl, handle });
+      handle.timer = this.startSessionObserver(
+        automationSessionId,
+        adapter,
+        instance.id,
+        turns,
+        timeoutMs,
+      );
+      attached = true;
+      return {
+        automationSessionId,
+        resolvedUrl,
+        conversationId,
+        reused: false,
+        initialHistory: historyItems(turns, req.cursor),
+      };
+    } finally {
+      if (!attached) {
+        await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+      }
+    }
+  }
+
+  /** The conversation turns an attached page renders now. */
+  private async observedTurns(
+    adapter: ChatServiceAdapter,
+    instance: BrowserAutomationInstance,
+    timeoutMs: number,
+  ): Promise<ObservedTurn[]> {
+    const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+    const messages = await adapter.enumerateMessages(page.mainFrame());
+    return messages.map(message => ({
+      role:
+        message.role === 'user' ? 'user' : message.role === 'assistant' ? 'assistant' : 'system',
+      content: message.content,
+    }));
+  }
+
+  /**
+   * Poll an attached page's turns and notify what changed. The DOM-observer
+   * fallback of the spec: a site adapter with structured network frames
+   * replaces it per provider (CACP-M3/M4). A failing poll is reported once
+   * as a `failed` event (`OBSERVER_ERROR`) and polling goes on, so the CLI
+   * can report degraded fidelity instead of a silent gap.
+   */
+  private startSessionObserver(
+    automationSessionId: string,
+    adapter: ChatServiceAdapter,
+    instanceId: string,
+    initial: ObservedTurn[],
+    timeoutMs: number,
+  ): ReturnType<typeof setInterval> {
+    const differ = new LiveTurnDiffer(initial);
+    let busy = false;
+    let failing = false;
+    const timer = setInterval(() => {
+      if (busy) return;
+      const instance = this.browserInstances.get(instanceId);
+      if (!instance || !this.attachedSessions.get(automationSessionId)) {
+        clearInterval(timer);
+        return;
+      }
+      busy = true;
+      this.observedTurns(adapter, instance, timeoutMs)
+        .then(turns => {
+          failing = false;
+          for (const event of differ.next(turns)) {
+            this.sendNotification('observeSessionEvents', { automationSessionId, event });
+          }
+        })
+        .catch((error: unknown) => {
+          if (failing) return;
+          failing = true;
+          this.sendNotification('observeSessionEvents', {
+            automationSessionId,
+            event: {
+              id: `observer-error:${Date.now()}`,
+              turnIndex: -1,
+              event: 'failed',
+              code: 'OBSERVER_ERROR',
+              error: formatUnknownError(error),
+            },
+          });
+        })
+        .finally(() => {
+          busy = false;
+        });
+    }, ATTACH_OBSERVE_INTERVAL_MS);
+    return timer;
+  }
+
+  /**
+   * `detachSession`: stop observing; close the hidden page when asked. The
+   * remote conversation is never closed, deleted or cancelled.
+   */
+  private async handleDetachSession(params: unknown): Promise<{
+    automationSessionId: string;
+    detached: boolean;
+    pageClosed: boolean;
+    remoteSessionClosed: false;
+  }> {
+    let req: ReturnType<typeof validateDetachSessionRequest>;
+    try {
+      req = validateDetachSessionRequest(params);
+    } catch (e) {
+      if (e instanceof AttachRequestError) {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, e.message);
+      }
+      throw e;
+    }
+    const session = this.attachedSessions.remove(req.automationSessionId);
+    if (!session) {
+      return {
+        automationSessionId: req.automationSessionId,
+        detached: false,
+        pageClosed: false,
+        remoteSessionClosed: false,
+      };
+    }
+    if (session.handle.timer) clearInterval(session.handle.timer);
+    let pageClosed = false;
+    if (req.closePage) {
+      await this.closeBrowserInstanceById(session.handle.instanceId).catch(() => undefined);
+      pageClosed = true;
+    }
+    return {
+      automationSessionId: req.automationSessionId,
+      detached: true,
+      pageClosed,
+      remoteSessionClosed: false,
+    };
   }
 
   /**
@@ -5758,6 +5993,14 @@ export class AutomationRpcServer {
     }
 
     this.isShuttingDown = true;
+
+    // Attached conversations: stop their observers (their pages close with
+    // every other browser instance below; the remote conversations are left
+    // as they are).
+    for (const attached of this.attachedSessions.all()) {
+      if (attached.handle.timer) clearInterval(attached.handle.timer);
+      this.attachedSessions.remove(attached.automationSessionId);
+    }
 
     // Closing browser sessions can stall (a wedged renderer, a CDP call that
     // never settles). Bound the whole shutdown so a lost parent can never leave

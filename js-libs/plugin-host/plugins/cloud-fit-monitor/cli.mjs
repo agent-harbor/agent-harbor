@@ -17,6 +17,8 @@
  *   ah-cloud-fit import-baseline <baseline.json> [--resolve-urls]
  *   ah-cloud-fit ingest-metrics <file.jsonl | dir> [--provenance ci]
  *   ah-cloud-fit harvest-runquota --checkout <dir> --key <stats key> [--phase build|test] [--from <ndjson> | -]
+ *   ah-cloud-fit closure --checkout <dir> [--dep <sibling>]... [--installable <ref>] [--scope <s>]
+ *                        [--from <path-info.json> | -]
  *
  * Global flags: `--state-dir <dir>` (else the plugin host's state root, see
  * `spool.mjs`), `--tenant <id>` (default `t1`, the single-tenant default),
@@ -42,6 +44,7 @@ import {
   validateRecord,
 } from './records.mjs';
 import { resolveStateRoot, spoolDirFor, writeSpoolFile } from './spool.mjs';
+import { CLOSURES_SCHEMA, parseClosures, pathInfoEntries } from './overlap.mjs';
 
 /** @typedef {import('./records.mjs').MeasurementRecord} MeasurementRecord */
 
@@ -65,6 +68,7 @@ commands:
   import-baseline <file>     write the records of a workspace cloud-fit baseline
   ingest-metrics <file|dir>  write the cloud-fit custom-metrics lines of .ah/metrics files
   harvest-runquota           write the memory peak RunQuota recorded for a stats key
+  closure                    write a checkout's dev shell closure and sources size (develop-set overlap)
 
 global options: --state-dir <dir>  --tenant <id> (default t1)  --spool <dir>`;
 
@@ -575,6 +579,111 @@ async function cmdHarvestRunquota(a, io) {
 }
 
 /**
+ * The size of a checkout's sources: the apparent size of every file Git
+ * tracks (`git ls-files`), a symbolic link counted as the link.
+ *
+ * @param {string} top the checkout's top directory
+ * @param {typeof spawnSync} run
+ */
+export function trackedBytes(top, run = spawnSync) {
+  const r = run('git', ['-C', top, 'ls-files', '-z'], { encoding: 'utf8', maxBuffer: 256 * 2 ** 20 });
+  if (r.status !== 0) throw new UsageError(`git ls-files failed in ${top}: ${String(r.stderr).trim()}`);
+  let total = 0;
+  for (const name of String(r.stdout).split('\0')) {
+    if (name === '') continue;
+    try {
+      total += lstatSync(join(top, name)).size;
+    } catch {
+      // Deleted in the work tree: not part of what is shipped.
+    }
+  }
+  return total;
+}
+
+/**
+ * `closure`: the checkout's dev shell closure (every store path with its NAR
+ * size) and the size of its sources, as a closures document in the spool
+ * (specs/Workspace-Cloud-Fit-Monitor.md § Develop set and dependency
+ * overlap). Without `--from`, it builds the dev shell into a temporary
+ * profile (`nix develop --profile`, which keeps the shell's inputs as the
+ * profile's closure) and reads `nix path-info --recursive --json` of it.
+ *
+ * @param {ReturnType<typeof parseArgs>} a @param {Required<CliIo>} io
+ */
+async function cmdClosure(a, io) {
+  const dir = a.one('checkout');
+  if (!dir) throw new UsageError('closure needs --checkout <dir>');
+  const info = checkoutInfo(resolve(dir), io.run);
+  let text;
+  const from = a.one('from');
+  if (from === '-') text = io.stdin();
+  else if (from) text = readFileSync(from, 'utf8');
+  else {
+    const tmp = mkdtempSync(join(tmpdir(), 'ah-cloud-fit-shell-'));
+    try {
+      const profile = join(tmp, 'shell');
+      const installable = a.one('installable') ?? info.top;
+      const dev = io.run('nix', ['develop', installable, '--profile', profile, '--command', 'true'], {
+        cwd: info.top,
+        encoding: 'utf8',
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      if (dev.error) throw new UsageError(`nix could not run: ${dev.error.message}`);
+      if (dev.status !== 0) throw new UsageError(`nix develop failed (exit ${dev.status}): ${String(dev.stderr).trim().slice(-2000)}`);
+      const pi = io.run('nix', ['path-info', '--recursive', '--json', profile], {
+        encoding: 'utf8',
+        maxBuffer: 512 * 2 ** 20,
+      });
+      if (pi.status !== 0) throw new UsageError(`nix path-info failed (exit ${pi.status}): ${String(pi.stderr).trim().slice(-2000)}`);
+      text = String(pi.stdout);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new UsageError('the path-info output is not JSON (pass nix path-info --recursive --json output)');
+  }
+  /** @type {[string, number][]} */
+  let entries;
+  try {
+    entries = pathInfoEntries(json);
+  } catch (err) {
+    throw new UsageError(err instanceof Error ? err.message : String(err));
+  }
+  if (entries.length === 0) {
+    io.err('the dev shell has no store path');
+    return 1;
+  }
+  const nowMs = io.now();
+  const scope = a.one('scope');
+  const doc = {
+    schema: CLOSURES_SCHEMA,
+    measuredAt: new Date(nowMs).toISOString(),
+    storePaths: entries.map(([base, bytes]) => ({ path: `/nix/store/${base}`, bytes })),
+    repos: [
+      {
+        repo: info.repo,
+        ...(scope ? { scope } : {}),
+        commit: info.commit,
+        sourceBytes: trackedBytes(info.top, io.run),
+        directDeps: a.all('dep'),
+        pathIds: entries.map((_, i) => i),
+      },
+    ],
+  };
+  // The worker's own reading, so nothing written is rejected later.
+  const check = parseClosures(doc, nowMs);
+  if (check.rejected.length) throw new UsageError(check.rejected.map(r => r.reason).join('; '));
+  const file = await writeSpoolFile(spoolOf(a, io.env), `${JSON.stringify(doc)}\n`, 'closure');
+  const total = entries.reduce((n, [, b]) => n + b, 0);
+  io.out(`wrote the dev shell closure of ${info.repo} (${entries.length} store paths, ${total} bytes) to ${file}`);
+  return 0;
+}
+
+/**
  * Run the CLI.
  *
  * @param {string[]} argv the arguments after the program name
@@ -612,6 +721,8 @@ export async function main(argv, io = {}) {
         return await cmdIngestMetrics(a, ioFull);
       case 'harvest-runquota':
         return await cmdHarvestRunquota(a, ioFull);
+      case 'closure':
+        return await cmdClosure(a, ioFull);
       default:
         throw new UsageError(`unknown command ${cmd}\n${USAGE}`);
     }

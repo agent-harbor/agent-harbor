@@ -13,6 +13,7 @@
 pub mod account_standing;
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_config_delivery;
 pub mod agent_config_names;
 pub mod agent_harbor_state;
 pub mod agent_version;
@@ -102,7 +103,7 @@ pub use agent::{
     remote_proxy_second_ca_hosts,
 };
 pub use auto_answer_timing::{AutoAnswerTiming, UnknownAutoAnswerTiming};
-pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
+pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID, display_version};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
     MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS,

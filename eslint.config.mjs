@@ -44,6 +44,7 @@ export default defineConfig(
     '.obsidian',
     'electron-app/node_modules/**',
     'electron-app/dist/**',
+    'webui/canvas-replay/dist/**',
     'electron-app/dist-electron/**',
     'electron-app/release/**',
     'electron-app/resources/webui-static/**',
@@ -87,6 +88,9 @@ export default defineConfig(
             'webui/shared/vite.config.ts',
             'webui/shared/vitest.config.ts',
             'webui/shared/src/__tests__/*.ts',
+            'webui/canvas-replay/vite.config.ts',
+            'webui/canvas-replay/vitest.config.ts',
+            'webui/canvas-replay/src/__tests__/*.{ts,tsx}',
             'webui/shared/src/lib/*.test.ts',
             'webui/shared/src/l10n/*.test.ts',
             'webui/shared/src/l10n/tooling/*.test.ts',
@@ -101,6 +105,9 @@ export default defineConfig(
             // The custom-form helper the REST server serves as it stands
             // (assets/feedback-kit/, specs/Agent-Feedback.md § The feedback kit).
             'assets/feedback-kit/*.js',
+            'assets/ui-kit/*.js',
+            // The chart module's types (ah-chart.d.ts), for its TypeScript callers.
+            'assets/ui-kit/*.d.ts',
             'scripts/*.ts',
             'scripts/extractors/*.ts',
             'scripts/cloud-agents/*.ts',
@@ -197,6 +204,9 @@ export default defineConfig(
             ],
             '@agent-harbor/sse-client$': [
               fileURLToPath(new URL('./js-libs/sse-client/src/index.ts', import.meta.url)),
+            ],
+            '@agent-harbor/canvas-replay$': [
+              fileURLToPath(new URL('./webui/canvas-replay/src/index.ts', import.meta.url)),
             ],
           },
           project: [

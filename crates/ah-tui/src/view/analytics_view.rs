@@ -91,18 +91,24 @@ pub fn render_analytics_screen(
         let plugin_area = chunks[3];
         let status_area = chunks[4];
         let bg = theme.bg;
+        // Palette parity (specs/Design-System/UI-Kit.md § ah-tui-kit): the
+        // frame's 16 ANSI colours are drawn in this theme's roles at its
+        // rung, and the plugin is told the theme (`{ base, depth, glyphs }`).
+        let plugin_theme = crate::view::plugin_panel::plugin_theme(theme);
+        let palette = crate::view::plugin_panel::plugin_frame_palette(theme, plugin_theme.depth);
         let surface = view_model.plugin_surface_mut().expect("surface present when has_plugins");
         // Reposition the container to its host-allocated Rect so the composited
         // box always lands inside the reserved band.
         surface.panels.place(plugin_area);
-        surface.panels.render(true, frame.buffer_mut(), bg);
+        surface.panels.set_theme(plugin_theme);
+        surface.panels.render(true, frame.buffer_mut(), bg, &palette);
         if let Some(slot) = surface.status_slot.as_ref() {
             crate::view::plugin_panel::render_slot_into(
                 slot,
                 true,
                 status_area,
                 frame.buffer_mut(),
-                bg,
+                palette.background(bg),
             );
         }
     }

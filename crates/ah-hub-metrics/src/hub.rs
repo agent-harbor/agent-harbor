@@ -102,6 +102,15 @@ pub struct HubMetrics {
     /// holds uploads the store did not number: history-only), `unknown`
     /// (the whole history, once).
     pub history_gap_sources_total: Family<Counter>,
+    /// The records recording appends wrote to sessions' `events.ahr`, by
+    /// kind: an agent event's session event kind (`llm_usage`, `log`, ...),
+    /// `undecoded` for an agent event whose payload is not a session event,
+    /// and the record type for the others (`pty_data`, `snapshot`, ...). A
+    /// retransmitted record the high-water mark drops is not counted.
+    pub recording_appended_events_total: Family<Counter>,
+    /// The payload bytes of the agent events of
+    /// [`Self::recording_appended_events_total`], by the same kind.
+    pub recording_appended_event_bytes_total: Family<Counter>,
     /// The background catch-ups of drifted wait rows a watch card's read
     /// saw (HHP-M6), the rows they wrote, and their time in milliseconds.
     pub wait_state_catch_ups_total: Family<Counter>,
@@ -591,6 +600,18 @@ impl HubMetrics {
                 &["source"],
                 Counter::default,
             ),
+            recording_appended_events_total: Family::new(
+                "ah_hub_recording_appended_events_total",
+                "Records recording appends wrote, by kind (an agent event's session event kind, undecoded, or the record type).",
+                &["kind"],
+                Counter::default,
+            ),
+            recording_appended_event_bytes_total: Family::new(
+                "ah_hub_recording_appended_event_bytes_total",
+                "Payload bytes of the agent events recording appends wrote, by kind.",
+                &["kind"],
+                Counter::default,
+            ),
             process_walks_total: Family::new(
                 "ah_hub_process_walks_total",
                 "Walks of the process table.",
@@ -647,6 +668,8 @@ impl HubMetrics {
             &self.history_gap_reads_total,
             &self.history_gap_read_events_total,
             &self.history_gap_sources_total,
+            &self.recording_appended_events_total,
+            &self.recording_appended_event_bytes_total,
             &self.wait_state_catch_ups_total,
             &self.wait_state_catch_up_rows_total,
             &self.wait_state_catch_up_ms_total,

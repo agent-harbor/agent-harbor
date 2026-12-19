@@ -31,6 +31,15 @@ import '../../shared/src/components/activity-feed/sticky-message.css';
 import '../src/components/task-details/gui-style-control.css';
 import '../src/styles/tom-select.css';
 import '../src/app.css';
+// The UI kit's scoped build (specs/Design-System/UI-Kit.md § The Extension
+// Page Kit): kit content (an `.ah-kit` root) in any story follows the
+// toolbar's theme. Injected as one <style id> after app.css, so its
+// `@layer ah-kit` comes after Tailwind's layers, and so the leak check
+// (webui/app/scripts/ui-kit-visual-check.ts) can switch it off to compare.
+import uiKitScopedCss from '../../../assets/ui-kit/built/ah-ui-kit.scoped.css?inline';
+// The Extension Page Kit's layer (UIK-M3), loaded after it as the WebUI does
+// (app.tsx), in the same <style> so the leak check switches both together.
+import extensionKitCss from '../../../assets/ui-kit/built/extension-kit.css?inline';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -52,6 +61,13 @@ import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 // as in the app: `data-motion` and `--motion-scale`, following the OS's
 // reduced-motion preference while the choice is `system`.
 startMotion();
+
+if (typeof document !== 'undefined' && !document.getElementById('ah-ui-kit-scoped')) {
+  const kitStyle = document.createElement('style');
+  kitStyle.id = 'ah-ui-kit-scoped';
+  kitStyle.textContent = `${uiKitScopedCss}\n${extensionKitCss}`;
+  document.head.appendChild(kitStyle);
+}
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.

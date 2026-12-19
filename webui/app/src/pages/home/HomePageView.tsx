@@ -10,7 +10,7 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { For, Show, createEffect, type JSX } from 'solid-js';
+import { For, Show, createEffect, createSignal, onMount, useContext, type JSX } from 'solid-js';
 
 import { format, t, tn, verbatim } from '@agent-harbor/webui-shared/l10n';
 
@@ -23,8 +23,16 @@ import {
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { ChangesSidebar as ReviewSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import {
+  ShortcutButton,
+  pressKey,
+  type StatusBarShortcut,
+} from '../../components/layout/status-bar-shortcuts';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
-import { PageStatusBar } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
+import {
+  PageStatusBar,
+  StatusBarSlotContext,
+} from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
 import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import {
@@ -35,6 +43,7 @@ import { ConversationFeed } from '../../components/task-details/ConversationFeed
 import { OpenQuestions } from '../../components/task-details/OpenQuestions';
 import { PageTitleCrumbs } from '../../components/layout/PageWorkspaceSwitcher';
 import { aroundLink, LINK_MARK } from '../../components/common/message-link';
+import { HomeFleetSidebar } from './HomeFleetSidebar';
 import { SEND_TO_CHOICES, sendToLabel, type HomePageVM } from './home-page-vm';
 import type { Conversation } from './types';
 
@@ -114,15 +123,7 @@ function FiredList(props: { vm: HomePageVM }) {
                   )}
                 </Show>
                 <span class="flex-none text-secondary" data-testid="home-fired-state">
-                  {item.state === 'sending'
-                    ? format(t`Starting…`)
-                    : item.state === 'failed'
-                      ? format(t`Not sent`)
-                      : item.kind === 'conversation'
-                        ? format(t`Conversation started`)
-                        : item.kind === 'scheduled-task'
-                          ? format(t`Task scheduled`)
-                          : format(t`Task started`)}
+                  {vm.firedStatusLabel(item)}
                 </span>
                 <Show when={item.state === 'failed'}>
                   <button
@@ -246,11 +247,9 @@ function NewConversationIntro() {
       class="flex flex-col items-center gap-2 px-4 pb-4 text-center"
       data-testid="home-new-conversation"
     >
-      <h1 class="text-xl font-bold text-heading">{format(t`What should the Manager work on?`)}</h1>
+      <h1 class="text-xl font-bold text-heading">{format(t`What should your fleet work on?`)}</h1>
       <p class="max-w-md text-sm text-secondary">
-        {format(
-          t`Ask a question, state a requirement or start an initiative. The Manager proposes AREQs for you to approve in the sidebar on the right.`,
-        )}
+        {format(t`Ask a question, state a requirement, or dispatch a task to your fleet.`)}
       </p>
     </div>
   );
@@ -380,6 +379,33 @@ function ChangesSidebar(props: { vm: HomePageVM }) {
 export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
   const vm = props.vm;
   let input: HTMLTextAreaElement | undefined;
+  const inFooterSlot = useContext(StatusBarSlotContext);
+  const [isMac, setIsMac] = createSignal(false);
+
+  onMount(() => {
+    if (typeof window !== 'undefined') {
+      setIsMac(navigator.platform.toUpperCase().indexOf('MAC') >= 0);
+    }
+  });
+
+  const standaloneSendInBackground: StatusBarShortcut = {
+    id: 'send-and-stay',
+    get keys() {
+      return isMac() ? '⌘Enter' : 'Ctrl+Enter';
+    },
+    get ariaKeys() {
+      return isMac() ? 'Meta+Enter' : 'Control+Enter';
+    },
+    get label() {
+      return format(t`Send in background`);
+    },
+    run: () => {
+      if (input?.isConnected) {
+        pressKey(input, { key: 'Enter', code: 'Enter', ctrlKey: !isMac(), metaKey: isMac() });
+      }
+    },
+    keepsFocus: true,
+  };
 
   createEffect(() => {
     if (!vm.conversationId()) input?.focus();
@@ -522,7 +548,11 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         right={
           <TaskDetailsSidebarToggleButton
             side="right"
-            label={format(t`Toggle the changes sidebar`)}
+            label={
+              vm.conversationId()
+                ? format(t`Toggle the changes sidebar`)
+                : format(t`Toggle the fleet sidebar`)
+            }
             active={vm.layout().isFilesVisible}
             onClick={() => vm.toggleChanges()}
             maximized={vm.fullWidth() === 'right'}
@@ -532,7 +562,9 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         }
       />
       {/* The task page's shell (TDP-AREQ17): the same collapsible left and right
-          sidebars and toggles, with the left sidebar and the changes sidebar in them. */}
+          sidebars and toggles, with the left sidebar and either the live Fleet
+          State Dashboard (on the new-conversation page) or the changes sidebar
+          (inside an existing conversation) on the right. */}
       <TaskDetailsShell
         class="min-h-0 flex-1"
         layout={vm.layout()}
@@ -542,7 +574,7 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
         onExpandedChange={vm.setFullWidth}
         onSidebarHide={vm.hideSidebar}
         onSidebarsFit={vm.sidebarsFit}
-        sidebarLabels={{ right: format(t`Changes`) }}
+        sidebarLabels={{ right: vm.conversationId() ? format(t`Changes`) : format(t`Fleet`) }}
         taskList={<WorkspaceSidebar vm={vm.sidebar} />}
         center={
           <section
@@ -755,14 +787,26 @@ export function HomePageView(props: { vm: HomePageVM }): JSX.Element {
             </Show>
           </section>
         }
-        files={<ChangesSidebar vm={vm} />}
+        files={
+          <Show when={vm.conversationId()} fallback={<HomeFleetSidebar vm={vm.fleetSidebar} />}>
+            <ChangesSidebar vm={vm} />
+          </Show>
+        }
       />
       {/* The page status bar, as on the task page: the inbox's ‹ Prev, bell and
           Next › at its right end (operator, 2026-11-18); the inbox draws
-          nothing without the app's InboxProvider (tests). */}
+          nothing without the app's InboxProvider (tests). When rendered outside
+          AppFrame's Footer, show the contextual Send in background shortcut on
+          the right side of the new-conversation status bar; inside AppFrame,
+          Footer owns the right-side contextual shortcut toolbar. */}
       <PageStatusBar
         testId="home-status-bar"
         label={format(t`Status`)}
+        end={
+          <Show when={!inFooterSlot && !vm.conversationId() && !vm.missing()}>
+            <ShortcutButton shortcut={standaloneSendInBackground} />
+          </Show>
+        }
         trailing={<StatusBarInbox />}
       />
 

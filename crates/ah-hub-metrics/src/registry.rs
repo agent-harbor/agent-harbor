@@ -313,18 +313,6 @@ impl<T: Metric> Family<T> {
     }
 }
 
-impl Family<Gauge> {
-    /// Sets every series recorded so far to 0. The family keeps its series
-    /// (nothing removes one), so a writer that sets the current values after
-    /// a reset leaves the series it no longer sets at 0 rather than at a
-    /// stale value: the fleet balance's gauges, whose pools come and go.
-    pub fn reset(&self) {
-        for series in self.series.read().unwrap_or_else(|e| e.into_inner()).values() {
-            series.set(0.0);
-        }
-    }
-}
-
 /// Anything the registry can render.
 pub trait Render: Send + Sync {
     fn render(&self, out: &mut String);
@@ -443,24 +431,6 @@ mod tests {
         assert_eq!(
             out,
             "# HELP s_seconds_total help\n# TYPE s_seconds_total counter\ns_seconds_total 1.75\n"
-        );
-    }
-
-    /// A reset zeroes every series a gauge family recorded, and a series set
-    /// after it reads its new value: a pool that disappears reads 0, not its
-    /// last value (FBAL-M4).
-    #[test]
-    fn a_gauge_family_reset_zeroes_every_series() {
-        let family = Family::new("g", "help", &["pool"], Gauge::default);
-        family.with(&["any"]).set(4.0);
-        family.with(&["macos"]).set(2.0);
-        family.reset();
-        family.with(&["any"]).set(5.0);
-        let mut out = String::new();
-        family.render(&mut out);
-        assert_eq!(
-            out,
-            "# HELP g help\n# TYPE g gauge\ng{pool=\"any\"} 5\ng{pool=\"macos\"} 0\n"
         );
     }
 

@@ -97,6 +97,7 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::BudgetConstraintExpired(_)
         | SessionEvent::DispatcherRestarted(_)
         | SessionEvent::AntiHaltingResumeConfirmed(_)
+        | SessionEvent::AntiHalting(_)
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::AgentQuestion(_)
         | SessionEvent::Participant(_)

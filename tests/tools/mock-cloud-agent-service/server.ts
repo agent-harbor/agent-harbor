@@ -4,7 +4,7 @@
  */
 
 // Simple mock provider site for deterministic Playwright tests.
-// Serves minimal pages for Codex/Copilot/Cursor/Jules flows.
+// Serves minimal pages for Codex/Copilot/Cursor flows.
 import http, { IncomingMessage, ServerResponse } from 'http';
 import { AddressInfo } from 'net';
 import { URL } from 'url';
@@ -114,9 +114,6 @@ export function startMockServer(port = 0): Promise<MockServer> {
     if (url.startsWith('/cursor')) {
       return html(res, cursorPage('Cursor'));
     }
-    if (url.startsWith('/jules')) {
-      return html(res, julesPage('Jules'));
-    }
     if (url.startsWith('/chatgpt/settings')) {
       const config = parseChatGptConfig(url);
       return html(res, chatGptSettingsPage(config));
@@ -166,7 +163,6 @@ function landingPage(): string {
     <li><a href="/codex">Codex</a></li>
     <li><a href="/copilot">Copilot</a></li>
     <li><a href="/cursor">Cursor</a></li>
-    <li><a href="/jules">Jules</a></li>
     <li><a href="/chat">Chat (Generic)</a></li>
     <li><a href="/chatgpt">ChatGPT (Logged In)</a></li>
     <li><a href="/chatgpt?logged_in=false">ChatGPT (Logged Out)</a></li>
@@ -522,48 +518,6 @@ function cursorPage(title: string): string {
     textareaSelector: `data-testid="prompt-input"`,
     buttonSelector: `data-testid="send-button"`,
   });
-}
-
-function julesPage(title: string): string {
-  return `
-<!doctype html>
-<html>
-<body>
-  <h1>${title}</h1>
-  <form id="form">
-    <input id="input" type="text" />
-    <button type="submit">Submit</button>
-  </form>
-  <div id="stream"></div>
-  <div id="result"></div>
-  <script>
-    const form = document.getElementById('form');
-    const input = document.getElementById('input');
-    const result = document.getElementById('result');
-    const stream = document.getElementById('stream');
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const text = input.value || '';
-      simulateStream(stream, () => {
-        result.textContent = text;
-      });
-    });
-    function simulateStream(target, onComplete) {
-      const chunks = ['processing', 'streaming', 'finalizing'];
-      let idx = 0;
-      const timer = setInterval(() => {
-        target.textContent = chunks.slice(0, idx + 1).join(' ');
-        if (idx === chunks.length - 1) {
-          clearInterval(timer);
-          target.dataset.complete = '1';
-          onComplete();
-        }
-        idx += 1;
-      }, 40);
-    }
-  </script>
-</body>
-</html>`;
 }
 
 function providerTemplate(opts: {

@@ -4986,8 +4986,7 @@
           "Acp",
           "CloudCodex",
           "CloudCopilot",
-          "CloudCursor",
-          "CloudJules"
+          "CloudCursor"
         ]
       },
       "AgentSoftwareBuild": {
@@ -6216,7 +6215,8 @@
           "captcha",
           "site_pack",
           "site_pack_promotion",
-          "site_pack_publication"
+          "site_pack_publication",
+          "setup_plan"
         ]
       },
       "ApprovalSurface": {
@@ -17497,6 +17497,10 @@
               }
             ]
           },
+          "blockingLive": {
+            "type": "boolean",
+            "description": "Whether the item is a question a running agent is blocked on now: a\n`blocked_question` whose session's agent process is live (not\nstopped, interrupted, completed, failed or cancelled). Such an item\nranks above every other item, since answering it unblocks a running\nagent (`specs/Inbox-Prioritization.md` § \"Live blocking questions\",\nIP-AREQ R94). Always serialized; `false` from a server that predates\nit."
+          },
           "boost": {
             "oneOf": [
               {
@@ -17646,6 +17650,17 @@
               "null"
             ],
             "description": "The question's text, for a blocked question."
+          },
+          "questionPayload": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxQuestionPayload",
+                "description": "The question as the agent asked it, for a `blocked_question`: its\nkind, prompt and options (with their ids, which an answer may name in\n`optionIds`), so another surface can render the agent's own choices.\nAbsent when the server recorded no question event for the wait."
+              }
+            ]
           },
           "requestId": {
             "type": [
@@ -17870,6 +17885,37 @@
           "surface": {
             "type": "string",
             "description": "Where it was captured (`phone-app`, `webui`, …)."
+          }
+        }
+      },
+      "InboxQuestionPayload": {
+        "type": "object",
+        "description": "An inbox item's `questionPayload`: the question its agent is blocked on,\nas the agent's question event carried it.",
+        "required": [
+          "kind",
+          "prompt"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/SessionAgentQuestionKind"
+          },
+          "multiSelect": {
+            "type": "boolean",
+            "description": "Whether more than one option may be chosen (`multi_choice`)."
+          },
+          "native": {
+            "type": "boolean",
+            "description": "Whether the agent drew the question in its own terminal UI (a\nnative-TUI park, answered by keystrokes the recorder types) rather\nthan asking it over a control protocol."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionAgentQuestionOption"
+            },
+            "description": "The options, in the agent's order; empty for `free_form` and an\nunlabelled `confirmation`."
+          },
+          "prompt": {
+            "type": "string"
           }
         }
       },
@@ -25766,6 +25812,74 @@
           }
         }
       },
+      "SessionAntiHaltingEvent": {
+        "type": "object",
+        "description": "A structured anti-halting event projected into the session timeline\n(`specs/Agent-Anti-Halting.md`).\n\nCarried as an ordinary [`SessionEvent::AntiHalting`] so the Task Details\nsession feed can render anti-halting diagnostics, recoveries, and live\ninteractive subprocess terminals naturally alongside tool-use rows without\naffecting the prevented-halts metric's [`SessionEvent::AntiHaltingResumeConfirmed`].",
+        "required": [
+          "kind",
+          "timestamp"
+        ],
+        "properties": {
+          "classification": {
+            "type": "string",
+            "description": "Classification category (e.g. `interactive`, `deadlock`,\n`waiting_for_event`, `busy_loop`, `network`, `file_io`,\n`resource_wait`, `legitimate_progress`, `command_loop`,\n`analysis_paralysis`, `unknown`). UTF-8."
+          },
+          "command": {
+            "type": "string",
+            "description": "Command line or description when known. Written by the agent: data, not\ninstructions. UTF-8."
+          },
+          "commandId": {
+            "type": "string",
+            "description": "Monitored / backgrounded command identifier (e.g. `cmd-...`), empty if\nnot command-scoped. UTF-8."
+          },
+          "confidenceBps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Classification confidence in basis points (`0..=10000`, e.g. `9200` =\n92.00%; `0` when not applicable).",
+            "minimum": 0
+          },
+          "diagnosticLevel": {
+            "type": "string",
+            "description": "Diagnostic escalation level (`L0`, `L1`, `L2`, `L3`), empty when not\napplicable. UTF-8."
+          },
+          "evidenceJson": {
+            "type": "string",
+            "description": "Structured JSON evidence payload (e.g. `stdoutTail`, `blockedState`,\n`processTree`, `bundlePath`, `diagnosisId`, `stalledForSecs`,\n`extensionCount`, `degraded`, `signal`, `repetitionCount`). Empty when\nnone. UTF-8."
+          },
+          "feedback": {
+            "type": "string",
+            "description": "Feedback or guidance text delivered to the agent, if any. UTF-8."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Anti-halting event kind in snake_case (e.g. `diagnostic_started`,\n`diagnostic_complete`, `timeout_extended`, `stall_concluded`,\n`stall_reminded`, `interactive_backgrounded`, `process_terminated`,\n`feedback_generated`, `loop_detected`, `stall_detected`,\n`resume_confirmed`). UTF-8."
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Process ID associated with the event (`0` if not process-scoped).",
+            "minimum": 0
+          },
+          "ptyAttachable": {
+            "type": "boolean",
+            "description": "Whether a live interactive subprocess PTY is attachable via\n`/api/v1/sessions/{id}/subprocesses/{commandId}/terminal`."
+          },
+          "recoveryAction": {
+            "type": "string",
+            "description": "Recovery action taken (e.g. `backgrounded_interactive_pty`,\n`timeout_extended`, `process_terminated`, `feedback_injected`,\n`notified_monitor`, `resumed`, `cleared`). UTF-8."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Concise summary of the detection, diagnosis, or recovery. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in milliseconds.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionAntiHaltingResumeConfirmedEvent": {
         "type": "object",
         "description": "Objective event: an anti-halting intervention **resumed forward progress**\nafter a detected stall — a recovery, not a detection.\n\nThe anti-halting subsystem historically emitted detections only\n(`StallDetected`, `TimeoutExtended`, …) with no session/incident identity.\nThis event closes an incident opened at stall-detection: it carries the\n`intervention_id` that identifies the stall incident and the session it kept\nalive. The metric counts it as an \"anti-halting intervention resumed\nprogress\" prevented halt, deduped by `(session_id, intervention_id)` — one\ncount per stall incident, not per retry.",
@@ -28937,6 +29051,29 @@
               }
             ],
             "description": "An overload-resume episode opened or closed by the recorder (HD-AREQ6,\n`specs/Halt-Discovery.md` § \"The recorder resumes the session\").\nAppended last so every earlier SSZ union index is unchanged; a reader\nthat does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAntiHaltingEvent",
+                "description": "A structured anti-halting timeline event projected from the live\nAnti-Halting Monitor (diagnosis, timeout extension, stall conclusion,\ninteractive PTY backgrounding, termination, feedback injection, or\nrecovery confirmation). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "anti_halting"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A structured anti-halting timeline event projected from the live\nAnti-Halting Monitor (diagnosis, timeout extension, stall conclusion,\ninteractive PTY backgrounding, termination, feedback injection, or\nrecovery confirmation). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
           }
         ]
       },

@@ -1,0 +1,39 @@
+{
+  "artifacts": {
+    "settings/environment-config.json": {
+      "destination": {
+        "kind": "setting",
+        "setting": "environment configuration"
+      },
+      "sha256": "a35520ef6fde53a105bee65347c0f7102567bc1f88ec1c6370d2ce7b55fceb01"
+    },
+    "settings/install-script.sh": {
+      "destination": {
+        "kind": "setting",
+        "setting": "install script"
+      },
+      "sha256": "ccc7750b9192e76267f051d7ec2454f89bfd2526865b7cce7ec9c9499910bd73"
+    }
+  },
+  "bundle": {
+    "family": "devshell-reprobuild",
+    "selector": "reprobuild"
+  },
+  "credential_secret": "ARTIFACT_READER",
+  "credential_tier": "long-lived",
+  "digest": "sha256:309360debd7de9af511cdb0a0f5450440817cb3014cff340756e53aae686375c",
+  "environment": "reprobuild",
+  "network_hosts": [
+    "devshells.example.com"
+  ],
+  "network_level": "limited",
+  "repos": [
+    "metacraft-labs/reprobuild",
+    "metacraft-labs/reprobuild-pm"
+  ],
+  "secret_names": [
+    "ARTIFACT_READER"
+  ],
+  "service": "codex",
+  "service_name": "ah-reprobuild"
+}

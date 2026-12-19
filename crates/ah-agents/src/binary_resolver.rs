@@ -660,7 +660,6 @@ pub fn launch_resolution(agent: ah_domain_types::AgentSoftware) -> Option<Launch
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules
         | AgentSoftware::Antigravity
         | AgentSoftware::Cursor => return None,
     })

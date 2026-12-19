@@ -137,7 +137,12 @@ let
   # untouched, so the fixed-output hash below did not move. The platform input
   # moved with it, to 9c906036, which changes only its Cargo.lock.
   #
-  expectedDependencyManifestFingerprint = "76bf9618692a0076df91f2f89c9cbcb39fe83a968f5269bb2a5707abcf99cf9b";
+  # Moved for the Infinite-Canvas Session Replay M0-M3 integration
+  # (2026-12-16): added workspace member `webui/canvas-replay` whose
+  # dependencies are already satisfied by the existing Yarn cache, so the
+  # fixed-output cache hash below did not move.
+  #
+  expectedDependencyManifestFingerprint = "a76bfe35eece30c31871d01d61f9f70113a4b749ecfba805363caaff37fb36ef";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -215,6 +220,15 @@ let
     mkdir -p "$out/assets"
     cp ${../assets/activity-presentation.json} "$out/assets/activity-presentation.json"
     cp ${../assets/model-names.json} "$out/assets/model-names.json"
+    # The UI kit (specs/Design-System/UI-Kit.md): WebUI modules import its built
+    # stylesheets (`assets/ui-kit/built/*.css?raw|?inline`, and app.tsx's
+    # side-effect imports) and the plugin host's client runtime, bundled
+    # through LivePluginPanels, imports its chart module
+    # (`assets/ui-kit/ah-chart.js`). Copied as the whole directory, not file by
+    # file, so a new kit file the WebUI starts importing is already present;
+    # tests/webui-csr-assets-contract accepts a directory copy as covering
+    # every file under it.
+    cp -a ${../assets/ui-kit} "$out/assets/ui-kit"
     # The WebUI's localization tree (specs/Localization.md § Namespaces): the
     # l10n Vite plugin reads webui/l10n/namespaces.json when the WebUI's Vite
     # config loads and compiles the PO catalogs under it, so a build without it

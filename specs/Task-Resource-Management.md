@@ -541,7 +541,7 @@ it. Method names are illustrative.
   to reconcile, the inventory needs the same missing executable so skipping
   it hides nothing a pass could have found, and a warning every pass would
   only bury real ones (issue
-  [2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled](../issues/2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled.org)).
+  `2026-11-01-daemon-reconcilers-poll-local-nomad-and-zfs-without-checking-whether-either-is-configured-or-enabled`, closed by c99775cef9 after the fix 7eaaf1a4f7).
   With one or more active intents it is handled exactly as `Degraded`: the
   ledger says resources live on a substrate the host can no longer reach, so
   the reaper warns, escalates to `recover()` and destroys nothing that pass.

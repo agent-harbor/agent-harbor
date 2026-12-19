@@ -690,11 +690,6 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             extra_args: &["--cloud"],
             max_default_concurrent: None,
         },
-        AgentSoftware::CloudJules => LauncherCommand {
-            subcommand: "gemini",
-            extra_args: &["--cloud"],
-            max_default_concurrent: None,
-        },
         AgentSoftware::Acp => {
             anyhow::bail!(
                 "ah review launches each reviewer through an agent's direct launcher (`ah claude`, \

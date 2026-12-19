@@ -301,7 +301,8 @@ algorithm:
    `:milestone_order:` for split-only directories. The first executable entry is
    execution position 1, the second is position 2, and so on.
 5. For each entry, build a normalized record:
-   - `id`: milestone ID, such as `M0`, `M17B`, or `IP-M1`.
+   - `id`: milestone ID, such as `M0`, `M17B`, `IP-M1`, or `DEL-9` (see
+     "Milestone ID Format").
    - `title`: optional human-readable milestone title. If omitted, tools MAY
      derive it from the `Page` link label or from the detail page heading.
    - `status`: optional milestone status. If omitted, the detail page status is
@@ -560,11 +561,41 @@ derived from passing verification tests, never from an estimate.
 
 ### Milestone ID Format
 
-Milestone headings and the `:current_milestone:` property use a phase-letter ID:
-one or more uppercase letters, an optional `.`, digits, and an optional lowercase
-suffix — e.g. `M0`, `M0b`, `F.13`, `S.2`, `A.1`, `E.4`. An optional workflow prefix
-such as `IP-` is also accepted (e.g. `IP-M1`). The `:current_milestone:` value may
-carry a trailing annotation after the ID (e.g. `M7 (completed)`).
+Milestone headings and the `:current_milestone:` property use one milestone ID
+grammar. An ID is zero or more **prefixes**, each followed by `-`, and then a
+**core**:
+
+- A **prefix** is an uppercase letter followed by uppercase letters and digits:
+  `IP`, `DEL`, `CXP`, `EVM`, `M`, `S0L`, `P0`.
+- A **phase-letter core** starts with an uppercase letter and contains at least
+  one digit. Typically it is uppercase letters, an optional `.`, digits, and an
+  optional suffix: `M0`, `M0b`, `M17B`, `F.13`, `S.2`, `A.1`. It may follow any
+  number of prefixes: `IP-M1`, `P0-M1`.
+- A **numeric core** is digits and an optional suffix: `9`, `3a`, `12`. It is
+  valid only after at least one prefix: `DEL-9`, `CS-5`, `ID-1`, `CXP-EVM-6`,
+  `YH-3a`, `SB-2b`, `M-S0L-12`.
+
+The suffix is letters, digits, `.` and `_`. An ID contains no other characters.
+These stay invalid: a bare number (`9`), prose or a name with no digit
+(`Base`, `initiative`), and completion words (`COMPLETE`, `CS-Complete`,
+`done`, `none`). A prefix-and-suffix form such as `M4-perf` is invalid too,
+because its last segment is neither core.
+
+The `:current_milestone:` value may carry a trailing annotation after the ID,
+separated by whitespace (e.g. `M7 (completed)`); only the leading token is
+checked. In `ah-lib/specs/milestones-file.schema.toml` the grammar is the
+regular expression
+
+```text
+(([A-Z][A-Z0-9]*-)*[A-Z][A-Za-z0-9_.]*[0-9]|([A-Z][A-Z0-9]*-)+[0-9])[A-Za-z0-9_.]*
+```
+
+which the `document.current-milestone` and `milestone.recommended` rules share.
+Parsers that locate milestone headings for other purposes (`ah milestone`, the
+`js-libs/milestones-file` reader, and the lint rules that check a milestone's
+Spec Changes and `addressed:` lines) accept the same shape with lowercase letters
+also allowed, so that a heading the strict rule only warns about is still read
+as a milestone.
 
 ### Deliverable Rows
 
@@ -904,13 +935,13 @@ Each of the four is one milestone subsection:
       approval: approved 2026-10-21 by operator (feedback fb-81c2)
 ```
 
-| Field      | Required | Meaning                                                                                                                                                                                                    |
-| ---------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                    |
-| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                  |
-| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                          |
-| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                              |
-| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)` or `approved <date> by <who> (relayed by <relay>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
+| Field      | Required | Meaning                                                                                                                                                                                                                                                                                                                 |
+| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                                                                                                                                 |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                                                                                                                               |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                                                                                                                                       |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                                                                                                                                           |
+| `approval` | Yes      | `pending`; `approved <date> by <who>`, optionally followed by one space and a parenthesised note `(<note>)` of free text that is not checked (for example the decision's id, `relayed by <relay>` or `feedback <id>`); or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
 
 The value grammar is the Verification entries' (raw to end-of-line). Keep brackets,
 Org markup, embedded colons and quotes in the stored values. For approval
@@ -921,13 +952,18 @@ spec changed by two milestones has an entry in each.
 
 **Approval.** A spec change the operator has not approved is not done.
 `approval: pending` records this state; it is valid during planning and active
-implementation and is not a structural lint failure. An async feedback request
-names the entry and its response supplies `(feedback <id>)`. An approval given
-outside that channel records its genuine relay as `(relayed by <relay>)`; do not
-invent a feedback id. The date is exactly ten ASCII characters in `YYYY-MM-DD`
-form — a four-digit unsigned year, two-digit month and day — naming a real
-calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are malformed);
-`who`, `id` and `relay` are non-empty. For example, a relayed operator decision can read
+implementation and is not a structural lint failure. An approved value reads
+`approved <date> by <who>` or `approved <date> by <who> (<note>)`: the word
+`approved`, a space, the date, a space, the word `by`, a space, then either
+`<who>` alone or `<who>` followed by a space and `(` and ending in `)`. `<who>`
+is the text before the first space followed by `(`; it is non-empty after
+trimming and contains no `(` or `)`. The parenthesised note is free text that
+is never interpreted: it can name the decision, the feedback request
+(`feedback <id>`), the relay (`relayed by <relay>`) or anything else that helps
+a reader find the approval. The date is exactly ten ASCII characters in
+`YYYY-MM-DD` form — a four-digit unsigned year, two-digit month and day —
+naming a real calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are
+malformed). For example, a relayed operator decision can read
 `approved 2026-11-04 by operator (relayed by fm-mgr)`.
 
 An approval covers the change the operator was shown: the commits the entry lists

@@ -85,6 +85,7 @@ fn item(
         priority,
         entered_at: now() - chrono::Duration::seconds(ago),
         warmth,
+        live_blocking: false,
     }
 }
 
@@ -722,7 +723,7 @@ fn the_inbox_page_kinds_are_spelled_and_age_as_the_table_says() {
     assert!(SecurityApproval.agent_stopped());
     assert!(InteractiveCommand.agent_stopped());
     assert!(!AreqApproval.agent_stopped());
-    assert_eq!(InboxItemKind::ALL.len(), 12);
+    assert_eq!(InboxItemKind::ALL.len(), 13);
     let spelled: std::collections::HashSet<&str> =
         InboxItemKind::ALL.iter().map(|kind| kind.as_str()).collect();
     assert_eq!(
@@ -840,4 +841,58 @@ fn an_item_no_agent_waits_on_is_explained_by_its_wait() {
     );
     assert_eq!(find(&ranked, "note").explanation, "waiting 2 hours");
     assert_eq!(find(&ranked, "verdict").explanation, "waiting 3 minutes");
+}
+
+/// Rule 0 (operator, 2026-12-18, R94): a question a running agent is blocked
+/// on comes first, above an `urgent` item, a boosted one and an async feedback
+/// request, and above the same question parked by an agent that has exited.
+#[test]
+fn test_selector_live_blocking_question_leads_every_level() {
+    let live = InboxCandidate {
+        live_blocking: true,
+        ..item(
+            "live",
+            InboxItemKind::BlockedQuestion,
+            SessionPriority::Low,
+            5,
+            None,
+        )
+    };
+    let candidates = vec![
+        item(
+            "urgent-feedback",
+            InboxItemKind::AsyncFeedback,
+            SessionPriority::Urgent,
+            900,
+            None,
+        ),
+        item(
+            "exited-question",
+            InboxItemKind::BlockedQuestion,
+            SessionPriority::Urgent,
+            3_600,
+            None,
+        ),
+        item(
+            "boosted-turn",
+            InboxItemKind::EndedTurn,
+            SessionPriority::High,
+            30,
+            Some(exact_warm(240, 300, 100_000)),
+        ),
+        live,
+    ];
+    let ranked = rank(candidates, &SelectorConfig::default(), now());
+    assert_eq!(ids(&ranked)[0], "live");
+    assert_eq!(find(&ranked, "live").position, 1);
+    assert!(
+        find(&ranked, "live").explanation.starts_with("Running agent blocked on it · "),
+        "{}",
+        find(&ranked, "live").explanation
+    );
+    // The rest keep the order they had without it.
+    assert_eq!(
+        &ids(&ranked)[1..],
+        ["exited-question", "urgent-feedback", "boosted-turn"]
+    );
 }

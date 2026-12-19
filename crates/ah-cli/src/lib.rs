@@ -55,6 +55,7 @@ pub mod bundle;
 pub mod bundled_oq;
 pub mod capabilities_cmd;
 pub mod chat_acp_agent;
+pub(crate) mod chat_attach;
 pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
 pub mod chat_history_hub_credentials;
@@ -713,6 +714,11 @@ pub enum Commands {
     /// registry. `specs/3rd-Party-Agents/Claude-Code-Web.md` § Commands is the
     /// reference, including the exit codes.
     Cloud {
+        /// The service: claude (the default), codex, cursor, copilot or
+        /// antigravity (`specs/Cloud-Environments.md` § Commands). Commands a
+        /// service cannot run yet are refused with exit 18.
+        #[arg(long, global = true, value_name = "SERVICE")]
+        service: Option<ah_cloud_sessions::ServiceId>,
         #[command(subcommand)]
         subcommand: cloud::commands::CloudCommands,
     },

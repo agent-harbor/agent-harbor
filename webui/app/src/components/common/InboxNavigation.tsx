@@ -50,7 +50,10 @@ import {
   type AnchoredPopupPosition,
 } from '@agent-harbor/webui-shared/lib/popup-position';
 import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
-import { barIconToneClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
+import {
+  barIconButtonClass,
+  barIconToneClass,
+} from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import {
   STATUS_BAR_CHIP_CLASS,
   StatusBarSlotContext,
@@ -66,6 +69,8 @@ import { InboxItemSummary } from '../inbox/InboxItemSummary';
 import { InputRequiredIndicator } from '@agent-harbor/webui-shared/components/common/InputRequiredIndicator';
 import { BudgetPauseCard } from '../task-details/BudgetPauseCard';
 import { ShortcutButton } from '../layout/status-bar-shortcuts';
+import { useShellCalls } from '../calls/shell-calls';
+import type { InboxModeVM } from '../../lib/voice/calls/inbox-mode';
 
 /** Whether the browser runs on macOS (its keys read ⌥, not Alt). */
 const onMac = () =>
@@ -163,12 +168,60 @@ const compactButtonClass = `h-5 rounded-md border border-bdr-interactive bg-surf
 const LIST_WIDTH_PX = 448;
 
 /**
+ * "Inbox by voice" (specs/WebUI-Task-Details-Page.md TDP-AREQ21;
+ * specs/WebUI-PRD.md WCALL-AREQ6): the toggle that starts and ends the inbox
+ * voice mode, with the 16 px microphone. It cannot be turned on while nothing
+ * waits, as Next in inbox cannot step; while the mode is on it stays enabled,
+ * so it can always end the mode. On, it shows pressed in the bar's on style
+ * and reads "Inbox by voice: on". The bell list's header carries the same
+ * toggle (`testId`), mirroring it.
+ */
+function InboxVoiceToggle(props: {
+  mode: InboxModeVM;
+  idle: () => boolean;
+  testId: string;
+}): JSX.Element {
+  const on = () => props.mode.on();
+  const label = () => (on() ? format(t`Inbox by voice: on`) : format(t`Inbox by voice`));
+  return (
+    <Tooltip content={label()} position="top">
+      <button
+        type="button"
+        class={barIconButtonClass({ size: 'xs', on: on() })}
+        aria-pressed={on()}
+        aria-label={label()}
+        disabled={(props.idle() && !on()) || props.mode.busy()}
+        data-testid={props.testId}
+        onClick={() => void props.mode.toggle()}
+      >
+        <svg
+          class="h-4 w-4"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4M12 15a3 3 0 003-3V5a3 3 0 00-6 0v7a3 3 0 003 3z"
+          />
+        </svg>
+      </button>
+    </Tooltip>
+  );
+}
+
+/**
  * The inbox as the status bar draws it, on every page (the page's bar's
  * `trailing`, or the frame's footer on a page with no bar): compact, its list
  * opening upward. There is one placement; no top bar carries inbox controls.
  */
 export function StatusBarInbox(): JSX.Element {
   const inbox = useInbox();
+  // "Inbox by voice", when the shell has the hub's inbox-mode routes.
+  const inboxMode = useShellCalls()?.inboxMode;
   // In the frame's footer the page's `start` group, and with it the inbox
   // item strip ("Inbox · <reason> · 1 of 3"), shows only from 2xl.
   const inFooter = !!useContext(StatusBarSlotContext);
@@ -364,6 +417,9 @@ export function StatusBarInbox(): JSX.Element {
               }}
               testId="inbox-next"
             />
+            <Show when={inboxMode}>
+              {mode => <InboxVoiceToggle mode={mode()} idle={idle} testId="inbox-voice-toggle" />}
+            </Show>
             <Show when={open()}>
               <div
                 class="popup-surface fixed z-50 flex flex-col overflow-hidden"
@@ -380,6 +436,15 @@ export function StatusBarInbox(): JSX.Element {
                       the right sidebar (WINBOX-AREQ1). */}
                   <div class="flex items-center justify-between gap-2 pe-1.5">
                     <h3 class="popup-section-label">{format(t`Waiting for you`)}</h3>
+                    <Show when={inboxMode}>
+                      {mode => (
+                        <InboxVoiceToggle
+                          mode={mode()}
+                          idle={idle}
+                          testId="inbox-list-voice-toggle"
+                        />
+                      )}
+                    </Show>
                     <a
                       href={inboxPagePath()}
                       class="inline-flex h-6 items-center rounded px-1.5 text-xs text-secondary transition-colors hover:text-brand focus-ring"

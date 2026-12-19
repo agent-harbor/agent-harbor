@@ -9,7 +9,7 @@
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { CloudFitTuiBand } from './CloudFitTuiBand';
-import { LOADING, SYNTHETIC, SYNTHETIC_MONTH_LATER } from './fixtures';
+import { LOADING, SYNTHETIC, SYNTHETIC_DEVSET, SYNTHETIC_MONTH_LATER } from './fixtures';
 
 const meta = {
   title: 'Cloud Fit Monitor/TUI band',
@@ -33,5 +33,14 @@ export const Narrow: Story = { name: 'Synthetic: narrow', args: { state: SYNTHET
 export const StaleWide: Story = {
   name: 'Synthetic: every measurement stale, wide',
   args: { state: SYNTHETIC_MONTH_LATER, ...WIDE },
+};
+export const DevelopSetTall: Story = {
+  name: 'Synthetic: develop set chosen in the web panel, 118 x 10',
+  args: {
+    state: SYNTHETIC_DEVSET,
+    cols: 118,
+    rows: 10,
+    caption: 'A taller band (118 x 10): the develop set line under the rental summary',
+  },
 };
 export const LoadingWide: Story = { name: 'Loading, wide', args: { state: LOADING, ...WIDE } };

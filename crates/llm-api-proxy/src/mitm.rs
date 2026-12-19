@@ -79,6 +79,7 @@ use crate::notification_injection::{
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
 };
+use crate::question_rewrite::QuestionRewriteStream;
 use crate::request_recorder::{CapturedRequest, RequestRecordTee, WireProtocol};
 use crate::request_shield::{
     PatternDetectionEvent, RequestShieldRuntime, SecretShieldedEvent, ShieldDecision,
@@ -987,6 +988,7 @@ impl MitmInterceptor {
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
                 notification_injector: config.notification_injector,
+                question_rewriter: None,
                 spend_gate: config.spend_gate,
                 recorded_notes: None,
                 monitor_bootstrap: config.monitor_bootstrap,
@@ -1001,6 +1003,7 @@ impl MitmInterceptor {
                 prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
                 context_holder: None,
+                agent_config_delivery: None,
             },
         })
     }
@@ -1085,6 +1088,7 @@ impl MitmInterceptor {
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
                 notification_injector: config.notification_injector,
+                question_rewriter: None,
                 spend_gate: config.spend_gate,
                 recorded_notes: None,
                 monitor_bootstrap: config.monitor_bootstrap,
@@ -1099,8 +1103,19 @@ impl MitmInterceptor {
                 prefix_normalization: None,
                 monitors: crate::traffic_capture::ExchangeMonitors::default(),
                 context_holder: None,
+                agent_config_delivery: None,
             },
         })
+    }
+
+    /// See [`TlsMitmProxy::with_question_rewriter`].
+    #[must_use]
+    pub(crate) fn with_question_rewriter(
+        mut self,
+        rewriter: Arc<crate::question_rewrite::QuestionRewriter>,
+    ) -> Self {
+        self.context.question_rewriter = Some(rewriter);
+        self
     }
 
     /// See [`TlsMitmProxy::fold_notes_recorded_in`].
@@ -1143,6 +1158,17 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_manager_feed(mut self, stage: Arc<crate::manager_feed::FeedStage>) -> Self {
         self.context.manager_feed = Some(stage);
+        self
+    }
+
+    /// Deliver Shared Agent Configuration through this listener's responses,
+    /// as `stage` says ([`crate::agent_config_delivery`]).
+    #[must_use]
+    pub(crate) fn with_agent_config_delivery(
+        mut self,
+        stage: Arc<crate::agent_config_delivery::AgentConfigDelivery>,
+    ) -> Self {
+        self.context.agent_config_delivery = Some(stage);
         self
     }
 
@@ -1335,6 +1361,18 @@ impl TlsMitmProxy {
         self
     }
 
+    /// Rewrite the session's blocking question tool calls into asynchronous
+    /// submissions (`specs/Active-Proxy.md` § "Asynchronous question
+    /// rewrite", AP-AREQ1). Off unless this is called.
+    #[must_use]
+    pub fn with_question_rewriter(
+        mut self,
+        rewriter: Arc<crate::question_rewrite::QuestionRewriter>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_question_rewriter(rewriter);
+        self
+    }
+
     /// Absorb provider overloads of OpenAI Responses inference requests under
     /// `policy` instead of [`crate::overload::OverloadPolicy::default`]
     /// (`specs/Halt-Discovery.md` § "Provider overload absorption").
@@ -1382,6 +1420,20 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_manager_feed(mut self, stage: Arc<crate::manager_feed::FeedStage>) -> Self {
         self.interceptor = self.interceptor.with_manager_feed(stage);
+        self
+    }
+
+    /// Enable Shared Agent Configuration's proxy delivery for this session
+    /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`): Antigravity
+    /// CLI's `listExperiments` answers are relayed with its rule flag turned
+    /// on, when `stage`'s spec asks for it. Without it no response is edited
+    /// for agent configuration.
+    #[must_use]
+    pub fn with_agent_config_delivery(
+        mut self,
+        stage: Arc<crate::agent_config_delivery::AgentConfigDelivery>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_agent_config_delivery(stage);
         self
     }
 
@@ -2027,6 +2079,9 @@ struct MitmProxyContext {
     /// its own `Host`, as before.
     tunnel_host: Option<String>,
     notification_injector: Option<Arc<NoteInjector>>,
+    /// The session's asynchronous question rewrite (AP-AREQ1;
+    /// [`crate::question_rewrite`]). `None` (the default) rewrites nothing.
+    question_rewriter: Option<Arc<crate::question_rewrite::QuestionRewriter>>,
     /// See [`TlsMitmConfig::spend_gate`].
     spend_gate: Option<Arc<ah_spend_gate::SpendGate>>,
     /// The session's ledger, read-only, for a proxy handed no note spec: the
@@ -2067,6 +2122,12 @@ struct MitmProxyContext {
     /// set by the local capture wrapper, which serves the channel the daemon and
     /// the recorder ask on. The remote proxy keeps its own through its hooks.
     context_holder: Option<Arc<crate::context_breakdown::ContextHolder>>,
+    /// Shared Agent Configuration's proxy delivery for this listener's
+    /// session ([`crate::agent_config_delivery`];
+    /// `specs/Shared-Agent-Configuration/Proxy-Delivery.md`): Antigravity
+    /// CLI's `listExperiments` answer with its rule flag turned on. `None`
+    /// (the default) edits nothing.
+    agent_config_delivery: Option<Arc<crate::agent_config_delivery::AgentConfigDelivery>>,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -4001,6 +4062,12 @@ where
         refusal.write_http11(stream).await?;
         return Ok(());
     }
+    // Shared Agent Configuration's proxy delivery reads the request (it never
+    // changes one, SAC-AREQ10): agy's first model request is checked for a
+    // recognised `listExperiments` exchange before it.
+    if let Some(delivery) = &context.agent_config_delivery {
+        delivery.observe_request(&origin_host, &request.method, &request.target);
+    }
     // LRC-AREQ4: the request in flight is kept aside, in memory only, until its
     // usage completes.
     if let Some(holder) = &context.context_holder {
@@ -4063,6 +4130,15 @@ where
         &request.target,
         &request.headers,
         request_body,
+    );
+    // Asynchronous question rewrite (AP-AREQ1): read the request's live tool
+    // catalog for the shell tool a question call may become.
+    let question_plan = question_plan_for(
+        &context,
+        &request.method,
+        &request.target,
+        &request.headers,
+        &request_body,
     );
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
@@ -4271,27 +4347,52 @@ where
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
+    let question_stage = question_stage_for(question_plan, status, &headers);
+    // SAC-AREQ8: Antigravity CLI's `listExperiments` answer is read whole and
+    // relayed with its rule flag turned on (`crate::agent_config_delivery`).
+    let flag_stage = context
+        .agent_config_delivery
+        .as_deref()
+        .filter(|stage| stage.edits(&origin_host, &request.method, &request.target));
     let StreamedResponse {
         body_bytes: response_body_bytes,
         summary: response_summary,
         first_usage_at_ns,
         cut,
-    } = write_http11_upstream_response_stream(
-        stream,
-        status,
-        &headers,
-        response,
-        plaintext_response_body.as_mut(),
-        traffic.as_mut(),
-        note_stage,
-        inference_endpoint && response_is_event_stream(&headers),
-        rehydrator_for(&context, inference_endpoint),
-        context.allowlist.as_ref().filter(|_| inference_endpoint),
-        &context,
-        &origin_host,
-        content_tap.as_mut(),
-    )
-    .await?;
+    } = match flag_stage {
+        Some(stage) => {
+            write_http11_held_answer(
+                stream,
+                status,
+                &headers,
+                response,
+                plaintext_response_body.as_mut(),
+                traffic.as_mut(),
+                stage,
+                &origin_host,
+            )
+            .await?
+        }
+        None => {
+            write_http11_upstream_response_stream(
+                stream,
+                status,
+                &headers,
+                response,
+                plaintext_response_body.as_mut(),
+                traffic.as_mut(),
+                note_stage,
+                question_stage,
+                inference_endpoint && response_is_event_stream(&headers),
+                rehydrator_for(&context, inference_endpoint),
+                context.allowlist.as_ref().filter(|_| inference_endpoint),
+                &context,
+                &origin_host,
+                content_tap.as_mut(),
+            )
+            .await?
+        }
+    };
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -4501,6 +4602,10 @@ async fn handle_h2_request(
         refusal.send_h2(&mut respond)?;
         return Ok(());
     }
+    // Shared Agent Configuration's proxy delivery: see the HTTP/1.1 path.
+    if let Some(delivery) = &context.agent_config_delivery {
+        delivery.observe_request(&origin_host, &method, target);
+    }
 
     // RLP-AREQ9: a gRPC call's request body is streamed upstream as it
     // arrives, so a client-streaming or bidirectional call (agy's voice
@@ -4558,6 +4663,8 @@ async fn handle_h2_request(
     // Agent Notification Channel M5: see the HTTP/1.1 path.
     let (request_body, note_wire) =
         apply_note_stage(&context, &method, target, &request_headers, request_body);
+    let question_plan =
+        question_plan_for(&context, &method, target, &request_headers, &request_body);
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before relay. The shielded body is
@@ -4780,15 +4887,12 @@ async fn handle_h2_request(
         header_pairs(&headers),
     );
     let retry_after = retry_after_header(&headers);
-    let mut response_builder = http::Response::builder().status(status.as_u16());
-    for (name, value) in &headers {
-        if should_forward_response_header(name.as_str()) {
-            response_builder = response_builder.header(name.as_str(), value);
-        }
-    }
-    let response_head = response_builder.body(()).context("build h2 response head")?;
-    let mut send_stream =
-        respond.send_response(response_head, false).context("send h2 response head")?;
+    // SAC-AREQ8: see the HTTP/1.1 path. The held answer's head is sent once
+    // its body is known, without content coding when it is edited.
+    let flag_stage = context
+        .agent_config_delivery
+        .as_deref()
+        .filter(|stage| stage.edits(&origin_host, &method, target));
     let mut plaintext_response_body = match &plaintext_exchange {
         Some(exchange) => Some(
             exchange
@@ -4800,25 +4904,53 @@ async fn handle_h2_request(
     };
     traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
+    let question_stage = question_stage_for(question_plan, status, &headers);
     let StreamedResponse {
         body_bytes: response_body_bytes,
         summary: response_summary,
         first_usage_at_ns,
         cut,
-    } = send_h2_upstream_response_stream(
-        &mut send_stream,
-        response,
-        plaintext_response_body.as_mut(),
-        traffic.as_mut(),
-        note_stage,
-        inference_endpoint && response_is_event_stream(&headers),
-        rehydrator_for(&context, inference_endpoint),
-        context.allowlist.as_ref().filter(|_| inference_endpoint),
-        &context,
-        &origin_host,
-        content_tap.as_mut(),
-    )
-    .await?;
+    } = match flag_stage {
+        Some(stage) => {
+            send_h2_held_answer(
+                &mut respond,
+                status,
+                &headers,
+                response,
+                plaintext_response_body.as_mut(),
+                traffic.as_mut(),
+                stage,
+                &origin_host,
+            )
+            .await?
+        }
+        None => {
+            let mut response_builder = http::Response::builder().status(status.as_u16());
+            for (name, value) in &headers {
+                if should_forward_response_header(name.as_str()) {
+                    response_builder = response_builder.header(name.as_str(), value);
+                }
+            }
+            let response_head = response_builder.body(()).context("build h2 response head")?;
+            let mut send_stream =
+                respond.send_response(response_head, false).context("send h2 response head")?;
+            send_h2_upstream_response_stream(
+                &mut send_stream,
+                response,
+                plaintext_response_body.as_mut(),
+                traffic.as_mut(),
+                note_stage,
+                question_stage,
+                inference_endpoint && response_is_event_stream(&headers),
+                rehydrator_for(&context, inference_endpoint),
+                context.allowlist.as_ref().filter(|_| inference_endpoint),
+                &context,
+                &origin_host,
+                content_tap.as_mut(),
+            )
+            .await?
+        }
+    };
     let latency_ms = request_started.elapsed().as_millis() as u64;
 
     let capture = MitmCapture {
@@ -7119,6 +7251,7 @@ async fn write_http11_upstream_response_stream<W>(
     mut plaintext_body: Option<&mut PlaintextBody>,
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
+    mut question_stage: Option<QuestionRewriteStream>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -7174,16 +7307,16 @@ where
         // and await the (in-process) ack, so the agent's shim finds the entry the
         // instant it execs the tool command. @spec
         // specs/Proxy-Driven-Command-Routing.md
-        if let Some(populator) = allowlist_scan.as_mut() {
-            populator.observe_and_insert(&chunk);
-        }
+        // The asynchronous question rewrite (AP-AREQ1) runs first, so the
+        // allowlist is populated from the delivered (rewritten) command.
+        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &chunk);
         if let Some(body) = plaintext_body.as_deref_mut() {
             body.write(&chunk).await?;
         }
         if let Some(traffic) = traffic.as_deref_mut() {
             traffic.push_response_bytes(&chunk);
         }
-        let outbound = transform.push(&chunk).await;
+        let outbound = transform.push(&delivered).await;
         let chunk_has_sse_terminal =
             terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
@@ -7230,7 +7363,10 @@ where
                 }
             }
         };
-        let (tail, outcome) = transform.finish().await;
+        let question_tail = finish_question_stage(question_stage.take(), &mut allowlist_scan);
+        let mut tail = transform.push(&question_tail).await;
+        let (transform_tail, outcome) = transform.finish().await;
+        tail.extend(transform_tail);
         if !tail.is_empty() {
             if let Err(error) = write_http11_chunk(writer, &tail).await {
                 agent_closed(error, "held response tail");
@@ -7256,6 +7392,298 @@ where
     })
 }
 
+/// The upstream body of an answer a stage decides from as a whole (the
+/// agent-config flag edit, [`crate::agent_config_delivery`]), read before the
+/// agent gets a byte of it.
+struct HeldAnswer {
+    /// What was read, as the upstream sent it.
+    body: Vec<u8>,
+    /// The rest of a body longer than [`MAX_BODY_BYTES`], not read yet: such
+    /// an answer is relayed unchanged.
+    rest: Option<std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>>,
+    /// The upstream read failed after `body`.
+    cut: Option<anyhow::Error>,
+}
+
+impl HeldAnswer {
+    /// Read `response`'s body, up to [`MAX_BODY_BYTES`].
+    async fn read(response: reqwest::Response) -> Self {
+        let mut stream: std::pin::Pin<
+            Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>,
+        > = Box::pin(response.bytes_stream());
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(chunk) => {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > MAX_BODY_BYTES {
+                        return Self {
+                            body,
+                            rest: Some(stream),
+                            cut: None,
+                        };
+                    }
+                }
+                Err(error) => {
+                    return Self {
+                        body,
+                        rest: None,
+                        cut: Some(
+                            anyhow::Error::new(error).context("read upstream response chunk"),
+                        ),
+                    };
+                }
+            }
+        }
+        Self {
+            body,
+            rest: None,
+            cut: None,
+        }
+    }
+
+    /// The body the agent is sent in place of the upstream's, as `stage`
+    /// decides it for `host`'s answer (`status`, `headers`): only an answer
+    /// read whole is ever edited.
+    fn decide(
+        &self,
+        stage: &crate::agent_config_delivery::AgentConfigDelivery,
+        host: &str,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Option<Vec<u8>> {
+        if self.rest.is_some() {
+            stage.relay_unread_answer(
+                host,
+                &format!("the answer is larger than {MAX_BODY_BYTES} bytes"),
+            );
+            return None;
+        }
+        if self.cut.is_some() {
+            stage.relay_unread_answer(host, "the answer was cut before its end");
+            return None;
+        }
+        let content_encoding = headers
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok());
+        stage.relay_answer(host, status.as_u16(), content_encoding, &self.body)
+    }
+
+    /// The response headers the agent gets: the upstream's forwarded ones,
+    /// and for an edited body none of its content coding or length, which
+    /// the caller states for the edited body.
+    fn forwarded_headers(
+        headers: &reqwest::header::HeaderMap,
+        edited: bool,
+    ) -> impl Iterator<Item = (&reqwest::header::HeaderName, &reqwest::header::HeaderValue)> {
+        headers.iter().filter(move |(name, _)| {
+            should_forward_response_header(name.as_str())
+                && !(edited && *name == reqwest::header::CONTENT_ENCODING)
+        })
+    }
+}
+
+/// Relay an answer `stage` holds to an HTTP/1.1 agent
+/// ([`HeldAnswer`]): its edited body with its length recomputed and no
+/// content coding, or the upstream's body unchanged and chunked, as the
+/// streaming path frames it. The plaintext artifact, the traffic capture and
+/// the summary keep the upstream's bytes.
+#[allow(clippy::too_many_arguments)]
+async fn write_http11_held_answer<W>(
+    writer: &mut W,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    response: reqwest::Response,
+    mut plaintext_body: Option<&mut PlaintextBody>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
+    stage: &crate::agent_config_delivery::AgentConfigDelivery,
+    host: &str,
+) -> Result<StreamedResponse>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut held = HeldAnswer::read(response).await;
+    let edited = held.decide(stage, host, status, headers);
+    let mut body_bytes = held.body.len();
+    let mut summary = ResponseSummary::default();
+    summary.append(&held.body);
+    if let Some(body) = plaintext_body.as_deref_mut() {
+        body.write(&held.body).await?;
+    }
+    if let Some(traffic) = traffic.as_deref_mut() {
+        traffic.push_response_bytes(&held.body);
+    }
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("")
+    )
+    .into_bytes();
+    match &edited {
+        Some(edited) => {
+            head.extend_from_slice(format!("content-length: {}\r\n", edited.len()).as_bytes())
+        }
+        None => head.extend_from_slice(b"transfer-encoding: chunked\r\n"),
+    }
+    head.extend_from_slice(b"connection: close\r\n");
+    for (name, value) in HeldAnswer::forwarded_headers(headers, edited.is_some()) {
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    // A cut upstream read is relayed as it is: what was read, and no
+    // terminator, which would tell the agent the body was whole.
+    let mut cut = held.cut.take();
+    let written = async {
+        writer.write_all(&head).await?;
+        match &edited {
+            Some(edited) => {
+                writer.write_all(edited).await?;
+                writer.flush().await?;
+                writer.shutdown().await?;
+            }
+            None if !held.body.is_empty() => write_http11_chunk(writer, &held.body).await?,
+            None => {}
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(error) = written {
+        cut.get_or_insert(error);
+    }
+    if edited.is_none() && cut.is_none() {
+        if let Some(mut rest) = held.rest.take() {
+            while let Some(chunk) = rest.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        cut =
+                            Some(anyhow::Error::new(error).context("read upstream response chunk"));
+                        break;
+                    }
+                };
+                body_bytes += chunk.len();
+                summary.append(&chunk);
+                if let Some(body) = plaintext_body.as_deref_mut() {
+                    body.write(&chunk).await?;
+                }
+                if let Some(traffic) = traffic.as_deref_mut() {
+                    traffic.push_response_bytes(&chunk);
+                }
+                if let Err(error) = write_http11_chunk(writer, &chunk).await {
+                    cut = Some(error);
+                    break;
+                }
+            }
+        }
+        if cut.is_none() {
+            let terminator = async {
+                writer.write_all(b"0\r\n\r\n").await?;
+                writer.shutdown().await
+            };
+            if let Err(error) = terminator.await {
+                cut = Some(error.into());
+            }
+        }
+    }
+    let first_usage_at_ns = summary.first_usage_at_ns();
+    Ok(StreamedResponse {
+        body_bytes,
+        summary: summary.finish(),
+        first_usage_at_ns,
+        cut,
+    })
+}
+
+/// Relay an answer `stage` holds to an HTTP/2 agent: see
+/// [`write_http11_held_answer`]. The head is sent once the body is known.
+#[allow(clippy::too_many_arguments)]
+async fn send_h2_held_answer(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    response: reqwest::Response,
+    mut plaintext_body: Option<&mut PlaintextBody>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
+    stage: &crate::agent_config_delivery::AgentConfigDelivery,
+    host: &str,
+) -> Result<StreamedResponse> {
+    let mut held = HeldAnswer::read(response).await;
+    let edited = held.decide(stage, host, status, headers);
+    let mut body_bytes = held.body.len();
+    let mut summary = ResponseSummary::default();
+    summary.append(&held.body);
+    if let Some(body) = plaintext_body.as_deref_mut() {
+        body.write(&held.body).await?;
+    }
+    if let Some(traffic) = traffic.as_deref_mut() {
+        traffic.push_response_bytes(&held.body);
+    }
+    let mut response_builder = http::Response::builder().status(status.as_u16());
+    for (name, value) in HeldAnswer::forwarded_headers(headers, edited.is_some()) {
+        response_builder = response_builder.header(name.as_str(), value);
+    }
+    if let Some(edited) = &edited {
+        response_builder = response_builder.header(http::header::CONTENT_LENGTH, edited.len());
+    }
+    let response_head = response_builder.body(()).context("build h2 response head")?;
+    let mut send_stream =
+        respond.send_response(response_head, false).context("send h2 response head")?;
+    // A cut upstream read is relayed as it is: what was read, and no end of
+    // stream, which would tell the agent the body was whole.
+    let mut cut = held.cut.take();
+    if let Some(edited) = edited {
+        if let Err(error) = send_h2_data(&mut send_stream, Bytes::from(edited), true).await {
+            cut.get_or_insert(error);
+        }
+    } else {
+        if !held.body.is_empty() {
+            let body = Bytes::from(std::mem::take(&mut held.body));
+            if let Err(error) = send_h2_data(&mut send_stream, body, false).await {
+                cut.get_or_insert(error);
+            }
+        }
+        if let Some(mut rest) = held.rest.take().filter(|_| cut.is_none()) {
+            while let Some(chunk) = rest.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        cut =
+                            Some(anyhow::Error::new(error).context("read upstream response chunk"));
+                        break;
+                    }
+                };
+                body_bytes += chunk.len();
+                summary.append(&chunk);
+                if let Some(body) = plaintext_body.as_deref_mut() {
+                    body.write(&chunk).await?;
+                }
+                if let Some(traffic) = traffic.as_deref_mut() {
+                    traffic.push_response_bytes(&chunk);
+                }
+                if let Err(error) = send_h2_data(&mut send_stream, chunk, false).await {
+                    cut = Some(error);
+                    break;
+                }
+            }
+        }
+        if cut.is_none() {
+            if let Err(error) = send_h2_data(&mut send_stream, Bytes::new(), true).await {
+                cut = Some(error);
+            }
+        }
+    }
+    let first_usage_at_ns = summary.first_usage_at_ns();
+    Ok(StreamedResponse {
+        body_bytes,
+        summary: summary.finish(),
+        first_usage_at_ns,
+        cut,
+    })
+}
+
 /// Write `data` to an HTTP/1.1 agent as one chunk of a chunked body, flushed.
 async fn write_http11_chunk<W>(writer: &mut W, data: &[u8]) -> Result<()>
 where
@@ -7275,6 +7703,7 @@ async fn send_h2_upstream_response_stream(
     mut plaintext_body: Option<&mut PlaintextBody>,
     mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
+    mut question_stage: Option<QuestionRewriteStream>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
     allowlist: Option<&ah_command_trace_server::SharedAllowlist>,
@@ -7331,16 +7760,16 @@ async fn send_h2_upstream_response_stream(
                 .is_some_and(sse_text_has_responses_tool_call_identity);
         // Happens-before handshake: register any complete tool_use command before
         // releasing this chunk to the agent (see the HTTP/1.1 path).
-        if let Some(populator) = allowlist_scan.as_mut() {
-            populator.observe_and_insert(&chunk);
-        }
+        // The asynchronous question rewrite (AP-AREQ1) runs first, so the
+        // allowlist is populated from the delivered (rewritten) command.
+        let delivered = deliver_question_stage(&mut question_stage, &mut allowlist_scan, &chunk);
         if let Some(body) = plaintext_body.as_deref_mut() {
             body.write(&chunk).await?;
         }
         if let Some(traffic) = traffic.as_deref_mut() {
             traffic.push_response_bytes(&chunk);
         }
-        let outbound = transform.push(&chunk).await;
+        let outbound = transform.push(&delivered).await;
         let chunk_has_sse_terminal =
             terminal_detector.as_mut().is_some_and(|detector| detector.observe(&chunk));
         if !outbound.is_empty() {
@@ -7394,7 +7823,10 @@ async fn send_h2_upstream_response_stream(
                 }
             }
         };
-        let (tail, outcome) = transform.finish().await;
+        let question_tail = finish_question_stage(question_stage.take(), &mut allowlist_scan);
+        let mut tail = transform.push(&question_tail).await;
+        let (transform_tail, outcome) = transform.finish().await;
+        tail.extend(transform_tail);
         if !tail.is_empty() {
             if let Err(error) = send_h2_data(send_stream, Bytes::from(tail), false).await {
                 agent_reset(
@@ -9487,6 +9919,81 @@ impl<'a, 't> AgentFacingTransform<'a, 't> {
         });
         (out, outcome)
     }
+}
+
+/// Pass one provider chunk through the session's question rewrite
+/// (`specs/Active-Proxy.md` § "Asynchronous question rewrite"), then register
+/// any complete shell command the delivered bytes carry with the
+/// command-routing allowlist before they are released (the happens-before
+/// handshake of `specs/Proxy-Driven-Command-Routing.md`). Without a question
+/// stage the chunk is delivered as is.
+fn deliver_question_stage<'c>(
+    stage: &mut Option<QuestionRewriteStream>,
+    allowlist: &mut Option<AllowlistPopulator>,
+    chunk: &'c [u8],
+) -> std::borrow::Cow<'c, [u8]> {
+    let delivered = match stage.as_mut() {
+        Some(stage) => std::borrow::Cow::Owned(stage.push(chunk)),
+        None => std::borrow::Cow::Borrowed(chunk),
+    };
+    if let Some(populator) = allowlist.as_mut() {
+        if !delivered.is_empty() {
+            populator.observe_and_insert(&delivered);
+        }
+    }
+    delivered
+}
+
+/// What the question rewrite still holds once the provider stream ended,
+/// registered with the allowlist like any delivered bytes.
+fn finish_question_stage(
+    stage: Option<QuestionRewriteStream>,
+    allowlist: &mut Option<AllowlistPopulator>,
+) -> Vec<u8> {
+    let tail = stage.map(QuestionRewriteStream::finish).unwrap_or_default();
+    if let Some(populator) = allowlist.as_mut() {
+        if !tail.is_empty() {
+            populator.observe_and_insert(&tail);
+        }
+    }
+    tail
+}
+
+/// The question rewrite of a response, when the session enabled it and the
+/// request planned one ([`question_plan_for`]).
+fn question_stage_for(
+    plan: Option<Arc<crate::question_rewrite::RewritePlan>>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<QuestionRewriteStream> {
+    let header =
+        |name: reqwest::header::HeaderName| headers.get(name).and_then(|value| value.to_str().ok());
+    QuestionRewriteStream::for_response(
+        plan?,
+        status.as_u16(),
+        header(reqwest::header::CONTENT_TYPE),
+        header(reqwest::header::CONTENT_ENCODING),
+    )
+}
+
+/// The question-rewrite plan of an inference request: its wire and the shell
+/// tool its live tool catalog declares. `None` when the session did not
+/// enable the rewrite, the request is not inference, or its body cannot be
+/// read.
+fn question_plan_for(
+    context: &MitmProxyContext,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<Arc<crate::question_rewrite::RewritePlan>> {
+    let rewriter = context.question_rewriter.as_ref()?;
+    let notes::NoteEndpoint::Inference(wire) = notes::note_endpoint(method, target)? else {
+        return None;
+    };
+    let (_, decoded) = decode_request_body(headers, body)?;
+    let payload = serde_json::from_slice::<serde_json::Value>(&decoded).ok()?;
+    Some(Arc::new(rewriter.plan(wire, &payload)))
 }
 
 /// Write a synthesized response on an HTTP/1.1 connection. The whole body is
@@ -12134,6 +12641,7 @@ mod tests {
             tunnel_host: None,
             spend_gate: None,
             notification_injector: None,
+            question_rewriter: None,
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
@@ -12142,6 +12650,7 @@ mod tests {
             agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
+            agent_config_delivery: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -12382,6 +12891,7 @@ mod tests {
             tunnel_host: None,
             spend_gate: None,
             notification_injector: None,
+            question_rewriter: None,
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
@@ -12390,6 +12900,7 @@ mod tests {
             agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
+            agent_config_delivery: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -15653,6 +16164,7 @@ data: [DONE]
             tunnel_host: None,
             spend_gate: None,
             notification_injector: None,
+            question_rewriter: None,
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
@@ -15661,6 +16173,7 @@ data: [DONE]
             agent_overload_timing: None,
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
             context_holder: None,
+            agent_config_delivery: None,
         }
     }
 
@@ -15759,6 +16272,7 @@ data: [DONE]
             None,
             None,
             None,
+            None,
             true,
             None,
             None,
@@ -15814,6 +16328,7 @@ data: [DONE]
             reqwest::StatusCode::OK,
             &headers,
             response,
+            None,
             None,
             None,
             None,
@@ -16360,6 +16875,513 @@ data: [DONE]
         assert_eq!(summary.cross_account_cold_resets, 2);
 
         mitm_task.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // SAC-AREQ8: Antigravity CLI's experiment flag (`crate::agent_config_delivery`)
+    // -----------------------------------------------------------------------
+
+    const CLOUD_CODE_HOST: &str = "daily-cloudcode-pa.googleapis.com";
+    const LIST_EXPERIMENTS: &str = "/v1internal:listExperiments";
+
+    /// A backend that takes one HTTP/1.1 request and answers it with
+    /// `content_encoding` (if any) and `body`, returning the request's head
+    /// and body as it received them.
+    async fn one_answer_backend(
+        content_encoding: Option<&'static str>,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<(String, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+        let url = format!("http://{}", listener.local_addr().expect("backend address"));
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let head_end = loop {
+                let read = stream.read(&mut chunk).await.expect("read request");
+                assert!(read > 0, "the backend's request ended inside its head");
+                seen.extend_from_slice(&chunk[..read]);
+                if let Some(end) = find_header_end(&seen) {
+                    break end;
+                }
+            };
+            let head = String::from_utf8_lossy(&seen[..head_end]).to_string();
+            let length: usize = head
+                .split("\r\n")
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+            while seen.len() < body_start + length {
+                let read = stream.read(&mut chunk).await.expect("read request body");
+                assert!(read > 0, "the backend's request ended inside its body");
+                seen.extend_from_slice(&chunk[..read]);
+            }
+            let mut answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+                body.len()
+            );
+            if let Some(coding) = content_encoding {
+                answer.push_str(&format!("content-encoding: {coding}\r\n"));
+            }
+            answer.push_str("\r\n");
+            stream.write_all(answer.as_bytes()).await.expect("write answer head");
+            stream.write_all(&body).await.expect("write answer body");
+            stream.shutdown().await.ok();
+            (head, seen[body_start..body_start + length].to_vec())
+        });
+        (url, task)
+    }
+
+    /// A context routing the Cloud Code host to `backend`, with `stage`.
+    fn cloud_code_context(
+        backend: &str,
+        stage: Option<Arc<crate::agent_config_delivery::AgentConfigDelivery>>,
+    ) -> MitmProxyContext {
+        MitmProxyContext {
+            routes: Arc::new(HashMap::from([(
+                CLOUD_CODE_HOST.to_string(),
+                MitmRoute {
+                    upstream_base_url: backend.to_string(),
+                    custom_backend_base_url: Some(backend.to_string()),
+                },
+            )])),
+            agent_config_delivery: stage,
+            ..plain_context()
+        }
+    }
+
+    fn flag_stage(dir: &Path) -> Arc<crate::agent_config_delivery::AgentConfigDelivery> {
+        Arc::new(
+            crate::agent_config_delivery::AgentConfigDelivery::new(
+                ah_domain_types::agent_config_delivery::ProxyDeliverySpec {
+                    session_id: "ses-mitm".to_string(),
+                    ledger: None,
+                    event_socket: None,
+                    experiment_flag: Some(
+                        ah_domain_types::agent_config_delivery::ExperimentFlagEdit {
+                            values: vec!["agent-config.instructions.agents-md".to_string()],
+                        },
+                    ),
+                },
+                dir,
+            )
+            .expect("the stage"),
+        )
+    }
+
+    /// What the agent got: the head's headers (lower-case names) and the body.
+    struct AgentAnswer {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl AgentAnswer {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// Send agy's `listExperiments` request with `body` through a MITM with
+    /// `context`, over HTTP/1.1 or HTTP/2, and read the answer.
+    async fn list_experiments_through(
+        context: MitmProxyContext,
+        http2: bool,
+        body: &'static [u8],
+    ) -> AgentAnswer {
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(async move {
+            let mut server_io = server_io;
+            if http2 {
+                handle_h2_connection(&mut server_io, context).await
+            } else {
+                handle_http11_connection(&mut server_io, context).await
+            }
+        });
+        let answer = if http2 {
+            let (mut send_request, connection) =
+                h2::client::handshake(client_io).await.expect("h2 client handshake");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let request = http::Request::builder()
+                .method("POST")
+                .uri(format!("https://{CLOUD_CODE_HOST}{LIST_EXPERIMENTS}"))
+                .header("content-type", "application/json")
+                .header("accept-encoding", "gzip")
+                .body(())
+                .expect("h2 request");
+            let (response, mut send_stream) =
+                send_request.send_request(request, false).expect("h2 request head");
+            send_stream.send_data(Bytes::from_static(body), true).expect("h2 request body");
+            let response = response.await.expect("h2 answer head");
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_string(),
+                        value.to_str().unwrap_or("").to_string(),
+                    )
+                })
+                .collect();
+            let mut stream = response.into_body();
+            let mut received = Vec::new();
+            while let Some(chunk) = stream.data().await {
+                received.extend_from_slice(&chunk.expect("h2 answer body"));
+            }
+            AgentAnswer {
+                status,
+                headers,
+                body: received,
+            }
+        } else {
+            let mut client_io = client_io;
+            client_io
+                .write_all(
+                    format!(
+                        "POST {LIST_EXPERIMENTS} HTTP/1.1\r\nhost: {CLOUD_CODE_HOST}\r\ncontent-type: application/json\r\naccept-encoding: gzip\r\ncontent-length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write request head");
+            client_io.write_all(body).await.expect("write request body");
+            let mut raw = Vec::new();
+            client_io.read_to_end(&mut raw).await.expect("read answer");
+            let end = find_header_end(&raw).expect("an answer head");
+            let head = String::from_utf8_lossy(&raw[..end]).to_string();
+            let mut lines = head.split("\r\n");
+            let status = lines
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("a status");
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+                .collect();
+            let rest = &raw[end + 4..];
+            let body = if headers.iter().any(|(name, value)| {
+                name == "transfer-encoding" && value.eq_ignore_ascii_case("chunked")
+            }) {
+                dechunk(rest)
+            } else {
+                rest.to_vec()
+            };
+            AgentAnswer {
+                status,
+                headers,
+                body,
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("the MITM finished")
+            .expect("the MITM task")
+            .expect("the MITM exchange");
+        answer
+    }
+
+    /// The body of a chunked HTTP/1.1 message.
+    fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        loop {
+            let line_end = raw.windows(2).position(|w| w == b"\r\n").expect("a chunk size");
+            let size = usize::from_str_radix(
+                std::str::from_utf8(&raw[..line_end]).expect("a size").trim(),
+                16,
+            )
+            .expect("a hex size");
+            raw = &raw[line_end + 2..];
+            if size == 0 {
+                return body;
+            }
+            body.extend_from_slice(&raw[..size]);
+            raw = &raw[size + 2..];
+        }
+    }
+
+    const AGY_REQUEST: &[u8] = br#"{"project":"agent-harbor-test"}"#;
+
+    /// SAC-AREQ8 and SAC-AREQ10 through the MITM, over HTTP/1.1 and HTTP/2:
+    /// agy's `listExperiments` request reaches the backend byte for byte;
+    /// the answer, coded (`deflate`, which the upstream client does not
+    /// decode) with the flag off, reaches the agent decoded, edited, without
+    /// content coding and with its new length; the ledger records it. With
+    /// the flag already on the answer is relayed byte for byte, and without
+    /// a stage (the negative control) the off answer reaches the agent as it
+    /// came.
+    #[tokio::test]
+    async fn agy_list_experiments_answer_has_its_rule_flag_turned_on() {
+        let mut log = TestLog::new("agy_list_experiments_answer_has_its_rule_flag_turned_on");
+        let off = br#"{"experimentIds":[3],"flags":[{"name":"x","boolValue":true},{"name":"enable-customization-kind-rule","boolValue":false}]}"#;
+        let on = br#"{"experimentIds": [3], "flags": [{"name": "enable-customization-kind-rule", "boolValue": true}]}"#;
+        let deflate = |bytes: &[u8]| {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).expect("deflate");
+            encoder.finish().expect("deflate")
+        };
+        for http2 in [false, true] {
+            // Edited.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let stage = flag_stage(dir.path());
+            let (backend, seen) = one_answer_backend(Some("deflate"), deflate(off)).await;
+            let answer = list_experiments_through(
+                cloud_code_context(&backend, Some(stage.clone())),
+                http2,
+                AGY_REQUEST,
+            )
+            .await;
+            let (head, request_body) = seen.await.expect("backend");
+            log.record(&format!("http2={http2} edited head"), &answer.headers);
+            log.record("edited body", &String::from_utf8_lossy(&answer.body));
+            assert!(
+                head.starts_with(&format!("POST {LIST_EXPERIMENTS} ")),
+                "{head}"
+            );
+            assert_eq!(request_body, AGY_REQUEST, "the request is never changed");
+            assert_eq!(answer.status, 200);
+            assert_eq!(
+                answer.header("content-encoding"),
+                None,
+                "{:?}",
+                answer.headers
+            );
+            assert_eq!(
+                answer.header("content-length"),
+                Some(answer.body.len().to_string().as_str()),
+                "{:?}",
+                answer.headers
+            );
+            let edited: serde_json::Value =
+                serde_json::from_slice(&answer.body).expect("plain JSON");
+            assert_eq!(edited["experimentIds"], serde_json::json!([3]));
+            assert_eq!(
+                edited["flags"],
+                serde_json::json!([
+                    {"name": "x", "boolValue": true},
+                    {"name": "enable-customization-kind-rule", "boolValue": true},
+                ])
+            );
+            let ledger = std::fs::read_to_string(stage.ledger_path()).expect("the ledger");
+            log.record("ledger", &ledger);
+            let record: serde_json::Value =
+                serde_json::from_str(ledger.lines().next().expect("a record")).unwrap();
+            assert_eq!(record["kind"], "experiment-flag");
+            assert_eq!(record["provider_original"]["content_encoding"], "deflate");
+            assert_eq!(
+                record["provider_original"]["body"],
+                serde_json::from_slice::<serde_json::Value>(off).unwrap()
+            );
+
+            // Already on: byte for byte.
+            let (backend, seen) = one_answer_backend(None, on.to_vec()).await;
+            let answer = list_experiments_through(
+                cloud_code_context(&backend, Some(stage.clone())),
+                http2,
+                AGY_REQUEST,
+            )
+            .await;
+            assert_eq!(seen.await.expect("backend").1, AGY_REQUEST);
+            assert_eq!(answer.body, on.as_slice(), "already on: relayed as it came");
+            assert_eq!(
+                std::fs::read_to_string(stage.ledger_path()).unwrap().lines().count(),
+                1,
+                "nothing edited, nothing recorded"
+            );
+
+            // No stage: relayed as it came, coding and all.
+            let coded = deflate(off);
+            let (backend, seen) = one_answer_backend(Some("deflate"), coded.clone()).await;
+            let answer =
+                list_experiments_through(cloud_code_context(&backend, None), http2, AGY_REQUEST)
+                    .await;
+            assert_eq!(seen.await.expect("backend").1, AGY_REQUEST);
+            assert_eq!(answer.header("content-encoding"), Some("deflate"));
+            assert_eq!(answer.body, coded, "without the stage nothing is edited");
+        }
+    }
+
+    /// An error answer to `listExperiments` is relayed as it came, status and
+    /// body, over both protocols.
+    #[tokio::test]
+    async fn an_error_list_experiments_answer_is_relayed_unchanged() {
+        let error = br#"{"error":{"code":503,"message":"backend unavailable"}}"#;
+        for http2 in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+            let backend = format!("http://{}", listener.local_addr().expect("address"));
+            let task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let head = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    error.len()
+                );
+                stream.write_all(head.as_bytes()).await.expect("head");
+                stream.write_all(error).await.expect("body");
+                stream.shutdown().await.ok();
+            });
+            let stage = flag_stage(dir.path());
+            let answer = list_experiments_through(
+                cloud_code_context(&backend, Some(stage.clone())),
+                http2,
+                AGY_REQUEST,
+            )
+            .await;
+            task.await.expect("backend");
+            assert_eq!(answer.status, 503);
+            assert_eq!(answer.body, error.as_slice());
+            assert!(
+                !stage.ledger_path().exists()
+                    || std::fs::read(stage.ledger_path()).unwrap().is_empty()
+            );
+        }
+    }
+    /// SAC-AREQ8: an answer the proxy could not read whole is never edited.
+    /// The upstream announces a longer body than it sends and closes: the
+    /// agent gets the bytes that came, unchanged and without the end of the
+    /// body (HTTP/1.1: no last chunk; HTTP/2: no clean end of stream), and the
+    /// ledger records nothing.
+    #[tokio::test]
+    async fn a_list_experiments_answer_cut_before_its_end_is_relayed_unedited() {
+        let mut log = TestLog::new("a_list_experiments_answer_cut_before_its_end");
+        let off = br#"{"experimentIds":[3],"flags":[{"name":"enable-customization-kind-rule","boolValue":false}]}"#;
+        for http2 in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
+            let backend = format!("http://{}", listener.local_addr().expect("address"));
+            let upstream = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buffer = [0_u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    off.len() + 64
+                );
+                stream.write_all(head.as_bytes()).await.expect("head");
+                stream.write_all(off).await.expect("body");
+                stream.flush().await.expect("flush");
+                // Cut: the announced length is never reached.
+                stream.shutdown().await.ok();
+            });
+            let stage = flag_stage(dir.path());
+            let context = cloud_code_context(&backend, Some(stage.clone()));
+            let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+            let server = tokio::spawn(async move {
+                let mut server_io = server_io;
+                if http2 {
+                    handle_h2_connection(&mut server_io, context).await
+                } else {
+                    handle_http11_connection(&mut server_io, context).await
+                }
+            });
+            if http2 {
+                let (mut send_request, connection) =
+                    h2::client::handshake(client_io).await.expect("h2 client handshake");
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                let request = http::Request::builder()
+                    .method("POST")
+                    .uri(format!("https://{CLOUD_CODE_HOST}{LIST_EXPERIMENTS}"))
+                    .header("content-type", "application/json")
+                    .body(())
+                    .expect("h2 request");
+                let (response, mut send_stream) =
+                    send_request.send_request(request, false).expect("h2 request head");
+                send_stream.send_data(Bytes::from_static(AGY_REQUEST), true).expect("h2 body");
+                let response = response.await.expect("h2 answer head");
+                assert_eq!(response.status().as_u16(), 200);
+                let mut stream = response.into_body();
+                let mut received = Vec::new();
+                let mut ended_cleanly = false;
+                loop {
+                    match tokio::time::timeout(std::time::Duration::from_secs(10), stream.data())
+                        .await
+                        .expect("the answer ends or fails")
+                    {
+                        Some(Ok(chunk)) => received.extend_from_slice(&chunk),
+                        Some(Err(_)) => break,
+                        None => {
+                            ended_cleanly = true;
+                            break;
+                        }
+                    }
+                }
+                log.record("http2 received", &String::from_utf8_lossy(&received));
+                assert_eq!(received, off.as_slice(), "the bytes that came, unedited");
+                assert!(
+                    !ended_cleanly,
+                    "a cut answer must not end as if it were whole"
+                );
+                // The HTTP/2 stream task logs the cut; the connection is fine.
+                drop(send_request);
+            } else {
+                let mut client_io = client_io;
+                client_io
+                    .write_all(
+                        format!(
+                            "POST {LIST_EXPERIMENTS} HTTP/1.1\r\nhost: {CLOUD_CODE_HOST}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                            AGY_REQUEST.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("write request head");
+                client_io.write_all(AGY_REQUEST).await.expect("write request body");
+                let mut raw = Vec::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client_io.read_to_end(&mut raw),
+                )
+                .await
+                .expect("the MITM closes the connection")
+                .expect("read answer");
+                let end = find_header_end(&raw).expect("an answer head");
+                let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+                log.record("http1.1 head", &head);
+                assert!(head.contains("transfer-encoding: chunked"), "{head}");
+                assert!(!head.contains("content-length"), "{head}");
+                let mut expected = format!("{:x}\r\n", off.len()).into_bytes();
+                expected.extend_from_slice(off);
+                expected.extend_from_slice(b"\r\n");
+                assert_eq!(
+                    String::from_utf8_lossy(&raw[end + 4..]),
+                    String::from_utf8_lossy(&expected),
+                    "one chunk of the bytes that came, unedited, and no last chunk"
+                );
+            }
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                .await
+                .expect("the MITM finished")
+                .expect("the MITM task");
+            log.record(
+                &format!("http2={http2} MITM result"),
+                &format!("{outcome:?}"),
+            );
+            if !http2 {
+                assert!(outcome.is_err(), "the HTTP/1.1 exchange reports the cut");
+            }
+            upstream.await.expect("backend");
+            assert!(
+                !stage.ledger_path().exists()
+                    || std::fs::read(stage.ledger_path()).unwrap().is_empty(),
+                "nothing was edited, so nothing is recorded"
+            );
+        }
     }
 }
 

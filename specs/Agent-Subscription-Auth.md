@@ -42,7 +42,7 @@ _subscription_ economics this catalog tracks.
 
 - **Supported** today (native credential handling): Codex, Claude, Cursor, Gemini, Grok; Goose and
   OpenCode as harnesses. See [Credentials-Management.md](Credentials-Management.md).
-- **Planned**: Copilot, Warp/Oz, Kiro, Amp, ClinePass, Augment, Antigravity, Devin, Junie, Windsurf,
+- **Planned**: Copilot, Warp/Oz, Kiro, Amp, ClinePass, Augment, Antigravity, Junie, Windsurf,
   Replit — not yet supported; captured here for the roadmap.
 
 ## Master matrix
@@ -61,7 +61,6 @@ _subscription_ economics this catalog tracks.
 | **Amp**                                | Planned   | `AMP_API_KEY` access token (rejects short session token)                                                 | ✅ (Megawatt/Gigawatt)                               | not publicly fixed                                        | Easy — long-lived automation token                                                           | [unverified]                                                                                                    |
 | **ClinePass**                          | Planned   | Cline API key                                                                                            | ✅ flat subscription quota                           | not publicly fixed                                        | Easy — shareable                                                                             | [unverified]                                                                                                    |
 | **Augment / Auggie**                   | Planned   | `AUGMENT_SESSION_AUTH` (exported session JSON); service accounts                                         | ✅                                                   | not publicly fixed                                        | Easy-ish — exported session, less purpose-built                                              | [unverified]                                                                                                    |
-| **Devin**                              | Planned   | service-user API key (org); personal PAT limited/beta                                                    | ⚠️ depends on arrangement                            | unclear                                                   | Depends                                                                                      | [unverified]                                                                                                    |
 | **JetBrains Junie**                    | Planned   | `JUNIE_API_KEY` (headless)                                                                               | ❌ static key = separate usage billing               | —                                                         | **Not subscription-equivalent** — key doesn't draw the subscription                          | [unverified]                                                                                                    |
 | **Windsurf**                           | Planned   | editor auth token                                                                                        | ❓ no documented subscription-backed headless token  | —                                                         | Unknown                                                                                      | [unverified]                                                                                                    |
 | **Replit Agent**                       | Planned   | none documented                                                                                          | —                                                    | —                                                         | Unknown                                                                                      | [unverified]                                                                                                    |
@@ -101,7 +100,7 @@ _subscription_ economics this catalog tracks.
 - **Claude** — confirmed earlier: `setup-token` 1-year, Pro/Max/Team/Enterprise, model-requests-only
   ([code.claude.com/docs/en/authentication](https://code.claude.com/docs/en/authentication)).
 
-Unverified rows (Warp/Kiro/Amp/ClinePass/Augment/Devin/Junie/Windsurf/Replit) carry the external
+Unverified rows (Warp/Kiro/Amp/ClinePass/Augment/Junie/Windsurf/Replit) carry the external
 research's cited sources; confirm before building each adapter.
 
 ## Generated-view convention (spike)

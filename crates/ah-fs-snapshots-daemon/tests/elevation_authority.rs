@@ -432,3 +432,97 @@ async fn elevation_a_workdir_through_a_symlink_is_refused() {
         "the approved command ran"
     );
 }
+
+/// Audit SEC-720, layer 3: the elevated child holds nothing beyond its stdio.
+/// The daemon is root and serves requests concurrently, so a descriptor it
+/// holds for one request (here a file opened without `O_CLOEXEC`, standing
+/// in for another request's received descriptor) must not survive into a
+/// child spawned for another. The child checks each of its open descriptors
+/// against the stand-in with the `test` builtin's `-ef` (same device and
+/// inode; `/proc/self/fd/N` resolves to the open file), so the check needs
+/// no program outside `/bin/sh` (the child's fixed PATH lacks coreutils on
+/// NixOS).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn contain_fd_the_elevated_child_holds_nothing_beyond_its_stdio() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let temp = tempfile::tempdir().expect("temp");
+    let log = log_path("contain_fd_the_elevated_child_holds_nothing_beyond_its_stdio");
+    let state = state(temp.path());
+    let out = temp.path().join("fd-check");
+    let stand_in_path = temp.path().join("another-requests-descriptor");
+    std::fs::write(&stand_in_path, b"not for this child").expect("write stand-in");
+    let stand_in_c =
+        std::ffi::CString::new(stand_in_path.as_os_str().as_bytes()).expect("stand-in path");
+    // SAFETY: a plain open(2) of a NUL-terminated path; deliberately without
+    // O_CLOEXEC, like a descriptor received without MSG_CMSG_CLOEXEC.
+    let stand_in = unsafe { libc::open(stand_in_c.as_ptr(), libc::O_RDONLY) };
+    assert!(
+        stand_in >= 0,
+        "open stand-in: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: F_GETFD only reads the descriptor flags.
+    let flags = unsafe { libc::fcntl(stand_in, libc::F_GETFD) };
+    assert!(
+        flags >= 0 && flags & libc::FD_CLOEXEC == 0,
+        "the stand-in must be inheritable for this test to mean anything (flags {flags})"
+    );
+
+    let quote = |path: &Path| {
+        shlex::try_quote(path.to_str().expect("UTF-8 temp path"))
+            .expect("quotable temp path")
+            .into_owned()
+    };
+    // `SELF` is the control: the child's stdout is the output file, so the
+    // same comparison must match it.
+    let (argv, canonical) = shell(&format!(
+        "{{ for f in /proc/self/fd/*; do [ \"$f\" -ef {stand_in} ] && echo \"LEAK $f\"; done; \
+         [ /proc/self/fd/1 -ef {out} ] && echo SELF; echo DONE; }} > {out}",
+        stand_in = quote(stand_in_path.as_path()),
+        out = quote(out.as_path()),
+    ));
+    let response = send(
+        &state,
+        registration(b"tok-fd", &canonical, owner()),
+        owner(),
+    )
+    .await;
+    assert!(matches!(response, Response::Success(_)), "{response:?}");
+    let response = send(
+        &state,
+        run(b"tok-fd", argv, &canonical, &[], temp.path()),
+        owner(),
+    )
+    .await;
+    let text = match response {
+        Response::ElevatedResult(_) => wait_for_done(&out).await,
+        _ => None,
+    };
+    // SAFETY: `stand_in` was opened above and is closed once.
+    unsafe {
+        libc::close(stand_in);
+    }
+    std::fs::write(
+        &log,
+        format!("response: {response:?}\nchild output:\n{text:?}\n"),
+    )
+    .ok();
+    let text = text.unwrap_or_else(|| {
+        panic!(
+            "the elevated child did not run: {response:?} (log {})",
+            log.display()
+        )
+    });
+
+    assert!(
+        text.lines().any(|line| line == "SELF"),
+        "the -ef check did not recognise the child's own stdout, so it proves nothing:\n{text}"
+    );
+    assert!(
+        !text.lines().any(|line| line.starts_with("LEAK ")),
+        "the elevated child inherited another request's descriptor:\n{text} (log {})",
+        log.display()
+    );
+}

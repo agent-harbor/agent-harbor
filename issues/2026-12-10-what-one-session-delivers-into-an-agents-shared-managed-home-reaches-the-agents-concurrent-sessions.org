@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: provisional
+  :status: open
   :recorded: 2026-12-10
   :observed_in: agent-harbor @ 3ea0520f
   :area: crates/ah-agents/src/agent_config/delivery.rs (=DeliveryPlanner::place=, rule 2), crates/ah-agents/src/agent_config/instructions.rs (=instruction_site=), crates/ah-agents/src/agent_config/rules.rs (=rule_sites=), crates/ah-agents/src/agent_config/lsp.rs (=GROK_LSP=, =COPILOT_LSP=, =QWEN_LSP=), crates/ah-agents/src/agent_config/agent_sandbox.rs, crates/ah-agents/src/agent_config/session_settings.rs (=managed= locations), crates/ah-agents/src/agent_config/keyed_files.rs, crates/ah-cli/src/agent/start.rs (=managed_agent_home_path=)
@@ -120,3 +120,19 @@
   B, and assert =~/.copilot/settings.json= holds neither session's =sandbox.enabled=. Negative
   control: a host-home launch reports these values =no-session-private-location= and writes
   nothing.
+
+* SAC-M16 (2026-12-17)
+
+  SAC-M16 phase 2a confirmed the instructions half of this record by test (so its status moves
+  from provisional to open), for the new =agents-md=
+  delivery, and fixed it for that delivery only (landed on =agents= in =7f8e2b4d59=).
+  =sac_m16_concurrent_sessions_keep_their_agents_md_apart= (=crates/ah-agents/tests/agent_config_sac_m16.rs=)
+  delivers two concurrent sessions of Claude Code and of MiniMax Code, in two workspaces sharing one
+  managed home. It fails when =agents-md='s import and copy are placed in the home, as
+  =instruction_site= still places =agent-config.instructions=: "Claude: the second session's agent
+  is handed the other workspace's AGENTS.md". Its fix gives the import a location only the session
+  owns, a =CLAUDE.md= in Claude Code's =--add-dir= session directory read with
+  =CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1= (measured on Claude Code 2.1.322). An agent with
+  no such location (MiniMax Code) goes on to the next step. The same route would serve a repository
+  layer's =instructions= for Claude Code. SAC-M16 leaves =agent-config.instructions= as SAC-M3
+  delivers it, so this record stays open for that and for the other concepts above.

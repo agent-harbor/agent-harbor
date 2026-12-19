@@ -11,8 +11,7 @@
 //! (one/many). At load, the host resolves each consumer to the registered
 //! providers of the interface and hands the consumer a **registry handle** —
 //! `forges.detect(repo) → [provider…]` — exactly the "registry of typed provider
-//! adapters with runtime detection" idiom the Rust core already uses in
-//! [`cloud_providers::ProviderRegistry`] (`with_defaults`/`register`/`detect`),
+//! adapters with runtime detection" idiom (`with_defaults`/`register`/`detect`),
 //! lifted into the plugin layer.
 //!
 //! The two security properties this buys, both enforced **at the host boundary**:
@@ -481,8 +480,8 @@ pub struct ProviderContext<'a> {
 pub type ProviderHandler =
     Arc<dyn Fn(&ProviderContext<'_>, &str, &Value) -> Result<Value, ServiceError> + Send + Sync>;
 
-/// A `supportsRepo`-style detection predicate a provider declares (analogous to
-/// [`cloud_providers::CloudProviderAdapter::supports_origin`]).
+/// A `supportsRepo`-style detection predicate a provider declares (an
+/// adapter's "does this origin belong to me" check).
 pub type SupportsRepo = Arc<dyn Fn(&RepoRef) -> bool + Send + Sync>;
 
 struct Registration {
@@ -816,8 +815,8 @@ impl ServiceHost {
     }
 }
 
-/// The registry handle a consumer receives — the plugin-layer analog of
-/// [`cloud_providers::ProviderRegistry`]. It exposes enumeration
+/// The registry handle a consumer receives — the plugin-layer registry of
+/// typed provider adapters. It exposes enumeration
 /// ([`providers`](RegistryHandle::providers)), runtime detection
 /// ([`detect`](RegistryHandle::detect) — `forges.detect(repo)`), and brokered
 /// invocation ([`invoke`](RegistryHandle::invoke)) — but **no** access to a

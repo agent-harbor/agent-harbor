@@ -59,6 +59,8 @@ pub mod executor_policy;
 pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+/// Extension setup plans and their operation records (VA-I4).
+pub mod extension_setup;
 pub mod fleet_balance_history;
 pub mod fleet_remedies;
 pub mod fork_sessions;
@@ -71,6 +73,8 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+/// Inbound agent policies (Inbound-Agent-Policies M0).
+pub mod inbound_policies;
 pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
@@ -664,6 +668,7 @@ pub use safety_action_store::{
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
+pub use extension_setup::{ExtensionSetupStore, SetupPlanRow, SetupPlanState, SetupRecordRow};
 pub use session_connector_records::{
     RecordInsert, SessionConnectorRecordContent, SessionConnectorRecordRow,
     SessionConnectorRecordStore, SessionRegistrationTokenStore, TokenRegistration,
@@ -755,7 +760,9 @@ pub use shards::{
 /// The explicit write-coordination mode of a deployment and one replica's
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
-pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
+pub use daemon_channels::{
+    DaemonChannelOwner, DaemonChannelStore, HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES,
+};
 pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
 pub use restore_barriers::RestoreBarrierStore;
 

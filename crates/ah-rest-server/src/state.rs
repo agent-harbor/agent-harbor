@@ -3346,6 +3346,12 @@ pub struct AppState {
     /// ([`crate::deferred_capability`]); a request that needs it waits for it.
     pub sandbox_jobs: SandboxJobsSlot,
 
+    /// Live event capture of remote cloud sessions, one observer per remote
+    /// session (`specs/Cloud-Session-Event-Capture.md`, CACP-D3): the
+    /// installed capture drivers and the running capture loops behind
+    /// `POST /api/v1/cloud/sessions/attach`.
+    pub cloud_capture: std::sync::Arc<crate::cloud_capture::CloudCaptureRegistry>,
+
     /// The provider fan-out behind `POST /api/v1/ask`.
     ///
     /// The ah-lib loops ask questions through `sdk.ask()` so that provider

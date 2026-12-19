@@ -322,7 +322,7 @@ aside[data-overlay] {
      - --status-<state>: the dot, ring and rail, >= 3:1 on the page, card,
        section, popup and hover surfaces;
      - --status-<state>-text: the word, >= 4.5:1 on those surfaces and on the
-       state's tint (`bg-status-<state>-bg`, the tone at 14%).
+       state's tint (`bg-status-<state>-bg`, the tone at --status-tint).
      One hue per state, in both themes: active (running, working) the blue of
      work in progress, queued (provisioning, starting) violet, waiting (for
      input, review or approval) amber, warning (stuck, stalled) orange, error
@@ -1743,6 +1743,16 @@ aside[data-overlay] {
   --modal-backdrop: rgb(31 35 40 / 0.5);
 }
 
+/* A status chip's tint: the share of the state's tone mixed with transparent
+   under its word (`bg-status-<state>-bg`, `.chip-<state>`). One value for every
+   theme, the UI kit's `--ah-tint`: the strongest whole percentage at which every
+   state's word keeps 4.5:1 on its tint over the page, card, elevated and popup
+   surfaces of every theme (Themes.md THM-6; at 14 % Fjord's warning fell to
+   4.19:1 over the popup). */
+:root {
+  --status-tint: 9%;
+}
+
 @theme {
   /* Motion (the "Motion Tokens" block above): Tailwind's `transition`,
      `duration-fast|base|slow`, `ease-*` and `animate-*` utilities read the
@@ -1869,32 +1879,64 @@ aside[data-overlay] {
      for the word, `bg-status-<state>-bg` for a chip's tint. */
   --color-status-active: var(--status-active);
   --color-status-active-text: var(--status-active-text);
-  --color-status-active-bg: color-mix(in oklab, var(--status-active) 14%, transparent);
+  --color-status-active-bg: color-mix(
+    in oklab,
+    var(--status-active) var(--status-tint),
+    transparent
+  );
   --color-status-queued: var(--status-queued);
   --color-status-queued-text: var(--status-queued-text);
-  --color-status-queued-bg: color-mix(in oklab, var(--status-queued) 14%, transparent);
+  --color-status-queued-bg: color-mix(
+    in oklab,
+    var(--status-queued) var(--status-tint),
+    transparent
+  );
   --color-status-waiting: var(--status-waiting);
   --color-status-waiting-text: var(--status-waiting-text);
-  --color-status-waiting-bg: color-mix(in oklab, var(--status-waiting) 14%, transparent);
+  --color-status-waiting-bg: color-mix(
+    in oklab,
+    var(--status-waiting) var(--status-tint),
+    transparent
+  );
   --color-status-waiting-fill: var(--status-waiting-fill);
   --color-status-warning: var(--status-warning);
   --color-status-warning-text: var(--status-warning-text);
-  --color-status-warning-bg: color-mix(in oklab, var(--status-warning) 14%, transparent);
+  --color-status-warning-bg: color-mix(
+    in oklab,
+    var(--status-warning) var(--status-tint),
+    transparent
+  );
   --color-status-error: var(--status-error);
   --color-status-error-text: var(--status-error-text);
-  --color-status-error-bg: color-mix(in oklab, var(--status-error) 14%, transparent);
+  --color-status-error-bg: color-mix(in oklab, var(--status-error) var(--status-tint), transparent);
   --color-status-success: var(--status-success);
   --color-status-success-text: var(--status-success-text);
-  --color-status-success-bg: color-mix(in oklab, var(--status-success) 14%, transparent);
+  --color-status-success-bg: color-mix(
+    in oklab,
+    var(--status-success) var(--status-tint),
+    transparent
+  );
   --color-status-paused: var(--status-paused);
   --color-status-paused-text: var(--status-paused-text);
-  --color-status-paused-bg: color-mix(in oklab, var(--status-paused) 14%, transparent);
+  --color-status-paused-bg: color-mix(
+    in oklab,
+    var(--status-paused) var(--status-tint),
+    transparent
+  );
   --color-status-skipped: var(--status-skipped);
   --color-status-skipped-text: var(--status-skipped-text);
-  --color-status-skipped-bg: color-mix(in oklab, var(--status-skipped) 14%, transparent);
+  --color-status-skipped-bg: color-mix(
+    in oklab,
+    var(--status-skipped) var(--status-tint),
+    transparent
+  );
   --color-status-neutral: var(--status-neutral);
   --color-status-neutral-text: var(--status-neutral-text);
-  --color-status-neutral-bg: color-mix(in oklab, var(--status-neutral) 14%, transparent);
+  --color-status-neutral-bg: color-mix(
+    in oklab,
+    var(--status-neutral) var(--status-tint),
+    transparent
+  );
   --color-question-fg: var(--question-fg);
   --color-question-bg: var(--question-bg);
   --color-question-bg-open: var(--question-bg-open);
@@ -2733,6 +2775,8 @@ select option {
     --chip-tone: var(--text-secondary);
     /* Not inherited from an enclosing chip: the tone's mix unless a tone sets it. */
     --chip-fg: initial;
+    /* A brand or manager chip's tint; a status chip takes --status-tint. */
+    --chip-tint: 14%;
     display: inline-flex;
     flex: none;
     align-items: center;
@@ -2740,7 +2784,7 @@ select option {
     height: 1.125rem;
     padding: 0 0.375rem;
     border-radius: 0.25rem;
-    background-color: color-mix(in oklab, var(--chip-tone) 14%, transparent);
+    background-color: color-mix(in oklab, var(--chip-tone) var(--chip-tint), transparent);
     color: var(--chip-fg, color-mix(in oklab, var(--chip-tone) 62%, var(--text-primary)));
     font-family: var(--font-manrope);
     font-size: 11px;
@@ -2765,37 +2809,46 @@ select option {
   .chip-manager {
     --chip-tone: var(--lane-7);
   }
-  /* A status chip: the state's tint and its text token (>= 4.5:1 on it). */
+  /* A status chip: the state's tint (--status-tint) and its text token
+     (>= 4.5:1 on it). */
   .chip-active {
     --chip-tone: var(--status-active);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-active-text);
   }
   .chip-queued {
     --chip-tone: var(--status-queued);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-queued-text);
   }
   .chip-waiting {
     --chip-tone: var(--status-waiting);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-waiting-text);
   }
   .chip-warning {
     --chip-tone: var(--status-warning);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-warning-text);
   }
   .chip-error {
     --chip-tone: var(--status-error);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-error-text);
   }
   .chip-success {
     --chip-tone: var(--status-success);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-success-text);
   }
   .chip-paused {
     --chip-tone: var(--status-paused);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-paused-text);
   }
   .chip-skipped {
     --chip-tone: var(--status-skipped);
+    --chip-tint: var(--status-tint);
     --chip-fg: var(--status-skipped-text);
   }
 }

@@ -593,6 +593,28 @@ repos:
         files: ^(?:\.github/workflows/release\.yml|scripts/(?:check-macos-background-process\.py|test_check_macos_background_process\.py|stage-darwin-cli-binaries\.sh|fix-macos-nix-refs\.sh|lib/macos-binary-utils\.sh)|crates/ah-background/macos/(?:Info\.plist\.in|entitlements\.plist))$
         pass_filenames: false
 
+      - id: verify-windows-ci-runs-once-per-commit
+        name: verify push-triggered Windows CI jobs run once per commit
+        # The small Windows pool queued the same commit twice (a -wip push and
+        # the branch it lands as). Each Windows job of the push-triggered
+        # Windows workflows carries a job-level concurrency group keyed on the
+        # sha for feature-branch pushes, beside the per-ref workflow group
+        # (SEC-787 exception, 2026-12-17).
+        entry: python3 tests/windows_ci_same_commit_concurrency_contract.py
+        language: system
+        files: ^(?:\.github/workflows/[^/]+\.ya?ml|tests/windows_ci_same_commit_concurrency_contract\.py)$
+        pass_filenames: false
+
+      - id: verify-release-linux-arm64-skip
+        name: verify a release can skip Linux arm64 only by the repository variable
+        # release.yml: RELEASE_SKIP_LINUX_ARM64 = 'true' skips the two Linux
+        # arm64 jobs and publish accepts exactly that skip; Windows arm64's
+        # setup step is bounded (SEC-787 exception, 2026-12-17).
+        entry: python3 tests/release_linux_arm64_skip_contract.py
+        language: system
+        files: ^(?:\.github/workflows/release\.yml|tests/release_linux_arm64_skip_contract\.py)$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.
@@ -1167,7 +1189,7 @@ repos:
         language: system
         types: [text]
         # Keep line references in archived milestone records.
-        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$))
+        exclude: (\.yarn|^third_party/|^docs/archive/milestone-status/(?!README\.md$)|^crates/ah-cloud-sessions/tests/golden/)
 
       # ========================================================================
       # Rust formatting
@@ -1193,7 +1215,8 @@ repos:
         entry: shfmt -w
         language: system
         files: \.(sh|bash)$
-        exclude: ^third_party/
+        # Rendered golden output is compared byte for byte (CENV-M3).
+        exclude: (^third_party/|^crates/ah-cloud-sessions/tests/golden/)
         types: [shell]
 
       # ========================================================================
@@ -1249,7 +1272,7 @@ repos:
         # l10n/*-vectors.toml are generated test data shared byte for byte with
         # IsoNim (l10n/tools/l10n_vectors.py writes them; its --check compares),
         # so they carry no header of their own.
-        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$)
+        exclude: (\.yarn|next-env\.d\.ts|^third_party/|^public-repo/|^js-libs/rest-client/|^js-libs/embed/|^js-libs/embed-protocol/|^ah-lib/|^apps/docs\.agent-harbor\.com/|^l10n/[^/]+-vectors\.toml$|^crates/ah-cloud-sessions/tests/golden/)
         types: [file]
 
       - id: spdx-addlicense-apache

@@ -1,5 +1,7 @@
 # cloud-fit-monitor fixtures
 
+<!-- cspell:words webkitgtk -->
+
 Synthetic inputs for the cloud-fit monitor's tests
 (`tests/cloud-fit-*.test.ts`; specs/Workspace-Cloud-Fit-Monitor.md § Record
 format). Every name, path, host, URL and figure is made up. No real
@@ -24,3 +26,14 @@ repository, workspace or host is recorded here.
 - `runquota-export.ndjson`: rows as `runquota stats export --limit N` prints
   them, newest first. The newest row is an OOM kill, so the newest commit with
   a clean exit is `8888…`, at 980 MiB.
+- `closures-synthetic.json`: an `ah.cloud-fit.closures.v1` document (the
+  develop-set overlap). `main:alpha-service` (dev shell 990 MiB, sources
+  200 MiB) lists `beta-lib`, `gamma-app`, `delta-docs` and `omega-new` as
+  direct dependencies. All three recorded siblings share its 600 MiB
+  toolchain (`glibc`, `gcc`, `nim`). `beta-lib` and `gamma-app` both carry
+  the same 1500 MiB `rust`. `beta-lib` has `webkitgtk-2.44.1` at a second
+  pin (390 MiB, against alpha's 380 MiB). Each has a different unversioned
+  `source` path, which never counts as pin drift. `omega-new` has no
+  closure. Sizes are whole MiB, so the expected figures can be checked by
+  hand: `beta-lib` adds 1915 MiB on its own, `gamma-app` 1936 MiB, and both
+  together 2351 MiB, because the shared `rust` is counted once.

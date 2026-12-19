@@ -638,8 +638,11 @@ async fn test_endpoint_dynamic_operations_go_through_the_approval_bus() {
     );
     for (site, expected) in [
         (None, StatusCode::UNAUTHORIZED),
-        (Some("cross-site"), StatusCode::UNAUTHORIZED),
-        (Some("same-site"), StatusCode::UNAUTHORIZED),
+        // Marked cross-site or same-site by the browser: refused before the
+        // route by the server's Origin check (specs/REST-Service/API.md
+        // § Security and Tenancy).
+        (Some("cross-site"), StatusCode::FORBIDDEN),
+        (Some("same-site"), StatusCode::FORBIDDEN),
         // Past authentication: no such request.
         (Some("same-origin"), StatusCode::NOT_FOUND),
     ] {

@@ -2822,7 +2822,11 @@ compaction delivers each record once, live.
   a missing `seq`, and the reader marks its figures partial from that record on. A
   recorded remote-mode launch
   reads that stream with its own credential for the hub, reconnecting as the
-  next item says, and passes only `remote-proxy` records on: a direct launcher
+  next item says, and passes only `remote-proxy` records and the hub's own gap
+  markers on. The hub sends its markers in its usage frames, which carry no
+  event id. A marker that carries an id comes from the session's timeline: it
+  is one the device itself wrote and uploaded, coming back, and passing it on
+  would write and upload it again for as long as the session runs. A direct launcher
   (`ah <agent>`) hands its in-process recorder the feed, and `ah agent record` (the
   REST executor's recorder) resolves it from the same configuration its recorded
   agent launch reads; a configuration it cannot resolve, or a launch routed by an
@@ -3011,7 +3015,10 @@ compaction delivers each record once, live.
   and sends what it passes on to the recording and the session's event sink (the
   daemon or the REST task manager); it has no live view. The live viewer exists
   only while the agent runs: a record that arrives after the agent exited reaches
-  the recording and the daemon, not a live view.
+  the recording and the daemon, not a live view. The live view logs each usage record it
+  counts at info. A gap marker is logged at info only when it is the session's
+  first (its figures turn partial), and each later one at debug, so markers that
+  keep arriving with no new record cannot flood the log.
 - **Transcript fallback**: the recorder's Claude Code session watcher reads each
   `assistant` entry's `requestId` and `message.usage` (a sidechain entry or a
   sub-agent transcript is `subagent`, any other `main`). A transcript record waits
