@@ -813,19 +813,22 @@ As implemented (amended in RSF-M1 stage 4, approved 2026-11-24 and 2026-11-26 by
   auto-daemonization target, the processes that run the account limits
   scheduler), a server's (`FetcherConfig::server`: one minute, full mirrors)
   on `ah-rest-server` and `ah server start`.
-- **Where the daemon reads it.** The daemon reads the section only from the
-  system file, the account's managed file and the user's own file. A value
-  in any other layer (a repository's `.agents/config.toml`, a workspace file
-  even at its enrolled revision, a database layer, the environment, the
-  command line) is ignored and logged with its scope, because the daemon is a
-  machine-wide background job whose configuration would otherwise depend on
-  the directory it happened to be started from. Every key is also a
-  `TrustedScopesOnly` security-critical key, so `ah config --explain-security`
-  reports a repository's (or an un-enrolled workspace file's) value as
-  ignored. This scope filter is to be replaced by the daemon-wide (`host`)
-  key scope, declared once for every reader and for `--explain-security`
-  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys),
-  proposed; direction approved 2026-11-24 by operator, relayed by fm-mgr).
+- **Where the daemon reads it.** Every key is `host` scope
+  ([Configuration.md § Key scopes](Configuration.md#key-scopes-daemon-wide-and-task-scoped-keys)),
+  process input not admitted: the loader takes the section only from the
+  system file, the account's managed file and the user's own file, and
+  refuses a value any other layer set (a repository's `.agents/config.toml`,
+  a workspace file even at its enrolled revision, a database layer, the
+  environment, `--config`, the command line), warning once with the key and
+  the layer. The daemon is a machine-wide background job whose configuration
+  would otherwise depend on the directory it happened to be started from.
+  `ah config --explain-security` reports each key's scope, every refused
+  value, and the value the daemon uses as the effective one. Every key is
+  also a `TrustedScopesOnly` security-critical key. `exclude` is
+  `host-narrowable` (a workspace or repository may add exclusions for its own
+  tasks once per-task narrowing is resolved, and is refused until then), and
+  `enabled` and `exclude` are `org-scoped`. (approval: pending: this bullet
+  states the scope in place of amendment 27's filter.)
 - **Ranges.** Durations are strings in the configuration duration syntax
   (`45s`, `30m`, `2h`, `7d`, a bare number of seconds) and must be positive (a
   zero interval would fetch at every pass, a zero timeout kill every round, a

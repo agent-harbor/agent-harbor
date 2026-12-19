@@ -428,6 +428,20 @@ impl FeedStage {
         Some((session, snapshot))
     }
 
+    /// Why a fork's Messages request is refused (`400`), or `None`: a fork
+    /// of a baseline whose seed failed (its kept state says so) never reaches
+    /// the model, so a session that believes something false is not forked
+    /// (FM20 follow-up 3A, approved 2026-12-06).
+    pub fn fork_refusal(&self) -> Option<&'static str> {
+        (self.spec.role == ManagerFeedRole::Fork
+            && crate::manager_seed::read_state(
+                &self.spec.state_dir,
+                &self.spec.baseline_conversation,
+            )
+            .failed)
+            .then_some("the Manager seed failed; its baseline is never forked")
+    }
+
     /// A seeded baseline's answer to its feed turn `payload` of
     /// `conversation` ([`crate::manager_seed`]), or `None` when the spec
     /// carries no seed script (the fixed reply, as before). A scripted turn
@@ -1006,6 +1020,42 @@ mod tests {
             baseline.seed_answer(BASELINE, &payload),
             Some(SeedAnswer::Refuse(400, _))
         ));
+    }
+
+    /// A fork of a baseline whose seed failed is refused, from the kept
+    /// state the baseline's stage wrote, whatever launched it (FM20 follow-up
+    /// 3A); a fork of a baseline with no kept failure, and the baseline's own
+    /// stage, are not refused this way.
+    #[test]
+    fn a_fork_of_a_failed_seed_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fork = stage(ManagerFeedRole::Fork, dir.path());
+        let baseline = stage(ManagerFeedRole::Baseline, dir.path());
+        assert_eq!(fork.fork_refusal(), None, "no kept state: forwarded");
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: true,
+                failed: false,
+            },
+        )
+        .expect("keep the hand-off");
+        assert_eq!(fork.fork_refusal(), None, "handed off: forwarded");
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: false,
+                failed: true,
+            },
+        )
+        .expect("keep the failure");
+        assert!(
+            fork.fork_refusal().is_some(),
+            "a failed seed's fork is refused"
+        );
+        assert_eq!(baseline.fork_refusal(), None, "the baseline answers itself");
     }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

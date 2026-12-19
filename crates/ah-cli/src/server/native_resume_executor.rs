@@ -57,7 +57,8 @@ use tracing::info;
 
 use crate::server::archived_resume_executor::{
     ExecutorResumeContext, agent_binary, check_resume_cwd, hub_target, output_tail, refusal,
-    require_agent_binary, resumable_agent, resume_workdir, upload_continuation,
+    require_agent_binary, resumable_agent, resume_credential_env, resume_workdir,
+    upload_continuation,
 };
 use crate::session_file_cmd::{NativeReadOptions, SessionFileAgent, read_native_session};
 use crate::session_resume_archived::{
@@ -189,6 +190,9 @@ pub(crate) async fn resume_native_here(
             // a later import still uploads it (Fleet-Session-Archive.md §3
             // "Exclusions").
             follow_in_place: true,
+            // A native session is no Manager session of the hub, so the hub
+            // sends it no credential; any it did send reaches the agent.
+            env: &resume_credential_env(request),
         },
         &recording,
         RecordOutput::File(output_log.clone()),

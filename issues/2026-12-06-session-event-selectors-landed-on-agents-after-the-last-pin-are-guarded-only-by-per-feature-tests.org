@@ -1,0 +1,42 @@
+#+TITLE: SessionEvent selectors landed on =agents= after the last pin are guarded only by per-feature tests
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =halt-leaves= merge =f8527298b3= (landed in =agents= as =1985969ffe=)
+  :area: =crates/ah-rest-api-contract/tests/fixtures/session_event_variant_order.txt=, =session_event_ssz_golden.txt=, =tests/session_event_wire_golden.rs=
+  :owner: [[file:../specs/Session-Events.md][Session-Events.md]] § wire rules (rules 1 and 4)
+  :severity: medium (a merge that inserts a variant before one already on =agents= passes the golden test)
+  :END:
+
+* Observed
+
+  =session_event_variant_order.txt= ends at =LlmUsageTiming= (61 entries).
+  The six variants declared after it on =agents= are not in it:
+  =RunnerReport= (61), =SessionAccountHandoff= (62),
+  =CommandHandedToPerson= (63) and =CommandReturned= (64), all landed on
+  =agents=, and =ProxyRateLimitAbsorbedReason= (65) and =SessionResumedKind=
+  (66) from Session-Analytics M7.
+
+  While merging =agents= into =halt-leaves=, M7's two variants and the three
+  =agents= had appended collided at the same position. The merge review
+  moved =ProxyRateLimitAbsorbedReason= before =CommandReturned= as a
+  mutation. =session_event_wire_golden= still passed. Only M7's own
+  =prevented_halt_refinements_wire= failed (=CommandReturned's selector, left: 65, right: 64=).
+  The three =agents= variants have no such test of their own.
+
+* Expected
+
+  Rule 1 says a variant's selector never changes once it is appended, and
+  rule 4 says an insertion before the order fixture's end fails at =agents=.
+  The fixture is extended only when a fleet pin is cut, so every variant
+  landed on =agents= since the last pin can still be renumbered by a merge,
+  and nothing shared catches it.
+
+* Decision needed
+
+  Either extend the order fixture by appending whenever a variant lands on
+  =agents= (rule 4 would then guard =agents= as well as the pins), or add a
+  test that pins the order of the variants on =agents= that follow the
+  fixture.

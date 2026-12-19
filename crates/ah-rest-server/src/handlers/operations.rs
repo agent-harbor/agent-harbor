@@ -2125,8 +2125,9 @@ impl<'a> OperationContext<'a> {
             }),
             expires_at: expiry.map(feedback_timestamp),
             origin: None,
+            reframes: None,
         };
-        let raised = crate::handlers::feedback::create_task_feedback(
+        let raised = crate::handlers::feedback::create_wait_feedback(
             self.state,
             self.tenant_ctx,
             self.task_id,

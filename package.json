@@ -6,6 +6,7 @@
       "electron-app",
       "webui/app",
       "webui/admin",
+      "webui/canvas-replay",
       "webui/shared",
       "webui/mock-server",
       "webui/e2e-tests",

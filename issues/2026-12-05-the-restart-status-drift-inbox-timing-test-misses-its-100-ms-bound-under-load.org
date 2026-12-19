@@ -34,6 +34,34 @@
   | inbox-last-message (S5)                | ~64-93            | 183.0 ms, 179.0 ms |
   | inbox-security-approval (S2, no S5)    | ~52-57            | 210.1 ms    |
 
+  On =agents= @ 73f4d68fac37 (unchanged, and with the wait-fold-as-read
+  forward port of =recording_summaries.rs= and =wait_state.rs=),
+  nixos-ci-bare-002, the test alone, five runs each
+  (=just test-rust-package-focused ah-rest-server --lib=), 2026-12-07:
+
+  | tree                                 | host load (1 min) | passed | first read (ms)                     |
+  |--------------------------------------+-------------------+--------+-------------------------------------|
+  | 73f4d68fac37 + the port, runs 1-5    | 45-51             | 0 of 5 | 190.6, 249.3, 144.3, 152.8, 296.3   |
+  | 73f4d68fac37 unchanged, runs 1-5     | 39-50             | 0 of 5 | 134.7, 252.6, 130.5, 130.0, 141.7   |
+  | 73f4d68fac37 + the port, runs 6-10   | 34-46             | 0 of 5 | 122.8, 122.1, 123.4, 119.0, 132.6   |
+
+  =test_restart_reads_rows_with_zero_replay_for_5k_sessions= on the same
+  trees: in the port's gate, it passed in one run of the inbox library tests
+  and failed in the next ("the inbox over 5000 sessions answered in
+  146.028864ms", load ~30-36); alone, five runs each:
+
+  | tree                                 | host load (1 min) | passed | failed runs' answer (ms) |
+  |--------------------------------------+-------------------+--------+--------------------------|
+  | 73f4d68fac37 + the port, runs 1-5    | 31-33             | 3 of 5 | 117.6, 128.4             |
+  | 73f4d68fac37 unchanged, runs 1-5     | 29-39             | 4 of 5 | 121.4                    |
+  | 73f4d68fac37 + the port, runs 6-10   | 33-42             | 3 of 5 | 224.6, 108.2             |
+
+  The port's gate excludes both tests by name from its =--lib= run.
+
+  The drift test on =agents= @ d04576368916 unchanged (nixos-ci-bare-002,
+  alone, five runs, 2026-12-07): 0 of 5 passed; first reads 136.9, 267.3,
+  242.9, 119.4, 117.0 ms at host load 30-41.
+
 * Why it matters
 
   A wall-clock bound measured on a shared build host fails for reasons that

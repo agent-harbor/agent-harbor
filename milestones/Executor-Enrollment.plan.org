@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Implement pluggable identity providers for executor-to-access-point mTLS authentication, with SPIFFE/SPIRE as the production default
-  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:Multi-OS-Testing.status.md][Multi-OS-Testing.status.md]]
+  :related_specs: [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:../docs/archive/milestone-status/Multi-OS-Testing.md][Multi-OS-Testing.status.md]]
   :END:
 
   This initiative implements the identity provider infrastructure described in
@@ -2701,7 +2701,7 @@ References (specs + key source files):
 
   - [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]] - Main specification
   - [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]] - Fleet testing context
-  - [[file:Multi-OS-Testing.status.md][Multi-OS-Testing.status.md]] - Related implementation status
+  - [[file:../docs/archive/milestone-status/Multi-OS-Testing.md][Multi-OS-Testing.status.md]] - Related implementation status
   - [[https://spiffe.io/docs/latest/][SPIFFE Documentation]] - SPIFFE standards
   - [[https://spiffe.io/docs/latest/deploying/spire/][SPIRE Deployment Guide]] - SPIRE deployment
   - [[https://developer.hashicorp.com/vault/docs/secrets/pki][Vault PKI Documentation]] - Vault PKI secrets engine

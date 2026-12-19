@@ -1,0 +1,76 @@
+#+TITLE: The tray never shows the fleet: the daemon merges connected servers only into ?scope=fleet frames, and neither tray asks for that scope
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/handlers/metrics.rs, crates/ah-rest-server/src/tray_metrics.rs, crates/ah-background/src/activity_feed.rs, electron-app/src/main/tray-metrics-feed.ts
+  :kind: divergence
+  :severity: medium
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Auto-Daemonization.md vs ah-rest-server tray metrics and the tray clients
+  :END:
+
+* Observed
+  specs/Auto-Daemonization.md § Tray-icon data feed → Multi-Server Aggregation Mechanism, line 2815@0abed1535a,
+  says the daemon "Re-publishes this consolidated rollup on its local loopback `GET /api/v1/metrics/tokens` SSE
+  endpoint". The table at lines 2798–2802@0abed1535a says that with one or more remote servers connected the tray
+  shows `scope` `fleet`.
+
+  The daemon builds that rollup only when the request asks for it.
+  crates/ah-rest-server/src/handlers/metrics.rs, =tokens_stream=, line 59@0abed1535a:
+  =let fleet_requested = query.scope.as_deref() == Some("fleet");=. =build_stream= (line 93@0abed1535a) calls
+  =MultiServerSubscriber::merged= only inside =if fleet_requested=. Without the parameter, the frame is the local
+  snapshot (=else { local }=).
+
+  Neither tray sends the parameter:
+  - Tier 1 (the Slint Background Process): crates/ah-background/src/activity_feed.rs line 46@0abed1535a,
+    =const TOKENS_PATH: &str = TRAY_ACTIVITY_PATH;=. That constant is ="/api/v1/metrics/tokens"=
+    (crates/ah-rest-api-contract/src/tray_traffic.rs line 23@0abed1535a), and line 220 passes it to =open_get= as it is.
+  - Electron: electron-app/src/main/tray-metrics-feed.ts, =trayMetricsUrl=, line 148@0abed1535a, returns
+    =`${normalizeBaseUrl(baseUrl)}/api/v1/metrics/tokens`=.
+  Searched with =rg -n 'scope=fleet|metrics/tokens' crates/ah-background electron-app/src crates/ah-tui=: no client
+  in those trees adds =scope=fleet=.
+
+  The daemon does fill the store. crates/ah-cli/src/daemon/runtime.rs lines 2685–2702@0abed1535a create the
+  =MultiServerSubscriber= and set =state.multi_server_tray=. But the frames the trays read never use it, so a
+  workstation connected to N servers shows only its own sessions. That is the per-laptop gauge the section says
+  connecting replaces.
+
+* Expected
+  § Local scope vs. fleet scope (line 2804@0abed1535a): "the menu-bar icon stops being a per-laptop gauge and becomes
+  a fleet gauge across all servers they participate in". The local `GET /api/v1/metrics/tokens` carries the
+  consolidated rollup. specs/REST-Service/API.md, metrics section (lines 11219–11224@0abed1535a), agrees: the daemon
+  "re-publishes the frames on its own local `/api/v1/metrics/tokens` … The Electron tray therefore subscribes to
+  exactly one stream — the local one — in every configuration." The same section also says `scope` defaults to
+  `local`. API.md's two statements meet only if the daemon's own loopback endpoint (or the tray's request) picks
+  the fleet scope.
+
+* Evidence
+  Inferred from reading the code at 0abed1535a; nothing was run. Read: handlers/metrics.rs =tokens_stream= and
+  =build_stream=, tray_metrics.rs =MultiServerSubscriber::merged= (line 1102), ah-background activity_feed.rs,
+  electron tray-metrics-feed.ts, and daemon/runtime.rs lines 2685–2702. The spec's own test plan (§ Testing, "Fleet
+  tray scope", line 3475@0abed1535a) and milestones/Fleet-Connect.milestones.org M7 name
+  =e2e_tray_feed_reports_fleet_scope_across_two_executors= as passing. =rg -n 'fn e2e_tray_feed' crates tests=
+  finds nothing. The tests that do exist (crates/ah-rest-server/tests/fleet_token_metrics_m7.rs,
+  multi_server_subscription_lifecycle.rs) call the aggregator or =merged()= directly and never read the stream
+  without the scope parameter.
+
+  Re-checked at f358c1fb7f: still present. =merged= is at tray_metrics.rs:1105, and the daemon creates the
+  =MultiServerSubscriber= at runtime.rs:2731–2735.
+
+* Suggested direction
+  Either have both trays request =?scope=fleet= (the smallest change; older daemons already answer a fleet request
+  on a fleetless server with =scope: "local"=), or have the daemon answer its loopback endpoint with the merged
+  frame whenever servers are configured. The first keeps API.md's "defaults to local" true for hubs. If the trays
+  change, update API.md's "subscribes to exactly one stream — the local one" to name the scope.
+
+* Related
+  specs/Remote-Mode.md §3.4; specs/REST-Service/API.md metrics; milestones/Fleet-Connect.milestones.org M7 (its
+  listed e2e tests do not exist); Federated-Remote-Daemon M1 (the pool feeds the store).
+
+* Confirmation
+  Not yet confirmed. Test idea: in crates/ah-cli/tests (Linux, macOS), start an isolated daemon with one
+  =[servers.x]= entry pointing at a stub server that streams a =scope=fleet= frame with =activeAgents: 3=. Then open
+  =GET /api/v1/metrics/tokens= on the daemon exactly as =ah_background::activity_feed= does (no query) and read
+  one frame. Assert =scope == "fleet"= (actual expected: "local") and =activeAgents == 3 + local= (exact
+  comparison). A second assertion drives =trayMetricsUrl= in electron-app/src/main/__tests__/tray-metrics-feed.test.ts.

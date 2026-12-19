@@ -1,0 +1,28 @@
+---
+source: crates/ah-tui/tests/halts_popup.rs
+expression: boxed
+---
+┌ Halts prevented ─────────────────────────────────────────┐
+│ LLM provider                                             │
+│   1 × Rate limit waited out                              │
+│   1 × Provider overload waited out                       │
+│   1 × Switched to another account                        │
+│   1 × Resumed after a provider outage                    │
+│ 1 × Work loop restarted                                  │
+│ Manager                                                  │
+│   1 × Question answered by the Manager                   │
+│   1 × Continued by the Manager                           │
+│ Stuck commands                                           │
+│   Agent Harbor told the agent what the command was stuck │
+│   on, and the agent got going again.                     │
+│   1 × Command stuck on a prompt                          │
+│   1 × Command deadlocked                                 │
+│   1 × Command stuck on the network                       │
+│   1 × Command waiting for an event that never came       │
+│   1 × Command stuck on disk I/O                          │
+│   1 × Command waiting on a resource                      │
+│   1 × Command spinning in a loop                         │
+│   1 × Command stalled (cause unknown)                    │
+│ 1 × Safety prompt answered                               │
+│ Open analytics                                           │
+└──────────────────────────────────────────────────────────┘

@@ -5,7 +5,14 @@
  * Pure view-model of the changes sidebar (RS-AREQ9..RS-AREQ14): the tabs, the
  * three AREQ blocks, the scope groups and the tab it opens on. No fetching and
  * no DOM, so every rule is unit-tested without rendering.
+ *
+ * Labels are formatted in the current locale (specs/Localization.md § WebUI);
+ * the filter language's values (`status:waiting for review`) and the text sent
+ * to the Manager stay English (§ Never-localized outputs).
  */
+
+import type { CommentDestination } from '@agent-harbor/webui-shared/components/common/CommentComposer';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import {
   AREQ_STAGE_ORDER,
@@ -42,14 +49,27 @@ export interface SidebarTab {
  * first renamed "Requirements" the same day).
  */
 export function sidebarTabs(options: { keepImplementationDetails: boolean }): SidebarTab[] {
+  const specs = format(t({ ctx: 'changes tab' })`Specs`);
+  const tests = format(t({ ctx: 'changes tab' })`Tests`);
+  const code = format(t({ ctx: 'changes tab' })`Code`);
   const tabs: SidebarTab[] = [
-    { id: 'areqs', label: 'Requirements', short: 'Reqs' },
-    { id: 'spec', label: 'Specs', short: 'Specs' },
-    { id: 'implementation', label: 'Implementation Details', short: 'Impl.' },
-    { id: 'tests', label: 'Tests', short: 'Tests' },
-    { id: 'code', label: 'Code', short: 'Code' },
+    {
+      id: 'areqs',
+      label: format(t({ ctx: 'changes tab' })`Requirements`),
+      short: format(t({ ctx: 'changes tab, short', comment: 'short for Requirements' })`Reqs`),
+    },
+    { id: 'spec', label: specs, short: specs },
+    {
+      id: 'implementation',
+      label: format(t({ ctx: 'changes tab' })`Implementation Details`),
+      short: format(
+        t({ ctx: 'changes tab, short', comment: 'short for Implementation Details' })`Impl.`,
+      ),
+    },
+    { id: 'tests', label: tests, short: tests },
+    { id: 'code', label: code, short: code },
   ];
-  return options.keepImplementationDetails ? tabs : tabs.filter(t => t.id !== 'implementation');
+  return options.keepImplementationDetails ? tabs : tabs.filter(tab => tab.id !== 'implementation');
 }
 
 /** Stages of an approved AREQ the operator has not yet seen shipped (FM-AREQ44). */
@@ -75,13 +95,18 @@ export interface UndeliveredGroup {
   items: Areq[];
 }
 
+/** The AREQ's active branch; older ledgers still send `initiative`. */
+export function areqActiveBranch(a: Pick<Areq, 'activeBranch' | 'initiative'>): string | null {
+  return a.activeBranch ?? a.initiative ?? null;
+}
+
 export function undeliveredGroups(
   items: readonly Areq[],
   by: UndeliveredGrouping,
 ): UndeliveredGroup[] {
   const groups = new Map<string, Areq[]>();
   for (const item of items) {
-    const key = by === 'stage' ? item.stage : (item.initiative ?? '');
+    const key = by === 'stage' ? item.stage : (areqActiveBranch(item) ?? '');
     const bucket = groups.get(key);
     if (bucket) bucket.push(item);
     else groups.set(key, [item]);
@@ -133,11 +158,38 @@ export type ScopeData =
   | { kind: 'manager'; branches: readonly BranchChanges[] }
   | { kind: 'branch'; branch: BranchChanges };
 
+/** A branch stage as a filter value and a status tone's key: English in every locale. */
 const STAGE_LABELS = {
   working: 'working',
   waiting_for_review: 'waiting for review',
   landing: 'landing',
 } as const;
+
+/** A scope group's stage label ({@link STAGE_LABELS}) as the person reads it. */
+export function scopeStageText(label: string): string {
+  switch (label) {
+    case STAGE_LABELS.working:
+      return format(t({ ctx: 'branch stage' })`working`);
+    case STAGE_LABELS.waiting_for_review:
+      return format(t({ ctx: 'branch stage' })`waiting for review`);
+    case STAGE_LABELS.landing:
+      return format(t({ ctx: 'branch stage' })`landing`);
+    default:
+      return label;
+  }
+}
+
+/** An AREQ change kind as its chip's word. */
+export function changeKindLabel(kind: AreqChangeKind): string {
+  switch (kind) {
+    case 'added':
+      return format(t({ ctx: 'AREQ change' })`added`);
+    case 'modified':
+      return format(t({ ctx: 'AREQ change' })`modified`);
+    case 'removed':
+      return format(t({ ctx: 'AREQ change' })`removed`);
+  }
+}
 
 /**
  * RS-AREQ10: the main Manager conversation groups by EVERY active branch the
@@ -251,15 +303,20 @@ export function specSummary(
   areqs: readonly { id: string; change: AreqChangeKind }[],
 ): string {
   if (file.summary) return file.summary;
-  const verbs: Record<AreqChangeKind, string> = {
-    added: 'Adds',
-    modified: 'Changes',
-    removed: 'Removes',
+  const verb = (kind: AreqChangeKind, ids: string): string => {
+    switch (kind) {
+      case 'added':
+        return format(t({ comment: 'ids: a list of AREQ IDs' })`Adds ${ids}`);
+      case 'modified':
+        return format(t({ comment: 'ids: a list of AREQ IDs' })`Changes ${ids}`);
+      case 'removed':
+        return format(t({ comment: 'ids: a list of AREQ IDs' })`Removes ${ids}`);
+    }
   };
   const parts = (['added', 'modified', 'removed'] as const)
     .map(kind => {
       const ids = areqs.filter(a => a.change === kind).map(a => a.id);
-      return ids.length > 0 ? `${verbs[kind]} ${ids.join(', ')}` : '';
+      return ids.length > 0 ? verb(kind, ids.join(', ')) : '';
     })
     .filter(Boolean);
   const counts = patchLineCounts(file.patch);
@@ -268,10 +325,10 @@ export function specSummary(
     parts.length > 0
       ? parts.join('; ')
       : file.status === 'added'
-        ? 'New spec file'
+        ? format(t`New spec file`)
         : file.status === 'deleted'
-          ? 'Spec file removed'
-          : 'Prose changes, no AREQ changed';
+          ? format(t`Spec file removed`)
+          : format(t`Prose changes, no AREQ changed`);
   return [what, lines].filter(Boolean).join(' · ');
 }
 
@@ -308,13 +365,99 @@ export function ageInStage(since: string | null | undefined, now: number): strin
   const ms = now - Date.parse(since);
   if (!Number.isFinite(ms) || ms < 0) return '';
   const minutes = Math.floor(ms / 60_000);
-  if (minutes >= 60 * 24) return `${Math.floor(minutes / (60 * 24))}d`;
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h`;
-  return `${minutes}m`;
+  if (minutes >= 60 * 24) {
+    const days = Math.floor(minutes / (60 * 24));
+    return format(t({ comment: 'an age in days, abbreviated' })`${days}d`);
+  }
+  if (minutes >= 60) {
+    const hours = Math.floor(minutes / 60);
+    return format(t({ comment: 'an age in hours, abbreviated' })`${hours}h`);
+  }
+  return format(t({ comment: 'an age in minutes, abbreviated' })`${minutes}m`);
 }
 
+/** An AREQ stage as the person reads it (`merged_into_agents` → "merged into agents"). */
 export function stageLabel(stage: AreqStage): string {
-  return stage.replace(/_/g, ' ');
+  switch (stage) {
+    case 'proposed':
+      return format(t({ ctx: 'AREQ stage' })`proposed`);
+    case 'approved':
+      return format(t({ ctx: 'AREQ stage' })`approved`);
+    case 'planned':
+      return format(t({ ctx: 'AREQ stage' })`planned`);
+    case 'implemented':
+      return format(t({ ctx: 'AREQ stage' })`implemented`);
+    case 'reviewed':
+      return format(t({ ctx: 'AREQ stage' })`reviewed`);
+    case 'merged_into_agents':
+      // `agents` is the integration branch's name.
+      return format(
+        t({ ctx: 'AREQ stage', comment: '"agents" is a branch name' })`merged into agents`,
+      );
+    case 'landed_on_mainline':
+      return format(t({ ctx: 'AREQ stage' })`landed on mainline`);
+    case 'shipped':
+      return format(t({ ctx: 'AREQ stage' })`shipped`);
+    default:
+      // A stage a newer server sends: its own words.
+      return (stage as string).replace(/_/g, ' ');
+  }
+}
+
+/**
+ * A milestone's or a verification's status in words (`In progress`): the
+ * known ones translated, any other as the file writes it.
+ */
+export function statusText(status: string): string {
+  switch (status) {
+    case 'passing':
+      return format(t({ ctx: 'verification status' })`Passing`);
+    case 'failing':
+      return format(t({ ctx: 'verification status' })`Failing`);
+    case 'pending':
+      return format(t({ ctx: 'verification status' })`Pending`);
+    case 'planned':
+      return format(t({ ctx: 'milestone status' })`Planned`);
+    case 'in_progress':
+      return format(t({ ctx: 'milestone status' })`In progress`);
+    case 'completed':
+      return format(t({ ctx: 'milestone status' })`Completed`);
+    case 'partially_completed':
+      return format(t({ ctx: 'milestone status' })`Partially completed`);
+    case 'superseded':
+      return format(t({ ctx: 'milestone status' })`Superseded`);
+    case 'blocked':
+      return format(t({ ctx: 'milestone status' })`Blocked`);
+    default: {
+      const words = status.replace(/[_-]+/g, ' ').trim();
+      return words.charAt(0).toUpperCase() + words.slice(1);
+    }
+  }
+}
+
+/** A changed file's status in words (`added`, `modified`, `deleted`). */
+export function fileStatusText(status: FileChange['status']): string {
+  switch (status) {
+    case 'added':
+      return format(t({ ctx: 'file status' })`added`);
+    case 'modified':
+      return format(t({ ctx: 'file status' })`modified`);
+    case 'deleted':
+      return format(t({ ctx: 'file status' })`deleted`);
+    default:
+      return status;
+  }
+}
+
+/** The heading of a list of changed files (the sidebar's file tabs and their popups). */
+
+export function changedFilesHeading(): string {
+  return format(t`Changed files`);
+}
+
+/** Where a comment to the Manager goes: this conversation, or a new one. */
+export function commentDestination(inConversation: boolean): CommentDestination {
+  return inConversation ? 'this-conversation' : 'new-conversation';
 }
 
 // ---------------------------------------------------------------------------
@@ -394,24 +537,27 @@ export type CommentTarget =
 /**
  * The operator turn a range comment becomes (POST …/conversations/{id}/turns):
  * what was selected, quoted, then the comment. The AREQ key or the file and
- * lines name the range, so the Manager can find it without the screen.
+ * lines name the range, so the Manager can find it without the screen. Text
+ * for an agent: English in every locale (specs/Localization.md § Never-localized
+ * outputs).
  */
 export function managerCommentText(input: {
   target: CommentTarget;
   quote: string;
   comment: string;
 }): string {
-  const t = input.target;
+  const target = input.target;
   const where =
-    t.kind === 'areq'
-      ? `AREQ ${t.key} ("${t.title}"), ${t.field === 'title' ? 'its title' : 'its text'}`
-      : `${t.path}${
-          t.lines
-            ? t.lines.from === t.lines.to
-              ? `, line ${t.lines.from}`
-              : `, lines ${t.lines.from}–${t.lines.to}`
+    target.kind === 'areq'
+      ? `AREQ ${target.key} ("${target.title}"), ${target.field === 'title' ? 'its title' : 'its text'}`
+      : `${target.path}${
+          target.lines
+            ? target.lines.from === target.lines.to
+              ? `, line ${target.lines.from}`
+              : `, lines ${target.lines.from}–${target.lines.to}`
             : ''
-        }${t.branch ? ` on branch ${t.branch}` : ''}`;
+        }${target.branch ? ` on branch ${target.branch}` : ''}`;
+
   const quoted = input.quote
     .trim()
     .split('\n')
@@ -480,7 +626,7 @@ export function areqFilterItem(a: Areq): FilterableItem {
       milestone: a.milestones.flatMap(m => [m.id, m.file]),
       agent: a.sessions,
     },
-    text: [a.key, a.id, a.title, a.text, a.initiative],
+    text: [a.key, a.id, a.title, a.text, areqActiveBranch(a)],
   };
 }
 
@@ -569,8 +715,10 @@ export function filterMilestones(
 /**
  * The text an AREQ card's Comment button sends to the Manager (the operator,
  * 2026-11-18): the selected text quoted, `Regarding "<quote>": <comment>`, or
- * with no selection a comment about the whole AREQ.
+ * with no selection a comment about the whole AREQ. English in every locale,
+ * as {@link managerCommentText}.
  */
+
 export function areqCommentText(input: {
   areq: Pick<Areq, 'key' | 'title'>;
   quote: string | null;

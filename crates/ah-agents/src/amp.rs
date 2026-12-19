@@ -677,6 +677,9 @@ impl AgentExecutor for AmpAgent {
 
         // The operator's arguments after `--`, verbatim. On the interactive
         // shell-wrapper path they become `"$@"` of the wrapped `amp` call.
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // session settings such as the reasoning effort), before the operator's own.
+        cmd.args(&config.agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let diagnostic_args: Vec<String> =
@@ -925,6 +928,8 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             agent_config_args: Vec::new(),
+            agent_config_permissions: None,
+            agent_config_hooks: None,
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

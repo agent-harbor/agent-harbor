@@ -69,6 +69,7 @@ import type {
   RecordingEventSource,
   TerminalSocket,
 } from '../components/task-details/TerminalPanel';
+import type { SubprocessTerminalActions } from '../components/task-details/SubprocessTerminalEmbed';
 import {
   DEFAULT_RECORDING,
   recordedAgent,
@@ -186,6 +187,8 @@ export interface TaskDetailsFixture {
   workspaceSwitcher?: WorkspaceSwitcherServices;
   /** The runway chip's and the account popup's answers; absent: the page has no account service. */
   account?: StandInAccountFixture;
+  /** Interactive subprocess terminal actions (Anti-Halting UI). */
+  subprocesses?: SubprocessTerminalActions;
 }
 
 /** The head snapshot every file read of the fixture names. */
@@ -394,6 +397,7 @@ export const oauth2Milestones: MilestoneProgressResponse = {
 
 export { LOCAL_CAPABILITIES } from './capabilities';
 import { LOCAL_CAPABILITIES } from './capabilities';
+import { HALTS_POPUP_FIXTURE, STAND_IN_LEAF_TABLE } from './halts-popup';
 
 /** The default fixture's binary file: the flow diagram the agent added. */
 export const BINARY_FIXTURE_PATH = 'docs/oauth2-flow.png';
@@ -418,6 +422,7 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
     {
       type: 'prevented_halts',
       count: 1,
+      leaves: [{ leaf: 'proxy.rate_limit', count: 1 }],
       timestamp: Date.parse('2026-01-26T10:24:10Z'),
     } as unknown as SessionEvent,
     {
@@ -430,6 +435,10 @@ function withPreventedHalts(events: SessionEvent[], sessionId: string): SessionE
     {
       type: 'prevented_halts',
       count: 2,
+      leaves: [
+        { leaf: 'proxy.rate_limit', count: 1 },
+        { leaf: 'proxy.rotation', count: 1 },
+      ],
       timestamp: Date.parse('2026-01-26T10:24:20Z'),
     } as unknown as SessionEvent,
   ];
@@ -538,6 +547,284 @@ export function defaultTaskDetailsFixture(
   };
 }
 
+/**
+ * The default fixture whose stream ends with the halts popup fixture's
+ * publication (`stand-ins/halts-popup.ts`): the parity session's level, which
+ * the TUI popup's rows in that fixture were drawn from. The `HaltsPopup` story
+ * and `webui_halts_chip_opens_popup` open the chip over it.
+ */
+export function haltsPopupTaskDetailsFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  const publication = HALTS_POPUP_FIXTURE.publication as unknown as SessionEvent;
+  return {
+    ...base,
+    session: {
+      ...base.session,
+      recent_events: [
+        ...((base.session as { recent_events?: SessionEvent[] }).recent_events ?? []),
+        publication,
+      ],
+    } as Session,
+    events: [...base.events, publication],
+  };
+}
+
+import { createInteractiveSubprocessSocket } from './subprocess-terminal';
+export { createInteractiveSubprocessSocket };
+
+/**
+ * A realistic running Task Details fixture whose session feed mixes normal
+ * tool-use rows with Anti-Halting Monitor interventions:
+ * 1. Progress-aware timeout extension on a silent release build
+ * 2. L2 deadlock diagnosis + evidence bundle + process termination + recovery
+ * 3. Live interactive prompt backgrounded to an attachable subprocess PTY
+ */
+export function antiHaltingTaskDetailsFixture(): TaskDetailsFixture {
+  const base = defaultTaskDetailsFixture();
+  const t0 = Date.UTC(2026, 11, 17, 10, 14, 0);
+  const events: SessionEvent[] = [
+    {
+      type: 'user_input',
+      content: 'Run the migration test suite, fix any pool contention, and deploy staging v2.4.1.',
+      timestamp: t0,
+    } as unknown as SessionEvent,
+    {
+      type: 'thought',
+      thought:
+        'Inspecting the database pool configuration and running the full workspace test suite.',
+      timestamp: t0 + 2_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_use',
+      tool_name: 'Read',
+      tool_args: { file_path: 'crates/storage/src/pool.rs' },
+      tool_execution_id: 'call-read-1',
+      timestamp: t0 + 3_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_result',
+      tool_name: 'Read',
+      tool_output:
+        '1\tpub struct PoolConfig {\n2\t    pub max_connections: u32,\n3\t    pub acquire_timeout_ms: u64,\n4\t}\n',
+      tool_execution_id: 'call-read-1',
+      status: 'completed',
+      timestamp: t0 + 3_400,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_use',
+      tool_name: 'Bash',
+      tool_args: { command: 'cargo build --release -p storage' },
+      tool_execution_id: 'call-build-1',
+      timestamp: t0 + 5_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'anti_halting',
+      kind: 'timeout_extended',
+      commandId: 'cmd-build-1',
+      pid: 18402,
+      command: 'cargo build --release -p storage',
+      classification: 'legitimate_progress',
+      confidenceBps: 0,
+      diagnosticLevel: 'L1',
+      summary:
+        'Extended timeout (#1): rustc descendants actively consuming CPU and writing target artifacts',
+      evidenceJson: JSON.stringify({
+        extensionCount: 1,
+        blockedState:
+          'Tree progress score 0.86 (CPU +4.2s, file I/O +18.4 MB across 6 rustc workers)',
+        levels: ['L0: completed (18ms)', 'L1: progressing — deadline extended by 120s (412ms)'],
+      }),
+      recoveryAction: 'timeout_extended',
+      ptyAttachable: false,
+      timestamp: t0 + 36_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_result',
+      tool_name: 'Bash',
+      tool_output:
+        '   Compiling storage v0.8.2\n    Finished `release` profile [optimized] target(s) in 41.2s',
+      tool_execution_id: 'call-build-1',
+      status: 'completed',
+      exit_code: 0,
+      timestamp: t0 + 46_200,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_use',
+      tool_name: 'Bash',
+      tool_args: { command: 'cargo test -p storage --test pool_contention' },
+      tool_execution_id: 'call-test-deadlock',
+      timestamp: t0 + 48_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'anti_halting',
+      kind: 'stall_concluded',
+      commandId: 'cmd-deadlock-4',
+      pid: 19284,
+      command: 'cargo test -p storage --test pool_contention',
+      classification: 'deadlock',
+      confidenceBps: 9400,
+      diagnosticLevel: 'L2',
+      summary:
+        'Concluded deadlock stall after 45s (L2): 2 worker threads parked in mutex contention with quiescent tree',
+      evidenceJson: JSON.stringify({
+        diagnosisId: 'diag-deadlock-19284',
+        bundlePath: '/var/lib/agent-harbor/evidence/diag-deadlock-19284.json',
+        stalledForSecs: 45,
+        degraded: false,
+        blockedState:
+          '2 threads blocked in futex_wait_queue (pool_mutex <-> tx_registry_lock), 0 ms CPU delta over 400 ms window',
+        levels: [
+          'L0: DeadlockOrContention (0.62, 14ms)',
+          'L1: DeadlockOrContention (0.78, 410ms)',
+          'L2: DeadlockOrContention (0.94, 1280ms — stack samples matched cycle)',
+        ],
+        stdoutTail: [
+          'running 4 tests',
+          'test pool::acquire_single ... ok',
+          'test pool::concurrent_upgrade ... ',
+        ],
+        processTree: [
+          'PID 19284 (ppid 18100): Sleeping — cargo test -p storage --test pool_contention',
+          'PID 19311 (ppid 19284): Sleeping — target/debug/deps/pool_contention-a91f4c',
+          '  TID 19312: futex_wait_queue @ storage::pool::Pool::upgrade_lock',
+          '  TID 19313: futex_wait_queue @ storage::tx::Registry::acquire_conn',
+        ],
+      }),
+      recoveryAction: 'process_terminated',
+      feedback:
+        '[AH-ANTI-HALT] Deadlock detected between Pool::upgrade_lock and Registry::acquire_conn. Acquire pool_mutex before tx_registry_lock consistently.',
+      ptyAttachable: false,
+      timestamp: t0 + 93_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_result',
+      tool_name: 'Bash',
+      tool_output: 'Exit code 119\n[AH-ANTI-HALT] Terminated deadlocked test process (PID 19284).',
+      tool_execution_id: 'call-test-deadlock',
+      status: 'failed',
+      exit_code: 119,
+      timestamp: t0 + 93_500,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_use',
+      tool_name: 'Edit',
+      tool_args: { file_path: 'crates/storage/src/pool.rs' },
+      tool_execution_id: 'call-edit-1',
+      timestamp: t0 + 96_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_result',
+      tool_name: 'Edit',
+      tool_output: 'Updated crates/storage/src/pool.rs (+4 -2)',
+      tool_execution_id: 'call-edit-1',
+      status: 'completed',
+      timestamp: t0 + 96_600,
+    } as unknown as SessionEvent,
+    {
+      type: 'anti_halting',
+      kind: 'resume_confirmed',
+      commandId: 'cmd-deadlock-4',
+      command: 'cargo test -p storage --test pool_contention',
+      classification: 'deadlock',
+      summary:
+        'Forward progress resumed after deadlock intervention (pool.rs updated and tests passing)',
+      recoveryAction: 'resumed',
+      ptyAttachable: false,
+      timestamp: t0 + 101_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'anti_halting_resume_confirmed',
+      interventionId: 'iv-deadlock-4',
+      stallType: 'deadlock',
+      timestamp: Math.floor((t0 + 101_000) / 1000),
+    } as unknown as SessionEvent,
+    {
+      type: 'prevented_halts',
+      count: 1,
+      leaves: [{ key: 'stall.deadlock', count: 1 }],
+      timestamp: t0 + 101_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'tool_use',
+      tool_name: 'Bash',
+      tool_args: { command: 'npm run deploy:staging -- --release v2.4.1' },
+      tool_execution_id: 'call-deploy-7',
+      timestamp: t0 + 105_000,
+    } as unknown as SessionEvent,
+    {
+      type: 'anti_halting',
+      kind: 'interactive_backgrounded',
+      commandId: 'cmd-deploy-7',
+      pid: 20419,
+      command: 'npm run deploy:staging -- --release v2.4.1',
+      classification: 'interactive',
+      confidenceBps: 9600,
+      diagnosticLevel: 'L2',
+      summary:
+        'Waiting on interactive confirmation prompt on /dev/pts/4 — moved to live interactive subprocess PTY',
+      evidenceJson: JSON.stringify({
+        diagnosisId: 'diag-interactive-20419',
+        stalledForSecs: 20,
+        blockedState: 'Blocked in read(fd=0, /dev/pts/4) matching confirmation prompt pattern',
+        stdoutTail: [
+          'Staging release v2.4.1 (target: staging-eu-west)',
+          'Pending schema migrations: 20261217_pool_lock_order.sql',
+          'Deploy v2.4.1 to staging-eu-west? [y/N]: ',
+        ],
+        processTree: [
+          'PID 20419 (ppid 18100): Sleeping — npm run deploy:staging -- --release v2.4.1',
+          'PID 20442 (ppid 20419): Sleeping — node scripts/deploy-staging.mjs --release v2.4.1',
+        ],
+      }),
+      recoveryAction: 'backgrounded_interactive_pty',
+      feedback:
+        'Process detached into interactive PTY `cmd-deploy-7`. Operator can answer directly in the embedded terminal or hand control back to the agent.',
+      ptyAttachable: true,
+      timestamp: t0 + 125_000,
+    } as unknown as SessionEvent,
+  ];
+
+  const initialPtyScreen =
+    '\x1b[1;36m▸ Staging Release v2.4.1\x1b[0m  target=\x1b[33mstaging-eu-west\x1b[0m\r\n' +
+    '  Migrations: 20261217_pool_lock_order.sql (safe online DDL)\r\n' +
+    '  Health check: https://staging-eu-west.internal/healthz\r\n\r\n' +
+    '\x1b[1;33m?\x1b[0m Deploy v2.4.1 to staging-eu-west? [y/N]: ';
+
+  return {
+    ...base,
+    session: {
+      ...base.session,
+      status: 'running',
+      prompt: 'Fix pool contention deadlock and deploy staging v2.4.1',
+      recent_events: events,
+    } as Session,
+    events,
+    subprocesses: {
+      wsUrl: (sessionId, commandId) =>
+        `ws://localhost/api/v1/sessions/${encodeURIComponent(sessionId)}/subprocesses/${encodeURIComponent(commandId)}/terminal?mode=auto`,
+      createSocket: () =>
+        createInteractiveSubprocessSocket(initialPtyScreen, line => {
+          if (/^y(es)?$/i.test(line)) {
+            return {
+              output:
+                '\x1b[32m✓\x1b[0m Applied migration 20261217_pool_lock_order.sql (142ms)\r\n' +
+                '\x1b[32m✓\x1b[0m Rolled out v2.4.1 to staging-eu-west (3/3 pods healthy)\r\n' +
+                '\x1b[2mProcess exited with status 0 — returning control to agent.\x1b[0m\r\n',
+              exitCode: 0,
+            };
+          }
+          return {
+            output: '\x1b[31m✖\x1b[0m Deployment aborted by operator.\r\n',
+            exitCode: 1,
+          };
+        }),
+      interrupt: async () => undefined,
+      handBack: async () => undefined,
+      kill: async () => undefined,
+    },
+  };
+}
+
 /** The OAuth2 session's open feedback requests: a choice and a question. */
 export function oauth2FeedbackRequests(sessionId: string): FeedbackResponseItem[] {
   return [
@@ -635,6 +922,9 @@ function createMockApi(fixture: TaskDetailsFixture, bus: MockEventBus): TaskDeta
       rows: 24,
       grid: fixture.terminalLines ?? [],
     }),
+    // The leaf names as the server serves them, generated from the Rust
+    // table (stand-ins/halts-popup.ts): the halts popup names its rows with them.
+    getPreventedHaltLeaves: async () => STAND_IN_LEAF_TABLE,
     listSessionFsSnapshots: async () => {
       const recorded = fixture.recordedChanges ?? { snapshots: [] };
       const bytes = (pick: (snapshot: SessionFsSnapshot) => number) =>
@@ -1416,6 +1706,7 @@ export function createMockTaskDetailsServices(
     workspaceSwitcher: fixture.workspaceSwitcher ?? createFakeWorkspaceSwitcher(),
     // The runway chip's and the account popup's stand-in, only for a fixture that has accounts.
     ...(fixture.account ? { account: createStandInAccountServices(fixture.account) } : {}),
+    ...(fixture.subprocesses ? { subprocesses: fixture.subprocesses } : {}),
     // The right sidebar's stand-in: the task's branch, its AREQs and milestones, stateful
     // (approve, reword, reject and comments change what later reads return).
     changes: createMockChangesApi({

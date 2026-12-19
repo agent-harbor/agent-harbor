@@ -32,6 +32,7 @@ import {
   agentHarborFsBranchesToBrowserBranches,
 } from '@agent-harbor/webui-shared/viewmodel/snapshot-vm';
 import { OpenedFileReadonly } from '../../components/task-details/OpenedFileReadonly';
+import { AntiHaltingInspectorPanel } from '../../components/task-details/AntiHaltingInspectorPanel';
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
@@ -46,10 +47,10 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import {
-  API_EQUIVALENT_LABEL,
-  API_EQUIVALENT_TOOLTIP,
-  withoutByModel,
-} from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
+  apiEquivalentLabel,
+  apiEquivalentTooltip,
+} from '@agent-harbor/webui-shared/viewmodel/cost-figures';
+import { withoutByModel } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -117,6 +118,11 @@ import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
 import type { SessionViewModel } from './session-view-models';
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
+import { format, t, tn } from '@agent-harbor/webui-shared/l10n';
+
+/** The title of a task whose prompt gives none: its id. */
+const untitledTask = (id: string): string =>
+  format(t({ comment: 'The title of a task whose prompt gives none; id is its id' })`Task ${id}`);
 
 /** A tab of the centre's view switch: a segment of the shared segmented control. */
 function ExportButton(props: {
@@ -182,8 +188,11 @@ export function TaskDetailsLoadingPageView(props: { taskId?: string | undefined 
       >
         <span class="size-4 flex-shrink-0 animate-spin rounded-full border-2 border-bdr border-t-brand" />
         <div class="min-w-0 flex-1">
-          <div class="text-xs font-medium text-secondary">Loading task details</div>
-          <div class="truncate font-mono text-[11px] text-muted">{props.taskId ?? 'task'}</div>
+          <div class="text-xs font-medium text-secondary">{format(t`Loading task details`)}</div>
+          <div class="truncate font-mono text-[11px] text-muted" dir="ltr">
+            {props.taskId ??
+              format(t({ comment: 'Stands in for the id of a task that is loading' })`task`)}
+          </div>
         </div>
         <div class="hidden flex-shrink-0 items-center gap-2 sm:flex" aria-hidden="true">
           <span class="h-6 w-28 rounded bg-surface-hover" />
@@ -195,7 +204,7 @@ export function TaskDetailsLoadingPageView(props: { taskId?: string | undefined 
         class="grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[15rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_20rem]"
         aria-hidden="true"
       >
-        <aside class="hidden min-h-0 border-r border-bdr bg-surface-card md:block">
+        <aside class="hidden min-h-0 border-e border-bdr bg-surface-card md:block">
           <div class="space-y-2 p-3">
             <div class="h-8 rounded bg-surface-hover" />
             <div class="h-12 rounded border border-bdr-subtle bg-surface-page" />
@@ -209,7 +218,7 @@ export function TaskDetailsLoadingPageView(props: { taskId?: string | undefined 
             <div class="h-24 rounded border border-bdr-subtle bg-surface-card" />
           </div>
         </main>
-        <aside class="hidden min-h-0 border-l border-bdr bg-surface-card xl:block">
+        <aside class="hidden min-h-0 border-s border-bdr bg-surface-card xl:block">
           <div class="space-y-2 p-3">
             <div class="h-9 rounded bg-surface-hover" />
             <div class="h-16 rounded border border-bdr-subtle bg-surface-page" />
@@ -225,8 +234,8 @@ function TaskDetailsNotFoundState(): JSX.Element {
   return (
     <div class="flex min-h-screen items-center justify-center bg-surface-page">
       <div class="text-center">
-        <h2 class="mb-2 text-xl font-semibold text-heading">Task not found</h2>
-        <p class="text-secondary">The requested task could not be loaded.</p>
+        <h2 class="mb-2 text-xl font-semibold text-heading">{format(t`Task not found`)}</h2>
+        <p class="text-secondary">{format(t`The requested task could not be loaded.`)}</p>
       </div>
     </div>
   );
@@ -237,6 +246,10 @@ function ChatConversationHistoryView(props: {
   turns: readonly ConversationTurnLike[];
 }): JSX.Element {
   const accountBadge = () => props.detail.accountEmail || props.detail.profileName || null;
+  const turnCount = () => {
+    const count = props.detail.turnCount;
+    return format(tn('{$count} turn', '{$count} turns', { count }));
+  };
 
   return (
     <div
@@ -254,6 +267,7 @@ function ChatConversationHistoryView(props: {
                 <span
                   class="rounded border border-bdr-subtle bg-surface-hover px-2 py-0.5 font-mono text-[11px] text-secondary"
                   data-testid="chat-session-account-badge"
+                  dir="ltr"
                 >
                   {accountBadge()}
                 </span>
@@ -267,13 +281,12 @@ function ChatConversationHistoryView(props: {
                   {modelLabel(props.detail.model)}
                 </span>
               </Show>
-              <span class="text-[11px] text-muted">
-                {props.detail.turnCount} turn{props.detail.turnCount === 1 ? '' : 's'}
-              </span>
+              <span class="text-[11px] text-muted">{turnCount()}</span>
             </div>
             <h2
               class="mt-1.5 truncate text-sm font-semibold text-heading"
               data-testid="chat-session-title"
+              dir="auto"
             >
               {props.detail.title}
             </h2>
@@ -287,7 +300,12 @@ function ChatConversationHistoryView(props: {
                 class="rounded border border-bdr px-2.5 py-1 text-xs text-secondary transition-colors hover:border-brand/40 hover:text-brand"
                 data-testid="chat-session-source-link"
               >
-                Open in provider
+                {format(
+                  t({
+                    comment:
+                      "A link that opens the chat on its provider's site (ChatGPT, Gemini, …)",
+                  })`Open in provider`,
+                )}
               </a>
             </Show>
           </div>
@@ -353,6 +371,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     feedbackRetrying,
     retryFeedbackRespond,
     handleHealthChipActivate,
+    handleHaltsPopupOpen,
     handleLoadFullFile,
     handleOpenFileLink,
     searchSources,
@@ -384,6 +403,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     modifiedFilesEmptyState,
     navigate,
     openedReadonlyFile,
+    inspectedAntiHalting,
+    setInspectedAntiHalting,
+    inspectAntiHalting,
+    subprocessActions,
     pendingBranchPoint,
     promptSubmissionState,
     recordedChanges,
@@ -431,6 +454,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     task,
     taskDetailsLayout,
     taskDetailsResolving,
+    sessionlessTask,
     taskId,
     terminalGrid,
     terminalLinkSpans,
@@ -488,6 +512,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               <OpenedFileReadonly opened={opened()} onClose={() => setOpenedReadonlyFile(null)} />
             )}
           </Present>
+          <Present when={inspectedAntiHalting()}>
+            {inspected => (
+              <AntiHaltingInspectorPanel
+                inspected={inspected()}
+                subprocessActions={subprocessActions}
+                onClose={() => setInspectedAntiHalting(null)}
+              />
+            )}
+          </Present>
           {/* The right sidebar IS the changes sidebar in the branch scope
                   (Task-Details-Review-Sidebar.md RS-AREQ9..14): AREQs, Spec Changes,
                   Tests, Implementation Details and Code, the last being this
@@ -509,7 +542,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   initialPinned={filesListPinned}
                   class="min-h-0 flex-1"
                   title={forkDisplayTitle(
-                    promptDisplayTitle(task()?.prompt, `Task ${taskId() ?? ''}`, 80),
+                    promptDisplayTitle(task()?.prompt, untitledTask(taskId() ?? ''), 80),
                     forkTitleName(),
                   )}
                   {...(focusedSessionStatus() ? { status: focusedSessionStatus()! } : {})}
@@ -558,10 +591,40 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       )),
     ));
 
+  // The top bar pie's tooltip and accessible name: the plan's progress (`text`,
+  // "9 of 19 deliverables · 0 of 3 milestones") and the current milestone.
+  const progressTitle = (text: string, current: string | null | undefined) =>
+    current
+      ? format(
+          t({
+            comment: "text is the plan's progress, current the milestone being worked on",
+          })`${text} · now ${current} — milestones and sessions`,
+        )
+      : format(t({ comment: "text is the plan's progress" })`${text} — milestones and sessions`);
+  const progressLabel = (text: string) =>
+    format(
+      t({ comment: "text is the plan's progress" })`${text}. Open the milestones and sessions`,
+    );
+
+  const readOnlySnapshot = (snapshot: string) =>
+    format(
+      t({
+        comment: 'The files show a recorded moment; snapshot is its snapshot id',
+      })`Read-only snapshot ${snapshot}`,
+    );
+
   // The Manager's popup, opened from the live-agents pill's chevron.
   const renderManagerPopup = () => {
     const mgr = managerFollowup.managerAgent();
     if (!mgr) return null;
+    const sendError = () => {
+      const error = managerFollowup.lastError() ?? '';
+      return format(
+        t({
+          comment: 'A message to the Manager was not sent; error says why',
+        })`Failed to send: ${error}`,
+      );
+    };
     return (
       <>
         <ManagerPopupHeader managerAgent={mgr} onClose={() => managerFollowup.closePopup()} />
@@ -570,7 +633,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             onSubmit={text => {
               void managerFollowup.submitManagerInstruction(text);
             }}
-            placeholder="Message the Manager: @ a file, / a command or workflow"
+            placeholder={format(
+              t({
+                comment:
+                  'Placeholder of the message box to the Manager agent: typing @ names a file, / a command or workflow',
+              })`Message the Manager: @ a file, / a command or workflow`,
+            )}
             {...(managerAutocomplete ? { autocomplete: managerAutocomplete } : {})}
             registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
             submissionState={
@@ -582,9 +650,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             }
           />
           <Show when={managerFollowup.submissionState() === 'error'}>
-            <div class="mt-1 px-1 text-[10px] text-status-error-text">
-              Failed to send: {managerFollowup.lastError()}
-            </div>
+            <div class="mt-1 px-1 text-[10px] text-status-error-text">{sendError()}</div>
           </Show>
         </div>
       </>
@@ -628,7 +694,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // choice, TDP-AREQ26), explaining why what they type is not sent.
   const watchOnlyReason = (views: SessionViewModel) =>
     views.watchOnly() && !views.terminalEnded()
-      ? { readOnlyReason: 'Watching only: what you type is not sent to the session.' }
+      ? { readOnlyReason: format(t`Watching only: what you type is not sent to the session.`) }
       : {};
   // A session that is not on this page (an asker the page has no viewer of):
   // a way to its own page, where it is (TDP-AREQ26).
@@ -637,13 +703,19 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // every session link here uses. It shows nothing of that session itself.
   const openSessionNotice = (sessionId: string, name: string) => (
     <div class="flex items-center gap-2 px-3 py-2 text-xs text-secondary">
-      <span>This view of {name} is on its own page.</span>
+      <span>
+        {format(
+          t({
+            comment: 'name is a session (its agent or role); the link to its page follows',
+          })`This view of ${name} is on its own page.`,
+        )}
+      </span>
       <A
         href={`/tasks/${encodeURIComponent(sessionId)}`}
         class="btn btn-secondary btn-sm"
         data-testid="open-session-page"
       >
-        Open {name}
+        {format(t({ comment: "name is a session; opens that session's page" })`Open ${name}`)}
       </A>
     </div>
   );
@@ -654,6 +726,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {
     const askerId = () => reframedState.askerId(reframed());
     const label = () => reframedState.askerLabel(reframed());
+    const embeddedSwitchLabel = () => {
+      const session = label();
+      return format(
+        t({
+          comment:
+            "The accessible name of a session's GUI / TUI / LLM view switch; session names it",
+        })`${session}: view`,
+      );
+    };
+    const shownInColumn = () => {
+      const session = label();
+      return format(
+        t({
+          comment: "session names an agent's session, whose view is in the page's centre column",
+        })`${session} is shown in the centre column.`,
+      );
+    };
     return (
       <EmbeddedSessionView
         sessionLabel={label()}
@@ -665,7 +754,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             sessionId={askerId()}
             loadLlmTrafficAvailability={loadLlmTrafficAvailability}
             guiStyle={guiStyle}
-            label={`${label()}: view`}
+            label={embeddedSwitchLabel()}
             testIdPrefix="embedded-session-view"
           />
         }
@@ -684,7 +773,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             fallback={openSessionNotice(askerId(), label())}
           >
             <p class="m-0 px-3 py-2 text-xs text-secondary" data-testid="embedded-viewer-elsewhere">
-              {label()} is shown in the centre column.
+              {shownInColumn()}
             </p>
           </Show>
         }
@@ -733,12 +822,20 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     on(
       inlineFork,
       (slot, previous) => {
-        if (slot) setForkAnnouncement(`Composing a fork from ${slot.at}`);
-        else if (previous)
+        if (slot) {
+          const time = slot.at;
+          setForkAnnouncement(
+            format(
+              t({
+                comment: 'Read by screen readers; time is the fork point, HH:MM',
+              })`Composing a fork from ${time}`,
+            ),
+          );
+        } else if (previous)
           setForkAnnouncement(
             pendingBranchPoint() === null
-              ? 'Fork cancelled: the composer is back at the bottom'
-              : 'The fork composer is at the bottom',
+              ? format(t`Fork cancelled: the composer is back at the bottom`)
+              : format(t`The fork composer is at the bottom`),
           );
       },
       { defer: true },
@@ -753,7 +850,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // the title's tooltip when it does (SH-AREQ6).
   const promptTitle = () =>
     forkDisplayTitle(
-      promptDisplayTitle(task()?.prompt, `Task ${focusedSessionId() ?? taskId()}`, 160),
+      promptDisplayTitle(task()?.prompt, untitledTask(focusedSessionId() ?? taskId() ?? ''), 160),
       forkTitleName(),
     );
   const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
@@ -805,7 +902,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       sessionId={focusedSessionId()}
       loadLlmTrafficAvailability={loadLlmTrafficAvailability}
       guiStyle={guiStyle}
-      label="Center panel view"
+      label={format(t`Center panel view`)}
       testIdPrefix="center-view"
     />
   );
@@ -820,13 +917,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           terminal explains it while it is. */}
       <label
         class="flex h-7 flex-none cursor-pointer items-center gap-2 text-xs text-secondary"
-        title="Watch the terminal without typing into it"
+        title={format(t`Watch the terminal without typing into it`)}
       >
-        Watch only
+        {format(t`Watch only`)}
         <Switch
           checked={terminalWatchOnly()}
           onChange={setTerminalWatchOnly}
-          label="Watch only"
+          label={format(t`Watch only`)}
           testId="terminal-watch-only-toggle"
         />
       </label>
@@ -842,7 +939,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     >
       <Show when={exportError()}>
         <span
-          class="mr-1 min-w-0 truncate text-xs text-status-error-text"
+          class="me-1 min-w-0 truncate text-xs text-status-error-text"
           title={exportError()!}
           data-testid="conversation-export-error"
         >
@@ -854,16 +951,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         fallback={
           <>
             <ExportButton
-              label="Markdown"
-              title="Download the conversation as Markdown"
+              label={format(t({ comment: "a file format's name, usually kept as is" })`Markdown`)}
+              title={format(t`Download the conversation as Markdown`)}
               testId="export-markdown-button"
               busy={exportingFormat() === 'markdown'}
               disabled={!focusedSessionId() || exportingFormat() != null}
               onClick={() => void handleConversationExport('markdown')}
             />
             <ExportButton
-              label="HTML"
-              title="Download the conversation as HTML"
+              label={format(t({ comment: "a file format's name, usually kept as is" })`HTML`)}
+              title={format(t`Download the conversation as HTML`)}
               testId="export-html-button"
               busy={exportingFormat() === 'html'}
               disabled={!focusedSessionId() || exportingFormat() != null}
@@ -871,8 +968,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             />
             <Show when={capabilities().pdfExport}>
               <ExportButton
-                label="PDF"
-                title="Download the conversation as PDF"
+                label={format(t({ comment: "a file format's name, usually kept as is" })`PDF`)}
+                title={format(t`Download the conversation as PDF`)}
                 testId="export-pdf-button"
                 busy={exportingFormat() === 'pdf'}
                 disabled={!focusedSessionId() || exportingFormat() != null}
@@ -883,8 +980,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         }
       >
         <ExportButton
-          label="Text"
-          title="Download the terminal's text (scrollback and screen) as .txt"
+          label={format(t({ comment: "Downloads the terminal's text as a .txt file" })`Text`)}
+          title={format(t`Download the terminal's text (scrollback and screen) as .txt`)}
           testId="export-txt-button"
           busy={exportingFormat() === 'txt'}
           disabled={!focusedSessionId() || exportingFormat() != null}
@@ -909,6 +1006,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const modelSegment = () => {
     const current = () => modelSwitch.currentModel()?.id ?? agentModel();
     const name = () => modelLabel(current()) || agentName();
+    const modelTitle = () => {
+      const model = name();
+      const id = current();
+      return id
+        ? format(
+            t({
+              comment: "model is the model's display name, id its identifier",
+            })`Model: ${model} (${id}). Change the session's model`,
+          )
+        : format(
+            t({
+              comment: "model is the model's display name",
+            })`Model: ${model}. Change the session's model`,
+          );
+    };
     return (
       <Show
         when={modelSwitch.available()}
@@ -925,7 +1037,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
         <button
           type="button"
           class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-ring focus-visible:ring-inset "
-          title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
+          title={modelTitle()}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
           data-testid="usage-model"
@@ -940,17 +1052,26 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </Show>
     );
   };
+  const spendHeading = () => {
+    const figure = apiEquivalentLabel();
+    return format(
+      t({
+        comment:
+          'The heading of the spend per model; figure names what the dollars are (API equivalent)',
+      })`By model, with the sub-agents (${figure})`,
+    );
+  };
   const spendByModel = () => (
     <Show when={modelSwitch.spend()}>
       {rows => (
-        <section aria-label="Spend per model" data-testid="spend-by-model">
+        <section aria-label={format(t`Spend per model`)} data-testid="spend-by-model">
           {/* The per-model dollars are API-rate equivalents (WUI-AREQ1): labelled as the
               cost popup labels its API-equivalent sections. */}
           <h3
             class="mb-1 text-[11px] font-semibold uppercase tracking-wide text-muted"
-            title={API_EQUIVALENT_TOOLTIP}
+            title={apiEquivalentTooltip()}
           >
-            By model, with the sub-agents ({API_EQUIVALENT_LABEL})
+            {spendHeading()}
           </h3>
           <For each={rows()}>
             {row => (
@@ -963,7 +1084,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </div>
                 <For each={row.parts}>
                   {part => (
-                    <div class="flex justify-between gap-3 pl-3 text-secondary">
+                    <div class="flex justify-between gap-3 ps-3 text-secondary">
                       <span class="truncate">
                         {part.subAgent ? '↳ ' : ''}
                         {part.who}
@@ -1021,6 +1142,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           <TaskHealthChips
             chips={healthChips()!}
             onActivate={handleHealthChipActivate}
+            onHaltsPopupOpen={handleHaltsPopupOpen}
             only="halts"
             hideEmpty
           />
@@ -1057,8 +1179,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       <button
         type="button"
         class={barIconButtonClass()}
-        title="Attach files (sent by name only: uploading is not supported yet)"
-        aria-label="Attach files"
+        title={format(t`Attach files (sent by name only: uploading is not supported yet)`)}
+        aria-label={format(t`Attach files`)}
         data-testid="composer-attach"
         onClick={() => filePicker?.click()}
       >
@@ -1082,9 +1204,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           type="button"
           class={barIconButtonClass({ on: composer.recording() })}
           title={
-            composer.recording() ? 'Stop recording and attach the clip' : 'Record a voice message'
+            composer.recording()
+              ? format(t`Stop recording and attach the clip`)
+              : format(t`Record a voice message`)
           }
-          aria-label="Record a voice message"
+          aria-label={format(t`Record a voice message`)}
           aria-pressed={composer.recording()}
           data-testid="composer-record"
           onClick={() => void composer.toggleRecording()}
@@ -1107,6 +1231,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       </Show>
     </>
   );
+  const clipLength = (durationMs: number) => {
+    const seconds = Math.round(durationMs / 1000);
+    return format(t({ comment: "A voice clip's length in seconds, abbreviated" })`${seconds} s`);
+  };
+  const removeLabel = (name: string) =>
+    format(t({ comment: 'Removes an attachment; name is its file name' })`Remove ${name}`);
   const attachmentChips = () => (
     <Show when={composer.attachments().length > 0 || composer.error()}>
       <For each={composer.attachments()}>
@@ -1117,16 +1247,18 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             data-kind={attachment.kind}
           >
             <span aria-hidden="true">{attachment.kind === 'voice' ? '🎙' : '📎'}</span>
-            <span class="min-w-0 truncate">{attachment.name}</span>
+            <span class="min-w-0 truncate" dir="auto">
+              {attachment.name}
+            </span>
             <span class="flex-none text-muted">
               {attachment.kind === 'voice' && attachment.durationMs !== undefined
-                ? `${Math.round(attachment.durationMs / 1000)} s`
+                ? clipLength(attachment.durationMs)
                 : formatAttachmentSize(attachment.sizeBytes)}
             </span>
             <button
               type="button"
               class="flex-none text-muted hover:text-status-error-text"
-              aria-label={`Remove ${attachment.name}`}
+              aria-label={removeLabel(attachment.name)}
               data-testid="composer-attachment-remove"
               onClick={() => composer.remove(attachment.id)}
             >
@@ -1149,6 +1281,42 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     </Show>
   );
 
+  // A task with no session yet (TDP-AREQ22, "A request with no session";
+  // ah-manager-questions q6): its open questions as rows at the top of the
+  // centre column, working as on any task page, over an empty feed that says
+  // why. Nothing that needs a session is drawn: no Instructions Card, no
+  // terminal, no live-agents row, no Manager glyphs, no running-items line.
+  const sessionlessTaskPage = () => (
+    <div
+      class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
+      ref={element => setPageRoot(element)}
+      data-testid="task-details-sessionless"
+    >
+      <div class="relative flex min-h-0 flex-1 flex-col">
+        <OpenQuestions
+          questions={focusedFeedbackRequests()}
+          openId={openFeedbackId()}
+          focusFormOf={reframedState.focusFormOf()}
+          onFormFocused={reframedState.formFocusHandled}
+          onOpen={setOpenFeedbackId}
+          asker={feedbackRequestAsker}
+          error={feedbackError()}
+          retrying={feedbackRetrying()}
+          onRetry={retryFeedbackRespond}
+          onRespond={handleFeedbackRespond}
+          linkResolver={terminalLinkResolver}
+          onOpenFileLink={handleOpenTerminalFileLink}
+        />
+        <div
+          class="flex flex-1 items-center justify-center p-6 text-sm text-secondary"
+          data-testid="activity-feed-no-session"
+        >
+          {format(t`No session yet. This task waits for your answer.`)}
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <Show
       when={task() || activeChatSession()}
@@ -1157,21 +1325,23 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           when={!taskDetailsResolving()}
           fallback={<TaskDetailsLoadingPageView taskId={taskId()} />}
         >
-          {/* A chat the route names, held back until the viewer confirms it is them (SDS6). */}
-          <Present when={historyStepUp()} fallback={<TaskDetailsNotFoundState />}>
-            {requirement => (
-              <div class="mx-auto mt-16 w-full max-w-md px-4" data-testid="chat-history-step-up">
-                <StepUpPrompt
-                  requirement={requirement()}
-                  onGranted={() => {
-                    setHistoryStepUp(null);
-                    setHistoryReadGeneration(generation => generation + 1);
-                  }}
-                  onDismiss={() => setHistoryStepUp(null)}
-                />
-              </div>
-            )}
-          </Present>
+          <Show when={!sessionlessTask()} fallback={sessionlessTaskPage()}>
+            {/* A chat the route names, held back until the viewer confirms it is them (SDS6). */}
+            <Present when={historyStepUp()} fallback={<TaskDetailsNotFoundState />}>
+              {requirement => (
+                <div class="mx-auto mt-16 w-full max-w-md px-4" data-testid="chat-history-step-up">
+                  <StepUpPrompt
+                    requirement={requirement()}
+                    onGranted={() => {
+                      setHistoryStepUp(null);
+                      setHistoryReadGeneration(generation => generation + 1);
+                    }}
+                    onDismiss={() => setHistoryStepUp(null)}
+                  />
+                </div>
+              )}
+            </Present>
+          </Show>
         </Show>
       }
     >
@@ -1256,10 +1426,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         onClick={() => setShowTaskProgress(!showTaskProgress())}
                         aria-expanded={showTaskProgress()}
                         class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-ring"
-                        title={`${progress().text}${
-                          progress().current ? ` · now ${progress().current}` : ''
-                        } — milestones and sessions`}
-                        aria-label={`${progress().text}. Open the milestones and sessions`}
+                        title={progressTitle(progress().text, progress().current)}
+                        aria-label={progressLabel(progress().text)}
                         data-testid="breadcrumb-progress"
                       >
                         <ProgressDot
@@ -1446,7 +1614,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           onExpandedChange={setExpandedSidebar}
           onSidebarHide={hideSidebar}
           onSidebarsFit={sidebarsFit}
-          sidebarLabels={{ right: 'Changes' }}
+          sidebarLabels={{
+            right: format(t({ comment: 'The right sidebar: the changes' })`Changes`),
+          }}
           taskList={<WorkspaceSidebar vm={sidebar} />}
           center={
             <Show
@@ -1466,7 +1636,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       data-testid="timeline-seek-readonly"
                       title={seek().mountPath}
                     >
-                      Read-only snapshot {seek().snapshotId}
+                      {readOnlySnapshot(seek().snapshotId)}
                     </div>
                   )}
                 </Present>
@@ -1520,7 +1690,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           testIdPrefix="manager-view"
                           activity={
                             <ActivityFeed
-                              agentName="Manager"
+                              agentName={format(t({ comment: 'The Manager agent' })`Manager`)}
                               sessionId={managerSessionId}
                               subscribeToSessionEvents={events}
                               sessionStatus={reframedState.sessionStatusOf(managerSessionId)}
@@ -1659,6 +1829,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 onForkSlot={setForkSlot}
                                 onOpenFileLink={handleOpenFileLink}
                                 onOpenInRawLlm={openInRawLlm}
+                                subprocessActions={subprocessActions}
+                                onInspectAntiHalting={inspectAntiHalting}
                                 verbosity={verbosity()}
                                 focusTimestampMs={reframedState.viewerMoment() ?? viewMoment()}
                               />
@@ -1826,9 +1998,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         forkFrom={inlineFork()?.at}
                         onRevealFork={() => inlineFork()?.reveal()}
                         {...(pendingBranchPoint() !== null
-                          ? { placeholder: 'Continue from selected timeline moment...' }
+                          ? { placeholder: format(t`Continue from selected timeline moment...`) }
                           : reframedState.managerTranscriptShown()
-                            ? { placeholder: 'Message the Manager' }
+                            ? { placeholder: format(t`Message the Manager`) }
                             : {})}
                         submissionState={promptSubmissionState()}
                         showModelSelector={false}
@@ -1872,7 +2044,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             <PageStatusBar
               testId="task-details-status-bar"
               active={active()}
-              label="Session status"
+              label={format(t`Session status`)}
               trailing={<StatusBarInbox />}
             />
           }
@@ -1881,7 +2053,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             testId="task-details-status-bar"
             active={active()}
             trailing={<StatusBarInbox />}
-            label="Session status"
+            label={format(t`Session status`)}
             start={
               <>
                 {/* WSID-AREQ1: the handle the server sent. */}
@@ -1909,7 +2081,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   <StatusBarDivider />
                   {/* The shared select (app.css) at the bar's 24 px, with a visible label. */}
                   <label class="flex items-center gap-1.5 text-xs text-muted">
-                    Session
+                    {format(t({ comment: 'The label of the session selector' })`Session`)}
                     <select
                       class="h-6 max-w-56 truncate text-xs"
                       value={focusedSessionId() ?? ''}
@@ -1933,17 +2105,22 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Show>
                 <Show when={branchOptions().length > 0}>
                   <label class="flex items-center gap-1.5 text-xs text-muted">
-                    Fork
+                    {format(
+                      t({
+                        ctx: 'noun',
+                        comment: "The label of the fork selector: a session's forks",
+                      })`Fork`,
+                    )}
                     <select
                       class="h-6 max-w-48 truncate text-xs"
                       value={selectedBranchId() ?? ''}
                       onInput={event => handleBranchSelection(event.currentTarget.value)}
                       onChange={event => handleBranchSelection(event.currentTarget.value)}
                       // "Fork": a session-level branch ("branch" is the workspace's).
-                      title="Fork: the session's diff, or one of its forks'"
+                      title={format(t`Fork: the session's diff, or one of its forks'`)}
                       data-testid="task-details-branch-selector"
                     >
-                      <option value="">Session diff</option>
+                      <option value="">{format(t`Session diff`)}</option>
                       <For each={branchOptions()}>
                         {branch => <option value={branch.id}>{branch.name ?? branch.id}</option>}
                       </For>
@@ -1980,14 +2157,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           >
             <div class="popup-surface max-h-[85vh] w-full max-w-3xl overflow-y-auto rounded-xl p-5">
               <div class="mb-4 flex items-center justify-between">
-                <h3 class="text-sm font-semibold text-heading">Recorded changes</h3>
+                <h3 class="text-sm font-semibold text-heading">{format(t`Recorded changes`)}</h3>
                 <button
                   type="button"
                   class="rounded px-2 py-1 text-xs text-secondary transition-colors hover:text-heading"
                   data-testid="snapshot-browser-close"
                   onClick={() => setShowSnapshotBrowser(false)}
                 >
-                  Close
+                  {format(t`Close`)}
                 </button>
               </div>
               <SnapshotBrowser

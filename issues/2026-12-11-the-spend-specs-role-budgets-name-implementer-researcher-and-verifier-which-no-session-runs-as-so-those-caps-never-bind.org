@@ -1,0 +1,91 @@
+#+TITLE: The spend spec's role budgets name =implementer=, =researcher= and =verifier=, which no session runs as, so those caps never bind
+# cspell:ignore repositorys
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-11
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: crates/ah-rest-server/src/spend_dispatch.rs (scope_caps_of, scope_caps, session_role); crates/ah-rest-api-contract/src/workflow.rs (SUB_SESSION_ROLES)
+  :spec: =specs/Spend-Circuit-Breakers.md= "Overview", "Schema in =.agents/config.toml=", "Boundary 2: =ah-manager-agent= and Task Orchestration SDK Dispatch Gate"
+  :severity: medium
+  :kind: contradiction
+  :source: audit-ah-top-9, spec-vs-implementation audit, 2026-12-11
+  :END:
+
+* Observed
+  A role cap is looked up by the exact id of the role the work runs as.
+  =scope_caps_of= keys each =[[org.roles]]= budget by its =id=
+  (=roles.insert(role.id.clone(), ceilings)=,
+  =crates/ah-rest-server/src/spend_dispatch.rs:425@56b0a9b1b7=), and
+  =scope_caps= looks up each requested role by that key
+  (=declared_caps(&role_layers, role, ...)=, lines 553-554). The role is:
+  - for a dispatch, the SDK role of the request (=DispatchRequest::session(role, model)=,
+    line 999; validated by =validate_sub_session_role=,
+    =crates/ah-rest-server/src/handlers/sdk.rs:4360@56b0a9b1b7=);
+  - for a turn, the session's =sdk.role= label, or =unknown=
+    (=session_role=, =spend_dispatch.rs:1253=);
+  - =manager= for a Manager turn, =ask= for an ask, =delegated_agent= for a
+    delegated agent.
+
+  The SDK accepts only =implementation=, =coordinator=, =reviewer=,
+  =supervisor=, =research=, =planning= and =synthesizer=
+  (=SUB_SESSION_ROLES=, =crates/ah-rest-api-contract/src/workflow.rs:86-94@56b0a9b1b7=).
+  No code maps =implementer= to =implementation= or =researcher= to
+  =research=, and an unmatched id is not an error: the budget parses
+  (=ah-config-types= tests parse =id = "implementer"=,
+  =crates/ah-config-types/src/lib.rs:359@56b0a9b1b7=) and simply applies to
+  no session.
+
+* Expected
+  The spend spec names roles no session can run as, and its own rule keys
+  the role by =sdk.role=:
+  - =specs/Spend-Circuit-Breakers.md:57-58@56b0a9b1b7= (§ "Overview"): "role
+    (=implementer=, =reviewer=, =manager=, =researcher=, =verifier=)".
+  - Lines 248-281 (§ "Schema in =.agents/config.toml="): the example's role
+    budgets are =id = "implementer"= ($80 a day, $10 per branch),
+    =reviewer=, =manager= and =id = "researcher"=.
+  - Lines 522-523 (§ "Boundary 1"): the 429 example names
+    "role 'implementer' per_branch_usd" and ="scope": "role:implementer"=.
+  - Lines 580-581 (pending text) say a turn is recorded under "the role the
+    session runs as, its =sdk.role= label", and line 708 (§ "Boundary 2",
+    "Which reservations count") ties reservations to sessions "carrying an
+    =sdk.role=".
+
+  =specs/Task-Orchestration-SDK.md:186-187@56b0a9b1b7= lists the =sdk.role=
+  values a sub-session takes: ="implementation" | "coordinator" |
+  "reviewer" | "supervisor" | "research" | "planning"=. So the Overview's
+  vocabulary and the example contradict the role ids the gates key by.
+
+  The effect: an operator who copies the spec's example caps the
+  implementation work at nothing. The $80 daily and $10 per-branch
+  =implementer= caps, and the =researcher= caps, are accepted and shown, and
+  no dispatch or turn is ever weighed against them. Only =reviewer= and
+  =manager= of the example bind.
+
+* Evidence
+  Read at agents 56b0a9b1b7; code reading, spec-implementation audit audit/ah-top-9-1210; not run.
+
+  Inferred from code reading at 56b0a9b1b7; nothing was run.
+
+* Related
+  - Searched =issues/= (live and deleted since 2026-09-01) for
+    =implementer=, =researcher=, =role budget= and =org.roles=, the
+    milestones file, and the audit claim ledger: no record.
+  - =issues/2026-12-11-the-server-never-reads-a-repositorys-agents-config-toml-spend-caps-so-no-gate-enforces-them.org=
+    (same audit): a role budget written in a repository's
+    =.agents/config.toml=, the place the spec's example sits, is not read at
+    all; this issue holds for the layers that are read.
+  - The ids also share =[[org.roles]]= with Organizational-Context's people
+    roles (=founder=, =product-owner=, ...); a budget on such a role binds no
+    session either.
+
+* Confirmation
+  Not yet confirmed. Test idea (=crates/ah-rest-server/tests/sdk_budget.rs=
+  style): put the spec's example =[[org.roles]] id = "implementer"= with
+  =[org.roles.budget] per_branch_tokens = 1000= into the org database layer,
+  then =spawnSession(role: "implementation")= (estimate 120,000 tokens).
+  Expected per the spec's example: =429 budget_exhausted= naming
+  =role:implementer=. Actual: =201=, because the cap is keyed =implementer=
+  and the dispatch asks for =implementation=. Control: the same cap under
+  =id = "implementation"= refuses the spawn.

@@ -1,0 +1,87 @@
+#+TITLE: handlers/sessions.rs is 1.03 MB on agents and will reach the 1 MiB large-file guard: split it
+
+* Issue
+  :PROPERTIES:
+  :status: closed
+  :closed: 2026-12-08
+  :recorded: 2026-12-07
+  :observed_in: the 0.6.18 hotfix line (hff27), gpu-server-002
+  :area: crates/ah-rest-server/src/handlers/sessions.rs; .pre-commit-config.yaml (check-added-large-files)
+  :kind: maintenance (repository guard)
+  :severity: high (agents is 7.5 KB under the guard, 2026-12-07)
+  :owner: roster or fanout, after Build H's must-haves (agent-upgrades, 2026-12-07)
+  :source: hub-perf-ingest, hff27 commit, 2026-12-07
+  :END:
+
+* Observed
+
+  The hff27 hotfix commit was refused by check-added-large-files:
+  "File too large: crates/ah-rest-server/src/handlers/sessions.rs (1049245
+  bytes)". The guard's limit is 1 MiB (1,048,576 bytes).
+
+  | tree                        | sessions.rs bytes |
+  |-----------------------------+-------------------|
+  | origin/agents (2026-12-07)  | 1,034,490         |
+  | agents later on 2026-12-07  | 1,041,063         |
+  | hotfix line at hff26        | 1,040,927         |
+  | hff26 + hff27               | 1,049,245         |
+  | agents 2459f6f8925e (2026-12-08) | 1,048,552 |
+  | after the split: sessions.rs | 739,462 |
+  | sessions_tests.rs            | 271,663 |
+  | session_history.rs           | 11,297 |
+
+  The file is hand-written source. The guard exists for binaries, generated
+  and vendored files, and admits a large file only by an exclude pattern or
+  by an exact path, size and sha256 (REVIEWED_LARGE_FILES in
+  scripts/hooks/check-added-large-files.py).
+
+* What was done on the hotfix line only
+
+  The 0.6.18 hotfix line (hub-perf-hff27p-wip and its successors) adds
+  exactly this path to the guard's exclude in one prep commit (hff27-prep),
+  so that the hotfixes in flight can land (hub-perf-lead's decision, agreed
+  by agent-upgrades).
+
+  That exclude is NOT to reach agents. A forward-port of hotfix code to
+  agents must leave .pre-commit-config.yaml's exclude as agents has it.
+
+* Forward merge of the hotfix line
+
+  The hotfix line's HF-warmth-stream (hff27) keeps its reduced reader in
+  handlers/sessions.rs. On agents, fanout's port of it lives in a new module,
+  handlers/session_history_reduced.rs, with a different layout. The forward
+  merge of the hotfix line into agents takes agents' layout, not the hotfix
+  line's in-sessions.rs code, and not the hotfix line's large-file exclude.
+
+* Fix (on agents)
+
+  Split handlers/sessions.rs below the guard, as the fleet did for
+  start.rs (d9a28af796) and record.rs (6097bad3ad).
+
+  The obvious cut is the file's #[cfg(test)] module (from about line
+  18,100 to the end, a large share of the file). It can move to a sibling
+  file through #[path], with no change to any item's path or behaviour.
+  Further cuts can follow the handler groups (files, timeline/snapshots,
+  the SSE builders).
+
+  The split must:
+  - be move-only (git's rename and copy detection shows it);
+  - build with the same public items;
+  - run the same test names.
+
+  Do it while few branches hold sessions.rs edits, or rebase them right
+  after.
+
+* Until then
+
+  On agents, any change that grows sessions.rs by more than about 14 KB is
+  refused by the guard.
+
+* Resolution
+
+  Split on 2026-12-08 (agents 2459f6f8925e): the #[cfg(test)] module moved to
+  handlers/sessions_tests.rs (#[path], the module still named `tests`) and
+  the session-history loaders to handlers/session_history.rs (a child
+  module, re-exported), move-only. sessions.rs is 739,462 bytes, 309,114 under
+  the guard. The hotfix line's exclude for this path stays HOTFIX-ONLY and
+  must not reach agents.

@@ -1,0 +1,20 @@
+== interactive
+program <bin>/agy
+arg --dangerously-skip-permissions
+arg --sandbox=false
+arg --log-file
+arg <home>/.gemini/antigravity-cli/agy.log
+arg --new-project
+arg --add-dir
+arg <workspace>
+== prompt
+program <bin>/agy
+arg --dangerously-skip-permissions
+arg --sandbox=false
+arg --log-file
+arg <home>/.gemini/antigravity-cli/agy.log
+arg --new-project
+arg --add-dir
+arg <workspace>
+arg --print
+arg say ok

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Agent Notification Channel M9 — a session's own `ah agent monitor` records
+//! Agent Notification Channel M9 — a session's own `ah agent notifications` records
 //! that it is attached ([`MonitorPresence`]), and the LLM API proxy reads that
 //! record before its first-response bootstrap.
 //!

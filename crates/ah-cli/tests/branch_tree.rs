@@ -469,6 +469,46 @@ fn delete(profile: &Path, b: &str) {
     ok(&format!("branch delete {b}"), &out);
 }
 
+/// The ZFS teardown guard of a host cell whose branches live in `profile`:
+/// it deletes each branch the cell registered with `ah branch delete`, so a
+/// cell that fails half-way (an assertion, a refused delete) still leaves
+/// nothing on the shared test dataset
+/// (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+/// Declare it after the fixture holding `profile`, so it is dropped first:
+/// its deletes need that profile's ledger.
+///
+/// The cells delete their branches themselves, because the deletes are what
+/// they test; the guard then finds them gone. `ah branch delete` refuses a
+/// branch it already deleted ("was already deleted at") or no longer has a
+/// row for ("no branch '<id>' in the local resource-intent ledger"), and
+/// both mean there is nothing left to delete. Whether the datasets really
+/// went is the guard's own re-listing, not this exit status.
+fn zfs_branches(label: &str, profile: &Path) -> host_zfs_isolation::ZfsTestBranches {
+    let guard = host_zfs_isolation::ZfsTestBranches::capture(label);
+    let profile = profile.to_path_buf();
+    guard.set_deleter(move |branch| {
+        let out = ah(&profile)
+            .args(["branch", "delete", branch])
+            .reliable_output()
+            .map_err(|error| format!("cannot run `ah branch delete {branch}`: {error}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success()
+            || stderr.contains("was already deleted at")
+            || stderr.contains(&format!(
+                "no branch '{branch}' in the local resource-intent ledger"
+            ))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "`ah branch delete {branch}` failed ({}):\nstdout:\n{}\nstderr:\n{stderr}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        ))
+    });
+    guard
+}
+
 /// `(name, origin)` of every dataset and snapshot under the ZFS test dataset
 /// (its branch clones are its siblings, `<dataset>-ah_branch_…`).
 fn zfs_names_and_origins() -> Vec<(String, String)> {
@@ -551,14 +591,19 @@ fn tree_deleting_a_parent_keeps_its_children_zfs() {
     // SAFETY: nextest runs each test in its own process, and the variable is
     // set before any `ah` child starts and never removed.
     unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+    let branches = zfs_branches("tree_deleting_a_parent_keeps_its_children_zfs", &profile);
 
     let b = id(&create_root_with(&profile, &source, "zfs"));
+    branches.register_branch(&b);
     exec_in(&profile, &b, "echo b > in-b.txt");
     let c1 = id(&create_inside_with(&profile, &b, "zfs"));
+    branches.register_branch(&c1);
     exec_in(&profile, &b, "echo later > later.txt");
     let c2 = id(&create_inside_with(&profile, &b, "zfs"));
+    branches.register_branch(&c2);
     exec_in(&profile, &c1, "echo c1 > in-c1.txt");
     let d = id(&create_inside_with(&profile, &c1, "zfs"));
+    branches.register_branch(&d);
 
     delete(&profile, &b);
     for (child, files) in [
@@ -882,8 +927,15 @@ fn snapshot_delete(profile: &Path, snapshot: &str) {
 /// B; `ah snapshot create --branch B` (recorded with B as its source branch,
 /// with the provider B has); `ah branch create --from-snapshot` makes C,
 /// which holds B's file and records B as its parent; `ah snapshot delete`
-/// releases the snapshot once C is gone and `list` no longer has it.
-fn snapshot_round_trip(profile: &Path, source: &Path, b_row: &serde_json::Value, mode: &str) {
+/// releases the snapshot once C is gone and `list` no longer has it. A ZFS
+/// cell passes its teardown guard (`zfs`), which C is registered with.
+fn snapshot_round_trip(
+    profile: &Path,
+    source: &Path,
+    b_row: &serde_json::Value,
+    mode: &str,
+    zfs: Option<&host_zfs_isolation::ZfsTestBranches>,
+) {
     let b = id(b_row);
     let provider = b_row["provider"].as_str().unwrap().to_string();
     exec_in(profile, &b, "echo b > in-b.txt");
@@ -901,6 +953,9 @@ fn snapshot_round_trip(profile: &Path, source: &Path, b_row: &serde_json::Value,
 
     let c_row = create_from_snapshot(profile, source, &snap_id, mode);
     let c = id(&c_row);
+    if let Some(branches) = zfs {
+        branches.register_branch(&c);
+    }
     assert_eq!(c_row["provider"], provider.as_str(), "{c_row:#}");
     let printed = exec_in(profile, &c, "cat in-b.txt");
     assert_eq!(printed, "b\n", "C holds B's content at the snapshot");
@@ -984,8 +1039,13 @@ fn wa3b_snapshot_create_without_rest_target_captures_locally_zfs() {
     // SAFETY: nextest runs each test in its own process, and the variable is
     // set before any `ah` child starts and never removed.
     unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+    let branches = zfs_branches(
+        "wa3b_snapshot_create_without_rest_target_captures_locally_zfs",
+        &profile,
+    );
     let b_row = create_root_with(&profile, &source, "zfs");
-    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay");
+    branches.register_branch(&id(&b_row));
+    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay", Some(&branches));
     host_snapshots.assert_none_new("wa3b_snapshot_create_without_rest_target_captures_locally_zfs");
 }
 
@@ -1011,7 +1071,7 @@ fn wa3b_snapshot_create_without_rest_target_captures_locally_btrfs() {
     // SAFETY: as above.
     unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
     let b_row = create_root_with(&profile, &source, "btrfs");
-    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay");
+    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay", None);
 }
 
 /// Linux AgentHarborFS FUSE (this checkout's snapshot daemon serves the mount).
@@ -1025,7 +1085,7 @@ fn wa3b_snapshot_create_without_rest_target_captures_locally_agentharborfs_fuse(
     // SAFETY: as above.
     unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
     let b_row = create_root_with(&profile, &source, "agentharborfs");
-    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay");
+    snapshot_round_trip(&profile, &source, &b_row, "cow-overlay", None);
 }
 
 /// The ZFS snapshots of the test pool whose name contains `needle`, with the
@@ -1073,8 +1133,15 @@ fn tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs() {
     let socket = host_zfs_isolation::isolated_snapshots_socket();
     // SAFETY: as above.
     unsafe { std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &socket) };
+    // R1 and R2 are snapshots of B's clone (R2 later of C's), so the guard
+    // reclaims them with the branch datasets they sit on.
+    let branches = zfs_branches(
+        "tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs",
+        &profile,
+    );
 
     let b = id(&create_root_with(&profile, &source, "zfs"));
+    branches.register_branch(&b);
     exec_in(&profile, &b, "echo b > in-b.txt");
     let r1 = snapshot_branch(&profile, &b);
     exec_in(&profile, &b, "echo r2 > in-r2.txt");
@@ -1085,7 +1152,9 @@ fn tree_deleting_a_parent_charges_its_moved_retained_snapshots_zfs() {
         r2["id"].as_str().unwrap(),
         "cow-overlay",
     ));
+    branches.register_branch(&d);
     let c = id(&create_inside_with(&profile, &b, "zfs"));
+    branches.register_branch(&c);
     let (r1_short, r2_short) = (zfs_short_name(&r1), zfs_short_name(&r2));
 
     delete(&profile, &b);

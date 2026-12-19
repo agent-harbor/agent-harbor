@@ -1335,7 +1335,12 @@ impl AgentExecutor for GeminiAgent {
             cmd.arg(model);
         }
 
-        if config.unrestricted {
+        // SAC-M6: a configured approval mode (`--approval-mode`, in
+        // `agent_config_args`) takes the place of `yolo`; with none, this is
+        // exactly as before.
+        if config.unrestricted
+            && !crate::agent_config::permissions::mode_replaces_unattended_flag(&config)
+        {
             cmd.arg("--approval-mode");
             cmd.arg("yolo");
         }
@@ -1375,6 +1380,10 @@ impl AgentExecutor for GeminiAgent {
                 server_names.join(", ")
             );
         }
+
+        // Shared Agent Configuration's rule-1 arguments (SAC-M6: the session's
+        // `--policy` directory and an approval mode), before the operator's.
+        cmd.args(&config.agent_config_args);
 
         // The operator's arguments after `--`, verbatim, before the stdin
         // wrapper below turns `cmd` into an `sh -c` invocation.

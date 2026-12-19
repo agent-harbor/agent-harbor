@@ -64,7 +64,12 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # `origin/agents` (ad93664c45), measured 2026-11-26. Adding a caller widens the
 # reviewed surface, which is why the input set is recorded here rather than the
 # count alone.
-EXPECTED_SETUP_CALLS = 59
+# 60 since ct-test-kit.yml (the CodeTracer test kit) sets up Nix once. Reviewed
+# as the sibling contract requires: its single call passes only `attic-token`
+# (the PULL-only ATTIC_PULL_TOKEN), `trusted-public-keys`, `substituters` and
+# `devshell` -- no `attic-cache`, no `attic-endpoint`, and no retired Cachix
+# marker.
+EXPECTED_SETUP_CALLS = 60
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -86,10 +91,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "0d4f919cb27d6c92776096f235890522c4f2c09d"
+EXPECTED_PLATFORM_REV = "bb4b31a1c9e79f932232b2ec17efaca1dd2e25b7"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1796134606,
-    "narHash": "sha256-HdGJYxFSLzHdc/1WGZQHm+X9j5CVhBHWkUbNxzp4fP8=",
+    "lastModified": 1797595570,
+    "narHash": "sha256-JTRjcCdPopBbYQbcra0HOicXX6QNDdKPgwjrQjIaiAw=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

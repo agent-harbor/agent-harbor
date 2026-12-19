@@ -21,64 +21,13 @@
 use ah_os_attention::logind::LogindAttention;
 use ah_os_attention::{OsAttention, OsAttentionState};
 use futures::StreamExt as _;
-use std::process::{Child, Command};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::connection::Builder;
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::OwnedObjectPath;
 
-const SESSION_PATH: &str = "/org/freedesktop/login1/session/_31";
-
-/// The private bus daemon, stopped when the test ends.
-struct Bus(Child);
-
-impl Drop for Bus {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start_bus(dir: &std::path::Path) -> (Bus, String) {
-    let socket = dir.join("bus");
-    let config = dir.join("bus.conf");
-    std::fs::write(
-        &config,
-        format!(
-            "<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth>\
-             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
-            socket.display()
-        ),
-    )
-    .expect("bus config");
-    let child = Command::new("dbus-daemon")
-        .args(["--nofork", "--config-file"])
-        .arg(&config)
-        .spawn()
-        .expect("start dbus-daemon (needed on PATH)");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline, "the private bus did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    (Bus(child), format!("unix:path={}", socket.display()))
-}
-
-struct TestManager;
-
-#[interface(name = "org.freedesktop.login1.Manager")]
-impl TestManager {
-    async fn get_session(&self, session_id: String) -> zbus::fdo::Result<OwnedObjectPath> {
-        if session_id == "31" {
-            OwnedObjectPath::try_from(SESSION_PATH)
-                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
-        } else {
-            Err(zbus::fdo::Error::Failed(format!("no session {session_id}")))
-        }
-    }
-}
+mod common;
+use common::{Bus, SESSION_PATH, TestManager, TestSessionWithoutLock, start_bus};
 
 struct TestSession {
     locked: bool,
@@ -273,29 +222,6 @@ async fn an_unknown_session_is_an_error() {
     let client = Builder::address(address.as_str()).unwrap().build().await.unwrap();
     assert!(LogindAttention::for_session(&client, "99").await.is_err());
     drop(bus);
-}
-
-/// A session whose logind exposes no `LockedHint` (older logind).
-struct TestSessionWithoutLock;
-
-#[interface(name = "org.freedesktop.login1.Session")]
-impl TestSessionWithoutLock {
-    #[zbus(property)]
-    async fn idle_hint(&self) -> bool {
-        false
-    }
-    #[zbus(property)]
-    async fn idle_since_hint(&self) -> u64 {
-        0
-    }
-    #[zbus(property, name = "Type")]
-    async fn session_type(&self) -> String {
-        "x11".to_string()
-    }
-    #[zbus(property, name = "Id")]
-    async fn id(&self) -> String {
-        "31".to_string()
-    }
 }
 
 /// Where the OS exposes no lock state, the lock is unknown, never unlocked

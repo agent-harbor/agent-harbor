@@ -112,6 +112,11 @@ pub struct SessionWaitStateRecord {
     /// `None` when there are none, and for a row written before the column
     /// existed.
     pub gates: Option<String>,
+    /// JSON array of the commands the session's agent handed to a person and
+    /// that are still with the person (the inbox's `interactive_command`
+    /// items); `None` when there are none, and for a row written before the
+    /// column existed.
+    pub commands: Option<String>,
     /// JSON `BudgetPauseState` of a budget pause.
     pub budget: Option<String>,
     /// JSON of the last published state's counts.
@@ -171,6 +176,7 @@ impl SessionWaitStateRecord {
             wait_source,
             last_message,
             gates,
+            commands,
             budget,
             counts,
             unobservable,
@@ -202,6 +208,7 @@ impl SessionWaitStateRecord {
             && *wait_source == other.wait_source
             && *last_message == other.last_message
             && *gates == other.gates
+            && *commands == other.commands
             && *budget == other.budget
             && *counts == other.counts
             && *unobservable == other.unobservable
@@ -223,7 +230,7 @@ impl SessionWaitStateRecord {
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
-    runner_lease_until, manager_due_at, wait_source, last_message, gates, version, updated_at";
+    runner_lease_until, manager_due_at, wait_source, last_message, gates, commands, version, updated_at";
 
 /// A first lookup's facts about one session id
 /// ([`SessionWaitStateStore::session_presence`]).
@@ -284,6 +291,7 @@ impl SessionWaitStateStore {
             wait_source: row.try_get("wait_source")?,
             last_message: row.try_get("last_message")?,
             gates: row.try_get("gates")?,
+            commands: row.try_get("commands")?,
             budget: row.try_get("budget")?,
             counts: row.try_get("counts")?,
             unobservable: row.try_get("unobservable")?,
@@ -587,6 +595,7 @@ impl SessionWaitStateStore {
             .bind(&record.wait_source)
             .bind(&record.last_message)
             .bind(&record.gates)
+            .bind(&record.commands)
             .bind(now_micros)
             .bind(&now)
             .execute(&mut *conn)
@@ -672,6 +681,32 @@ impl SessionWaitStateStore {
         .await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
         row.as_ref().map(Self::map).transpose()
+    }
+
+    /// The event times `session_id`'s row carries, without the rest of it:
+    /// its state's start (`state_since`, milliseconds since the Unix epoch)
+    /// and its wait's start (`entered_at`, RFC 3339), each `None` when the
+    /// fold knows none. The cache-warmth tracker's last activity of an open
+    /// session (production 0.6.18 HF-cold-open2). Not `updated_at`: that is
+    /// when the row was WRITTEN, and a backfill or a lazy derive writes an
+    /// idle session's row now, which made it look active (HF-cold-open).
+    pub async fn event_times_of(
+        pool: &AnyPool,
+        session_id: &str,
+    ) -> crate::Result<Option<(Option<i64>, Option<String>)>> {
+        let sql = portable(
+            pool,
+            "SELECT state_since, entered_at FROM session_wait_state WHERE session_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(session_id).fetch_optional(pool).await?;
+        row.map(|row| -> crate::Result<_> {
+            Ok((
+                row.try_get::<Option<i64>, _>("state_since")?,
+                row.try_get::<Option<String>, _>("entered_at")?,
+            ))
+        })
+        .transpose()
     }
 
     /// The rows of `session_ids` that exist, in no particular order.
@@ -829,6 +864,37 @@ impl SessionWaitStateStore {
             .await?;
             for row in sqlx::query(&sql).fetch_all(pool).await? {
                 found.push((row.try_get("session_id")?, row.try_get("gates")?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The rows that hold handed-over commands (`commands` set), as (session id,
+    /// the commands' JSON), of `org_id` and, with `with_unscoped`, of no
+    /// organization: the inbox's `interactive_command` items on a server that
+    /// reads the rows.
+    pub async fn commanded(
+        pool: &AnyPool,
+        org_id: &str,
+        with_unscoped: bool,
+    ) -> crate::Result<Vec<(String, String)>> {
+        let mut found = Vec::new();
+        let sql = portable(
+            pool,
+            "SELECT session_id, commands FROM session_wait_state WHERE commands IS NOT NULL AND org_id = ?",
+        )
+        .await?;
+        for row in sqlx::query(&sql).bind(org_id).fetch_all(pool).await? {
+            found.push((row.try_get("session_id")?, row.try_get("commands")?));
+        }
+        if with_unscoped {
+            let sql = portable(
+                pool,
+                "SELECT session_id, commands FROM session_wait_state WHERE commands IS NOT NULL AND org_id IS NULL",
+            )
+            .await?;
+            for row in sqlx::query(&sql).fetch_all(pool).await? {
+                found.push((row.try_get("session_id")?, row.try_get("commands")?));
             }
         }
         Ok(found)
@@ -1102,6 +1168,7 @@ mod tests {
                 wait_source: None,
                 last_message: None,
                 gates: None,
+                commands: None,
                 budget: None,
                 counts: None,
                 unobservable: None,

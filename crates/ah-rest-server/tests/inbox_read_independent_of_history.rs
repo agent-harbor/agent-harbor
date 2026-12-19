@@ -351,7 +351,11 @@ async fn inbox_read_is_independent_of_history() {
         !read_statements.is_empty(),
         "the read's own statements are captured (it reads the waiting sessions' rows)"
     );
-    let mut listed = inbox.items.iter().map(|item| item.session.id.clone()).collect::<Vec<_>>();
+    let mut listed = inbox
+        .items
+        .iter()
+        .map(|item| item.session.as_ref().expect("a session item").id.clone())
+        .collect::<Vec<_>>();
     listed.sort();
     assert_eq!(listed, waiting_ids, "the waiting sessions, and only them");
     let history_reads = read_statements
@@ -372,14 +376,17 @@ async fn inbox_read_is_independent_of_history() {
     // with no read of the session (FM25; the evaluation scheduler needs no
     // GET per item).
     for item in &inbox.items {
-        let expected = (item.session.id == MANAGED).then(|| ManagerRequest {
-            auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
-            ..ManagerRequest::default()
+        let expected = (item.session.as_ref().expect("a session item").id == MANAGED).then(|| {
+            ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                ..ManagerRequest::default()
+            }
         });
         assert_eq!(
-            item.manager, expected,
+            item.manager,
+            expected,
             "{}'s manager block",
-            item.session.id
+            item.session.as_ref().expect("a session item").id
         );
     }
 
@@ -416,7 +423,10 @@ async fn inbox_read_is_independent_of_history() {
         "the claim check reads the one session's row, not the inbox: {claim_statements:#?}"
     );
     assert!(!claim_statements.iter().any(|s| reads_history_tables(s)));
-    let stale = format!("{}@1", inbox.items[0].session.id);
+    let stale = format!(
+        "{}@1",
+        inbox.items[0].session.as_ref().expect("a session item").id
+    );
     assert!(
         !ah_rest_server::inbox::item_waits(
             &state,

@@ -1469,7 +1469,11 @@ export type InboxItemKind =
   // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
   | 'security_approval'
   | 'areq_approval'
-  | 'interactive_command';
+  | 'interactive_command'
+  // A call's verdict to confirm (Inbox-Prioritization.md; not listed by the server yet).
+  | 'call_verdict'
+  // A rough note the user has not reviewed (Inbox-Prioritization.md § Inbox Items).
+  | 'unreviewed_note';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1479,7 +1483,13 @@ export interface InboxItem {
   /** Stable while the item waits. */
   id: string;
   kind: InboxItemKind;
-  session: {
+  /**
+   * The session the item belongs to. Absent on an item no session raised: an
+   * `unreviewed_note`, and a `call_verdict` of a call no session started; its
+   * `explanation` names it then (API.md § Inbox). `inboxSessionLabel` and
+   * `inboxItemTitle` name every item.
+   */
+  session?: {
     id: string;
     title?: string;
     host?: string;
@@ -1522,6 +1532,13 @@ export interface InboxItem {
    */
   server?: string;
   /**
+   * The base URL of the connected server the item lives on, alongside
+   * `server` (any path prefix kept; no userinfo, query, fragment or trailing
+   * `/`). An item with no `session` opens under it: an `unreviewed_note` at
+   * `<serverOrigin>/notes?note=<id>`. Absent for the daemon's own items.
+   */
+  serverOrigin?: string;
+  /**
    * The request the agent parked under, when it named one: the feedback
    * request an answer to the item resolves (not an LLM request id).
    */
@@ -1546,6 +1563,32 @@ export interface InboxItem {
   areq?: InboxAreqApproval;
   /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
   command?: InboxInteractiveCommand;
+  /** The call of a `call_verdict` item (not listed by the server yet). */
+  call?: InboxCallVerdict;
+  /** The note of an `unreviewed_note` item; opened at `/notes?note=<id>` on its hub (under `serverOrigin` for a connected server's). */
+  note?: InboxNote;
+}
+
+/** The rough note an `unreviewed_note` item stands for (API.md § Inbox). */
+export interface InboxNote {
+  /** The note's id (the capturing client's UUID); the item's id is `note:<id>`. */
+  id: string;
+  /** When the note was captured (ISO 8601). */
+  capturedAt: string;
+  /** Where it was captured (`phone-app`, `webui`, …). */
+  surface: string;
+  /** The start of its redacted transcript, at most 120 characters; null when transcription failed. */
+  excerpt: string | null;
+}
+
+/** The call a `call_verdict` item's verdict is of; answered through
+ * `POST /api/v1/voice/calls/{callId}/verdicts/{n}`. */
+export interface InboxCallVerdict {
+  callId: string;
+  /** The verdict's number: 1 for a call's one verdict. */
+  n: number;
+  /** The call's title. */
+  title: string;
 }
 
 /** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
@@ -1737,6 +1780,13 @@ export interface SessionPromptResponse {
   overLimitBy?: number;
   /** Remaining characters before the submitted prompt */
   remainingChars?: number;
+  /**
+   * A direct session's origin is still delivering the prompt: its answer
+   * budget ran out first (G1 f4). Comes with `accepted: false` and
+   * `stopReason: "delivery_uncertain"`; retry with `operationId` for the
+   * settled outcome.
+   */
+  originQueued?: boolean;
 }
 
 /**
@@ -2223,10 +2273,26 @@ export interface SessionAccountSwitchedEvent {
  */
 export interface SessionPreventedHaltsEvent {
   type: 'prevented_halts';
-  /** Deduplicated prevented-halt episodes attributed to the session. */
+  /** Deduplicated prevented-halt episodes attributed to the session: the sum of `leaves`. */
   count: number;
+  /**
+   * The non-zero leaves the episodes are counted in, keys and counts only, in
+   * the leaf table's order (`specs/Prevented-Halts-Metric.md` § "Publication
+   * of the leaves"). Their names come from
+   * `GET /api/v1/analytics/prevented-halt-leaves` ({@link PreventedHaltLeafTable}).
+   * Absent from a publication written before the leaves.
+   */
+  leaves?: SessionPreventedHaltLeafCount[];
   /** Unix timestamp of the event whose fold produced this count. */
   timestamp: number;
+}
+
+/** One leaf of a {@link SessionPreventedHaltsEvent}: its key and its episodes. */
+export interface SessionPreventedHaltLeafCount {
+  /** The leaf key, `<source>.<cause>` (for example `proxy.rate_limit`). */
+  leaf: string;
+  /** Episodes counted in the leaf; never zero in a publication. */
+  count: number;
 }
 
 export type SessionEvent =
@@ -2259,7 +2325,97 @@ export type SessionEvent =
   | WireToolResultEvent
   | LlmUsageEvent
   | SessionActivityObservationEvent
-  | SessionPreventedHaltsEvent;
+  | SessionPreventedHaltsEvent
+  | SessionAntiHaltingEvent
+  | SessionCommandHandedToPersonEvent
+  | SessionCommandReturnedEvent;
+
+/**
+ * Structured anti-halting timeline event emitted by the live Anti-Halting
+ * Monitor (`SessionEvent::AntiHalting`).
+ */
+export interface SessionAntiHaltingEvent {
+  type: 'anti_halting';
+  /** Event kind (e.g. `stall_concluded`, `interactive_backgrounded`, `timeout_extended`, `process_terminated`, `feedback_generated`, `diagnostic_started`, `diagnostic_complete`, `loop_detected`, `stall_detected`, `resume_confirmed`). */
+  kind: string;
+  /** Monitored/backgrounded command identifier (`cmd-...`) when applicable. */
+  commandId?: string;
+  /** Process ID (`0` when not process-scoped). */
+  pid?: number;
+  /** Command line or description when known. */
+  command?: string;
+  /** Classification category (`interactive`, `deadlock`, `waiting_for_event`, `busy_loop`, `network`, `file_io`, `resource_wait`, `legitimate_progress`, `command_loop`, `analysis_paralysis`, `unknown`). */
+  classification?: string;
+  /** Confidence in basis points (`0..=10000`, e.g. `9200` = 92%). */
+  confidenceBps?: number;
+  /** Diagnostic escalation level (`L0`..`L3`). */
+  diagnosticLevel?: string;
+  /** Concise human-readable summary. */
+  summary?: string;
+  /** Structured JSON evidence string (`stdoutTail`, `blockedState`, `processTree`, `bundlePath`, `diagnosisId`, `stalledForSecs`, `extensionCount`, `degraded`, `signal`, `repetitionCount`). */
+  evidenceJson?: string;
+  /** Recovery action taken (`backgrounded_interactive_pty`, `timeout_extended`, `process_terminated`, `feedback_injected`, `notified_monitor`, `resumed`, `cleared`). */
+  recoveryAction?: string;
+  /** Feedback delivered to the agent. */
+  feedback?: string;
+  /** Whether a live interactive subprocess PTY can be attached right now. */
+  ptyAttachable?: boolean;
+  /** Unix timestamp in milliseconds. */
+  timestamp: number;
+}
+
+/**
+ * A taken-over interactive command handed to a person (`ah agent ask-user` or
+ * fallback routing).
+ */
+export interface SessionCommandHandedToPersonEvent {
+  type: 'command_handed_to_person';
+  command: {
+    id: string;
+    commandLine: string;
+    classification?: string;
+    reason: string;
+    lastOutput: string[];
+    pty: string;
+  };
+  /** Unix timestamp in milliseconds. */
+  ts: number;
+}
+
+/**
+ * A command previously handed to a person that returned to the agent or ended.
+ */
+export interface SessionCommandReturnedEvent {
+  type: 'command_returned';
+  commandId: string;
+  outcome: 'handed_back' | 'exited' | 'killed';
+  exitStatus?: number;
+  lastOutput: string[];
+  /** Unix timestamp in milliseconds. */
+  ts: number;
+}
+
+/** Live backgrounded subprocess managed by a session's Anti-Halting Monitor. */
+export interface SessionSubprocessInfo {
+  id: string;
+  command: string;
+  pid: number;
+  takenOver: boolean;
+  hasTerminal: boolean;
+  ageSecs: number;
+  autoTerminateInSecs: number;
+  status: string;
+  withPersonSinceMs?: number;
+  terminalWsPath: string;
+  ptySsePath: string;
+}
+
+/** Response from `GET /api/v1/sessions/{id}/subprocesses`. */
+export interface SessionSubprocessesResponse {
+  sessionId: string;
+  recorderAvailable: boolean;
+  subprocesses: SessionSubprocessInfo[];
+}
 
 /**
  * The agent's reasoning as the server publishes it on
@@ -4699,6 +4855,27 @@ export interface AcceptInvitationResponse {
   message: string;
   /** Organization the invitee joined, when reported by the server. */
   orgId?: string;
+}
+
+/**
+ * An invitation as `GET /api/v1/auth/invite/:token` describes it, before it is
+ * accepted (the platform's `InvitationDetailsResponse`).
+ */
+export interface InvitationDetailsResponse {
+  /** The inviting organization's display name. */
+  orgName: string;
+  /** The inviting organization's slug. */
+  orgSlug: string;
+  /** The address the invitation was sent to. */
+  email: string;
+  /** The role the invitation grants on acceptance. */
+  role: string;
+  /** When the invitation expires, ISO-8601 UTC. */
+  expiresAt: string;
+  /** `pending` (acceptable), `accepted` (already used) or `expired`. */
+  status: 'pending' | 'accepted' | 'expired';
+  /** The inviter's display name, when the server reports it. */
+  inviterName?: string;
 }
 
 /**
@@ -7167,8 +7344,12 @@ export interface CreateFeedbackRequest {
   attachments?: FeedbackAttachment[];
   /** Agent-supplied structured context */
   context?: unknown;
-  /** Optional session ID that created this request */
-  sessionId?: string;
+  /**
+   * The session that asks. Every feedback request names its session, so an
+   * async request is an inbox item of that session; the server refuses a
+   * request without it with `400`.
+   */
+  sessionId: string;
   /** Optional content directory metadata */
   contentDir?: string;
   /** Human-friendly timeout metadata */
@@ -8409,6 +8590,10 @@ export interface UserPreferences {
   agent_selection?: unknown;
   /** Theme preference (e.g. "light", "dark", "system") */
   theme?: string;
+  /** The WebUI's motion setting (`ui.motion`): "system", "on" or "off" */
+  motion?: string;
+  /** The WebUI's motion speed (`ui.motionSpeed`): "slow", "normal" or "fast" */
+  motion_speed?: string;
   /** Preferred IDE for local `agent-harbor://task/...` Open IDE actions */
   open_ide_preference?: OpenIdePreference;
   /** Persisted WebUI voice settings */
@@ -8730,6 +8915,40 @@ export interface AnalyticsRollup {
   counters: AnalyticsCounter[];
   samples: AnalyticsSample[];
   snapshotFootprint: SessionSnapshotFootprint;
+}
+
+/**
+ * `GET /api/v1/analytics/prevented-halt-leaves`: the prevented-halt leaves'
+ * names, generated by the server from the one table in code
+ * (`ah_analytics::prevented_halts::leaf`; `specs/Prevented-Halts-Metric.md`
+ * § "Leaf counters and their names"). A surface shows a leaf's name only from
+ * this table. Mirrors the Rust `PreventedHaltLeafTable`.
+ */
+export interface PreventedHaltLeafTable {
+  /** Every leaf, in the table's order: the order a surface lists them in. */
+  leaves: PreventedHaltLeafName[];
+  /** The groups of very strongly related leaves, in the spec's order. */
+  groups: PreventedHaltLeafGroup[];
+}
+
+/** One leaf of a {@link PreventedHaltLeafTable}. */
+export interface PreventedHaltLeafName {
+  /** The stable key, `<source>.<cause>`, as a publication carries it. */
+  key: string;
+  /** The one user-facing name. */
+  name: string;
+  /** The key of the leaf's group in `groups`, when its source has one. */
+  group: string;
+}
+
+/** One group of a {@link PreventedHaltLeafTable}. */
+export interface PreventedHaltLeafGroup {
+  /** The source part of the member leaves' keys. */
+  key: string;
+  /** The heading over the group's leaves when two or more are non-zero. */
+  name: string;
+  /** What Agent Harbor did, shown whenever one of the group's leaves is non-zero. */
+  note?: string;
 }
 
 // =============================================================================
@@ -10079,6 +10298,12 @@ export interface AccountResetCredits {
   device_id: string;
   /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
   confirmed?: boolean;
+  /** Every banked reset, usable now or not (Claude's grants; CLD-M10, AL-AREQ17). */
+  banked_count?: number | null;
+  /** When the soonest banked reset expires (Unix ms). */
+  expires_at_ms?: number | null;
+  /** The windows the soonest-expiring grant clears. */
+  expiring_window?: string | null;
 }
 
 /** One credential minted in an account (Q90). Never a secret. */
@@ -10626,6 +10851,21 @@ export interface OrgRoleNode {
   /** The role grants every category (`"*"`) */
   grantsAll: boolean;
   spendEnvelope?: SpendEnvelopeNode;
+  /** The role's spend this month; absent when the spend ledger was not read */
+  periodSpend?: RoleSpendNode;
+}
+
+/**
+ * A role's accumulated spend in the current calendar month (UTC), from the
+ * spend ledger's `role` scope (`RoleSpendNode`). API-equivalent USD.
+ */
+export interface RoleSpendNode {
+  /** `0` when the ledger was read and the role spent nothing */
+  spentUsd: number;
+  /** `spent / envelope * 100`; absent without a finite envelope */
+  envelopeUsedPercent?: number;
+  /** `100 - envelopeUsedPercent`, floored at zero; absent with it */
+  envelopeRemainingPercent?: number;
 }
 
 /** One person of the topology (`OrgPersonNode`). */

@@ -75,6 +75,8 @@
     "session_awaiting_input",
     "session_awaiting_input_kind",
     "session_resumed",
+    "session_resumed_kind",
+    "proxy_rate_limit_absorbed_reason",
     "agent_session_report",
     "status",
     "turn_complete",
@@ -91,7 +93,11 @@
     "diff": "edit",
     "sub_agent": "subagent",
     "delegation": "subagent",
-    "plan": "message"
+    "plan": "message",
+    "anti_halting": "anti_halting",
+    "anti_halting_resume_confirmed": "anti_halting",
+    "command_handed_to_person": "anti_halting",
+    "command_returned": "anti_halting"
   },
   "tools": {
     "read": ["read", "read_file", "view", "cat", "notebookread", "open_file"],
@@ -184,7 +190,7 @@
   },
   "runs": {
     "gapMs": 60000,
-    "breakOn": ["user", "message", "question", "subagent"],
+    "breakOn": ["user", "message", "question", "subagent", "anti_halting"],
     "titles": {
       "read": "Read {n} file{s}",
       "search": "Searched {n} time{s}",

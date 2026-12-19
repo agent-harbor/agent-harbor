@@ -649,7 +649,7 @@ pub async fn watch_session(
         None
     };
     let loaded = if access.has_row {
-        load_session_events_with_ahr(&state, &session_id).await
+        load_session_events_with_ahr(&state, &session_id, "watch").await
     } else {
         Default::default()
     };

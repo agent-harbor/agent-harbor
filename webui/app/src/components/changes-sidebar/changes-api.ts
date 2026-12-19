@@ -12,6 +12,7 @@
 
 import { SESSION_CHANGES_PATH } from './changes-config.js';
 import { createHttpUiActionsApi, type UiActionsApi } from './ui-actions.js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 export type AreqStage =
   | 'proposed'
@@ -64,11 +65,12 @@ export interface AreqApproval {
 
 /**
  * `ux-ledger`'s `AreqEntry` (`~/ah/ux-ledger-api.md` §1, authoritative): camelCase.
- * `key` is `<repo>:<ID>` or `proposal:<slug>`; URL-encode it.
+ * `key` is `<repo>:<ID>`, or `<repo>:<ID>@<branch>` while the card edit sits on its one-commit
+ * `areq/<kind>-<id>` branch (5a439e4560: no `proposal:<slug>` form); URL-encode it.
  */
 export interface Areq {
   key: string;
-  /** `null` for a proposal. */
+  /** Always set since 5a439e4560; `null` only from a pre-card ledger. */
   id: string | null;
   namespace?: string;
   repo: string;
@@ -85,6 +87,9 @@ export interface Areq {
   branches?: string[];
   milestones: MilestoneRef[];
   sessions: string[];
+  /** ux-ledger 2ce74a0845: the active branch (`branch:<name>`); replaces `initiative`. */
+  activeBranch?: string | null;
+  /** Pre-rename ledgers: read through `areqActiveBranch`. */
   initiative?: string | null;
   conversationId?: string | null;
   origin?: string | null;
@@ -332,11 +337,17 @@ export function createHttpChangesApi(options?: {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (!response.ok) {
+      const status = response.status;
       throw new ChangesApiError(
-        response.status,
-        `${method} ${path} failed with ${response.status}`,
+        status,
+        format(
+          t({
+            comment: 'method: an HTTP method; path: a REST route; status: an HTTP status code',
+          })`${method} ${path} failed with ${status}`,
+        ),
       );
     }
+
     return (await response.json()) as T;
   }
 

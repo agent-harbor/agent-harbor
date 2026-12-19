@@ -10,9 +10,12 @@
 //! are the AWP1/AWP2 recording endpoints (`support::aws_fakes`); the
 //! operator's reads (IAM's `GetRole` and policy simulator, Lambda,
 //! EventBridge, Budgets, Service Quotas) are the recording account of
-//! `support::aws_doctor_fake`, whose simulator answers are copied from the
-//! API reference's sample responses
-//! (<https://docs.aws.amazon.com/IAM/latest/APIReference/API_SimulatePrincipalPolicy.html>;
+//! `support::aws_doctor_fake`. Its `allowed` and `implicitDeny` simulator
+//! answers follow the API reference's sample responses
+//! (<https://docs.aws.amazon.com/IAM/latest/APIReference/API_SimulatePrincipalPolicy.html>);
+//! its `explicitDeny` answer is constructed, because the reference has no
+//! sample of it, from the documented `EvaluationResult` shape
+//! (<https://docs.aws.amazon.com/IAM/latest/APIReference/API_EvaluationResult.html>;
 //! see that module and `tests/fixtures/aws_doctor/`). Every request is
 //! verified by its SigV4 signature. The doctor, the adapter, the session
 //! minting and the gate are the production code. **These runs prove the

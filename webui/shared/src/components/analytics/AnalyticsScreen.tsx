@@ -20,6 +20,24 @@ import { For, Show } from 'solid-js';
 import type { AnalyticsScopeTier } from '@agent-harbor/rest-client';
 import { cellsForRole, type AnalyticsView } from '../../viewmodel/analytics-view-vm.js';
 import { formatSnapshotSize } from '../../viewmodel/snapshot-vm.js';
+import { format, t } from '../../l10n';
+
+/**
+ * A duration in milliseconds, `120 ms` (AnalyticsScreen, CommercialAnalyticsSections).
+ * The number goes in as a string: MessageFormat 2 would group a number's digits
+ * (`12,000 ms`), which the English never did.
+ */
+export const msLabel = (value: number) => {
+  const duration = String(value);
+  return format(t({ comment: 'duration: a number of milliseconds' })`${duration} ms`);
+};
+/** The token kinds of a token breakdown (AnalyticsScreen, CommercialAnalyticsSections). */
+export const inputTokensLabel = () => format(t({ ctx: 'tokens' })`input`);
+export const outputTokensLabel = () => format(t({ ctx: 'tokens' })`output`);
+export const cachedTokensLabel = () => format(t({ ctx: 'tokens' })`cached`);
+
+/** A rounded duration, or an em-dash when unmeasured (null). */
+const optionalMs = (ms: number | null) => (ms !== null ? msLabel(Math.round(ms)) : '—');
 
 export interface AnalyticsScopeOption {
   tier: AnalyticsScopeTier;
@@ -55,8 +73,8 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
       data-scope-id={props.view.scopeId}
     >
       <div class="flex items-center justify-between">
-        <h1 class="text-lg font-bold text-heading">Analytics</h1>
-        <div class="flex gap-1" role="tablist" aria-label="Analytics scope">
+        <h1 class="text-lg font-bold text-heading">{format(t`Analytics`)}</h1>
+        <div class="flex gap-1" role="tablist" aria-label={format(t`Analytics scope`)}>
           <For each={props.scopes}>
             {scope => (
               <button
@@ -81,16 +99,16 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {/* Prevented halts */}
         <section class={card} data-testid="analytics-prevented-halts">
-          <h2 class={heading}>Halts prevented</h2>
+          <h2 class={heading}>{format(t`Halts prevented`)}</h2>
           <p class="text-2xl font-bold text-brand-primary" data-testid="analytics-halts-total">
             {props.view.preventedHalts.total}
           </p>
           <ul class="mt-2 space-y-1 text-xs text-secondary">
-            <For each={props.view.preventedHalts.byKind}>
-              {kind => (
+            <For each={props.view.preventedHalts.byLeaf}>
+              {leaf => (
                 <li class="flex justify-between">
-                  <span>{kind.label}</span>
-                  <span class="font-mono">{kind.value}</span>
+                  <span>{leaf.label}</span>
+                  <span class="font-mono">{leaf.value}</span>
                 </li>
               )}
             </For>
@@ -99,14 +117,14 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
 
         {/* Agent wait time */}
         <section class={card} data-testid="analytics-wait-time">
-          <h2 class={heading}>Agent wait time</h2>
-          <p class="text-2xl font-bold text-heading">{props.view.waitTime.totalMs} ms</p>
+          <h2 class={heading}>{format(t`Agent wait time`)}</h2>
+          <p class="text-2xl font-bold text-heading">{msLabel(props.view.waitTime.totalMs)}</p>
           <ul class="mt-2 space-y-1 text-xs text-secondary">
             <For each={props.view.waitTime.byCategory}>
               {cat => (
                 <li class="flex justify-between">
                   <span>{cat.label}</span>
-                  <span class="font-mono">{cat.value} ms</span>
+                  <span class="font-mono">{msLabel(cat.value)}</span>
                 </li>
               )}
             </For>
@@ -115,7 +133,7 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
 
         {/* CPU / IO */}
         <section class={card} data-testid="analytics-cpu-io">
-          <h2 class={heading}>CPU / IO ratio</h2>
+          <h2 class={heading}>{format(t`CPU / IO ratio`)}</h2>
           <p class="text-2xl font-bold text-heading" data-testid="analytics-cpu-io-ratio">
             <Show when={props.view.cpuIo.cpuToIoRatio !== null} fallback="—">
               {props.view.cpuIo.cpuToIoRatio!.toFixed(2)}
@@ -125,9 +143,17 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
             <For each={props.view.cpuIo.byCommand}>
               {row => (
                 <li class="flex justify-between">
-                  <span>{row.command}</span>
+                  <span dir="ltr">{row.command}</span>
                   <span class="font-mono">
-                    {row.cpuTimeUs}µs · {row.ioBytes}B
+                    {(() => {
+                      const cpuTime = String(row.cpuTimeUs);
+                      const io = String(row.ioBytes);
+                      return format(
+                        t({
+                          comment: 'cpuTime: CPU time in microseconds; io: bytes read and written',
+                        })`${cpuTime}µs · ${io}B`,
+                      );
+                    })()}
                   </span>
                 </li>
               )}
@@ -137,12 +163,14 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
 
         {/* Models used */}
         <section class={card} data-testid="analytics-models">
-          <h2 class={heading}>Models used</h2>
+          <h2 class={heading}>{format(t`Models used`)}</h2>
           <ul class="space-y-1 text-xs text-secondary">
             <For each={props.view.models}>
               {model => (
                 <li class="flex justify-between">
-                  <span class="font-mono">{model.label}</span>
+                  <span class="font-mono" dir="ltr">
+                    {model.label}
+                  </span>
                   <span class="font-mono">{model.value}</span>
                 </li>
               )}
@@ -152,21 +180,21 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
 
         {/* Tokens */}
         <section class={card} data-testid="analytics-tokens">
-          <h2 class={heading}>Tokens</h2>
+          <h2 class={heading}>{format(t`Tokens`)}</h2>
           <p class="text-2xl font-bold text-heading" data-testid="analytics-tokens-total">
             {props.view.tokens.total}
           </p>
           <ul class="mt-2 space-y-1 text-xs text-secondary">
             <li class="flex justify-between">
-              <span>input</span>
+              <span>{inputTokensLabel()}</span>
               <span class="font-mono">{props.view.tokens.input}</span>
             </li>
             <li class="flex justify-between">
-              <span>output</span>
+              <span>{outputTokensLabel()}</span>
               <span class="font-mono">{props.view.tokens.output}</span>
             </li>
             <li class="flex justify-between">
-              <span>cached</span>
+              <span>{cachedTokensLabel()}</span>
               <span class="font-mono">{props.view.tokens.cached}</span>
             </li>
           </ul>
@@ -174,27 +202,39 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
 
         {/* Snapshots + disk footprint */}
         <section class={card} data-testid="analytics-snapshots">
-          <h2 class={heading}>Changes recorded</h2>
+          <h2 class={heading}>{format(t`Changes recorded`)}</h2>
           <p class="text-2xl font-bold text-heading">{props.view.snapshots.snapshotCount}</p>
           <p class="mt-1 text-xs text-secondary">
-            {formatSnapshotSize(props.view.snapshots.totalNominalBytes)} on disk ·{' '}
-            {formatSnapshotSize(props.view.snapshots.totalReclaimableBytes)} reclaimable
+            {(() => {
+              const onDisk = formatSnapshotSize(props.view.snapshots.totalNominalBytes);
+              const reclaimable = formatSnapshotSize(props.view.snapshots.totalReclaimableBytes);
+              return format(
+                t({
+                  comment:
+                    'onDisk: the size the recorded changes take on disk; reclaimable: the size that can be freed (both like "1.2 GB")',
+                })`${onDisk} on disk · ${reclaimable} reclaimable`,
+              );
+            })()}
           </p>
         </section>
       </div>
 
       {/* Context-size heatmap per role */}
       <section class={card} data-testid="analytics-context-heatmap">
-        <h2 class={heading}>Context-size heatmap (role × time)</h2>
+        <h2 class={heading}>{format(t`Context-size heatmap (role × time)`)}</h2>
         <Show
           when={props.view.contextHeatmap.roles.length > 0}
-          fallback={<p class="text-xs text-muted">No context-occupancy samples in scope.</p>}
+          fallback={
+            <p class="text-xs text-muted">{format(t`No context-occupancy samples in scope.`)}</p>
+          }
         >
           <div class="space-y-2">
             <For each={props.view.contextHeatmap.roles}>
               {role => (
                 <div class="flex items-center gap-2" data-testid={`analytics-heatmap-role-${role}`}>
-                  <span class="w-32 flex-shrink-0 font-mono text-xs text-secondary">{role}</span>
+                  <span class="w-32 flex-shrink-0 font-mono text-xs text-secondary" dir="ltr">
+                    {role}
+                  </span>
                   <div class="flex flex-wrap gap-1">
                     <For each={cellsForRole(props.view.contextHeatmap, role)}>
                       {cell => (
@@ -203,7 +243,16 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
                           data-testid="analytics-heatmap-cell"
                           data-role={cell.role}
                           data-time-bucket={cell.timeBucket}
-                          title={`t+${cell.timeBucket}s · occupancy ${cell.occupancy.toFixed(2)}`}
+                          title={(() => {
+                            const bucket = String(cell.timeBucket);
+                            const occupancy = cell.occupancy.toFixed(2);
+                            return format(
+                              t({
+                                comment:
+                                  'bucket: seconds since the start (t+ is "time plus"); occupancy: the context window share, 0.00 to 1.00',
+                              })`t+${bucket}s · occupancy ${occupancy}`,
+                            );
+                          })()}
                           style={{
                             'background-color': `color-mix(in oklab, var(--brand-primary) ${(intensity(cell.occupancy) * 100).toFixed(1)}%, transparent)`,
                           }}
@@ -220,34 +269,24 @@ export const AnalyticsScreen = (props: AnalyticsScreenProps) => {
 
       {/* Activity + human response */}
       <section class={card} data-testid="analytics-activity">
-        <h2 class={heading}>Session activity</h2>
+        <h2 class={heading}>{format(t`Session activity`)}</h2>
         <div class="grid grid-cols-2 gap-2 text-xs text-secondary md:grid-cols-4">
           <div>
-            <div class="text-muted">Non-idle</div>
-            <div class="font-mono text-heading">{props.view.activity.nonIdleMs} ms</div>
+            <div class="text-muted">{format(t`Non-idle`)}</div>
+            <div class="font-mono text-heading">{msLabel(props.view.activity.nonIdleMs)}</div>
           </div>
           <div>
-            <div class="text-muted">Avg turn</div>
-            <div class="font-mono text-heading">
-              {props.view.activity.avgTurnMs !== null
-                ? `${Math.round(props.view.activity.avgTurnMs)} ms`
-                : '—'}
-            </div>
+            <div class="text-muted">{format(t`Avg turn`)}</div>
+            <div class="font-mono text-heading">{optionalMs(props.view.activity.avgTurnMs)}</div>
           </div>
           <div>
-            <div class="text-muted">Avg idle</div>
-            <div class="font-mono text-heading">
-              {props.view.activity.avgIdleMs !== null
-                ? `${Math.round(props.view.activity.avgIdleMs)} ms`
-                : '—'}
-            </div>
+            <div class="text-muted">{format(t`Avg idle`)}</div>
+            <div class="font-mono text-heading">{optionalMs(props.view.activity.avgIdleMs)}</div>
           </div>
           <div>
-            <div class="text-muted">Avg human response</div>
+            <div class="text-muted">{format(t`Avg human response`)}</div>
             <div class="font-mono text-heading">
-              {props.view.humanResponse.avgResponseMs !== null
-                ? `${Math.round(props.view.humanResponse.avgResponseMs)} ms`
-                : '—'}
+              {optionalMs(props.view.humanResponse.avgResponseMs)}
             </div>
           </div>
         </div>

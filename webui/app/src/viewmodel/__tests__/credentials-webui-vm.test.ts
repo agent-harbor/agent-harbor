@@ -149,6 +149,29 @@ describe('test_credentials_webui_viewmodel', () => {
       expect(model.executors).toHaveLength(2);
       expect(model.executors.map(e => e.executor)).toEqual(['laptop', 'ci']);
     });
+
+    it('carries the raw executor id beside the label, and none for a shared lineage', () => {
+      // A caller passes the id back (a refresh); the label is translated, so a
+      // caller comparing it to the English "Shared (fleet-wide)" breaks in
+      // another locale (specs/Localization.md § Never-localized outputs).
+      const model = toCredentialRenderModel(
+        view({
+          shared: true,
+          executors: [
+            { executor: null, urgency: 'none', health: 'healthy', reactive_unauthorized: false },
+            {
+              executor: 'laptop',
+              urgency: 'none',
+              health: 'healthy',
+              reactive_unauthorized: false,
+            },
+          ],
+        }),
+      );
+      expect(model.executors.map(e => e.executor)).toEqual(['Shared (fleet-wide)', 'laptop']);
+      expect(model.executors.map(e => e.executorId)).toEqual([undefined, 'laptop']);
+      expect('executorId' in model.executors[0]!).toBe(false);
+    });
   });
 
   describe('recommendations', () => {

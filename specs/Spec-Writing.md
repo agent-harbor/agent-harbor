@@ -2509,11 +2509,11 @@ The prompts in this specification are grounded in established research and indus
 
 #### Iterative Refinement
 
-| Technique                        | Description                                                        | Source                                                                                                                            |
-| -------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
-| **Self-Refine**                  | FEEDBACK → REFINE → FEEDBACK loops achieve 95%+ reliability        | [Madaan et al., 2023 - Self-Refine](https://arxiv.org/abs/2303.17651)                                                             |
-| **Chain-of-Verification (CoVe)** | Self-verification reduces hallucinations and inconsistencies       | [Dhuliawala et al., 2023](https://arxiv.org/abs/2309.11495)                                                                       |
-| **Iterative Prompt Refinement**  | Multi-pass generation with 3-5 rounds significantly reduces errors | [Latitude Blog - Iterative Refinement Guide](https://latitude-blog.ghost.io/blog/iterative-prompt-refinement-step-by-step-guide/) |
+| Technique                        | Description                                                        | Source                                                                                                                |
+| -------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| **Self-Refine**                  | FEEDBACK → REFINE → FEEDBACK loops achieve 95%+ reliability        | [Madaan et al., 2023 - Self-Refine](https://arxiv.org/abs/2303.17651)                                                 |
+| **Chain-of-Verification (CoVe)** | Self-verification reduces hallucinations and inconsistencies       | [Dhuliawala et al., 2023](https://arxiv.org/abs/2309.11495)                                                           |
+| **Iterative Prompt Refinement**  | Multi-pass generation with 3-5 rounds significantly reduces errors | [Latitude Blog - Iterative Refinement Guide](https://latitude.so/blog/iterative-prompt-refinement-step-by-step-guide) |
 
 #### Document Generation
 

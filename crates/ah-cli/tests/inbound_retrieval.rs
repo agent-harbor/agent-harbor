@@ -218,7 +218,7 @@ impl Harness {
         session_id
     }
 
-    /// `session_id`'s notification queue, read the way `ah agent monitor`
+    /// `session_id`'s notification queue, read the way `ah agent notifications`
     /// reads it.
     async fn queue_of(&self, session_id: &str) -> Vec<NotificationEvent> {
         let store = NotificationStore::open_at_url(&format!("sqlite:{}", self.database.display()))
@@ -356,6 +356,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         origin: None,
         sub_session_launch: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

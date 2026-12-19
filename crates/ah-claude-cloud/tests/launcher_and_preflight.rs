@@ -21,6 +21,13 @@
 //! * **The canary** is a [`PreflightEnv`] answer in the preflight tests: its
 //!   real form launches a session (the launcher tests above cover that half),
 //!   and the canary's own evaluation is unit-tested in `preflight.rs`.
+//!   `canary_passes_on_push_and_the_launch_host_deletes_it` runs the host's
+//!   half for real ([`run_canary`]: real `git ls-remote` and `git push
+//!   --delete`) against a local bare repository standing in for GitHub. The
+//!   cloud session is a closure that pushes with real git; the GitHub proxy
+//!   that refuses a session's deletions is a `pre-receive` hook that refuses
+//!   deletions of pushes marked as the session's (`AH_TEST_SESSION_PUSH`),
+//!   since no cloud session or proxy can run in a test.
 //! * The account's login is a real config dir in a temp dir, read through
 //!   [`StaticLogins`] rather than the vault, which CLD-M1 provides.
 //! * The scratch and shared-clone repositories are real git repositories in
@@ -38,14 +45,16 @@ use std::time::Duration;
 
 use ah_claude_cloud::api::EventsPage;
 use ah_claude_cloud::launcher::{
-    LAUNCH_BRANCH, LaunchError, clone_dir_for, launch_in_pty, lock_clone, prepare_clone, seed_trust,
+    LAUNCH_BRANCH, LaunchError, clone_dir_for, launch_in_pty, lock_clone, prepare_clone,
+    seed_onboarding, seed_trust,
 };
 use ah_claude_cloud::login::{
     AccountLogin, AccountLogins, LoginError, REQUIRED_SCOPES, StaticLogins,
 };
 use ah_claude_cloud::preflight::{
-    CANARY, CanaryRun, GITHUB, HEADROOM, LOGIN, PreflightEnv, PreflightRequest, REPO_ACCESS,
-    newest_rate_limit, run_preflight,
+    CANARY, CanaryRemote, CanaryRun, CanarySession, GITHUB, HEADROOM, LOGIN, PreflightEnv,
+    PreflightRequest, REPO_ACCESS, canary_branch, evaluate_canary, newest_rate_limit, run_canary,
+    run_preflight,
 };
 use ah_claude_cloud::state::CloudState;
 use ah_claude_cloud::token::TokenSource;
@@ -85,6 +94,66 @@ printf 'View: https://claude.ai/code/session_01FakeLaunch?from=cli&m=0\r\n'
 printf 'Resume with: claude --teleport session_01FakeLaunch\r\n'
 exit 0
 "#;
+
+/// Claude Code 2.1.322's first run on a config dir that has not completed
+/// onboarding (captured on m1-mini on 2026-12-10,
+/// `~/ah/cloud-ops/captures/2026-12-10-claude-first-run-screen.txt`): the
+/// banner, "Let's get started." and the theme picker, which then waits for
+/// input. With onboarding done it prints the three lines.
+const FIRST_RUN_UNLESS_ONBOARDED: &str = r#"
+if [ ! -t 1 ]; then echo "Error: --cloud requires an interactive terminal." >&2; exit 1; fi
+if ! grep -q '"hasCompletedOnboarding": *true' "$CLAUDE_CONFIG_DIR/.claude.json" 2>/dev/null; then
+  printf 'Welcome to Claude Code v2.1.322\r\n\r\nLet'"'"'s get started.\r\n'
+  printf 'Choose the text style that looks best with your terminal\r\n'
+  sleep 600
+fi
+printf 'Created cloud session: Fix the flaky test\r\n'
+printf 'View: https://claude.ai/code/session_01FakeLaunch?from=cli&m=0\r\n'
+printf 'Resume with: claude --teleport session_01FakeLaunch\r\n'
+exit 0
+"#;
+
+/// CLD-M6 (live, 2026-12-10): a fresh `CLAUDE_CONFIG_DIR` stopped `claude
+/// --cloud` at its first-run screens under the pty until the 180 s launch
+/// timeout. The launcher seeds the onboarding (`hasCompletedOnboarding`, a
+/// theme) before each run, and a first-run screen that still shows ends the
+/// run at once as `onboarding_required`, never a timeout.
+#[test]
+fn a_fresh_config_dir_is_onboarded_and_a_first_run_screen_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claude = fake_claude(tmp.path(), FIRST_RUN_UNLESS_ONBOARDED);
+    let config = tmp.path().join("fresh-account");
+    std::fs::create_dir_all(&config).unwrap();
+    let clone = tmp.path().join("clone");
+    std::fs::create_dir_all(&clone).unwrap();
+
+    // Not seeded: the first-run screen is named well before the timeout.
+    let started = std::time::Instant::now();
+    let error = launch_in_pty(&claude, "task", &clone, &config, Duration::from_secs(60))
+        .expect_err("the first-run screen stops the launch");
+    assert_eq!(error.code(), "onboarding_required", "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "named, not timed out"
+    );
+
+    // Seeded (keeping what the file holds): the launch goes through.
+    std::fs::write(
+        config.join(".claude.json"),
+        r#"{"projects":{"x":{}},"theme":"light"}"#,
+    )
+    .unwrap();
+    seed_onboarding(&config).unwrap();
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config.join(".claude.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["hasCompletedOnboarding"], true);
+    assert_eq!(state["theme"], "light", "an existing theme is kept");
+    assert!(state["projects"]["x"].is_object());
+    let session = launch_in_pty(&claude, "task", &clone, &config, Duration::from_secs(60))
+        .expect("an onboarded dir launches");
+    assert_eq!(session.session_id, "session_01FakeLaunch");
+}
 
 #[test]
 fn launcher_reads_the_three_lines_from_a_fake_claude_under_a_pty() {
@@ -325,6 +394,8 @@ fn good_canary() -> Result<CanaryRun, String> {
         state: Some(CloudState::Finished),
         branch_recorded: true,
         push_seen: true,
+        branch_listed: true,
+        host_delete: Some(Ok(())),
         branch_still_listed: false,
     })
 }
@@ -553,6 +624,8 @@ async fn preflight_passes_with_a_fresh_real_reading_and_names_repo_access_failur
             state: Some(CloudState::WaitingGithub),
             branch_recorded: false,
             push_seen: false,
+            branch_listed: false,
+            host_delete: None,
             ..good_canary().unwrap()
         }),
         ..env
@@ -621,4 +694,172 @@ fn a_real_rate_limit_event_is_a_reading() {
         (0.32, Some(1_795_744_800_000))
     );
     assert_eq!(seven.status, "allowed");
+}
+
+// ---------------------------------------------------------------------------
+// The canary's host half
+
+/// A `pre-receive` hook refusing deletions: of every push when `all`, else
+/// only of pushes marked `AH_TEST_SESSION_PUSH=1` (the cloud session's,
+/// through its GitHub proxy).
+#[cfg(unix)]
+fn refuse_deletions(bare: &Path, all: bool) {
+    let guard = if all {
+        String::new()
+    } else {
+        "[ \"$AH_TEST_SESSION_PUSH\" = 1 ] || exit 0\n".to_owned()
+    };
+    let hook = bare.join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n{guard}while read old new ref; do\n  case \"$new\" in 0000000000000000000000000000000000000000)\n    echo \"deleting $ref is refused\" >&2; exit 1;;\n  esac\ndone\n"
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The fake cloud session: a clone of `bare` that pushes the default
+/// branch's tip as `branch` (when `push`), then tries to delete it as the
+/// canary prompt once asked, and is refused by the proxy.
+#[cfg(unix)]
+fn fake_session(tmp: &Path, bare: &Path, branch: &str, push: bool) -> CanarySession {
+    let work = tmp.join(format!("session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    git(
+        tmp,
+        &[
+            "clone",
+            "-q",
+            bare.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    let session_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(args)
+            .env("AH_TEST_SESSION_PUSH", "1")
+            .reliable_output()
+            .unwrap()
+    };
+    if push {
+        let pushed = session_git(&["push", "-q", "origin", &format!("main:refs/heads/{branch}")]);
+        assert!(
+            pushed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pushed.stderr)
+        );
+        let deleted = session_git(&["push", "-q", "origin", "--delete", branch]);
+        assert!(
+            !deleted.status.success(),
+            "the proxy refuses a session's deletion"
+        );
+    }
+    CanarySession {
+        session_id: Some("session_01Canary".into()),
+        state: Some(CloudState::Finished),
+        branch_recorded: push,
+        push_seen: push,
+    }
+}
+
+/// CLD-M6: cloud sessions can push but cannot delete branches (their GitHub
+/// proxy refuses deletions and tags; measured in the November 2026 manual
+/// run). The canary passes when the session pushed `claude/canary-<account>`
+/// and the launch host, with its own git credentials, deleted it. A delete
+/// the host cannot make fails the check and names the branch. A leftover
+/// branch from an earlier run is deleted before the session starts, so it
+/// can never stand in for a push the session did not make.
+#[cfg(unix)]
+#[tokio::test]
+async fn canary_passes_on_push_and_the_launch_host_deletes_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (bare, _main, _topic) = upstream(tmp.path());
+    refuse_deletions(&bare, false);
+    let branch = canary_branch("acct-a");
+    let remote = CanaryRemote::new(bare.to_str().unwrap()).unwrap();
+
+    let run = run_canary(&remote, &branch, || async {
+        Ok(fake_session(tmp.path(), &bare, &branch, true))
+    })
+    .await
+    .unwrap();
+    assert!(run.branch_listed, "{run:?}");
+    assert_eq!(run.host_delete, Some(Ok(())));
+    assert!(!run.branch_still_listed);
+    let detail = evaluate_canary("acct-a", Ok(&run)).unwrap();
+    assert!(detail.contains("the launch host deleted it"), "{detail}");
+    assert!(!remote.listed(&branch).unwrap(), "the branch is gone");
+
+    // A leftover branch (an earlier run whose delete failed) is deleted
+    // first: a session that does not push then fails the check.
+    git(
+        tmp.path(),
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "update-ref",
+            &format!("refs/heads/{branch}"),
+            "refs/heads/main",
+        ],
+    );
+    assert!(remote.listed(&branch).unwrap());
+    let run = run_canary(&remote, &branch, || async {
+        Ok(fake_session(tmp.path(), &bare, &branch, false))
+    })
+    .await
+    .unwrap();
+    assert!(!run.branch_listed, "{run:?}");
+    assert!(evaluate_canary("acct-a", Ok(&run)).unwrap_err().contains("did not push"));
+
+    // A remote that refuses the host's deletion too: the check fails and
+    // names the branch, which stays listed.
+    let protected_dir = tempfile::tempdir().unwrap();
+    let (protected, _, _) = upstream(protected_dir.path());
+    refuse_deletions(&protected, true);
+    let remote = CanaryRemote::new(protected.to_str().unwrap()).unwrap();
+    let run = run_canary(&remote, &branch, || async {
+        Ok(fake_session(
+            protected_dir.path(),
+            &protected,
+            &branch,
+            true,
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(run.host_delete, Some(Err(_))), "{run:?}");
+    assert!(run.branch_still_listed);
+    let failed = evaluate_canary("acct-a", Ok(&run)).unwrap_err();
+    assert!(
+        failed.contains("could not delete") && failed.contains(&branch),
+        "{failed}"
+    );
+    assert!(
+        failed.contains("remote rejected"),
+        "git's reason is kept: {failed}"
+    );
+
+    // A leftover the host cannot delete stops the canary before a session.
+    let launched = std::sync::atomic::AtomicBool::new(false);
+    let error = run_canary(&remote, &branch, || async {
+        launched.store(true, Ordering::SeqCst);
+        Ok(fake_session(
+            protected_dir.path(),
+            &protected,
+            &branch,
+            true,
+        ))
+    })
+    .await
+    .unwrap_err();
+    assert!(error.contains("leftover"), "{error}");
+    assert!(
+        !launched.load(Ordering::SeqCst),
+        "no session after a failed leftover delete"
+    );
 }

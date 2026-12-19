@@ -1007,6 +1007,83 @@ describe('ApiClient', () => {
       vi.unstubAllGlobals();
     });
 
+    it('getInvitationDetails GETs the token path, without the CSRF header, and a 404 throws with its status', async () => {
+      const details = {
+        orgName: 'Acme Corp',
+        orgSlug: 'acme',
+        email: 'alice@example.com',
+        role: 'member',
+        expiresAt: '2026-12-31T00:00:00.000Z',
+        status: 'pending',
+      };
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(okJson(details))
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          statusText: 'Not Found',
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify({ error: 'Invitation not found' }),
+          json: async () => ({ error: 'Invitation not found' }),
+        });
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=csrf-secret-123' });
+
+      await expect(client.getInvitationDetails('tok/1')).resolves.toEqual(details);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/auth/invite/tok%2F1');
+      expect(init.method).toBe('GET');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined();
+
+      await expect(client.getInvitationDetails('gone')).rejects.toMatchObject({ status: 404 });
+
+      vi.unstubAllGlobals();
+    });
+
+    it('signOutBrowser POSTs the logout path with the CSRF header and does not follow its redirect', async () => {
+      const answer = (status: number, type: ResponseType = 'basic') => ({
+        ok: status >= 200 && status < 300,
+        status,
+        type,
+        statusText: '',
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => '{"error":"refused"}',
+        json: async () => ({ error: 'refused' }),
+      });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(answer(0, 'opaqueredirect'))
+        .mockResolvedValueOnce(answer(303))
+        .mockResolvedValueOnce(answer(401))
+        .mockResolvedValueOnce(answer(500));
+      const client = new ApiClient({
+        baseUrl: 'http://example.test/api/v1',
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      vi.stubGlobal('document', { cookie: '__Host-ah_csrf=csrf-secret-123' });
+
+      // The browser's opaque redirect, a runtime's raw 303, and no session left all resolve.
+      await expect(client.signOutBrowser()).resolves.toBeUndefined();
+      await expect(client.signOutBrowser()).resolves.toBeUndefined();
+      await expect(client.signOutBrowser()).resolves.toBeUndefined();
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://example.test/api/v1/auth/logout');
+      expect(init.method).toBe('POST');
+      expect(init.redirect).toBe('manual');
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>)['X-CSRF-Token']).toBe('csrf-secret-123');
+
+      // A server error is not a sign-out.
+      await expect(client.signOutBrowser()).rejects.toMatchObject({ status: 500 });
+
+      vi.unstubAllGlobals();
+    });
+
     it('verifyEmail issues a GET to the token path and omits the CSRF header (non-mutating)', async () => {
       const fetchMock = vi.fn().mockResolvedValue(okJson({ message: 'Email verified' }));
       const client = new ApiClient({

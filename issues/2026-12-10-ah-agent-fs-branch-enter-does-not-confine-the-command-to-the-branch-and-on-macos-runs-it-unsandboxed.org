@@ -1,0 +1,91 @@
+#+TITLE: ah agent fs branch enter does not confine the command to the branch: on macOS it builds a Seatbelt profile, discards it and runs the command unsandboxed
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: =crates/ah-cli/src/agent/fs.rs= (=AgentHarborFsCommands::branch_enter=)
+  :spec: =specs/AgentHarborFS/AgentHarborFS-CLI.md= (Command Overview, "Behavior and Core Mapping": branch enter); =specs/AgentHarborFS/Branch-Directory-Architecture.md=
+  :kind: gap
+  :severity: high
+  :class: security
+  :source: audit-ah-ahfs, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =branch_enter= (=crates/ah-cli/src/agent/fs.rs:893@3ea0520f05=) checks that
+  =<MOUNT>/branches/<BRANCH_ID>= exists. What it does next depends on the platform:
+
+  - macOS (=fs.rs:983-1030@3ea0520f05=): it builds a Seatbelt profile and
+    binds it to an unused variable (=let _profile = SbplBuilder::new()...build();=,
+    =fs.rs:995=), then runs the command with plain =std::process::Command=. The only
+    confinement is =current_dir(&branch_path)=. The code's own comment says so:
+    "For now, we fall back to simple execution with cwd set to branch directory"
+    and "TODO: Integrate with ah-macos-launcher for full sandbox-exec support"
+    (=fs.rs:1006,1016=).
+  - Linux (=fs.rs:927-980=): it starts =sandbox_core::Sandbox= with user, mount,
+    PID, UTS, IPC and network namespaces. The branch appears only as
+    =ProcessConfig.working_dir= (=fs.rs:953=); there is no =filesystem_config=,
+    root change or overlay (=agentharborfs_overlay: None=). The process therefore
+    sees the host's whole filesystem, including =<MOUNT>/= itself, every other
+    =<MOUNT>/branches/<id>/= and the real workspace.
+  - Every other platform, Windows included (=fs.rs:1032-1060=): plain
+    =Command::new(program).current_dir(&branch_path)=, with the debug line
+    "Executing command without sandbox (unsupported platform)".
+
+  The comment "M12: Full sandbox integration for process isolation"
+  (=fs.rs:924=) suggests the isolation is done. But
+  =milestones/AgentHarborFS/Branch-Directory-Architecture.plan.org= still has M9
+  ("Modify branch_enter() to use sandbox infrastructure ... Target: Invoke
+  platform sandbox with /mount/branches/<id>/ as root") and M12 (Sandbox
+  Integration) at =:status: planned=.
+
+  Severity: security-relevant; the spec promises the process "sees only the
+  branch's filesystem view"; on macOS and Windows nothing is sandboxed at all,
+  and on Linux the host filesystem, every other branch and the unbranched
+  workspace stay reachable. Nothing tells the user.
+
+* Expected
+
+  =specs/AgentHarborFS/AgentHarborFS-CLI.md:28-30@3ea0520f05=: "Enter a branch by
+  launching a sandboxed process with the branch directory as root. Uses the
+  sandbox infrastructure". =AgentHarborFS-CLI.md:70-74@3ea0520f05=: "launches a
+  sandboxed process with =<MOUNT>/branches/<BRANCH_ID>/= as root: ... macOS: Via
+  sandbox infrastructure ... Windows: Maps branch to drive letter or uses container
+  isolation ... The sandbox ensures the process sees only the branch's filesystem
+  view." The spec states this as current behaviour. Neither that spec nor this
+  command says that the isolation is pending.
+
+  Until the command confines the process, it should refuse on platforms where it
+  cannot (or say so on stderr). Alternatively the spec should mark the command
+  as not isolating.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  The =ah branch enter= / =ah branch exec= view (=crates/ah-cli/src/branch_context.rs=)
+  is a different command with its own path-preserving view. This issue concerns
+  only the =ah agent fs branch enter= plumbing command. A related issue on its
+  output and flags is
+  =issues/2026-12-10-three-specs-give-three-different-ah-agent-fs-branch-and-snapshot-command-surfaces-and-none-matches-the-cli.org=.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  On macOS, mount AgentHarborFS, create a branch, then run
+  =ah agent fs branch enter <id> --mount <M> -- sh -c 'cat ~/.ssh/known_hosts; ls <M>/branches'=.
+  The command reads files outside the branch and lists the other branches. On
+  Linux, =... -- ls <M>/branches <workspace>= lists sibling branches and the
+  unbranched workspace.
+
+  A test: after =branch enter=, the command must not be able to stat
+  =<M>/branches/<other-id>= or a host path outside the branch. Run it on every
+  platform the command builds for.

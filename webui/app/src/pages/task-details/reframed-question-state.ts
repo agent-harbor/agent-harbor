@@ -16,6 +16,8 @@ import { createEffect, createMemo, createSignal, on, type Accessor } from 'solid
 import type { FeedbackResponseItem, InboxItem, SessionStatus } from '@agent-harbor/rest-client';
 import type { ActiveAgent } from '@agent-harbor/webui-shared/components/task-details/agent-roles';
 import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
+import { hasSession } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import type { InboxContextValue } from '../../contexts/InboxContext';
 import {
@@ -71,7 +73,8 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
   const [focusFormOf, setFocusFormOf] = createSignal<string | null>(null);
   createEffect(() => {
     const item = inbox?.current();
-    if (!item || !deps.active() || !inbox?.arrivedByNavigation()) return;
+    // A task page's question belongs to a session's item; a note's item has none.
+    if (!item || !hasSession(item) || !deps.active() || !inbox?.arrivedByNavigation()) return;
     if (landedOn === item.id) return;
     const questions = deps.focusedFeedbackRequests();
     const question =
@@ -242,7 +245,7 @@ export function createReframedQuestionState(deps: ReframedQuestionDeps) {
     const managerAgent: ActiveAgent = {
       ...(listedAgent(reframed.sessionId ?? '') ?? {
         id: reframed.sessionId ?? 'manager',
-        label: 'Manager',
+        label: format(t({ comment: 'The Manager agent' })`Manager`),
         status: 'running' as const,
       }),
       role: 'manager',

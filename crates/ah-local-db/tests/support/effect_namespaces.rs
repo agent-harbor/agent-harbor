@@ -193,6 +193,7 @@ async fn test_session_supervision_effect_namespaces_isolate_tenants_and_sessions
                     let authority = store.claim_recovery(&session, 0, "namespaced-owner", 60, RecoveryCause::AgentCrash).await?.authority.context("recovery authority")?;
                     let recovery_root = format!("recovery:{root}");
                     let instruction = crash_instruction(&session, authority.recovery_attempt, None);
+                    record_crash_evidence(store, &session).await?;
                     let attempt = store.record_recovery_attempt(&session, &authority, RecoveryCause::AgentCrash, &recovery_root, Some(&instruction)).await;
                     if second {
                         assert!(attempt.is_err(), "same tenant recovery root must not bind another session");

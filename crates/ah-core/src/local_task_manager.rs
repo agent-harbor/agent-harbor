@@ -2632,6 +2632,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::BudgetOverrideApproved(_) => {
                             "BudgetOverrideApproved".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::BudgetConstraintExpired(_) => {
+                            "BudgetConstraintExpired".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
                             "DispatcherRestarted".to_string()
                         }
@@ -2689,6 +2692,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
                             "SessionAwaitingInputKind".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbedReason(_) => {
+                            "ProxyRateLimitAbsorbedReason".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionResumedKind(_) => {
+                            "SessionResumedKind".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
                             "SessionGitCommitAttributed".to_string()
                         }
@@ -2731,8 +2740,26 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
                             "RunnerReport".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyOverloadHold(_) => {
+                            "ProxyOverloadHold".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::OverloadResume(_) => {
+                            "OverloadResume".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::AntiHalting(_) => {
+                            "AntiHalting".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionAccountHandoff(_) => {
                             "SessionAccountHandoff".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::CommandHandedToPerson(_) => {
+                            "CommandHandedToPerson".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::CommandReturned(_) => {
+                            "CommandReturned".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionSupervision(_) => {
+                            "SessionSupervision".to_string()
                         }
                     };
                     tracing::trace!(
@@ -4021,6 +4048,21 @@ pub(crate) fn budget_approved_message(
     )
 }
 
+/// The log line of a [`BudgetConstraintExpired`] event, shared by the local
+/// and REST task managers.
+///
+/// [`BudgetConstraintExpired`]: ah_rest_api_contract::SessionEvent::BudgetConstraintExpired
+pub(crate) fn budget_constraint_expired_message(
+    event: &ah_rest_api_contract::SessionBudgetConstraintExpiredEvent,
+) -> String {
+    format!(
+        "budget hold cleared: the {} {} {} ceiling no longer blocks the session",
+        String::from_utf8_lossy(&event.scope),
+        String::from_utf8_lossy(&event.window),
+        String::from_utf8_lossy(&event.unit),
+    )
+}
+
 /// Convert a SessionEvent from the REST API contract to a core SessionEvent
 fn convert_api_session_event(
     api_event: ah_rest_api_contract::types::SessionEvent,
@@ -4076,6 +4118,12 @@ fn convert_api_session_event(
         ApiSessionEvent::BudgetOverrideApproved(event) => Some(SessionEvent::Log {
             level: LogLevel::Info,
             message: budget_approved_message(&event),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
+        ApiSessionEvent::BudgetConstraintExpired(event) => Some(SessionEvent::Log {
+            level: LogLevel::Info,
+            message: budget_constraint_expired_message(&event),
             tool_execution_id: None,
             ts: datetime_ts,
         }),
@@ -4376,9 +4424,16 @@ fn convert_api_session_event(
         // A session-silence incident (HD-AREQ2) is an anti-halting fact the
         // AHR reader and the notification channel carry, not a timeline item.
         | ApiSessionEvent::ProxySilence(_)
+        // A held provider-overload sequence and its resume episodes
+        // (HD-AREQ6) travel the same way.
+        | ApiSessionEvent::ProxyOverloadHold(_)
+        | ApiSessionEvent::OverloadResume(_)
+        | ApiSessionEvent::AntiHalting(_)
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | ApiSessionEvent::SessionResumedKind(_)
         | ApiSessionEvent::InvestigationVerdict(_)
         // Badge attribution facts feed analytics, not the timeline.
         | ApiSessionEvent::SessionGitCommitAttributed(_)
@@ -4396,6 +4451,7 @@ fn convert_api_session_event(
         // and never recomputed here.
         ApiSessionEvent::PreventedHalts(event) => Some(SessionEvent::PreventedHalts {
             count: event.count,
+            leaves: event.leaves.iter().map(Into::into).collect(),
             ts: datetime_ts,
         }),
         // A usage record (LRC-AREQ1) is bridged 1:1, as
@@ -4416,6 +4472,14 @@ fn convert_api_session_event(
         // A runner's report travels the same way (Agent Session Supervision
         // §3.3); never an event of its own.
         ApiSessionEvent::RunnerReport(_) => None,
+        // A command handed to a person and its return (ICH1 D0) feed the
+        // inbox's `interactive_command` item, which the REST server folds
+        // from the session's events; the in-process task model has no view
+        // of them yet, so they are not bridged.
+        ApiSessionEvent::CommandHandedToPerson(_) | ApiSessionEvent::CommandReturned(_) => None,
+        // A supervision record (Agent Session Supervision §10.1); the
+        // in-process task model has no view of it.
+        ApiSessionEvent::SessionSupervision(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the

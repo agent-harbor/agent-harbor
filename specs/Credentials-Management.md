@@ -191,6 +191,9 @@ ah credentials add codex
 
 # Add Grok from a deterministic xAI API key fixture
 XAI_API_KEY=xai-... ah credentials add grok metered-xai
+
+# Add a Meta API key for Muse Code, read from stdin (or typed without echo)
+ah credentials add muse meta-key < meta-api-key.txt
 ```
 
 **Process Flow:**
@@ -215,6 +218,12 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   `grok login --device-auth`, but AH's current `credentials add` command surface has no Grok-specific
   device-auth method flag; CI should use the API-key path or run native Grok login separately and
   then import the resulting `auth.json`.
+- **Muse Code**: no login flow runs. `ah credentials add muse NAME` stores a **Meta API key**,
+  read as one line from stdin or, on a terminal, typed without echo (CRED-AREQ11); never from an
+  argument or the environment. It is stored as Muse's own `{"api_key": …}` entry, a static key
+  sealed for every device of the vault, and `ah muse` projects it into the launch home's
+  `.config/muse/auth.json`. A Meta-account login is imported (`ah credentials import muse`), not
+  added. See [Credential-Automation.md](Credential-Automation.md) CRED-AREQ14.
 - **OpenCode**: no acquisition flow (`ah credentials add opencode` is refused); sign in with
   `opencode auth login`, then `ah credentials import opencode` stores one account per login
   OpenCode keeps in `auth.json` (or `OPENCODE_AUTH_CONTENT`): Zen and Go keys, the Copilot login
@@ -428,6 +437,11 @@ ah credentials import claude personal
 # Import Grok credentials from $GROK_HOME/auth.json or ~/.grok/auth.json
 ah credentials import grok work
 
+# Import Muse Code's login from ${XDG_CONFIG_HOME:-~/.config}/muse/auth.json,
+# or from a file of its own
+ah credentials import muse work
+ah credentials import muse work --secret-file "$D/config/muse/auth.json"
+
 # Import with encryption
 ah credentials import --encrypted codex sensitive
 ```
@@ -440,6 +454,27 @@ ah credentials import --encrypted codex sensitive
 - **Grok**: Reads from `$GROK_HOME/auth.json` when set, otherwise `~/.grok/auth.json`; if neither
   exists, `XAI_API_KEY` or `GROK_CODE_XAI_API_KEY` can be imported as deterministic metered xAI
   API-key credentials.
+- **Muse Code**: Reads Muse's file-backend `auth.json`: `$XDG_CONFIG_HOME/muse/auth.json` when
+  `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/muse/auth.json`, or the file
+  `--secret-file` names. It stores the `providers.meta` entry verbatim: a Meta API key (static,
+  sealed for every device) or a Meta-account login (`mechanism: "oauth"` with `obtained_via`),
+  which stays on this device, single holder, until the measurement of CRED-AREQ14 shows that
+  sharing it is safe. Any `schema_version` but 1, and an entry of another shape, are refused. The
+  source file is only read: its contents, mode and mtime are unchanged. Muse's Keychain item
+  (macOS default) and Secret Service item are not read (their names are unknown, Muse.md Q5);
+  when no file login is found the import is refused with the command that signs Muse in once
+  more into a temporary file, leaving the existing login untouched, and imports it:
+
+  ```bash
+  D=$(mktemp -d) && \
+    XDG_CONFIG_HOME="$D/config" XDG_DATA_HOME="$D/data" XDG_CACHE_HOME="$D/cache" TBH_CREDENTIAL_BACKEND=file muse login && \
+    ah credentials import muse NAME --secret-file "$D/config/muse/auth.json"; \
+    rm -r "$D"
+  ```
+
+  `--secret-file` is refused with any other agent. See
+  [Credential-Automation.md](Credential-Automation.md) § Muse Code: an API key and a
+  Meta-account login.
 
 **Key-first onboarding for coding-plan providers (🚧 proposed).** Kimi, GLM and MiniMax token plans
 authenticate with a static key or a long-lived issued token, so the proposed onboarding is key-first:
@@ -718,8 +753,8 @@ of its own; in particular the managed home's stored `claude setup-token` is not
 given to a host-home Claude launch. This fallback exists for agents whose
 logins still stay per host, which in practice means Codex and Grok when they
 have no registry account. The same fallback applies, whatever the registry
-holds, to an agent that has no host-home carrier yet (below) and to a
-sandboxed host-home launch, since neither can be given a projected account.
+holds, to an agent that has no host-home carrier yet (below), since it cannot
+be given a projected account.
 With `--llm-api-proxy-url`, the proxy session uses whichever credential was
 chosen. When the agent keeps its host login and the session's governed
 repositories restrict LLM providers or accounts, the launch is refused with
@@ -854,9 +889,51 @@ Without `--account`, an agent or an account that cannot be projected keeps
 the host login: an OpenCode OAuth account the launch chose itself is skipped
 (logged) for the host login. (Before HL12 agy had no carrier and was never
 auto-selected; a one-shot agy launch on a host without its own agy login
-then failed with "no login found" although the registry held an account.) A sandboxed launch
-with `--account` is refused too, because the projection directory is released
-only by a launcher that waits for its agent.
+then failed with "no login found" although the registry held an account.)
+
+**A sandboxed host-home launch chooses, takes `--account` and projects like an
+unsandboxed one** (operator ruling, 2026-12-07: "(a) is the GENERAL rule. Every
+sandboxed host-home launch selects a stored account by the policy, as an
+unsandboxed one does, and `--account` is accepted there"; the operator,
+2026-12-07: "Regular runs of the third-party agent harnesses can access their own
+credentials files. These are expiring credentials. They are not a big prize for an
+attacker"). The account is projected into its projection home as above, and
+reaches the agent by the carrier in the table:
+
+- **Carried in the environment** (Claude's setup token and claude.ai login,
+  OpenCode, Amp). Agent Harbor reads the projected file itself, before the
+  sandbox starts, and hands the agent only the variable; for a claude.ai login
+  it refreshes an expired token first and passes the access token as
+  `ANTHROPIC_AUTH_TOKEN`. Nothing inside the sandbox reads the projection home.
+- **Carried in a directory the agent reads** (Codex's `CODEX_HOME`, Grok's
+  `GROK_HOME`, agy's `HOME` mirror). The launch's own projection home, and no
+  other, is readable and writable inside the sandbox: the agent refreshes its
+  login there, and a rotating refresh token must land where the launch
+  re-imports it. Every other projection home stays hidden: the projection root
+  is withheld from the sandbox and only the launch's home is carried through it
+  (on Linux a bind of that one directory; on macOS a Seatbelt allowance for that
+  one subpath under a denial of the root).
+
+**Cleanup is the launcher's.** A host-home launch holding a projection never
+replaces itself with its agent: sandboxed or not, the launcher waits for the
+agent, re-imports what the agent refreshed and releases the home when it exits.
+A launch nobody waits on (its launcher killed) leaves a registration whose
+process is gone; the next host-home launch reclaims it, re-importing the
+refresh and deleting the home, as for an unsandboxed launch
+([§ above](#stored-accounts-with-the-host-home)).
+
+**A hardened option, not taken.** An interposer could serve only the projected
+file to the agent and nothing else. Today it would not help: Claude Code never
+reads the file (Agent Harbor does, outside the sandbox), the shim that reaches
+an agent's own process is the command-trace shim, which does not hook file
+access, and on macOS dyld drops the injection for the hardened-runtime `claude`
+binary. Building it would cost a single-path open/read/stat hook with an
+fd consistent under `fstat`, handling of the agent's rewrite on refresh, and
+keeping it out of child processes (estimated 500-900 lines in the shim crate
+plus wiring), and it would work only for dynamically linked agents on Linux
+and Windows.
+
+_Approved 2026-12-07 by ZK (sandboxed host-home accounts, v2)._
 
 In an isolated launch (`--home-isolation isolated`) the account lands where the
 agent reads it in its AH-managed home: OpenCode's
@@ -2259,15 +2336,19 @@ made no inference request yet is the manager's proposal, not the operator's word
     (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
     answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
     A session that has made no inference request counts for 30 minutes after it was issued
-    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    (proposed). The time survives a proxy restart with the session: the proxy keeps it in a file of
+    its own beside the session's record, so a proxy rolled back to a version that does not know it
+    still loads the record (a missing or unreadable file counts as no inference yet). The continuing affinity of an
     AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
     unchanged.
   - _Rationale_: a session waiting for its user is not load on the account, and a session that
     only reconnects or answers auth requests is not working; counting either against the cap
     turns working accounts away (LSM8 D13).
-  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule; a
-    proposed split of it by idle bucket (EWS14) shows how many live sessions are within 5 minutes,
-    30 minutes and 3 hours of their last inference.
+  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule;
+    `ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4, approved by
+    observability-mgr on 2026-12-07) shows how many of them are within 5 minutes (`lt_5m`), 30
+    minutes (`lt_30m`) and 3 hours (`lt_3h`) of their last inference, in cumulative buckets; a
+    session live only by the grace is in none (Remote-LLM-Proxy.md, the metrics table).
 
 #### Design invariants (structural, must hold in any implementation)
 
@@ -2372,7 +2453,8 @@ zero imposes nothing.
 supply: it keeps today's behavior for the account, and the reserve is computed on `granted`
 accounts only (conservative for the model, neutral for the others). A model with no `granted`
 account, no calibrated capacity ([Capacity units](#mas-forecast)) or no usable forecast has no
-plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note.
+plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note; the
+status surfaces report such a model as unplanned ([Observability](#mas-integration)), never as protected.
 
 _Research flag (2026-10-25, [C2, C3](#mas-research)): the map's `access` cannot say that a model is
 reachable only by paying usage credits (Claude Fable and the 1M-token context, by plan and seat) or
@@ -2818,13 +2900,14 @@ the account's credential, never traffic of a session.
 
 ##### Provider scope
 
-| Provider              | Status in this section                                                                                                                                                                                                                                                                                                                   | Supply                         | Claim            |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ---------------- |
-| Codex (ChatGPT login) | **Confirmed in code** (`EV34`); behavior of the provider unverified                                                                                                                                                                                                                                                                      | `available_count` and the list | The consume call |
-| Codex (API key)       | No reset credits: Codex requires a ChatGPT login for them (`account_processor/rate_limit_resets.rs:108-112`)                                                                                                                                                                                                                             | 0                              | Never            |
-| Claude                | Not available. The only lead is an unconfirmed A/B `/limit-reset` in the client; the documented offer is redeemed on the web and the help page says the button is not in Claude Code ([question 10](#data-contract-questions-for-account-limits)). Optional provider-specific adapter later, only after a probe and an operator decision | 0 (unknown, no read)           | Never            |
-| Gemini                | None found: no reset-credit code in `third-party/gemini-cli` at `76e4d7c04`                                                                                                                                                                                                                                                              | 0                              | Never            |
-| xAI, agy, others      | None found                                                                                                                                                                                                                                                                                                                               | 0                              | Never            |
+| Provider              | Status in this section                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Supply                                                                                                                                                                                                       | Claim                                                                                                              |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| Codex (ChatGPT login) | **Confirmed in code** (`EV34`); behavior of the provider unverified                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `available_count` and the list                                                                                                                                                                               | The consume call                                                                                                   |
+| Codex (API key)       | No reset credits: Codex requires a ChatGPT login for them (`account_processor/rate_limit_resets.rs:108-112`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 0                                                                                                                                                                                                            | Never                                                                                                              |
+| Claude (full login)   | The `cedar_ember` grant program (Claude Code 2.1.322 reads it and claims through it; claims on claude.ai's usage page measured live 2026-12-10). Claimed **automatically by the cloud launcher under [CLD-AREQ17](3rd-Party-Agents/Claude-Code-Web.md#requirements-ah-cloud-cld-areq) (operator, 2026-12-10)**: only while cloud work is queued, cloud sessions can be started, the account is at its limit, and its natural reset is more than 4 hours away; every claim is logged ([Claude-Code-Web.md § Design: banked resets](3rd-Party-Agents/Claude-Code-Web.md#design-banked-resets-cld-m10-cld-m11)) | The grants of claude.ai's `usage?cedar_ember=1` (`resets_left`, `ends_at`, `usable_now`), read through the account's web session (the full login's bearer route answers none); 0 for selection (`MAS-INV26`) | `POST /api/organizations/{org}/reset_rate_limits`, the usage page's own claim, sent from the account's web session |
+| Claude (setup token)  | No read: `/api/oauth/usage` needs `user:profile`, which a setup token lacks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 0                                                                                                                                                                                                            | Never                                                                                                              |
+| Gemini                | None found: no reset-credit code in `third-party/gemini-cli` at `76e4d7c04`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | 0                                                                                                                                                                                                            | Never                                                                                                              |
+| xAI, agy, others      | None found                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | 0                                                                                                                                                                                                            | Never                                                                                                              |
 
 A provider joins only by an explicit entry in the provider table of the reset adapter, with its own
 probe and operator decision (OD-35); an unknown provider has supply 0 and cannot claim, which is the
@@ -3006,9 +3089,12 @@ has value that a claim throws away), and credits must be used before they expire
   `MAS-AREQ7` is pulled earlier, $N_{\text{eff}} = \min\big(N,\ 7(1-\theta_k),\ \text{days to expiry} - \text{guard} - 1/b\big)$, and its overdue
   boost is steeper ($\tau/2$), so the credit is claimed at its best time. Admission still dominates ([E28](#mas-register)); the
   pull applies only when the account can reach depletion before the credit expires (the last 48 hours of its own burn).
-- _Providers._ Codex ChatGPT logins: automatic. Claude: the policy is defined, but supply stays 0 and the planner only advises
-  until a browser-automation adapter (a Claude offer is redeemed on the web or Desktop, with no API) passes its probe and the operator
-  approves it. Gemini, xAI, agy and others: none (OD-35).
+- _Providers._ Codex ChatGPT logins: automatic, by this planner. Claude full logins: automatic, by the cloud launcher and not by
+  this planner, under the operator's rule of 2026-12-10 ([CLD-AREQ17](3rd-Party-Agents/Claude-Code-Web.md#requirements-ah-cloud-cld-areq)):
+  a claim is made only while cloud work is queued, cloud sessions can be started, the account is at its limit and its natural
+  reset is more than 4 hours away, and accounts whose grants expire soonest are drained first. The claim follows this section's
+  execution rules (the request id persisted before the send, one open claim per account, an unknown outcome freezing the account)
+  and its audit events; its state machine is `ah_credentials::claude_reset_claim`. Gemini, xAI, agy and others: none (OD-35).
 - _Failure modes to test:_ the shift semantics differ from the assumption; Codex limit collectors are blind (their series
   stopped on 2026-11-03), so reachability cannot be computed; several accounts depleting together hit the 2-per-day cap
   (claim in order of the smallest $d$); the operator spends a credit by hand in the Codex TUI while the planner is about to claim;
@@ -3170,17 +3256,16 @@ probe ever calls consume**, and none sends the reserve header. How a claim chang
 only be learned from a claim the operator makes by hand (recorded passively, question 52), never
 from a probe.
 
-_Cross-reference (2026-10-26, account-limits milestone AL27; append-only, no decision row is
-changed):_ the read of D2's reset-credit part is implemented in
-[Account-Limits-Dashboard.md § Banked resets](Account-Limits-Dashboard.md#banked-resets): per
-account, `available_count` with its `as_of_ms` (`observed_at_ms`) and source, from the usage
-body only (no list read, OD-33; no claim; no reserve header, `MAS-INV22`), served as
-`reset_credits` on REST. It also reads Claude's limit resets from the Claude Code 2.1.300
-bundle's view of its `/api/oauth/usage` body (`juniper_tide`, `cedar_ember`; mapping unconfirmed,
-`confirmed: false`), and records that `anthropic-ratelimit-unified-representative-claim` names
-the binding window, not a grant; Claude's claim is `POST
-/api/organizations/{orgId}/reset_rate_limits`, which no read path calls. The selection snapshot
-still counts banked supply as 0 (`MAS-INV26` is this spec's to apply).
+_Cross-reference (account-limits milestones AL27 and CLD-M10):_ the read of D2's reset-credit part
+is implemented in [Account-Limits-Dashboard.md § Banked resets](Account-Limits-Dashboard.md#banked-resets):
+per account, `available_count` with its `as_of_ms` (`observed_at_ms`) and source, from the usage
+body only (no list read, OD-33; no reserve header, `MAS-INV22`), served as `reset_credits` on
+REST. It also reads Claude's `juniper_tide` and `cedar_ember` members (mapping unconfirmed,
+`confirmed: false`), with every grant's expiry and the soonest expiry stored as the banked-expiry
+row, and records that `anthropic-ratelimit-unified-representative-claim` names the binding window,
+not a grant. No read path claims. Claude's claim, `POST /api/organizations/{orgId}/reset_rate_limits`,
+is sent only by the cloud launcher's claim under CLD-AREQ17 (the Claude row of [Provider scope](#mas-reset-credits)).
+The selection snapshot still counts banked supply as 0 (`MAS-INV26` is this spec's to apply).
 
 ##### Design element records (`E25`..`E27`)
 
@@ -4516,7 +4601,10 @@ above, so a switching non-pinned session avoids holders.
 the pool, the hold per account and the floor, days to the next checkpoint, the cover $N_a$, the
 forecast $Q_{p50}/Q_{p90}$ against the demand so far this window, `confidence`, plan age, mode, and
 the last decisions (`ReserveProtected` and `ReserveBreached` counts), and `reserve_infeasible`
-or `reserve_underfunded` (holds drained below the floor by bound sessions) when raised. Metrics:
+or `reserve_underfunded` (holds drained below the floor by bound sessions) when raised. A scarce
+model with no plan is shown as `unplanned`, with the inputs it lacks (no `granted` account, no
+calibrated capacity, no usable forecast) and its pool, so its access is never shown as protected
+(`MAS-AREQ1`). Metrics:
 forecast coverage and pinball loss per model, breaches per day, and `model_cut_off` events (the
 outcome that `MAS-AREQ1` forbids). Audit events `reserve_plan_computed`, `reserve_hold_applied`,
 `reserve_breached` and `reserve_infeasible` carry model id, account id, amounts and plan epoch,
@@ -5087,7 +5175,7 @@ days))`, and `O` the time from the target to the reset. While the account still 
 | `MAS-INV28` | **The expiry preference only reorders.** The overdue boost ranks the candidates that every earlier stage of `MAS-INV1` admitted. It never adds a candidate, never lifts an exclusion or an admission refusal, never changes a named, affinity or hint binding, is finite and bounded by `B` (`MAS-INV10`), and is the neutral value (0) with no weekly reading, before the target, or below the floor.                                                                                                                                                                                                                                                                                                                                                                                                  | AREQ7, CON3, INV2, INV4                 |
 | `MAS-INV29` | **The hub holds no state that cannot be derived from its database.** Everything the hub decides or remembers for planning, admission and claims (the planner owner and its `(owner, term, epoch)` lineage, the limit book, the admission owner and the opened-session ledger it serializes, the persisted claim idempotency ids, queue reservations) is a row of the database or a pure function of rows. A hub that is stopped, killed or replaced and restarted on the same database reaches the same decisions, so hub availability is database availability; a hub that shares its database with another learns of the other hub's changes through the database's change channel, holds each singleton job (the planner owner, the claim executor) under a database lease, and writes idempotently. | AREQ1, AREQ4, INV14, CON3, OD-13, OD-18 |
 | `MAS-INV30` | **Standing is a hard exclusion with a reason, never a quota limit.** An account whose standing is not `active` is removed at stage 1 of `MAS-INV1`; it has no `limited_until`, no reset time and no expiry boost, it is not counted as unspent quota, and every decision that skips it records the standing reason. A standing is cleared only by the provider saying `active` after its `since`, or by the operator.                                                                                                                                                                                                                                                                                                                                                                                   | AREQ8, INV1, INV2, CON3                 |
-| `MAS-INV31` | **Which window gates an account is derived from its readings.** For each decision the admission window of a candidate is the 5-hour window when its 5-hour limit state is `present`, the weekly window when it is `absent`, and as before AL48 when it is `unknown`, except that an `absent` or `unknown` account that reports no window of 24 hours or less (read or not; an `unknown` one with a weekly reading) is gated on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                  | AREQ9, INV29, INV4, AL48-SEL            |
+| `MAS-INV31` | **Which gate tests an account is derived from its readings.** At each decision a candidate is tested as [Weekly-window admission](#mas-weekly-admission) derives it: by the 5-hour gate over every window of 24 hours or less, or, for an `absent` or `unknown` account that reports no such window (read or not; an `unknown` one with a weekly reading), by the weekly gate on its weekly window. No mark, flag or list of "verified" accounts is stored; an account whose 5-hour row reappears is gated on it from the next decision.                                                                                                                                                                                                                                                                | AREQ9, INV29, INV4, AL48-SEL            |
 | `MAS-INV32` | **Weekly admission only admits or refuses inside stage 2.** It never adds a candidate that an earlier stage excluded (`MAS-INV2`), never lifts a refusal of a later stage, is never overridden by the expiry boost (`MAS-INV28`), and applies the outcome of `OD-25` when it refuses every candidate.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | AREQ9, INV2, INV28, CON3                |
 
 - **E28 — Exponential overdue boost** ([design](#mas-expiry)). _Serves_ AREQ7. _Hypothesis_: an
@@ -5145,11 +5233,12 @@ account without stalling it"; for an account with no 5-hour limit the window tha
 weekly one, and the same question is asked of it, with a horizon of days instead of hours.
 
 - **Which window gates, derived.** For each candidate and at each decision the gating window is read
-  from its readings. `present`: the 5-hour window, exactly as before; a `present` account with no
-  `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
+  from its readings. `present`: every window of 24 hours or less it reports (the 5-hour one and any
+  daily or per-minute one), by the 5-hour gate of [Five-hour admission](#mas-admission); a
+  `present` account with no `rolling_5h` row is never gated on its weekly row (its binding window exists and is unread, so the
   5-hour gate is `Unavailable { NoReading }` and the shipped cap of 2 applies). `absent` or `unknown`
   that reports a window of 24 hours or less, read or not (for `absent`, one other than the superseded
-  `rolling_5h` row; the telemetry carries none today): that window, by the 5-hour gate of
+  `rolling_5h` row): each such window, by the 5-hour gate of
   [Five-hour admission](#mas-admission) (`OD-5`; as before AL48 for `unknown`); a reported window
   that is unread makes that gate `Unavailable`, at the shipped cap, as the interim rule held it.
   `absent` with no such window, and `unknown` with no such window (no `rolling_5h` row) but a weekly
@@ -6060,7 +6149,7 @@ their numbers stay hypotheses of the [register](#mas-register) until the experim
 | OD-32 | Mode ladder for claims (extends OD-16)                                                                                                                                                                    | Amended and approved by the operator 2026-11-14: a separate claim switch (`off`, `advise`, `enforce`). `advise` (dry run: the full decision, nothing sent) applies until the supervised first claim has been recorded; then `enforce` per account with `auto-claim`; no planner claim ever in `off` or `advise` (`MAS-INV23`); an operator-named claim is its own actor, audited, and works in any mode. This is the one place the operator's enforce-at-once choice (OD-16) does not apply, because a claim is irreversible. Superseded reason: the OD-16 ladder.                                                                                                                                                                                                                                                                                                                   | Rationale of the original recommendation: Same safety logic as OD-16; an irreversible action needs its own ladder, and the operator's hand must not be blocked by a mode                                                   | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: If the operator wants even a named claim refused in `off`, the actor table drops the operator row and the claim exists only through the planner                                                             |
 | OD-33 | Does the list endpoint `GET .../rate-limit-reset-credits` join the quota-free reads (extends OD-1)                                                                                                        | Approved by the operator 2026-11-14: as recommended: the list endpoint joins the quota-free reads as one allow-list entry, turned on only after probe P4 (still on hold) confirms the read spends no quota and exposes expiry; until then the count comes from the usage body alone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | AL-AREQ11 forbids spending quota; Codex itself treats the list as best effort and falls back to the count (`account_processor/rate_limit_resets.rs:10-43`)                                                                 | Without the list, expiry is unknown and the use-before-expiry rule cannot act; the list on before the probe risks an unmeasured cost                                                                                                                                                                            |
 | OD-34 | Claim thresholds, rate limit and staleness numbers                                                                                                                                                        | Amended and approved by the operator 2026-11-14: claim iff the value $V \ge \theta$ (default 0.25, raised by the stopping rule while later windows remain, 0.10 at the expiry deadline); fresh 6 h, last-known 18 h, minimum interval 24 h, at most 2 claims per day per organization, expiry guard 2 h (latest safe claim: expiry minus 2 h; OpenAI claims then only if $V \ge 0.10$, else the credit is forfeited and reported). All numbers are hypotheses for `X13`. Superseded reason: the 12-hour near-natural-reset rule and the 25% minimum benefit, which had no value test for a late claim.                                                                                                                                                                                                                                                                               | Rationale of the original recommendation: Conservative: few claims, short staleness, a read at claim time; the numbers are guesses to be ratcheted like OD-8                                                               | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: Looser numbers claim more often and risk wasted or perturbing claims; tighter ones forfeit credits (`FM-21`)                                                                                                |
-| OD-35 | Provider scope of banked resets                                                                                                                                                                           | Amended and approved by the operator 2026-11-14: Codex ChatGPT logins: automatic. Claude: policy defined, supply 0 and advisory only until a browser-automation adapter passes its probe and the operator approves it (a Claude offer is redeemed on the web or Desktop only, with no API). Gemini, xAI, agy and others: none. A provider joins by explicit adapter entry after a probe and an operator decision.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Rationale of the original recommendation: Only Codex shows list and consume calls in source; Claude's documented offer is redeemed on the web (question 10); an unknown provider fails closed                              | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: Adding Claude on the strength of the A/B command would build on an unverified, possibly experiment-gated feature                                                                                            |
+| OD-35 | Provider scope of banked resets                                                                                                                                                                           | Amended and approved by the operator 2026-11-14, Claude amended by the operator 2026-12-10: Codex ChatGPT logins: automatic. Claude full logins: automatic, claimed by the cloud launcher through the `cedar_ember` claim under CLD-AREQ17 (only while cloud work is queued, cloud sessions can be started, the account is at its limit and its natural reset is more than 4 hours away; every claim logged); supply stays 0 for selection. Gemini, xAI, agy and others: none. A provider joins by explicit adapter entry after a probe and an operator decision.                                                                                                                                                                                                                                                                                                                    | Rationale of the original recommendation: Only Codex shows list and consume calls in source; Claude's documented offer is redeemed on the web (question 10); an unknown provider fails closed                              | Overridden by the operator on 2026-11-14 (see the decision). Assessed for the original alternative: Adding Claude on the strength of the A/B command would build on an unverified, possibly experiment-gated feature                                                                                            |
 
 `OD-28` to `OD-35` (decided by the operator 2026-11-14) are the banked-reset decisions of [Banked reset credits](#mas-reset-credits). They extend `OD-1` (quota-free reads, row `OD-33`), `OD-2` (`credits_only`, row `OD-31`), `OD-16` (mode ladder, row `OD-32`) and `OD-18` (the claim owner is the planner owner) without editing those rows.
 
@@ -6284,9 +6373,9 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 | EV25 | <https://code.claude.com/docs/en/model-config>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Default model by plan; Fable and 1M context on usage credits by plan and seat; Enterprise admins disable models; managed `availableModels`.                                                                                                                                                                                                                                                                                                                                                                                                    | high                                                  |
 | EV26 | <https://code.claude.com/docs/en/authentication>; <https://code.claude.com/docs/en/cli-reference>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | `claude setup-token`: one year, paid plan, model requests only; `claude auth status` JSON has `authMethod`; credential storage.                                                                                                                                                                                                                                                                                                                                                                                                                | high                                                  |
 | EV27 | <https://platform.claude.com/docs/en/api/errors>; <https://platform.claude.com/docs/en/api/rate-limits>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | API error types; token bucket with continuous replenishment; per-model-class limits; monthly spend cap resets 00:00 UTC.                                                                                                                                                                                                                                                                                                                                                                                                                       | high                                                  |
-| EV28 | <https://claudeissues.com/issue/47647-claude-auth-status-reports-subscriptiontype-pro-for-max-subscribers>; <https://claudeissues.com/issue/22247-sdk-accountinfo-returns-misleading-subscriptiontype-claude-api-for-subscription>                                                                                                                                                                                                                                                                                                                                                                                                   | Reports that `subscriptionType` was wrong for some subscribers (April 2026, January 2026); closed. Third-party mirror, no maintainer text.                                                                                                                                                                                                                                                                                                                                                                                                     | low-medium                                            |
+| EV28 | <https://github.com/anthropics/claude-code/issues/47647>; <https://github.com/anthropics/claude-code/issues/22247>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Reports that `subscriptionType` was wrong for some subscribers (April 2026, January 2026); closed. Third-party mirror, no maintainer text.                                                                                                                                                                                                                                                                                                                                                                                                     | low-medium                                            |
 | EV29 | <https://learn.chatgpt.com/docs/pricing> (redirect of <https://developers.openai.com/codex/pricing>)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Codex on every ChatGPT plan; Free and Go a narrower model set; Plus and Business five-hour estimates; Pro no five-hour limit; Enterprise and Edu admin-enabled newest model; speed-mode multiples.                                                                                                                                                                                                                                                                                                                                             | high                                                  |
-| EV30 | <https://help.openai.com/en/articles/20001507> (quoted by a search result; the page returned 403); <https://pasqualepillitteri.it/en/news/4783/codex-save-rate-limit-resets>; <https://pasqualepillitteri.it/en/news/12697/openai-5-hour-codex-chatgpt-work-limit-plus>                                                                                                                                                                                                                                                                                                                                                              | Weekly period starts at the first request after a reset, next reset seven days later; a reset restores both windows; saved resets expire after 30 days; provider-wide resets and the five-hour window removal and return in 2026.                                                                                                                                                                                                                                                                                                              | low-medium                                            |
+| EV30 | <https://help.openai.com/en/articles/20001507> (quoted by a search result; the page returned 403); <https://web.archive.org/web/20261206072712/https://pasqualepillitteri.it/en/news/4783/codex-save-rate-limit-resets>; <https://web.archive.org/web/20261207031330/https://pasqualepillitteri.it/en/news/12697/openai-5-hour-codex-chatgpt-work-limit-plus>                                                                                                                                                                                                                                                                        | Weekly period starts at the first request after a reset, next reset seven days later; a reset restores both windows; saved resets expire after 30 days; provider-wide resets and the five-hour window removal and return in 2026.                                                                                                                                                                                                                                                                                                              | low-medium                                            |
 | EV31 | <https://ai.google.dev/gemini-api/docs/rate-limits> (updated 2026-10-15)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Limits per project, varying by model; RPD resets at midnight Pacific; tiers by spend.                                                                                                                                                                                                                                                                                                                                                                                                                                                          | high                                                  |
 | EV32 | <https://docs.cloud.google.com/gemini/docs/quotas> (updated 2026-10-22)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Code Assist Standard 1,500 and Enterprise 2,000 requests per user per day, aggregated across models; reset time not stated.                                                                                                                                                                                                                                                                                                                                                                                                                    | high                                                  |
 | EV33 | <https://docs.x.ai/developers/rate-limits>; <https://docs.x.ai/developers/rest-api-reference/inference/models>                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | xAI limits per team per model (RPS, TPM), tiers by spend; model listings scoped to the authenticating key. Subscription structure: third-party reports only (unverified).                                                                                                                                                                                                                                                                                                                                                                      | high (API)                                            |
@@ -6468,14 +6557,18 @@ taken ahead of, the decisions OD-5 (admission on the binding window of 24 hours 
    - the superseded row is no held limit (`AccountLimits::limited_until` and the exhausted-window
      rule leave it out); a held weekly window still excludes the account;
    - the [Five-hour admission](#mas-admission) stage (stage 2 of `MAS-INV1`) tests no 5-hour window
-     for it, which it does not have: it tests its weekly window instead
-     ([Weekly-window admission](#mas-weekly-admission), `MAS-AREQ9`);
+     for it, which it does not have: it tests its other windows of 24 hours or less, or its weekly
+     window when it reports none ([Weekly-window admission](#mas-weekly-admission), `MAS-AREQ9`);
    - `weekly_pressure`, `new_window_bonus` and the reserve planner's weekly inputs are unchanged,
      and are the account's only limit terms;
    - `ah accounts rotate`'s pick (`pick_claude_account`) ranks it on the same terms and reports
      its 5-hour state, not the superseded share.
 5. **Present and unknown.** `present`, and `unknown` with either reason (`no_evidence`,
-   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table).
+   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table), with one
+   exception at the admission stage: an `unknown` account that reports no window of 24 hours or
+   less, read or not, and has a weekly reading is gated on its weekly window (`MAS-INV31`,
+   [Weekly-window admission](#mas-weekly-admission)). An `unknown` account that reports a 5-hour
+   window keeps the 5-hour gate even while that window is unread.
 
 <a id="al48-sel-decisions"></a>
 
@@ -6757,7 +6850,7 @@ For any session $S$, let:
 Define the session's governed repository set as:
 $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
 
-**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
+**History exposure, in general.** ✓ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
 session's history exposure is the set of additional permissions it obtained dynamically
 while it ran: access to sensitive data resources that are gated on accounts. A
 repository is one such resource and a governing data source is another;
@@ -6770,6 +6863,21 @@ sensitive resource, and never shrinks. It travels with the session in its `.ahr`
 recording (§ Durable Persistence and Lifecycle Preservation), and it decides which
 accounts may take the session over when its account pin breaks (§ Session-to-Account
 Affinity and Persistence).
+
+**What the record holds, and how it grows.** The workspace facts, the repositories the
+workspace includes and whether the session's view is a subset of it, are recorded beside the
+exposure set, not in it. A repository the workspace includes and the view parks never
+entered the session's context, so it does not narrow which accounts may take the session
+over; a Manager in item 3's manifest-only triage mode therefore has an empty
+$\text{HistoryExposedRepos}$. The repository part of the exposure set is
+$\text{GovernedRepos}(S)$ as defined below, and the rest is every governing data source. The
+facts are recorded whether or not any policy layer restricts the workspace. A forked, resumed
+or seeded session records the workspace facts of its own launch and inherits its parent's
+exposure set. Every writer of the record merges into what it holds: a resource is only ever
+added, and the allow-lists derived from the set are only ever narrowed, so no write (a
+launch's re-bind, a projection, a fork's inheritance) drops an exposed resource or widens the
+accounts the set admits.
+_Approved 2026-12-07 by ZK (record 23)._
 
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree

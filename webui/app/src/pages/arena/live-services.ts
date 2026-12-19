@@ -10,14 +10,17 @@
  * change alone once the routes exist.
  */
 
+import { format, t } from '@agent-harbor/webui-shared/l10n';
+
 import type { ArenaServices } from './services';
 
 export function createLiveArenaServices(): ArenaServices {
   return {
     startBattle: () => new Promise(() => {}),
     vote: async result => ({
-      revealedModelA: 'Model A (revealed)',
-      revealedModelB: 'Model B (revealed)',
+      // Placeholders where the real model names (shown verbatim) will go.
+      revealedModelA: format(t`Model A (revealed)`),
+      revealedModelB: format(t`Model B (revealed)`),
       eloChangeA: result === 'model_a' ? 16 : result === 'model_b' ? -16 : 0,
       eloChangeB: result === 'model_b' ? 16 : result === 'model_a' ? -16 : 0,
     }),

@@ -31,6 +31,15 @@ import '../../shared/src/components/activity-feed/sticky-message.css';
 import '../src/components/task-details/gui-style-control.css';
 import '../src/styles/tom-select.css';
 import '../src/app.css';
+// The UI kit's scoped build (specs/Design-System/UI-Kit.md § The Extension
+// Page Kit): kit content (an `.ah-kit` root) in any story follows the
+// toolbar's theme. Injected as one <style id> after app.css, so its
+// `@layer ah-kit` comes after Tailwind's layers, and so the leak check
+// (webui/app/scripts/ui-kit-visual-check.ts) can switch it off to compare.
+import uiKitScopedCss from '../../../assets/ui-kit/built/ah-ui-kit.scoped.css?inline';
+// The Extension Page Kit's layer (UIK-M3), loaded after it as the WebUI does
+// (app.tsx), in the same <style> so the leak check switches both together.
+import extensionKitCss from '../../../assets/ui-kit/built/extension-kit.css?inline';
 import { darkTheme } from './theme';
 import { useEffect, useGlobals } from 'storybook/preview-api';
 import {
@@ -44,11 +53,21 @@ import {
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+import { TUI_THEMES } from '../src/stories/tui/types';
+import { SESSION_UIS } from '../src/stories/tui/session-uis';
+import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
 // The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
 // as in the app: `data-motion` and `--motion-scale`, following the OS's
 // reduced-motion preference while the choice is `system`.
 startMotion();
+
+if (typeof document !== 'undefined' && !document.getElementById('ah-ui-kit-scoped')) {
+  const kitStyle = document.createElement('style');
+  kitStyle.id = 'ah-ui-kit-scoped';
+  kitStyle.textContent = `${uiKitScopedCss}\n${extensionKitCss}`;
+  document.head.appendChild(kitStyle);
+}
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -233,6 +252,50 @@ export const globalTypes = {
       })),
     },
   },
+  // The TUI stories (WTA-AREQ15): the card style and TUI theme a capture is
+  // drawn in, and the terminal palette the screen is shown with (it repaints only what the TUI
+  // paints with ANSI colours: the `terminal` themes). Other stories ignore both.
+  tuiUi: {
+    name: 'UI',
+    description:
+      "What the TUI/Sessions stories play: the agent's own TUI or the Agent Harbor TUI (WebUI-Testing-Architecture.md WTA-AREQ16)",
+    defaultValue: 'native',
+    toolbar: {
+      title: 'UI',
+      icon: 'browser',
+      dynamicTitle: true,
+      items: SESSION_UIS.map(ui => ({ value: ui.value, title: ui.title })),
+    },
+  },
+  tuiTheme: {
+    name: 'TUI theme',
+    description: 'The TUI theme the TUI stories are captured in (TUI-Color-Theme.md TCT-AREQ1)',
+    defaultValue: 'catppuccin-mocha',
+    toolbar: {
+      title: 'TUI theme',
+      icon: 'contrast',
+      dynamicTitle: true,
+      items: TUI_THEMES.map(theme => ({ value: theme, title: theme })),
+    },
+  },
+  terminalPalette: {
+    name: 'Terminal palette',
+    description: 'The terminal palette the TUI stories are shown with (TCT-AREQ2)',
+    defaultValue: 'auto',
+    toolbar: {
+      title: 'Palette',
+      icon: 'grid',
+      dynamicTitle: true,
+      items: [
+        { value: 'auto', title: 'Auto', right: 'by the TUI theme' },
+        ...Object.entries(TERMINAL_PALETTES).map(([value, palette]) => ({
+          value,
+          title: palette.label,
+          right: palette.light ? 'light' : 'dark',
+        })),
+      ],
+    },
+  },
 };
 
 const preview: Preview = {
@@ -263,6 +326,13 @@ const preview: Preview = {
         },
         // A small Android, for keyboard-up phone stories only, where the small
         // height is the point (WUI-PHONE-AREQ1); the rest use iphone13/pixel7.
+        // A TV or a monitor seen across a room: large-screen mode's stories
+        // (WebUI-PRD.md WCALL-AREQ9), which size their type for 1920 × 1080.
+        tv1080: {
+          name: 'TV (1920 × 1080)',
+          styles: { width: '1920px', height: '1080px' },
+          type: 'desktop',
+        },
         phone360: {
           name: 'Small Android (360 × 640)',
           styles: { width: '360px', height: '640px' },

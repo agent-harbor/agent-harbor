@@ -300,7 +300,7 @@ pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError
 /// The list is shared with the real-hosted `ah-rest-server` boot posture check
 /// (`crates/ah-rest-server/src/dependencies.rs`), which refuses startup when
 /// any of these relations drifts from the posture converged here.
-const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
+const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 5] =
     ah_local_db::HOSTED_SESSION_SUPERVISION_LEDGER_TABLES;
 
 /// Product genesis tenant relations absent from the pinned platform registry
@@ -412,6 +412,24 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   on the request login like the operation progress driver's writes. A
 ///   snapshot is never rewritten and goes only with its organization, so the
 ///   request role gets SELECT and INSERT only. Its text key has no sequence.
+/// * `voice_call_records`: the hub's call records (Voice-Channel.md
+///   "Records"; migration `20261209180000_voice_call_records`). `CallRecordStore`
+///   writes a call request's or urgent call's record whole on each change
+///   (`INSERT … ON CONFLICT DO UPDATE`, keeping the newer write) and the call
+///   history reads it, each in the owning org's signed tenant transaction.
+///   Only request traffic records or reads a call, and a record goes only
+///   with its organization, so the request role gets SELECT, INSERT and
+///   UPDATE and no worker holds any authority. Its text key has no sequence.
+/// * `manager_session_installers`: the installer of each Manager session
+///   (Manager-Agent.md FM-AREQ52, FM23 step 5; migration
+///   `20261206001000_manager_session_installers`).
+///   `ManagerSessionInstallers` records a session's installer once when the
+///   Manager session is launched (`INSERT … ON CONFLICT DO NOTHING`) and
+///   reads it back whenever the server mints the session's credential (a
+///   placement dispatch, one recovered after a restart, a resume), each in
+///   the owning org's signed tenant transaction on the request login. A row
+///   is never rewritten and goes only with its organization, so the request
+///   role gets SELECT and INSERT only. Its text key has no sequence.
 /// * `chat_sessions`, `chat_blind_index`: the sealed FSA5 session index of
 ///   migration `20261028000100_chat_history_session_index`
 ///   (Fleet-Session-Archive.md §4). This build no longer reads or writes
@@ -454,6 +472,30 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   decision or revoke one (UPDATE), each in the organization's signed tenant
 ///   transaction. Nothing deletes a front-end (a revoked one stays on record),
 ///   so the request role gets no DELETE. Its text key has no sequence.
+///
+/// * `fleet_balance_samples`, `fleet_balance_rollups`, `fleet_balance_waste`:
+///   the fleet balance history (Fleet-Balance/Balance-Model.md, Balance
+///   history; migration `20261214090000_fleet_balance_history`). The balance
+///   aggregator records samples and waste events, rolls samples up into hours
+///   and prunes what is past the retention, and the history route reads them,
+///   each in the organization's signed tenant transaction. Samples are
+///   inserted, read and deleted once rolled up (SELECT, INSERT, DELETE); an
+///   hour rolled up again is replaced, and one past the retention deleted
+///   (all four); waste is recorded once, read and pruned (SELECT, INSERT,
+///   DELETE). No text key has a sequence.
+///
+/// * `fleet_remedies`, `fleet_remedy_snoozes`, `fleet_remedy_rules`: the
+///   Fleet Balance remedies of an organization, the snoozes its dismissals
+///   start and its standing "Don't suggest this again" rules
+///   (Fleet-Balance/Remedies.md; migration `20261211140000_fleet_remedies`).
+///   The remedies routes and the server's remedy lifecycle insert a record,
+///   read and list them and advance one (`ah_local_db::FleetRemedies`), each
+///   in the organization's signed tenant transaction; nothing deletes a
+///   record, so `fleet_remedies` gets SELECT, INSERT and UPDATE. A dismissal
+///   writes or replaces its snooze (an upsert: SELECT, INSERT, UPDATE; an
+///   expired snooze stays and reads as over). A rule is recorded and
+///   removed, never rewritten (SELECT, INSERT, DELETE). No text key has a
+///   sequence.
 ///
 /// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
 ///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
@@ -512,7 +554,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 33] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 41] = [
     ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
@@ -537,6 +579,12 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 33] = [
     ("execution_profile_binding_revisions", "SELECT, INSERT"),
     ("execution_profile_bindings", "SELECT, INSERT"),
     ("execution_profile_revisions", "SELECT, INSERT"),
+    ("fleet_balance_rollups", "SELECT, INSERT, UPDATE, DELETE"),
+    ("fleet_balance_samples", "SELECT, INSERT, DELETE"),
+    ("fleet_balance_waste", "SELECT, INSERT, DELETE"),
+    ("fleet_remedies", "SELECT, INSERT, UPDATE"),
+    ("fleet_remedy_rules", "SELECT, INSERT, DELETE"),
+    ("fleet_remedy_snoozes", "SELECT, INSERT, UPDATE"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("history_index_segments", "SELECT, INSERT, DELETE"),
     ("history_index_words", "SELECT, INSERT, DELETE"),
@@ -548,10 +596,12 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 33] = [
         "SELECT, INSERT, UPDATE, DELETE",
     ),
     ("login_requests", "SELECT, INSERT, UPDATE"),
+    ("manager_session_installers", "SELECT, INSERT"),
     ("org_executor_policies", "SELECT"),
     ("person_passkeys", "SELECT, INSERT, UPDATE"),
     ("policy_decision_log", "SELECT, INSERT"),
     ("session_prompt_snapshots", "SELECT, INSERT"),
+    ("voice_call_records", "SELECT, INSERT, UPDATE"),
 ];
 
 /// `task_operations`: the durable operations of a task (Graph-Workflows.md,
@@ -773,7 +823,19 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `cloud_account_records`: preflight results and usage readings, shared
 ///   through `/api/v1/cloud-sessions` by the open server only;
 /// * `cloud_launches`: the host gate's launch log, kept in a device's own
-///   database and served by no route.
+///   database and served by no route;
+/// * `claude_reset_claims`: the claim log of Claude's banked resets
+///   (CLD-AREQ17, CLD-M11; migration `20261210160000_claude_reset_claims`),
+///   kept by the host that holds the account's login and served by no route.
+///
+/// The captcha spend ledger (Browser-Command.md § "Solving a captcha", step
+/// 5; migration `20261212180000_captcha_ledger`, AQ12), kept by the
+/// organization's single-owner server its daemons reserve through; no hosted
+/// path serves it yet:
+///
+/// * `captcha_ledger_spend`: the month's spend per organization and user;
+/// * `captcha_ledger_reservations`: each reservation and its one settlement;
+/// * `captcha_ledger_suspensions`: providers suspended after an overcharge.
 ///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
@@ -847,7 +909,38 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// path reads or writes them:
 ///
 /// * `connector_proposals`: each held call, its decision and its effect state;
-/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+/// * `connector_proposal_effects`: the effect log, one row per execution claim;
+/// * `session_connector_records`: each session's registered trust class, grant
+///   marker and frozen connector binding list, which only the approved-call
+///   executor reads (TPWI connector hosts rule 5; migration
+///   `20261212090000_session_connector_records`);
+/// * `session_registration_tokens`: the hash of each session's single-use
+///   registration token, spent by the record's registration (TPWI connector
+///   hosts rule 5, decision 21; migration
+///   `20261212090100_session_registration_tokens`).
+///
+/// The voice endpoint registry (Voice-Apps.md § "Pairing and signed
+/// requests"; migration `20261213150000_voice_endpoints`), a home hub's
+/// devices: a multi-tenant server answers `404` on every voice endpoint route,
+/// so no hosted path reads or writes it:
+///
+/// * `voice_endpoints`: each paired endpoint's pinned key, name, surface and
+///   room.
+///
+/// Extension setup (Extensions.md § "The setup plan and its operations";
+/// migration `20261216130000_extension_setup`), a single-operator hub's: a
+/// multi-tenant server answers `404` on every setup route:
+///
+/// * `extension_setup_plans`: each submitted plan, its hash, approval and state;
+/// * `extension_setup_records`: each applied operation's before- and
+///   after-values, and its revert or why it was left.
+///
+/// Inbound agent policies (Inbound-Agent-Policies.md § "Data Model"; migration
+/// `20261217100000_inbound_agent_policies`): no hosted route reads or writes
+/// them yet, the policy routes coming with the configuration surface:
+///
+/// * `inbound_agent_policies`: each policy's match, template and version;
+/// * `inbound_session_audit`: each inbound event's resolution and session.
 ///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
@@ -929,7 +1022,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 58] = [
+const UNSERVED_TENANT_TABLES: [&str; 69] = [
     "agents",
     "runtimes",
     "operations",
@@ -960,6 +1053,10 @@ const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "cloud_event_sink_checkpoints",
     "cloud_account_records",
     "cloud_launches",
+    "claude_reset_claims",
+    "captcha_ledger_spend",
+    "captcha_ledger_reservations",
+    "captcha_ledger_suspensions",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -975,6 +1072,13 @@ const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "session_connector_records",
+    "session_registration_tokens",
+    "voice_endpoints",
+    "extension_setup_plans",
+    "extension_setup_records",
+    "inbound_agent_policies",
+    "inbound_session_audit",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
@@ -1085,18 +1189,23 @@ const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 5] = [
     ("repository_fetcher_keeps", "SELECT, INSERT, UPDATE, DELETE"),
 ];
 
-/// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
-/// sequence. Nothing hosted inserts into them, so convergence strips every
-/// non-owner grantee from the sequence, including the request USAGE/SELECT
-/// the platform's schema-wide pass grants. `session_handles` (a `bigserial`
-/// id, migration `20261107000300_session_handles`) is one of them: without it
-/// the request role kept USAGE on `session_handles_id_seq` and the hosted
-/// boot check refused every hosted server.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 4] = [
-    "agents",
-    "runtimes",
-    "session_handles",
-    "chat_project_bindings",
+/// Every owned serial sequence of the [`UNSERVED_TENANT_TABLES`], as
+/// `(table, column)`. Nothing hosted inserts into those tables, so convergence
+/// strips every non-owner grantee from each sequence, including the request
+/// USAGE/SELECT the platform's schema-wide pass grants. A missing entry leaves
+/// the request role that USAGE and the hosted boot check refuses every hosted
+/// server (`sequence_acl=false`), as happened for `session_handles.id`
+/// (`20261107000300_session_handles`), `cloud_session_events.seq` (CLD-M4) and
+/// `cloud_launches.launch_id` (CLD-M3, `20261130000100_cloud_launcher`). The
+/// unit test `every_migration_owned_sequence_is_converged` checks this list
+/// against the sequences a fresh product migration creates.
+const UNSERVED_TENANT_SEQUENCES: [(&str, &str); 6] = [
+    ("agents", "id"),
+    ("runtimes", "id"),
+    ("session_handles", "id"),
+    ("cloud_session_events", "seq"),
+    ("cloud_launches", "launch_id"),
+    ("chat_project_bindings", "id"),
 ];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
@@ -3354,27 +3463,15 @@ async fn converge_session_delivery_policy(
                     )
                     .await?;
                 }
-                for unserved_table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {
+                for (unserved_table, column) in UNSERVED_TENANT_SEQUENCES {
                     converge_owned_sequence_acl(
                         transaction.as_mut(),
                         &format!("{schema}.\"{unserved_table}\""),
-                        "id",
+                        column,
                         None,
                     )
                     .await?;
                 }
-                // `cloud_session_events` (CLD-M4) is unserved like the tables
-                // above but its `bigserial` is `seq`, not `id`: without this
-                // the request role kept the schema-wide USAGE/SELECT on
-                // `cloud_session_events_seq_seq` and the hosted boot check
-                // refused every hosted server.
-                converge_owned_sequence_acl(
-                    transaction.as_mut(),
-                    &format!("{schema}.\"cloud_session_events\""),
-                    "seq",
-                    None,
-                )
-                .await?;
 
                 // `start_token_uses` is the chat start-token JTI anti-replay
                 // set. The platform keeps it out of org RLS on purpose as a
@@ -3393,6 +3490,24 @@ async fn converge_session_delivery_policy(
                 ))
                 .execute(transaction.as_mut())
                 .await?;
+
+                // The hub HA relations (SEC-890; class N of
+                // `specs/Hosted-Tenant-Isolation.md`): multi-replica mode
+                // runs only on a single-owner hub, so no hosted serving path
+                // reads or writes them. Remove every request-role privilege
+                // and any PUBLIC one, exactly as for `start_token_uses`; a
+                // table-level REVOKE also removes the column privileges. RLS
+                // stays off (class N is not forced), and the platform's
+                // read-only maintenance SELECT is left as it is.
+                for hub_table in ah_local_db::HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES {
+                    let hub_table = format!("{schema}.\"{hub_table}\"");
+                    sqlx::raw_sql(&format!(
+                        "REVOKE ALL ON TABLE {hub_table} FROM PUBLIC; \
+                         REVOKE ALL ON TABLE {hub_table} FROM {request}"
+                    ))
+                    .execute(transaction.as_mut())
+                    .await?;
+                }
 
                 sqlx::query(&format!("SET LOCAL ROLE {owner}"))
                     .execute(transaction.as_mut())
@@ -4242,6 +4357,137 @@ mod tests {
             "caller application_name must be replaced, never duplicated or retained"
         );
         log.record("canonical platform identity replaced caller value and preserved other query parameters");
+        log.pass();
+    }
+
+    /// Owned serial sequences of tables that are not in
+    /// [`UNSERVED_TENANT_TABLES`], as `(table, column)`. Each is converged
+    /// somewhere other than [`UNSERVED_TENANT_SEQUENCES`]: `events`,
+    /// `login_requests`, `fs_snapshots`, `chat_org_installs` and `workspaces`
+    /// by their own `converge_owned_sequence_acl` call in
+    /// `converge_session_delivery_policy`, and the rest by the platform's
+    /// product-table registry (`platform/crates/ah-platform-api/src/schema`).
+    /// A table added here must first get that handling.
+    const SEQUENCES_CONVERGED_ELSEWHERE: [(&str, &str); 14] = [
+        ("audit_events", "id"),
+        ("channel_messages", "id"),
+        ("chat_org_installs", "id"),
+        ("chat_rbac_mappings", "id"),
+        ("chat_room_bindings", "id"),
+        ("chat_user_bindings", "id"),
+        ("events", "id"),
+        ("feedback_requests", "id"),
+        ("fs_snapshots", "id"),
+        ("login_requests", "id"),
+        ("repos", "id"),
+        ("scheduled_tasks_wakeup_signals", "id"),
+        ("task_launch_params", "id"),
+        ("workspaces", "id"),
+    ];
+
+    /// Migrate a fresh PostgreSQL database with the product migrations and
+    /// require that every sequence they create is owned by a table column and
+    /// converged: a sequence of an unserved table must be in
+    /// [`UNSERVED_TENANT_SEQUENCES`], whose ACL convergence strips, and any
+    /// other one in [`SEQUENCES_CONVERGED_ELSEWHERE`]. A new serial column then
+    /// fails here, naming its table and sequence, instead of failing the hosted
+    /// boot check with `sequence_acl=false`. Needs `DATABASE_URL` (run under
+    /// `scripts/with-ephemeral-postgres.sh`); its absence fails the test.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_migration_owned_sequence_is_converged() {
+        let mut log = TestLog::new("every_migration_owned_sequence_is_converged");
+        let admin_url =
+            std::env::var("DATABASE_URL").ok().filter(|url| is_postgres_url(url)).expect(
+                "DATABASE_URL must name a PostgreSQL database (run under \
+                 scripts/with-ephemeral-postgres.sh); refusing a vacuous pass",
+            );
+        let admin_options = PgConnectOptions::from_str(&admin_url).expect("parse DATABASE_URL");
+        let mut admin = sqlx::PgConnection::connect_with(&admin_options)
+            .await
+            .expect("connect to the admin database");
+        let database = format!("ah_migrate_sequences_{}", uuid::Uuid::new_v4().simple());
+        sqlx::raw_sql(&format!("CREATE DATABASE \"{database}\""))
+            .execute(&mut admin)
+            .await
+            .expect("create the fresh database");
+
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(admin_options.clone().database(&database))
+            .await
+            .expect("connect to the fresh database");
+        ah_local_db::migrate_postgres_to_current(&pool)
+            .await
+            .expect("product migrations apply to a fresh database");
+        // Every sequence in the product schema, with the table column that
+        // owns it (serial, bigserial and identity columns alike), if any.
+        let sequences: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT CAST(sequence.relname AS TEXT), CAST(owner_table.relname AS TEXT), \
+                    CAST(owner_column.attname AS TEXT) \
+             FROM pg_catalog.pg_class sequence \
+             JOIN pg_catalog.pg_namespace namespace ON namespace.oid = sequence.relnamespace \
+             LEFT JOIN pg_catalog.pg_depend dependency \
+               ON dependency.classid = 'pg_catalog.pg_class'::regclass \
+              AND dependency.objid = sequence.oid \
+              AND dependency.refclassid = 'pg_catalog.pg_class'::regclass \
+              AND dependency.deptype IN ('a', 'i') \
+             LEFT JOIN pg_catalog.pg_class owner_table ON owner_table.oid = dependency.refobjid \
+             LEFT JOIN pg_catalog.pg_attribute owner_column \
+               ON owner_column.attrelid = dependency.refobjid \
+              AND owner_column.attnum = dependency.refobjsubid \
+             WHERE namespace.nspname = 'public' AND sequence.relkind = 'S' \
+             ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("enumerate the migrated sequences");
+        pool.close().await;
+        sqlx::raw_sql(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
+            .execute(&mut admin)
+            .await
+            .expect("drop the fresh database");
+        admin.close().await.expect("close the admin connection");
+
+        let mut problems = Vec::new();
+        let mut covered = BTreeSet::new();
+        for (sequence, table, column) in &sequences {
+            let (Some(table), Some(column)) = (table, column) else {
+                problems.push(format!(
+                    "sequence {sequence} is owned by no table column, so no convergence handles it"
+                ));
+                continue;
+            };
+            let key = (table.as_str(), column.as_str());
+            if UNSERVED_TENANT_TABLES.contains(&key.0) {
+                if !UNSERVED_TENANT_SEQUENCES.contains(&key) {
+                    problems.push(format!(
+                        "unserved table {table} owns sequence {sequence} on column {column}, \
+                         missing from UNSERVED_TENANT_SEQUENCES"
+                    ));
+                }
+            } else if !SEQUENCES_CONVERGED_ELSEWHERE.contains(&key) {
+                problems.push(format!(
+                    "table {table} owns sequence {sequence} on column {column}, which no \
+                     reviewed convergence covers (add it to UNSERVED_TENANT_SEQUENCES or \
+                     SEQUENCES_CONVERGED_ELSEWHERE once it is handled)"
+                ));
+            }
+            covered.insert(key);
+            log.record(&format!("{table}.{column} -> {sequence}"));
+        }
+        for key in UNSERVED_TENANT_SEQUENCES.iter().chain(SEQUENCES_CONVERGED_ELSEWHERE.iter()) {
+            if !covered.contains(key) {
+                problems.push(format!(
+                    "{}.{} is registered but the migrations create no sequence for it",
+                    key.0, key.1
+                ));
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "migration-created sequences and their convergence disagree:\n{}",
+            problems.join("\n")
+        );
         log.pass();
     }
 }

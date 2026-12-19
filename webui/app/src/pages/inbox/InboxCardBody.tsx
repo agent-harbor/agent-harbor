@@ -27,6 +27,7 @@
 
 import { Match, Show, Switch, createResource, createSignal, onMount, type JSX } from 'solid-js';
 import type { InboxItem } from '@agent-harbor/rest-client';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 import { AgentQuestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/AgentQuestionCard';
 import { ApprovalRequestCard } from '@agent-harbor/webui-shared/components/task-details/cards/ApprovalRequestCard';
 import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
@@ -37,7 +38,12 @@ import { ApprovalRequestVM } from '@agent-harbor/webui-shared/viewmodel/approval
 import { DomainApprovalVM } from '@agent-harbor/webui-shared/viewmodel/domain-approval-vm';
 import { LoginRequestVM } from '@agent-harbor/webui-shared/viewmodel/login-request-vm';
 import { SudoApprovalVM } from '@agent-harbor/webui-shared/viewmodel/sudo-approval-vm';
-import { inboxSessionTitle } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  hasSession,
+  inboxItemKey,
+  inboxSessionTitle,
+  type SessionInboxItem,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 
 import { AreqCard } from '../../components/changes-sidebar/AreqCard';
 import { InboxItemSummary } from '../../components/inbox/InboxItemSummary';
@@ -62,7 +68,7 @@ const isReframed = (item: InboxItem) => item.managerDisposition?.kind === 'refra
 /** One card's body: its kind's form, collapsed, or answered. */
 export function InboxCardBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
   const vm = props.vm;
-  const key = () => props.card.item.session.id;
+  const key = () => inboxItemKey(props.card.item);
   let box: HTMLDivElement | undefined;
 
   // The person works in this card: a read must not replace it (INBP-5).
@@ -98,7 +104,7 @@ export function InboxCardBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.
         >
           <Show when={props.card.item.managerDisposition?.reason}>
             {reason => (
-              <p class="text-xs text-secondary" data-testid="inbox-card-manager-note">
+              <p class="text-xs text-secondary" dir="auto" data-testid="inbox-card-manager-note">
                 {reason()}
               </p>
             )}
@@ -116,8 +122,8 @@ function AnsweredLine(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element 
   const [undoing, setUndoing] = createSignal(false);
   return (
     <p class="flex items-center gap-2 text-xs text-secondary" data-testid="inbox-card-answered">
-      <span>Answered</span>
-      <Show when={withdraw()}>
+      <span>{format(t`Answered`)}</span>
+      <Show when={hasSession(props.item) && withdraw()}>
         {undo => (
           <>
             <span aria-hidden="true">·</span>
@@ -130,14 +136,14 @@ function AnsweredLine(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element 
                 event.stopPropagation();
                 setUndoing(true);
                 try {
-                  await undo()(props.item);
-                  props.vm.unmarkAnswered(props.item.session.id);
+                  if (hasSession(props.item)) await undo()(props.item);
+                  props.vm.unmarkAnswered(inboxItemKey(props.item));
                 } finally {
                   setUndoing(false);
                 }
               }}
             >
-              Undo
+              {format(t`Undo`)}
             </button>
           </>
         )}
@@ -146,12 +152,58 @@ function AnsweredLine(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element 
   );
 }
 
-/** The kind's own form. */
+/**
+ * The kind's own form: a session's item's ({@link SessionKindBody}), or what
+ * an item no session raised shows ({@link SessionlessBody}).
+ */
 function KindBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
+  const sessionItem = () => (hasSession(props.card.item) ? props.card.item : undefined);
+  return (
+    <Show when={sessionItem()} fallback={<SessionlessBody vm={props.vm} item={props.card.item} />}>
+      {item => <SessionKindBody vm={props.vm} item={item()} />}
+    </Show>
+  );
+}
+
+/**
+ * An item no session raised. A note (specs/Inbox-Prioritization.md § Inbox
+ * Items, `unreviewed_note`) is not answered here: only the user reviews it,
+ * on the Notes page, so the card links there, with where and when it was
+ * captured.
+ */
+function SessionlessBody(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element {
+  return (
+    <>
+      <InboxItemSummary item={props.item} serverNowMs={props.vm.serverNow()} />
+      <Show when={props.item.kind === 'unreviewed_note' && props.item.note}>
+        {note => (
+          <p class="flex flex-wrap items-center gap-2 ps-7 text-xs text-secondary">
+            <span data-testid="inbox-card-note-surface">{note().surface}</span>
+            <a
+              class="btn btn-ghost btn-sm focus-ring"
+              href={props.vm.itemHref(props.item)}
+              data-testid="inbox-card-open-note"
+              onClick={event => {
+                if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+                event.preventDefault();
+                props.vm.openSession(props.item);
+              }}
+            >
+              {format(t`Review the note`)}
+            </a>
+          </p>
+        )}
+      </Show>
+    </>
+  );
+}
+
+/** The form of a session's item, by its kind. */
+function SessionKindBody(props: { vm: InboxPageVM; item: SessionInboxItem }): JSX.Element {
   const vm = props.vm;
-  const item = () => props.card.item;
+  const item = () => props.item;
   const services = vm.cardServices;
-  const done = () => vm.markAnswered(item().session.id);
+  const done = () => vm.markAnswered(inboxItemKey(item()));
   const summary = () => <InboxItemSummary item={item()} serverNowMs={vm.serverNow()} />;
 
   return (
@@ -213,7 +265,7 @@ function KindBody(props: { vm: InboxPageVM; card: InboxCard }): JSX.Element {
 }
 
 /** Reads once per wait (the item's `id`), so a refresh of the same wait reads nothing. */
-function useOnce<T>(item: InboxItem, read: (item: InboxItem) => Promise<T>) {
+function useOnce<T>(item: SessionInboxItem, read: (item: SessionInboxItem) => Promise<T>) {
   const [data] = createResource(
     () => item.id,
     async () => {
@@ -230,7 +282,7 @@ function useOnce<T>(item: InboxItem, read: (item: InboxItem) => Promise<T>) {
 function Loading(): JSX.Element {
   return (
     <p class="text-xs text-muted" aria-busy="true">
-      Loading…
+      {format(t`Loading…`)}
     </p>
   );
 }
@@ -238,14 +290,21 @@ function Loading(): JSX.Element {
 function ReadFailed(props: { error: string }): JSX.Element {
   return (
     <p class="text-xs text-status-error-text" role="alert">
-      Could not be read: {props.error}
+      {(() => {
+        const reason = props.error;
+        return format(
+          t({
+            comment: "reason is why a card's form could not be read",
+          })`Could not be read: ${reason}`,
+        );
+      })()}
     </p>
   );
 }
 
 function QuestionBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   onDone: () => void;
   fallback: JSX.Element;
 }): JSX.Element {
@@ -279,7 +338,7 @@ function QuestionBody(props: {
 
 function FeedbackBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   onDone: () => void;
   fallback: JSX.Element;
 }): JSX.Element {
@@ -324,7 +383,7 @@ function FeedbackBody(props: {
 
 function EndedTurnBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   onDone: () => void;
 }): JSX.Element {
   const services = props.vm.cardServices;
@@ -345,6 +404,7 @@ function EndedTurnBody(props: {
               class={`whitespace-pre-wrap text-sm text-primary [overflow-wrap:anywhere] ${
                 more() ? '' : 'line-clamp-[8]'
               }`}
+              dir="auto"
               data-testid="inbox-card-last-message"
             >
               {body()}
@@ -355,14 +415,19 @@ function EndedTurnBody(props: {
                 class="rounded text-xs text-secondary transition-colors hover:text-brand focus-ring"
                 onClick={() => setMore(v => !v)}
               >
-                {more() ? 'less' : 'more'}
+                {more()
+                  ? format(t({ ctx: 'show less of a message' })`less`)
+                  : format(t({ ctx: 'show more of a message' })`more`)}
               </button>
             </Show>
           </div>
         )}
       </Show>
       <InstructionsCard
-        placeholder={`Reply to ${inboxSessionTitle(props.item.session)}`}
+        placeholder={(() => {
+          const session = inboxSessionTitle(props.item.session);
+          return format(t({ comment: 'session is the title of a session' })`Reply to ${session}`);
+        })()}
         submissionState={sending() ? 'submitting' : 'idle'}
         {...(failed() ? { validationErrors: [failed()!] } : {})}
         onSubmit={text => {
@@ -386,8 +451,8 @@ function EndedTurnBody(props: {
 
 function ApprovalBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
-  fetch: (item: InboxItem) => Promise<import('@agent-harbor/rest-client').ApprovalRequest[]>;
+  item: SessionInboxItem;
+  fetch: (item: SessionInboxItem) => Promise<import('@agent-harbor/rest-client').ApprovalRequest[]>;
   onDone: () => void;
 }): JSX.Element {
   const requests = useOnce(props.item, props.fetch);
@@ -395,7 +460,10 @@ function ApprovalBody(props: {
   return (
     <Show when={requests()} fallback={<Loading />}>
       {read => (
-        <Show when={read().value} fallback={<ReadFailed error={read().error ?? 'no request'} />}>
+        <Show
+          when={read().value}
+          fallback={<ReadFailed error={read().error ?? format(t`no request`)} />}
+        >
           {list => (
             <ApprovalRequestCard
               vm={
@@ -414,15 +482,18 @@ function ApprovalBody(props: {
 }
 
 function LoginBody(props: {
-  item: InboxItem;
-  fetch: (item: InboxItem) => Promise<import('@agent-harbor/rest-client').LoginRequest[]>;
+  item: SessionInboxItem;
+  fetch: (item: SessionInboxItem) => Promise<import('@agent-harbor/rest-client').LoginRequest[]>;
   onDone: () => void;
 }): JSX.Element {
   const requests = useOnce(props.item, props.fetch);
   return (
     <Show when={requests()} fallback={<Loading />}>
       {read => (
-        <Show when={read().value} fallback={<ReadFailed error={read().error ?? 'no request'} />}>
+        <Show
+          when={read().value}
+          fallback={<ReadFailed error={read().error ?? format(t`no request`)} />}
+        >
           {list => (
             <LoginRequiredCard
               vm={new LoginRequestVM({ initialRequests: list() })}
@@ -437,7 +508,7 @@ function LoginBody(props: {
 
 function SecurityBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   gate: 'sudo' | 'egress';
   onDone: () => void;
 }): JSX.Element {
@@ -497,9 +568,9 @@ function SecurityBody(props: {
 
 function AreqBody(props: {
   vm: InboxPageVM;
-  item: InboxItem;
+  item: SessionInboxItem;
   fetch: (
-    item: InboxItem,
+    item: SessionInboxItem,
   ) => Promise<import('../../components/changes-sidebar/changes-api').Areq | undefined>;
   onDone: () => void;
 }): JSX.Element {
@@ -507,7 +578,10 @@ function AreqBody(props: {
   return (
     <Show when={areq()} fallback={<Loading />}>
       {read => (
-        <Show when={read().value} fallback={<ReadFailed error={read().error ?? 'no AREQ'} />}>
+        <Show
+          when={read().value}
+          fallback={<ReadFailed error={read().error ?? format(t`no AREQ`)} />}
+        >
           {value => (
             <AreqCard
               areq={value()}
@@ -524,12 +598,16 @@ function AreqBody(props: {
 }
 
 /** The command's terminal, interactive, bounded (INBP-12; AAH-AREQ5). */
-function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => void }): JSX.Element {
+function CommandBody(props: {
+  vm: InboxPageVM;
+  item: SessionInboxItem;
+  onDone: () => void;
+}): JSX.Element {
   const services = props.vm.cardServices;
   const command = () => props.item.command!;
   const terminal = () => services.commandTerminal?.(props.item);
   const [busy, setBusy] = createSignal(false);
-  const act = (run: ((item: InboxItem) => Promise<void>) | undefined, finish: boolean) =>
+  const act = (run: ((item: SessionInboxItem) => Promise<void>) | undefined, finish: boolean) =>
     run
       ? async () => {
           setBusy(true);
@@ -546,16 +624,23 @@ function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => vo
   const handBack = act(services.handBackCommand, true);
   return (
     <div class="flex flex-col gap-2" data-testid="inbox-card-command">
-      <p class="text-sm text-primary" data-testid="inbox-card-command-reason">
+      <p class="text-sm text-primary" dir="auto" data-testid="inbox-card-command-reason">
         {command().reason}
       </p>
-      <code class="truncate font-mono text-xs text-secondary" title={command().commandLine}>
+      <code
+        class="truncate font-mono text-xs text-secondary"
+        dir="ltr"
+        title={command().commandLine}
+      >
         $ {command().commandLine}
       </code>
       <Show
         when={terminal()}
         fallback={
-          <pre class="max-h-48 overflow-auto rounded-md bg-surface-section p-2 font-mono text-xs text-primary">
+          <pre
+            class="max-h-48 overflow-auto rounded-md bg-surface-section p-2 font-mono text-xs text-primary"
+            dir="ltr"
+          >
             {command().lastOutput.join('\n')}
           </pre>
         }
@@ -581,7 +666,9 @@ function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => vo
               disabled={busy()}
               onClick={() => void run()()}
             >
-              Send Ctrl+C
+              {format(
+                t({ comment: 'Ctrl+C is a key combination and stays as it is' })`Send Ctrl+C`,
+              )}
             </button>
           )}
         </Show>
@@ -593,7 +680,7 @@ function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => vo
               disabled={busy()}
               onClick={() => void run()()}
             >
-              Kill
+              {format(t({ ctx: 'kill a command' })`Kill`)}
             </button>
           )}
         </Show>
@@ -605,7 +692,7 @@ function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => vo
               disabled={busy()}
               onClick={() => void run()()}
             >
-              Hand back to the agent
+              {format(t`Hand back to the agent`)}
             </button>
           )}
         </Show>
@@ -619,7 +706,7 @@ function CommandBody(props: { vm: InboxPageVM; item: InboxItem; onDone: () => vo
  * task page's activity feed, read-only, scrolled to the end, read only when
  * opened. Escape closes it.
  */
-export function InboxPeek(props: { vm: InboxPageVM; item: InboxItem }): JSX.Element {
+export function InboxPeek(props: { vm: InboxPageVM; item: SessionInboxItem }): JSX.Element {
   const read = props.vm.cardServices.sessionEvents;
   const [events] = createResource(
     () => props.item.session.id,
@@ -636,7 +723,12 @@ export function InboxPeek(props: { vm: InboxPageVM; item: InboxItem }): JSX.Elem
       class="h-[max(320px,40vh)] overflow-y-auto rounded-md bg-surface-page focus-ring"
       tabindex="0"
       role="region"
-      aria-label={`Latest activity of ${inboxSessionTitle(props.item.session)}`}
+      aria-label={(() => {
+        const session = inboxSessionTitle(props.item.session);
+        return format(
+          t({ comment: 'session is the title of a session' })`Latest activity of ${session}`,
+        );
+      })()}
       data-testid="inbox-card-peek"
       onClick={event => event.stopPropagation()}
       onKeyDown={event => {

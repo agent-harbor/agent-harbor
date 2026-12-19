@@ -272,7 +272,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 60] = [
+const SERVE_REMOTE_FAMILIES: [&str; 61] = [
     "requests_total",
     // OBS-AREQ19 (OBS-M16): every request the listener answers, in the hub's
     // `ah_hub_http_*` shape.
@@ -323,6 +323,8 @@ const SERVE_REMOTE_FAMILIES: [&str; 60] = [
     "account_window_reset_timestamp_seconds",
     "capture_sessions_active",
     "account_live_sessions",
+    // EWS14 D4: the live sessions by the time since their last inference.
+    "account_live_sessions_by_idle",
     "live_tokens_active",
     "live_connections",
     "attached_shims",
@@ -726,6 +728,10 @@ async fn serve_remote_status_and_metrics_report_the_inner_state() {
         "ah_llm_proxy_requests_total{outcome=\"failure\"} 0".to_string(),
         "ah_llm_proxy_capture_sessions_active 1".to_string(),
         format!("ah_llm_proxy_account_live_sessions{{{account}}} 1"),
+        // EWS14 D4: the session answered an inference just now.
+        format!("ah_llm_proxy_account_live_sessions_by_idle{{{account},idle=\"lt_5m\"}} 1"),
+        format!("ah_llm_proxy_account_live_sessions_by_idle{{{account},idle=\"lt_30m\"}} 1"),
+        format!("ah_llm_proxy_account_live_sessions_by_idle{{{account},idle=\"lt_3h\"}} 1"),
         format!("ah_llm_proxy_account_healthy{{{account}}} 1"),
         format!("ah_llm_proxy_account_limited{{{account}}} 0"),
         format!(

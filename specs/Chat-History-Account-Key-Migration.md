@@ -50,8 +50,8 @@ procedure converts each of them once, outside the CLI:
   pass moves them to the account they belong to: a `repair` rule of the
   map (§6), decided from the checks D1 to D5 (§5).
 - **Accounts that cannot be resolved.** An email whose account cannot be
-  signed in again has no id to map to. Their handling is an open operator
-  decision (§7). The default is a frozen **archive account** (§4.1.4).
+  signed in again has no id to map to. It goes to a frozen **archive
+  account** (§4.1.4), by operator decision (§7).
 
 It does not move anything between devices. Each device's store is migrated
 with the same approved map (§3 step 10), so the two agree on every key, and
@@ -283,12 +283,12 @@ the email from what that page offers, and kills the browser instance
 records the values themselves, because the map needs them, and it reads
 only the fields this procedure uses.
 
-| Provider | Page loaded                       | Requests sent                                                              | Account id                                                                                     | Email                                                                                |
-| -------- | --------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| ChatGPT  | `https://chatgpt.com/`            | `GET /api/auth/session`, again after 2.5 s if no answer, at most six times | `user.id`, `user-` and 24 letters or digits; given even when the session JSON reports an error | `user.email`                                                                         |
-| Claude   | `https://claude.ai/api/bootstrap` | none: the JSON document is the page                                        | `account.uuid`, a UUID                                                                         | `account.email_address`                                                              |
-| Gemini   | `https://gemini.google.com/app`   | none: it reads `window.WIZ_global_data` after 4 s                          | `S06Grb`, 16 to 25 digits, equal to every one of `W3Yyqf` and `qDCSke` present (at least one)  | `oPEP7c`, else the account control's label; the two must agree when both are present |
-| Grok     | `https://grok.com/`               | `GET /api/auth/session`, after 5 s                                         | `session.userId`, a UUID, equal to the `x-userid` cookie when the page can read it             | `session.email`                                                                      |
+| Provider | Page loaded                            | Requests sent                                     | Account id                                                                                     | Email                                                                                |
+| -------- | -------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| ChatGPT  | `https://chatgpt.com/api/auth/session` | none: the JSON document is the page               | `user.id`, `user-` and 24 letters or digits; given even when the session JSON reports an error | `user.email`                                                                         |
+| Claude   | `https://claude.ai/api/bootstrap`      | none: the JSON document is the page               | `account.uuid`, a UUID                                                                         | `account.email_address`                                                              |
+| Gemini   | `https://gemini.google.com/app`        | none: it reads `window.WIZ_global_data` after 4 s | `S06Grb`, 16 to 25 digits, equal to every one of `W3Yyqf` and `qDCSke` present (at least one)  | `oPEP7c`, else the account control's label; the two must agree when both are present |
+| Grok     | `https://grok.com/`                    | `GET /api/auth/session`, after 5 s                | `session.userId`, a UUID, equal to the `x-userid` cookie when the page can read it             | `session.email`                                                                      |
 
 - **What is never read as the id.** ChatGPT: the workspace id
   (`account.id`, `chatgpt_account_id`), the token's `sub` and the
@@ -304,11 +304,13 @@ only the fields this procedure uses.
   a request or the page load itself answered it (the page's Navigation
   Timing `responseStatus`). Every request is a GET the web app itself
   sends on load.
-- **No sign-out.** Claude is read from the bootstrap JSON document, so the
-  app's JavaScript never starts. In the 2026-10-22 check, claude.ai's app
+- **No sign-out.** ChatGPT and Claude are read from a JSON document, so
+  their apps' JavaScript never starts. In the 2026-10-22 check, claude.ai's app
   signed a profile out after a 403
   (`issues/2026-10-22-loading-a-provider-page-with-a-rejected-session-lets-the-web-app-log-the-profile-out.org`).
-  The other providers' apps do load, as they do for every backfill.
+  Gemini's and Grok's apps do load, as they do for every backfill.
+  Reading ChatGPT from its session document is a design choice of
+  session-search-mgr (2026-12-08), made for the same reason as Claude's.
 - **A profile in use** (its Chromium `SingletonLock` is present) is
   skipped and reported `in-use`.
 - **Multi-login (Gemini).** The probe reads `/app`, which is the account
@@ -402,15 +404,17 @@ sessions. The first case that matches decides:
 | A probe reports the account under another email, and D5 shows the stored conversations listed by it, or the operator confirms the address was this account's earlier one               | `id:<that id>`, label the email the probe reports, `own` (an email change)                                                |
 | A probe reports another account for the profile that recorded the email (as for the P3 and P5 Grok profiles of the 2026-10-25 evidence), and D5 lists none of the stored conversations | Not this account. The operator decides as for the next two rows                                                           |
 | No probe reports it, and the operator can sign in to it again                                                                                                                          | Sign in, probe again (§3 step 3), then the first row                                                                      |
-| No probe reports it, and it can never be signed in again                                                                                                                               | **Open decision (§7).** Default: `archived:<n>`, label the email, `own`                                                   |
+| No probe reports it, and it can never be signed in again                                                                                                                               | `archived:<n>`, label the email, `own` (§7)                                                                               |
 
 - **Ambiguity is the operator's.** When a profile now reports another
   account than the one its sessions were stored under, a probe cannot tell
   an email change from a different account signed in later. D5 can, for
   ChatGPT and Grok. Otherwise the operator decides each case, and the
   milestone records the decision by class only. The two Grok profiles of
-  the 2026-10-25 evidence and the `.dev` attribution are such cases, still
-  open (Chat-History-Sync-State.md §10 question 14).
+  the 2026-10-25 evidence and the `.dev` attribution are such cases. The
+  operator decided them on 2026-12-08 (Chat-History-Sync-State.md §10
+  question 14): P3 `repair` to the account it reports now, P5 no rule, and
+  `.dev` signed in and probed again.
 - **Two stored emails, one account.** Map both to the same `id:`. The
   sessions of a conversation held under both are then copies under one
   key, and the next open merges them (§6.3).
@@ -423,36 +427,37 @@ sessions. The first case that matches decides:
   seals the right email into the payload, and the profiles it names record
   no account until their next sweep.
 
-## 7. Unresolvable accounts: open decision
+## 7. Unresolvable accounts: archived
 
 The 2026-10-25 probe resolved 4 of the store's 12 email-keyed accounts:
 three ChatGPT accounts and the larger Grok account. The other 8 have no
 reachable session: all five Claude accounts (expired sessions), both Gemini
 accounts (signed out), and the smaller Grok account (its profile now
-reports another account). **The operator has not decided how to handle
-accounts that stay unresolved.** The script supports each option below:
+reports another account).
 
-- **A. Archive (proposed default).** Before the migration, the operator
-  signs in to each account that is still live, so a probe can record its
-  id (§3 step 3). Each account that can never be signed in again (a
-  defunct account) goes to a frozen archive account `archived:<n>`,
-  labelled with its last email. An archive account has no provider id. No
-  sweep ever resolves to it, so it is never listed or read. Its
-  conversations stay searchable, `show` and `export` carry them, and
-  `status` lists it as archived (CLI/chat-history.md). Should the person
-  sign in again later, their sweeps key the account by its id. Their
-  conversations are then listed under the `id:` key as new rows, and
-  `status --details` shows them as held under two accounts. Nothing moves
-  them; that is why the probe comes first.
-- **B. Every account signed in.** No archive accounts: the operator signs
-  in to every account before the migration, and `check` must show no
-  `archived:` account. An account that cannot be signed in blocks the
-  migration.
-- **C. Drop them.** Not supported by the script, and not recommended. The
-  sessions of a defunct account are the only copy of its history.
+**Unresolvable accounts are archived** (operator decision, 2026-12-08;
+Chat-History-Sync-State.md §10 question 13). _Approved 2026-12-08 by ZK
+(§10 question 13: unresolvable accounts)._
 
-Until the operator decides, the procedure is not run. The milestone
-records the decision.
+- Before the migration, the operator signs in to each account that is still
+  live, so a probe can record its id (§3 step 3).
+- Each account that can never be signed in again (a defunct account) goes
+  to a frozen archive account `archived:<n>`, labelled with its last email.
+  An archive account has no provider id. No sweep ever resolves to it, so
+  it is never listed or read. Its conversations stay searchable, `show` and
+  `export` carry them, and `status` lists it as archived
+  (CLI/chat-history.md).
+- An archive account can be re-keyed later, by a procedure of its own:
+  nothing in the product moves the archived copies. Should the person sign
+  in again before that, their sweeps key the account by its id, and its
+  conversations are listed under the `id:` key as new rows, which
+  `status --details` shows as held under two accounts. That is why the
+  probe comes first.
+- The migration does not require every account to be signed in, and it
+  drops no account: the sessions of a defunct account are the only copy of
+  its history. `check` may therefore show `archived:` accounts.
+
+The milestone records the decision.
 
 ## 8. What `apply` changes
 
@@ -788,15 +793,10 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
   const mail = v => typeof v === "string" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v) ? v.toLowerCase() : null;'
   js_for() { # js_for <command> <provider>
     case $1:$2 in
-    probe:chatgpt) printf '%s\n' "async () => { $PRE try {
-        for (let i = 0; i < 6; i++) {
-          const s = await get('/api/auth/session');
-          if (s) { const id = s.user && s.user.id;
-            if (!id) return { state: 'signed-out' };
-            return /^user-[A-Za-z0-9]{24}\$/.test(id) ? { state: 'ok', id, email: mail(s.user.email) } : { state: 'invalid' }; }
-          await sleep(2500);
-        }
-        return { state: 'no-answer' }; } catch (e) { return { state: e === 'throttled' ? e : 'error' }; } }" ;;
+    probe:chatgpt) printf '%s\n' "async () => { $PRE
+        let s; try { s = JSON.parse(document.body.innerText); } catch { return { state: 'no-answer' }; }
+        const id = s && s.user && s.user.id; if (!id) return { state: 'signed-out' };
+        return /^user-[A-Za-z0-9]{24}\$/.test(id) ? { state: 'ok', id, email: mail(s.user.email) } : { state: 'invalid' }; }" ;;
     probe:claude) printf '%s\n' "async () => { $PRE
         let b; try { b = JSON.parse(document.body.innerText); } catch { return { state: 'no-answer' }; }
         const a = b && b.account; if (!a) return { state: 'signed-out' };
@@ -848,7 +848,7 @@ probe|list) # Read-only: ask each profile's provider page for its account (probe
     *) die "$1 is not available for $2" ;;
     esac
   }
-  url_for() { case $1 in chatgpt) echo https://chatgpt.com/ ;; claude) echo https://claude.ai/api/bootstrap ;;
+  url_for() { case $1 in chatgpt) echo https://chatgpt.com/api/auth/session ;; claude) echo https://claude.ai/api/bootstrap ;;
                          gemini) echo https://gemini.google.com/app ;; grok) echo https://grok.com/ ;; esac; }
   (umask 077; [ -e "$OUT" ] || : > "$OUT")
   for prov in $(printf '%s' "$PROVIDER" | tr ',' ' '); do

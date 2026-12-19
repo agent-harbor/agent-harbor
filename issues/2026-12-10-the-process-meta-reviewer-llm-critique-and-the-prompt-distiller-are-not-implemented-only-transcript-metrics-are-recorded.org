@@ -1,0 +1,63 @@
+#+TITLE: The Process Meta-Reviewer's LLM self-critique and the Prompt Distiller are not implemented; only transcript metrics are written to process-observations.md
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =packages/loop-driver/src/meta-review.ts=, =packages/loop-driver/src/types.ts= (=promptDistiller=, =frameworkRepoPath=), =packages/loop-driver/src/cli.ts=
+  :severity: low
+  :classification: MISSING
+  :found_by: spec-vs-implementation audit ah-top-5 (docs/audits/2026-12-10-spec-impl-audit-ah-top-5.md)
+  :END:
+
+* Observed
+
+  packages/loop-driver/src/meta-review.ts:5-13@0abed1535a computes transcript metrics
+  (time-to-first-edit, failed and repeated tool calls) and appends them to
+  =.ah/process-observations.md=; its header says "Future enhancements (E3 v2) will
+  additionally invoke an LLM critique as a follow-up message on the same session".
+  No code sends that follow-up message or parses a critique:
+  =rg 'what_worked|what_did_not|suggested_prompt_edits' packages ah-lib crates= has no
+  hit.
+
+  The Prompt Distiller has no implementation. =promptDistiller= and
+  =frameworkRepoPath= exist only as schema fields (types.ts:296-304) and are
+  hard-coded to =false= and =''= (cli.ts:406-407); nothing reads them.
+
+* Expected
+
+  specs/Long-Horizon-Task-Execution.md@0abed1535a:
+
+  - §Process Meta-Reviewer (:2413-2455): the meta-reviewer "is invoked as a
+    *follow-up message appended to the existing implementation session*" (:2417)
+    and "emits the same JSON envelope as other reviewers ... with a
+    =process_observations= payload" (=what_worked=, =what_did_not=,
+    =metrics_summary=, =suggested_prompt_edits=, :2433-2451); the metrics are
+    "structured input to the meta-reviewer", not its whole output.
+  - §Prompt Distiller (:2457-2466): at end of task, when "=[loop_driver]
+    prompt_distiller = true=" (:2463), an agent reads process-observations.md and
+    produces "a draft pull request against the prompt template files".
+
+  Neither section is marked planned.
+
+* Evidence
+
+  Code reading at 0abed1535a, unchanged at 455b516656 (no diff under packages/loop-driver/);
+  re-checked at 455b516656, code read, not run.
+  packages/loop-driver/tests/meta-review.test.ts covers the metrics extractor only.
+
+* Related
+
+  - 2026-12-10-the-long-horizon-ah-toml-configuration-schema-is-not-read-by-anything.org
+    (=[loop_driver] prompt_distiller= is not read).
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: a test in packages/loop-driver/tests that
+  runs a PLANNING campaign with meta-review on against a stub session, and asserts that
+  the implementation session receives a follow-up message and that
+  =.ah/process-observations.md= then holds =what_worked= / =suggested_prompt_edits=
+  entries next to the metrics blocks; a second case sets =prompt_distiller = true= and
+  asserts a distiller run at end of task. Today the file holds metrics blocks only and the
+  session receives no follow-up message. Control: the same campaign's metrics blocks,
+  which meta-review.test.ts already checks, are written today.

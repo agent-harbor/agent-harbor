@@ -325,6 +325,7 @@ impl MockServerDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -360,6 +361,7 @@ impl MockServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -371,6 +373,7 @@ impl MockServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -579,6 +582,7 @@ impl MockServerDependencies {
             // path.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -900,6 +904,11 @@ impl SessionStore for ScenarioSessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
+                        branch_id: None,
+                        continuous_snapshots: Some(
+                            crate::auto_snapshot::requested_continuous_snapshots("git"),
+                        ),
+                        transport: None,
                         snapshot_provider: "git".to_string(),
                         snapshot_preference: request
                             .workspace
@@ -959,6 +968,7 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
+                    created_from_request: true,
                     extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
                         request.extensions.as_ref(),
                     ),
@@ -970,6 +980,7 @@ impl SessionStore for ScenarioSessionStore {
                     observed_timeline: None,
                     output: None,
                     fleet_assignment: None,
+                    completion_criteria: None,
                 };
 
                 let (tx, _) = broadcast::channel(128);
@@ -1139,7 +1150,9 @@ impl SessionStore for ScenarioSessionStore {
 
         if auto_snapshot::should_snapshot(&event) {
             if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
+                match auto_snapshot::create_snapshot(&session.session, session.creator(), &event)
+                    .await
+                {
                     Ok(Some(diff_event)) => {
                         self.push_event(session_id, diff_event)?;
                     }
@@ -1371,6 +1384,7 @@ impl ScenarioSessionStore {
             ScenarioSessionWithBroadcaster {
                 session: ScenarioSession {
                     internal: InternalSession {
+                        created_from_request: false,
                         extensions_request: None,
                         manager_request: None,
                         provisioned_workspace_cleanup: None,
@@ -1380,6 +1394,7 @@ impl ScenarioSessionStore {
                         observed_timeline: None,
                         output: None,
                         fleet_assignment: None,
+                        completion_criteria: None,
                     },
                     events: vec![],
                     logs: vec![],
@@ -2367,6 +2382,19 @@ impl SessionStore for AcpBridgeSessionStore {
         self.create_and_spawn(request, team, Some(task_id)).await
     }
 
+    // The underlying store creates the sessions, so it holds their one-off
+    // credentials: it answers whether one can be held, and forgets it.
+    async fn check_one_off_key_can_be_held(
+        &self,
+        request: &CreateTaskRequest,
+    ) -> Result<(), crate::session_credentials::VaultLocked> {
+        self.inner.store.check_one_off_key_can_be_held(request).await
+    }
+
+    async fn forget_session_llm_credential(&self, session_id: &str) {
+        self.inner.store.forget_session_llm_credential(session_id).await
+    }
+
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
         self.inner.store.get_session(session_id).await
     }
@@ -2552,6 +2580,7 @@ impl RealAgentDependencies {
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2587,6 +2616,7 @@ impl RealAgentDependencies {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -2598,6 +2628,7 @@ impl RealAgentDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Arc::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -2787,6 +2818,7 @@ impl RealAgentDependencies {
             // AppState mutation.
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),

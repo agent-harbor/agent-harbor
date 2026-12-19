@@ -80,9 +80,21 @@ export interface MigrateCookiesResponse {
   results: MigrationResult[];
 }
 
+export interface CompleteSessionImportSummary {
+  enabled: boolean;
+  triggered: boolean;
+  in_progress: boolean;
+  imported: number;
+  skipped: number;
+  failed: number;
+  agents: string[];
+  error?: string;
+}
+
 export interface CompleteResponse {
   success: boolean;
   onboarding_completed_at: string;
+  session_import?: CompleteSessionImportSummary;
 }
 
 export interface EnableFskitResponse {
@@ -285,14 +297,19 @@ export class WizardApiClient {
   }
 
   /**
-   * Mark onboarding as completed
+   * Mark onboarding as completed, passing the user's third-party session import
+   * preference (omitting it defaults to `"Import all"` on the server).
    */
-  async complete(): Promise<CompleteResponse> {
+  async complete(sessionImport?: {
+    enabled: boolean;
+    agents: string[];
+  }): Promise<CompleteResponse> {
     const response = await fetch(`${this.baseUrl}/api/onboard/complete`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
+      body: JSON.stringify(sessionImport ? { session_import: sessionImport } : {}),
     });
 
     if (!response.ok) {

@@ -13,7 +13,8 @@
 //!    `--all --dry-run`), which converts only what its per-file state cannot
 //!    vouch for and writes nothing;
 //! 2. asks the server, through `POST /api/v1/sessions/import/held`, which of
-//!    the sessions the import would upload (`unchanged` or `would-upload`) it
+//!    the sessions the dry run reports `unchanged`, `would-upload` or
+//!    `growing` (a session whose finalize the import deferred) it
 //!    holds under this host's origin node, in batches of at most
 //!    [`ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS`] keys, waiting
 //!    out the server's `429` answers ([`super::pacing`]);
@@ -26,7 +27,8 @@
 //!
 //! "As it is now" compares the server's `converter_version`, `native_len` and
 //! `native_sha256` with the session's current values. For a session the dry
-//! run reports `unchanged`, those are the values the import state recorded
+//! run reports `unchanged`, or `growing` with no detail (nothing for a real
+//! run to do), those are the values the import state recorded
 //! the server acknowledging, which the dry run just matched against the
 //! file. For a session it would upload and the server holds, they are
 //! computed by converting it once more (the dry run's report carries no
@@ -258,7 +260,9 @@ pub async fn count(args: CountArgs) -> Result<CountReport> {
     let mut local = Vec::new();
     for session in dry_run.sessions {
         match session.action {
-            SessionAction::Unchanged | SessionAction::WouldUpload
+            // `growing`: a session whose finalize the import deferred; the
+            // server is asked about it like any other.
+            SessionAction::Unchanged | SessionAction::WouldUpload | SessionAction::Growing
                 if session.native_session_id.is_some() =>
             {
                 local.push(session);
@@ -395,8 +399,16 @@ async fn categorize(
             Category::UploadUnfinished
         };
     }
-    let current = match (session.action, prior) {
-        (SessionAction::Unchanged, Some(prior)) => Some((
+    // The dry run found the session as the state says (`unchanged`, or
+    // `growing` with nothing for a real run to do): the state's values are
+    // the session's, without converting it again.
+    let holds_as_is = match session.action {
+        SessionAction::Unchanged => true,
+        SessionAction::Growing => session.detail.is_none(),
+        _ => false,
+    };
+    let current = match (holds_as_is, prior) {
+        (true, Some(prior)) => Some((
             CONVERTER_VERSION,
             prior.native_len,
             prior.native_sha256.clone(),

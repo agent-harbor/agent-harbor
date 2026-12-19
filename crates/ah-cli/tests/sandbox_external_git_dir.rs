@@ -95,6 +95,84 @@ fn git(repo: &Path, args: &[&str], log: &mut fs::File) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// `ah` on the ledger the sandbox run keeps in `ah_home`, talking to this
+/// checkout's snapshot daemon, outside any branch the runner may be in.
+fn ledger_command(ah_home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AH_BRANCH_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("AH_HOME", ah_home).env_remove("AH_DAEMON_DB_PATH").env(
+        "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+        host_zfs_isolation::isolated_snapshots_socket(),
+    );
+    cmd
+}
+
+/// The ZFS teardown guard of a run whose ledger is in `ah_home`: each
+/// registered branch is deleted with `ah branch delete`, so a run whose own
+/// cleanup failed leaves nothing on the shared test dataset
+/// (issues/2026-12-06-zfs-test-suites-leave-their-branch-clones-and-snapshots-on-the-shared-test-dataset.org).
+/// A branch already gone ("was already deleted at", "no branch '<id>' in the
+/// local resource-intent ledger") has nothing left to delete; whether its
+/// datasets really went is the guard's own re-listing.
+fn zfs_branches(log_path: &Path, ah_home: &Path) -> host_zfs_isolation::ZfsTestBranches {
+    let guard = host_zfs_isolation::ZfsTestBranches::capture("external_git_directory");
+    guard.set_hint(format!("see {}", log_path.display()));
+    let ah_home = ah_home.to_path_buf();
+    guard.set_deleter(move |branch| {
+        let out = ledger_command(&ah_home)
+            .args(["branch", "delete", branch])
+            .reliable_output()
+            .map_err(|error| format!("cannot run `ah branch delete {branch}`: {error}"))?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success()
+            || stderr.contains("was already deleted at")
+            || stderr.contains(&format!(
+                "no branch '{branch}' in the local resource-intent ledger"
+            ))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "`ah branch delete {branch}` failed ({}):\nstdout:\n{}\nstderr:\n{stderr}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        ))
+    });
+    guard
+}
+
+/// Register every branch the ledger in `ah_home` still holds resources for
+/// (`ah branch resources`, which leaves reaped branches out). The sandbox
+/// prints no branch id: it records its ZFS workspace there under a fresh
+/// `branch-<uuid>` (`prepare_durable_zfs_workspace`) and removes it when it
+/// ends, so a branch still listed is one that removal left behind.
+fn register_ledger_branches(branches: &host_zfs_isolation::ZfsTestBranches, ah_home: &Path) {
+    let out = ledger_command(ah_home)
+        .args(["branch", "resources", "--json"])
+        .reliable_output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`ah branch resources --json` failed, so the run's leftovers cannot be found: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "`ah branch resources --json` is not JSON ({error}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    for row in listing["branches"].as_array().into_iter().flatten() {
+        if let Some(id) = row["branch_id"].as_str() {
+            branches.register_branch(id);
+        }
+    }
+}
+
 fn external_git_directory(gitfile: bool, alternate: bool) {
     // The workspace is snapshotted, so it lives on the ZFS test dataset
     // (never under the host /tmp, which the sandbox replaces: an outside-write
@@ -174,6 +252,10 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
     // Declare the whole workspace independently of the source checkout.
     fs::write(root.path().join(".ah-workspace"), "").unwrap();
     let home = tempfile::tempdir().unwrap();
+    // The ZFS sandbox records its workspace in the ledger in `home` and
+    // removes it itself; the guard deletes whatever that removal left.
+    // Declared after `home`, it is dropped before that ledger.
+    let branches = zfs_branches(&log_path, home.path());
     let scope = nested_scope();
     let mut command = if let Some(scope) = &scope {
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
@@ -217,6 +299,8 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
     let output = command
         .current_dir(&repo)
         .env("AH_HOME", home.path())
+        // The run's ledger is the one in `home`, where the guard looks.
+        .env_remove("AH_DAEMON_DB_PATH")
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &snapshots_socket)
         .reliable_output()
         .unwrap();
@@ -224,6 +308,7 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         remove_scope(&scope);
     }
     writeln!(log, "sandbox: {output:?}").unwrap();
+    register_ledger_branches(&branches, home.path());
     let hint = format!(
         "{} ({} bytes)",
         log_path.display(),

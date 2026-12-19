@@ -34,7 +34,13 @@ conversations.
 The phase commands share one lifecycle shape: **`new`** creates the artifact,
 **`refine`** drives it to an objective convergence gate, **`status`** inspects
 progress. They are long-running: observe them as described in
-[Observing Runs](Observing-Runs.md) and [Notifications](Notifications.md).
+[Observing Runs](Observing-Runs.md) and [Notifications](Notifications.md). A
+`new` or `implement` run, detached or not, publishes one `session.finished` for the
+whole campaign once its report is stored; the reviews inside it publish theirs too,
+so act on the one whose id is the run's. `refine` and `consolidate` do not detach
+and publish no `session.finished` for the campaign yet (Agent Harbor issue
+`2026-12-06-phase-workflow-refine-and-consolidate-runs-take-no-detach-and-publish-no-session-finished-for-the-campaign`):
+their foreground exit is the end of the campaign.
 
 ## `ah research` — feature discovery to completeness
 

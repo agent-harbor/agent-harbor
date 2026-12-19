@@ -14,6 +14,8 @@
  * while remaining compatible with legacy mock data that may omit `id`.
  */
 
+import { format, t } from '../../l10n';
+
 // =============================================================================
 // Types
 // =============================================================================
@@ -75,14 +77,26 @@ export const LINES_REMOVED_CLASS =
 export function getStatusBadge(status: string): StatusBadge {
   switch (status) {
     case 'added':
-      return { chip: 'chip-success', letter: 'A', label: 'Added' };
+      return { chip: 'chip-success', letter: 'A', label: format(t({ ctx: 'file status' })`Added`) };
     case 'modified':
-      return { chip: 'chip-brand', letter: 'M', label: 'Modified' };
+      return {
+        chip: 'chip-brand',
+        letter: 'M',
+        label: format(t({ ctx: 'file status' })`Modified`),
+      };
     case 'deleted':
-      return { chip: 'chip-error', letter: 'D', label: 'Deleted' };
+      return { chip: 'chip-error', letter: 'D', label: format(t({ ctx: 'file status' })`Deleted`) };
     case 'renamed':
-      return { chip: 'chip-warning', letter: 'R', label: 'Renamed' };
+      return {
+        chip: 'chip-warning',
+        letter: 'R',
+        label: format(t({ ctx: 'file status' })`Renamed`),
+      };
     default:
-      return { chip: 'chip-neutral', letter: '?', label: 'Unknown' };
+      return {
+        chip: 'chip-neutral',
+        letter: '?',
+        label: format(t({ ctx: 'file status' })`Unknown`),
+      };
   }
 }

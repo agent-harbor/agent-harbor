@@ -270,6 +270,11 @@ impl SpendGate {
     /// `Some` for a tripped USD or token cap of this gate, with that limit's
     /// thresholds; `None` for a subscription-window or unpriced-model
     /// refusal, which no budget approval clears.
+    ///
+    /// Two limits can cap one scope-window: a task's own ceiling and the
+    /// policy's `per_campaign` cap are both caps on the task's `campaign`
+    /// row. The limit that refused is the one that caps the refused unit, so
+    /// its thresholds, not the other's, are the trip's.
     pub fn refused_breaker(&self, refusal: &SpendRefusal) -> Option<BudgetEvent> {
         let SpendRefusal::BudgetExhausted(utilization) = refusal else {
             return None;
@@ -278,6 +283,11 @@ impl SpendGate {
             limit.scope_kind == utilization.scope_kind
                 && limit.scope_id == utilization.scope_id
                 && limit.window == utilization.window
+                && match utilization.unit {
+                    SpendUnit::Usd => limit.usd_microdollars.is_some(),
+                    SpendUnit::Tokens => limit.tokens.is_some(),
+                    SpendUnit::SubscriptionWindowPercent => false,
+                }
         })?;
         Some(BudgetEvent {
             utilization: utilization.clone(),

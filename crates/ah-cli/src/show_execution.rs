@@ -367,6 +367,15 @@ where
     run_follower_with_options(stream, stdio, FollowerOptions::default()).await
 }
 
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Drive the typed session-socket protocol with explicit follower options.
 ///
 /// The default [`run_follower`] path preserves local direct-UDS behavior:
@@ -473,6 +482,10 @@ where
             }
         }
     });
+    // A caller that stops waiting for this function (drops its future) stops
+    // the follower: its tasks end with it rather than reading the session for
+    // as long as the runtime lives.
+    let _reader_guard = AbortOnDrop(reader_task.abort_handle());
 
     // Writer task: forward local stdin to the server as keystroke frames.
     let writer_stdout = local_stdout.clone();
@@ -541,6 +554,7 @@ where
         }
         unsent
     });
+    let _writer_guard = AbortOnDrop(writer_task.abort_handle());
 
     // Exit when the server closes the stream or on SIGINT/SIGTERM.
     let interrupted = tokio::select! {

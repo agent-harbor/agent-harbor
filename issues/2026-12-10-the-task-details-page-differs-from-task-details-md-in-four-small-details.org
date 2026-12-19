@@ -1,0 +1,89 @@
+#+TITLE: The task-details page differs from task-details.md in four small details
+# cspell:ignore contentinfo taskdetails
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/task-details/TaskDetailsWarmPageView.tsx= (=TaskDetailsPageFailed=, the =ErrorBoundary= fallback), =webui/shared/src/components/task-details/TaskDetailsShell.tsx= (=ResizeHandle=, the centre =section=), =webui/app/src/app.css= (=--border-subtle=), =webui/app/src/components/layout/AppFrame.tsx= (=main=)
+  :spec: =specs/Design-System/WebUI/task-details.md= TDP-7, TDP-32, TDP-36
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each item can be fixed and ticked off on its own.
+
+  - [ ] *TDP-7: the page error drops the top bar and prints the raw error.*
+    =TaskDetailsPageFailed= (=webui/app/src/pages/task-details/TaskDetailsWarmPageView.tsx:40-62@70a2eb2cae=)
+    has the right text and button, but it replaces the whole page entry, including the
+    page-owned =PageTopBar=. Only the app frame's status bar stays. It also prints
+    =String((props.error as Error)?.message ?? props.error)= (=:51-53=) under the sentence.
+    Repro: make =TaskDetailsPageView= throw twice; the top bar disappears.
+
+  - [ ] *TDP-7 (not specified): the first failure is rebuilt silently.*
+    The =ErrorBoundary= fallback (=TaskDetailsWarmPageView.tsx:89-94@70a2eb2cae=) logs the
+    first error, shows the loading view and rebuilds the page; only a second failure shows
+    "Try again".
+
+  - [ ] *TDP-32: the dark column separator is about 1.08:1, under the 1.15:1 floor.*
+    The line between columns is the resize handle's =before:bg-bdr-subtle=
+    (=webui/shared/src/components/task-details/TaskDetailsShell.tsx:464@70a2eb2cae=; the asides
+    have no border of their own, =:689-692=). The top bar uses =border-bdr-subtle=
+    (=webui/shared/src/components/task-details/PageTopBar.tsx:93@70a2eb2cae=). In the default
+    dark theme =--border-subtle: #0c1220= on =--surface-section: #111a2e=
+    (=webui/app/src/app.css:260,281@70a2eb2cae=) is 1.08:1 (WCAG formula, computed). Nocturne
+    (=#21222c= on =#282a36=, =:653,660=) is 1.11:1, Fjord (=:773,780=) 1.07:1, Onyx (=:893,900=)
+    1.10:1. Light (=#dcdcdc= on =#ffffff=) is 1.37:1 and passes. =--border-default= (=#243049=)
+    would give 1.32:1 in the default dark theme.
+
+  - [ ] *TDP-36: the page's landmarks are not header / aside / main / footer.*
+    The app frame wraps every page in =<main id="main">=
+    (=webui/app/src/components/layout/AppFrame.tsx:57@70a2eb2cae=). The task page's =<header>=
+    (=PageTopBar.tsx:89=) and both =aside=s are therefore inside =main=, and the =header= gets no
+    =banner= role. The centre column is a =<section data-testid="task-details-activity-panel">=
+    with no accessible name (=TaskDetailsShell.tsx:723-731@70a2eb2cae=), so it is not a landmark.
+    The =aside=s and the status bar's =<footer role="contentinfo">=
+    (=webui/app/src/components/layout/Footer.tsx:435-441@70a2eb2cae=) are right.
+
+  Severity: low. Each item is cosmetic or a small accessibility gap.
+
+* Expected
+
+  - *TDP-7* (=specs/Design-System/WebUI/task-details.md:109-111@70a2eb2cae=): "This page could
+    not be shown" with Try again, "inside the shell (top bar and status bar stay); a centred
+    empty-state composition, not a raw stack."
+
+  - *TDP-7, the silent retry*: Not specified. Proposed: TDP-7 states the one silent retry, so a
+    reviewer does not read the loading flash as a bug.
+
+  - *TDP-32* (=task-details.md:231-235@70a2eb2cae=): regions "separated by one 1 px border token
+    that is visible (≥ 1.15:1) but quiet (≤ 1.6:1)".
+
+  - *TDP-36* (=task-details.md:252-253@70a2eb2cae=): "Landmarks: =header=, the two =aside=s,
+    =main= (centre), =footer=/status".
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=. Contrast ratios computed from the token hex values
+    with the WCAG relative-luminance formula; not measured on a capture.
+
+* Related
+
+  - =issues/2026-12-10-the-task-pages-loading-view-draws-its-own-header-and-240-and-320px-columns-so-the-columns-jump-when-the-task-resolves.org=
+  - =issues/2026-12-10-the-task-not-found-state-is-drawn-outside-the-shell-with-no-top-bar-tree-or-way-back.org=
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test ideas: a component test that the failed state keeps =[data-testid=task-details-header]=;
+    a token test in =webui/app/src/__tests__/theme-contrast.test.ts= asserting
+    =--border-subtle= on =--surface-section= is between 1.15 and 1.6 in every theme; an axe run
+    on =pages-taskdetails--default= expecting one =banner=, one =main= (the centre) and two
+    =complementary= landmarks.

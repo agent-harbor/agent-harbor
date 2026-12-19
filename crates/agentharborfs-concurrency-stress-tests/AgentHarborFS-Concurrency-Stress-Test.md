@@ -175,8 +175,13 @@ reports a property as covered only when its generator produced at least one oper
 | Symbolic links                                 | `Symlink`, `Readlink`                                                | `Readlink` returns the target byte for byte                                                                                                                     |
 | Lock Correctness                               | `Lock`, `Unlock`, `Close`, worker kill                               | No two conflicting locks granted at once; release on close and exit                                                                                             |
 | Branch Isolation, No Cross-Branch Leaks        | `CreateFile`, `WriteFile` on two branches over the same paths        | Each branch's final state equals its own model; no read in one branch returns another branch's write                                                            |
-| Independent Progress                           | Workers on separate branches                                         | Every branch's workers complete their operations                                                                                                                |
+| Independent Progress                           | Workers on separate branches; a blocked `Lock` on branch A           | Branch-B operations complete while the branch-A `Lock` is blocked (below)                                                                                       |
 | Snapshot Isolation, Branch Creation Under Load | `SnapshotCreate`, `BranchCreate`, `BranchDelete` while workers write | The new branch reads the model of its source at one point of the history inside the `SnapshotCreate` call; the source's writers see no error and lose no update |
+
+The blocked `Lock` holds a branch-A call open inside the daemon: it waits on a conflicting lock
+another branch-A worker holds until the branch-B operations have run. A branch-B operation still
+pending when that lock is released fails the property. Every branch's workers finishing does
+not show it, because a daemon that runs every branch's calls one at a time finishes too.
 
 ## Implementation Architecture
 

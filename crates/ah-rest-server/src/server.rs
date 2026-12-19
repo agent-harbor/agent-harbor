@@ -22,7 +22,6 @@ use crate::{acp::AcpGateway, config::ServerConfig, error::ServerError};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::HeaderValue,
     middleware::from_fn,
     routing::{delete, get, patch, post, put},
 };
@@ -118,9 +117,12 @@ mod task_names {
         "named starting-point maintenance worker";
     pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
     pub(super) const INBOX_CACHE_EXPIRY_NOTIFIER: &str = "inbox cache-expiry notifier";
+    pub(super) const CALL_RECORDER: &str = "call recorder";
+    pub(super) const FLEET_BALANCE_AGGREGATOR: &str = "fleet balance aggregator";
     pub(super) const AREQ_LEDGER_REFRESHER: &str = "AREQ ledger refresher";
     pub(super) const CONVERSATION_SUMMARY_SWEEPER: &str = "conversation summary sweeper";
     pub(super) const BUDGET_PAUSE_COORDINATOR: &str = "budget-pause coordinator";
+    pub(super) const LOGIN_ROTATION: &str = "login rotation";
     pub(super) const PAUSED_PROCESS_RETIRER: &str = "paused-process retirer";
     pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
@@ -152,6 +154,10 @@ fn start_budget_pause_workers(state: &AppState, dependency_tasks: &mut Dependenc
     dependency_tasks.push(task_names::PAUSED_PROCESS_RETIRER, retirer.abort_handle());
     let escalator = crate::workspace_breaker_escalation::start_trip_escalator(state);
     dependency_tasks.push(task_names::TRIP_ESCALATOR, escalator.abort_handle());
+    // Credential rotation of expired logins (NI-AREQ3) rides with the
+    // budget workers: like them it acts on what the inbox shows waiting.
+    let rotation = crate::login_rotation::start_login_rotation(state);
+    dependency_tasks.push(task_names::LOGIN_ROTATION, rotation.abort_handle());
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -197,6 +203,19 @@ pub struct Server {
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
 }
 
+/// Keeps the chat-bot supervisor alive for as long as the server serves.
+/// Dropping it (when `serve` ends) aborts the supervisor's workers.
+enum BotSupervisorGuard {
+    /// Started before `serve` (a real-hosted deployment), or not at all.
+    Started {
+        _handle: Option<ah_bot_manager::BotSupervisorHandle>,
+    },
+    /// Starting, or started, in a task beside `serve`, which holds the handle.
+    Starting {
+        _task: crate::channel_inbound::AbortOnDrop,
+    },
+}
+
 /// A server that has been bound to a socket but not yet started serving.
 ///
 /// This intermediate state allows callers to discover the actual bound address
@@ -222,9 +241,14 @@ pub struct Server {
 /// ```
 pub struct BoundServer {
     listener: TcpListener,
-    /// SDS5: the token-only session listener, when the embedding daemon
-    /// attached one ([`BoundServer::with_session_listener`]).
+    /// SDS5: the token-only session listener: the server's own, bound with
+    /// its dependencies ([`crate::data_auth::SessionListenerSlot`]), or the
+    /// one the embedding daemon attached
+    /// ([`BoundServer::with_session_listener`]).
     session_listener: Option<TcpListener>,
+    /// The address the executor tells launched sessions; an attached
+    /// listener replaces it.
+    session_listener_slot: crate::data_auth::SessionListenerSlot,
     /// HTTPS for the main listener (`--rest-tls-dir`); `None` serves plain HTTP.
     tls: Option<std::sync::Arc<crate::tls_serve::TlsDirSource>>,
     /// The deployment's token issuer, with which the session listener's gate
@@ -232,9 +256,9 @@ pub struct BoundServer {
     session_tokens: std::sync::Arc<crate::sdk_auth::SdkTokenIssuer>,
     app: Router,
     acp_gateway: Option<AcpGateway>,
-    /// Supervisor handle started right before `serve()` begins so its
-    /// per-bot workers have the freshly-bound REST server already up.
-    bot_supervisor: Option<ah_bot_manager::BotSupervisorHandle>,
+    /// The chat-bot supervisor ([`BotSupervisorGuard`]), started once the
+    /// listener is bound so its per-bot workers reach a live REST server.
+    bot_supervisor: BotSupervisorGuard,
     /// Phase S.4 follow-on: handle on the AppState slot holding the
     /// Scheduled-Tasks Runner's `shutdown_tx`.  Cloned from the
     /// upstream [`Server::pending_state`] at bind time so the
@@ -252,8 +276,7 @@ pub struct BoundServer {
         Option<std::sync::Arc<crate::plugin_host_supervisor::PluginHostSupervisor>>,
     dependency_tasks: DependencyTaskGuard,
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
-    product_request_pool: sqlx::AnyPool,
-    product_worker_pool: sqlx::AnyPool,
+    product_pools: ProductPools,
     /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
     metrics_listen: Option<SocketAddr>,
 }
@@ -380,6 +403,12 @@ impl Server {
         // history into `history.sqlite` (SDS3), in the background and once:
         // no request waits for it, and none has to start it.
         crate::session_index::start_background_open(&state);
+        // The session view's table of running recorders reads the recorders
+        // the daemon attested for this server's recordings
+        // (`handlers::recorder_liveness`).
+        if let Some(recordings_dir) = state.config.recordings_dir.as_deref() {
+            crate::handlers::recorder_liveness::watch_recordings(recordings_dir);
+        }
         // A sudo or egress gate a person must decide is an inbox item: its
         // park and its decision wake the inbox's readers.
         state.sudo_approvals.wake_on_change(state.inbox.change_signal());
@@ -556,6 +585,17 @@ impl Server {
                 Some(crate::email_inbound::production_email_dispatcher(&state));
         }
 
+        // Email Channel relay webhooks validate their install's relay secret
+        // on every request and refuse a weak one; say so at start-up, so an
+        // operator finds such an install before its mail waits at the
+        // provider. A log only: it never blocks start-up.
+        {
+            let installs = Arc::clone(&state.chat_org_installs);
+            tokio::spawn(async move {
+                crate::handlers::email_relay::log_unusable_relay_installs(&installs).await;
+            });
+        }
+
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
             dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
@@ -594,6 +634,25 @@ impl Server {
             dependency_tasks.push(
                 task_names::INBOX_CACHE_EXPIRY_NOTIFIER,
                 notifier.abort_handle(),
+            );
+        }
+
+        // The call records (Voice-Channel.md § Records): every call request's
+        // and urgent call's record, written to the store on each change so the
+        // call history outlives a restart.
+        let recorder = crate::call_records::spawn_recorder(
+            std::sync::Arc::clone(&state.db),
+            std::sync::Arc::clone(&state.voice_rings),
+        );
+        dependency_tasks.push(task_names::CALL_RECORDER, recorder.abort_handle());
+
+        // FBAL-M2: the fleet balance, sampled on its interval and on relevant
+        // changes, when a computed source is installed (the daemon and the
+        // hub install one; a scripted or absent source starts nothing).
+        if let Some(aggregator) = crate::fleet_balance::start_fleet_balance_aggregator(&state) {
+            dependency_tasks.push(
+                task_names::FLEET_BALANCE_AGGREGATOR,
+                aggregator.abort_handle(),
             );
         }
 
@@ -1061,7 +1120,7 @@ impl Server {
                 drop(dependency_tasks);
                 return Err(shutdown_hosted_cell_after_failure(
                     hosted_cell,
-                    Some((state.db.pool().clone(), state.background_db.pool().clone())),
+                    Some(ProductPools::of(&state)),
                     "ACP gateway bind",
                     error.into(),
                 )
@@ -1231,15 +1290,23 @@ impl Server {
             },
         );
         let compression = compression_layer();
+        // CORS answers only the origins the Origin check accepts from another
+        // origin (crate::host_guard::origin_policy: the configured origins,
+        // and any loopback one with `enable_cors`), so no preflight from a
+        // foreign page succeeds.
+        let cors_origins = std::sync::Arc::new(crate::host_guard::origin_policy(config));
+        let allowed_origin = tower_http::cors::AllowOrigin::predicate(move |origin, _parts| {
+            origin.to_str().is_ok_and(|origin| cors_origins.accepts_listed(origin))
+        });
         let cors = {
             if config.enable_cors {
-                CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any)
+                CorsLayer::new()
+                    .allow_origin(allowed_origin)
+                    .allow_methods(Any)
+                    .allow_headers(Any)
             } else {
                 CorsLayer::new()
-                    .allow_origin(vec![
-                        HeaderValue::from_static("http://localhost:3000"),
-                        HeaderValue::from_static("http://127.0.0.1:3000"),
-                    ])
+                    .allow_origin(allowed_origin)
                     .allow_methods([
                         axum::http::Method::GET,
                         axum::http::Method::POST,
@@ -1395,6 +1462,12 @@ impl Server {
             app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
+        // The JSON-body routes that read a raw body refuse any other media
+        // type (crate::json_body_guard), whatever the request's origin.
+        app = app.layer(axum::middleware::from_fn(
+            crate::json_body_guard::json_body_guard,
+        ));
+
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the
         // forced-RLS hosted serving cell) onto the assembled app, then wrap the
         // WHOLE app with the M15-G1 front-door layer. The platform router's
@@ -1425,8 +1498,20 @@ impl Server {
             // return-target. The return-target signing key is DERIVED from the JWT
             // secret (validated non-empty above) via the front-door KDF, so no
             // separate secret needs provisioning.
+            // The Origin check (crate::host_guard; a multi-tenant deployment
+            // has no Host check): a WebUI cookie is an ambient credential.
+            // Inside the front door, which redirects alias hosts first.
+            app = crate::host_guard::guard(app, config);
             let front_door = hosted_front_door_config(config);
             app = ah_platform_api::front_door::front_door_layer(front_door, app);
+        } else {
+            // Every listener serving this application (REST, TLS, the
+            // token-only session listener) of a single-user server refuses a
+            // host it does not answer to, and a browser request from another
+            // origin, before any route or other middleware
+            // (crate::host_guard; a multi-tenant deployment's front door owns
+            // its host policy).
+            app = crate::host_guard::guard(app, config);
         }
 
         app
@@ -1535,16 +1620,67 @@ impl Server {
             )
             .route(
                 "/manager/urgent-calls",
-                post(handlers::voice_rings::create_urgent_call),
+                post(handlers::voice_rings::create_urgent_call)
+                    .get(handlers::voice_rings::list_urgent_calls),
+            )
+            .route(
+                "/manager/urgent-calls/:call_id/mark",
+                post(handlers::voice_rings::mark_urgent_call),
             )
             .route(
                 "/manager/urgent-calls/:call_id/respond",
                 post(handlers::voice_rings::respond_urgent_call),
             )
+            // The inbox voice mode (VCP-M1f; `crate::voice_inbox_mode`).
+            .route(
+                "/voice/inbox-mode",
+                post(handlers::voice_inbox_mode::start_inbox_mode)
+                    .delete(handlers::voice_inbox_mode::stop_inbox_mode),
+            )
+            .route(
+                "/manager/inbox-items/:item_id/brief",
+                get(handlers::voice_inbox_mode::get_inbox_item_brief),
+            )
             .route("/voice/rings", get(handlers::voice_rings::list_rings))
+            .route(
+                "/voice/call-records",
+                get(handlers::voice_rings::list_call_records),
+            )
             .route(
                 "/voice/rings/events",
                 get(handlers::voice_rings::stream_ring_events),
+            )
+            // The user's surfaces and their capabilities (VCP-M1i).
+            .route("/voice/surfaces", get(handlers::voice_rings::list_surfaces))
+            .route(
+                "/voice/surfaces/:surface_id",
+                put(handlers::voice_rings::declare_surface),
+            )
+            // Voice endpoint pairing and the registry (VA-I1; Voice-Apps.md §
+            // "Pairing and signed requests"). The endpoint's own two routes
+            // bypass tenant resolution (`is_endpoint_request`).
+            .route(
+                handlers::voice_endpoints::PAIRINGS_ROUTE,
+                post(handlers::voice_endpoints::start_pairing)
+                    .get(handlers::voice_endpoints::list_pairings),
+            )
+            .route(
+                handlers::voice_endpoints::PAIRING_ROUTE,
+                get(handlers::voice_endpoints::pairing_status)
+                    .delete(handlers::voice_endpoints::cancel_pairing),
+            )
+            .route(
+                handlers::voice_endpoints::CONFIRM_ROUTE,
+                post(handlers::voice_endpoints::confirm_pairing),
+            )
+            .route(
+                handlers::voice_endpoints::ENDPOINTS_ROUTE,
+                get(handlers::voice_endpoints::list_endpoints),
+            )
+            .route(
+                handlers::voice_endpoints::ENDPOINT_ROUTE,
+                patch(handlers::voice_endpoints::update_endpoint)
+                    .delete(handlers::voice_endpoints::unpair_endpoint),
             )
             // An answered call, on the call engine (VCP-M1b; `crate::voice_engine`).
             .route(
@@ -1562,6 +1698,11 @@ impl Server {
             .route(
                 "/voice/calls/:call_id/verdicts",
                 get(handlers::voice_engine_calls::list_verdicts),
+            )
+            // Show on… (WCALL-AREQ9).
+            .route(
+                "/voice/calls/:call_id/display",
+                post(handlers::voice_engine_calls::show_call_on),
             )
             .route(
                 "/voice/calls/:call_id/verdicts/:n",
@@ -1640,6 +1781,20 @@ impl Server {
             .route(
                 "/extensions/:name/grants/revoke",
                 post(handlers::extension_install::revoke_grant),
+            )
+            // An Extension's setup plan (VA-I4; Extensions.md § "The setup
+            // plan and its operations").
+            .route(
+                handlers::extension_setup::PLANS_ROUTE,
+                post(handlers::extension_setup::submit_plan),
+            )
+            .route(
+                handlers::extension_setup::APPLY_ROUTE,
+                post(handlers::extension_setup::apply_operation),
+            )
+            .route(
+                handlers::extension_setup::SETUP_ROUTE,
+                get(handlers::extension_setup::get_setup),
             )
             // Extension management (EX5): info, remove, publish.
             .route(
@@ -1900,7 +2055,7 @@ impl Server {
             // POST /tasks/{id}/feedback - create feedback request
             .route(
                 "/tasks/:id/feedback",
-                post(handlers::feedback::create_feedback_for_task),
+                post(crate::manager_consent::guarded::create_feedback_for_task),
             )
             // GET /tasks/{id}/feedback - list feedback requests
             .route(
@@ -2086,6 +2241,11 @@ impl Server {
             // registers so its handoffs' views can be served the same way
             // (`crate::handoff_hosts`, "A person's terminal command").
             .merge(terminal_handoff_host_routes())
+            // The captcha ledger (Browser-Command.md § "Solving a captcha",
+            // step 5): the daemon's browser helpers reserve and settle here,
+            // attested by their registration's key; an administrator
+            // re-enables a suspended solver.
+            .merge(captcha_ledger_routes())
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -2449,6 +2609,12 @@ impl Server {
                 get(handlers::manager_conversations::list_turns)
                     .post(handlers::manager_conversations::post_turn),
             )
+            // The conversation's fused stream (Manager-Agent.md § Manager
+            // Conversations, "A conversation is a session").
+            .route(
+                "/manager/conversations/:id/events",
+                get(handlers::manager_conversations::stream_conversation_events),
+            )
             .route(
                 "/manager/conversations/:id/settle",
                 post(handlers::manager_conversations::settle_conversation),
@@ -2474,6 +2640,13 @@ impl Server {
                 post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
             )
             .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            // M8 E2b: a session's launcher registers the session's connector
+            // record, authenticated by the single-use registration token in
+            // its body alone (tenant-exempt; 404 on a multi-tenant server).
+            .route(
+                handlers::session_connector_records::ROUTE,
+                post(handlers::session_connector_records::register_session_connector_record),
+            )
             .route(
                 "/proposals/:id/approve",
                 post(handlers::proposals::approve_proposal),
@@ -2573,6 +2746,13 @@ impl Server {
             )
             // Session-Analytics M5 — Analytics screen rollups
             .route("/analytics", get(handlers::analytics::get_analytics))
+            // Session-Analytics M7 — the prevented-halt leaf names for a
+            // surface that cannot link Rust (specs/Prevented-Halts-Metric.md
+            // § "Leaf counters and their names").
+            .route(
+                "/analytics/prevented-halt-leaves",
+                get(handlers::analytics::get_prevented_halt_leaves),
+            )
             // OpenTelemetry export health (OpenTelemetry-Observability-Export
             // M5): the host's exporter status and the canary self-test, both
             // host-administrator only. See handlers/telemetry_otel.rs.
@@ -2694,6 +2874,12 @@ impl Server {
             .route(
                 "/sessions/:id/prompt",
                 post(crate::manager_consent::guarded::prompt_session),
+            )
+            // An operator's tool appends a pointer to the session's channel,
+            // without a turn (ANC-AREQ8).
+            .route(
+                "/sessions/:id/notifications",
+                post(handlers::session_notifications::notify_session),
             )
             .route(
                 "/sessions/:id/delivery-operations/:operation_id",
@@ -2824,6 +3010,36 @@ impl Server {
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
+            // ICH1 D6: an `interactive_command` inbox item's actions on the
+            // command it names, and its PTY stream (specs/REST-Service/API.md
+            // § Commands Handed to a Person).
+            .route(
+                "/sessions/:id/commands/:command_id/keys",
+                post(handlers::session_commands::post_keys),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/kill",
+                post(handlers::session_commands::post_kill),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/hand-back",
+                post(handlers::session_commands::post_hand_back),
+            )
+            .route(
+                "/sessions/:id/commands/:command_id/pty",
+                get(handlers::session_commands::stream_pty),
+            )
+            // Anti-Halting Interactive Subprocess Terminal UI: list backgrounded
+            // subprocesses and attach a bidirectional WebSocket terminal
+            // (reusing the exact JSON/binary protocol of `/sessions/:id/terminal`).
+            .route(
+                "/sessions/:id/subprocesses",
+                get(handlers::session_commands::list_subprocesses),
+            )
+            .route(
+                "/sessions/:id/subprocesses/:command_id/terminal",
+                get(handlers::session_commands::stream_subprocess_terminal),
+            )
             // M8 — WebUI live terminal (xterm.js): bidirectional WS that streams
             // PtyData/PtyResize outbound and forwards keystrokes/resize inbound.
             .route(
@@ -2936,6 +3152,10 @@ impl Server {
             .route(
                 "/daemon-channel/:request_id",
                 post(handlers::direct_sessions::daemon_channel_answer),
+            )
+            .route(
+                "/daemon-channel/prompt-status",
+                post(handlers::direct_sessions::daemon_channel_prompt_status),
             )
             // M10 — AHR upstream streaming
             // The default 2 MiB body limit would refuse a single large frame
@@ -3468,6 +3688,24 @@ impl Server {
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
             )
+            // HSS6: the hub's chat-history ingestion route. Its deployment
+            // and credential checks are `data_auth`'s; it is limited per
+            // credential like the session-import routes, in buckets of its
+            // own; the handler reads the body itself, up to its own 80 MiB
+            // limit (`handlers::chat_history_import`).
+            .route(
+                "/chat-history/import",
+                post(handlers::chat_history_import::import_chat_history)
+                    .layer(DefaultBodyLimit::disable())
+                    .layer(axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::ChatImport,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    )),
+            )
             // SDS8: the history conversation model, per source
             // (`ah history`, `ah mcp history`).
             .route("/history/sources", get(handlers::history::get_sources))
@@ -3493,8 +3731,6 @@ impl Server {
                 "/history/conversations/:id/thread",
                 get(handlers::history::get_thread),
             )
-            // Delta application (M46: cross-environment delta transfer)
-            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)
             .route(
                 "/starting-points",
@@ -3889,12 +4125,31 @@ impl Server {
             .merge(telemetry_badge_routes())
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream))
-            // Fleet Balance skeleton (Balance-Model.md, Interfaces): the
-            // snapshot and its `balance` events, served from the source in
-            // `AppState::fleet_balance` until FBAL-M1/M2 compute one. Paths
-            // are `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
+            // Fleet Balance (Balance-Model.md, Interfaces): the caller's
+            // organization's snapshot and its `balance` events, served from
+            // the source in `AppState::fleet_balance` (FBAL-M2's aggregator,
+            // or a scripted source). Paths are
+            // `ah_rest_api_contract::fleet_balance::FLEET_*_PATH`.
             .route("/fleet/balance", get(handlers::fleet_balance::get_balance))
-            .route("/fleet/events", get(handlers::fleet_balance::fleet_events));
+            .route(
+                "/fleet/balance/history",
+                get(handlers::fleet_balance::get_balance_history),
+            )
+            .route("/fleet/events", get(handlers::fleet_balance::fleet_events))
+            // Fleet Balance remedies (Remedies.md § REST; FBAL-M4): the
+            // list, one record and its dismissal. Accept is FBAL-M5's.
+            .route(
+                "/fleet/remedies",
+                get(handlers::fleet_remedies::list_remedies),
+            )
+            .route(
+                "/fleet/remedies/:id",
+                get(handlers::fleet_remedies::get_remedy),
+            )
+            .route(
+                "/fleet/remedies/:id/dismiss",
+                post(handlers::fleet_remedies::dismiss_remedy),
+            );
 
         // Blind vault-object relay (Credential-Automation M21): the open
         // server is the target of `ah credentials sync`. Opaque ciphertext
@@ -3941,6 +4196,24 @@ impl Server {
                 // The cloud-session registry (CLD-AREQ1): open server only,
                 // like the account standings (`cloud_session_routes`).
                 .merge(cloud_session_routes())
+        } else {
+            api_routes
+        };
+
+        // Delta application (M46: cross-environment delta transfer). It writes
+        // a host path the caller names, so only a server that hosts its
+        // owner's checkouts serves it: never a multi-tenant or hosted one
+        // (`specs/REST-Service/API.md` § Workspace Delta Application). The
+        // data-auth layer requires the owner's REST credential
+        // (`data_auth::is_delta_apply_route`) and the handler confines the
+        // path and refuses a multi-tenant server again if it is ever mounted.
+        let api_routes = if hosted_cell.is_none()
+            && matches!(config.deployment_mode, crate::DeploymentMode::SingleUser)
+        {
+            api_routes.route(
+                crate::handlers::delta::DELTA_APPLY_ROUTE,
+                post(handlers::delta::apply_delta_handler),
+            )
         } else {
             api_routes
         };
@@ -4392,6 +4665,11 @@ impl Server {
     /// starts accepting connections. This is particularly useful when binding to
     /// port 0 for dynamic port allocation.
     ///
+    /// SDS5: a server whose executor launches sessions also serves its
+    /// token-only session listener ([`crate::data_auth::SessionListenerSlot`]),
+    /// the loopback port it bound with its dependencies and told those
+    /// sessions.
+    ///
     /// # Example
     ///
     /// ```rust,ignore
@@ -4503,9 +4781,65 @@ impl Server {
     }
 
     async fn finish_bind(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+        // SDS5: the session listener the server bound with its dependencies,
+        // whose address its executor already tells the sessions it launches,
+        // is served from here on with the main listener. An embedder that
+        // serves its own (`ah daemon`) named it in the configuration, so the
+        // server bound none and there is nothing to take.
+        let session_listener_slot = self.pending_state.session_listener.clone();
+        let session_listener = match session_listener_slot.take_own() {
+            Some(own) => match TcpListener::from_std(own) {
+                Ok(own) => Some(own),
+                Err(error) => {
+                    let hosted_cell = self.hosted_cell.take();
+                    let product_pools = self.stop_product_tasks_and_pools();
+                    return Err(shutdown_hosted_cell_after_failure(
+                        hosted_cell,
+                        Some(product_pools),
+                        "session listener registration",
+                        error.into(),
+                    )
+                    .await);
+                }
+            },
+            None => None,
+        };
+
         // Start the M3 supervisor after binding so per-bot workers come
         // up with a live REST server (any future webhook reverse-path
         // can dial back into the just-bound socket).
+        //
+        // Its start scans the channels table. Everywhere but a real-hosted
+        // deployment it runs beside `serve` instead of before it: the
+        // daemon publishes its PID file without waiting for `serve`, and
+        // while that query waited on a busy database (a daemon recorded
+        // under a tracer) the REST port accepted connections and answered
+        // none, not even `GET /api/v1/healthz`, which reads no database. A
+        // start failure there only disables the chat dispatcher, as it did.
+        // A real-hosted deployment refuses to start without its workers, so
+        // it still awaits the scan here.
+        if !is_real_hosted(&self.config) {
+            let config = self.config.clone();
+            let state = self.pending_state.clone();
+            let handler = self.pending_handler.clone();
+            let starting = tokio::spawn(async move {
+                // Never `Err` off real-hosted: a failure is logged, `None`.
+                let supervisor =
+                    start_bot_supervisor_from_state(&config, &state, handler).await.ok().flatten();
+                // Held until `serve` ends and aborts this task, which drops
+                // the handle and with it every per-bot worker.
+                let _supervisor = supervisor;
+                std::future::pending::<()>().await;
+            });
+            return self.finish_bind_with_supervisor(
+                listener,
+                session_listener,
+                session_listener_slot,
+                BotSupervisorGuard::Starting {
+                    _task: crate::channel_inbound::AbortOnDrop(starting),
+                },
+            );
+        }
         let bot_supervisor = match start_bot_supervisor_from_state(
             &self.config,
             &self.pending_state,
@@ -4513,7 +4847,9 @@ impl Server {
         )
         .await
         {
-            Ok(supervisor) => supervisor,
+            Ok(supervisor) => BotSupervisorGuard::Started {
+                _handle: supervisor,
+            },
             Err(primary) => {
                 let hosted_cell = self.hosted_cell.take();
                 let product_pools = self.stop_product_tasks_and_pools();
@@ -4526,7 +4862,23 @@ impl Server {
                 .await);
             }
         };
+        self.finish_bind_with_supervisor(
+            listener,
+            session_listener,
+            session_listener_slot,
+            bot_supervisor,
+        )
+    }
 
+    /// The rest of [`Self::finish_bind`], once the bot supervisor is started
+    /// or starting.
+    fn finish_bind_with_supervisor(
+        mut self,
+        listener: TcpListener,
+        session_listener: Option<TcpListener>,
+        session_listener_slot: crate::data_auth::SessionListenerSlot,
+        bot_supervisor: BotSupervisorGuard,
+    ) -> ServerResult<BoundServer> {
         // Feedback delivery recovery: deliver the feedback requests a stopped
         // server committed but never delivered on their origin channel, and
         // settle the deliveries it was interrupted making
@@ -4568,8 +4920,7 @@ impl Server {
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         let branch_maintenance_shutdown_tx =
             self.pending_state.branch_maintenance_shutdown_tx.clone();
-        let product_request_pool = self.pending_state.db.pool().clone();
-        let product_worker_pool = self.pending_state.background_db.pool().clone();
+        let product_pools = ProductPools::of(&self.pending_state);
         // HHP-M1: the pools' occupancy, sampled at each scrape.
         crate::perf::register_database_pools(
             &self.pending_state.db,
@@ -4577,7 +4928,8 @@ impl Server {
         );
         Ok(BoundServer {
             listener,
-            session_listener: None,
+            session_listener,
+            session_listener_slot,
             tls: None,
             session_tokens: std::sync::Arc::clone(&self.pending_state.sdk_tokens),
             app: self.app,
@@ -4588,20 +4940,16 @@ impl Server {
             plugin_host_supervisor: self.plugin_host_supervisor,
             dependency_tasks: self.dependency_tasks,
             hosted_cell: self.hosted_cell,
-            product_request_pool,
-            product_worker_pool,
+            product_pools,
             metrics_listen: self.config.metrics_listen,
         })
     }
 
-    fn stop_product_tasks_and_pools(&mut self) -> (sqlx::AnyPool, sqlx::AnyPool) {
+    fn stop_product_tasks_and_pools(&mut self) -> ProductPools {
         shutdown_scheduled_tasks_runner_from_state(&self.pending_state);
         shutdown_branch_maintenance_worker_from_state(&self.pending_state);
         drop(std::mem::take(&mut self.dependency_tasks));
-        (
-            self.pending_state.db.pool().clone(),
-            self.pending_state.background_db.pool().clone(),
-        )
+        ProductPools::of(&self.pending_state)
     }
 
     /// Run the server (convenience method that calls `bind()` then `serve()`).
@@ -4806,19 +5154,51 @@ fn shutdown_branch_maintenance_worker_from_state(state: &AppState) {
     }
 }
 
+/// The database pools a server opens for its product: the request pool, the
+/// background worker pool and, on the real-hosted plane, the badge service's
+/// own pool (`AppState::badge_service_pool`). Shutdown closes every one, so no
+/// backend of a restricted login outlives the server, whoever still holds a
+/// clone of the state.
+struct ProductPools {
+    request: sqlx::AnyPool,
+    worker: sqlx::AnyPool,
+    badge_service: Option<sqlx::AnyPool>,
+}
+
+impl ProductPools {
+    fn of(state: &AppState) -> Self {
+        Self {
+            request: state.db.pool().clone(),
+            worker: state.background_db.pool().clone(),
+            badge_service: state.badge_service_pool.clone(),
+        }
+    }
+
+    async fn close(self) {
+        let close_badge_service = async {
+            if let Some(badge_service) = &self.badge_service {
+                badge_service.close().await;
+            }
+        };
+        tokio::join!(
+            self.request.close(),
+            self.worker.close(),
+            close_badge_service
+        );
+    }
+}
+
 /// Preserve the primary startup error while deterministically releasing a cell
 /// that was already composed before a later server step failed.
 async fn shutdown_hosted_cell_after_failure(
     hosted_cell: Option<ah_platform_api::hosted_cell::HostedCell>,
-    product_pools: Option<(sqlx::AnyPool, sqlx::AnyPool)>,
+    product_pools: Option<ProductPools>,
     operation: &'static str,
     primary: ServerError,
 ) -> ServerError {
     let close_product_pools = async {
-        if let Some((request_pool, worker_pool)) = product_pools {
-            let request_close = request_pool.close();
-            let worker_close = worker_pool.close();
-            tokio::join!(request_close, worker_close);
+        if let Some(product_pools) = product_pools {
+            product_pools.close().await;
         }
     };
     let close_hosted_cell = async {
@@ -5412,6 +5792,36 @@ fn named_starting_point_routes() -> Router<AppState> {
         )
 }
 
+/// The captcha ledger's routes, relative to `/api/v1`
+/// (`crate::captcha_ledger`). Built here, not in `build_app`'s route chain
+/// (see [`ServerFuture`]).
+#[inline(never)]
+fn captcha_ledger_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/browser-helpers/captcha-reservations",
+            post(crate::captcha_ledger::post_reservation),
+        )
+        .route(
+            "/browser-helpers/captcha-settlements",
+            post(crate::captcha_ledger::post_settlement),
+        )
+        .route(
+            "/captcha-solvers/:provider/reenable",
+            post(crate::captcha_ledger::post_reenable),
+        )
+        // AQ13: a daemon of the organization forwards its helpers'
+        // reservations and settlements here, with its own credential.
+        .route(
+            "/captcha-ledger/reservations",
+            post(crate::captcha_ledger::post_hub_reservation),
+        )
+        .route(
+            "/captcha-ledger/settlements",
+            post(crate::captcha_ledger::post_hub_settlement),
+        )
+}
+
 /// The routes a person's terminal command registers its handoff view
 /// with, relative to `/api/v1` (`crate::handoff_hosts`, "A person's
 /// terminal command"; `crate::handoff_view_proxy::register_terminal_host`).
@@ -5666,6 +6076,17 @@ fn cloud_session_routes() -> Router<AppState> {
             "/cloud-sessions/:id",
             get(handlers::cloud_sessions::get_cloud_session),
         )
+        // Live event capture of an existing remote session, by id or URL
+        // (`specs/Cloud-Session-Event-Capture.md` CACP-AREQ2): the capture
+        // feeds an ordinary session's `/sessions/:id/events`.
+        .route(
+            "/cloud/sessions/attach",
+            post(handlers::cloud_capture::attach_cloud_session),
+        )
+        .route(
+            "/cloud/sessions/detach",
+            post(handlers::cloud_capture::detach_cloud_session),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`
@@ -5808,7 +6229,24 @@ impl BoundServer {
     /// daemon port a sandbox is allowed to reach (the Linux per-port exception,
     /// the macOS Seatbelt carve-out), because the main port's other routes
     /// take the unauthenticated tenant-zero path.
+    ///
+    /// `ah daemon` attaches the listener it bound before the server was built
+    /// (it keeps that port across an in-place exec) and names it in
+    /// [`crate::config::ServerConfig::session_listener_addr`], so the server
+    /// bound none of its own. A listener attached to a server that did bind
+    /// its own replaces it: sessions launched from now on are told the
+    /// attached one, never two listeners.
     pub fn with_session_listener(mut self, listener: TcpListener) -> Self {
+        // An address that cannot be read leaves later sessions told none, so
+        // their launches fail closed rather than wait on an unserved port
+        // (`SessionListenerSlot::serve_attached`).
+        if let Err(error) = self.session_listener_slot.serve_attached(listener.local_addr()) {
+            tracing::error!(
+                %error,
+                "cannot read the attached session listener's address; sessions launched \
+                 from now on are told no session listener and refuse to start"
+            );
+        }
         self.session_listener = Some(listener);
         self
     }
@@ -5926,6 +6364,7 @@ impl BoundServer {
         let BoundServer {
             listener,
             session_listener,
+            session_listener_slot: _,
             tls,
             session_tokens,
             app,
@@ -5936,8 +6375,7 @@ impl BoundServer {
             plugin_host_supervisor,
             dependency_tasks,
             hosted_cell,
-            product_request_pool,
-            product_worker_pool,
+            product_pools,
             metrics_listen,
         } = self;
 
@@ -6064,11 +6502,7 @@ impl BoundServer {
         drop(plugin_host_guard);
         drop(dependency_task_guard);
 
-        let close_product_pools = async {
-            let request_close = product_request_pool.close();
-            let worker_close = product_worker_pool.close();
-            tokio::join!(request_close, worker_close);
-        };
+        let close_product_pools = product_pools.close();
         let shutdown_hosted_cell = async {
             match hosted_cell {
                 Some(cell) => cell.shutdown().await.map_err(|error| error.to_string()),
@@ -6490,6 +6924,147 @@ mod tests {
         assert_eq!(bound.local_addr(), expected_addr);
     }
 
+    /// A channel store whose supervisor scan never returns, standing in for a
+    /// session database that is write-locked or whose pool waits (a daemon
+    /// recorded under a tracer). Everything else is delegated.
+    struct StalledSupervisorScan(std::sync::Arc<dyn ah_bot_manager::ChannelStore>);
+
+    #[async_trait::async_trait]
+    impl ah_bot_manager::ChannelStore for StalledSupervisorScan {
+        async fn create(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            params: &ah_bot_manager::CreateChannelParams,
+        ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+            self.0.create(tenant, params).await
+        }
+        async fn get(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<Option<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError>
+        {
+            self.0.get(tenant, id).await
+        }
+        async fn list(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<Vec<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError> {
+            self.0.list(tenant).await
+        }
+        async fn update(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            update: &ah_bot_manager::ChannelUpdate,
+        ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+            self.0.update(tenant, id, update).await
+        }
+        async fn delete(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.delete(tenant, id).await
+        }
+        async fn set_token(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            plaintext: Option<&str>,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.set_token(tenant, id, plaintext).await
+        }
+        async fn reveal_token(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+        ) -> Result<Option<String>, ah_bot_manager::ChannelStoreError> {
+            self.0.reveal_token(tenant, id).await
+        }
+        async fn list_for_supervisor(
+            &self,
+        ) -> Result<Vec<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+        {
+            std::future::pending().await
+        }
+        async fn set_last_error(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+            id: &str,
+            reason: &str,
+        ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+            self.0.set_last_error(tenant, id, reason).await
+        }
+        async fn list_stats(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<Vec<ah_bot_manager::ChannelStats>, ah_bot_manager::ChannelStoreError> {
+            self.0.list_stats(tenant).await
+        }
+        async fn find_by_webhook_secret(
+            &self,
+            secret: &str,
+        ) -> Result<Option<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+        {
+            self.0.find_by_webhook_secret(secret).await
+        }
+        async fn count_branded_bots_for_tenant(
+            &self,
+            tenant: &ah_local_db::TenantContext,
+        ) -> Result<u32, ah_bot_manager::ChannelStoreError> {
+            self.0.count_branded_bots_for_tenant(tenant).await
+        }
+    }
+
+    /// Regression (recorded-daemon runs, 2026-11-26): the daemon spawns
+    /// `bind_with_listener(..).serve()` and publishes its PID file without
+    /// waiting for it, but `bind` awaited the chat-bot supervisor's initial
+    /// scan of the channels table before `serve` began. While that query
+    /// waited on a busy database, the REST port accepted connections and
+    /// answered nothing, not even `GET /api/v1/healthz`, which reads no
+    /// database. Liveness must not wait on the database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn healthz_answers_while_the_bot_supervisor_scan_waits_on_the_database() {
+        let mut log =
+            TestLog::new("healthz_answers_while_the_bot_supervisor_scan_waits_on_the_database");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener address");
+        let config = ServerConfig {
+            bind_addr: addr,
+            ..ServerConfig::default()
+        };
+        let deps = MockServerDependencies::new(config.clone()).await.expect("mock deps");
+        let mut state = deps.into_state();
+        state.channel_store = std::sync::Arc::new(StalledSupervisorScan(std::sync::Arc::clone(
+            &state.channel_store,
+        )));
+        let server = Server::with_state(config, state).await.expect("server");
+
+        // As the daemon runs it (`ah_cli::daemon::runtime`).
+        let serving = tokio::spawn(async move {
+            let bound = server.bind_with_listener(listener).await?;
+            bound.serve_with_shutdown(std::future::pending()).await
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .expect("http client");
+        let answer = client.get(format!("http://{addr}/api/v1/healthz")).send().await;
+        log.record(&format!("healthz answer: {answer:?}"));
+        serving.abort();
+
+        let response = answer.expect("healthz answers while the supervisor scan is stalled");
+        assert!(
+            response.status().is_success(),
+            "healthz status {}",
+            response.status()
+        );
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn bind_with_listener_rejects_configured_address_mismatch() {
@@ -6581,6 +7156,7 @@ mod tests {
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
                 task_names::TRIP_ESCALATOR,
+                task_names::LOGIN_ROTATION,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),
@@ -6746,6 +7322,7 @@ mod tests {
                 task_names::BUDGET_PAUSE_COORDINATOR,
                 task_names::PAUSED_PROCESS_RETIRER,
                 task_names::TRIP_ESCALATOR,
+                task_names::LOGIN_ROTATION,
                 task_names::AREQ_LEDGER_REFRESHER,
                 task_names::USAGE_BINDING_WRITER,
             ]),

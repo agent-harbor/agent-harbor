@@ -11,6 +11,14 @@
 //! | `POST /api/v1/sessions/import/held`  | 12 a minute         | 60 a minute    | 60 a minute         |
 //! | `POST /api/v1/sessions/import`       | 120 a minute        | 600 a minute   | 600 a minute        |
 //!
+//! The hub's chat-history ingestion route, `POST /api/v1/chat-history/import`
+//! (HSS6), is limited the same way, per device or token, in buckets of its
+//! own, at the registration route's numbers: 120 a minute per device or
+//! token, 600 for the unknown device and the backstop
+//! (`specs/Hub-Synced-Session-Search.md` § "The ingestion route", "The
+//! request limit"). One request is one bundle of up to 80 MiB, as one
+//! registration is one session.
+//!
 //! A request over a limit is answered `429` with `Retry-After` (whole seconds
 //! until a slot frees) before its body is read or the database is touched.
 //! The hub is CPU-bound, so a host that loops must not be able to cost it
@@ -88,13 +96,16 @@ pub const SESSION_IMPORT_RATE_LIMIT_MAX_KEYS: usize = 4096;
 /// The device part of the bucket of a request without the device header.
 const UNKNOWN_DEVICE: &str = "-";
 
-/// One of the two limited routes.
+/// One of the limited routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionImportRoute {
     /// `POST /api/v1/sessions/import/held`.
     Held,
     /// `POST /api/v1/sessions/import`.
     Register,
+    /// `POST /api/v1/chat-history/import` (HSS6), at the registration
+    /// route's limits, in buckets of its own.
+    ChatImport,
 }
 
 impl SessionImportRoute {
@@ -103,6 +114,7 @@ impl SessionImportRoute {
         match self {
             Self::Held => "held-lookup",
             Self::Register => "registration",
+            Self::ChatImport => "chat-import",
         }
     }
 }
@@ -141,7 +153,9 @@ impl SessionImportRateLimiter {
     pub fn limit(&self, route: SessionImportRoute) -> u32 {
         match route {
             SessionImportRoute::Held => self.config.held_per_window,
-            SessionImportRoute::Register => self.config.register_per_window,
+            SessionImportRoute::Register | SessionImportRoute::ChatImport => {
+                self.config.register_per_window
+            }
         }
     }
 
@@ -150,7 +164,9 @@ impl SessionImportRateLimiter {
     pub fn backstop(&self, route: SessionImportRoute) -> u32 {
         match route {
             SessionImportRoute::Held => self.config.held_backstop_per_window,
-            SessionImportRoute::Register => self.config.register_backstop_per_window,
+            SessionImportRoute::Register | SessionImportRoute::ChatImport => {
+                self.config.register_backstop_per_window
+            }
         }
     }
 
@@ -386,6 +402,14 @@ mod tests {
             Ok(())
         );
         assert_eq!(limiter.key_count(), 4, "a device and its backstop");
+        // HSS6: the chat import's buckets are its own, at the registration
+        // limits: the token's spent registration does not limit it.
+        assert_eq!(
+            limiter.check(SessionImportRoute::ChatImport, &token),
+            Ok(())
+        );
+        assert!(limiter.check(SessionImportRoute::ChatImport, &token).is_err());
+        assert_eq!(limiter.key_count(), 5);
     }
 
     #[test]

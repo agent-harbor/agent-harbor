@@ -311,6 +311,7 @@ impl RestHarness {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
@@ -319,6 +320,7 @@ impl RestHarness {
             direct_sessions: Default::default(),
             handoff_hosts: Default::default(),
             sdk_tokens: Arc::clone(&sdk_tokens),
+            session_listener: Default::default(),
             session_exporters: Arc::default(),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
@@ -332,7 +334,9 @@ impl RestHarness {
             proxy_usage: Default::default(),
             plan_worth: Default::default(),
             watch_limits: Default::default(),
-            context_asks: Default::default(),
+            context_asks: Arc::new(crate::context_asks::ContextAskBroker::with_poller_fresh(
+                config.context_poller_fresh,
+            )),
             account_switches: Default::default(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
@@ -341,6 +345,7 @@ impl RestHarness {
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
+            voice_endpoints: std::sync::Arc::new(crate::voice_endpoints::VoiceEndpoints::default()),
             manager_thinking_assistants: Arc::new(
                 crate::state::ManagerThinkingAssistantStore::new(),
             ),
@@ -468,6 +473,7 @@ impl RestHarness {
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: crate::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: crate::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(crate::ask_service::AskAccounting::default()),
             graph_admission: std::sync::Arc::new(crate::task_graph::AlwaysFunded),
@@ -610,6 +616,7 @@ impl RestHarness {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 

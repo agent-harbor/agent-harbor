@@ -1,0 +1,49 @@
+#+TITLE: An ended notice read after the turn's end opens and at once closes an overload-resume episode
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor =agents= at =ee4e5fc29204= (Halt-Discovery H7 D6b, implementation review)
+  :area: =crates/ah-recorder/src/overload_resume.rs= (the episode trigger), =crates/llm-api-proxy/src/notification_socket.rs= and =crates/ah-core/src/expected_events_client.rs= (notice delivery)
+  :END:
+
+* Observed
+
+  - The proxy's overload notices reach the recorder on the notification
+    socket; the turn's end reaches it from the agent's session file, hooks or
+    activity channel. The two routes are not ordered, so the turn's end can
+    be read before a notice the proxy sent earlier (measured with Codex
+    0.167.1: the hand-off sent at 701 ms, =task_complete= read at 729 ms, the
+    notice at 730 ms).
+  - H7 D6b handles this for a hand-off read late (§ "Trigger", "A hand-off
+    read after the turn's end"). The mirror case is not handled: when the
+    sequence's =ended= notice (an answer reached the agent, so the turn was
+    answered) is read after the turn's end, the turn's end finds the
+    hand-off still armed and opens a resume episode, and the late =ended=
+    then closes it. The AHR file records an opened-then-closed episode for a
+    turn that was never stopped.
+  - This predates D6b; the D6b implementer found it by reading the code and
+    no run has shown it.
+
+* Expected
+
+  [[file:../specs/Halt-Discovery.md][Halt-Discovery.md]] § "Resuming after an
+  overload the proxy could not absorb", Trigger: an episode opens only for a
+  turn the overload ended. An answered turn opens none, so its AHR file and
+  the prevented-halt count carry no episode for it.
+
+* Notes
+
+  - A full fix needs an ordering point between the two routes: for example
+    a barrier frame on the notification socket that the recorder sends when
+    it reads a turn's end and the proxy answers after flushing every notice
+    it sent before it, so the recorder decides the trigger only once the
+    notices that preceded the turn's end have been read.
+  - An interval rule like D6b's cannot decide this case: an =ended= notice
+    carries no backoff that bounds when its answer arrived.
+  - The pair is not counted as a prevented halt: an episode counts only once
+    a resume prompt was typed into it (=crates/ah-analytics/src/prevented_halts.rs=,
+    =resumed_turns=), and this one closes as =llm_traffic_succeeded= before
+    any wake. The harm is the AHR record and the episode tools, which show a
+    stop that did not happen.

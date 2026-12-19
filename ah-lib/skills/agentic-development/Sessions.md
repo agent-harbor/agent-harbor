@@ -19,7 +19,10 @@ against a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total** (abo
 **649 ms across eight filesystem operations.** A `git worktree` of the same
 repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-So on a copy-on-write provider, do not ration concurrency for the disk's sake.
+So on a copy-on-write provider, do not ration concurrency for the sake of the
+branches. What each session then writes is its own and adds up: thirty branches that
+each build a 4 GiB target need 120 GiB, so budget disk for the work's output, not
+for the snapshots.
 `ah branch create` reports the provider it chose and the working copy it gave you
 (`provider` and `working_copy` under `--json`); a provider without copy-on-write,
 such as Git, gives a `worktree` even when you asked for `cow-overlay`, and then
@@ -125,7 +128,7 @@ the next one.
 | What it changed       | `ah session diff <id>`                                                             |
 | What it spawned       | `ah session children <id>`                                                         |
 | Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                      |
-| Interrupt it          | `ah session stop <id>`                                                             |
+| Stop it (resumable)   | `ah session stop <id>`; `ah session resume <id>` continues it                      |
 
 `<id>` may be a unique prefix, such as the eight characters the WebUI shows, or
 `<short-parent>.<reviewer>` for a child; an ambiguous prefix fails and lists the
@@ -134,7 +137,7 @@ candidates ([session id prefixes](../../../specs/CLI/session.md#session-id-prefi
 Prefer `ah session report` over logs: the report is written for a reader, logs for
 a debugger ([Observing Runs](Observing-Runs.md)).
 
-**The monitor reports a session's end, not a turn.** `ah agent monitor --session
+**The monitor reports a session's end, not a turn.** `ah agent notifications --session
 <id>` ends when the session does; nothing detects a launched session going slow
 ([Notifications § What it gives you](Notifications.md#what-it-gives-you)). A
 conversation started empty does not end after a turn; it waits for its next

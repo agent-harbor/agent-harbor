@@ -19,7 +19,7 @@ const GLOBAL_ROLLUP = {
   scope: 'global',
   scopeId: '',
   counters: [
-    { metric: 'prevented_halt', bucket: 'kind=proxy', value: 12 },
+    { metric: 'prevented_halt', bucket: 'leaf=proxy.rate_limit', value: 12 },
     { metric: 'tokens', bucket: 'input', value: 4200 },
     { metric: 'tokens', bucket: 'output', value: 900 },
     { metric: 'model_requests', bucket: 'model=claude-opus', value: 8 },

@@ -1,0 +1,51 @@
+#+TITLE: Concluding a conflicted merge of agents into a docs-only branch clippies everything the merge brought in, with no memory bound
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor =rq-ahsbx/d6-spec= (specs only), merge of =origin/agents= concluded as =4ca63e86a1= on 2026-12-06/07; nixos-ci-bare-001 (62 GB, shared)
+  :area: =.pre-commit-config.yaml= hook =clippy= (scoped mode), =scripts/hooks/clippy-scope.py=
+  :severity: medium (a spec-only branch's routine catch-up merge runs a large Rust build on a shared host, enough to contribute to global out-of-memory events)
+  :END:
+
+* Observed
+  The branch changes only =specs/= files. The land queue bounced it with a
+  conflict, so it had to merge =origin/agents= (rule R2). The merge conflicted
+  in two cspell header lines, so it was concluded with =git commit=, which
+  runs the =pre-commit= stage.
+
+  - The merge staged 454 paths, 266 of them =.rs= files. All of them came from
+    =agents=. The branch's own side changed no Rust input.
+  - The scoped =clippy= hook ("touched packages and their dependents")
+    selected every package those paths reach, a large part of the workspace,
+    and linted it.
+  - In parallel, =clippy-driver= reached about 8.6 GB for =ah_cli= and
+    7.8 GB for =ah_rest_server=. The host was at about 9 GB available. It had
+    three global out-of-memory events on 2026-12-06, which killed its tmux
+    server and every agent session on it.
+  - Started outside the host's heavy-build gate, the commit used the dev
+    shell's default build parallelism. Nothing in the hook bounds its memory or
+    waits for room.
+
+  A conflict-free =git merge= runs no =pre-commit= hook (see
+  [[file:2026-11-18-a-merge-commit-runs-no-clippy-so-a-merge-of-two-compiling-branches-can-land-a-workspace-that-does-not-compile.org]]).
+  So the cost falls only on merges that happen to conflict, and there it is
+  the whole delta of the other branch.
+
+* Expected
+  - Concluding a merge lints what the merge changed relative to the side being
+    merged into. That is: the branch's own changes, plus the conflict
+    resolutions. The other side's commits were already linted when they landed
+    on =agents=, and the land queue lints the merged batch again.
+  - For a branch whose own side touches no Rust input, concluding the merge
+    starts no cargo at all.
+  - A hook that does start a large clippy run says what it selected and why,
+    and does not exceed the host's available memory. For example, it takes the
+    host's heavy-build gate, or sizes its parallelism to the memory available.
+
+* Related
+  - [[file:2026-11-28-a-one-file-change-in-ah-rest-server-makes-the-pre-commit-hook-clippy-32-packages-for-hours-under-load.org]]
+    (the reverse-dependency closure on an ordinary commit)
+  - [[file:2026-11-27-adding-a-workspace-crate-makes-the-commit-hook-check-the-whole-workspace-which-ran-over-six-hours-with-no-progress-or-time-bound.org]]
+  - [[file:2026-11-29-a-commit-that-stages-code-and-a-milestone-file-builds-ah-cli-in-the-milestone-lint-hook-outside-the-hosts-heavy-build-lock.org]]

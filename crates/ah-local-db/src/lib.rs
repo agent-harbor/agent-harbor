@@ -15,10 +15,12 @@ pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
+pub mod captcha_ledger;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod claude_reset_claims;
 pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
@@ -30,10 +32,13 @@ pub mod config_fragments;
 pub mod connection;
 pub mod connector_proposals;
 pub mod conversation_dispatches;
+pub mod coordination_mode;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_channels;
 pub mod daemon_db_conversion;
 pub mod daemon_db_key;
+pub mod db_status;
 pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
@@ -51,8 +56,13 @@ pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
+pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
+/// Extension setup plans and their operation records (VA-I4).
+pub mod extension_setup;
+pub mod fleet_balance_history;
+pub mod fleet_remedies;
 pub mod fork_sessions;
 pub mod group_commit;
 pub mod history;
@@ -63,12 +73,15 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+/// Inbound agent policies (Inbound-Agent-Policies M0).
+pub mod inbound_policies;
 pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
 pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
+pub mod manager_session_installers;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -84,16 +97,19 @@ pub mod recording_generations;
 pub mod recording_summaries;
 pub mod repository_fetcher;
 pub mod resource_intents;
+pub mod restore_barriers;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod secret_file;
+pub mod session_connector_records;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
+pub mod session_owners;
 pub mod session_parentage;
 pub mod session_responsibilities;
 pub mod session_suggestions;
@@ -102,6 +118,8 @@ pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod singleton_leases;
+pub mod spend_admission_lock;
 pub mod spend_ledger;
 pub mod sqlcipher;
 pub mod starting_point_selection;
@@ -119,6 +137,9 @@ mod test_log;
 pub mod vault_storage;
 pub mod vcs_activity;
 pub mod vm_lifecycle;
+pub mod voice_call_records;
+/// The voice endpoint registry (Voice-Apps.md § Pairing and signed requests).
+pub mod voice_endpoints;
 pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_breakers;
@@ -356,6 +377,16 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The captcha spend ledger on the server (AQ12).
+pub use captcha_ledger::{
+    CaptchaCapKind, CaptchaLedgerStore, CaptchaReservationRequest, CaptchaReserveOutcome,
+    CaptchaSettleOutcome, CaptchaSpend, CaptchaSuspension,
+};
+/// The claim log of Claude's banked resets (CLD-AREQ17, CLD-M11).
+pub use claude_reset_claims::{
+    NewResetClaim, ResetClaimAnswer, ResetClaimRow, ResetClaimState, ResetClaimStore,
+    ResetClaimTrigger, ResetReserveOutcome,
+};
 /// The cloud-session launcher's account records and launch log
 /// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
 pub use cloud_launcher::{
@@ -375,6 +406,10 @@ pub use credential_pool_claims::{
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
 pub use llm_proxy_usage_records::{ProxyUsageRecordStore, StoredUsageRecord};
+/// The database's spend-admission locks: a transaction-scoped advisory lock
+/// per task and per organization on PostgreSQL (specs/Task-Orchestration-SDK.md
+/// "Spend budget").
+pub use spend_admission_lock::SpendAdmissionLock;
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
@@ -394,6 +429,10 @@ pub use workspace_breakers::{
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
+
+/// The installer of each Manager session (specs/Manager-Agent.md FM-AREQ52,
+/// FM23 step 5).
+pub use manager_session_installers::ManagerSessionInstallers;
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
@@ -419,9 +458,19 @@ pub use pending_drafts::{
 pub use approval_front_ends::{
     ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
 };
+/// The fleet balance history: samples and waste events (FBAL-M4).
+pub use fleet_balance_history::{
+    BalanceRollupRow, BalanceSampleRow, FleetBalanceHistory, WasteRow,
+};
+/// The Fleet Balance remedies, their snoozes and standing rules (FBAL-M4).
+pub use fleet_remedies::{
+    FleetRemedies, RemedyInserted, RemedyListFilter, RemedyModified, RemedyReplaced, RemedyRow,
+    RemedyRule, RemedySnooze,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
+pub use voice_call_records::{CallRecordStore, MAX_CALL_RECORDS_PER_READ, StoredCallRecord};
 
 /// Scheduled Tasks persistence (Phase S.1).
 pub use scheduled_tasks::{
@@ -541,7 +590,9 @@ pub use repository_fetcher::{
     backoff_secs,
 };
 pub use session_delivery_operations::{
-    NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
+    DELIVERY_EVIDENCE_BOUNDARY, DELIVERY_EVIDENCE_BOUNDARY_UNCONFIRMED, DELIVERY_EVIDENCE_CHANNEL,
+    DELIVERY_EVIDENCE_STRUCTURED, DELIVERY_EVIDENCE_TERMINAL_UNVERIFIED, NewSessionDelivery,
+    PromptStatus, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
     SessionDeliveryProjectionEvent, SessionDeliveryState, SessionDeliveryStore,
     SessionDeliveryStoreError, SessionDeliveryStoreResult, hosted_session_delivery_worker_role,
@@ -617,21 +668,28 @@ pub use safety_action_store::{
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
+pub use extension_setup::{ExtensionSetupStore, SetupPlanRow, SetupPlanState, SetupRecordRow};
+pub use session_connector_records::{
+    RecordInsert, SessionConnectorRecordContent, SessionConnectorRecordRow,
+    SessionConnectorRecordStore, SessionRegistrationTokenStore, TokenRegistration,
+};
 /// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
 /// continuation, and executor-assignment persistence.
 pub use session_obligations::{
     ActivationPayloadIdentity, ActivationPayloadSource, AllocatedStart, AllocationFence,
-    AllocationFenceAbsenceProof, ContinuationAdmission, ContinuationAdmissionResult,
-    ContinuationApproval, ContinuationEffectIds, ExecutionIdentity, ForkAdmission,
-    HOSTED_SESSION_SUPERVISION_LEDGER_TABLES, InstructionConsumption, LaunchFence,
-    LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
-    NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
+    AllocationFenceAbsenceProof, COMMIT_TERMINAL_EVIDENCE_SOURCE, ContinuationAdmission,
+    ContinuationAdmissionResult, ContinuationApproval, ContinuationEffectIds, ExecutionAdoption,
+    ExecutionIdentity, ForkAdmission, HOSTED_SESSION_SUPERVISION_LEDGER_TABLES,
+    InstructionConsumption, LaunchFence, LaunchFenceAbsenceProof, LaunchModelSelection,
+    MAX_RECOVERY_LEASE_SECONDS, NativeSessionIdRecording, NativeSessionIdentities,
+    NewRecoveryEvidence, NewSessionObligation, ObligationManagementMode, PayloadPinState,
     PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RunnerReportRecording,
-    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
-    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
-    StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
-    ambiguous_instruction_generation, redact_launch_arguments,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, ReplacementAbsenceBoundary,
+    ReplacementExecutionAbsence, ReplacementRunnerRetirement, ReplacementStopConfirmation,
+    RunnerReportRecording, RuntimePayloadClassification, SessionObligation,
+    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
+    StartEffects, StartPhase, StoredContinuationOperation, StoredRecoveryEvidence, TerminalCommit,
+    WORKSPACE_RESERVATION_LEDGER_ENV, ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
@@ -654,6 +712,7 @@ pub use telemetry_badges::{
     PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
     badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
+pub use voice_endpoints::{PinOutcome, VoiceEndpointRow, VoiceEndpointStore};
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
 /// State-and-HA M8 §4): the connection-budget partition that keeps one queue
@@ -697,6 +756,28 @@ pub use shards::{
     SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
     shard_id_for,
 };
+
+/// The explicit write-coordination mode of a deployment and one replica's
+/// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
+pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
+pub use daemon_channels::{
+    DaemonChannelOwner, DaemonChannelStore, HOSTED_NO_REQUEST_ACCESS_HUB_HA_TABLES,
+};
+pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
+pub use restore_barriers::RestoreBarrierStore;
+
+/// Database leases with fencing terms for the jobs one hub replica runs at a
+/// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
+/// per cloud account.
+pub use singleton_leases::{
+    EffectClaimStore, FencedClaim, FencingToken, InventoryLeaseStore, InventoryScope, LeaseTerm,
+    PrewarmClaimStore, SingletonLeaseStore,
+};
+
+/// Which hub replica owns each session (Durable-Execution-State-and-HA § 10,
+/// FHA-M8 G1): the `session_owners` rows a replica's startup reconciliation
+/// is scoped by, and the adoption of sessions whose owner's node lease expired.
+pub use session_owners::{AdoptedSession, SessionOwnerStore};
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
 /// the *optional, off-by-default* long-lived in-memory single-writer added only
@@ -798,11 +879,12 @@ pub use hosted_executor_assignments::{
     NewHostedExecutorAssignment, end_session_command_id, hosted_session_deadline,
 };
 
-/// Durable startup image-GC reconciliation status, and the read side of the
-/// daemon's durable cloud image intents.
+/// Durable startup image-GC reconciliation status, and the daemon's durable
+/// cloud image intents.
 pub use image_gc_reconciliation::{
-    CloudImageIntentStatusStore, ImageGcReconciliationCounters, ImageGcReconciliationRun,
-    ImageGcReconciliationSource, ImageGcReconciliationStatus, ImageGcReconciliationStore,
+    CloudImageIntentRecordStore, CloudImageIntentStatusStore, ImageGcReconciliationCounters,
+    ImageGcReconciliationRun, ImageGcReconciliationSource, ImageGcReconciliationStatus,
+    ImageGcReconciliationStore,
 };
 
 /// Durable command queue (Durable-Execution-State-and-HA M5 §4): the work queue
@@ -1234,6 +1316,7 @@ mod integration_tests {
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();

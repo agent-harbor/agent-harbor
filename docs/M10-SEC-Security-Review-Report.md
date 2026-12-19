@@ -479,6 +479,14 @@ backends = [
 
 **✅ GOOD:** All tests use localhost backends
 
+> [!WARNING]
+> This check rests on the option's example and the tests' loopback backends.
+> The module enforces no backend transport: a backend on another host is
+> proxied over plain HTTP. The transports a backend may use are specified in
+> [`specs/Durable-Execution-State-and-HA.md` § 4](../specs/Durable-Execution-State-and-HA.md)
+> ("Load-balancer-to-replica transport"), and the module's enforcement in
+> [`nix/nixos-modules/README.md` § Backend Transport Options](../nix/nixos-modules/README.md#backend-transport-options).
+
 **Upstream Configuration (lines 40-56):**
 
 ```nix

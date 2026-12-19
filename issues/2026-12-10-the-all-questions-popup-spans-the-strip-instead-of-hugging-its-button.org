@@ -1,0 +1,31 @@
+#+TITLE: The "All N" popup spans the whole strip instead of a right-aligned min(28 rem, column − 24 px) box
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =webui/app/src/components/task-details/QuestionStrip.tsx= (=QuestionStrip=)
+  :spec: =specs/Design-System/WebUI/feedback.md= FB-32
+  :severity: low -- popup geometry
+  :END:
+
+* Observed
+
+  =webui/app/src/components/task-details/QuestionStrip.tsx:573@0abed1535a=: =class="popup-surface absolute inset-x-0 top-full z-40 mt-1 max-h-[60vh] overflow-auto p-1"=, commented "As wide as the strip, so the titles keep their room." The asker column shows only when askers differ (lines 607-611).
+
+* Expected
+
+  specs/Design-System/WebUI/feedback.md:292-294@0abed1535a (FB-32): "anchored under its button, right-aligned to the strip, width min(28 rem, column − 24 px), max height 60 vh with internal scroll; rows 28 px." FB-4 (specs/Design-System/WebUI/feedback.md:73-74@0abed1535a) lists "number, kind, asker, title".
+
+* Evidence
+
+  Read of webui/app/src/components/task-details/QuestionStrip.tsx:560-617@0abed1535a. Inferred from code reading at 0abed1535a; nothing was run.
+
+* Reproduction / test idea
+
+  Either amend FB-32 to the full-width list or set =right-0 w-[min(28rem,calc(100%-24px))]=; capture =--all-questions-open= at 1920.
+
+* Related
+
+  —

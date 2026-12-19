@@ -6,7 +6,7 @@ References:
 
 - `specs/FS-Snapshots/FS-Snapshots-Overview.md`
 - `specs/ah-agent-record.md`
-- `milestones/ACP.server.status.md`
+- `docs/archive/milestone-status/ACP.server.md`
 
 ---
 
@@ -506,6 +506,57 @@ These notifications are emitted by the TypeScript harness types when they operat
 | `harbor/orchestration_specs_searched`    | `{ "query", "resultCount", "description" }`                                      | Manager harness queried the semantic index for relevant specs.                  |
 
 These events are translated to typed `SessionEvent::SubAgent`, `SessionEvent::Delegation`, and `SessionEvent::Orchestration` variants by the ACP bridge, then flow through the standard SSE pipeline to the WebUI. The WebUI renders them as activity cards with distinct icons and colors.
+
+<a id="manager-conversation-replies"></a>
+
+### Manager conversation replies
+
+_Approved 2026-12-11 by ZK (FM27 Manager conversations)._ The main conversation
+([ACP.md → The Manager's conversations as ACP sessions](ACP.md#the-managers-conversations-as-acp-sessions))
+advertises the available command `/reply`, whose `input` hint is the
+conversation's title or id. A `session/prompt` to the main conversation that starts
+with `/reply <conversation>` is an operator turn in that conversation. So is a
+prompt that carries `_meta["agent.harbor"].conversationId`. The turn router
+routes it ([Manager-Agent.md → The turn router](Manager-Agent.md#the-turn-router)),
+and the reply streams in the conversation's child, not in the main conversation. A
+`conversationId` of another tenant, or one that names no conversation, is
+answered as an unknown session is (`resource_not_found`).
+
+---
+
+## Provider sessions (`_meta["agent.harbor"].cloud`)
+
+The adapters of [ACP.md § Provider sessions as ACP agents](ACP.md#provider-sessions-as-acp-agents) take their per-session parameters from the standard methods' `_meta`, so a client that knows nothing of them can still create a session (every key has a default from the adapter's command line):
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "session/new",
+  "params": {
+    "cwd": "/home/me/src/demo",
+    "mcpServers": [],
+    "_meta": {
+      "agent.harbor": {
+        "cloud": {
+          "account": "auto",
+          "repos": ["https://github.com/example-org/demo-repo"],
+          "revision": "main",
+          "batchId": "batch-2026-12-10-a",
+          "taskKey": "issue-42",
+          "issue": "issues/42.org"
+        }
+      }
+    }
+  }
+}
+```
+
+- `ah acp agent claude-web` reads `cloud` in `session/new` (`account`, `repos`, `revision`, `batchId`, `taskKey`, `issue`) and in `session/load` (`account`), as [Claude-Code-Web.md § Session parameters](3rd-Party-Agents/Claude-Code-Web.md#session-parameters) specifies.
+- `ah acp agent chat` reads `chat` in `session/new` (`conversationId`, `thinkingLevel`, `incognito`), as [Claude-Code-Web.md § Design: WebUI chat providers as ACP agents (CLD-M14)](3rd-Party-Agents/Claude-Code-Web.md#design-webui-chat-providers-as-acp-agents-cld-m14) specifies.
+- The adapter answers `initialize` with `agentCapabilities._meta["agent.harbor"].providerSession = {"version": 1, "provider": "<name>"}`.
+- State and usage-limit changes are `session_info_update`s whose `_meta["agent.harbor"].cloud` (or `.chat`) carries them, and a turn's `PromptResponse._meta` carries the state it ended in.
+- `_ah/cloud/archive` (`{"sessionId"}`) archives a Claude Code web session.
 
 ---
 

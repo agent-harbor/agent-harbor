@@ -12,6 +12,10 @@ Grok Build CLI (`grok`) is xAI's terminal coding agent with an interactive TUI, 
 - **Version tested**: `grok 0.2.73 (9ff14c43bb)` (2026-06-29)
 - **Short description**: Rust-native CLI coding agent with TUI, headless JSON output, session persistence, MCP, hooks, rewind/checkpoint semantics, and ACP stdio for programmatic control.
 
+### Cloud agents (measured 2026-12-15)
+
+The unified CLI (`grok 2.0.21`, whose `--version` line also reports public `1.0.112`) launches a managed cloud agent with `grok cloud send --model <model>`. That session is a Cursor Cloud Agent and runs in the VM recorded in [Cursor-Cloud.md](Cursor-Cloud.md). The 2026-12-15 probe used model `grok-4.7` on a unified X Subscription whose account display is **SuperGrok Heavy**, from `m4`, against private repo `github.com/zah/grok-cloud-hw-probe` (agent `bc-caeb5905-553e-4dbd-995b-f2df9a483a70`, status `FINISHED`). The guest reported KVM full virtualization, hostname `cursor`, Linux 6.12.115+, 4 vCPUs (Xeon family 6 model 143 stepping 8), MemTotal 16,387,312 kB, swap 0, and a 254G ext4 root on `/dev/vdc`. The local ACP path in the rest of this document is a separate surface. The version exercised below is `grok 0.2.73`.
+
 ### Vendor / packaging status
 
 | Item                    | Status                                                                                       |
@@ -125,7 +129,7 @@ is Claude-shaped: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
 
 | Scope         | Path                                    | Trust required                   |
 | ------------- | --------------------------------------- | -------------------------------- |
-| Global        | `~/.grok/hooks/*.json`                  | No                               |
+| Global        | `~/.grok/hooks/*.json`                  | Yes from 1.0.77 (no in 1.0.52)   |
 | Project       | `<project>/.grok/hooks/*.json`          | Yes (`--trust` / `/hooks-trust`) |
 | Claude compat | `~/.claude/settings.json` hooks section | Configurable                     |
 | Cursor compat | `~/.cursor/hooks.json`                  | Configurable                     |
@@ -151,7 +155,7 @@ is Claude-shaped: `SessionStart`, `SessionEnd`, `UserPromptSubmit`,
 }
 ```
 
-**Notes:** Project hooks require folder trust (`GROK_FOLDER_TRUST` / `[folder_trust]`). Hook failures are fail-open except explicit `deny` from `PreToolUse`. Full schema in `~/.grok/docs/user-guide/10-hooks.md`.
+**Notes:** Project hooks require folder trust (`GROK_FOLDER_TRUST` / `[folder_trust]`). From 1.0.77 (its bundled `10-hooks.md`, "Hook Locations"; observed 2026-12-09 in SAC-M8) a folder that is not trusted holds back the user's own hooks too (`~/.grok/hooks/`, `~/.grok/config.toml`, `~/.claude/settings.json`, `~/.cursor/hooks.json`): an interactive launch in a folder not in `~/.grok/trusted_folders.toml` opens the folder-trust dialog first ("Do you trust the contents of this directory?", `Yes, proceed  y`), and Agent Harbor's turn-boundary hooks fire only once it is answered. The store is one `[folders."<path>"]` table per folder (`trusted = true`, `decided_at = <epoch seconds>`) (☐ pending approval, SAC-M8, 2026-12-09). Hook failures are fail-open except explicit `deny` from `PreToolUse`. Full schema in `~/.grok/docs/user-guide/10-hooks.md`.
 
 ---
 
@@ -308,20 +312,28 @@ recommended for permission and project-picker guarantees but is not required whe
 
 #### Environment variables and CLI flags for automation
 
-| Variable / flag                            | Purpose                                               | AH adapter mapping                                   |
-| ------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------- |
-| `GROK_HOME`                                | Override config/session directory (default `~/.grok`) | `prepare_launch()` sets to `$home_dir/.grok`         |
-| `XAI_API_KEY`                              | API-key auth (CI/CD, no browser)                      | `AgentLaunchConfig::api_key` or inherited env        |
-| `GROK_CLI_CHAT_PROXY_BASE_URL`             | LLM API Proxy override for headless                   | `AgentLaunchConfig::api_server`                      |
-| `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive |
-| `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                           |
-| `--no-subagents`                           | Disable subagent spawning (deterministic smoke)       | Non-interactive headless default in adapter          |
-| `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                     |
-| `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                        |
-| `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                             |
-| `GROK_DEFAULT_SELECTED_PERMISSION`         | Preselect permission row without editing config       | Optional test harness override                       |
-| `GROK_OIDC_ISSUER` / `GROK_OIDC_CLIENT_ID` | Enterprise SSO                                        | Documented; M18 acquisition                          |
-| `GROK_AUTH_PROVIDER_COMMAND`               | External auth binary stdout → `auth.json`             | Headless enterprise path                             |
+The launch mode never sets a value (SAC-M11, approval: pending): no launch
+mode passes a default turn limit; `--max-turns` is passed only when
+`agent-config.max-turns` or the session's `AH_GROK_MAX_TURNS` sets one,
+and `--no-subagents` only for `subagent-delegation = false`. Unset, Grok keeps
+its own defaults.
+
+| Variable / flag                            | Purpose                                               | AH adapter mapping                                                                       |
+| ------------------------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `GROK_HOME`                                | Override config/session directory (default `~/.grok`) | `prepare_launch()` sets to `$home_dir/.grok`                                             |
+| `XAI_API_KEY`                              | API-key auth (CI/CD, no browser)                      | `AgentLaunchConfig::api_key` or inherited env                                            |
+| `GROK_CLI_CHAT_PROXY_BASE_URL`             | LLM API Proxy override for headless                   | `AgentLaunchConfig::api_server`                                                          |
+| `--always-approve` / `--yolo`              | Skip tool permission prompts                          | `AgentLaunchConfig::unrestricted` or non-interactive                                     |
+| `--permission-mode bypassPermissions`      | Same as always-approve (CLI alias)                    | Mapped when `unrestricted`                                                               |
+| `--no-subagents`                           | Disable subagent spawning                             | Only for `subagent-delegation = false` (SAC-M11)                                         |
+| `--max-turns <N>`                          | Turn limit (headless; accepted by the TUI too)        | `agent-config.max-turns` (SAC-M11) or a session's `AH_GROK_MAX_TURNS`; unset: not passed |
+| `GROK_MEMORY=0` / `GROK_MEMORY=1`          | Cross-session memory off / on (`--no-memory` unused)  | `auto-memory = false` / `true`; unset: neither                                           |
+| `--cwd <DIR>`                              | Working directory (avoids project picker)             | `AgentLaunchConfig::working_dir`                                                         |
+| `grok agent --no-leader`                   | Isolated ACP backend (no shared leader.sock)          | ACP launch default in adapter                                                            |
+| `grok agent --cli-chat-proxy-base-url`     | Proxy override on ACP parent command                  | `api_server` on ACP path                                                                 |
+| `GROK_DEFAULT_SELECTED_PERMISSION`         | Preselect permission row without editing config       | Optional test harness override                                                           |
+| `GROK_OIDC_ISSUER` / `GROK_OIDC_CLIENT_ID` | Enterprise SSO                                        | Documented; M18 acquisition                                                              |
+| `GROK_AUTH_PROVIDER_COMMAND`               | External auth binary stdout → `auth.json`             | Headless enterprise path                                                                 |
 
 #### Empirical verification (M2, 2026-06-29, v0.2.73)
 
@@ -1568,6 +1580,7 @@ grok sessions list
 - [Monitoring-Transport-Trust-and-Proxy-Research.md](Monitoring-Transport-Trust-and-Proxy-Research.md) — MITM/trust policy
 - [AHR-Event-Fusion.md](../AHR-Event-Fusion.md) — `tool_use_id` correlation requirements
 - [OpenCode.md](OpenCode.md) — reference ACP-first integration spec
+- [Cursor-Cloud.md](Cursor-Cloud.md) — managed cloud VM shared with Cursor Cloud Agents (live-measured 2026-12-15)
 - Bundled docs: `~/.grok/docs/user-guide/{02-authentication,07-mcp-servers,10-hooks,14-headless-mode,17-sessions}.md`
 - xAI API keys: <https://console.x.ai>
 

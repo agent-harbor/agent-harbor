@@ -650,6 +650,391 @@ impl AntiHaltingEvent {
         }
     }
 
+    /// Project this anti-halting event onto a structured
+    /// [`ah_rest_api_contract::SessionEvent::AntiHalting`] timeline record for
+    /// the Task Details session feed (`specs/Agent-Anti-Halting.md`).
+    ///
+    /// Lifecycle bookkeeping events (`ProgressMonitoringStarted` /
+    /// `ProgressMonitoringStopped`) return `None` so routine command starts
+    /// and stops do not clutter the session feed.
+    #[must_use]
+    pub fn to_timeline_session_event(
+        &self,
+        ctx: &AntiHaltingTimelineContext,
+    ) -> Option<ah_rest_api_contract::SessionEvent> {
+        let ts_ms = self.timestamp().saturating_mul(1000);
+        let command_bytes = ctx.command.as_bytes().to_vec();
+        let command_id_bytes = |fallback: &str| -> Vec<u8> {
+            if !fallback.is_empty() {
+                fallback.as_bytes().to_vec()
+            } else {
+                ctx.command_id.as_bytes().to_vec()
+            }
+        };
+        let evidence_or = |generated: serde_json::Value| -> Vec<u8> {
+            if !ctx.evidence_json.is_empty() {
+                ctx.evidence_json.as_bytes().to_vec()
+            } else {
+                serde_json::to_vec(&generated).unwrap_or_default()
+            }
+        };
+        let event = match self {
+            Self::DiagnosticStarted { pid, level, .. } => {
+                ah_rest_api_contract::SessionAntiHaltingEvent {
+                    kind: b"diagnostic_started".to_vec(),
+                    command_id: command_id_bytes(""),
+                    pid: *pid,
+                    command: command_bytes,
+                    classification: Vec::new(),
+                    confidence_bps: 0,
+                    diagnostic_level: format!("L{level}").into_bytes(),
+                    summary: format!("Started L{level} hang diagnosis for PID {pid}").into_bytes(),
+                    evidence_json: evidence_or(serde_json::json!({ "level": level })),
+                    recovery_action: ctx.recovery_action.as_bytes().to_vec(),
+                    feedback: ctx.feedback.as_bytes().to_vec(),
+                    pty_attachable: ctx.pty_attachable,
+                    timestamp: ts_ms,
+                }
+            }
+            Self::DiagnosticComplete {
+                pid,
+                category,
+                confidence,
+                requires_intervention,
+                ..
+            } => {
+                let bps = ((*confidence).clamp(0.0, 1.0) * 10_000.0).round() as u16;
+                let normalized = normalize_classification(category);
+                let action = if !ctx.recovery_action.is_empty() {
+                    ctx.recovery_action.clone()
+                } else if *requires_intervention {
+                    "intervention_required".to_string()
+                } else {
+                    "monitoring".to_string()
+                };
+                ah_rest_api_contract::SessionAntiHaltingEvent {
+                    kind: b"diagnostic_complete".to_vec(),
+                    command_id: command_id_bytes(""),
+                    pid: *pid,
+                    command: command_bytes,
+                    classification: normalized.as_bytes().to_vec(),
+                    confidence_bps: bps,
+                    diagnostic_level: ctx.diagnostic_level.as_bytes().to_vec(),
+                    summary: format!(
+                        "Diagnosed {} ({:.0}% confidence)",
+                        category,
+                        (*confidence).clamp(0.0, 1.0) * 100.0
+                    )
+                    .into_bytes(),
+                    evidence_json: evidence_or(serde_json::json!({
+                        "requiresIntervention": requires_intervention,
+                    })),
+                    recovery_action: action.into_bytes(),
+                    feedback: ctx.feedback.as_bytes().to_vec(),
+                    pty_attachable: ctx.pty_attachable,
+                    timestamp: ts_ms,
+                }
+            }
+            Self::TimeoutExtended {
+                pid,
+                reason,
+                new_deadline_secs,
+                extension_count,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"timeout_extended".to_vec(),
+                command_id: command_id_bytes(""),
+                pid: *pid,
+                command: command_bytes,
+                classification: b"legitimate_progress".to_vec(),
+                confidence_bps: 0,
+                diagnostic_level: ctx.diagnostic_level.as_bytes().to_vec(),
+                summary: format!("Extended timeout (#{extension_count}): {reason}").into_bytes(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "extensionCount": extension_count,
+                    "newDeadlineSecs": new_deadline_secs,
+                    "reason": reason,
+                })),
+                recovery_action: if ctx.recovery_action.is_empty() {
+                    b"timeout_extended".to_vec()
+                } else {
+                    ctx.recovery_action.as_bytes().to_vec()
+                },
+                feedback: ctx.feedback.as_bytes().to_vec(),
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::OutputTruncated {
+                pid,
+                lines_dropped,
+                total_bytes,
+                redirect_path,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"output_truncated".to_vec(),
+                command_id: command_id_bytes(""),
+                pid: *pid,
+                command: command_bytes,
+                classification: b"output_flood".to_vec(),
+                confidence_bps: 0,
+                diagnostic_level: Vec::new(),
+                summary: format!(
+                    "Truncated verbose output ({lines_dropped} lines dropped, {total_bytes} bytes)"
+                )
+                .into_bytes(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "linesDropped": lines_dropped,
+                    "totalBytes": total_bytes,
+                    "redirectPath": redirect_path,
+                })),
+                recovery_action: b"output_truncated".to_vec(),
+                feedback: ctx.feedback.as_bytes().to_vec(),
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::FeedbackGenerated {
+                feedback_kind,
+                summary,
+                requires_action,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"feedback_generated".to_vec(),
+                command_id: command_id_bytes(""),
+                pid: 0,
+                command: command_bytes,
+                classification: feedback_kind.as_bytes().to_vec(),
+                confidence_bps: 0,
+                diagnostic_level: Vec::new(),
+                summary: summary.as_bytes().to_vec(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "requiresAction": requires_action,
+                })),
+                recovery_action: b"feedback_injected".to_vec(),
+                feedback: if ctx.feedback.is_empty() {
+                    summary.as_bytes().to_vec()
+                } else {
+                    ctx.feedback.as_bytes().to_vec()
+                },
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::ProcessTerminated {
+                pid,
+                reason,
+                signal,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"process_terminated".to_vec(),
+                command_id: command_id_bytes(""),
+                pid: *pid,
+                command: command_bytes,
+                classification: ctx.classification.as_bytes().to_vec(),
+                confidence_bps: ctx.confidence_bps,
+                diagnostic_level: ctx.diagnostic_level.as_bytes().to_vec(),
+                summary: format!("Terminated stuck process (PID {pid}): {reason}").into_bytes(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "reason": reason,
+                    "signal": signal,
+                })),
+                recovery_action: b"process_terminated".to_vec(),
+                feedback: ctx.feedback.as_bytes().to_vec(),
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::LoopDetected {
+                pattern_type,
+                repetition_count,
+                pattern,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"loop_detected".to_vec(),
+                command_id: command_id_bytes(""),
+                pid: 0,
+                command: if ctx.command.is_empty() {
+                    pattern.as_bytes().to_vec()
+                } else {
+                    command_bytes
+                },
+                classification: pattern_type.as_bytes().to_vec(),
+                confidence_bps: ctx.confidence_bps,
+                diagnostic_level: Vec::new(),
+                summary: format!("Detected {pattern_type} ({repetition_count} repetitions)")
+                    .into_bytes(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "patternType": pattern_type,
+                    "repetitionCount": repetition_count,
+                })),
+                recovery_action: if ctx.recovery_action.is_empty() {
+                    b"notified_monitor".to_vec()
+                } else {
+                    ctx.recovery_action.as_bytes().to_vec()
+                },
+                feedback: ctx.feedback.as_bytes().to_vec(),
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::LoopCleared { pattern_type, .. } => {
+                ah_rest_api_contract::SessionAntiHaltingEvent {
+                    kind: b"loop_cleared".to_vec(),
+                    command_id: Vec::new(),
+                    pid: 0,
+                    command: Vec::new(),
+                    classification: pattern_type.as_bytes().to_vec(),
+                    confidence_bps: 0,
+                    diagnostic_level: Vec::new(),
+                    summary: format!("Loop pattern cleared ({pattern_type})").into_bytes(),
+                    evidence_json: Vec::new(),
+                    recovery_action: b"cleared".to_vec(),
+                    feedback: Vec::new(),
+                    pty_attachable: false,
+                    timestamp: ts_ms,
+                }
+            }
+            Self::StallDetected {
+                stall_type,
+                duration_secs,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"stall_detected".to_vec(),
+                command_id: Vec::new(),
+                pid: 0,
+                command: command_bytes,
+                classification: stall_type.as_bytes().to_vec(),
+                confidence_bps: ctx.confidence_bps,
+                diagnostic_level: Vec::new(),
+                summary: format!("Detected {stall_type} after {duration_secs}s").into_bytes(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "stallType": stall_type,
+                    "stalledForSecs": duration_secs,
+                })),
+                recovery_action: if ctx.recovery_action.is_empty() {
+                    b"notified_monitor".to_vec()
+                } else {
+                    ctx.recovery_action.as_bytes().to_vec()
+                },
+                feedback: ctx.feedback.as_bytes().to_vec(),
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::StallCleared { stall_type, .. } => {
+                ah_rest_api_contract::SessionAntiHaltingEvent {
+                    kind: b"stall_cleared".to_vec(),
+                    command_id: Vec::new(),
+                    pid: 0,
+                    command: Vec::new(),
+                    classification: stall_type.as_bytes().to_vec(),
+                    confidence_bps: 0,
+                    diagnostic_level: Vec::new(),
+                    summary: format!("Thinking stall cleared ({stall_type})").into_bytes(),
+                    evidence_json: Vec::new(),
+                    recovery_action: b"cleared".to_vec(),
+                    feedback: Vec::new(),
+                    pty_attachable: false,
+                    timestamp: ts_ms,
+                }
+            }
+            Self::StallConcluded { conclusion, .. } => {
+                let class = stall_type_for(conclusion.category);
+                let level = format!("{:?}", conclusion.diagnostic_level);
+                let action = if !ctx.recovery_action.is_empty() {
+                    ctx.recovery_action.clone()
+                } else {
+                    match conclusion.delivery {
+                        ah_hang_diag::StallDelivery::InBand => {
+                            "backgrounded_interactive_pty".to_string()
+                        }
+                        ah_hang_diag::StallDelivery::Monitor => "notified_monitor".to_string(),
+                    }
+                };
+                ah_rest_api_contract::SessionAntiHaltingEvent {
+                    kind: b"stall_concluded".to_vec(),
+                    command_id: command_id_bytes(&conclusion.subject.command_id),
+                    pid: conclusion.subject.pid,
+                    command: command_bytes,
+                    classification: class.as_bytes().to_vec(),
+                    confidence_bps: ctx.confidence_bps,
+                    diagnostic_level: level.as_bytes().to_vec(),
+                    summary: format!(
+                        "Concluded {class} stall after {}s ({level})",
+                        conclusion.stalled_for.as_secs()
+                    )
+                    .into_bytes(),
+                    evidence_json: evidence_or(serde_json::json!({
+                        "diagnosisId": conclusion.diagnosis_id,
+                        "bundlePath": conclusion.bundle_path.as_ref().map(|p| p.display().to_string()),
+                        "stalledForSecs": conclusion.stalled_for.as_secs(),
+                        "degraded": conclusion.degraded,
+                    })),
+                    recovery_action: action.into_bytes(),
+                    feedback: ctx.feedback.as_bytes().to_vec(),
+                    pty_attachable: ctx.pty_attachable,
+                    timestamp: ts_ms,
+                }
+            }
+            Self::StallReminded { reminder, .. } => {
+                let conclusion = &reminder.diagnosis;
+                let class = stall_type_for(conclusion.category);
+                let level = format!("{:?}", conclusion.diagnostic_level);
+                ah_rest_api_contract::SessionAntiHaltingEvent {
+                    kind: b"stall_reminded".to_vec(),
+                    command_id: command_id_bytes(&conclusion.subject.command_id),
+                    pid: conclusion.subject.pid,
+                    command: command_bytes,
+                    classification: class.as_bytes().to_vec(),
+                    confidence_bps: ctx.confidence_bps,
+                    diagnostic_level: level.as_bytes().to_vec(),
+                    summary: format!(
+                        "Stall reminder #{}: {class} still blocked after {}s",
+                        reminder.reminder,
+                        conclusion.stalled_for.as_secs()
+                    )
+                    .into_bytes(),
+                    evidence_json: evidence_or(serde_json::json!({
+                        "diagnosisId": conclusion.diagnosis_id,
+                        "bundlePath": conclusion.bundle_path.as_ref().map(|p| p.display().to_string()),
+                        "stalledForSecs": conclusion.stalled_for.as_secs(),
+                        "reminder": reminder.reminder,
+                        "backgroundManaged": reminder.background_managed,
+                    })),
+                    recovery_action: if reminder.background_managed {
+                        b"backgrounded_interactive_pty".to_vec()
+                    } else {
+                        b"notified_monitor".to_vec()
+                    },
+                    feedback: ctx.feedback.as_bytes().to_vec(),
+                    pty_attachable: ctx.pty_attachable || reminder.background_managed,
+                    timestamp: ts_ms,
+                }
+            }
+            Self::ResumeConfirmed {
+                intervention_id,
+                stall_type,
+                ..
+            } => ah_rest_api_contract::SessionAntiHaltingEvent {
+                kind: b"resume_confirmed".to_vec(),
+                command_id: command_id_bytes(""),
+                pid: 0,
+                command: command_bytes,
+                classification: stall_type.as_bytes().to_vec(),
+                confidence_bps: 0,
+                diagnostic_level: Vec::new(),
+                summary: format!("Forward progress resumed after {stall_type} intervention")
+                    .into_bytes(),
+                evidence_json: evidence_or(serde_json::json!({
+                    "interventionId": intervention_id,
+                })),
+                recovery_action: b"resumed".to_vec(),
+                feedback: Vec::new(),
+                pty_attachable: false,
+                timestamp: ts_ms,
+            },
+            Self::ProgressMonitoringStarted { .. } | Self::ProgressMonitoringStopped { .. } => {
+                return None;
+            }
+        };
+        Some(ah_rest_api_contract::SessionEvent::anti_halting(event))
+    }
+
     /// Formats this event as a Server-Sent Event (SSE) message.
     ///
     /// The format follows the SSE specification:
@@ -662,6 +1047,44 @@ impl AntiHaltingEvent {
     pub fn to_sse_message(&self) -> String {
         let json = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string());
         format!("event: {}\ndata: {}\n\n", self.event_type(), json)
+    }
+}
+
+/// Additional session-scoped context supplied when projecting an
+/// [`AntiHaltingEvent`] onto a [`ah_rest_api_contract::SessionEvent::AntiHalting`]
+/// timeline record.
+#[derive(Debug, Clone, Default)]
+pub struct AntiHaltingTimelineContext {
+    /// Monitor-assigned command identifier (e.g. `cmd-...`).
+    pub command_id: String,
+    /// Human-readable command line.
+    pub command: String,
+    /// Override classification when the event itself omits it.
+    pub classification: String,
+    /// Confidence in basis points (`0..=10000`).
+    pub confidence_bps: u16,
+    /// Diagnostic level (`L0`..`L3`).
+    pub diagnostic_level: String,
+    /// Pre-serialized structured evidence JSON; empty to derive from the event.
+    pub evidence_json: String,
+    /// Override recovery action label.
+    pub recovery_action: String,
+    /// Feedback delivered to the agent.
+    pub feedback: String,
+    /// Whether an interactive subprocess PTY can be attached right now.
+    pub pty_attachable: bool,
+}
+
+fn normalize_classification(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "interactive" => "interactive".to_string(),
+        "deadlock" | "deadlockorcontention" | "deadlock_or_contention" => "deadlock".to_string(),
+        "waitingforevent" | "waiting_for_event" => "waiting_for_event".to_string(),
+        "busyloop" | "busy_loop" => "busy_loop".to_string(),
+        "network" => "network".to_string(),
+        "fileio" | "file_io" => "file_io".to_string(),
+        "resourcewait" | "resource_wait" => "resource_wait".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -1249,5 +1672,89 @@ mod tests {
         let a = StallIncident::open("s", "deadlock");
         let b = StallIncident::open("s", "deadlock");
         assert_ne!(a.intervention_id, b.intervention_id);
+    }
+
+    #[test]
+    fn to_timeline_session_event_projects_anti_halting_events_with_context() {
+        let ctx = AntiHaltingTimelineContext {
+            command_id: "cmd-77".to_string(),
+            command: "cargo test --workspace".to_string(),
+            confidence_bps: 9400,
+            diagnostic_level: "L2".to_string(),
+            evidence_json: serde_json::json!({
+                "stdoutTail": ["running 12 tests", "test db::pool_lock ..."],
+                "blockedState": "futex_wait_queue (2 threads)",
+            })
+            .to_string(),
+            recovery_action: "backgrounded_interactive_pty".to_string(),
+            feedback: "Command moved to interactive PTY".to_string(),
+            pty_attachable: true,
+            ..Default::default()
+        };
+
+        let conclusion = StallConclusion {
+            subject: StallSubject::new("cmd-77", 4242),
+            diagnosis_id: "diag-77".to_string(),
+            bundle_path: Some(std::path::PathBuf::from("/tmp/bundle-77.json")),
+            category: BlockedCategory::Interactive,
+            diagnostic_level: DiagnosticLevel::L2,
+            degraded: false,
+            stalled_for: std::time::Duration::from_secs(45),
+            delivery: ah_hang_diag::StallDelivery::InBand,
+        };
+        let event = AntiHaltingEvent::StallConcluded {
+            conclusion,
+            timestamp_secs: 1_700_000_000,
+        };
+        let projected =
+            event.to_timeline_session_event(&ctx).expect("StallConcluded should project");
+        match projected {
+            ah_rest_api_contract::SessionEvent::AntiHalting(ev) => {
+                assert_eq!(ev.kind, b"stall_concluded");
+                assert_eq!(ev.command_id, b"cmd-77");
+                assert_eq!(ev.pid, 4242);
+                assert_eq!(ev.command, b"cargo test --workspace");
+                assert_eq!(ev.classification, b"interactive");
+                assert_eq!(ev.confidence_bps, 9400);
+                assert_eq!(ev.diagnostic_level, b"L2");
+                assert_eq!(ev.recovery_action, b"backgrounded_interactive_pty");
+                assert!(ev.pty_attachable);
+                assert_eq!(ev.timestamp, 1_700_000_000_000);
+            }
+            other => panic!("expected AntiHalting, got {other:?}"),
+        }
+
+        // Lifecycle start/stop stay out of the session feed.
+        let started = AntiHaltingEvent::ProgressMonitoringStarted {
+            pid: 4242,
+            command_id: "cmd-77".to_string(),
+            timeout_secs: 30,
+            timestamp_secs: 1_700_000_000,
+        };
+        assert!(started.to_timeline_session_event(&ctx).is_none());
+
+        // TimeoutExtended projects with legitimate_progress.
+        let extended = AntiHaltingEvent::TimeoutExtended {
+            pid: 4242,
+            reason: "CPU + file I/O progressing".to_string(),
+            new_deadline_secs: 1_700_000_120,
+            extension_count: 2,
+            timestamp_secs: 1_700_000_060,
+        };
+        match extended
+            .to_timeline_session_event(&AntiHaltingTimelineContext::default())
+            .expect("TimeoutExtended should project")
+        {
+            ah_rest_api_contract::SessionEvent::AntiHalting(ev) => {
+                assert_eq!(ev.kind, b"timeout_extended");
+                assert_eq!(ev.classification, b"legitimate_progress");
+                assert_eq!(ev.recovery_action, b"timeout_extended");
+                assert!(!ev.pty_attachable);
+            }
+            other => panic!("expected AntiHalting, got {other:?}"),
+        }
+
+        // Existing to_session_event stays strictly ResumeConfirmed-only.
+        assert!(event.to_session_event().is_none());
     }
 }

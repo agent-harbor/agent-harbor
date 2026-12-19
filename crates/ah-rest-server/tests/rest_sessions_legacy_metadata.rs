@@ -387,6 +387,7 @@ fn test_session_record(
         history_exposed_repositories: Vec::new(),
         priority: Default::default(),
         origin_front_end: Default::default(),
+        workspace_facts: None,
         governing_data_sources: Vec::new(),
     }
 }
@@ -848,6 +849,7 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
         .await
@@ -1011,6 +1013,7 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             history_exposed_repositories: Vec::new(),
             priority: Default::default(),
             origin_front_end: Default::default(),
+            workspace_facts: None,
             governing_data_sources: Vec::new(),
         })
         .await
@@ -1427,4 +1430,205 @@ async fn history_orders_a_seconds_era_approval_by_its_own_stores_next_event() {
             "limit {limit}: every event exactly once, the approval after the trip it released"
         );
     }
+}
+
+/// An event without a time of its own (`timestamp: 0`) says nothing about
+/// when its session started or was last updated. The live usage feed writes
+/// one: its usage gap marker (`source: gap`, LLM-Request-Capture.md
+/// LRC-AREQ1) is built from defaults. Read as a time it is 1970-01-01, and a
+/// session's start is its earliest event's, so a session holding one was
+/// shown with `createdAt` and `started_at` 1970-01-01 by its daemon, the
+/// hub it registered with, and the fleet's harvest, which took it for 57
+/// years stale while it waited on a question (needs-input false-negative
+/// sweep, 2026-12-08). The show and the list of active sessions keep the
+/// session's real start, and the show its latest event's time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_without_a_time_moves_neither_the_sessions_start_nor_its_update() {
+    let mut log = TestLog::new("event-without-a-time");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+    let session_id = "00000000-0000-4000-8000-0000000c0de0";
+    let started_ms: u64 = 1_796_000_000_000;
+    let latest_ms = started_ms + 60_000;
+
+    let registry = AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
+    let metadata = SessionEvent::Orchestration(SessionOrchestrationEvent {
+        kind: b"session_metadata".to_vec(),
+        target_session_id: Some(session_id.as_bytes().to_vec()),
+        description: None,
+        payload: Some(
+            serde_json::to_vec(&json!({ "agent": reviewer_agent_choice() }))
+                .expect("serialize metadata payload"),
+        ),
+        timestamp: started_ms,
+    });
+    // The gap marker as the live usage feed builds it (`offer_remote`).
+    let gap_marker = SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        source: ah_rest_api_contract::LLM_USAGE_SOURCE_GAP.as_bytes().to_vec(),
+        session_id: Some(session_id.as_bytes().to_vec()),
+        ..Default::default()
+    });
+    let events = [
+        metadata,
+        SessionEvent::status(SessionStatus::Running, started_ms + 1_000),
+        gap_marker,
+        SessionEvent::log(
+            SessionLogLevel::Info,
+            "still working".into(),
+            None,
+            latest_ms,
+        ),
+    ];
+    for (idx, event) in events.iter().enumerate() {
+        registry.write_event(session_id, event, idx as u32).expect("write event");
+    }
+    registry.flush_session(session_id);
+
+    let server = spawn_server(&recordings_dir).await;
+    let client = Client::new();
+    let get = |path: String| {
+        let request = client.get(format!("{}{path}", server.base_url));
+        async move {
+            request
+                .send()
+                .await
+                .expect("request")
+                .error_for_status()
+                .expect("status")
+                .json::<Value>()
+                .await
+                .expect("JSON")
+        }
+    };
+    let show = get(format!("/api/v1/sessions/{session_id}")).await;
+    let list = get("/api/v1/sessions?status=running".to_string()).await;
+    let listed = list["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|item| item["id"] == session_id)
+        .unwrap_or_else(|| panic!("the session is listed: {list}"))
+        .clone();
+    log.record(format!("show={show}\nlisted={listed}"));
+    let millis = |session: &Value, field: &str| {
+        let text = session[field].as_str().unwrap_or_else(|| panic!("{field} in {session}"));
+        chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap_or_else(|error| panic!("{field} {text:?}: {error}"))
+            .timestamp_millis() as u64
+    };
+    for (view, session) in [("show", &show), ("list", &listed)] {
+        for field in ["createdAt", "started_at"] {
+            assert_eq!(
+                millis(session, field),
+                started_ms,
+                "{view}: {field} is the session's first event's time, not the gap marker's \
+                 missing one; {session}"
+            );
+        }
+    }
+    // At least the latest event's time: when the recording last grew (the
+    // time its records were written) can be later.
+    assert!(
+        millis(&show, "updatedAt") >= latest_ms,
+        "show: updatedAt is not before the latest event's time; {show}"
+    );
+}
+
+/// A session's `updatedAt` is when its recording last grew, the same in the
+/// show and in the list of active sessions, whatever its last records are
+/// (Session-Analytics.md: "activity advances `updatedAt`"). The list's
+/// summary folds only the session-info records, so a session whose last
+/// records were tool calls, logs or usage listed the time of its last status
+/// instead: hours or days old while it worked or waited on a question, and
+/// taken for stale by the fleet's harvest (needs-input false-negative sweep,
+/// 2026-12-08).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_list_and_the_show_agree_that_a_session_was_updated_when_its_recording_grew() {
+    let mut log = TestLog::new("updated-when-recording-grew");
+    let tmp = TempDir::new().expect("tempdir");
+    let recordings_dir = tmp.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+    let session_id = "00000000-0000-4000-8000-0000000c0de1";
+    let registry = AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
+    let now_ms = || chrono::Utc::now().timestamp_millis() as u64;
+    // Its last status, an hour ago.
+    let status_at = now_ms() - 3_600_000;
+    registry
+        .write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Running, status_at),
+            0,
+        )
+        .expect("write status");
+    registry.flush_session(session_id);
+    // Then only records the list's summary does not fold: a log line and a
+    // usage record, written now.
+    let before = now_ms();
+    registry
+        .write_event(
+            session_id,
+            &SessionEvent::log(SessionLogLevel::Info, "working".into(), None, now_ms()),
+            1,
+        )
+        .expect("write log");
+    let usage = SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: b"req-1".to_vec(),
+        session_id: Some(session_id.as_bytes().to_vec()),
+        timestamp: now_ms() / 1000,
+        ..Default::default()
+    });
+    registry.write_event(session_id, &usage, 2).expect("write usage");
+    registry.flush_session(session_id);
+    let after = now_ms();
+
+    let server = spawn_server(&recordings_dir).await;
+    let client = Client::new();
+    let get = |path: String| {
+        let request = client.get(format!("{}{path}", server.base_url));
+        async move {
+            request
+                .send()
+                .await
+                .expect("request")
+                .error_for_status()
+                .expect("status")
+                .json::<Value>()
+                .await
+                .expect("JSON")
+        }
+    };
+    let show = get(format!("/api/v1/sessions/{session_id}")).await;
+    let list = get("/api/v1/sessions?status=running".to_string()).await;
+    let listed = list["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|item| item["id"] == session_id)
+        .unwrap_or_else(|| panic!("the session is listed: {list}"))
+        .clone();
+    log.record(format!(
+        "show={show}\nlisted={listed}\nwindow={before}..={after}"
+    ));
+    let updated = |session: &Value| {
+        let text = session["updatedAt"]
+            .as_str()
+            .unwrap_or_else(|| panic!("updatedAt in {session}"));
+        chrono::DateTime::parse_from_rfc3339(text)
+            .unwrap_or_else(|error| panic!("updatedAt {text:?}: {error}"))
+            .timestamp_millis() as u64
+    };
+    let (shown, listed_at) = (updated(&show), updated(&listed));
+    // To the second: a time on the wire may carry seconds only.
+    let in_window = |at: u64| at + 1_000 >= before && at <= after + 1_000;
+    assert!(
+        in_window(listed_at),
+        "list: updatedAt {listed_at} is when the recording last grew ({before}..={after}), \
+         not its last status ({status_at}); {listed}"
+    );
+    assert!(
+        in_window(shown),
+        "show: updatedAt {shown} in {before}..={after}; {show}"
+    );
+    assert_eq!(listed_at, shown, "the list and the show agree");
 }

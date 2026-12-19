@@ -18,10 +18,79 @@ use url::Url;
 
 use crate::config::Config;
 
-/// One readiness-probe request's budget. A daemon that misses it is probed
-/// again until the discovery budget runs out
+/// One readiness-probe request's default budget; [`DAEMON_PROBE_TIMEOUT_ENV`]
+/// overrides it ([`local_daemon_probe_timeout`]). A daemon that misses it is
+/// probed again until the discovery budget runs out
 /// ([`ah_server::client::daemon_discovery_timeout`]).
 const LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sets the per-request budget of the local daemon's readiness probes
+/// (`/api/v1/healthz`, `/api/v1/readyz`) in whole seconds.
+pub(crate) const DAEMON_PROBE_TIMEOUT_ENV: &str = "AH_DAEMON_PROBE_TIMEOUT_SECS";
+
+/// The longest [`DAEMON_PROBE_TIMEOUT_ENV`] accepts: one year, as for the
+/// other timeout variables.
+const MAX_DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The per-request budget of the readiness probes:
+/// [`DAEMON_PROBE_TIMEOUT_ENV`] when it is set, otherwise
+/// [`LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT`] (5 s).
+///
+/// A recorded daemon answers `/healthz` in tens of seconds, so with a fixed
+/// 5 s every attempt timed out and a client waited out the whole discovery
+/// budget against a daemon that answered. The variable is read once per
+/// process. A value that is set but unusable is an error: it is printed on
+/// stderr and logged, and the default applies.
+fn local_daemon_probe_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        match resolve_local_daemon_probe_timeout(|name| std::env::var(name).ok()) {
+            Ok(timeout) => timeout,
+            Err(invalid) => {
+                tracing::error!(name = DAEMON_PROBE_TIMEOUT_ENV, "{invalid}");
+                let _ = write_stderr_line(format!("ah: error: {invalid}"));
+                LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT
+            }
+        }
+    })
+}
+
+/// [`local_daemon_probe_timeout`] for an environment given as `lookup`
+/// (which receives the variable name). Unset or blank is the 5 s default; a
+/// set value must be a whole number of seconds from 1 to one year, the rules
+/// of `AH_DB_ACQUIRE_TIMEOUT_SECS`. The error names the variable and the value.
+fn resolve_local_daemon_probe_timeout(
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> std::result::Result<Duration, String> {
+    let Some(raw) = lookup(DAEMON_PROBE_TIMEOUT_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT);
+    };
+    let invalid = |problem: &str| {
+        format!(
+            "{DAEMON_PROBE_TIMEOUT_ENV}={raw:?} is not a usable readiness probe timeout \
+             ({problem}); using the default of {} s. Write a whole number of seconds from 1 \
+             to {}",
+            LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT.as_secs(),
+            MAX_DAEMON_PROBE_TIMEOUT.as_secs()
+        )
+    };
+    // Only ASCII digits: `u64::from_str` would also take a leading `+`.
+    let digits = raw.trim();
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid("it is not a whole number of seconds"));
+    }
+    let Ok(seconds) = digits.parse::<u64>() else {
+        return Err(invalid("it is longer than one year"));
+    };
+    let timeout = Duration::from_secs(seconds);
+    if timeout.is_zero() {
+        return Err(invalid("zero would make every probe fail at once"));
+    }
+    if timeout > MAX_DAEMON_PROBE_TIMEOUT {
+        return Err(invalid("it is longer than one year"));
+    }
+    Ok(timeout)
+}
 /// The pause between readiness-probe attempts.
 const LOCAL_DAEMON_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const LOCAL_DAEMON_RESTART_GRACE: Duration = Duration::from_secs(5);
@@ -119,6 +188,23 @@ pub enum TargetEndpoint {
     /// No explicit target was named: fall back to the local resident daemon,
     /// spawning or discovering it per the caller's daemon policy.
     LocalDaemon,
+}
+
+/// A request of [`RestTarget`] that was not sent, or not sent again, because
+/// renewing its credential failed: before the request, for a credential known
+/// to be expired, or after the server refused it with `401`. It reads as the
+/// renewal's own sentence, as the plain message it replaced did; its type lets
+/// a caller tell a refused credential from a connection that failed (whose
+/// error carries the [`reqwest::Error`]), as `ah fleet balance`'s exit
+/// statuses do (`specs/CLI/fleet.md`).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CredentialRenewalFailed(pub String);
+
+impl CredentialRenewalFailed {
+    fn error(error: &ah_rest_client::RestClientError) -> anyhow::Error {
+        anyhow::Error::new(Self(describe_rest_client_error(error)))
+    }
 }
 
 /// Resolved REST target with both the typed low-level client and raw helpers.
@@ -383,7 +469,7 @@ impl RestTarget {
         self.client
             .ensure_fresh_credential()
             .await
-            .map_err(|e| anyhow::anyhow!("{}", describe_rest_client_error(&e)))?;
+            .map_err(|e| CredentialRenewalFailed::error(&e))?;
         let response = build(self.auth_headers()?).send().await.context("REST request failed")?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
@@ -392,7 +478,7 @@ impl RestTarget {
             .client
             .renew_after_unauthorized()
             .await
-            .map_err(|e| anyhow::anyhow!("{}", describe_rest_client_error(&e)))?;
+            .map_err(|e| CredentialRenewalFailed::error(&e))?;
         if !renewed {
             return Ok(response);
         }
@@ -422,6 +508,24 @@ impl RestTarget {
         body: &B,
     ) -> Result<T> {
         self.request_json(Method::POST, path, Some(body)).await
+    }
+
+    /// [`Self::post_json`] with `extra` headers beside the credential's: an
+    /// approval front-end's decision proof (APR-AREQ12).
+    pub async fn post_json_with_headers<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        extra: reqwest::header::HeaderMap,
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let body = serde_json::to_value(body).context("encode the request body")?;
+        let response = self
+            .send_authorized(|headers| {
+                self.http.post(url.clone()).headers(headers).headers(extra.clone()).json(&body)
+            })
+            .await?;
+        self.handle_json_response(response).await
     }
 
     pub async fn put_json<T: DeserializeOwned, B: Serialize>(
@@ -876,11 +980,20 @@ enum UnhealthyLocalDaemonAction {
 fn unhealthy_local_daemon_action(
     mode: LocalDaemonEnsureMode,
     daemon_running: bool,
+    runs_this_binary: bool,
     probe_error: &anyhow::Error,
 ) -> UnhealthyLocalDaemonAction {
     if !daemon_running {
         return UnhealthyLocalDaemonAction::Replace {
             reason: "the daemon process the PID file records is not running".to_string(),
+        };
+    }
+    if local_daemon_session_probe_failure_is_restartable(probe_error) && runs_this_binary {
+        return UnhealthyLocalDaemonAction::LeaveRunning {
+            reason: "it answered its readiness probe with HTTP 503 until the discovery budget \
+                     ran out (its session database is busy, or its schema is not ready), and \
+                     it runs this client's own binary, which no client stops"
+                .to_string(),
         };
     }
     if local_daemon_session_probe_failure_is_restartable(probe_error) {
@@ -932,11 +1045,15 @@ where
             Ok(()) => return Ok(base_url),
             Err(error) => error,
         };
+        record_last_local_daemon_probe_error(&error);
         let daemon_running = recorded_daemon_running(pid_file_path, recorded_pid);
-        if !daemon_running
-            || local_daemon_session_probe_failure_is_restartable(&error)
-            || started.elapsed() >= budget
-        {
+        // A 503 ends the wait at once only when it would replace the daemon:
+        // one of this client's own binary is never replaced, and its 503 (a
+        // busy database answers so too) is waited out like a timeout.
+        let replaceable_503 = local_daemon_session_probe_failure_is_restartable(&error)
+            && mode.replaces_unready_daemon()
+            && !local_daemon_runs_this_binary(pid_file_path, recorded_pid);
+        if !daemon_running || replaceable_503 || started.elapsed() >= budget {
             break (error, recorded_pid, daemon_running);
         }
         if !announced {
@@ -955,7 +1072,9 @@ where
         }
     };
     let daemon = describe_local_daemon(recorded_pid);
-    match unhealthy_local_daemon_action(mode, daemon_running, &first_error) {
+    let runs_this_binary =
+        daemon_running && local_daemon_runs_this_binary(pid_file_path, recorded_pid);
+    match unhealthy_local_daemon_action(mode, daemon_running, runs_this_binary, &first_error) {
         UnhealthyLocalDaemonAction::Replace { reason } => {
             warn!(
                 error = %first_error,
@@ -1035,8 +1154,44 @@ async fn next_local_daemon_base_url(
     }
 }
 
+/// The last readiness-probe failure of this process, for a launch whose wait
+/// on the daemon ran out ([`last_local_daemon_probe_error`]).
+static LAST_LOCAL_DAEMON_PROBE_ERROR: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+fn record_last_local_daemon_probe_error(error: &anyhow::Error) {
+    if let Ok(mut last) = LAST_LOCAL_DAEMON_PROBE_ERROR.lock() {
+        *last = Some(format!("{error:#}"));
+    }
+}
+
+/// The last readiness probe of the local daemon that failed in this process,
+/// if any did.
+pub(crate) fn last_local_daemon_probe_error() -> Option<String> {
+    LAST_LOCAL_DAEMON_PROBE_ERROR.lock().ok().and_then(|last| last.clone())
+}
+
+/// Whether daemon `pid` (recorded in `pid_file_path`) runs the executable
+/// file this client runs: the same device and inode, read from
+/// `/proc/<pid>/exe`, or from the PID file's `executable` when `/proc` refuses
+/// it (a non-dumpable daemon). Unknown is "no".
+fn local_daemon_runs_this_binary(pid_file_path: &Path, pid: Option<u32>) -> bool {
+    use ah_server::pidfile::ExecutableIdentity;
+    let (Some(pid), Some(own)) = (pid, ExecutableIdentity::of_current_process()) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    if let Ok(theirs) = ExecutableIdentity::of_path(Path::new(&format!("/proc/{pid}/exe"))) {
+        return theirs == own;
+    }
+    crate::daemon::read_pid_file_opt(pid_file_path)
+        .ok()
+        .flatten()
+        .is_some_and(|pid_file| pid_file.pid == pid && pid_file.executable == Some(own))
+}
+
 /// The pid the PID file records now, if it can be read.
-fn recorded_local_daemon_pid(pid_file_path: &Path) -> Option<u32> {
+pub(crate) fn recorded_local_daemon_pid(pid_file_path: &Path) -> Option<u32> {
     crate::daemon::read_pid_file_opt(pid_file_path)
         .ok()
         .flatten()
@@ -1070,11 +1225,20 @@ fn local_daemon_is_running(pid_file_path: &Path, pid: u32) -> bool {
 }
 
 async fn probe_local_daemon_ready(base_url: &str, auth: &AuthConfig) -> Result<()> {
+    probe_local_daemon_ready_within(base_url, auth, local_daemon_probe_timeout()).await
+}
+
+/// [`probe_local_daemon_ready`] with each request bounded by `timeout`.
+async fn probe_local_daemon_ready_within(
+    base_url: &str,
+    auth: &AuthConfig,
+    timeout: Duration,
+) -> Result<()> {
     let base =
         Url::parse(base_url).with_context(|| format!("invalid local daemon URL: {base_url}"))?;
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT)
+        .timeout(timeout)
         .build()
         .context("building local daemon readiness HTTP client")?;
 
@@ -2342,7 +2506,7 @@ mod tests {
             unhealthy_daemon_test_log("a_running_daemon_that_answers_slowly_is_never_replaced");
         for mode in ALL_LOCAL_DAEMON_MODES {
             append_test_log(&log, &format!("mode={mode:?}"));
-            let action = unhealthy_local_daemon_action(mode, true, &timed_out_probe_error());
+            let action = unhealthy_local_daemon_action(mode, true, false, &timed_out_probe_error());
             assert!(
                 matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
                 "{mode:?} must leave a slow running daemon alone, got {action:?}"
@@ -2364,7 +2528,8 @@ mod tests {
             LocalDaemonEnsureMode::Strict,
             LocalDaemonEnsureMode::ThisBuild,
         ] {
-            let action = unhealthy_local_daemon_action(mode, true, &unready_schema_probe_error());
+            let action =
+                unhealthy_local_daemon_action(mode, true, false, &unready_schema_probe_error());
             match action {
                 UnhealthyLocalDaemonAction::Replace { reason } => assert!(
                     reason.contains("HTTP 503"),
@@ -2376,12 +2541,21 @@ mod tests {
         let action = unhealthy_local_daemon_action(
             LocalDaemonEnsureMode::Observer,
             true,
+            false,
             &unready_schema_probe_error(),
         );
         assert!(
             matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
             "an observer must not replace a running daemon, got {action:?}"
         );
+        for mode in ALL_LOCAL_DAEMON_MODES {
+            let action =
+                unhealthy_local_daemon_action(mode, true, true, &unready_schema_probe_error());
+            assert!(
+                matches!(action, UnhealthyLocalDaemonAction::LeaveRunning { .. }),
+                "{mode:?} must never replace a running daemon of its own binary, got {action:?}"
+            );
+        }
     }
 
     /// A daemon whose process is gone is replaced by every command: its PID
@@ -2392,7 +2566,7 @@ mod tests {
         let log = unhealthy_daemon_test_log("a_daemon_that_is_not_running_is_replaced");
         for mode in ALL_LOCAL_DAEMON_MODES {
             append_test_log(&log, &format!("mode={mode:?}"));
-            match unhealthy_local_daemon_action(mode, false, &timed_out_probe_error()) {
+            match unhealthy_local_daemon_action(mode, false, false, &timed_out_probe_error()) {
                 UnhealthyLocalDaemonAction::Replace { reason } => assert!(
                     reason.contains("not running"),
                     "the reason shown to the user says the daemon is gone: {reason}"
@@ -2682,6 +2856,186 @@ mod tests {
             result.as_ref().map_err(|error| format!("{error:#}")),
             Ok(&format!("http://127.0.0.1:{ready_port}")),
             "(log: {})",
+            log.display()
+        );
+    }
+
+    /// Regression (recorded-daemon runs, 2026-11-26): `/readyz` answers 503
+    /// whenever its query of the session database fails, which a daemon whose
+    /// database is busy (write-locked by its own startup passes, or a pool
+    /// waiting under a recorder) does as well as one whose schema is missing.
+    /// `ah session start` then sent SIGTERM and SIGKILL to a live daemon of
+    /// its own build. A running daemon that runs this client's own binary is
+    /// never stopped by a client: it is probed until the discovery budget
+    /// runs out and the client fails, naming its pid.
+    ///
+    /// The stand-in daemon is this test process: it is live and runs the
+    /// client's binary.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn a_launcher_never_replaces_a_running_daemon_of_its_own_binary_that_answers_503() {
+        let log = unhealthy_daemon_test_log(
+            "a_launcher_never_replaces_a_running_daemon_of_its_own_binary_that_answers_503",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let readyz_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = spawn_probe_server({
+            let readyz_hits = readyz_hits.clone();
+            move |path| {
+                Some(if path.ends_with("/readyz") {
+                    readyz_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    "503 Service Unavailable"
+                } else {
+                    "200 OK"
+                })
+            }
+        });
+        let own_pid = std::process::id();
+        let pid_file = dir.path().join("server.pid");
+        write_test_daemon_pid_file(&pid_file, own_pid, port);
+
+        let budget = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let respawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = ready_local_daemon_base_url(
+            &pid_file,
+            &AuthConfig::default(),
+            LocalDaemonEnsureMode::Strict,
+            budget,
+            {
+                let respawned = respawned.clone();
+                || async move {
+                    respawned.store(true, std::sync::atomic::Ordering::SeqCst);
+                    bail!("the test does not start a replacement daemon")
+                }
+            },
+        )
+        .await;
+        let waited = started.elapsed();
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        let hits = readyz_hits.load(std::sync::atomic::Ordering::SeqCst);
+        append_test_log(
+            &log,
+            &format!(
+                "waited={waited:?} readyz_hits={hits} respawned={} error={error:?}",
+                respawned.load(std::sync::atomic::Ordering::SeqCst)
+            ),
+        );
+
+        assert!(
+            !respawned.load(std::sync::atomic::Ordering::SeqCst),
+            "no replacement may be started for a live daemon of this binary (log: {})",
+            log.display()
+        );
+        let error = error.expect("a daemon that never gets ready is still an error");
+        assert!(
+            error.contains(&format!("pid {own_pid}")) && error.contains("left it running"),
+            "the error names the daemon and says it was left running: {error} (log: {})",
+            log.display()
+        );
+        assert!(
+            waited >= budget && hits >= 2,
+            "a 503 from a daemon of this binary is probed again until the budget runs out: \
+             waited {waited:?}, {hits} probe(s) (log: {})",
+            log.display()
+        );
+        assert!(pid_file.exists(), "the live daemon's PID file is kept");
+    }
+
+    /// `AH_DAEMON_PROBE_TIMEOUT_SECS` takes a whole number of seconds from 1
+    /// to one year (as `AH_DB_ACQUIRE_TIMEOUT_SECS` does); unset or blank keeps
+    /// the 5 s default, and an unusable value is an error naming the variable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_probe_timeout_override_takes_whole_seconds_up_to_a_year() {
+        let resolve = |value: Option<&str>| {
+            resolve_local_daemon_probe_timeout(|name| {
+                assert_eq!(name, DAEMON_PROBE_TIMEOUT_ENV);
+                value.map(str::to_string)
+            })
+        };
+        assert_eq!(resolve(None), Ok(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT));
+        assert_eq!(resolve(Some("  ")), Ok(LOCAL_DAEMON_HEALTH_PROBE_TIMEOUT));
+        assert_eq!(resolve(Some("120")), Ok(Duration::from_secs(120)));
+        assert_eq!(resolve(Some(" 1 ")), Ok(Duration::from_secs(1)));
+        assert_eq!(
+            resolve(Some("31536000")),
+            Ok(Duration::from_secs(365 * 24 * 60 * 60))
+        );
+        for unusable in [
+            "0",
+            "2h",
+            "1.5",
+            "+5",
+            "-1",
+            "31536001",
+            "99999999999999999999999",
+        ] {
+            match resolve(Some(unusable)) {
+                Err(message) => assert!(
+                    message.contains(DAEMON_PROBE_TIMEOUT_ENV) && message.contains(unusable.trim()),
+                    "{unusable:?}: the error names the variable and the value: {message}"
+                ),
+                Ok(timeout) => panic!("{unusable:?} must be refused, got {timeout:?}"),
+            }
+        }
+    }
+
+    /// A recorded daemon answers `/healthz` in tens of seconds. With the
+    /// per-request budget fixed at 5 s every probe timed out, and
+    /// `ah session list` gave up after the whole discovery budget although the
+    /// daemon answered. The budget given is the one each probe request uses.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
+    async fn each_readiness_probe_request_waits_as_long_as_the_probe_timeout_says() {
+        use std::io::Read as _;
+        let log = unhealthy_daemon_test_log(
+            "each_readiness_probe_request_waits_as_long_as_the_probe_timeout_says",
+        );
+        // Answers every request after 6 s, longer than the 5 s default.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind slow probe server");
+        let port = listener.local_addr().expect("slow probe server address").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&chunk[..read]),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(6));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                });
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = probe_local_daemon_ready_within(
+            &format!("http://127.0.0.1:{port}"),
+            &AuthConfig::default(),
+            Duration::from_secs(20),
+        )
+        .await;
+        append_test_log(
+            &log,
+            &format!(
+                "result={:?} after {:?}",
+                result.as_ref().map_err(|error| format!("{error:#}")),
+                started.elapsed()
+            ),
+        );
+        assert!(
+            result.is_ok(),
+            "a daemon that answers within the probe timeout passes: {:?} (log: {})",
+            result.map_err(|error| format!("{error:#}")),
             log.display()
         );
     }

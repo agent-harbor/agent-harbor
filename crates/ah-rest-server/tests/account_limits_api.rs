@@ -2363,6 +2363,7 @@ fn sample_task_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -3795,12 +3796,23 @@ async fn e2e_account_limits_refresh_post_cookie_rule() {
         let (status, body, problem) =
             read(attempt(site, requested_with).send().await.expect("request")).await;
         log.record(format_args!("cookie {what}: {status} {body}"));
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "cookie {what}: {body}");
-        assert_eq!(
-            problem.as_deref(),
-            Some("https://docs.example.com/errors/data-auth-required"),
-            "{what}"
-        );
+        // A request the browser marks cross-site or same-site is refused
+        // before the route by the server's Origin check (`403`;
+        // specs/REST-Service/API.md § Security and Tenancy); the others by
+        // the route's cookie rule.
+        let (want_status, want_problem) = if matches!(site, Some("same-site" | "cross-site")) {
+            (
+                StatusCode::FORBIDDEN,
+                "https://docs.agent-harbor.dev/errors/cross-origin-request",
+            )
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                "https://docs.example.com/errors/data-auth-required",
+            )
+        };
+        assert_eq!(status, want_status, "cookie {what}: {body}");
+        assert_eq!(problem.as_deref(), Some(want_problem), "{what}");
     }
     // The all-accounts route follows the same rule.
     let (status, body, _) = read(

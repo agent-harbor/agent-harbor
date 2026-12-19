@@ -1190,7 +1190,7 @@ async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump()
 /// `ah session cancel --reason <TEXT>` sends the reason with its
 /// `DELETE /api/v1/sessions/{id}`, and the daemon delivers it to the agent
 /// that launched the sub-session: the parent's notification queue, the one
-/// its `ah agent monitor` reads, holds the sub-session's `session.finished`
+/// its `ah agent notifications` reads, holds the sub-session's `session.finished`
 /// with outcome `cancelled`, "deleted" and the reason quoted as unverified
 /// text, with no follow-up command. The sub-session is gone from
 /// `ah session list`.
@@ -3330,4 +3330,260 @@ async fn daemon_lists_its_credential_registry_on_the_account_limits_endpoint() {
     let _ = std::fs::remove_file(&env.pid_file);
     let _ = std::fs::remove_file(&env.control_sock);
     let _ = std::fs::remove_file(&env.webui_pid_file);
+}
+
+/// FBAL-M4 (`specs/CLI/fleet.md` § `ah fleet balance`; plan test
+/// `e2e_ah_fleet_balance_prints_the_snapshot`): `ah fleet balance`, with no
+/// `--server`, asks this machine's daemon, and its table names the same
+/// binding resource per pool as the daemon's REST snapshot. It does so with a
+/// hub and a hub credential in its environment (`AH_REMOTE_SERVER` naming a
+/// port nothing listens on, `AH_API_KEY`), as a hub user keeps them for
+/// their other commands: they must not turn the default away from the daemon
+/// (the verifier's B1). `AH_API_BASE_URL` would (choice of 2026-12-16), so
+/// the command runs without it.
+///
+/// No hub and no mock: the real unified daemon of an isolated `AH_HOME`
+/// computes the balance (an empty fleet); the `ah` binary mints its GUI token
+/// over the daemon's control socket, as the command does for a human. The
+/// snapshot is read just before and just after the command, and the table's
+/// state must match one of them, since a sample may land between the reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn e2e_ah_fleet_balance_prints_the_snapshot() {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let env = TestEnv::new();
+    let ah_home = tempfile::tempdir().expect("AH_HOME");
+    let _ah_home = EnvVarGuard::set("AH_HOME", &ah_home.path().to_string_lossy());
+    let spawn_args = env.serve_args_with_rest(60);
+    let payload_version = ah_cli::daemon::payload_version_for_executable(
+        &std::env::current_exe().expect("locate current test executable"),
+    );
+    let _payload = EnvVarGuard::set("AH_DAEMON_PAYLOAD_VERSION", &payload_version);
+    let daemon = tokio::spawn(async move {
+        let _ = spawn_args.run().await;
+    });
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, DAEMON_READY_TIMEOUT)
+        .await
+        .expect("daemon should advertise REST endpoint");
+    let rest = pid.rest.clone().expect("rest endpoint");
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    while Instant::now() < deadline && !env.control_sock.exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        env.control_sock.exists(),
+        "control socket should have appeared"
+    );
+    let _pid_env = EnvVarGuard::set("AH_DAEMON_PID_FILE", &env.pid_file.to_string_lossy());
+    let _sock_env = EnvVarGuard::set(
+        "AH_DAEMON_CONTROL_SOCK",
+        &env.control_sock.to_string_lossy(),
+    );
+
+    // The REST snapshot, with a GUI token as the WebUI has.
+    let mut out: Vec<u8> = Vec::new();
+    run_thin(
+        WebuiArgs {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: None,
+            open: false,
+            login_url: false,
+            gui_token: true,
+        },
+        &mut out,
+    )
+    .await
+    .expect("ah webui --gui-token");
+    let printed: Value = serde_json::from_slice(&out).expect("the GUI token is one JSON line");
+    let authorization = format!("AhUiToken {}", printed["token"].as_str().expect("token"));
+    let url = format!("http://{}:{}/api/v1/fleet/balance", rest.host, rest.port);
+    let http = reqwest::Client::new();
+    let states = |snapshot: &Value| -> Vec<(String, String)> {
+        snapshot["pools"]
+            .as_array()
+            .expect("pools")
+            .iter()
+            .map(|pool| {
+                (
+                    pool["pool"].as_str().expect("pool").to_string(),
+                    pool["state"].as_str().expect("state").to_string(),
+                )
+            })
+            .collect()
+    };
+    let before = states(&fleet_balance_snapshot(&http, &url, &authorization).await);
+
+    let output = tokio::task::spawn_blocking({
+        let ah_home = ah_home.path().to_path_buf();
+        let pid_file = env.pid_file.clone();
+        let control_sock = env.control_sock.clone();
+        move || {
+            session_command(&ah_home, &pid_file, &["fleet", "balance"])
+                .env("AH_DAEMON_CONTROL_SOCK", control_sock)
+                .env("AH_REMOTE_SERVER", "http://127.0.0.1:9")
+                .env("AH_API_KEY", "ambient-hub-key")
+                .env_remove("AH_API_BASE_URL")
+                .reliable_output()
+                .expect("run ah fleet balance")
+        }
+    })
+    .await
+    .expect("join");
+    let after = states(&fleet_balance_snapshot(&http, &url, &authorization).await);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "ah fleet balance failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut lines = stdout.lines();
+    let header: Vec<&str> = lines.next().expect("a header").split_whitespace().collect();
+    assert_eq!(header[0], "POOL", "{stdout}");
+    let state_column = header.iter().position(|h| *h == "STATE").expect("a STATE column");
+    let printed: Vec<(String, String)> = lines
+        .take_while(|line| !line.trim().is_empty())
+        .map(|line| {
+            let cells: Vec<&str> = line.split_whitespace().collect();
+            (cells[0].to_string(), cells[state_column].to_string())
+        })
+        .collect();
+    assert!(
+        printed == before || printed == after,
+        "the CLI's pools and states {printed:?} match the REST snapshot's {before:?} or {after:?}"
+    );
+    assert!(!printed.is_empty(), "the pool any is always present");
+
+    // The daemon runs in this process (as in the AL3 test above): abort its
+    // task rather than signal the pid in its PID file, which is this test's.
+    daemon.abort();
+}
+
+/// The daemon's balance snapshot, once it computed one.
+async fn fleet_balance_snapshot(http: &reqwest::Client, url: &str, authorization: &str) -> Value {
+    let deadline = Instant::now() + DAEMON_READY_TIMEOUT;
+    loop {
+        let response = http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .send()
+            .await
+            .expect("snapshot request");
+        if response.status() == reqwest::StatusCode::OK {
+            return response.json::<Value>().await.expect("snapshot JSON");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon computed no snapshot: {}",
+            response.status()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// FBAL-M4 (`specs/CLI/fleet.md` § `ah fleet balance`, exit statuses of
+/// 2026-12-13 and 2026-12-14; the verifier's N1 and N7): the `ah` binary ends
+/// with the status the command chose and says why on stderr, with nothing on
+/// stdout. A usage error is 2 (`--watch`; a credential flag without
+/// a server), a server that does not compute the balance 3 (named by
+/// `--server`, by `--api-base-url` or by `AH_API_BASE_URL`, which name a
+/// server as `--server` does: choice of 2026-12-16), a server that cannot be
+/// reached 4, and a refusal 5.
+///
+/// No daemon: none of these reaches one. The server is a stub: the statuses
+/// under test are the server's own answers (`501`, `401`), which no real
+/// server of this test can be made to give on demand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_ah_fleet_balance_exit_statuses() {
+    let not_computed = fleet_balance_stub(StatusCode::NOT_IMPLEMENTED, "no balance here").await;
+    let refusing = fleet_balance_stub(StatusCode::UNAUTHORIZED, "who are you").await;
+    // A port nothing listens on: bound, then released.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind")
+        .local_addr()
+        .expect("address");
+
+    let home = tempfile::tempdir().expect("AH_HOME");
+    let pid_file = home.path().join("server.pid");
+    // Each case: the flags, `AH_API_BASE_URL` (removed when `None`), the
+    // status and what stderr says.
+    let cases: Vec<(Vec<String>, Option<String>, i32, &str)> = vec![
+        (vec!["--watch".into()], None, 2, "--watch"),
+        (vec!["--api-key".into(), "key".into()], None, 2, "--server"),
+        (
+            vec!["--server".into(), format!("http://{not_computed}/")],
+            None,
+            3,
+            "no balance here",
+        ),
+        (
+            vec!["--api-base-url".into(), format!("http://{not_computed}/")],
+            None,
+            3,
+            "no balance here",
+        ),
+        (
+            Vec::new(),
+            Some(format!("http://{not_computed}/")),
+            3,
+            "no balance here",
+        ),
+        (
+            vec!["--server".into(), format!("http://{closed}/")],
+            None,
+            4,
+            "cannot be reached",
+        ),
+        (
+            vec!["--server".into(), format!("http://{refusing}/")],
+            None,
+            5,
+            "who are you",
+        ),
+    ];
+    for (flags, api_base_url, code, says) in cases {
+        let output = tokio::task::spawn_blocking({
+            let home = home.path().to_path_buf();
+            let pid_file = pid_file.clone();
+            let flags = flags.clone();
+            move || {
+                let mut args = vec!["fleet", "balance"];
+                args.extend(flags.iter().map(String::as_str));
+                let mut command = session_command(&home, &pid_file, &args);
+                match api_base_url {
+                    Some(url) => command.env("AH_API_BASE_URL", url),
+                    None => command.env_remove("AH_API_BASE_URL"),
+                };
+                command.reliable_output().expect("run ah fleet balance")
+            }
+        })
+        .await
+        .expect("join");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{flags:?}: {stderr}");
+        assert!(
+            output.stdout.is_empty(),
+            "{flags:?}: stdout {:?}",
+            output.stdout
+        );
+        assert!(
+            stderr.contains("Error: ") && stderr.contains(says),
+            "{flags:?}: {stderr}"
+        );
+    }
+}
+
+/// A server whose `GET /api/v1/fleet/balance` always answers `status` with a
+/// problem document whose `detail` is `detail`; its address.
+async fn fleet_balance_stub(status: StatusCode, detail: &'static str) -> std::net::SocketAddr {
+    let app = Router::new().route(
+        "/api/v1/fleet/balance",
+        get(move || async move { (status, Json(serde_json::json!({ "detail": detail }))) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind the stub");
+    let addr = listener.local_addr().expect("the stub's address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
 }

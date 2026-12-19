@@ -1,0 +1,57 @@
+#+TITLE: The workspace index's spec-section disclosure is open by default and repeats the card text
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx= (=AreqContents=, the =<details>= spec section)
+  :spec: =specs/Design-System/WebUI/workspace-index.md= WSI-34 (§ 2.7 Contents (the right sidebar))
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  =WorkspaceIndexPageView.tsx:241@70a2eb2cae=:
+
+  =<details class="border-t border-bdr-subtle pt-3" open>=
+
+  The disclosure that holds the spec section starts open, so its body (the
+  same =### …= card text the contents already render above it) shows on every
+  AREQ.
+
+  Severity: medium. Every AREQ's contents read the card's text twice above the
+  fold; a one-word fix the design review asked for.
+
+* Expected
+
+  =specs/Design-System/WebUI/workspace-index.md:323-328@70a2eb2cae= (WSI-34):
+  "The spec section is a disclosure (=Spec section: <heading> (line N)=) …
+  that is *collapsed by default*, so the card's own text is not read twice
+  above the fold (today it is open and repeats the card verbatim under its own
+  heading)."
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read of =AreqContents= at =70a2eb2cae=.
+  - Inferred from source, not measured.
+  - Repro: story =pages-workspace-index--areqs= with an AREQ selected.
+
+* Related
+
+  - =specs/Design-System/WebUI/baseline-review.md:3422= (finding 11: "Make the
+    =<details>= closed by default"), not yet applied.
+  - The truncated notice in the same block (=:251-253=) is =text-xs text-muted=;
+    =--text-muted= is now ≥ 4.5:1 (=webui/app/src/app.css:268-270=), so that
+    part of WSI-34 passes.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render an AREQ's contents and expect the =details= element to
+    have no =open= attribute; click its summary and expect the section text.

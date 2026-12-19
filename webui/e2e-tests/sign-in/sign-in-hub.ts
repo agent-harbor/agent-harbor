@@ -13,13 +13,17 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { type Hub, TestLog, runAh, startHub } from '../shf-m14/fleet-harness';
+import { UNTRUSTWORTHY_HUB_NAME } from './untrustworthy-origin';
 
 /** An invented password; it guards a hub that lives only for one test. */
 export const HUB_PASSWORD = 'sign-in-e2e-invented-password';
 
 /** Start a hub under `root` and set its WebUI password. */
 export async function startSignInHub(root: string, log: TestLog): Promise<Hub> {
-  const hub = await startHub(root, log);
+  // The hub answers the name the plain-HTTP test reaches it under: a
+  // single-user hub refuses a host it does not answer to (SEC-858;
+  // specs/REST-Service/API.md § Security and Tenancy).
+  const hub = await startHub(root, log, { AH_DAEMON_ALLOWED_HOSTS: UNTRUSTWORTHY_HUB_NAME });
   const passwordFile = path.join(root, 'webui-password.txt');
   fs.writeFileSync(passwordFile, `${HUB_PASSWORD}\n`, { mode: 0o600 });
   await runAh(

@@ -1,0 +1,59 @@
+#+TITLE: Review-bench keeps reviewer branches for later checks through keepWorkspaces, which cannot keep them "until checks run", and cleanup-orphans deletes them
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 3ea0520f05
+  :area: ah-lib/loops/review-fan-out.ts (=ReviewPolicy.keepWorkspaces=); crates/ah-cli/src/review/cleanup.rs (=cleanup-orphans=); crates/ah-cli/src/review/mod.rs (=--keep-workspaces=)
+  :spec: specs/Review-Bench/Data-Sources.md § production modes (=record=); specs/CLI/review-bench.md (=check --since=)
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-rb, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =keepWorkspaces(invocation, failures)= is an ah-lib policy hook. It is not a
+  configuration key. A host can set it only through a trusted project loop
+  overlay or the per-run =--keep-workspaces= flag. It decides once, at the end
+  of the run, whether to keep or release everything, and has no "until"
+  condition. =ah review cleanup-orphans= reads every finished run's
+  =parallel-reviewers.json= and removes its workspaces. In the default in-place
+  shape there are no reviewer branches to keep at all.
+
+* Expected
+
+  Data-Sources.md:78-81: "The checks can run later over recorded runs
+  (=ah review bench check --since <date>=), provided their reviewer branches were
+  retained. A host in =record= mode therefore configures =keepWorkspaces= to keep
+  reviewer branches until their checks have run."
+
+  As written, a =record= host has no way to configure this. Once the runs are
+  kept, =cleanup-orphans= can delete the evidence
+  before =check --since= reaches it. The spec needs a real retention mechanism
+  (a key, or a hold that =cleanup-orphans= respects), or the checks need to copy
+  what they re-run.
+
+* Evidence
+
+  Found by reading code at 3ea0520f05; nothing was run.
+
+  At agents 3ea0520f05:
+  - ah-lib/loops/review-fan-out.ts:378-384 (the hook), :411-422 (the default).
+  - crates/ah-cli/src/review/mod.rs:571-579 (=--keep-workspaces=).
+  - crates/ah-cli/src/review/cleanup.rs:466-507 (=cleanup-orphans= over every manifest).
+  - specs/Review-Bench/Data-Sources.md:76-82.
+
+* Related
+
+  - issues/2026-12-10-review-bench-current-state-says-every-ah-review-run-ends-in-a-coordinator-merge-but-the-default-in-place-run-merges-nothing.org
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Run =ah review changes --working-copy isolated --keep-workspaces= on a scratch
+  repository, then =ah review cleanup-orphans=. The run's reviewer workspaces and
+  branches are gone. Check Configuration.md and ah-config-types for a
+  =keepWorkspaces= or =keep-workspaces= key: there is none.

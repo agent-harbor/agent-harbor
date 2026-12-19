@@ -45,6 +45,30 @@ const MANAGER_MODEL_SETTING: LayeredSetting = LayeredSetting {
     expected: "a model name",
 };
 
+/// The environment variable that sets `manager.model-fallback`.
+pub const MANAGER_MODEL_FALLBACK_ENV_VAR: &str = "AH_MANAGER_MODEL_FALLBACK";
+
+const MANAGER_MODEL_FALLBACK_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_MODEL_FALLBACK_ENV_VAR,
+    env_key: "manager-model-fallback",
+    env_label: "Manager model fallback",
+    file_key: "manager.model-fallback",
+    file_label: "[manager] model-fallback",
+    expected: "true or false",
+};
+
+/// `manager.model-fallback` as the precedence chain resolved it (the
+/// `--config` file, `AH_MANAGER_MODEL_FALLBACK`, then the repo-user, repo,
+/// user and system `[manager] model-fallback`): whether Claude Code may run a
+/// Manager session on another model when its own is refused. `true` when no
+/// layer sets it. A value that is not a boolean, in any layer, is an error
+/// naming its layer.
+pub fn layered_model_fallback(provenance: &Provenance) -> Result<bool> {
+    Ok(MANAGER_MODEL_FALLBACK_SETTING
+        .effective_flag::<bool>(provenance)?
+        .is_none_or(|(_, fallback)| fallback))
+}
+
 /// The environment variable that sets `manager.claim-lifetime`.
 pub const MANAGER_CLAIM_LIFETIME_ENV_VAR: &str = "AH_MANAGER_CLAIM_LIFETIME";
 
@@ -1123,5 +1147,55 @@ mod tests {
             assert!(message.contains("claim"), "{message}");
             assert!(message.contains(layer), "{message}");
         }
+    }
+
+    /// `manager.model-fallback` is a switch: a TOML boolean in a file, its
+    /// text in `AH_MANAGER_MODEL_FALLBACK`; `true` when nothing sets it; a
+    /// value that is not a boolean is an error naming its layer (operator
+    /// ruling 2026-12-10, `manager.model-fallback`).
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_manager_model_fallback_is_a_switch_defaulting_to_true() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolve = |user: &str, env: Option<&str>| -> Result<bool> {
+            let paths = config_core::paths::Paths {
+                system: write(dir.path(), "system", &body(None, None)),
+                user: write(dir.path(), "user", user),
+                repo: Some(write(dir.path(), "repo", &body(None, None))),
+                repo_user: Some(write(dir.path(), "repo-user", &body(None, None))),
+                cli_config: None,
+            };
+            let _env = crate::test_env::EnvSnapshot::take();
+            match env {
+                Some(value) => unsafe { std::env::set_var(MANAGER_MODEL_FALLBACK_ENV_VAR, value) },
+                None => unsafe { std::env::remove_var(MANAGER_MODEL_FALLBACK_ENV_VAR) },
+            }
+            let resolved = config_core::load_all(&paths, None).expect("load layers");
+            layered_model_fallback(&resolved.provenance)
+        };
+        assert!(
+            resolve("ui = \"tui\"\n", None).unwrap(),
+            "unset: the fallback stays"
+        );
+        assert!(
+            !resolve("[manager]\nmodel-fallback = false\n", None).unwrap(),
+            "a file's false"
+        );
+        assert!(
+            resolve("[manager]\nmodel-fallback = true\n", None).unwrap(),
+            "a file's true"
+        );
+        assert!(
+            !resolve("ui = \"tui\"\n", Some("false")).unwrap(),
+            "the environment's false"
+        );
+        assert!(
+            resolve("[manager]\nmodel-fallback = false\n", Some("true")).unwrap(),
+            "the environment outranks the user file"
+        );
+        let error = resolve("[manager]\nmodel-fallback = \"maybe\"\n", None)
+            .expect_err("not a boolean")
+            .to_string();
+        assert!(error.contains("[manager] model-fallback"), "{error}");
     }
 }

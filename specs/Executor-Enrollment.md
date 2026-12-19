@@ -1626,7 +1626,7 @@ AH controls the executor's provisioning step — either via a
 long-lived enrollment ceremony (§3.5) or via a per-VM first-boot
 bootstrap (§3.7).
 
-**Managed agent sandboxes** (Codex Cloud, Google Jules, GitHub
+**Managed agent sandboxes** (Codex Cloud, Antigravity Remote Agents, GitHub
 Coding Agent, Claude.ai Code's hosted sandbox, Cursor's hosted
 agents) do not give AH that control. The third-party provider owns
 the VM, owns its lifecycle, and runs the agent process inside it;
@@ -1785,7 +1785,7 @@ scope** for executor enrollment work.
 References:
 
 - Enrollment identity spec: [Executor-Enrollment.md §3.5](Executor-Enrollment.md)
-- LLM agent credentials: [milestones/MVP.status.md](../milestones/MVP.status.md),
+- LLM agent credentials: [docs/archive/milestone-status/MVP.md](../docs/archive/milestone-status/MVP.md),
   [specs/3rd-Party-Agents/Codex.md](3rd-Party-Agents/Codex.md),
   [specs/3rd-Party-Agents/Claude-Code.md](3rd-Party-Agents/Claude-Code.md)
 - Key source files: `crates/ah-identity-provider/src/lib.rs`,
@@ -2697,7 +2697,7 @@ that executor. A host that is not a vault device advertises nothing.
 | `crypto`     | `tpm2`                 | —                                                                                                                                                                                                                   | TPM2 sealing available.                                                                                                                                                                                                                                                                                                                    |
 | `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                          |
 | `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]`, `interpreters: ["node", "python", "bash", "sh"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations, and `interpreters` lists the script interpreters on the `PATH` its executions run with (`[operations] execution-path`, else its own) — a script is placed only where its pinned interpreter is (Graph-Workflows GW4). |
-| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                                                                   | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it.                                                                                                                                                                       |
+| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                                                                   | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it. From 1.1.0 it also redeems a `ResumeAgent`'s `credential_reference` (FM23 step 5); the hub sends credentials only to `^1.1`.                                          |
 | `sessions`   | `prompt_snapshot`      | —                                                                                                                                                                                                                   | Delivers `ExecuteAgent`'s and `ResumeAgent`'s `prompt_snapshot` (§6.3) to the agent; added like `sessions.resume`. Required to place a session whose prompt the server assembles.                                                                                                                                                          |
 | `os`         | `*`                    | `family, version, kernel`                                                                                                                                                                                           | Always emitted (one per executor).                                                                                                                                                                                                                                                                                                         |
 

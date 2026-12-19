@@ -418,7 +418,7 @@ mod tests {
         // in-process palette shows.
         let switch =
             ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi.english_description();
-        assert!(bytes.contains(switch), "{bytes:?}");
+        assert!(bytes.contains(&switch), "{bytes:?}");
         assert!(bytes.contains("Close session, return to dashboard"));
     }
 
@@ -583,7 +583,10 @@ mod tests {
                         None,
                         &ah_tui::view_model::context_breakdown::SessionUsage::default(),
                         &mut ah_tui::status_widgets::StatusWidgetHost::default(),
-                        Some(&versions),
+                        ah_tui::view::status_popup::PopupModels {
+                            versions: Some(&versions),
+                            ..Default::default()
+                        },
                         &ah_tui::theme::Theme::default(),
                     );
                 })

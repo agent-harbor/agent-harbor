@@ -491,3 +491,110 @@ pub trait VoicePipeline: Send + Sync {
         options: VoicePipelineOptions,
     ) -> Result<VoicePipelineOutput>;
 }
+
+/// What a dialogue backend offers (Voice-Backend-System.md § Provider
+/// contracts, `DialogueBackend`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DialogueCapabilities {
+    pub backend_id: String,
+    /// Whether the session takes the user's speech as PCM16 audio.
+    pub audio_input: bool,
+    /// Whether the session answers with audio.
+    pub audio_output: bool,
+    /// Whether the session takes typed user messages.
+    pub text_input: bool,
+    /// The sample rate of the PCM16 audio in both directions.
+    pub sample_rate_hz: Option<u32>,
+    /// The backend's conversation context, in tokens.
+    pub context_tokens: Option<u64>,
+}
+
+/// Options for one dialogue session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DialogueSessionOptions {
+    /// The system instructions the session starts with.
+    pub instructions: Option<String>,
+    /// The voice the assistant answers in.
+    pub voice: Option<String>,
+}
+
+/// A reference to a stored audio artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioArtifactRef(pub String);
+
+/// The unified event stream of a dialogue session (Voice-Backend-System.md).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogueEvent {
+    SessionStarted {
+        backend_id: String,
+    },
+    UserTranscriptDelta {
+        text: String,
+    },
+    UserTranscriptFinal {
+        text: String,
+        confidence: Option<f32>,
+    },
+    AssistantTextDelta {
+        text: String,
+    },
+    AssistantTextFinal {
+        text: String,
+    },
+    AssistantAudioStarted,
+    /// One chunk of the assistant's speech: mono PCM16 little-endian.
+    AssistantAudioDelta {
+        pcm16: Vec<u8>,
+        sample_rate_hz: u32,
+    },
+    AssistantAudioEnded {
+        audio_ref: Option<AudioArtifactRef>,
+    },
+    ToolCallRequested {
+        tool_name: String,
+        arguments: serde_json::Value,
+    },
+    PermissionRequired {
+        reason: String,
+    },
+    UsageLimitObserved {
+        message: String,
+        reset_hint: Option<String>,
+    },
+    BackendDegraded {
+        reason: String,
+    },
+    SessionEnded,
+}
+
+/// One open dialogue session. Sends and reads are interleaved by the caller:
+/// it sends the user's turn, then reads events until the response is done.
+#[async_trait]
+pub trait DialogueSession: Send {
+    /// Appends the user's speech: mono PCM16 little-endian at the session's
+    /// sample rate.
+    async fn push_audio(&mut self, pcm16: &[u8]) -> Result<()>;
+    /// Ends the user's spoken turn and asks for a response.
+    async fn commit_audio(&mut self) -> Result<()>;
+    /// Sends a typed user message and asks for a response.
+    async fn send_text(&mut self, text: &str) -> Result<()>;
+    /// Cancels the response in progress (barge-in).
+    async fn cancel_response(&mut self) -> Result<()>;
+    /// The next event, or `None` once the session has ended.
+    async fn next_event(&mut self) -> Result<Option<DialogueEvent>>;
+    /// Closes the session.
+    async fn close(&mut self) -> Result<()>;
+}
+
+/// A full voice-dialogue backend (Voice-Backend-System.md).
+#[async_trait]
+pub trait DialogueBackend: Send + Sync {
+    fn id(&self) -> &str;
+    fn capabilities(&self) -> DialogueCapabilities;
+    /// Whether the backend can be used now, checked without the network.
+    fn availability(&self) -> BackendAvailability;
+    async fn open_session(
+        &self,
+        options: DialogueSessionOptions,
+    ) -> Result<Box<dyn DialogueSession>>;
+}

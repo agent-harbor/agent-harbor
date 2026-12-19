@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.agent-harbor.com/inbound-agent-policy-template.schema.json",
+  "title": "Inbound agent policy session template",
+  "description": "The session template of an inbound agent policy (specs/Inbound-Agent-Policies.md, The template's fields): the JSON the hub stores and the template table of an [[inbound_policy]] entry. Every field is optional; one left out takes the organization's quarantine policy's value (workspace_access left out is read_only). An unknown field refuses the template. \"install_grant\" is valid only in a policy that matches channel_type \"voice\", which a template alone cannot show.",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "description": "A workspace id, \"none\" (a conversation-only session with no project mount), or \"bound\" (the workspace the conversation is bound to; with none bound, \"none\").",
+      "$ref": "#/$defs/name"
+    },
+    "workspace_access": {
+      "description": "How the session may use the workspace; left out, read_only.",
+      "enum": [
+        "read_only",
+        "read_write"
+      ]
+    },
+    "starting_point": {
+      "description": "A starting point's name (specs/Session-Starting-Points.md), or \"workspace_default\". Refused with workspace \"none\".",
+      "$ref": "#/$defs/name"
+    },
+    "sandbox_profile": {
+      "description": "A sandbox profile's name (specs/Sandbox-Profiles.md), or \"workspace_default\". \"disabled\" is refused for inbound-triggered sessions.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/name"
+        },
+        {
+          "not": {
+            "const": "disabled"
+          }
+        }
+      ]
+    },
+    "executor_selector": {
+      "description": "The executor pool and tags the session may run on. Or \"workspace_default\".",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/workspace_default"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "pool": {
+              "$ref": "#/$defs/name"
+            },
+            "tags": {
+              "$ref": "#/$defs/names"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "egress_policy": {
+      "description": "The session's network allowlist. Left out, the model provider only. Or \"workspace_default\".",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/workspace_default"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "model_provider": {
+              "type": "boolean"
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "description": "host.example or *.example.",
+                "type": "string",
+                "maxLength": 255,
+                "pattern": "^(\\*\\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "credential_scope": {
+      "description": "The credential-store entries the session may be given, \"workspace_default\", or (voice only) \"install_grant\": the entries the voice app's install grant lists; default [].",
+      "oneOf": [
+        {
+          "enum": [
+            "workspace_default",
+            "install_grant"
+          ]
+        },
+        {
+          "$ref": "#/$defs/names"
+        }
+      ]
+    },
+    "consent_boundary": {
+      "description": "The --auto-answer categories permitted; default none.",
+      "$ref": "#/$defs/names"
+    },
+    "delivery_rights": {
+      "description": "A monotonic ladder, lowest first.",
+      "enum": [
+        "reply_only",
+        "report",
+        "push",
+        "merge"
+      ]
+    },
+    "caps": {
+      "type": "object",
+      "properties": {
+        "max_wall_clock_minutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_concurrent_per_source": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_budget_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "max_ahr_mb": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "manager_involvement": {
+      "description": "Whether the Manager Agent triages the message first.",
+      "enum": [
+        "triage",
+        "direct"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "if": {
+    "properties": {
+      "workspace": {
+        "const": "none"
+      }
+    },
+    "required": [
+      "workspace"
+    ]
+  },
+  "then": {
+    "not": {
+      "required": [
+        "starting_point"
+      ]
+    }
+  },
+  "$defs": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "names": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/name"
+      }
+    },
+    "workspace_default": {
+      "description": "The workspace's own setting for this launch parameter.",
+      "const": "workspace_default"
+    }
+  }
+}

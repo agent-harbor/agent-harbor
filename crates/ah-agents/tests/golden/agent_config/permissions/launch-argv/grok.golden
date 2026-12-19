@@ -1,0 +1,13 @@
+== interactive
+program <bin>/grok
+arg --cwd
+arg <workspace>
+== prompt
+program <bin>/grok
+arg -p
+arg say ok
+arg --cwd
+arg <workspace>
+arg --output-format
+arg plain
+arg --always-approve

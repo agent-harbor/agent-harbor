@@ -139,7 +139,7 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
     InboxItem {
         id: id.to_string(),
         kind,
-        session: InboxSessionSummary {
+        session: Some(InboxSessionSummary {
             id: session.to_string(),
             title: Some("a worker".to_string()),
             host: None,
@@ -147,7 +147,7 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
             status: SessionStatus::Running,
             handle: None,
             label: String::new(),
-        },
+        }),
         priority: SessionPriority::Normal,
         effective_priority: SessionPriority::Normal,
         boost: None,
@@ -158,6 +158,9 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         cache_warmth: None,
         budget: None,
         server: None,
+        server_origin: None,
+        task_id: None,
+        task_title: None,
         request_id: request_id.map(str::to_string),
         manager: None,
         manager_role: None,
@@ -165,8 +168,13 @@ fn item(id: &str, kind: InboxItemKind, session: &str, request_id: Option<&str>) 
         security: None,
         areq: None,
         command: None,
+        call: None,
+        note: None,
         last_message: None,
         manager_disposition: None,
+        blocking_live: false,
+        question_payload: None,
+        rotation: None,
     }
 }
 

@@ -26,6 +26,7 @@
  */
 
 import { Title } from '@solidjs/meta';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 import { usePlatform } from '~/contexts/PlatformContext';
 import { UsagePageView } from '~/pages/portal/UsagePageView';
@@ -40,7 +41,7 @@ export default function PortalUsagePage() {
   });
   return (
     <>
-      <Title>Usage - Agent Harbor Portal</Title>
+      <Title>{format(t`Usage - Agent Harbor Portal`)}</Title>
       <UsagePageView vm={vm} />
     </>
   );

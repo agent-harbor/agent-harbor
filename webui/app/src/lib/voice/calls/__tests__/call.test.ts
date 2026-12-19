@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   CALL_EVENT_NAMES,
+  callItemLabel,
   callStateLabel,
   createCallVM,
   endedReasonText,
@@ -199,6 +200,15 @@ describe('createCallVM', () => {
     dispose();
   });
 
+  it("reads a verdict's confidence as the engine sends it: its level and its turns", () => {
+    expect(
+      parseCallEvent(
+        'verdict',
+        '{"n":1,"state":"to_confirm","text":"v","confidence":{"level":"medium","turns":[1,3]}}',
+      ),
+    ).toMatchObject({ event: 'verdict', confidence: 'medium', confidenceTurns: [1, 3] });
+  });
+
   it('a later verdict for the same item replaces the earlier one', () => {
     const { call, vm, dispose } = vmOver({ events: [] });
     call.emit({ event: 'verdict', n: null, state: 'written', text: 'first' });
@@ -268,5 +278,31 @@ describe('the words', () => {
     expect(formatElapsed(0)).toBe('0:00');
     expect(formatElapsed(247)).toBe('4:07');
     expect(formatElapsed(3725)).toBe('62:05');
+  });
+});
+
+describe('the inbox voice mode\'s items (VCP-M1f; WCALL-AREQ6: "Item 1 of N")', () => {
+  it('reads an item as the engine announces it, and nothing that is not one', () => {
+    expect(
+      parseCallEvent('item', '{"n":2,"of":3,"title":"Rename the config key","brief":"# B"}'),
+    ).toEqual({ event: 'item', n: 2, of: 3, title: 'Rename the config key' });
+    expect(parseCallEvent('item', '{"n":0,"of":3,"title":"x"}')).toBeNull();
+    expect(parseCallEvent('item', '{"n":4,"of":3,"title":"x"}')).toBeNull();
+    expect(parseCallEvent('item', '{"n":1,"of":3}')).toBeNull();
+    expect(CALL_EVENT_NAMES).toContain('item');
+  });
+
+  it('holds the current item, the latest the engine announced', () => {
+    const { call, vm } = vmOver();
+    expect(vm.item()).toBeUndefined();
+    call.emit({ event: 'item', n: 1, of: 3, title: 'Fix the flaky upload test' });
+    call.emit({ event: 'item', n: 2, of: 3, title: 'Rename the config key' });
+    expect(vm.item()).toEqual({ n: 2, of: 3, title: 'Rename the config key' });
+  });
+
+  it('labels it as the spec words it', () => {
+    expect(callItemLabel({ n: 1, of: 3, title: 'Fix the flaky upload test' })).toBe(
+      'Item 1 of 3: Fix the flaky upload test',
+    );
   });
 });

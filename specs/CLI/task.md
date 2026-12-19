@@ -484,6 +484,14 @@ OPTIONS
                                      Default is engine-derived (see note). Maps to the Manager's
                                      ConsentBoundary; see Configuration.md and
                                      Agent-Question-Automation.md.
+  --completion-criteria <FILE>       The task's completion criteria: a JSON file, or TOML
+                                     when FILE ends in `.toml`, holding the REST
+                                     `completionCriteria` object (required paths and a
+                                     validator command). The task runs on a REST server:
+                                     the one named, else this machine's daemon, which
+                                     `--execution auto` then selects; `--execution local`
+                                     refuses it. See
+                                     [Task-Completion-Criteria.md](../Task-Completion-Criteria.md).
   --priority <LEVEL>                 Priority of the sessions this task creates: urgent,
                                      high, normal or low. Precedence-participating:
                                      --priority > AH_PRIORITY > [inbox] default-priority
@@ -531,53 +539,19 @@ This enables sophisticated workflows where different AI agents can collaborate o
 
 #### Cloud Agent Support
 
-See [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for the dedicated implementation roadmap covering browser automation workers, secure tunnels, and provider-specific adapters.
+The `cloud-codex`, `cloud-copilot` and `cloud-cursor` agent types run the task on that service's
+cloud. Their environments, launch, monitoring and landing are specified in
+[Cloud-Environments.md](../Cloud-Environments.md) (§ Commands): `ah task` routes these agent
+types into `ah cloud launch`, which applies the fit check, records the session in the
+service-neutral registry and follows it there.
 
-The following cloud agent types are supported: `cloud-codex`, `cloud-copilot`, `cloud-cursor`, and `cloud-jules`. These agents run on external cloud platforms, typically configured and operated through a web interface.
-
-**Cloud Agent Types:**
-
-- `cloud-codex`: OpenAI Codex running on ChatGPT platform
-- `cloud-copilot`: GitHub Copilot with cloud execution
-- `cloud-cursor`: Anthropic Claude via Cursor IDE cloud
-- `cloud-jules`: Google Jules
-
-**Workspace Configuration:**
-
-- `--workspace <NAME>`: Specifies the cloud workspace where the agent will work (generic option)
-- Provider-specific options with higher precedence:
-  - `--codex-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-codex
-  - `--copilot-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-copilot
-  - `--cursor-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-cursor
-  - `--jules-workspace <WORKSPACE>`: Overrides `--workspace` for cloud-jules
-
-**Launch Methods:**
-
-- **API-based**: When the cloud service provides programmatic job launching APIs
-- **CLI-based**: When the cloud service offers command-line tools for job submission
-- **Browser Automation**: Currently required for all cloud agents due to lack of support for the above
-
-**Browser Automation Integration:**
-All cloud agents currently require browser automation for:
-
-- Authentication and session management
-- Workspace selection and navigation
-- Job submission and monitoring
-- Result retrieval and download
-
-**Configuration Storage:**
-While these options can be supplied on the command line, typical usage involves setting them in local project configuration:
-
-```bash
-# Set cloud workspace for current project
-ah config codex-workspace "workspace-name-used-at-codex"
-ah config workspace "workspace-name-used-everywhere-else"
-```
+- `--workspace <NAME>`: the cloud workspace the agent works in; `--codex-workspace`,
+  `--copilot-workspace` and `--cursor-workspace` override it for one service.
 
 Behavior overview:
 
 - Local vs Remote: With a configured/provided `remote-server`, AH calls the server's REST API to create/manage the task. Otherwise, AH runs locally.
-- Third‑party clouds: Some agents can run on external clouds (e.g., Google Jules, OpenAI Cloud Codex). In such cases, flags like `--instances`, `--browser-*`, or `--codex-workspace` apply only when supported by the selected agent/platform. AH surfaces capabilities via discovery and validates flags accordingly.
+- Third‑party clouds: Some agents can run on external clouds (e.g., OpenAI Cloud Codex, Antigravity Remote Agents). In such cases, flags like `--instances`, `--browser-*`, or `--codex-workspace` apply only when supported by the selected agent/platform. AH surfaces capabilities via discovery and validates flags accordingly.
 - Sandbox/runtime: `ah task create` reduces the shared sandbox selection and override flags ([sandbox.md](sandbox.md#sandbox-profile-selection-and-shared-flags)), `AH_SANDBOX_*` and the configuration to one spec before it creates anything, and hands that spec to each agent process it launches (`--resolved-sandbox-spec`, a file in the session directory; the agent does not resolve again). With no selection the spec is the built-in `local` profile (process sandbox using namespaces/seccomp on Linux or Seatbelt profiles on macOS); `--no-sandbox` (`disabled`, policy‑gated) runs the agents directly on the host. Local runs host the `local` and `disabled` kinds; another kind is refused before launch. A task routed to a server does not carry the spec yet. See [Sandbox-Profiles](../Sandbox-Profiles.md) and [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
 - Target branch: `--target-branch` specifies the branch where agent results should be delivered/pushed (used with `--delivery branch` or `--delivery pr` modes).
 
@@ -968,17 +942,9 @@ When agents are spawned, the execution follows this detailed process:
 
 ##### Cloud Agent Execution
 
-See the implementation roadmap in [Cloud-Automation.status.md](../../milestones/Cloud-Automation.status.md) for detailed milestones covering browser automation workers, access-point tunnels, and CLI integration.
-
-1. **Browser Automation Launch**: Cloud agents are launched using browser automation that:
-   - Handles authentication and session management
-   - Navigates to the appropriate cloud platform
-   - Submits the task with proper parameters
-   - Monitors execution progress in real-time
-2. **Dual Monitoring**: Cloud agents support both:
-   - **Browser Stream Monitoring**: `ah agent follow-cloud-task` translates live browser output to terminal display
-   - **TUI Integration**: Launch `ah tui` interface to monitor cloud agent progress alongside local activities
-3. **Unified Recording**: Cloud monitoring processes are recorded using the same `ah agent record` mechanism as local agents
+Cloud agent types are launched, followed and landed through `ah cloud`
+([Cloud-Environments.md](../Cloud-Environments.md) § Commands); their sessions appear in the same
+registry and attention list as every other service's.
 
 ##### Notification and Result Delivery
 

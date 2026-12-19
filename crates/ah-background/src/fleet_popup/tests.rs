@@ -67,7 +67,7 @@ fn pool(state: &str, throughput: f64, deficit: f64) -> BalancePool {
         pool: "any".to_owned(),
         compute: 14.0,
         inference: 22.0,
-        backlog: 6.0,
+        backlog: Some(6.0),
         operator: Some(16.0),
         throughput,
         state: state.to_owned(),
@@ -83,7 +83,7 @@ fn remedy(action: &str) -> Remedy {
         action: action.to_owned(),
         summary: action.to_owned(),
         runs_inline: false,
-        href: "/".to_owned(),
+        href: Some("/".to_owned()),
     }
 }
 
@@ -486,6 +486,53 @@ fn the_saving_line_needs_a_recorded_price() {
     assert!(texts(&build_popup_view(&input, &metrics()), RowKind::Saving).is_empty());
 }
 
+/// FBAL-M4 serves `"href": null` until the remedy page is specified: the
+/// popup reads such an item (serde's `default` alone would refuse the
+/// `null` and lose the whole list), lists it, and gives it no link. The
+/// shared fixtures, whose items all carry a path, still read as before.
+#[test]
+fn a_remedy_with_a_null_href_is_listed_without_a_link() {
+    let served: reads::RemediesList = serde_json::from_value(serde_json::json!({
+        "items": [{
+            "id": "rem_01JD0000000000000000000004",
+            "kind": "operator",
+            "action": "operator.delegate",
+            "pool": "any",
+            "summary": "Make Agent Harbor more autonomous by letting the manager answer routine permission prompts",
+            "runs_inline": false,
+            "href": null
+        }]
+    }))
+    .expect("a null href reads");
+    assert_eq!(served.items[0].href, None);
+
+    let mut input = case("busy");
+    let fixture_hrefs: Vec<Option<String>> = input
+        .reads
+        .as_ref()
+        .and_then(|reads| reads.remedies.ready())
+        .map(|list| list.items.iter().map(|item| item.href.clone()).collect())
+        .unwrap_or_default();
+    assert!(
+        !fixture_hrefs.is_empty() && fixture_hrefs.iter().all(Option::is_some),
+        "the fixtures' paths still read: {fixture_hrefs:?}"
+    );
+    if let Some(reads) = input.reads.as_mut() {
+        reads.remedies = reads::Read::Ready(served);
+    }
+    let view = build_popup_view(&input, &metrics());
+    let remedies: Vec<_> = view.rows_of(RowKind::Remedy).collect();
+    assert_eq!(remedies.len(), 1, "the item is listed");
+    assert!(matches!(
+        &remedies[0].target,
+        Some(PopupTarget::Remedy { href: None, .. })
+    ));
+    assert_eq!(
+        remedies[0].target.as_ref().and_then(PopupTarget::link),
+        None
+    );
+}
+
 #[test]
 fn normal_state_lists_the_first_two_remedies_the_first_highlighted() {
     let busy = view("busy");
@@ -667,7 +714,7 @@ fn every_control_names_its_agent_harbor_target() {
     assert!(targets.contains(&PopupTarget::Health));
     assert!(targets.iter().any(|t| matches!(
         t,
-        PopupTarget::Remedy { id, runs_inline: true, href } if id == "rem_away" && href == "/"
+        PopupTarget::Remedy { id, runs_inline: true, href } if id == "rem_away" && href.as_deref() == Some("/")
     )));
     assert!(view("asleep-empty").targets().contains(&PopupTarget::WakeDaemon));
 }
@@ -880,4 +927,42 @@ fn the_saving_line_names_the_window_g10_covers() {
     assert!(day[0].ends_with(" over the last 24 h"), "{day:?}");
     let month = with_window("2026-10-25T11:30:00Z", "2026-11-24T11:30:00Z");
     assert!(month[0].ends_with(" over the last 30 days"), "{month:?}");
+}
+
+/// A server with no source of ready work (Balance-Model.md § Backlog supply
+/// `B`, decided 2026-11-27) reports the backlog and `fleet.work.ready` as
+/// `null`. The popup reads that snapshot, the shared contract fixture
+/// `fixtures/fleet-balance/snapshots/backlog-unknown.json`, and says the
+/// ready work is not known: never 0, and never left out. The refined
+/// rendering is the popup owner's (issues/2026-11-27-the-fleet-popup-renders-
+/// unknown-backlog-and-ready-work.org); this pins only the narrow reading.
+#[test]
+fn an_unknown_backlog_reads_as_not_known() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/fleet-balance/snapshots/backlog-unknown.json");
+    let text = std::fs::read_to_string(&path).expect("the backlog-unknown fixture");
+    let snapshot: reads::BalanceSnapshot =
+        serde_json::from_str(&text).expect("the popup reads a snapshot with a null backlog");
+    let mut input = case("calm");
+    if let Some(reads) = input.reads.as_mut() {
+        reads.balance = reads::Read::Ready(snapshot);
+    }
+    let v = build_popup_view(&input, &metrics());
+
+    assert_eq!(
+        texts(&v, RowKind::Verdict),
+        [
+            "The current bottleneck is not known: ready work not known, 1 account not checked, 1 machine not reporting."
+        ]
+    );
+    let ready = v.rows_of(RowKind::Capacity).last().expect("the Ready work row");
+    assert_eq!(ready.detail, "ready work not known");
+    assert_eq!(
+        ready.accessible,
+        "Ready work: ready work not known. Show the backlog details"
+    );
+    assert!(
+        ready.value.is_empty() && ready.fraction == 0.0,
+        "no bar for an unknown backlog: {ready:?}"
+    );
 }

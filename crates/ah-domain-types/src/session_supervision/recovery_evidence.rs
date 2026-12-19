@@ -40,6 +40,17 @@
 //! manager, its obligation stays open, and nothing restarts it. So the class
 //! proves no [`RecoveryCause`], and [`RecoveryEvidenceClass::waits_for_operator`]
 //! says what it is instead.
+//!
+//! Two classes record the races of a session continuation operation (§5
+//! "Transition and fork evidence", §7.8), so the supervisor and the store's
+//! terminal write judge them from the same typed record as every other row:
+//! [`RecoveryEvidenceClass::ContinuationSourceFenced`] (an admitted in-place
+//! continuation operation fenced the source generation, and owns the session
+//! until it commits its target or rolls back) and
+//! [`RecoveryEvidenceClass::StaleContinuationProof`] (a completion proof or a
+//! terminal end presented for a generation a transition superseded, or for a
+//! fork child, which is refused and closes nothing). Neither proves a
+//! [`RecoveryCause`] or selects an instruction.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -482,10 +493,23 @@ pub enum RecoveryEvidenceClass {
     ZeroExitWithoutProof,
     PlannedMaintenanceCheckpoint,
     Ambiguous,
+    /// An admitted in-place continuation operation (§7.5) fenced the
+    /// session's source generation (§5 "Transition and fork evidence",
+    /// §7.8). The end, loss or disappearance of that generation's execution
+    /// is not a recovery incident: the operation owns the session until it
+    /// commits its target or rolls back durably. Proves no cause and selects
+    /// no instruction.
+    ContinuationSourceFenced,
+    /// A completion proof, or a terminal end observed of an execution, that
+    /// names a generation an admitted transition superseded, or the parent's
+    /// identities for a fork child (§5, §7.6, §7.8). It is refused and
+    /// recorded; it never closes the transitioned generation or the child,
+    /// and it proves no cause.
+    StaleContinuationProof,
 }
 
 impl RecoveryEvidenceClass {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 16] = [
         Self::CompletionProof,
         Self::AuthorizedTerminalAction,
         Self::AwaitingInput,
@@ -500,7 +524,32 @@ impl RecoveryEvidenceClass {
         Self::ZeroExitWithoutProof,
         Self::PlannedMaintenanceCheckpoint,
         Self::Ambiguous,
+        Self::ContinuationSourceFenced,
+        Self::StaleContinuationProof,
     ];
+
+    /// The stable snake-case name of the class, as it is serialized and as
+    /// the store's evidence ledger records it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CompletionProof => "completion_proof",
+            Self::AuthorizedTerminalAction => "authorized_terminal_action",
+            Self::AwaitingInput => "awaiting_input",
+            Self::Suspended => "suspended",
+            Self::SameEpochReconnect => "same_epoch_reconnect",
+            Self::PlannedUpgradeSurvivingExecution => "planned_upgrade_surviving_execution",
+            Self::ProviderActiveRemoteIdentity => "provider_active_remote_identity",
+            Self::HostBootIdentityChanged => "host_boot_identity_changed",
+            Self::ConfirmedOom => "confirmed_oom",
+            Self::Crash => "crash",
+            Self::VanishedProcess => "vanished_process",
+            Self::ZeroExitWithoutProof => "zero_exit_without_proof",
+            Self::PlannedMaintenanceCheckpoint => "planned_maintenance_checkpoint",
+            Self::Ambiguous => "ambiguous",
+            Self::ContinuationSourceFenced => "continuation_source_fenced",
+            Self::StaleContinuationProof => "stale_continuation_proof",
+        }
+    }
 
     /// The recovery cause this evidence proves, for the classes that are a
     /// recovery incident (§5 rows whose action restores and resumes). The
@@ -526,7 +575,13 @@ impl RecoveryEvidenceClass {
             | Self::PlannedUpgradeSurvivingExecution
             | Self::ProviderActiveRemoteIdentity
             | Self::ZeroExitWithoutProof
-            | Self::Ambiguous => None,
+            | Self::Ambiguous
+            // A fenced source generation is the continuation operation's to
+            // continue or roll back, and a stale proof is refused (§5
+            // "Transition and fork evidence"): neither is a cause to recover
+            // from.
+            | Self::ContinuationSourceFenced
+            | Self::StaleContinuationProof => None,
         }
     }
 
@@ -624,6 +679,56 @@ pub enum RecoveryEvidenceRecord {
         ambiguity: AmbiguityKind,
         detail: String,
     },
+    /// See [`RecoveryEvidenceClass::ContinuationSourceFenced`]. The record
+    /// names the operation and the fenced source generation (its execution
+    /// epoch).
+    ContinuationSourceFenced {
+        operation_id: String,
+        fenced_execution_epoch: u64,
+    },
+    /// See [`RecoveryEvidenceClass::StaleContinuationProof`]. The record
+    /// keeps what was presented and the generation or fork child it was
+    /// presented for.
+    StaleContinuationProof {
+        /// A completion proof, or the terminal end of an execution (a process
+        /// exit or a closed PTY). Nothing else is presented as a proof: an
+        /// authorized terminal action is no proof (terminal control of a
+        /// transitioning session goes through the operation's rollback,
+        /// SS-14), a turn end is a wait (SS-11), and the end of a recorder's
+        /// stream, a lost recorder or a daemon restart observe nothing of
+        /// the execution (§5).
+        presented: TerminalObservation,
+        presented_for: StaleContinuationTarget,
+    },
+}
+
+/// What a [`RecoveryEvidenceRecord::StaleContinuationProof`] was presented
+/// for (§5 "Transition and fork evidence", §7.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "target", rename_all = "snake_case")]
+pub enum StaleContinuationTarget {
+    /// The source generation an admitted in-place operation fenced and
+    /// superseded.
+    SupersededGeneration {
+        operation_id: String,
+        superseded_execution_epoch: u64,
+    },
+    /// A fork child, for which a proof naming the parent's identities was
+    /// presented.
+    ForkChild {
+        operation_id: String,
+        child_session_id: String,
+    },
+}
+
+impl StaleContinuationTarget {
+    /// The continuation operation that made the proof stale.
+    pub fn operation_id(&self) -> &str {
+        match self {
+            Self::SupersededGeneration { operation_id, .. }
+            | Self::ForkChild { operation_id, .. } => operation_id,
+        }
+    }
 }
 
 impl RecoveryEvidenceRecord {
@@ -651,6 +756,10 @@ impl RecoveryEvidenceRecord {
                 RecoveryEvidenceClass::PlannedMaintenanceCheckpoint
             }
             Self::Ambiguous { .. } => RecoveryEvidenceClass::Ambiguous,
+            Self::ContinuationSourceFenced { .. } => {
+                RecoveryEvidenceClass::ContinuationSourceFenced
+            }
+            Self::StaleContinuationProof { .. } => RecoveryEvidenceClass::StaleContinuationProof,
         }
     }
 
@@ -757,6 +866,40 @@ impl RecoveryEvidenceRecord {
                 }
             }
             Self::Ambiguous { detail, .. } => non_empty(detail, "detail"),
+            Self::ContinuationSourceFenced { operation_id, .. } => {
+                non_empty(operation_id, "operation_id")
+            }
+            Self::StaleContinuationProof {
+                presented,
+                presented_for,
+            } => {
+                match presented {
+                    TerminalObservation::CompletionProof { proof } => {
+                        validate_completion_proof(proof)?
+                    }
+                    TerminalObservation::ProcessExited { .. }
+                    | TerminalObservation::PtyClosed { .. } => {}
+                    other => {
+                        return Err(RecoveryEvidenceError::InvalidState(format!(
+                            "a stale continuation proof presents a completion proof or the \
+                             terminal end of an execution, not `{}`",
+                            other.kind_name()
+                        )));
+                    }
+                }
+                match presented_for {
+                    StaleContinuationTarget::SupersededGeneration { operation_id, .. } => {
+                        non_empty(operation_id, "operation_id")
+                    }
+                    StaleContinuationTarget::ForkChild {
+                        operation_id,
+                        child_session_id,
+                    } => {
+                        non_empty(operation_id, "operation_id")?;
+                        non_empty(child_session_id, "child_session_id")
+                    }
+                }
+            }
         }
     }
 }
@@ -1046,5 +1189,201 @@ mod tests {
         for class in waiting {
             assert!(class.recovery_cause().is_none() && !class.is_terminal_candidate());
         }
+    }
+
+    /// The stable class name the store's evidence ledger records is the
+    /// class's serialized name, for every class.
+    #[test]
+    fn every_class_name_is_its_serialized_name() {
+        for class in RecoveryEvidenceClass::ALL {
+            assert_eq!(
+                serde_json::to_value(class).expect("a class serializes"),
+                serde_json::Value::String(class.as_str().to_string()),
+                "{class:?}"
+            );
+        }
+    }
+
+    fn proof(proof_id: &str) -> CompletionProof {
+        CompletionProof::ProviderTerminalJob {
+            proof_id: proof_id.to_string(),
+            job_identity: "provider-job-1".to_string(),
+            execution_epoch: 4,
+        }
+    }
+
+    /// Building a record validates it, and so does reading one back: a
+    /// record that fails on `new` must also fail when deserialized, so a
+    /// restored supervisor cannot read it either.
+    fn refused_when_built_and_when_read(record: RecoveryEvidenceRecord, what: &str) {
+        assert!(
+            RecoveryEvidence::new(record.clone()).is_err(),
+            "built: {what}"
+        );
+        let json = serde_json::to_string(&record).expect("an unvalidated record serializes");
+        assert!(
+            serde_json::from_str::<RecoveryEvidence>(&json).is_err(),
+            "read: {what}"
+        );
+    }
+
+    /// §5 "Transition and fork evidence": the fenced source of an admitted
+    /// in-place continuation operation is its own class. It names the
+    /// operation and the fenced generation, proves no recovery cause, is no
+    /// terminal candidate and no wait, and a record without the operation is
+    /// refused when built and when read.
+    #[test]
+    fn test_session_supervision_continuation_source_fenced_evidence_is_typed() {
+        let record = RecoveryEvidenceRecord::ContinuationSourceFenced {
+            operation_id: "operation-1".to_string(),
+            fenced_execution_epoch: 4,
+        };
+        let evidence = RecoveryEvidence::new(record.clone()).expect("a fenced source is valid");
+        let class = evidence.class();
+        assert_eq!(class, RecoveryEvidenceClass::ContinuationSourceFenced);
+        assert_eq!(class.recovery_cause(), None, "{class:?} proves no cause");
+        assert!(!class.is_terminal_candidate() && !class.waits_for_operator());
+        let json = serde_json::to_string(&evidence).expect("serializes");
+        assert!(
+            json.contains("\"class\":\"continuation_source_fenced\""),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<RecoveryEvidence>(&json).expect("reads back"),
+            evidence
+        );
+        refused_when_built_and_when_read(
+            RecoveryEvidenceRecord::ContinuationSourceFenced {
+                operation_id: " ".to_string(),
+                fenced_execution_epoch: 4,
+            },
+            "a fenced source without its operation",
+        );
+    }
+
+    /// §5 "Transition and fork evidence": a stale continuation proof keeps
+    /// what was presented (a completion proof, or the terminal end of an
+    /// execution) and the generation or fork child it was presented for. It
+    /// proves no cause and is no terminal candidate, so it can close nothing.
+    /// A record presenting anything else (an authorized action, a turn end,
+    /// a recorder's loss), or naming no operation or child, is refused when
+    /// built and when read.
+    #[test]
+    fn test_session_supervision_stale_continuation_proof_evidence_is_typed() {
+        let superseded = StaleContinuationTarget::SupersededGeneration {
+            operation_id: "operation-1".to_string(),
+            superseded_execution_epoch: 4,
+        };
+        let fork_child = StaleContinuationTarget::ForkChild {
+            operation_id: "operation-2".to_string(),
+            child_session_id: "child-1".to_string(),
+        };
+        for (presented, target) in [
+            (
+                TerminalObservation::CompletionProof {
+                    proof: proof("proof-1"),
+                },
+                superseded.clone(),
+            ),
+            (
+                TerminalObservation::ProcessExited {
+                    termination: ProcessTermination::Exited { code: 0 },
+                },
+                superseded.clone(),
+            ),
+            (
+                TerminalObservation::PtyClosed { exit_code: None },
+                fork_child.clone(),
+            ),
+            (
+                TerminalObservation::CompletionProof {
+                    proof: proof("proof-2"),
+                },
+                fork_child.clone(),
+            ),
+        ] {
+            let evidence = RecoveryEvidence::new(RecoveryEvidenceRecord::StaleContinuationProof {
+                presented,
+                presented_for: target,
+            })
+            .expect("a stale proof is valid");
+            let class = evidence.class();
+            assert_eq!(class, RecoveryEvidenceClass::StaleContinuationProof);
+            assert_eq!(class.recovery_cause(), None, "{class:?} proves no cause");
+            assert!(!class.is_terminal_candidate() && !class.waits_for_operator());
+            let json = serde_json::to_string(&evidence).expect("serializes");
+            assert_eq!(
+                serde_json::from_str::<RecoveryEvidence>(&json).expect("reads back"),
+                evidence
+            );
+        }
+        let stale = |presented, presented_for| RecoveryEvidenceRecord::StaleContinuationProof {
+            presented,
+            presented_for,
+        };
+        refused_when_built_and_when_read(
+            stale(
+                TerminalObservation::AuthorizedTerminalAction {
+                    action: crate::session_supervision::TerminalAction {
+                        kind: crate::session_supervision::TerminalActionKind::Cancel,
+                        action_id: "cancel-1".to_string(),
+                        authorization_id: "authorization-1".to_string(),
+                        initiator: Initiator {
+                            kind: crate::session_supervision::InitiatorKind::Developer,
+                            principal_id: "developer-1".to_string(),
+                            session_id: None,
+                            granted_scope: "session-control".to_string(),
+                            request_channel: "rest".to_string(),
+                            causation_event_id: "event-1".to_string(),
+                        },
+                        source_execution_fenced: true,
+                    },
+                },
+                superseded.clone(),
+            ),
+            "an authorized action presented as a stale proof",
+        );
+        for presented in [
+            TerminalObservation::TurnEnded {
+                signal: "stop".to_string(),
+            },
+            TerminalObservation::RecorderDisconnected,
+            TerminalObservation::RecorderEndOfStream,
+            TerminalObservation::DaemonRestarted,
+        ] {
+            let what = format!("{} presented as a stale proof", presented.kind_name());
+            refused_when_built_and_when_read(stale(presented, superseded.clone()), &what);
+        }
+        refused_when_built_and_when_read(
+            stale(
+                TerminalObservation::CompletionProof { proof: proof("") },
+                superseded.clone(),
+            ),
+            "an invalid completion proof",
+        );
+        refused_when_built_and_when_read(
+            stale(
+                TerminalObservation::CompletionProof {
+                    proof: proof("proof-3"),
+                },
+                StaleContinuationTarget::SupersededGeneration {
+                    operation_id: String::new(),
+                    superseded_execution_epoch: 4,
+                },
+            ),
+            "a superseded generation without its operation",
+        );
+        refused_when_built_and_when_read(
+            stale(
+                TerminalObservation::CompletionProof {
+                    proof: proof("proof-4"),
+                },
+                StaleContinuationTarget::ForkChild {
+                    operation_id: "operation-2".to_string(),
+                    child_session_id: " ".to_string(),
+                },
+            ),
+            "a fork child without its session",
+        );
     }
 }

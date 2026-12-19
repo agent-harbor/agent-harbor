@@ -1,0 +1,36 @@
+#+TITLE: left-sidebar.md LSB-50 asks for a "bar" on hover and selection in light while LSB-20 forbids a bar on the row's edge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/left-sidebar.md= (LSB-20, LSB-50)
+  :spec: =specs/Design-System/WebUI/left-sidebar.md= LSB-20 § 2.3 Rows; LSB-50 § 7 Themes
+  :severity: low -- spec self-contradiction on a hard-gate cue (LSB-20)
+  :END:
+
+* Observed
+
+  The code follows LSB-20: =ROW_SELECTED = 'bg-brand/12 shadow-[inset_0_0_0_1px_var(--brand-primary)]'=
+  (WorkspaceSidebar.tsx:133@0abed1535a), no bar, in both themes.
+
+* Expected
+
+  - left-sidebar.md:232-236@0abed1535a, LSB-20: "a brand-tinted fill edged all round by a 1 px brand outline
+    ... never a bar on the row's left edge (Design-System.md, "Borders", rule 7)."
+  - left-sidebar.md:405-406@0abed1535a, LSB-50: "Light: white sidebar; hover and selection visible (stepped
+    fill + bar)".
+  Proposed: LSB-50 reads "(stepped fill; selection outlined, LSB-20)".
+
+* Evidence
+
+  Read of both paragraphs. Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit only.
+
+* Related
+
+  Design-System.md "Borders" rule 7; baseline-review.md:1248 (proposed the bar the spec later rejected).

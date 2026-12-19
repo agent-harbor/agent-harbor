@@ -1,0 +1,61 @@
+#+TITLE: The cloud image intent store sends SQLite SQL to a PostgreSQL hub
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-12-07
+  :recorded: 2026-12-07
+  :observed_in: agent-harbor @ dcdee30afa96
+  :area: crates/ah-cli/src/gc.rs (SqliteCloudImageIntentStore)
+  :planned_in: milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org (under FHA-AREQ3)
+  :found_by: hub-ha-replica (VM run of a hub on PostgreSQL)
+  :END:
+
+* Observed
+
+  At every start, a hub on PostgreSQL in single-owner mode
+  (=AH_HUB_POSTGRES_URL=) logs this from PostgreSQL:
+
+  #+begin_example
+  syntax error at or near "ORDER" at character 111
+  SELECT intent_json FROM cloud_image_intents WHERE org_id = ? ORDER BY updated_at ASC, logical_artifact_id ASC
+  #+end_example
+
+  The daemon's startup image-GC pass (=crates/ah-cli/src/daemon/runtime.rs=,
+  =ProductionImageGcBackend::with_default_backends_async=) builds the cloud
+  image intent store, =SqliteCloudImageIntentStore= in
+  =crates/ah-cli/src/gc.rs=, on the hub's main database and lists the
+  unfinished intents. Its three statements (the upsert, =get_intent= and
+  =list_unfinished_intents=) are SQLite SQL sent straight to the pool:
+
+  - They use raw =?= placeholders, which PostgreSQL does not accept.
+  - They bind =org_id= as text, but the PostgreSQL column is =uuid=.
+  - They run outside a tenant transaction.
+
+  So on PostgreSQL the reconciliation of unfinished cloud image intents
+  always fails, and an intent the adapter tries to record fails too.
+
+  =ah_local_db::CloudImageIntentStatusStore=
+  (=crates/ah-local-db/src/image_gc_reconciliation.rs=) already does the same
+  read correctly, through =portable_conn=, =org_id_parameter= and
+  =begin_tenant_tx=.
+
+* Expected
+
+  The intent store works on both backends a daemon runs on, as
+  =specs/Session-Starting-Points.md= § Image Artifact Cleanup requires of the
+  intent AH persists before each cloud image mutation. A test runs the store
+  against a real PostgreSQL.
+
+* Resolution 2026-12-07
+
+  =ah_local_db::CloudImageIntentRecordStore= now owns the intent SQL:
+  put, get and list, each in one tenant transaction, written portably and
+  binding the org id as UUID on PostgreSQL. =CloudImageIntentStatusStore='s
+  read shares its list. =SqliteCloudImageIntentStore= only encodes and
+  decodes the adapter's intents around it, and takes the =Database= instead
+  of the raw pool.
+
+  =cloud_image_intent_store_on_both_backends= (=crates/ah-cli/tests=) runs
+  every store method on single-owner PostgreSQL and on SQLite. The
+  PostgreSQL case failed before the change with the error above.

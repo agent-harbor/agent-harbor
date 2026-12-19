@@ -610,6 +610,28 @@ struct OverloadArgs {
     /// further retry (default 1000).
     #[arg(long = "overload-initial-backoff-ms", value_name = "MS")]
     overload_initial_backoff_ms: Option<u64>,
+
+    /// The agent's stream-idle timeout (ms): an overload hold during which
+    /// that timer runs (the Responses WebSocket after `response.create`)
+    /// ends `--overload-agent-deadline-margin-ms` before it, whatever the
+    /// budget allows. `0` disables that deadline (default 300000, Codex's
+    /// measured `stream_idle_timeout_ms`).
+    #[arg(long = "overload-agent-stream-idle-ms", value_name = "MS")]
+    overload_agent_stream_idle_ms: Option<u64>,
+
+    /// How long before the agent's stream-idle timeout such a hold ends and
+    /// the overload is handed to the agent (ms; default 30000).
+    #[arg(long = "overload-agent-deadline-margin-ms", value_name = "MS")]
+    overload_agent_deadline_margin_ms: Option<u64>,
+
+    /// The longest one agent turn may be held in total across the agent's
+    /// re-sends (ms; HD-AREQ7, `[anti_halting.overload_resume] max_hold`):
+    /// past it each overload of the turn is handed back at once, so the
+    /// recorder's resume schedule takes over. Without this flag the cap a
+    /// resuming recorder declared in `AH_OVERLOAD_MAX_TURN_HOLD_MS` applies,
+    /// and without either there is none. `0` means none.
+    #[arg(long = "overload-max-turn-hold-ms", value_name = "MS")]
+    overload_max_turn_hold_ms: Option<u64>,
 }
 
 impl OverloadArgs {
@@ -618,6 +640,16 @@ impl OverloadArgs {
             self.overload_retry_budget_ms,
             self.overload_initial_backoff_ms,
         )
+        .with_agent_timer_overrides(
+            self.overload_agent_stream_idle_ms,
+            self.overload_agent_deadline_margin_ms,
+        )
+        .with_max_turn_hold(self.overload_max_turn_hold_ms.or_else(|| {
+            llm_api_proxy::overload::declared_max_turn_hold_ms(
+                std::env::var_os(ah_domain_types::overload_timing::OVERLOAD_MAX_TURN_HOLD_ENV)
+                    .as_deref(),
+            )
+        }))
     }
 }
 
@@ -855,6 +887,9 @@ enum Commands {
 
         #[command(flatten)]
         overload: OverloadArgs,
+
+        #[command(flatten)]
+        question_rewrite: QuestionRewriteCliArgs,
     },
     /// Run the remote LLM proxy service (specs/Remote-LLM-Proxy.md): a TLS-first
     /// listener with a persistent name-constrained CA that authenticates every
@@ -1083,6 +1118,26 @@ enum Commands {
         #[arg(long = "plaintext-artifacts")]
         plaintext_artifacts: bool,
 
+        /// Write each request's whole body to the request log
+        /// (`requests.jsonl`), for `capture-agent-request-fixtures from-log`
+        /// (`specs/LLM-Request-Capture.md` LRC-AREQ8,
+        /// `specs/Agent-Request-Fixtures.md`). Without it the log's lines
+        /// carry the request's metadata and no body. Refused under a
+        /// third-party grant, like every raw-body sink.
+        #[arg(long = "request-fixtures")]
+        request_fixtures: bool,
+
+        /// The cap on the `plaintext/` bodies this session's directory keeps
+        /// (LRC-AREQ8, `llm-proxy.capture-max-bytes`): past it the oldest
+        /// exchanges are evicted first, each logged in
+        /// `<out-dir>/body-evictions.ndjson`. Default 2 GiB.
+        #[arg(
+            long = "capture-dir-max-bytes",
+            value_name = "BYTES",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        capture_dir_max_bytes: Option<u64>,
+
         /// Route provider requests through a **credential broker process** at
         /// `ip:port` on loopback (TPWI **M20** / M19 residual 1).
         ///
@@ -1197,7 +1252,7 @@ enum Commands {
         #[arg(long = "collection-mode", value_name = "AGENT")]
         collection_mode: Option<String>,
 
-        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// The session's first-response `ah agent notifications` bootstrap (Agent
         /// Notification Channel M9), as the JSON of a
         /// `MonitorBootstrapSpec` the launcher resolved from the agent's
         /// capability record. The session's first qualifying Anthropic Messages
@@ -1207,6 +1262,18 @@ enum Commands {
         /// validate is logged and ignored: the session runs unbootstrapped.
         #[arg(long = "monitor-bootstrap", value_name = "JSON")]
         monitor_bootstrap: Option<String>,
+
+        /// The session's agent overload timing (HD-AREQ7), as the JSON of an
+        /// `AgentOverloadTimingSpec` the launcher resolved from the agent
+        /// capability record for the agent version it probed. On the
+        /// Responses WebSocket the overload hold then ends a margin before
+        /// the record's stream-idle timer, for a connection whose
+        /// `User-Agent` names a version the record measured. A spec that
+        /// does not parse or validate is logged and ignored, and so is the
+        /// record for any other version: the hold keeps the configured
+        /// deadline (`--overload-agent-stream-idle-ms`).
+        #[arg(long = "agent-overload-timing", value_name = "JSON")]
+        agent_overload_timing: Option<String>,
 
         /// The Manager proxy-fed baseline's feed stage (`FM-AREQ36`;
         /// specs/Active-Proxy.md § "Journal-feed turns"), as the JSON of a
@@ -1244,6 +1311,20 @@ enum Commands {
         #[arg(long = "proxy-note", value_name = "JSON")]
         proxy_note: Option<String>,
 
+        /// The session's Shared Agent Configuration proxy delivery
+        /// (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`, SAC-M16),
+        /// as the JSON of a `ProxyDeliverySpec` the launcher resolved from
+        /// the agent-config plan: Antigravity CLI's `listExperiments` answers
+        /// are then relayed with `enable-customization-kind-rule` turned on,
+        /// each edit recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse
+        /// or validate is logged and ignored: no response is edited.
+        #[arg(long = "agent-config-delivery", value_name = "JSON")]
+        agent_config_delivery: Option<String>,
+
+        #[command(flatten)]
+        question_rewrite: QuestionRewriteCliArgs,
+
         /// Device relay mode (specs/Remote-LLM-Proxy.md, decision Q6): instead
         /// of a local MITM with its own CA, bind a loopback relay the agent
         /// reaches through `HTTPS_PROXY`, forward provider-host `CONNECT`s to
@@ -1263,12 +1344,13 @@ enum Commands {
                 "populate_command_allowlist", "secret_shield_mode", "shield_secret",
                 "shield_secrets_file", "shield_from", "shield_env", "shield_department_patterns",
                 "agent", "agent_version", "request_log", "plaintext_artifacts",
+                "request_fixtures", "capture_dir_max_bytes",
                 "credential_broker", "credential_broker_dir", "account_credentials",
                 "active_account", "active_account_file", "cache_affinity_ledger",
                 "account_limits_database", "account_limits_device_id", "account_limits_agent",
                 "account_limits_ingest", "monitor_bootstrap", "manager_feed",
-                "prefix_normalization", "proxy_note",
-                "collection_mode",
+                "prefix_normalization", "proxy_note", "agent_config_delivery",
+                "rewrite_sync_questions", "collection_mode",
             ]
         )]
         remote_proxy: Option<String>,
@@ -1566,6 +1648,36 @@ enum Commands {
         #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         scenario_defines: Vec<String>,
 
+        /// A file holding one JSON object whose values `${var:NAME}`
+        /// placeholders read, each time a response that uses one is served
+        /// (Scenario-Format.md "Runtime Placeholders"). A test writes a value
+        /// it learns after the agent started; until then the turn that needs
+        /// it is answered with a retryable error.
+        #[arg(long = "scenario-vars", value_name = "FILE")]
+        scenario_vars: Option<PathBuf>,
+
+        /// A model id the server's model catalog (`GET /models`) lists after
+        /// its default model, so a client that only runs a model its
+        /// catalog offers can be given that model (Scenario-Format.md
+        /// "Model catalog"). Repeatable.
+        #[arg(long = "catalog-model", value_name = "ID", action = clap::ArgAction::Append)]
+        catalog_models: Vec<String>,
+
+        /// An experiment flag of the `listExperiments` answer the server
+        /// gives Antigravity CLI (`--agent-type agy`), as `NAME=true` or
+        /// `NAME=false`. Each one replaces the flag of that name in the
+        /// default answer ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]) or is added to
+        /// it, so `enable-customization-kind-rule=false` answers the rule
+        /// flag off (Scenario-Format.md "Antigravity CLI's experiment
+        /// flags"). Repeatable.
+        #[arg(
+            long = "antigravity-experiment-flag",
+            value_name = "NAME=BOOL",
+            value_parser = parse_antigravity_experiment_flag,
+            action = clap::ArgAction::Append
+        )]
+        antigravity_experiment_flags: Vec<(String, bool)>,
+
         /// Unix socket path for sending expected event notifications.
         /// When set, the test server extracts tool_use blocks from LLM responses
         /// and broadcasts them to connected clients (e.g., the recorder).
@@ -1733,6 +1845,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             disable_http2,
             notification_socket,
             overload,
+            question_rewrite,
         } => {
             run_raw_tls_mitm(RawTlsMitmRunConfig {
                 port,
@@ -1744,6 +1857,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 enable_http2: !disable_http2,
                 notification_socket,
                 overload: overload.policy(),
+                question_rewrite,
             })
             .await?;
         }
@@ -1787,6 +1901,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             agent_version,
             request_log,
             plaintext_artifacts,
+            request_fixtures,
+            capture_dir_max_bytes,
             credential_broker,
             credential_broker_dir,
             ah_session_id,
@@ -1802,9 +1918,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             account_limits_ingest,
             collection_mode,
             monitor_bootstrap,
+            agent_overload_timing,
             manager_feed,
             prefix_normalization,
             proxy_note,
+            agent_config_delivery,
+            question_rewrite,
             remote_proxy,
             remote_proxy_ca,
             remote_proxy_ca_sha256,
@@ -1902,6 +2021,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 request_log,
                 DataHandlingCliArgs {
                     plaintext_artifacts,
+                    request_fixtures,
+                    capture_dir_max_bytes,
                     credential_broker,
                     credential_broker_dir,
                 },
@@ -1921,9 +2042,12 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     account_limits_ingest,
                 },
                 monitor_bootstrap,
+                agent_overload_timing,
                 manager_feed,
                 prefix_normalization,
                 proxy_note,
+                agent_config_delivery,
+                question_rewrite,
                 DeviceCaCliArgs {
                     dir: device_ca_dir,
                     key_fifo: device_ca_key_fifo,
@@ -1982,6 +2106,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             scenario_defines,
+            scenario_vars,
+            catalog_models,
+            antigravity_experiment_flags,
             notification_socket,
         } => {
             run_test_server(
@@ -1998,6 +2125,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 scenario_defines,
+                scenario_vars,
+                catalog_models,
+                antigravity_experiment_flags,
                 notification_socket,
             )
             .await?;
@@ -3001,6 +3131,10 @@ struct DataHandlingCliArgs {
     /// `--plaintext-artifacts`. An **InvokingUser**-tier request, and refused
     /// under a grant rather than ignored.
     plaintext_artifacts: bool,
+    /// `--request-fixtures`: the request log keeps whole bodies (LRC-AREQ8).
+    request_fixtures: bool,
+    /// `--capture-dir-max-bytes`: the cap on the `plaintext/` bodies.
+    capture_dir_max_bytes: Option<u64>,
     /// `--credential-broker IP:PORT`.
     credential_broker: Option<String>,
     /// `--credential-broker-dir DIR` — the form that reads the endpoint and the
@@ -3339,6 +3473,38 @@ fn build_shielding_components(
 /// validate, or its ledger cannot be opened: the session then runs
 /// unbootstrapped rather than failing to launch, since the monitor is a
 /// notification channel and not a precondition of the agent's work.
+/// The session's agent overload timing from `--agent-overload-timing`, or
+/// `None`, said in the log, when it does not parse or validate: the hold then
+/// keeps the configured deadline.
+fn parse_agent_overload_timing(
+    json: &str,
+) -> Option<std::sync::Arc<ah_domain_types::overload_timing::AgentOverloadTimingSpec>> {
+    let spec = match serde_json::from_str::<ah_domain_types::overload_timing::AgentOverloadTimingSpec>(
+        json,
+    ) {
+        Ok(spec) => spec,
+        Err(error) => {
+            tracing::warn!(
+                operation = "agent_overload_timing",
+                %error,
+                "ignoring an --agent-overload-timing that does not parse; the overload hold keeps \
+                 the configured deadline"
+            );
+            return None;
+        }
+    };
+    if let Err(reason) = spec.validate() {
+        tracing::warn!(
+            operation = "agent_overload_timing",
+            %reason,
+            "ignoring an unusable --agent-overload-timing; the overload hold keeps the configured \
+             deadline"
+        );
+        return None;
+    }
+    Some(std::sync::Arc::new(spec))
+}
+
 fn build_monitor_bootstrap(
     json: &str,
     out_dir: &FsPath,
@@ -3365,7 +3531,7 @@ fn build_monitor_bootstrap(
             tracing::warn!(
                 component = "llm-api-proxy",
                 operation = "monitor_bootstrap",
-                "not bootstrapping ah agent monitor for this session: {error:#}"
+                "not bootstrapping ah agent notifications for this session: {error:#}"
             );
             None
         }
@@ -3450,6 +3616,45 @@ fn build_note_injector(
                 component = "llm-api-proxy",
                 operation = "proxy_note",
                 "not adding notes to this session's responses: {error:#}"
+            );
+            None
+        }
+    }
+}
+
+/// The session's Shared Agent Configuration proxy delivery from
+/// `--agent-config-delivery` (`specs/Shared-Agent-Configuration/Proxy-Delivery.md`),
+/// its ledger defaulting into the capture directory `out_dir`. `None` —
+/// logged — when the spec does not parse, does not validate, asks for
+/// nothing, or its ledger cannot be opened: the session then runs with its
+/// responses unedited rather than failing to launch, and the launch report
+/// it was planned with says what the edit delivers.
+fn build_agent_config_delivery(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::agent_config_delivery::AgentConfigDelivery>> {
+    let spec: ah_domain_types::agent_config_delivery::ProxyDeliverySpec =
+        match serde_json::from_str(json) {
+            Ok(spec) => spec,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "agent_config_delivery",
+                    "ignoring an --agent-config-delivery spec that does not parse: {error}"
+                );
+                return None;
+            }
+        };
+    if spec.is_empty() {
+        return None;
+    }
+    match llm_api_proxy::agent_config_delivery::AgentConfigDelivery::new(spec, out_dir) {
+        Ok(stage) => Some(std::sync::Arc::new(stage)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "agent_config_delivery",
+                "no agent-config proxy delivery for this session: {error:#}"
             );
             None
         }
@@ -3729,9 +3934,12 @@ async fn run_raw_tls_mitm_launch(
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
     monitor_bootstrap_json: Option<String>,
+    agent_overload_timing_json: Option<String>,
     manager_feed_json: Option<String>,
     prefix_normalization_json: Option<String>,
     proxy_note_json: Option<String>,
+    agent_config_delivery_json: Option<String>,
+    question_rewrite: QuestionRewriteCliArgs,
     device_ca: DeviceCaCliArgs,
     collection_mode: Option<String>,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
@@ -3858,6 +4066,18 @@ async fn run_raw_tls_mitm_launch(
             refusal.to_string(),
         ))
     })?;
+    // LRC-AREQ8: the bodies the writer keeps are capped per session, and an
+    // exchange's are removed once its events went to the connected recorder,
+    // except in a session that asked for request fixtures.
+    let plaintext_artifacts = plaintext_artifacts.map(|dir| {
+        llm_api_proxy::capture_dir::launch_plaintext_artifacts(
+            dir,
+            data_handling
+                .capture_dir_max_bytes
+                .unwrap_or(ah_domain_types::capture_dir::DEFAULT_CAPTURE_MAX_BYTES),
+            data_handling.request_fixtures,
+        )
+    });
 
     // ---- RAW REQUEST-BODY CAPTURE, ALSO AT CONFIG-VALIDATION TIME ----
     //
@@ -3880,9 +4100,10 @@ async fn run_raw_tls_mitm_launch(
             record_llm_bodies: None,
             ..Default::default()
         },
-        record_agent.is_some(),
+        // LRC-AREQ8: whole bodies only when fixtures are asked for.
+        record_agent.is_some() && data_handling.request_fixtures,
         request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl")),
-        Some("--agent"),
+        Some("--request-fixtures"),
     )
     .map_err(|refusal| -> Box<dyn std::error::Error> {
         Box::new(std::io::Error::new(
@@ -4183,8 +4404,14 @@ async fn run_raw_tls_mitm_launch(
         }
         (None, None) => None,
     };
+    // HD-AREQ6: the listener's held overload sequences, made before either so
+    // the notification socket's provider prober reads the listener's.
+    let overload_sequences = llm_api_proxy::overload_sequence::OverloadHoldSequences::default();
     let notification_event_tx = if let Some(mut server) = notification_server {
         server.set_recorder_turn(recorder_turn.clone());
+        server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+            overload_sequences.clone(),
+        ));
         // LLM-Traffic-Sources: this wrapper runs the agent and captures its
         // requests, so it declares the launch's sources, and only it knows
         // whether bodies are recorded. Every connection gets the declaration
@@ -4340,16 +4567,25 @@ async fn run_raw_tls_mitm_launch(
     // The sink is resolved and then CONSUMED to build the tee, so the decision
     // cannot be consulted and discarded: `record_agent.is_some()` is no longer what
     // decides, the resolved `Option<RawBodyCaptureSink>` is.
-    let request_record_tee = raw_body_sink.as_ref().and_then(|sink| {
-        record_agent
-            .as_ref()
-            .map(|agent| llm_api_proxy::request_recorder::RequestRecordTee {
-                recorder: llm_api_proxy::request_recorder::RequestRecorder::new(Some(
-                    sink.path().to_string_lossy().to_string(),
-                )),
-                agent: agent.clone(),
-                version: record_agent_version.clone().unwrap_or_default(),
-            })
+    //
+    // LRC-AREQ8: without `--request-fixtures` the sink is not resolved and the
+    // tee still writes each request's line, with its metadata and no body.
+    let request_log_path = request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl"));
+    let request_record_tee = record_agent.as_ref().map(|agent| {
+        let recorder = match raw_body_sink.as_ref() {
+            Some(sink) => llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                sink.path().to_string_lossy().to_string(),
+            )),
+            None => llm_api_proxy::request_recorder::RequestRecorder::new(Some(
+                request_log_path.to_string_lossy().to_string(),
+            ))
+            .without_bodies(),
+        };
+        llm_api_proxy::request_recorder::RequestRecordTee {
+            recorder,
+            agent: agent.clone(),
+            version: record_agent_version.clone().unwrap_or_default(),
+        }
     });
 
     // Captured before the value moves into the config. `None` is reported as JSON
@@ -4373,6 +4609,9 @@ async fn run_raw_tls_mitm_launch(
         .transpose()?;
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
+    let agent_config_delivery = agent_config_delivery_json
+        .as_deref()
+        .and_then(|json| build_agent_config_delivery(json, &out_dir));
     // Without a note spec this proxy injects nothing, but an earlier launch of
     // the same session may have: its notes are recorded in the session's
     // ledger, in this capture directory, and only those are folded out of a
@@ -4420,13 +4659,26 @@ async fn run_raw_tls_mitm_launch(
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
     };
-    let proxy = proxy.with_overload_policy(overload_policy);
+    let proxy = match question_rewrite.rewriter(Some(out_dir.as_path()), true)? {
+        Some(rewriter) => proxy.with_question_rewriter(rewriter),
+        None => proxy,
+    };
+    let proxy = proxy
+        .with_overload_policy(overload_policy)
+        .with_agent_overload_timing(
+            agent_overload_timing_json.as_deref().and_then(parse_agent_overload_timing),
+        )
+        .with_overload_sequences(overload_sequences);
     let proxy = match manager_feed {
         Some(stage) => proxy.with_manager_feed(stage),
         None => proxy,
     };
     let proxy = match prefix_normalization {
         Some(stage) => proxy.with_prefix_normalization(stage),
+        None => proxy,
+    };
+    let proxy = match agent_config_delivery {
+        Some(stage) => proxy.with_agent_config_delivery(stage),
         None => proxy,
     };
     // LRC-AREQ4: this process holds the plaintext of a local session's requests,
@@ -5372,6 +5624,75 @@ fn prepend_node_require(path: &std::path::Path) -> std::ffi::OsString {
     value
 }
 
+/// The asynchronous question rewrite flags (`specs/Active-Proxy.md`
+/// § "Asynchronous question rewrite", AP-AREQ1). They override the
+/// `AH_ACTIVE_PROXY_REWRITE_SYNC_QUESTIONS*` environment key by key.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct QuestionRewriteCliArgs {
+    /// Rewrite blocking question tool calls into a shell call of the
+    /// asynchronous question command. Off by default.
+    #[arg(long = "rewrite-sync-questions")]
+    rewrite_sync_questions: bool,
+    /// A question tool to rewrite; repeat. Replaces the default list
+    /// (AskUserQuestion, ask_question, request_user_input).
+    #[arg(long = "rewrite-sync-questions-tool", value_name = "NAME", action = clap::ArgAction::Append)]
+    rewrite_sync_questions_tool: Vec<String>,
+    /// The command the rewritten call runs (default `fleet-ask submit-from-tool`).
+    #[arg(long = "rewrite-sync-questions-target-cmd", value_name = "CMD")]
+    rewrite_sync_questions_target_cmd: Option<String>,
+    /// An extra argument given to the target command before `--tool`; repeat.
+    #[arg(
+        long = "rewrite-sync-questions-extra-arg",
+        value_name = "ARG",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true
+    )]
+    rewrite_sync_questions_extra_arg: Vec<String>,
+    /// How the question reaches the target command: `auto` (a payload file
+    /// when this proxy launched the agent on its host, else a here-document),
+    /// `file` or `heredoc`.
+    #[arg(long = "rewrite-sync-questions-payload", value_name = "MODE")]
+    rewrite_sync_questions_payload: Option<String>,
+    /// Absolute directory for payload files (default `/tmp`).
+    #[arg(long = "rewrite-sync-questions-payload-dir", value_name = "DIR")]
+    rewrite_sync_questions_payload_dir: Option<String>,
+    /// Where decisions are recorded (default
+    /// `<out-dir>/question-rewrite-ledger.jsonl`).
+    #[arg(long = "rewrite-sync-questions-ledger", value_name = "PATH")]
+    rewrite_sync_questions_ledger: Option<PathBuf>,
+}
+
+impl QuestionRewriteCliArgs {
+    /// The session's question rewriter, or `None` when it is off.
+    /// `agent_host`: this proxy launched the agent on its own host.
+    fn rewriter(
+        &self,
+        default_dir: Option<&std::path::Path>,
+        agent_host: bool,
+    ) -> Result<
+        Option<std::sync::Arc<llm_api_proxy::question_rewrite::QuestionRewriter>>,
+        Box<dyn std::error::Error>,
+    > {
+        let cli = ah_config_types::active_proxy::RewriteSyncQuestionsConfig {
+            enabled: self.rewrite_sync_questions.then_some(true),
+            tools: (!self.rewrite_sync_questions_tool.is_empty())
+                .then(|| self.rewrite_sync_questions_tool.clone()),
+            target_cmd: self.rewrite_sync_questions_target_cmd.clone(),
+            extra_args: (!self.rewrite_sync_questions_extra_arg.is_empty())
+                .then(|| self.rewrite_sync_questions_extra_arg.clone()),
+            payload: self.rewrite_sync_questions_payload.as_deref().map(str::parse).transpose()?,
+            payload_dir: self.rewrite_sync_questions_payload_dir.clone(),
+        };
+        Ok(llm_api_proxy::question_rewrite::rewriter_from_launch(
+            cli,
+            |key| std::env::var(key).ok(),
+            self.rewrite_sync_questions_ledger.clone(),
+            default_dir,
+            agent_host,
+        )?)
+    }
+}
+
 struct RawTlsMitmRunConfig {
     port: u16,
     host: String,
@@ -5382,6 +5703,7 @@ struct RawTlsMitmRunConfig {
     enable_http2: bool,
     notification_socket: Option<PathBuf>,
     overload: llm_api_proxy::overload::OverloadPolicy,
+    question_rewrite: QuestionRewriteCliArgs,
 }
 
 async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -5395,7 +5717,9 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         enable_http2,
         notification_socket,
         overload,
+        question_rewrite,
     } = config;
+    let question_rewriter = question_rewrite.rewriter(None, false)?;
 
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
         std::io::Error::new(
@@ -5407,10 +5731,15 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
 
     // See the raw-tls-mitm-launch entry point: the recorder's reported turn.
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
+    // HD-AREQ6: shared by the listener and the socket's provider prober.
+    let overload_sequences = llm_api_proxy::overload_sequence::OverloadHoldSequences::default();
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!("Starting notification socket server at {:?}", socket_path);
         let mut server = NotificationSocketServer::bind(&socket_path).await?;
         server.set_recorder_turn(recorder_turn.clone());
+        server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+            overload_sequences.clone(),
+        ));
         let event_tx = server.event_sender();
         tokio::spawn(async move {
             if let Err(e) = server.run().await {
@@ -5454,7 +5783,11 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         collection_mode: None,
     })
     .await?;
-    let proxy = proxy.with_overload_policy(overload);
+    let proxy = proxy.with_overload_policy(overload).with_overload_sequences(overload_sequences);
+    let proxy = match question_rewriter {
+        Some(rewriter) => proxy.with_question_rewriter(rewriter),
+        None => proxy,
+    };
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
     // The MITM forwards the agent's own credentials; it holds no provider key.
@@ -5896,6 +6229,10 @@ async fn run_proxy_server(
         match NotificationSocketServer::bind(&socket_path).await {
             Ok(mut server) => {
                 server.set_recorder_turn(recorder_turn.clone());
+                // HD-AREQ6: probes of this proxy's held overload sequences.
+                server.set_overload_prober(llm_api_proxy::overload_probe::OverloadProber::new(
+                    proxy.read().await.overload_sequences().clone(),
+                ));
                 let event_tx = Arc::new(server.event_sender());
                 // Spawn server task in background
                 tokio::spawn(async move {
@@ -6089,7 +6426,12 @@ async fn run_proxy_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&[]),
+    );
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -6221,6 +6563,9 @@ async fn run_test_server(
     log_responses: bool,
     minimize_logs: bool,
     scenario_defines: Vec<String>,
+    scenario_vars: Option<PathBuf>,
+    catalog_models: Vec<String>,
+    antigravity_experiment_flags: Vec<(String, bool)>,
     notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
@@ -6267,9 +6612,11 @@ async fn run_test_server(
     config.scenario.strict_tools_validation = strict_tools_validation;
     config.scenario.minimize_logs = minimize_logs;
     config.scenario.backend_style = backend_style;
+    config.scenario.catalog_models = catalog_models;
     if !scenario_defines.is_empty() {
         config.scenario.scenario_defines = Some(scenario_defines.clone());
     }
+    config.scenario.vars_file = scenario_vars;
 
     // Create the proxy
     tracing::info!(
@@ -6319,6 +6666,7 @@ async fn run_test_server(
     let proxy_for_chat_compat = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_minimax_messages = proxy.clone();
     let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let proxy_for_models_root = proxy.clone();
@@ -6329,6 +6677,7 @@ async fn run_test_server(
     let event_tx_chat_compat = notification_event_tx.clone();
     let event_tx_chat_root = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
+    let event_tx_minimax_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
     let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
     let app = add_cursor_routes(
@@ -6406,6 +6755,25 @@ async fn run_test_server(
                     )
                 }),
             )
+            // MiniMax's Anthropic-compatible API mounts the Messages route
+            // under `/anthropic` (base URL `https://api.minimax.io/anthropic`),
+            // so MiniMax Code on a Token Plan key, connect-redirected to this
+            // server, posts `/anthropic/v1/messages`; the capture classifies
+            // that path as inference on the MiniMax hosts
+            // (`mitm::is_known_llm_inference_endpoint`).
+            .route(
+                "/anthropic/v1/messages",
+                post(move |headers: HeaderMap, body| {
+                    handle_anthropic_messages(
+                        proxy_for_minimax_messages.clone(),
+                        headers,
+                        body,
+                        event_tx_minimax_messages.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
             .route(
                 "/v1beta/models/{model_method}",
                 post(move |path: Path<String>, headers: HeaderMap, body| {
@@ -6466,7 +6834,12 @@ async fn run_test_server(
             .layer(CorsLayer::permissive()),
         cursor_state,
     );
-    let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_antigravity_routes(
+        app,
+        proxy.clone(),
+        notification_event_tx.clone(),
+        antigravity_experiments_payload(&antigravity_experiment_flags),
+    );
     let app = add_muse_routes(app, proxy.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
@@ -6642,6 +7015,7 @@ data: [DONE]\n\n"
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         };
     }
 
@@ -6672,6 +7046,7 @@ data: [DONE]\n\n"
         provider_original: None,
         spend_signals: Vec::new(),
         rate_limit_absorbed: None,
+        overload_delivery: None,
     }
 }
 
@@ -7328,8 +7703,64 @@ async fn handle_antigravity_quota() -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({ "buckets": [] }))
 }
 
-async fn handle_antigravity_experiments() -> axum::Json<serde_json::Value> {
-    axum::Json(serde_json::json!({ "experimentIds": [] }))
+/// The experiment flags the stand-in's `listExperiments` answer gives
+/// Antigravity CLI (`--agent-type agy`): the smallest set under which agy
+/// loads its rules and instruction files.
+///
+/// Against Google's servers (2026-12-12, agy 1.5.18, the operator's own
+/// sign-in, SAC-M8's real-login run) `listExperiments` answered 101
+/// experiment ids and 784 flags, among them `enable-customization-kind-rule`
+/// (and `-agent`, `-skill`, `-hooks`, `-mcp`, `-plugin`, `-workflow`) set
+/// `true`, and agy sent the workspace's `AGENTS.md` and its rules in the
+/// system instruction's `<user_rules>` section. Answered
+/// `{"experimentIds": []}`, agy 1.5.18 and 1.5.5 send neither (2026-12-09,
+/// `issues/2026-12-09-antigravity-cli-omits-a-delivered-rule-when-run-against-a-stand-in-provider.org`).
+/// Measured against this stand-in on arch on 2026-12-12 with agy 1.5.18
+/// (the SAC-M8 matrix's Antigravity row): the full 784-flag answer, and
+/// `enable-customization-kind-rule = true` alone, each bring back both the
+/// rule (`~/.gemini/config/rules/<name>.md` in the managed home) and
+/// `AGENTS.md`; the empty answer leaves both out. No other flag was needed,
+/// so no other is sent: an unrequested flag could change what agy does in
+/// every other test that drives it against the stand-in.
+const ANTIGRAVITY_EXPERIMENT_FLAGS: &[(&str, bool)] = &[("enable-customization-kind-rule", true)];
+
+/// The stand-in's `listExperiments` answer, in the shape Google's answer
+/// has: `experimentIds` and `flags`, each flag a `name` with a `boolValue`.
+/// The flags are [`ANTIGRAVITY_EXPERIMENT_FLAGS`], each replaced by the
+/// `overrides` entry of the same name, then the `overrides` no default
+/// names, in their order (test-server `--antigravity-experiment-flag`).
+fn antigravity_experiments_payload(overrides: &[(String, bool)]) -> serde_json::Value {
+    let mut flags: Vec<(String, bool)> = ANTIGRAVITY_EXPERIMENT_FLAGS
+        .iter()
+        .map(|(name, value)| (name.to_string(), *value))
+        .collect();
+    for (name, value) in overrides {
+        match flags.iter_mut().find(|(known, _)| known == name) {
+            Some(flag) => flag.1 = *value,
+            None => flags.push((name.clone(), *value)),
+        }
+    }
+    let flags: Vec<serde_json::Value> = flags
+        .iter()
+        .map(|(name, value)| serde_json::json!({ "name": name, "boolValue": value }))
+        .collect();
+    serde_json::json!({ "experimentIds": [], "flags": flags })
+}
+
+/// One `--antigravity-experiment-flag` value: `NAME=true` or `NAME=false`.
+fn parse_antigravity_experiment_flag(value: &str) -> Result<(String, bool), String> {
+    let (name, flag) =
+        value.split_once('=').ok_or_else(|| format!("{value:?} is not NAME=BOOL"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(format!("{value:?} names no flag"));
+    }
+    let flag = match flag.trim() {
+        "true" => true,
+        "false" => false,
+        other => return Err(format!("{other:?} is not true or false")),
+    };
+    Ok((name.to_string(), flag))
 }
 
 async fn handle_antigravity_empty() -> axum::Json<serde_json::Value> {
@@ -7367,10 +7798,13 @@ async fn handle_antigravity_unleash_ack() -> axum::http::StatusCode {
     axum::http::StatusCode::ACCEPTED
 }
 
+/// Antigravity CLI's Google endpoints. `experiments` is the
+/// `listExperiments` answer ([`antigravity_experiments_payload`]).
 fn add_antigravity_routes(
     app: Router,
     proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
     event_tx: EventSender,
+    experiments: serde_json::Value,
 ) -> Router {
     app.route(
         "/v1internal:loadCodeAssist",
@@ -7395,7 +7829,10 @@ fn add_antigravity_routes(
     )
     .route(
         "/v1internal:listExperiments",
-        post(handle_antigravity_experiments),
+        post(move || {
+            let experiments = experiments.clone();
+            async move { axum::Json(experiments) }
+        }),
     )
     .route(
         "/v1internal:writeTrajectoryAcls",
@@ -9179,6 +9616,7 @@ async fn handle_antigravity_stream_generate_content(
             provider_original: None,
             spend_signals: Vec::new(),
             rate_limit_absorbed: None,
+            overload_delivery: None,
         });
     }
 
@@ -9298,6 +9736,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
@@ -9309,6 +9748,7 @@ async fn handle_gemini_generate_content_inner(
                 provider_original: None,
                 spend_signals: Vec::new(),
                 rate_limit_absorbed: None,
+                overload_delivery: None,
             });
         }
     }
@@ -9328,7 +9768,12 @@ async fn handle_gemini_generate_content_inner(
         streaming: false,
     };
 
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
             if let Some(tx) = &event_tx {
@@ -9349,6 +9794,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -9360,6 +9806,7 @@ async fn handle_gemini_generate_content_inner(
                     provider_original: None,
                     spend_signals: Vec::new(),
                     rate_limit_absorbed: None,
+                    overload_delivery: None,
                 })
             }
         }
@@ -9452,7 +9899,12 @@ async fn handle_chat_completion(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
@@ -9677,7 +10129,7 @@ async fn handle_prepare_session(
             }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
             // Agent Notification Channel M9: the session's first-response
-            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // `ah agent notifications` bootstrap, when the launcher resolved one. It
             // never fails the session: a session without its monitor still does
             // its work, so a refused bootstrap is reported and logged instead.
             let monitor_bootstrap = match body.get("monitor_bootstrap") {
@@ -9693,7 +10145,7 @@ async fn handle_prepare_session(
                                 tracing::warn!(
                                     component = "llm-api-proxy",
                                     operation = "monitor_bootstrap",
-                                    "not bootstrapping ah agent monitor for this session: {error:#}"
+                                    "not bootstrapping ah agent notifications for this session: {error:#}"
                                 );
                                 format!("disabled: {error:#}")
                             }
@@ -9916,6 +10368,7 @@ fn broadcast_rate_limit_absorbed(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| elapsed.as_nanos() as u64)
             .unwrap_or(0),
+        reason: llm_api_proxy::notification_socket::hold_reason_code(absorbed.reason),
     };
     if let Err(error) =
         llm_api_proxy::notification_socket::send_rate_limit_absorbed_event(tx, event)
@@ -10118,11 +10571,18 @@ fn openai_responses_method_router(
     .get(
         move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
             let request_headers = extract_session_headers_for_proxy(&headers);
+            let role_headers = responses_websocket_role_headers(&headers);
             let event_tx = event_tx.clone();
             let proxy = proxy.clone();
             async move {
                 ws.on_upgrade(move |socket| {
-                    handle_openai_responses_websocket(proxy, socket, request_headers, event_tx)
+                    handle_openai_responses_websocket(
+                        proxy,
+                        socket,
+                        request_headers,
+                        role_headers,
+                        event_tx,
+                    )
                 })
             }
         },
@@ -10176,6 +10636,11 @@ async fn handle_openai_responses(
     }
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
     let request_payload_for_events = body.clone();
+    // HD-AREQ6: whose turn this request is, for the held overload sequence.
+    let role_headers: Vec<(String, String)> = request_headers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
@@ -10186,7 +10651,13 @@ async fn handle_openai_responses(
     };
 
     // Process through the proxy and return the response (including SSE data)
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    // HD-AREQ6: what this answer delivers to the session's held overload
+    // sequence, reported once the handler has handed the answer over.
+    let delivered = rewriting_overload_delivery(&result);
+    let sequences = proxy_guard.overload_sequences().clone();
+    let response = match result {
         Ok(mut response) => {
             // HTTP Responses requests carry their tool catalog on every turn,
             // unlike the WebSocket transport where Codex sends it once in a
@@ -10275,7 +10746,105 @@ async fn handle_openai_responses(
                 )))
                 .unwrap()
         }
+    };
+    sequences.publish(
+        event_tx.as_deref(),
+        "",
+        &role_headers,
+        llm_api_proxy::notification_socket::overload_hold_transports::REWRITING_HTTP,
+        delivered,
+    );
+    response
+}
+
+/// What one Responses answer of the request-rewriting proxy delivers to the
+/// session's held overload sequence (`llm_api_proxy::overload_sequence`): the
+/// overload hand-off or a rewrite after output the proxy recorded, else an
+/// answer or a failure by its status. The proxy publishes no session id on
+/// this path: its notification socket belongs to the recorder that started
+/// it, as for its absorbed overloads.
+/// Publish the provider refusing the agent's login (NI-AREQ3,
+/// `specs/Session-Activity-States.md` § An expired login): `result` is a
+/// provider `401` (`Error::Provider`; the proxy's own refusals are other
+/// errors) that is not the organization refusal
+/// ([`llm_api_proxy::notification_socket::passes_on_login_rejection`]).
+/// The Responses handlers pass it on to the agent unchanged; the Anthropic
+/// messages, chat completions and Gemini handlers answer it with their own
+/// `200` error envelope (issues/2026-12-11-the-rewriting-proxy-answers-a-
+/// provider-401-with-a-200-envelope-on-three-routes.org), so there the
+/// notice is the only sign of the refused login.
+fn broadcast_login_rejected(
+    tx: Option<&broadcast::Sender<ExpectedEventRequest>>,
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+    request_id: &str,
+) {
+    let (
+        Some(tx),
+        Err(llm_api_proxy::error::Error::Provider {
+            status,
+            message,
+            provider,
+            ..
+        }),
+    ) = (tx, result)
+    else {
+        return;
+    };
+    if !llm_api_proxy::notification_socket::passes_on_login_rejection(
+        *status,
+        false,
+        message.as_bytes(),
+    ) {
+        return;
     }
+    let event = llm_api_proxy::notification_socket::LoginRejectedData {
+        session_id: Vec::new(),
+        upstream_request_id: request_id.as_bytes().to_vec(),
+        provider_host: provider.as_bytes().to_vec(),
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0),
+    };
+    if let Err(error) = llm_api_proxy::notification_socket::send_login_rejected_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the login-rejected notification");
+    }
+}
+
+fn rewriting_overload_delivery(
+    result: &Result<llm_api_proxy::proxy::ProxyResponse, llm_api_proxy::error::Error>,
+) -> llm_api_proxy::overload_sequence::Delivered {
+    use llm_api_proxy::overload_sequence::Delivered;
+    match result {
+        Ok(response) => response.overload_delivery.unwrap_or(if response.status < 400 {
+            Delivered::Answered
+        } else {
+            Delivered::Failed
+        }),
+        Err(error) => llm_api_proxy::proxy::overload_handoff_of_error(error)
+            .map_or(Delivered::Failed, Delivered::HandOff),
+    }
+}
+
+/// The handshake headers of a Responses WebSocket that say whose turns the
+/// socket carries (HD-AREQ6): the agent's own word on the role, which holds
+/// for every turn of the socket, for the held overload sequence
+/// (`llm_api_proxy::overload_sequence::takes_part`).
+///
+/// They are kept apart from the headers the handler acts on
+/// ([`extract_session_headers_for_proxy`]), which go upstream with each turn.
+fn responses_websocket_role_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            ah_llm_cost::live_usage::ROLE_HEADERS
+                .iter()
+                .any(|kept| name.as_str().eq_ignore_ascii_case(kept))
+        })
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+        })
+        .collect()
 }
 
 /// Handle WebSocket connections on `/v1/responses`.
@@ -10287,6 +10856,7 @@ async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     socket: axum::extract::ws::WebSocket,
     upgrade_headers: std::collections::HashMap<String, String>,
+    role_headers: Vec<(String, String)>,
     event_tx: EventSender,
 ) {
     use axum::extract::ws::Message;
@@ -10471,10 +11041,24 @@ async fn handle_openai_responses_websocket(
                 request_id,
                 request_payload_for_events,
                 proxy_guard.proxy_request(proxy_request).await,
+                proxy_guard.overload_sequences().clone(),
             )
         };
 
-        let (request_id, request_payload_for_events, result) = result;
+        let (request_id, request_payload_for_events, result, sequences) = result;
+        // HD-AREQ6: reported to the session's held overload sequence once the
+        // answer has been sent on the socket.
+        broadcast_login_rejected(event_tx.as_deref(), &result, "");
+        let delivered = rewriting_overload_delivery(&result);
+        let publish_delivery = || {
+            sequences.publish(
+                event_tx.as_deref(),
+                "",
+                &role_headers,
+                llm_api_proxy::notification_socket::overload_hold_transports::REWRITING_WEBSOCKET,
+                delivered,
+            )
+        };
 
         match result {
             Ok(response) => {
@@ -10521,6 +11105,7 @@ async fn handle_openai_responses_websocket(
                         tracing::warn!("Failed to send WebSocket message: {}", e);
                         return;
                     }
+                    publish_delivery();
                     continue;
                 }
 
@@ -10600,6 +11185,7 @@ async fn handle_openai_responses_websocket(
             }
         }
 
+        publish_delivery();
         // After sending the response, continue listening for more requests.
         // Codex may send multiple turns on the same WebSocket connection.
     }
@@ -11000,7 +11586,12 @@ async fn handle_anthropic_messages(
     };
 
     // Process the request through the proxy
-    match proxy_guard.proxy_request(proxy_request).await {
+    let result = proxy_guard.proxy_request(proxy_request).await;
+    // NI-AREQ3: this handler answers an error with its own envelope, so
+    // the agent never reads the provider's `401`; the recorder learns of
+    // the refused login from the proxy instead.
+    broadcast_login_rejected(event_tx.as_deref(), &result, &request_id);
+    match result {
         Ok(response) => {
             // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
             // provider output: it is recorded in the bootstrap's audit ledger and
@@ -12983,10 +13574,17 @@ timeline:
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_session_headers_for_proxy(&headers);
+                    let role_headers = responses_websocket_role_headers(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                            handle_openai_responses_websocket(
+                                proxy,
+                                socket,
+                                request_headers,
+                                role_headers,
+                                None,
+                            )
                         })
                     }
                 },
@@ -13074,10 +13672,17 @@ timeline:
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_session_headers_for_proxy(&headers);
+                    let role_headers = responses_websocket_role_headers(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                            handle_openai_responses_websocket(
+                                proxy,
+                                socket,
+                                request_headers,
+                                role_headers,
+                                None,
+                            )
                         })
                     }
                 },
@@ -14802,6 +15407,68 @@ timeline:
         }
     }
 
+    /// SAC-M16 (Proxy-Delivery.md § "Start and lifecycle"):
+    /// `--agent-config-delivery` carries the launcher's spec; a spec without
+    /// a ledger records into the capture directory, and a spec that does not
+    /// parse, does not validate or asks for nothing edits nothing instead of
+    /// failing the launch.
+    #[test]
+    fn raw_mitm_launch_builds_the_agent_config_delivery_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = serde_json::json!({
+            "session_id": "ses-flag",
+            "experiment_flag": {"values": ["agent-config.instructions.agents-md"]}
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--agent-config-delivery",
+            &spec,
+            "--",
+            "agy",
+        ])
+        .expect("raw-tls-mitm-launch should accept --agent-config-delivery");
+        let Commands::RawTlsMitmLaunch {
+            agent_config_delivery,
+            ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(agent_config_delivery.as_deref(), Some(spec.as_str()));
+
+        let stage = build_agent_config_delivery(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            stage.ledger_path(),
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+        );
+        assert!(stage.edits(
+            "daily-cloudcode-pa.googleapis.com",
+            "POST",
+            "/v1internal:listExperiments"
+        ));
+        assert!(build_agent_config_delivery("{not json", out_dir.path()).is_none());
+        assert!(
+            build_agent_config_delivery(r#"{"session_id":"s"}"#, out_dir.path()).is_none(),
+            "a spec that asks for nothing builds no stage"
+        );
+        assert!(
+            build_agent_config_delivery(
+                r#"{"session_id":"s","experiment_flag":{"values":[]}}"#,
+                out_dir.path()
+            )
+            .is_none(),
+            "a spec that does not validate builds no stage"
+        );
+    }
+
     /// Agent Notification Channel M9: `--monitor-bootstrap` carries the
     /// launcher's spec; a spec without a ledger records into the capture
     /// directory, and a spec that does not parse or validate leaves the
@@ -14817,7 +15484,7 @@ timeline:
                      "description_field": "description", "persistent_field": "persistent",
                      "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
             "session_id": "ses-flag", "org_id": "org-flag", "database": null,
-            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "command": "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "ledger": null
         })
         .to_string();
@@ -14864,7 +15531,7 @@ timeline:
             "a spec that names no organization is refused"
         );
         let blank_command = spec.replace(
-            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "AH_SESSION_ID=ses-flag ah agent notifications --session=ses-flag",
             "",
         );
         assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
@@ -15016,6 +15683,57 @@ timeline:
         assert!(
             relay(Some(&spec)).is_err(),
             "--manager-feed conflicts with --remote-proxy"
+        );
+    }
+
+    /// HD-AREQ6: the request-rewriting proxy's Responses WebSocket keeps,
+    /// for the held overload sequence, the handshake headers that say whose
+    /// turns the socket carries: Codex's `x-openai-subagent` and its
+    /// `x-codex-turn-metadata` (whose `thread_source` is the only mark of
+    /// its TUI's title thread), and no credential. A title thread's socket
+    /// then does not take part in the main conversation's sequence.
+    #[test]
+    fn responses_websocket_keeps_the_role_headers_of_its_handshake() {
+        use axum::http::{HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("codex-tui/0.167.1 (NixOS 26.5.0; x86_64)"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-codex-turn-metadata"),
+            HeaderValue::from_static(r#"{"request_kind":"turn","thread_source":"thread_title"}"#),
+        );
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer sk-not-kept"),
+        );
+        let kept = responses_websocket_role_headers(&headers);
+        assert!(
+            kept.iter().all(|(name, _)| name != "authorization"),
+            "no credential: {kept:?}"
+        );
+        assert!(
+            !llm_api_proxy::overload_sequence::takes_part(&kept),
+            "the title thread's socket is not the main conversation's: {kept:?}"
+        );
+        headers.remove("x-codex-turn-metadata");
+        headers.insert(
+            HeaderName::from_static("x-openai-subagent"),
+            HeaderValue::from_static("review"),
+        );
+        assert!(
+            !llm_api_proxy::overload_sequence::takes_part(&responses_websocket_role_headers(
+                &headers
+            )),
+            "a review sub-agent's socket"
+        );
+        headers.remove("x-openai-subagent");
+        assert!(
+            llm_api_proxy::overload_sequence::takes_part(&responses_websocket_role_headers(
+                &headers
+            )),
+            "an unmarked socket is the main conversation's"
         );
     }
 
@@ -16657,6 +17375,67 @@ timeline:
             payload["commandModelIds"],
             serde_json::json!(["agent-harbor-test"])
         );
+    }
+
+    /// The stand-in turns on Antigravity CLI's rule customizations and
+    /// nothing else ([`ANTIGRAVITY_EXPERIMENT_FLAGS`]): without
+    /// `enable-customization-kind-rule`, agy 1.5.18 sends neither its rules
+    /// nor `AGENTS.md` (measured 2026-12-12).
+    #[test]
+    fn antigravity_experiments_turn_on_rule_customizations_only() {
+        let payload = antigravity_experiments_payload(&[]);
+        let log = write_unit_test_log(
+            "antigravity-experiments",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["experimentIds"],
+            serde_json::json!([]),
+            "log={}",
+            log.display()
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
+        );
+    }
+
+    /// `--antigravity-experiment-flag` replaces a default flag of the same
+    /// name (SAC-M16 answers `enable-customization-kind-rule=false`, the
+    /// answer under which agy 1.5.18 loads neither rules nor `AGENTS.md`)
+    /// and adds any other, after the defaults; a value that is not
+    /// `NAME=true` or `NAME=false` is refused.
+    #[test]
+    fn antigravity_experiment_flag_overrides_replace_or_extend_the_defaults() {
+        let off = parse_antigravity_experiment_flag("enable-customization-kind-rule=false")
+            .expect("a valid override");
+        let extra =
+            parse_antigravity_experiment_flag("enable-customization-kind-skill=true").unwrap();
+        let payload = antigravity_experiments_payload(&[off, extra]);
+        let log = write_unit_test_log(
+            "antigravity-experiment-overrides",
+            &serde_json::to_string_pretty(&payload).expect("serialize experiments"),
+        );
+        assert_eq!(
+            payload["flags"],
+            serde_json::json!([
+                { "name": "enable-customization-kind-rule", "boolValue": false },
+                { "name": "enable-customization-kind-skill", "boolValue": true }
+            ]),
+            "log={}",
+            log.display()
+        );
+        for bad in ["enable-customization-kind-rule", "=true", "x=yes", "x="] {
+            assert!(
+                parse_antigravity_experiment_flag(bad).is_err(),
+                "{bad:?} must be refused; log={}",
+                log.display()
+            );
+        }
     }
 
     #[test]

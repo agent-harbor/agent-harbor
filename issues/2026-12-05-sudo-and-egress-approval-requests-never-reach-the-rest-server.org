@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-05
+  :resolved: 2026-12-06
   :observed_in: agent-harbor agents @ f947ecbd03, reading crates/ah-cli/src/agent/sudo.rs, crates/ah-rest-server/src/handlers/tasks.rs and the sudo/domain approval bridges; found by the review of the inbox page's security_approval items (S2, 546af19324)
   :area: specs/Sandboxing/Sudo-Broker.md M6 "REST Integration" (completed), specs/Sandboxing/Egress-Broker.md; crates/ah-cli/src/agent/sudo.rs (ArmedBroker), crates/ah-rest-server/src/sudo_approvals.rs, crates/ah-rest-server/src/domain_approvals.rs
   :END:
@@ -89,3 +90,35 @@
   Each step is built test-first; the end-to-end test parks a request in a
   launcher-side broker, decides it through a server's route, and sees the
   broker resolve it and the item leave.
+
+* Resolution
+
+  Built test-first in the inbox lane (S2b), each step reviewed and landed on
+  =agents=:
+
+  - Steps 1 and 2, the launcher's gate link and the recorder's events:
+    408ebe1dfce7 (=crates/ah-recorder/src/gate_link.rs=,
+    =ah_proc_contain::private_socket=, the reporting decider).
+  - Step 3, the inbox's =security_approval= items from the events:
+    d7c2849895e5.
+  - Step 4, the decision's way back (=TaskManagerMessage::GateDecision=, the
+    gate link's reverse direction): 6bb24e24504f.
+  - Step 5, the decision routes on the session's own server: 7a824a816119;
+    the hub's relay to the session's daemon (=gateDecision=): 423f155a0508.
+  - Step 6, the credential only in memory: each type that carries it
+    (=GateDecision=, =GateDecisionPayload=, =GateDecisionRelay=) redacts it
+    in =Debug=, and the unit tests of 6bb24e24504f and 423f155a0508 check
+    that; no event or store carries it.
+  - The end-to-end test,
+    =crates/ah-cli/tests/recorder_daemon_channel.rs=
+    =a_parked_sudo_request_is_listed_decided_on_the_route_and_runs=, covers
+    a sudo request decided on the route of the daemon that runs the
+    session, without a credential. The hub's relay, egress requests and the
+    credential are covered by the narrower tests of their steps
+    (=crates/ah-rest-server/tests/gate_decision_relay.rs=,
+    =inbox_gate_events.rs=, the gate link's and the launcher's unit tests).
+
+  Found on the way and recorded apart:
+  =issues/2026-12-05-any-process-that-reaches-the-task-manager-socket-can-append-a-sessions-events-including-a-forged-sudo-approval-request.org=
+  and
+  =issues/2026-12-06-the-sudo-broker-shows-a-multi-call-tools-symlink-target-so-a-person-approves-coreutils-for-sudo-id.org=.

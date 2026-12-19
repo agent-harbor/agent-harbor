@@ -25,6 +25,7 @@ import type {
   ValidateScheduleResponse,
   ValidateScheduleErrorBody,
 } from '../services/scheduled-tasks-client.js';
+import { format, t } from '../l10n';
 import {
   ScheduledTasksAbortError,
   ScheduledTasksClientError,
@@ -386,6 +387,11 @@ export class SchedulingVM {
 // Helpers
 // =============================================================================
 
+/** The fallback preview error when the validator gave no message of its own. */
+function invalidScheduleLabel(): string {
+  return format(t`Invalid schedule expression`);
+}
+
 function formatValidateError(err: unknown): string {
   if (err instanceof ScheduledTasksClientError) {
     const body: ValidateScheduleErrorBody = err.body;
@@ -398,12 +404,17 @@ function formatValidateError(err: unknown): string {
     if (body.error && body.error.length > 0) {
       return body.error;
     }
-    return `Schedule validation failed (HTTP ${err.status})`;
+    const status = err.status;
+    return format(
+      t({
+        comment: 'status: the HTTP status code of the failed request',
+      })`Schedule validation failed (HTTP ${status})`,
+    );
   }
   if (err instanceof Error) {
-    return err.message || 'Invalid schedule expression';
+    return err.message || invalidScheduleLabel();
   }
-  return 'Invalid schedule expression';
+  return invalidScheduleLabel();
 }
 
 // =============================================================================

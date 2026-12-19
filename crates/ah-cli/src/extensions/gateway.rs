@@ -29,8 +29,11 @@
 //! around it, so a connector with write-gated tools that declares one is
 //! refused at launch; see `specs/Department-SaaS-Connectors.md` §"The
 //! interceptor".) A held call is bound to the gateway's `--session`: the server
-//! takes the proposal's workspace from its record of that session, and without
-//! a session a write-gated call is refused.
+//! takes the proposal's workspace from its record of that session. The
+//! gateway refuses to start without a non-blank `--session`, naming the
+//! connector, before it starts the connector's server: every connector call
+//! belongs to a session (`specs/Department-SaaS-Connectors.md` § "Every
+//! connector call has a session").
 //!
 //! # The capability policy decides the reads
 //!
@@ -60,9 +63,7 @@
 //!   `unattended` there.
 //!
 //! The gateway **fails closed**: when a read of the policy fails, no
-//! read-tier call is forwarded. A gateway launched without a session id holds
-//! no copy and keeps the behaviour from before the policy layer: its
-//! read-tier calls are forwarded and logged with no policy revision.
+//! read-tier call is forwarded.
 //!
 //! # Under a third-party grant: held or refused, never unattended
 //!
@@ -75,8 +76,8 @@
 //! [`connector_call_effect`], which turns `unattended` into `approval`:
 //!
 //! - a read-tier call is never forwarded. `denied` keeps its refusal; any
-//!   other effect, and a gateway with no copy, refuses it naming the rule,
-//!   because a held read cannot be executed yet;
+//!   other effect refuses it naming the rule, because a held read cannot be
+//!   executed yet (a gateway with no copy refuses every read anyway);
 //! - a write-gated call is held through `POST /api/v1/proposals`, as in every
 //!   session, and a `denied` one is refused as below. The server holds every
 //!   write-gated call it accepts: settling an `unattended` one by policy is
@@ -189,6 +190,7 @@ use super::gateway_policy::{
     CallLog, CallOutcome, CallRecord, GatewayClock, PolicyCache, PolicySource, READ_ONLY_TIER,
     SystemClock, WRITE_GATED_TIER,
 };
+use super::wrapped_mcp::{DRIFT_LOG_FILE, Lookup, WrappedTools, append_drift_record, drift_report};
 use crate::config::ConfigResult;
 use crate::rest_cli::RestTargetArgs;
 
@@ -240,6 +242,28 @@ pub trait ProposalSink {
         &self,
         request: CreateProposalRequest,
     ) -> impl std::future::Future<Output = std::result::Result<CreateProposalResponse, HoldRefusal>> + Send;
+
+    /// Tell the session's owner that the tools of a wrapped upstream MCP server
+    /// drifted from the Extension's classification (`report` says which tools
+    /// are held back). Called once per distinct drift. The default records it at
+    /// the `ah_audit` target, the gateway's audit record; a sink with a channel to
+    /// the owner overrides it.
+    fn report_drift(
+        &self,
+        extension: &str,
+        session: &str,
+        report: &str,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "wrapped_mcp_tool_drift",
+            extension = %extension,
+            session = %session,
+            report = %report,
+            "a wrapped upstream MCP server's tools drifted from the Extension's classification"
+        );
+        std::future::ready(())
+    }
 }
 
 /// What the proxy does with one line from the agent.
@@ -257,7 +281,10 @@ pub enum LineAction {
 pub struct Interceptor {
     extension: String,
     policy: ConnectorPolicy,
-    session: Option<String>,
+    /// The session every call belongs to: its policy decides the reads, and
+    /// every held proposal is bound to it. Never blank
+    /// ([`require_gateway_session`]).
+    session: String,
     /// The session's trust class. Under `third-party-no-store` a call whose
     /// arguments carry an `[AH_TKN_…]` token is refused (M7f), and no
     /// connector call runs unattended: a read-tier call is refused (M8
@@ -273,6 +300,10 @@ pub struct Interceptor {
     /// Where each forwarded read-tier call is recorded once it ends (shared
     /// with the relay, which sees the connector's answers).
     call_log: Arc<CallLog>,
+    /// For a wrapped upstream MCP server: what the latest `tools/list` showed
+    /// of its tools. Shared with the `tools/list` filter, which feeds it. `None`
+    /// for every other connector.
+    wrapped: Option<Arc<WrappedTools>>,
 }
 
 fn error_reply(id: &Value, code: i64, message: &str) -> LineAction {
@@ -305,27 +336,27 @@ fn is_tools_list(message: &Value) -> bool {
 
 impl Interceptor {
     /// An interceptor for the connector Extension `extension` (whose validated
-    /// policy is `policy`), holding proposals for the session `session`. With
-    /// no session a write-gated call is refused, not held: the server holds a
-    /// proposal only for a session it knows and takes its workspace from that
-    /// session (operator decision B).
+    /// policy is `policy`), deciding calls for the session `session`: the
+    /// server holds its write-gated calls as proposals for that session and
+    /// takes their workspace from it (operator decision B).
     ///
     /// The read-tier calls are decided by the session's effective capability
     /// policy, read through the sink's [`PolicySource`] when a decision first
-    /// needs it; with no session the read-tier calls are forwarded as before
-    /// the policy layer (open question 13 of the section). The call log
-    /// goes to the `ah_audit` target only until [`Self::with_call_log`] names
-    /// its file.
+    /// needs it. There is no interceptor without a session
+    /// (`specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session"): a blank `session` is refused, naming the connector
+    /// ([`require_gateway_session`]). The call log goes to the `ah_audit`
+    /// target only until [`Self::with_call_log`] names its file.
     pub fn new(
         extension: impl Into<String>,
         policy: ConnectorPolicy,
-        session: Option<String>,
-    ) -> Self {
-        let session = session.filter(|id| !id.trim().is_empty());
+        session: &str,
+    ) -> Result<Self> {
+        let extension: String = extension.into();
+        let session = require_gateway_session(&extension, Some(session))?;
         let clock: Arc<dyn GatewayClock> = Arc::new(SystemClock);
         let policy_cache = Arc::new(PolicyCache::new(session.clone(), Arc::clone(&clock)));
-        let extension: String = extension.into();
-        Self {
+        Ok(Self {
             extension: extension.clone(),
             tools_list: Arc::new(ToolsListFilter::with_policy_cache(
                 extension.clone(),
@@ -337,18 +368,39 @@ impl Interceptor {
             trust_class: SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent),
             policy_cache,
             call_log: Arc::new(CallLog::new(None, clock)),
+            wrapped: None,
+        })
+    }
+
+    /// The `tools/list` filter rebuilt for the current policy, copy and wrapped
+    /// server, so a builder that changes one of them keeps the others.
+    fn rebuild_filter(&mut self) {
+        let mut filter = ToolsListFilter::with_policy_cache(
+            self.extension.clone(),
+            self.policy.clone(),
+            Arc::clone(&self.policy_cache),
+        );
+        if let Some(wrapped) = &self.wrapped {
+            filter = filter.with_wrapped_state(Arc::clone(wrapped));
         }
+        self.tools_list = Arc::new(filter);
+    }
+
+    /// This interceptor for a wrapped upstream MCP server (surface 3): the
+    /// agent sees the vendor's tool names, and `wrapped` maps each to its
+    /// operation, hides and refuses the tools it holds back, and refuses every
+    /// call before the first `tools/list`.
+    pub fn with_wrapped(mut self, wrapped: WrappedTools) -> Self {
+        self.wrapped = Some(Arc::new(wrapped));
+        self.rebuild_filter();
+        self
     }
 
     /// This interceptor measuring the copy's age, and timing its call-log
     /// records, with `clock` (tests drive the 30-second rule with it).
     pub fn with_clock(mut self, clock: Arc<dyn GatewayClock>) -> Self {
         self.policy_cache = Arc::new(PolicyCache::new(self.session.clone(), Arc::clone(&clock)));
-        self.tools_list = Arc::new(ToolsListFilter::with_policy_cache(
-            self.extension.clone(),
-            self.policy.clone(),
-            Arc::clone(&self.policy_cache),
-        ));
+        self.rebuild_filter();
         let path = self.call_log.path().map(std::path::Path::to_path_buf);
         self.call_log = Arc::new(CallLog::new(path, clock));
         self
@@ -399,6 +451,19 @@ impl Interceptor {
                 return error_reply(&Value::Null, PARSE_ERROR, &format!("not valid JSON: {err}"));
             }
         };
+        // A drift the relay found in the last `tools/list` answer is reported
+        // here, where the gateway has its channel to the daemon.
+        if let Some(report) = self.tools_list.take_drift_report() {
+            sink.report_drift(&self.extension, &self.session, &report).await;
+            if let Some(log) = self.call_log.path() {
+                let path = log.with_file_name(DRIFT_LOG_FILE);
+                if let Err(error) =
+                    append_drift_record(&path, &self.extension, &self.session, &report)
+                {
+                    tracing::warn!(path = %path.display(), error = %error, "the drift record could not be appended to");
+                }
+            }
+        }
         match &message {
             Value::Array(batch) => {
                 // A batched `tools/list` would be answered by a batch, which the
@@ -453,6 +518,38 @@ impl Interceptor {
         let Some(tool) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
             return error_reply(id, INVALID_PARAMS, "tools/call needs params.name");
         };
+        // A wrapped upstream server's tools carry the vendor's names; the call is
+        // judged as the operation the map gives that name, and a tool the map
+        // holds back (unmapped or drifted) or any call before the first
+        // `tools/list` is refused.
+        let operation;
+        let tool = match &self.wrapped {
+            None => tool,
+            Some(wrapped) => match wrapped.lookup(tool) {
+                Lookup::Operation(mapped) => {
+                    operation = mapped;
+                    operation.as_str()
+                }
+                Lookup::Held => {
+                    return tool_error(
+                        id,
+                        format!(
+                            "{tool} is not available: it is not classified by the Extension, or \
+                             it changed since the Extension classified it. It was not executed."
+                        ),
+                    );
+                }
+                Lookup::NotListed => {
+                    return tool_error(
+                        id,
+                        format!(
+                            "{tool} was not executed: this connector's tools have not been \
+                             listed yet. Send tools/list first."
+                        ),
+                    );
+                }
+            },
+        };
         let decision = evaluate_connector_tool(&self.policy, tool);
         // M7f: in a `third_party_no_store` session nothing restores a token, so
         // a call that would run (read-only) or be held (write-gated) on one is
@@ -486,17 +583,7 @@ impl Interceptor {
                 format!("{} The tool was not executed.", reason.describe(tool)),
             ),
             ConnectorToolDecision::WriteGated(rule) => {
-                let Some(session_id) = self.session.clone() else {
-                    return tool_error(
-                        id,
-                        format!(
-                            "{tool} is a write-gated tool and could not be held for approval: \
-                             this gateway runs without an Agent Harbor session (--session), and \
-                             a proposal is held only for a session the daemon knows. It was not \
-                             executed."
-                        ),
-                    );
-                };
+                let session_id = self.session.clone();
                 // The gateway judges only the tool capability, for the call's
                 // tool, of the rule's own capability (§ "What each effect does
                 // to a connector call"); the server judges the `escalate` ones.
@@ -624,18 +711,12 @@ impl Interceptor {
     }
 
     /// The call-log record of a forwarded read of `tool` under `capability`,
-    /// in the `session` context with the effect `unattended`, decided by the
-    /// copy at `revision` (none: no copy decided). Its time and outcome are
-    /// filled in when the call ends.
-    fn read_record(
-        &self,
-        session: Option<String>,
-        tool: &str,
-        capability: &str,
-        revision: Option<u64>,
-    ) -> CallRecord {
+    /// in the `session` context of this gateway's session with the effect
+    /// `unattended`, decided by the copy at `revision`. Its time and outcome
+    /// are filled in when the call ends.
+    fn read_record(&self, tool: &str, capability: &str, revision: u64) -> CallRecord {
         CallRecord {
-            session,
+            session: self.session.clone(),
             extension: self.extension.clone(),
             tool: tool.to_string(),
             capability: capability.to_string(),
@@ -662,25 +743,10 @@ impl Interceptor {
     ) -> LineAction {
         // The forwarded call is recorded when its answer comes, matched by
         // the id's JSON value ([`CallLog::answered`]): any id is forwarded, as
-        // before the policy layer, and recorded.
-        // A gateway launched without a session id holds no copy and keeps the
-        // behaviour from before the policy layer: the read is forwarded, and
-        // recorded with no session and no policy revision. Whether it should
-        // be refused instead is an open question of
-        // `specs/Department-SaaS-Connectors.md` § "Open questions for the
-        // operator".
+        // before the policy layer, and recorded. Every read is decided by the
+        // copy of the session's policy: there is no gateway without a session
+        // (§ "Every connector call has a session").
         //
-        // Under a third-party grant no copy is needed to refuse it: whatever
-        // the policy says, a connector read is never forwarded there (rule 10,
-        // below).
-        if self.session.is_none() {
-            if self.trust_class.third_party_no_store().is_some() {
-                return third_party_read_refusal(id, tool, capability, None);
-            }
-            self.call_log
-                .forwarded(id.clone(), self.read_record(None, tool, capability, None));
-            return LineAction::Forward(message.to_string());
-        }
         // Fail closed: without a copy (the policy could not be read) nothing
         // is forwarded as `unattended`.
         let copy = match self.policy_cache.fresh(source).await {
@@ -712,10 +778,8 @@ impl Interceptor {
         // `denied` (TPWI connector hosts rule 10; DSC M8 item 7).
         match connector_call_effect(decided.effect, &self.trust_class) {
             Effect::Unattended => {
-                self.call_log.forwarded(
-                    id.clone(),
-                    self.read_record(self.session.clone(), tool, capability, Some(revision)),
-                );
+                self.call_log
+                    .forwarded(id.clone(), self.read_record(tool, capability, revision));
                 LineAction::Forward(message.to_string())
             }
             Effect::Denied => tool_error(
@@ -734,7 +798,7 @@ impl Interceptor {
                     id,
                     tool,
                     capability,
-                    Some((revision, decided.key.as_str(), decided.effect)),
+                    (revision, decided.key.as_str(), decided.effect),
                 )
             }
             // Holding a read for approval needs `POST /api/v1/proposals` to
@@ -765,23 +829,19 @@ impl Interceptor {
 /// `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
 /// connector hosts (M8)", item 7). Until a held read can be executed
 /// (`POST /api/v1/proposals` accepts only write-gated tools) such a read is
-/// refused, not forwarded. `policy` is the copy's revision, key and effect
-/// when a copy decided, `None` when the gateway holds no copy.
+/// refused, not forwarded. `(revision, key, effect)` is what the copy of the
+/// session's policy decided.
 fn third_party_read_refusal(
     id: &Value,
     tool: &str,
     capability: &str,
-    policy: Option<(u64, &str, Effect)>,
+    (revision, key, effect): (u64, &str, Effect),
 ) -> LineAction {
-    let policy = policy
-        .map(|(revision, key, effect)| {
-            format!(
-                " The workspace's capability policy (revision {revision}, key {key}) makes it \
-                 {effect}; under a third-party grant its effect is approval.",
-                effect = effect.as_str()
-            )
-        })
-        .unwrap_or_default();
+    let policy = format!(
+        " The workspace's capability policy (revision {revision}, key {key}) makes it \
+         {effect}; under a third-party grant its effect is approval.",
+        effect = effect.as_str()
+    );
     tool_error(
         id,
         format!(
@@ -807,9 +867,14 @@ pub struct ToolsListFilter {
     extension: String,
     policy: ConnectorPolicy,
     /// The copy of the session's effective policy: a read-tier tool it denies
-    /// is not advertised.
-    policy_cache: Arc<PolicyCache>,
+    /// is not advertised. `None` for a filter that hides by the tiers alone.
+    policy_cache: Option<Arc<PolicyCache>>,
     state: std::sync::Mutex<ListState>,
+    /// For a wrapped upstream MCP server: the tools it lists are the vendor's,
+    /// judged through this map instead of by name.
+    wrapped: Option<Arc<WrappedTools>>,
+    /// The drift of the latest answer, until the interceptor reports it.
+    pending_drift: std::sync::Mutex<Option<String>>,
 }
 
 /// Which `tools/list` answers the relay is waiting for, keyed by
@@ -938,16 +1003,6 @@ fn without_terminator(mut bytes: &[u8]) -> &[u8] {
 }
 
 impl ToolsListFilter {
-    /// A filter for `policy` with nothing pending and no policy copy (it hides
-    /// no read-tier tool, so it needs no connector name to key a copy by).
-    pub fn new(policy: ConnectorPolicy) -> Self {
-        Self::with_policy_cache(
-            String::new(),
-            policy,
-            Arc::new(PolicyCache::new(None, Arc::new(SystemClock))),
-        )
-    }
-
     /// A filter for `policy`, of the connector Extension `extension`, that
     /// also hides the tools the copy in `policy_cache` denies (the copy is
     /// keyed by tool capability, which names the connector).
@@ -959,9 +1014,30 @@ impl ToolsListFilter {
         Self {
             extension,
             policy,
-            policy_cache,
+            policy_cache: Some(policy_cache),
             state: std::sync::Mutex::new(ListState::default()),
+            wrapped: None,
+            pending_drift: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Forgets what the wrapped server's last list allowed, if the filter has one.
+    fn forget_wrapped(&self) {
+        if let Some(wrapped) = &self.wrapped {
+            wrapped.forget();
+        }
+    }
+
+    /// This filter for a wrapped upstream MCP server.
+    fn with_wrapped_state(mut self, wrapped: Arc<WrappedTools>) -> Self {
+        self.wrapped = Some(wrapped);
+        self
+    }
+
+    /// The drift report of the latest answer, once: `None` when there is
+    /// none or it was taken.
+    fn take_drift_report(&self) -> Option<String> {
+        self.pending_drift.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, ListState> {
@@ -984,7 +1060,7 @@ impl ToolsListFilter {
         // sets", "Each operation's capability").
         let denied = |capability: &str, tier: &str| {
             let capability = operation_capability(&self.extension, capability, tool);
-            self.policy_cache.last().is_some_and(|copy| {
+            self.policy_cache.as_ref().and_then(|cache| cache.last()).is_some_and(|copy| {
                 copy.effect(&capability, tier)
                     .is_some_and(|decided| decided.effect == Effect::Denied)
             })
@@ -1088,6 +1164,7 @@ impl ToolsListFilter {
                 for key in batch.iter().filter_map(answered_key) {
                     if let Some(id) = state.take_pending(&key) {
                         answers_a_list = true;
+                        self.forget_wrapped();
                         replies.push(withheld(
                             &id,
                             "the connector answered it inside a batch, which the gateway does \
@@ -1113,7 +1190,12 @@ impl ToolsListFilter {
     /// own error answer is relayed as written (it lists nothing). Anything
     /// else is replaced by an error.
     fn filter_answer(&self, text: &str, id: &Value) -> String {
-        self.filtered(text).unwrap_or_else(|why| withheld(id, &why))
+        self.filtered(text).unwrap_or_else(|why| {
+            // A list withheld here was never judged, and the agent never saw
+            // it: the allowed set of an earlier list must not outlive it.
+            self.forget_wrapped();
+            withheld(id, &why)
+        })
     }
 
     fn filtered(&self, text: &str) -> std::result::Result<String, String> {
@@ -1137,14 +1219,49 @@ impl ToolsListFilter {
         let tools = result.get("tools").ok_or("its result.tools is missing")?;
         let tools: Vec<Box<RawValue>> = serde_json::from_str(tools.get())
             .map_err(|_| "its result.tools is not an array".to_string())?;
+        if let Some(wrapped) = &self.wrapped {
+            // The map is judged on the whole list: a page of it would look like
+            // a drift, so a paginated list is withheld.
+            if result.get("nextCursor").is_some_and(|cursor| cursor.get().trim() != "null") {
+                return Err(
+                    "a wrapped server's tools/list is paginated, which the gateway \
+                            does not support"
+                        .to_string(),
+                );
+            }
+            let objects: Vec<Value> = tools
+                .iter()
+                .filter_map(|tool| serde_json::from_str::<Value>(tool.get()).ok())
+                .filter(Value::is_object)
+                .collect();
+            match wrapped.observe(&objects) {
+                Ok(Some(drift)) => {
+                    *self.pending_drift.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(drift_report(wrapped.server(), &drift));
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    return Err(format!(
+                        "the wrapped server's tool list cannot be assessed ({why})"
+                    ));
+                }
+            }
+        }
         let kept: Vec<Box<RawValue>> = tools
             .into_iter()
             .filter(|tool| {
                 // Only an object with one string `name` can be classified (a
                 // derived struct would also accept the array `["name"]`).
                 tool.get().trim_start().starts_with('{')
-                    && serde_json::from_str::<ListedTool>(tool.get())
-                        .is_ok_and(|listed| self.advertises(&listed.name))
+                    && serde_json::from_str::<ListedTool>(tool.get()).is_ok_and(
+                        |listed| match &self.wrapped {
+                            None => self.advertises(&listed.name),
+                            Some(wrapped) => match wrapped.lookup(&listed.name) {
+                                Lookup::Operation(operation) => self.advertises(&operation),
+                                Lookup::Held | Lookup::NotListed => false,
+                            },
+                        },
+                    )
             })
             .collect();
         let encoding = |err: serde_json::Error| err.to_string();
@@ -1235,8 +1352,10 @@ pub struct GatewayArgs {
     /// The connector Extension whose `[connector_policy]` governs the tools
     #[arg(long, value_name = "NAME")]
     pub extension: String,
-    /// The requesting session, which every held proposal is bound to (the server
-    /// takes the workspace from it); without it write-gated calls are refused
+    /// The requesting session (required): its capability policy decides the
+    /// read-tier calls and every held proposal is bound to it (the server
+    /// takes the workspace from it). Without a non-blank one the gateway
+    /// refuses to start, naming the connector
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
     /// The session's trust class (`trusted-local` | `third-party-no-store`).
@@ -1262,6 +1381,25 @@ pub struct GatewayArgs {
     pub command: Vec<String>,
 }
 
+/// The session a gateway for the connector `extension` runs for: `session`
+/// without surrounding blanks, refused (naming the connector) when it is
+/// missing or blank (`specs/Department-SaaS-Connectors.md` § "Every connector
+/// call has a session", item 2). A connector call always belongs to a known
+/// session: the session's capability policy decides its reads and its
+/// write-gated calls are held for it, so a gateway without one could only
+/// forward calls no policy decided.
+pub fn require_gateway_session(extension: &str, session: Option<&str>) -> Result<String> {
+    match session.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Ok(id.to_string()),
+        None => bail!(
+            "refusing to start the connector gateway for '{extension}': it needs the Agent \
+             Harbor session its calls belong to (--session <ID>, not blank). The session's \
+             capability policy decides every read-tier call and every write-gated call is held \
+             for it, so the connector's server is not started without one"
+        ),
+    }
+}
+
 /// The `[connector_policy]` of the installed or built-in connector `name`.
 /// Refuses (rather than passing everything through) when there is none: a
 /// gateway with no policy would be no gateway.
@@ -1274,6 +1412,18 @@ pub fn load_connector_policy(name: &str) -> Result<ConnectorPolicy> {
 /// same name). The origin decides where the connector's server program is
 /// found ([`ah_extensions::gateway_launch::resolve_connector_server`]).
 pub fn load_connector(name: &str) -> Result<(ConnectorPolicy, ConnectorOrigin)> {
+    let (manifest, origin) = load_connector_manifest(name)?;
+    let policy = manifest
+        .connector_policy
+        .with_context(|| format!("Extension '{name}' declares no [connector_policy]"))?;
+    Ok((policy, origin))
+}
+
+/// The manifest of the connector `name` and where it resolved
+/// ([`load_connector`]).
+pub fn load_connector_manifest(
+    name: &str,
+) -> Result<(ah_extensions::ExtensionManifest, ConnectorOrigin)> {
     let store =
         InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots());
     let (manifest, source) = store
@@ -1287,10 +1437,17 @@ pub fn load_connector(name: &str) -> Result<(ConnectorPolicy, ConnectorOrigin)> 
         ExtensionSource::Builtin(_) => ConnectorOrigin::BuiltIn,
         ExtensionSource::Installed(_) => ConnectorOrigin::Installed,
     };
-    let policy = manifest
-        .connector_policy
-        .with_context(|| format!("Extension '{name}' declares no [connector_policy]"))?;
-    Ok((policy, origin))
+    Ok((manifest, origin))
+}
+
+/// The wrapped-server state of `manifest`, when its stdio server is a wrapped
+/// upstream MCP server (a `[[gate_mcp_tools]]` entry names it); `None` for any
+/// other connector.
+pub fn wrapped_tools_of(manifest: &ah_extensions::ExtensionManifest) -> Option<WrappedTools> {
+    manifest.mcp_servers.iter().find_map(|server| {
+        let map = ah_extensions::gate_mcp::ToolMap::for_server(manifest, &server.name);
+        (!map.is_empty()).then(|| WrappedTools::new(server.name.clone(), map))
+    })
 }
 
 /// The program the gateway starts for the connector `extension` whose server
@@ -1340,36 +1497,42 @@ impl GatewayArgs {
             third_party_grant_presence_from_env(),
         )
         .map_err(|refusal| anyhow::anyhow!("refusing to start the connector gateway: {refusal}"))?;
-        let (policy, origin) = load_connector(&self.extension)?;
-        let session = self.session.clone().filter(|id| !id.trim().is_empty());
+        // § "Every connector call has a session", item 2: before the
+        // connector is loaded or its server started, so nothing is forwarded.
+        let session = require_gateway_session(&self.extension, self.session.as_deref())?;
+        let (manifest, origin) = load_connector_manifest(&self.extension)?;
+        let wrapped = wrapped_tools_of(&manifest);
+        let policy = manifest.connector_policy.with_context(|| {
+            format!(
+                "Extension '{}' declares no [connector_policy]",
+                self.extension
+            )
+        })?;
         // Before the daemon is reached, so a built-in connector whose server
         // did not ship beside `ah` is refused without side effects.
         let (program, arguments) = self.command.split_first().context("no server command given")?;
         let program = connector_server_program(&self.extension, origin, program)?;
         let target = self.rest.client_or_start_local_daemon(&config.config).await?;
-        let mut interceptor = Interceptor::new(self.extension.clone(), policy, session.clone())
+        let mut interceptor = Interceptor::new(self.extension.clone(), policy, &session)?
             .with_trust_class(trust_class);
-        // The call log's directory: the one the launch names, else the
-        // session's own under the state root. A gateway with neither a
-        // session nor a named directory logs at `ah_audit` only.
-        let state_dir = match (self.session_state_dir.clone(), &session) {
-            (Some(dir), _) => Some(dir),
-            (None, Some(session)) => Some(super::gateway_policy::default_state_dir(
-                &crate::agent::start::ah_managed_state_root()?,
-                session,
-            )),
-            (None, None) => None,
-        };
-        if let Some(state_dir) = state_dir {
-            interceptor =
-                interceptor.with_call_log(state_dir.join(super::gateway_policy::CALL_LOG_FILE));
+        if let Some(wrapped) = wrapped {
+            interceptor = interceptor.with_wrapped(wrapped);
         }
+        // The call log's directory: the one the launch names, else the
+        // session's own under the state root.
+        let state_dir = match self.session_state_dir.clone() {
+            Some(dir) => dir,
+            None => super::gateway_policy::default_state_dir(
+                &crate::agent::start::ah_managed_state_root()?,
+                &session,
+            ),
+        };
+        let interceptor =
+            interceptor.with_call_log(state_dir.join(super::gateway_policy::CALL_LOG_FILE));
         let sink = RestProposalSink { target };
         // At start: read the session's effective policy. A read that fails is
         // logged, and the read-tier calls are refused until one succeeds.
-        if session.is_some() {
-            let _ = interceptor.policy_cache().fresh(&sink).await;
-        }
+        let _ = interceptor.policy_cache().fresh(&sink).await;
         run_proxy(
             &interceptor,
             &sink,
@@ -1888,8 +2051,9 @@ mod tests {
         Interceptor::new(
             "stripe-finance",
             connector_policy(STRIPE_FINANCE_TOML),
-            Some("session-1".to_string()),
+            "session-1",
         )
+        .expect("a session")
     }
 
     fn call(id: Value, tool: &str, arguments: Value) -> String {
@@ -1991,8 +2155,9 @@ mod tests {
         let mercury = Interceptor::new(
             "mercury-brex-treasury",
             connector_policy(MERCURY_TREASURY_TOML),
-            None,
-        );
+            "session-1",
+        )
+        .expect("a session");
         let answer = reply(
             &mercury
                 .on_agent_line(&call(json!(2), "mercury.wires.create", json!({})), &sink)
@@ -2034,45 +2199,39 @@ mod tests {
         );
     }
 
-    /// Operator decision B: a gateway with no session (or a blank one) cannot
-    /// hold a write-gated call, because the server holds proposals only for a
-    /// session it knows. The call is refused without asking the server and is
-    /// not forwarded; read-only calls are unaffected.
-    #[tokio::test]
-    async fn without_a_session_a_write_gated_call_is_refused_not_held() {
-        for session in [None, Some(String::new()), Some("  ".to_string())] {
-            let sink = RecordingSink::default();
-            let interceptor = Interceptor::new(
-                "stripe-finance",
-                connector_policy(STRIPE_FINANCE_TOML),
-                session.clone(),
-            );
-            let action = interceptor
-                .on_agent_line(
-                    &call(
-                        json!(8),
-                        "stripe.refunds.create",
-                        json!({ "amount_usd": 1 }),
-                    ),
-                    &sink,
-                )
-                .await;
-            let answer = reply(&action);
-            assert_eq!(answer["result"]["isError"], true, "{session:?}");
-            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
-            assert!(text.contains("without an Agent Harbor session"), "{text}");
-            assert!(text.contains("not executed"), "{text}");
+    /// `specs/Department-SaaS-Connectors.md` § "Every connector call has a
+    /// session", items 2 and 3: no interceptor exists without a session. A
+    /// missing or blank session is refused with an error naming the
+    /// connector, so there is no read path, and no call-log record, without
+    /// one.
+    #[test]
+    fn an_interceptor_without_a_session_cannot_be_built() {
+        for session in [None, Some(""), Some("  ")] {
+            let err = require_gateway_session("stripe-finance", session).expect_err("no session");
+            let message = format!("{err:#}");
             assert!(
-                sink.held.lock().unwrap().is_empty(),
-                "the server was not asked"
+                message.contains("stripe-finance") && message.contains("--session"),
+                "{session:?}: {message}"
             );
-            assert!(matches!(
-                interceptor
-                    .on_agent_line(&call(json!(9), "stripe.balance.get", json!({})), &sink)
-                    .await,
-                LineAction::Forward(_)
-            ));
+            if let Some(session) = session {
+                let err = Interceptor::new(
+                    "stripe-finance",
+                    connector_policy(STRIPE_FINANCE_TOML),
+                    session,
+                )
+                .err()
+                .expect("no interceptor without a session");
+                assert!(
+                    format!("{err:#}").contains("stripe-finance"),
+                    "{session:?}: {err:#}"
+                );
+            }
         }
+        assert_eq!(
+            require_gateway_session("stripe-finance", Some(" session-1 ")).unwrap(),
+            "session-1",
+            "the id is used as given, without the blanks around it"
+        );
     }
 
     /// The text of the tool error `action` answers.
@@ -2133,43 +2292,6 @@ mod tests {
             })
         );
         assert!(!text.contains("secret balance"), "no result is recorded");
-    }
-
-    /// A gateway without a session id keeps the behaviour from before the
-    /// policy layer: a read is forwarded without reading any policy, and
-    /// recorded with context `session`, effect `unattended`, and no session or
-    /// policy revision (`null`).
-    #[tokio::test]
-    async fn without_a_session_a_read_is_forwarded_and_logged_with_no_revision() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("calls.jsonl");
-        let sink = RecordingSink::with_entries(&[("payments.read", Effect::Denied)]);
-        let interceptor = Interceptor::new(
-            "stripe-finance",
-            connector_policy(STRIPE_FINANCE_TOML),
-            None,
-        )
-        .with_call_log(path.clone());
-        let action = interceptor
-            .on_agent_line(&call(json!(4), "stripe.balance.get", json!({})), &sink)
-            .await;
-        assert!(matches!(action, LineAction::Forward(_)), "{action:?}");
-        assert_eq!(sink.reads(), 0, "no policy is read without a session");
-        record_answers(
-            &interceptor.call_log(),
-            &BoundedLine::Line(br#"{"jsonrpc":"2.0","id":4,"result":{"content":[]}}"#.to_vec()),
-        );
-        let record: Value =
-            serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
-        assert_eq!(record["session"], Value::Null);
-        assert_eq!(record["policy_revision"], Value::Null);
-        assert_eq!(record["context"], "session");
-        assert_eq!(record["effect"], "unattended");
-        assert_eq!(
-            record["capability"],
-            "payments.read.stripe_finance.stripe_balance_get"
-        );
-        assert_eq!(record["outcome"], "ok");
     }
 
     /// A connector's error answer is a `tool_error`, and a call the connector
@@ -2395,8 +2517,9 @@ mod tests {
         Interceptor::new(
             extension,
             manifest.connector_policy.clone().expect("a connector policy"),
-            Some("session-1".to_string()),
+            "session-1",
         )
+        .expect("a session")
     }
 
     /// The copy is keyed by tool capability (`specs/Department-SaaS-Connectors.md`
@@ -2986,8 +3109,9 @@ done
         let mercury = Interceptor::new(
             "mercury-brex-treasury",
             connector_policy(MERCURY_TREASURY_TOML),
-            None,
-        );
+            "session-1",
+        )
+        .expect("a session");
         let input = format!(
             "{}{}",
             call_line(1, "mercury.wires.create", json!({ "amount": 1 })),
@@ -3547,8 +3671,9 @@ done
                     let mercury = Interceptor::new(
                         "mercury-brex-treasury",
                         connector_policy(MERCURY_TREASURY_TOML),
-                        None,
-                    );
+                        "session-1",
+                    )
+                    .expect("a session");
                     let tools = [
                         tool("mercury.wires.create"),
                         tool("mercury.accounts.list"),
@@ -3964,7 +4089,14 @@ done
                         "the late answer to a withheld list is dropped",
                     )?;
                     let unrelated = BoundedLine::Line(b"not JSON either".to_vec());
-                    let fresh = ToolsListFilter::new(connector_policy(STRIPE_FINANCE_TOML));
+                    let fresh = ToolsListFilter::with_policy_cache(
+                        "stripe-finance".to_string(),
+                        connector_policy(STRIPE_FINANCE_TOML),
+                        Arc::new(PolicyCache::new(
+                            "session-fresh".to_string(),
+                            Arc::new(SystemClock),
+                        )),
+                    );
                     log.ensure(
                         fresh.on_server_line(&unrelated)
                             == Relay::Unchanged(&b"not JSON either"[..]),
@@ -4040,24 +4172,13 @@ done
 
         /// A read-tier call the preset makes `unattended` (`standard`) is
         /// refused under a third-party grant, naming the rule; it reaches
-        /// neither the connector's server nor the proposal store. With no
-        /// session id (no copy of the policy) it is refused too.
+        /// neither the connector's server nor the proposal store. (A gateway
+        /// always has a session, § "Every connector call has a session".)
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_third_party_grant_refuses_an_unattended_connector_read() {
-            for (label, interceptor) in [
-                ("with a session", under(ThirdPartyGrantPresence::Present)),
-                (
-                    "without a session",
-                    Interceptor::new(
-                        "stripe-finance",
-                        connector_policy(STRIPE_FINANCE_TOML),
-                        None,
-                    )
-                    .with_trust_class(SessionTrustClass::for_session(
-                        ThirdPartyGrantPresence::Present,
-                    )),
-                ),
-            ] {
+            for (label, interceptor) in
+                [("with a session", under(ThirdPartyGrantPresence::Present))]
+            {
                 let sink = RecordingSink::with_entries(&[("tier:read_only", Effect::Unattended)]);
                 let input = format!(
                     "{}{}",

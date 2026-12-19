@@ -77,6 +77,11 @@ pub struct LauncherConfig {
     pub mmap_exec_policy: MmapExecPolicy,
     /// Allowlist for exec mmaps (used when policy is deny-with-allowlist)
     pub mmap_exec_allowlist: Vec<String>,
+    /// MACSB-AREQ5: exact device paths of the workload's own terminal, on
+    /// which it may issue the terminal ioctls (set raw mode, read the window
+    /// size; `ah_sandbox_macos::TERMINAL_IOCTL_COMMANDS`).
+    /// See [`LauncherConfig::allow_inherited_terminal`].
+    pub allow_terminal_ioctl: Vec<String>,
     /// Command to exec (first is program)
     pub command: Vec<String>,
     /// A complete SBPL profile to apply **verbatim**, in place of the one
@@ -119,6 +124,7 @@ impl LauncherConfig {
             allow_file_map: false,
             mmap_exec_policy: MmapExecPolicy::Allow,
             mmap_exec_allowlist: Vec::new(),
+            allow_terminal_ioctl: Vec::new(),
             command,
             profile: None,
         }
@@ -231,6 +237,97 @@ impl LauncherConfig {
         self.mmap_exec_allowlist = entries.into_iter().map(Into::into).collect();
         self
     }
+
+    /// MACSB-AREQ5: allow the terminal ioctls
+    /// (`ah_sandbox_macos::TERMINAL_IOCTL_COMMANDS`) on the terminal device at
+    /// exactly `path`.
+    pub fn allow_terminal(mut self, path: impl Into<String>) -> Self {
+        let path = path.into();
+        if !self.allow_terminal_ioctl.contains(&path) {
+            self.allow_terminal_ioctl.push(path);
+        }
+        self
+    }
+
+    /// MACSB-AREQ5: allow the terminal ioctls on the terminal the workload
+    /// inherits from this process: the device behind each standard stream
+    /// that is a terminal, and `/dev/tty` when this process has a controlling
+    /// terminal. Only the commands in
+    /// `ah_sandbox_macos::TERMINAL_IOCTL_COMMANDS` are allowed; `TIOCSTI`,
+    /// which would let the workload type into a terminal that an unsandboxed
+    /// shell reads, stays refused.
+    ///
+    /// The workload runs with this process's standard streams (both launch
+    /// paths), so these are the terminals it will hold. An interactive agent
+    /// switches its terminal to raw mode with `tcsetattr(3)`, an ioctl the
+    /// profile's `(deny default)` otherwise refuses; the terminal then keeps
+    /// canonical mode with echo, and the kernel echoes what is typed (mouse
+    /// reports included) instead of passing it on as it arrives. No other
+    /// terminal is named, so the workload still cannot change another one.
+    #[cfg(unix)]
+    pub fn allow_inherited_terminal(self) -> Self {
+        inherited_terminal_paths(&[libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO])
+            .into_iter()
+            .fold(self, LauncherConfig::allow_terminal)
+    }
+}
+
+/// The device paths a workload inheriting the descriptors `fds` reaches its
+/// terminal by: each of `fds` that is a terminal, by its device name
+/// (`ttyname_r(3)`), then `/dev/tty` when this process has a controlling
+/// terminal. Seatbelt checks an ioctl against the path its descriptor was
+/// opened by, so a program that opens `/dev/tty` itself needs that name
+/// allowed as well; `/dev/tty` only ever reaches the opener's own controlling
+/// terminal. Each path is listed once, in that order.
+#[cfg(unix)]
+pub fn inherited_terminal_paths(fds: &[std::os::fd::RawFd]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for &fd in fds {
+        // SAFETY: `isatty` only inspects the descriptor number.
+        if unsafe { libc::isatty(fd) } != 1 {
+            continue;
+        }
+        let mut name = [0 as libc::c_char; 256];
+        // SAFETY: `name` is writable for its whole length, which is passed.
+        if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+            continue;
+        }
+        // SAFETY: on success `ttyname_r` wrote a NUL-terminated string.
+        let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_string_lossy();
+        // A device path never holds a quote or a backslash; one that did
+        // could not be written as an SBPL string literal as it is.
+        if path.starts_with("/dev/")
+            && !path.contains(['"', '\\'])
+            && !paths.iter().any(|p| *p == path)
+        {
+            paths.push(path.into_owned());
+        }
+    }
+    if has_controlling_terminal() {
+        paths.push("/dev/tty".to_string());
+    }
+    paths
+}
+
+/// Whether this process has a controlling terminal: `/dev/tty` opens only
+/// then (`tty(4)`). `O_NONBLOCK` keeps the probe from waiting on a modem line,
+/// and `O_CLOEXEC` keeps a child another thread spawns meanwhile from
+/// inheriting the descriptor.
+#[cfg(unix)]
+fn has_controlling_terminal() -> bool {
+    // SAFETY: a NUL-terminated literal path; the descriptor is closed below.
+    let fd = unsafe {
+        libc::open(
+            c"/dev/tty".as_ptr(),
+            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: `fd` was just opened by this function and is not used again.
+    unsafe { libc::close(fd) };
+    true
 }
 
 /// Launch a process in a macOS sandbox
@@ -373,6 +470,14 @@ fn resolve_program(config: &LauncherConfig) -> Result<PathBuf> {
 
 /// The Seatbelt profile `config` describes, as [`launch_in_sandbox`] applies
 /// it and [`stand_in_command`] hands to `sandbox-exec`.
+/// The Seatbelt profile (SBPL text) [`launch_in_sandbox`] applies for
+/// `config`, for a caller that checks what its configuration denies or allows
+/// without launching anything.
+#[cfg(target_os = "macos")]
+pub fn seatbelt_profile_text(config: &LauncherConfig) -> String {
+    seatbelt_profile(config).build()
+}
+
 #[cfg(target_os = "macos")]
 fn seatbelt_profile(config: &LauncherConfig) -> SbplBuilder {
     let mut builder = SbplBuilder::new();
@@ -421,6 +526,9 @@ fn seatbelt_profile(config: &LauncherConfig) -> SbplBuilder {
     // MACSB-AREQ2: the loopback carve-outs of a network-denied profile
     // (ignored by the builder when the network is allowed).
     builder = builder.allow_loopback_tcp_ports(config.allow_loopback_tcp_ports.iter().copied());
+    for terminal in &config.allow_terminal_ioctl {
+        builder = builder.allow_terminal_ioctl(terminal.clone());
+    }
     if config.harden_process {
         builder = builder.harden_process_info();
         // Note: allow_signal_same_group() generates invalid SBPL, skipping for now

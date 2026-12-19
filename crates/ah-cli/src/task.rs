@@ -482,8 +482,12 @@ pub struct TaskCreateArgs {
     #[arg(long = "voice-prompt-file", value_name = "FILE")]
     pub voice_prompt_file: Option<PathBuf>,
 
-    /// Require a transcribed voice prompt to start with this leader phrase,
-    /// strip it, and use the remainder as the task prompt.
+    /// Require a transcribed voice prompt to start with this leader phrase
+    /// and strip it. A leader phrase marks ambient speech (what an always-on
+    /// microphone heard), so this only transcribes: it needs
+    /// `--print-voice-prompt`. A task is created from ambient speech only by
+    /// the desktop listener, after a person confirms its read-back on the
+    /// device (specs/Slint-Tier1-Launcher-PRD.md, "Always-On Leader Keyword").
     #[arg(long = "voice-required-leader", value_name = "TEXT")]
     pub voice_required_leader: Option<String>,
 
@@ -544,6 +548,14 @@ pub struct TaskCreateArgs {
     /// See `specs/Inbox-Prioritization.md`.
     #[arg(long = "priority", value_enum, value_name = "LEVEL")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+
+    /// The task's completion criteria (`specs/Task-Completion-Criteria.md`):
+    /// a file holding the REST `completionCriteria` object, read as TOML when
+    /// its name ends in `.toml` and as JSON otherwise. Sent with the task to
+    /// the server, which evaluates it at every turn end and exit. Refused with
+    /// the local route, whose task manager does not evaluate criteria.
+    #[arg(long = "completion-criteria", value_name = "FILE")]
+    pub completion_criteria: Option<PathBuf>,
 
     /// When the Manager evaluates a waiting item: `elapsed` (the
     /// elapsed-time schedule), `cache-deadline` (shortly before the
@@ -841,6 +853,7 @@ impl Default for TaskCreateArgs {
     fn default() -> Self {
         Self {
             branch: None,
+            completion_criteria: None,
             prompt: None,
             prompt_file: None,
             prompt_editor: PromptEditor::default(),
@@ -1165,6 +1178,14 @@ impl TaskCreateArgs {
                 Some(base_url) => TaskExecutionRoute::Server {
                     base_url: Some(base_url),
                 },
+                // A task with completion criteria runs on this machine's
+                // daemon, whose executor holds the agent's process and can
+                // evaluate them; the local route's agent belongs to a
+                // terminal pane no Agent Harbor process holds
+                // (Task-Completion-Criteria.md TCC-AREQ1).
+                None if self.completion_criteria.is_some() => {
+                    TaskExecutionRoute::Server { base_url: None }
+                }
                 None => TaskExecutionRoute::Local,
             },
         })
@@ -1261,6 +1282,29 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// The completion criteria `--completion-criteria` names, read and
+    /// validated (`specs/Task-Completion-Criteria.md` TCC-AREQ1, TCC-AREQ2).
+    /// `None` without the flag. The local route is refused rather than
+    /// ignored: its task manager does not evaluate criteria, so a task that
+    /// declared them would run as if it had not.
+    fn completion_criteria_for(
+        &self,
+        route: &TaskExecutionRoute,
+    ) -> Result<Option<ah_rest_api_contract::CompletionCriteria>> {
+        let Some(path) = self.completion_criteria.as_deref() else {
+            return Ok(None);
+        };
+        if matches!(route, TaskExecutionRoute::Local) {
+            anyhow::bail!(
+                "--completion-criteria cannot run with --execution local: the local route's agent \
+                 runs in a terminal pane that no Agent Harbor process holds, so nothing could stop \
+                 it and complete the task when the criteria are met. Without --execution local \
+                 the task runs on this machine's daemon, which evaluates them"
+            );
+        }
+        read_completion_criteria_file(path).map(Some)
+    }
+
     /// The fleet requirement this invocation expresses, if any.
     ///
     /// `None` when no executor was named, so a task with no placement
@@ -1354,6 +1398,7 @@ impl TaskCreateArgs {
             priority: Some(priority),
             origin_front_end: Some(crate::origin_front_end::from_environment()),
             allowed_tools: None,
+            completion_criteria: None,
         }
     }
 
@@ -1386,6 +1431,11 @@ impl TaskCreateArgs {
             priority,
             auto_answer_timing,
         );
+        // A server request: the server evaluates the criteria (TCC-AREQ1).
+        request.completion_criteria = match self.completion_criteria.as_deref() {
+            Some(path) => Some(read_completion_criteria_file(path)?),
+            None => None,
+        };
         // `question_automation.mode` (written by `ah workspace init
         // --template zero-human-*`): under `oracle-consensus` no
         // clarifying question may wait in the human Inbox, so the mode
@@ -1545,6 +1595,8 @@ impl TaskCreateArgs {
         if self.print_voice_prompt {
             return self.print_voice_prompt().await;
         }
+        // Refused before anything is resolved, detached or started.
+        self.refuse_ambient_voice_request()?;
 
         // The session a detached launch registers records its priority before
         // the child runs, so the level is resolved here too (`--priority` >
@@ -1621,6 +1673,7 @@ impl TaskCreateArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            continuous_snapshots: None,
             final_message: None,
             priority: Some(detach_priority),
             description: None,
@@ -1752,6 +1805,9 @@ impl TaskCreateArgs {
             &resolved_config.provenance,
             &execution_route,
         )?;
+        // `--completion-criteria`: read and validated before any side effect,
+        // and refused where nothing would evaluate it.
+        self.completion_criteria_for(&execution_route)?;
 
         // Dry-run: print the resolved execution plan and exit before any mutations.
         if self.dry_run {
@@ -2202,6 +2258,7 @@ impl TaskCreateArgs {
                 history_exposed_repositories: Vec::new(),
                 priority: session_priority,
                 origin_front_end: Default::default(),
+                workspace_facts: None,
                 governing_data_sources: Vec::new(),
             };
 
@@ -3009,9 +3066,29 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    /// `--voice-required-leader` marks the request as ambient: speech an
+    /// always-on microphone heard, which anyone in the room or a recording
+    /// can produce. The CLI never creates a task from it. The desktop
+    /// listener transcribes with `--print-voice-prompt`, reads the command
+    /// back, and only after a person confirms it on the device runs `ah task
+    /// create --prompt=<read-back text>`, a typed request with the same
+    /// authority as any other.
+    fn refuse_ambient_voice_request(&self) -> Result<()> {
+        if self.voice_required_leader.is_some() && !self.print_voice_prompt {
+            anyhow::bail!(
+                "Error: --voice-required-leader marks an ambient voice request, which \
+                 creates no task: use it with --print-voice-prompt, and create the task \
+                 from the transcript once a person confirms its read-back"
+            );
+        }
+        Ok(())
+    }
+
     /// Get prompt content from --prompt, --prompt-file, --voice-input, or
     /// --voice-prompt-file options
     async fn get_prompt_content(&self) -> Result<Option<String>> {
+        // Every path that turns a voice prompt into a task reads it here.
+        self.refuse_ambient_voice_request()?;
         if let Some(prompt) = &self.prompt {
             Ok(Some(prompt.clone()))
         } else if let Some(file_path) = &self.prompt_file {
@@ -4037,6 +4114,103 @@ impl TaskResumeArgs {
     }
 }
 
+/// Read a completion-criteria file (`--completion-criteria`,
+/// `specs/Task-Completion-Criteria.md` TCC-AREQ1): TOML when its name ends in
+/// `.toml`, JSON otherwise, with the REST field names, validated as the server
+/// validates it so a malformed criterion fails before anything is created.
+pub(crate) fn read_completion_criteria_file(
+    path: &Path,
+) -> Result<ah_rest_api_contract::CompletionCriteria> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read the completion criteria {}", path.display()))?;
+    let is_toml = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"));
+    let criteria: ah_rest_api_contract::CompletionCriteria = if is_toml {
+        toml::from_str(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a completion criteria TOML file: {error}",
+                path.display()
+            )
+        })?
+    } else {
+        serde_json::from_str(&text).map_err(|error| {
+            anyhow::anyhow!(
+                "{} is not a completion criteria JSON file: {error}",
+                path.display()
+            )
+        })?
+    };
+    criteria
+        .validate()
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
+    Ok(criteria)
+}
+
+#[cfg(test)]
+mod completion_criteria_flag_tests {
+    use super::*;
+
+    /// TCC-AREQ1: the flag's file is read as JSON or, by its extension, as
+    /// TOML with the REST field names; a malformed one is refused before
+    /// anything is created, and the local route refuses the flag.
+    #[test]
+    fn test_tcc_the_criteria_file_is_read_validated_and_needs_the_server_route() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let json = dir.path().join("criteria.json");
+        std::fs::write(
+            &json,
+            r#"{"requiredPaths":["report.md"],"validator":{"argv":["true"]},"maxAttempts":2}"#,
+        )
+        .expect("write json");
+        let toml_file = dir.path().join("criteria.toml");
+        std::fs::write(
+            &toml_file,
+            "requiredPaths = [\"report.md\"]\nmaxAttempts = 2\n\n[validator]\nargv = [\"true\"]\n",
+        )
+        .expect("write toml");
+        let from_json = read_completion_criteria_file(&json).expect("valid JSON criteria");
+        let from_toml = read_completion_criteria_file(&toml_file).expect("valid TOML criteria");
+        assert_eq!(from_json, from_toml);
+        assert_eq!(from_json.effective_max_attempts(), 2);
+
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, r#"{"requiredPaths":["../outside"]}"#).expect("write bad");
+        let error = read_completion_criteria_file(&bad)
+            .expect_err("a path that leaves the workspace")
+            .to_string();
+        assert!(
+            error.contains("completionCriteria.requiredPaths[0]"),
+            "{error}"
+        );
+
+        let args = TaskCreateArgs {
+            completion_criteria: Some(json),
+            ..TaskCreateArgs::default()
+        };
+        let refused = args
+            .completion_criteria_for(&TaskExecutionRoute::Local)
+            .expect_err("the local route does not evaluate criteria");
+        assert!(
+            refused.to_string().contains("--execution local"),
+            "{refused}"
+        );
+        // With no route asked for and no server named, criteria pick this
+        // machine's daemon rather than the local route.
+        let route = args.resolve_execution_route(&serde_json::json!({})).expect("route");
+        assert!(
+            matches!(route, TaskExecutionRoute::Server { base_url: None }),
+            "{route:?}"
+        );
+        assert!(
+            args.completion_criteria_for(&TaskExecutionRoute::Server { base_url: None })
+                .expect("server route")
+                .is_some()
+        );
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::items_after_test_module)]
 mod tests {
@@ -4961,6 +5135,7 @@ fi
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         }
     }
 
@@ -5042,6 +5217,8 @@ fi
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        // The leader phrase is the always-on handoff, which only transcribes.
+        args.print_voice_prompt = true;
 
         let content = args
             .get_prompt_content()
@@ -5091,15 +5268,15 @@ fi
         fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
             .expect("write task test log");
 
+        // An explicit voice file (no leader phrase): the user's own request.
         let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
             std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
-                "Harbor, please launch the transcribed task",
+                "launch the transcribed task",
             )),
         );
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
-        args.voice_required_leader = Some("Harbor, please".to_string());
         args.branch = Some("voice-prompt-launch-test".to_string());
         args.non_interactive = true;
         args.push_to_remote = Some("false".to_string());
@@ -5172,7 +5349,6 @@ fi
         let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
-        args.voice_required_leader = Some("Harbor, please".to_string());
         args.branch = Some("voice-prompt-transcription-failure-test".to_string());
         args.non_interactive = true;
         args.push_to_remote = Some("false".to_string());
@@ -5204,6 +5380,107 @@ fi
                 .len(),
             0,
             "routing must not create a session after transcription failure; log={}",
+            log_path.display()
+        );
+        drop(ah_home_dir);
+    }
+
+    /// The CLI entry refuses an ambient voice request,
+    /// `ah task create --voice-prompt-file <wav> --voice-required-leader
+    /// <phrase>` (the always-on listener's old handoff), without creating a
+    /// session, although the transcript opens with the leader phrase and the
+    /// manager would launch it. Red at e7c6710207, where this invocation
+    /// created the task: it was the always-on listener's handoff. A local
+    /// process gains nothing by invoking the CLI with the ambient flag: the
+    /// only task a voice request yields is the one the listener creates
+    /// after a person confirms its read-back, as a typed `--prompt`.
+    /// Falsifying mutation: drop the `refuse_ambient_voice_request`
+    /// calls from `run` and `get_prompt_content` (the task is then launched
+    /// with the prompt "launch the ambient task").
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn ambient_voice_request_creates_no_task() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let ah_home_dir = reset_ah_home().expect("reset AH_HOME for ambient voice test");
+        let (_temp_home, repo_dir, _remote_dir) =
+            setup_git_repo_integration().expect("setup ambient voice git repo");
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("ambient-voice-request.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode ambient voice test WAV");
+        fs::write(&audio_path, wav_data).expect("write ambient voice test WAV");
+
+        let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-cli-task");
+        fs::create_dir_all(&log_dir).expect("create task test log directory");
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "ambient_voice_request_creates_no_task-{}-{timestamp}.log",
+            std::process::id(),
+        ));
+        fs::write(&log_path, format!("audio_path={}\n", audio_path.display()))
+            .expect("write task test log");
+
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
+                "Harbor, please launch the ambient task",
+            )),
+        );
+        let _mock_manager_guard = EnvVarGuard::set_str("AH_TASK_FORCE_MOCK_MANAGER", "1");
+        let audio_arg = audio_path.to_string_lossy().into_owned();
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "voice-ambient-refusal-test",
+                "--voice-prompt-file",
+                audio_arg.as_str(),
+                "--voice-required-leader",
+                "Harbor, please",
+                "--non-interactive",
+                "--push-to-remote",
+                "false",
+                "--yes",
+            ])
+        })
+        .expect("the ambient handoff parses");
+        let args = match cli.command {
+            Some(crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            }) => *args,
+            _ => panic!("expected `ah task create`; log={}", log_path.display()),
+        };
+
+        let err = args
+            .run(
+                None,
+                Some(repo_dir.path().to_string_lossy().to_string()),
+                crate::tui::FsSnapshotsType::Disable,
+                false,
+            )
+            .await
+            .expect_err("an ambient voice request must not create a task");
+        let message = format!("{err:#}");
+        let record = format!("audio_path={}\nerror={message}\n", audio_path.display());
+        fs::write(&log_path, record).expect("write task test log");
+        assert!(
+            message.contains("--voice-required-leader marks an ambient voice request"),
+            "unexpected refusal: {message}; log={}",
+            log_path.display()
+        );
+        let db = open_task_tracking_database_for_test().await;
+        let tenant = ah_local_db::TenantContext::default();
+        assert_eq!(
+            ah_local_db::SessionStore::new(db.pool(), &tenant)
+                .list()
+                .await
+                .expect("list sessions after the ambient refusal")
+                .len(),
+            0,
+            "an ambient voice request created a session; log={}",
             log_path.display()
         );
         drop(ah_home_dir);
@@ -5261,6 +5538,8 @@ kind = "fixture"
         let mut args = base_task_args();
         args.voice_prompt_file = Some(audio_path);
         args.voice_required_leader = Some("Harbor, please".to_string());
+        // The leader phrase is the always-on handoff, which only transcribes.
+        args.print_voice_prompt = true;
 
         let prompt_content = args
             .get_prompt_content()
@@ -6851,6 +7130,7 @@ Ensure MFA is enforced
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         };
 
         // This should not panic - the tilde expansion should work
@@ -7009,6 +7289,7 @@ Ensure MFA is enforced
             detach: crate::common_agent_flags::DetachFlags::default(),
             priority: None,
             auto_answer_timing: None,
+            completion_criteria: None,
         };
 
         // Verify the absolute path doesn't need expansion

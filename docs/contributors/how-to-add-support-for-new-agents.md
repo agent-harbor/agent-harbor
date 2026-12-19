@@ -28,8 +28,10 @@ enumerates — not merely when the adapter compiles. At minimum:
   credential-switch probe, and the spec has a `Credential switching`
   section with the results per version range and the selected strategy
   (see [section 13.2](#132-credential-switching-measurement-required)).
-- **Session pipeline**: Session file watcher, output matcher (if Native TUI),
-  session writer + `SessionForker::register_writer`, and `message_detector` wiring.
+- **Session pipeline**: output matcher (if Native TUI) and `message_detector` wiring;
+  for an agent that writes session files, a session file watcher (section 10) and a
+  session writer + `SessionForker::register_writer` (section 11). An agent that
+  writes none says so in its agent spec, with the evidence, and ships neither.
 - **Question automation & capability model** (see [section 9.5](#95-agent-question-automation--capability-model)):
   a `QuestionAgent` variant mapping to the agent's `AgentSoftware`; honest
   version-scoped capability + mode descriptors; a native-TUI recognizer verdict;
@@ -1078,8 +1080,8 @@ For a worked example campaign file, copy
 ## Phase 4: Session Pipeline (sections 9–11, M8–M10)
 
 - [ ] Output matcher + `message_detector.rs` wiring (Native TUI; skip if ACP-only with no PTY path)
-- [ ] Session file watcher with `tool_id` population for event fusion
-- [ ] Session writer + `SessionForker::register_writer` on production paths
+- [ ] Session file watcher with `tool_id` population for event fusion (if the agent writes session files)
+- [ ] Session writer + `SessionForker::register_writer` on production paths (if the agent writes session files)
 - [ ] `docs/research/<Agent>-Session-File-Format.md`
 - [ ] Question automation & capability model (section 9.5): `QuestionAgent` variant +
       `software_key`; honest `AgentCapability` + `AgentModeDescriptor` entries; native-TUI

@@ -12,14 +12,15 @@
 //! by keywords alone although vectors were asked for, it says so on stderr,
 //! with the reason (SI-AREQ1).
 //!
-//! Inside a Reprobuild workspace it searches every repository of the
-//! workspace with one query, and names the repository of each result
-//! (SI-AREQ4, `specs/Semantic-Index.md` § Workspace Search).
+//! Inside a Reprobuild workspace it searches the workspace's first-party
+//! repositories with one query, and names the repository of each result
+//! (SI-AREQ4, SEC-965, `specs/Semantic-Index.md` § Workspace Search).
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
 use ah_config_types::semantic_index::{SemanticIndexLayer, resolve_semantic_index};
 use ah_process_output::ReliableOutput as _;
+use ah_semantic_index::index_db::IndexDb;
 use ah_semantic_index::settings::{ProcessSecrets, SearchSettings};
 use ah_semantic_index::workspace::{
     Repository, WorkspaceIndex, WorkspaceReport, default_index_dir, index_file_name,
@@ -230,7 +231,7 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> 
     for line in &settings.ignored {
         eprintln!("warning: {line}");
     }
-    let scope = SearchScope::of(repo_root);
+    let scope = SearchScope::of(repo_root)?;
     match &args.command {
         Some(SearchCommands::Reindex { stats, rebuild }) => {
             run_reindex(&scope, &settings, *stats, *rebuild).await
@@ -254,41 +255,134 @@ pub async fn run(args: &SearchArgs, repo_root: &Path, config: &ConfigResult) -> 
 }
 
 /// What a documentation search covers.
+#[derive(Debug, PartialEq, Eq)]
 pub enum SearchScope {
-    /// One repository, with its index at `db-path` under its root.
-    Repository(PathBuf),
-    /// Every repository of a Reprobuild workspace, each with its index in
-    /// the user cache.
+    /// One repository, with its index at `db-path` under its root: inside
+    /// its state directory and reached without following a link, unless a
+    /// trusted scope named the path ([`SearchSettings::index_db`]).
+    Repository {
+        root: PathBuf,
+        /// Directories its scan does not read into, even through a link: in
+        /// a workspace, every repository that is not searched and the
+        /// workspace's `third-party/`.
+        excluded: Vec<PathBuf>,
+    },
+    /// The first-party repositories of a Reprobuild workspace, each with its
+    /// index in the user cache.
     Workspace {
         root: PathBuf,
         repositories: Vec<Repository>,
+        /// As for [`SearchScope::Repository`]: the workspace's other
+        /// repositories and its `third-party/`, which no scan reads into.
+        excluded: Vec<PathBuf>,
     },
 }
 
 /// The file that marks the root of a Reprobuild workspace.
 const WORKSPACE_MARKER: &str = "repro-workspace.toml";
 
+/// The directory of a workspace that holds checkouts of other projects. No
+/// repository under it is searched, whatever the listing says.
+const THIRD_PARTY_DIR: &str = "third-party";
+
 impl SearchScope {
-    /// The scope of a search run at `start`: the workspace of the nearest
-    /// directory at or above it holding `repro-workspace.toml`, else the
-    /// repository at `start`. A workspace whose repositories cannot be
-    /// listed is searched as the repository at `start`, and that is said
-    /// on stderr.
-    pub fn of(start: &Path) -> Self {
+    /// The scope of a search run at `start`: the first-party repositories of
+    /// the workspace of the nearest directory at or above it holding
+    /// `repro-workspace.toml`, else the repository at `start`. A workspace
+    /// whose repositories cannot be listed, or that marks none first-party,
+    /// is searched as the repository at `start` alone, and that is said on
+    /// stderr. Either way no scan reads into the workspace's other
+    /// repositories or its `third-party/`.
+    ///
+    /// # Errors
+    ///
+    /// `start` is under a `third-party/` directory of the workspace.
+    pub fn of(start: &Path) -> anyhow::Result<Self> {
         let Some(root) = start.ancestors().find(|dir| dir.join(WORKSPACE_MARKER).is_file()) else {
-            return Self::Repository(start.to_path_buf());
+            return Ok(Self::Repository {
+                root: start.to_path_buf(),
+                excluded: Vec::new(),
+            });
         };
-        match workspace_repositories(root) {
-            Ok(repositories) => Self::Workspace {
-                root: root.to_path_buf(),
-                repositories,
-            },
-            Err(why) => {
-                eprintln!("note: searching this repository only: {why}");
-                Self::Repository(start.to_path_buf())
-            }
-        }
+        let listing = workspace_repositories(root).unwrap_or_else(|why| WorkspaceListing {
+            searched: Vec::new(),
+            excluded: Vec::new(),
+            unlisted: Some(why),
+        });
+        Self::in_workspace(root, start, listing)
     }
+
+    /// [`Self::of`] for `start` in the workspace at `root`, whose
+    /// repositories are `listing`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::of`].
+    pub fn in_workspace(
+        root: &Path,
+        start: &Path,
+        listing: WorkspaceListing,
+    ) -> anyhow::Result<Self> {
+        if under_third_party(root, start) {
+            anyhow::bail!(
+                "{} is under a {THIRD_PARTY_DIR}/ directory of the workspace, which `ah search` \
+                 does not search",
+                start.display()
+            );
+        }
+        let third_party = root.join(THIRD_PARTY_DIR);
+        let excluded: Vec<PathBuf> = listing
+            .excluded
+            .iter()
+            .map(|repository| repository.root.clone())
+            .chain(std::iter::once(third_party))
+            .collect();
+        if listing.searched.is_empty() {
+            let why = listing.unlisted.unwrap_or_else(|| {
+                "the workspace lists no checked-out repository as first-party".into()
+            });
+            eprintln!("note: searching this repository only: {why}");
+            return Ok(Self::Repository {
+                root: start.to_path_buf(),
+                excluded,
+            });
+        }
+        Ok(Self::Workspace {
+            root: root.to_path_buf(),
+            repositories: listing.searched,
+            excluded,
+        })
+    }
+}
+
+/// Whether `start`, as given or with its links resolved, is under a
+/// `third-party/` directory of the workspace at `root`, at any depth.
+fn under_third_party(root: &Path, start: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    [
+        (start.to_path_buf(), root.to_path_buf()),
+        (canonical(start), canonical(root)),
+    ]
+    .iter()
+    .any(|(start, root)| {
+        start.strip_prefix(root).is_ok_and(|relative| {
+            relative.components().any(|component| component.as_os_str() == THIRD_PARTY_DIR)
+        })
+    })
+}
+
+/// The checked-out repositories of a workspace, as its listing sorts them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceListing {
+    /// The repositories a workspace search covers: those the listing marks
+    /// first-party, outside `third-party/`.
+    pub searched: Vec<Repository>,
+    /// Every other checked-out repository. Their text is never searched,
+    /// and no scan reads into them.
+    pub excluded: Vec<Repository>,
+    /// Why the workspace's repositories could not be listed, if they could
+    /// not.
+    pub unlisted: Option<String>,
 }
 
 /// The checked-out repositories of the workspace at `root`, as Reprobuild
@@ -299,7 +393,7 @@ impl SearchScope {
 ///
 /// `repro` cannot be run or fails, its output is not the listing, or the
 /// listing has no checked-out repository.
-pub fn workspace_repositories(root: &Path) -> Result<Vec<Repository>, String> {
+pub fn workspace_repositories(root: &Path) -> Result<WorkspaceListing, String> {
     let output = std::process::Command::new("repro")
         .args([
             "ws",
@@ -323,13 +417,28 @@ pub fn workspace_repositories(root: &Path) -> Result<Vec<Repository>, String> {
     parse_repository_listing(&output.stdout, root)
 }
 
+/// Whether the listing's `path` (relative to the workspace root) may be
+/// searched: a plain relative path, with no `..`, and not under
+/// `third-party/` at any depth.
+fn searchable_path(path: &str) -> bool {
+    let path = Path::new(path);
+    path.components().count() > 0
+        && path.components().all(|component| match component {
+            std::path::Component::Normal(name) => name != THIRD_PARTY_DIR,
+            _ => false,
+        })
+}
+
 /// The repositories of a `reprobuild.workspace-set-repos-list.v1` listing
-/// whose checkouts exist under `root`, in its order.
+/// whose checkouts exist under `root`, in its order: searched when the
+/// listing marks the repository `first_party` and its path is searchable
+/// ([`searchable_path`]), excluded otherwise. A listing without the field
+/// marks nothing first-party.
 ///
 /// # Errors
 ///
 /// The listing is not one, or has no checked-out repository.
-pub fn parse_repository_listing(json: &[u8], root: &Path) -> Result<Vec<Repository>, String> {
+pub fn parse_repository_listing(json: &[u8], root: &Path) -> Result<WorkspaceListing, String> {
     #[derive(serde::Deserialize)]
     struct Listing {
         repos: Vec<Entry>,
@@ -338,22 +447,39 @@ pub fn parse_repository_listing(json: &[u8], root: &Path) -> Result<Vec<Reposito
     struct Entry {
         repo: String,
         path: String,
+        /// Where the repository comes from, as the workspace's manifests
+        /// declare it; missing means not first-party.
+        #[serde(default)]
+        first_party: Option<bool>,
     }
     let listing: Listing = serde_json::from_slice(json)
         .map_err(|e| format!("`repro ws repos list` printed no listing: {e}"))?;
-    let repositories: Vec<Repository> = listing
-        .repos
-        .into_iter()
-        .map(|entry| Repository {
+    let mut sorted = WorkspaceListing::default();
+    for entry in listing.repos {
+        let repository = Repository {
             name: entry.repo,
-            root: root.join(entry.path),
-        })
-        .filter(|repository| repository.root.is_dir())
-        .collect();
-    if repositories.is_empty() {
+            root: root.join(&entry.path),
+        };
+        if !repository.root.is_dir() {
+            continue;
+        }
+        if entry.first_party == Some(true) && searchable_path(&entry.path) {
+            sorted.searched.push(repository);
+        } else {
+            sorted.excluded.push(repository);
+        }
+    }
+    if sorted.searched.is_empty() && sorted.excluded.is_empty() {
         return Err("the workspace lists no checked-out repository".into());
     }
-    Ok(repositories)
+    Ok(sorted)
+}
+
+/// `config` with `excluded` among the directories its scan does not read
+/// into.
+fn excluding(mut config: ScannerConfig, excluded: &[PathBuf]) -> ScannerConfig {
+    config.other_repositories.extend(excluded.iter().cloned());
+    config
 }
 
 /// The provider of `settings`, shared by every index of a search. A
@@ -373,19 +499,17 @@ fn build_provider(
     (provider, unavailable)
 }
 
-/// The index at `db_path`, opened with `settings`' chunking and fusion and
-/// with `provider`.
+/// The index `db` names, opened (and created, with its directories, when
+/// missing) with `settings`' chunking and fusion and with `provider`.
 async fn open_index(
-    db_path: &Path,
+    db: &IndexDb,
     settings: &SearchSettings,
     provider: Option<&Arc<dyn EmbeddingProvider>>,
 ) -> anyhow::Result<SqliteSemanticIndex> {
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut index = SqliteSemanticIndex::open(db_path)
+    let mut index = db
+        .open()
         .await
-        .with_context(|| format!("opening the index {}", db_path.display()))?
+        .with_context(|| format!("opening the index {}", db.path().display()))?
         .with_chunking(settings.chunking)?
         .with_fusion_weights(settings.fusion)?;
     if let Some(provider) = provider {
@@ -398,7 +522,7 @@ async fn open_index(
 struct Member {
     /// The repository's name; `None` outside a workspace.
     label: Option<String>,
-    db_path: PathBuf,
+    db: IndexDb,
     /// The scan that fills it; `None` for the docsets' own index.
     scan: Option<ScannerConfig>,
 }
@@ -410,23 +534,30 @@ const DOCSETS_LABEL: &str = "docsets";
 /// docsets' of a workspace.
 fn members(scope: &SearchScope, settings: &SearchSettings) -> Vec<Member> {
     match scope {
-        SearchScope::Repository(root) => vec![Member {
+        SearchScope::Repository { root, excluded } => vec![Member {
             label: None,
-            db_path: root.join(&settings.db_path),
-            scan: Some(ScannerConfig::new(root)),
+            db: settings.index_db(root),
+            scan: Some(excluding(ScannerConfig::new(root), excluded)),
         }],
-        SearchScope::Workspace { root, repositories } => {
+        SearchScope::Workspace {
+            root,
+            repositories,
+            excluded,
+        } => {
             let dir = default_index_dir();
             repositories
                 .iter()
                 .map(|repository| Member {
                     label: Some(repository.name.clone()),
-                    db_path: dir.join(index_file_name(&repository.name, &repository.root)),
-                    scan: Some(scanner_config(repository, repositories)),
+                    db: IndexDb::at(dir.join(index_file_name(&repository.name, &repository.root))),
+                    scan: Some(excluding(
+                        scanner_config(repository, repositories),
+                        excluded,
+                    )),
                 })
                 .chain(std::iter::once(Member {
                     label: Some(DOCSETS_LABEL.into()),
-                    db_path: dir.join(index_file_name(DOCSETS_LABEL, root)),
+                    db: IndexDb::at(dir.join(index_file_name(DOCSETS_LABEL, root))),
                     scan: None,
                 }))
                 .collect()
@@ -454,10 +585,10 @@ async fn run_reindex(
         if is_docsets && docsets_dir.is_none() {
             continue;
         }
-        if rebuild && member.db_path.exists() {
-            std::fs::remove_file(&member.db_path)?;
+        if rebuild {
+            member.db.remove()?;
         }
-        let index = open_index(&member.db_path, settings, provider.as_ref()).await?;
+        let index = open_index(&member.db, settings, provider.as_ref()).await?;
 
         // Re-index what changed (content or chunking), and drop what is gone.
         if let Some(scan) = &member.scan {
@@ -467,7 +598,7 @@ async fn run_reindex(
                 summary.documents, summary.changed, summary.removed
             );
         }
-        let takes_docsets = is_docsets || matches!(scope, SearchScope::Repository(_));
+        let takes_docsets = is_docsets || matches!(scope, SearchScope::Repository { .. });
         if let (true, Some(dir)) = (takes_docsets, &docsets_dir) {
             eprintln!("{prefix}Ingesting docsets from {}...", dir.display());
             let count = ah_semantic_index::docset_ingester::ingest_all_docsets(&index, dir).await?;
@@ -499,7 +630,7 @@ async fn run_reindex(
             let count = index.document_count().await?;
             let vocab = index.vocabulary().await?;
             eprintln!("{prefix}Index statistics:");
-            eprintln!("  Index: {}", member.db_path.display());
+            eprintln!("  Index: {}", member.db.path().display());
             eprintln!("  Documents: {count}");
             eprintln!("  Vocabulary terms: {}", vocab.len());
             if let Some(coverage) = index.vector_coverage()? {
@@ -524,7 +655,11 @@ async fn run_search(
     // Build the indexes that do not exist yet (a reindex is incremental, so
     // the others are only checked).
     let members = members(scope, settings);
-    if members.iter().any(|m| m.scan.is_some() && !m.db_path.exists()) {
+    let mut missing = false;
+    for member in members.iter().filter(|m| m.scan.is_some()) {
+        missing |= !member.db.exists()?;
+    }
+    if missing {
         eprintln!("Index not found. Building index...");
         run_reindex(scope, settings, false, false).await?;
     }
@@ -560,8 +695,8 @@ async fn run_search(
         ..Default::default()
     };
 
-    if let SearchScope::Repository(_) = scope {
-        let index = open_index(&members[0].db_path, settings, provider.as_ref()).await?;
+    if let SearchScope::Repository { .. } = scope {
+        let index = open_index(&members[0].db, settings, provider.as_ref()).await?;
         let report = index.query_with_report(query, &options).await?;
         if let Some(notice) = keyword_only_notice(&report, unavailable.as_deref(), mode) {
             eprintln!("{notice}");
@@ -579,11 +714,11 @@ async fn run_search(
     let mut indexes = vec![];
     for member in members {
         // The docsets' index exists only once docsets were ingested.
-        if member.db_path.exists() {
+        if member.db.exists()? {
             let label = member.label.unwrap_or_default();
             indexes.push((
                 label,
-                open_index(&member.db_path, settings, provider.as_ref()).await?,
+                open_index(&member.db, settings, provider.as_ref()).await?,
             ));
         }
     }
@@ -683,7 +818,8 @@ pub fn session_query_help() -> String {
         "\nSERVED BY THE HUB TODAY (ah search --sessions)\n  \
          Plain words and URLs, and {} with one value. Every other operator parses, but the\n  \
          command refuses it (not_served, exit 2) until the hub reads the language;\n  \
-         it is never dropped or filtered on this side. ah session show --around\n  \
+         it is never dropped or filtered on this side. An exclusion (-word) is refused\n  \
+         too: the hub would read it as the word it excludes. ah session show --around\n  \
          takes plain words.\n",
         served.join(", ")
     ));
@@ -750,37 +886,222 @@ fn print_jsonl<T: serde::Serialize>(results: &[T]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// The shape `repro ws repos list --enabled --json` prints (Reprobuild
-    /// 0.2.35); the integration test runs the real `repro`.
+    /// Write `files` (path, text) under `root`.
+    fn write_files(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    fn repository(root: &Path, name: &str, path: &str) -> Repository {
+        Repository {
+            name: name.into(),
+            root: root.join(path),
+        }
+    }
+
+    /// SEC-965. The shape `repro ws repos list --enabled --json` prints
+    /// (Reprobuild 0.2.38), with the `first_party` field Reprobuild is to
+    /// add: a repository is searched only when it is marked first-party, is
+    /// checked out, and is not under `third-party/`. A missing field, or
+    /// `false`, excludes it.
     #[test]
-    fn a_listing_gives_the_checked_out_repositories_in_order() {
+    fn sec965_a_listing_searches_only_marked_first_party_repositories() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("agent-harbor")).unwrap();
-        std::fs::create_dir_all(root.path().join("third-party/codex")).unwrap();
+        for dir in [
+            "agent-harbor",
+            "platform",
+            "plain",
+            "third-party/codex",
+            "vendor/third-party/nested",
+            "outside",
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
         let json = br#"{
           "schema": "reprobuild.workspace-set-repos-list.v1",
           "workspaceRoot": "/w", "set": "",
           "repos": [
-            {"repo": "agent-harbor", "path": "agent-harbor", "remote": "p", "revision": "", "enabled": true},
-            {"repo": "oq", "path": "oq", "remote": "p", "revision": "", "enabled": true},
-            {"repo": "codex", "path": "third-party/codex", "remote": "o", "revision": "main", "enabled": true}
+            {"repo": "agent-harbor", "path": "agent-harbor", "remote": "p", "revision": "", "enabled": true, "first_party": true},
+            {"repo": "oq", "path": "oq", "remote": "p", "revision": "", "enabled": true, "first_party": true},
+            {"repo": "platform", "path": "platform", "remote": "p", "revision": "", "enabled": true, "first_party": false},
+            {"repo": "plain", "path": "plain", "remote": "p", "revision": "", "enabled": true},
+            {"repo": "codex", "path": "third-party/codex", "remote": "o", "revision": "main", "enabled": true, "first_party": true},
+            {"repo": "nested", "path": "vendor/third-party/nested", "remote": "o", "revision": "", "enabled": true, "first_party": true},
+            {"repo": "escape", "path": "../w/outside", "remote": "p", "revision": "", "enabled": true, "first_party": true}
           ]}"#;
-        let repositories = parse_repository_listing(json, root.path()).unwrap();
+        let listing = parse_repository_listing(json, root.path()).unwrap();
         assert_eq!(
-            repositories,
-            vec![
-                Repository {
-                    name: "agent-harbor".into(),
-                    root: root.path().join("agent-harbor")
-                },
-                Repository {
-                    name: "codex".into(),
-                    root: root.path().join("third-party/codex")
-                },
-            ],
-            "`oq` is not checked out"
+            listing.searched,
+            vec![repository(root.path(), "agent-harbor", "agent-harbor")],
+            "`oq` is not checked out; the rest are not first-party or not searchable"
         );
+        let excluded: Vec<&str> = listing.excluded.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(excluded, ["platform", "plain", "codex", "nested"]);
         assert!(parse_repository_listing(br#"{"repos": []}"#, root.path()).is_err());
         assert!(parse_repository_listing(b"error: no workspace", root.path()).is_err());
+    }
+
+    /// SEC-965. A listing that marks nothing first-party (every Reprobuild
+    /// release up to 0.2.38) searches the repository the search runs in,
+    /// and its scan reads into none of the others nor `third-party/`.
+    #[test]
+    fn sec965_a_workspace_without_first_party_marks_searches_this_repository_only() {
+        let root = Path::new("/w");
+        let listing = WorkspaceListing {
+            searched: vec![],
+            excluded: vec![
+                repository(root, "alpha", "alpha"),
+                repository(root, "beta", "beta"),
+            ],
+            unlisted: None,
+        };
+        // A repository of the workspace that the listing does not name (as
+        // one checked out by hand would be).
+        let scope = SearchScope::in_workspace(root, &root.join("gamma"), listing).unwrap();
+        assert_eq!(
+            scope,
+            SearchScope::Repository {
+                root: root.join("gamma"),
+                excluded: vec![
+                    root.join("alpha"),
+                    root.join("beta"),
+                    root.join("third-party")
+                ],
+            }
+        );
+    }
+
+    /// SEC-965. A search run under a `third-party/` directory of the
+    /// workspace, at any depth, is refused rather than searching that
+    /// checkout on its own; elsewhere, including inside a repository the
+    /// listing does not mark first-party, the workspace's first-party
+    /// repositories are searched.
+    #[test]
+    fn sec965_a_search_under_third_party_is_refused() {
+        let root = Path::new("/w");
+        let listing = || WorkspaceListing {
+            searched: vec![repository(root, "alpha", "alpha")],
+            excluded: vec![
+                repository(root, "beta", "beta"),
+                repository(root, "codex", "third-party/codex"),
+            ],
+            unlisted: None,
+        };
+        for start in [
+            "third-party/codex/specs",
+            "vendor/third-party/x",
+            "third-party",
+        ] {
+            let refused = SearchScope::in_workspace(root, &root.join(start), listing())
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("third-party/"), "{start}: {refused}");
+        }
+        for start in ["alpha/specs", "beta", "."] {
+            let scope = SearchScope::in_workspace(root, &root.join(start), listing()).unwrap();
+            assert!(
+                matches!(scope, SearchScope::Workspace { .. }),
+                "{start}: {scope:?}"
+            );
+        }
+    }
+
+    /// SEC-965: a third-party repository's text never appears in the results
+    /// of a workspace search, whether its listing entry claims first-party
+    /// or a first-party repository's `specs/` links to its files; a
+    /// repository without the mark answers nothing either. The repositories
+    /// are real directories and links, indexed by the real scanner into real
+    /// SQLite indexes; the listing is the JSON `repro ws repos list` prints.
+    #[tokio::test]
+    async fn sec965_third_party_text_never_appears_in_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_files(
+            root,
+            &[
+                (
+                    "alpha/specs/Lighthouse.md",
+                    "# Lighthouse\n\n## Lamp\n\nThe lamp turns every ten seconds near the estuary.\n",
+                ),
+                (
+                    "third-party/gamma/specs/Tides.md",
+                    "# Tides\n\n## Tables\n\nTide tables are published daily for the estuary.\n",
+                ),
+                (
+                    "third-party/gamma/docs/Charts.md",
+                    "# Charts\n\n## Soundings\n\nSoundings of the estuary are charted in fathoms.\n",
+                ),
+                (
+                    "delta/specs/Moorings.md",
+                    "# Moorings\n\n## Berths\n\nBoats moor at numbered berths in the estuary.\n",
+                ),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            "../../third-party/gamma/docs/Charts.md",
+            root.join("alpha/specs/Charts.md"),
+        )
+        .unwrap();
+        let json = br#"{"repos": [
+            {"repo": "alpha", "path": "alpha", "first_party": true},
+            {"repo": "gamma", "path": "third-party/gamma", "first_party": true},
+            {"repo": "delta", "path": "delta"}
+        ]}"#;
+        let listing = parse_repository_listing(json, root).unwrap();
+        let scope = SearchScope::in_workspace(root, &root.join("alpha"), listing).unwrap();
+        let SearchScope::Workspace {
+            repositories,
+            excluded,
+            ..
+        } = &scope
+        else {
+            panic!("{scope:?}");
+        };
+        let mut indexes = vec![];
+        for repository in repositories {
+            let index = SqliteSemanticIndex::open(&root.join(format!("{}.db", repository.name)))
+                .await
+                .unwrap();
+            reindex_documents(
+                &index,
+                &excluding(scanner_config(repository, repositories), excluded),
+            )
+            .await
+            .unwrap();
+            indexes.push((repository.name.clone(), index));
+        }
+        let workspace = WorkspaceIndex::new(indexes, Default::default(), FusionMethod::default());
+        let report = workspace
+            .query_with_report(
+                "estuary lamp tide tables soundings fathoms moorings berths",
+                &QueryOptions {
+                    limit: Some(20),
+                    mode: SearchMode::Keyword,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let found: Vec<String> = report.results.iter().map(|r| r.location()).collect();
+        // Anti-vacuity: the query does find the first-party text.
+        assert!(
+            found.contains(&"alpha: specs/Lighthouse.md#lamp".to_string()),
+            "{found:?}"
+        );
+        for result in &report.results {
+            let text = &result.result.snippet;
+            for leaked in ["Tide tables", "fathoms", "numbered berths"] {
+                assert!(!text.contains(leaked), "{leaked:?} leaked in {found:?}");
+            }
+            assert_eq!(result.repository, "alpha", "{found:?}");
+        }
+        assert!(
+            !found.iter().any(|location| location.contains("Charts")
+                || location.contains("Tides")
+                || location.contains("Moorings")),
+            "{found:?}"
+        );
     }
 }

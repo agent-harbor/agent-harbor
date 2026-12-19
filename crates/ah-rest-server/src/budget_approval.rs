@@ -70,9 +70,10 @@
 //!    `SessionResumed`, and its waiting agent is handed a continuation
 //!    ([`wake`]). The pause's page is retracted.
 //!
-//! A message or a plain resume does not release a budget pause
-//! ([`paused_by_budget_refusal`]): only an approval raises the ceiling the
-//! next turn needs.
+//! While a cap blocks the session, a message, a Manager decision or a plain
+//! resume does not release a budget pause ([`paused_by_budget_refusal`]):
+//! only an approval raises the ceiling the next turn needs. Once no cap
+//! blocks it, the pause is released without one (`crate::budget_release`).
 
 use std::collections::BTreeMap;
 
@@ -110,21 +111,74 @@ use crate::state::AppState;
 /// The longest approval note kept in the audit row.
 pub(crate) const MAX_REASON_CHARS: usize = 2_000;
 
-/// The refusal of a message or a plain resume that reached a session paused
-/// by budget: `409 session_paused_by_budget`, saying what does resume it.
-pub(crate) fn paused_by_budget_refusal(session_id: &str) -> ServerError {
+/// The refusal of a message, a Manager decision or a plain resume that
+/// reached a session paused by budget while a cap blocks it:
+/// `409 session_paused_by_budget`, naming `blocking`, the cap that blocks
+/// (its scope, window, unit, ceiling and spend), and saying how to approve
+/// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+/// `None` when the blocking cap could not be read: the refusal still says
+/// how to approve.
+pub(crate) fn paused_by_budget_refusal(
+    session_id: &str,
+    blocking: Option<&BudgetPauseState>,
+) -> ServerError {
+    let (cap, example) = match blocking {
+        Some(cap) => (
+            format!(
+                "its {} {} ceiling of {} is spent ({} spent)",
+                cap.scope,
+                cap.window,
+                display(&cap.unit, cap.limit_value),
+                display(&cap.unit, cap.spent_value)
+            ),
+            if cap.suggested_top_up > 0 {
+                format!("+{}", display(&cap.unit, cap.suggested_top_up))
+            } else {
+                "+$50".to_string()
+            },
+        ),
+        None => (
+            "a hard spend ceiling tripped".to_string(),
+            "+$50".to_string(),
+        ),
+    };
     refusal(
         StatusCode::CONFLICT,
         SESSION_PAUSED_BY_BUDGET,
         format!(
-            "session {session_id} is paused by budget: a hard spend ceiling tripped, and its next \
-             turn would be refused again, so neither a message nor a plain resume continues it. \
-             A person with spend.approve authority raises the ceiling and resumes it with \
-             `ah session resume {session_id} --approve-budget <delta>` (for example +$50), \
-             POST /api/v1/sessions/{session_id}/approve-budget, or the Smart Inbox"
+            "session {session_id} is paused by budget: {cap}, and its next turn would be refused \
+             again, so neither a message, a Manager decision nor a plain resume continues it. A \
+             person with spend.approve authority raises the ceiling and resumes it with \
+             `ah session resume {session_id} --approve-budget <delta>` (for example {example}), \
+             POST /api/v1/sessions/{session_id}/approve-budget, or the Smart Inbox. It resumes by \
+             itself once no cap blocks it"
         ),
         None,
     )
+}
+
+/// [`paused_by_budget_refusal`] naming the cap the session's budget pause
+/// stands on, the trip its stored timeline holds, for a delivery that reaches
+/// a `paused_by_budget` session without the server's spend policy at hand.
+/// The routes that have it weigh the session's current caps first
+/// (`crate::budget_release::admit_continuation`), so this names the cap of a
+/// session that was paused again between that check and the delivery.
+pub(crate) async fn paused_by_budget_refusal_on_record(
+    store: &dyn crate::models::SessionStore,
+    session_id: &str,
+) -> ServerError {
+    let events = match store.get_session_events(session_id).await {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::warn!(session_id, %error, "the budget pause of a refused delivery could not be read");
+            Vec::new()
+        }
+    };
+    let pause = WaitFold::of(&events)
+        .waiting()
+        .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::BudgetApprovalRequired)
+        .and_then(|waiting| waiting.budget.clone());
+    paused_by_budget_refusal(session_id, pause.as_ref())
 }
 
 pub(crate) fn refusal(
@@ -214,8 +268,6 @@ pub(crate) async fn trip_predates_approval(
 pub(crate) struct PausedSession {
     pub(crate) session: Session,
     pub(crate) pause: BudgetPauseState,
-    /// The tripped ceiling's hard threshold, from its trip event.
-    hard_limit_percent: u8,
     pub(crate) target: DispatchTarget,
     /// [`crate::budget_pause::pause_key`]: the sessions sharing it stand on
     /// the same ceiling.
@@ -235,6 +287,7 @@ pub(crate) async fn paused_session(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
         &session.id,
+        "budget_approval",
     )
     .await;
     let fold = WaitFold::of(&history);
@@ -245,27 +298,11 @@ pub(crate) async fn paused_session(
     else {
         return Ok(None);
     };
-    let hard_limit_percent = history
-        .iter()
-        .rev()
-        .find_map(|event| match event {
-            SessionEvent::BudgetCircuitBreakerTripped(trip) => {
-                let tripped = trip.budget_pause();
-                (tripped.scope == pause.scope
-                    && tripped.window == pause.window
-                    && tripped.unit == pause.unit
-                    && tripped.limit_value == pause.limit_value)
-                    .then_some(trip.hard_limit_percent)
-            }
-            _ => None,
-        })
-        .unwrap_or(100);
     let target = crate::spend_dispatch::session_target(state, session).await?;
     let key = crate::budget_pause::pause_key(&pause, &session.id, target.campaign.as_deref());
     Ok(Some(PausedSession {
         session: session.clone(),
         pause,
-        hard_limit_percent,
         target,
         key,
     }))
@@ -636,43 +673,63 @@ fn top_up_delta(
 }
 
 /// The base of the raised ceiling (step 3 of the specification's "Clear
-/// `PausedByBudget` and resume"): the policy's cap of the tripped window as
-/// the layers resolve it now, with its hard threshold, and the ceiling in
-/// force now (that cap plus the window's approved top-ups). A window the
-/// policy no longer caps in the unit falls back to the ceiling the trip
-/// recorded.
+/// `PausedByBudget` and resume"): the current cap of the tripped window in
+/// `unit` before approved top-ups, with its hard threshold, and the ceiling
+/// in force now (that cap plus the window's approved top-ups). The current
+/// cap is the policy's, as the layers resolve it now, or, for the task's
+/// `campaign` `per_campaign` window that the policy does not cap, the task's
+/// own ceiling, which the session's turn gate weighs there
+/// ([`crate::spend_dispatch::task_ceiling_cap`]).
+///
+/// `None` when no current cap caps the window in the unit: there is nothing
+/// to approve, and the session is released instead
+/// ([`crate::budget_release`], `specs/Spend-Circuit-Breakers.md` § "Release
+/// when no cap blocks").
 pub(crate) async fn ceiling_now(
     state: &AppState,
     paused: &PausedSession,
     key: &SpendRollupKey,
     unit: SpendApprovalUnit,
-) -> ServerResult<(BudgetCeilingBase, u8, u64)> {
+) -> ServerResult<Option<(BudgetCeilingBase, u8, u64)>> {
     let branch_role = if key.scope_kind == SpendScopeKind::Role {
         key.scope_id.clone()
     } else {
         crate::spend_dispatch::session_role(&paused.session)
     };
     let usd = unit == SpendApprovalUnit::Usd;
-    let policy =
+    let mut current =
         crate::spend_dispatch::policy_ceiling(state, &paused.target, &branch_role, key, usd)
             .await?;
-    let Some((cap, hard_limit_percent)) = policy else {
-        return Ok((
-            BudgetCeilingBase::Recorded(paused.pause.limit_value),
-            paused.hard_limit_percent,
-            paused.pause.limit_value,
-        ));
+    if current.is_none() {
+        current = crate::spend_dispatch::task_ceiling_cap(state, &paused.session, &paused.target)
+            .await?
+            .filter(|limit| {
+                limit.scope_kind == key.scope_kind
+                    && limit.scope_id == key.scope_id
+                    && limit.window == key.window_kind
+            })
+            .and_then(|limit| {
+                let cap = if usd {
+                    limit.usd_microdollars
+                } else {
+                    limit.tokens
+                };
+                cap.map(|cap| (cap, limit.hard_limit_percent))
+            });
+    }
+    let Some((cap, hard_limit_percent)) = current else {
+        return Ok(None);
     };
     let (approved_usd, approved_tokens) = SpendLedgerStore::new(state.db.pool())
         .override_totals(&paused.target.org_id, key)
         .await
         .map_err(|error| ServerError::Internal(format!("reading the spend ledger: {error}")))?;
     let approved = if usd { approved_usd } else { approved_tokens };
-    Ok((
+    Ok(Some((
         BudgetCeilingBase::Policy(cap),
         hard_limit_percent,
         cap.saturating_add(approved),
-    ))
+    )))
 }
 
 /// `POST /api/v1/sessions/{id}/approve-budget`.
@@ -1217,7 +1274,14 @@ async fn approve(
         .chain(requested.iter().map(|top_up| ledger_unit(top_up.unit)))
         .collect();
     let approver = authorize(state, caller, &paused.session, &units).await?;
-    let (ceiling, hard_limit_percent, in_force) = ceiling_now(state, &paused, &key, unit).await?;
+    let Some((ceiling, hard_limit_percent, in_force)) =
+        ceiling_now(state, &paused, &key, unit).await?
+    else {
+        // The fallback to the ceiling the trip recorded is gone: a window no
+        // current cap caps has nothing to approve, so the session is
+        // released, or named the cap that still blocks it.
+        return Err(Box::pin(crate::budget_release::release_uncapped(state, &paused)).await);
+    };
     let delta = top_up_delta(&request, pause, in_force)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     // Boxed, as the route's other large awaits are: the approval runs deep
@@ -1525,6 +1589,40 @@ pub(crate) async fn resume(
     approved: &SessionBudgetOverrideApprovedEvent,
     message: &str,
 ) -> BudgetResumedSession {
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+    resume_with(
+        state,
+        session_id,
+        SessionEvent::BudgetOverrideApproved(approved.clone()),
+        SessionDeliverer::Human,
+        now_ms,
+        message,
+    )
+    .await
+    .0
+}
+
+/// Clear the budget hold of `session_id` and wake it: the resume an
+/// approval does ([`resume`]) and the release when no cap blocks does
+/// (`crate::budget_release`).
+///
+/// The hold is left in one conditional write (`paused_by_budget` to
+/// `running`, or `paused` when the session has no live process), under the
+/// session's [`crate::budget_pause::process_retirement_lock`]. So of an
+/// approval and a release of the same pause, or of two passes, exactly one
+/// moves the session and records `released` (the event that releases the
+/// Smart Inbox item: `BudgetOverrideApproved` or `BudgetConstraintExpired`)
+/// and its `SessionResumed` (by `deliverer`); the other finds it no longer
+/// paused and records nothing. `resumed_at_ms` stamps the `SessionResumed`.
+/// Returns the session's report and whether this call moved it.
+pub(crate) async fn resume_with(
+    state: &AppState,
+    session_id: &str,
+    released: SessionEvent,
+    deliverer: SessionDeliverer,
+    resumed_at_ms: u64,
+    message: &str,
+) -> (BudgetResumedSession, bool) {
     // Held until the session has left `paused_by_budget`: the paused-process
     // retirement takes the same lock, so it cannot end the process this
     // resume reads as live (`crate::budget_pause::process_retirement_lock`).
@@ -1562,38 +1660,40 @@ pub(crate) async fn resume(
                 .ok()
                 .flatten()
                 .map_or(SessionStatus::PausedByBudget, |now| now.session.status);
-            return report(
-                now,
+            return (
+                report(
+                    now,
+                    false,
+                    Some("it was no longer paused by budget".to_string()),
+                ),
                 false,
-                Some("it was no longer paused by budget".to_string()),
             );
         }
         Err(error) => {
             tracing::warn!(session_id, error = %format!("{error:#}"), "a budget-paused session could not be resumed");
-            return report(
-                SessionStatus::PausedByBudget,
+            return (
+                report(
+                    SessionStatus::PausedByBudget,
+                    false,
+                    Some(format!("its status could not be changed: {error}")),
+                ),
                 false,
-                Some(format!("its status could not be changed: {error}")),
             );
         }
     }
     // The session is out of `paused_by_budget`: no retirement touches it now.
     drop(serialized);
-    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-    let mut events = vec![SessionEvent::BudgetOverrideApproved(approved.clone())];
+    let mut events = vec![released];
     if status == SessionStatus::Running {
-        events.push(SessionEvent::session_resumed(
-            SessionDeliverer::Human,
-            now_ms,
-        ));
+        events.push(SessionEvent::session_resumed(deliverer, resumed_at_ms));
     }
     for event in events {
         if let Err(error) = state.session_store.add_session_event(session_id, event).await {
-            tracing::warn!(session_id, error = %format!("{error:#}"), "a budget approval event could not be recorded");
+            tracing::warn!(session_id, error = %format!("{error:#}"), "a budget release event could not be recorded");
         }
     }
     let (woken, detail) = wake(state, session_id, status.clone(), ownership, message).await;
-    report(status, woken, detail)
+    (report(status, woken, detail), true)
 }
 
 /// Hand the waiting agent of `session_id` its continuation: into its live
@@ -2003,6 +2103,39 @@ mod tests {
     /// The round D review's residual: the tripped ceiling's own amount beyond
     /// the ledger's signed 64-bit integer is an invalid delta (422), as a
     /// `topUps` amount is, not a failure of the ledger's insert (500).
+    /// The refusal of a message or a plain resume while a cap blocks the
+    /// session names that cap, its ceiling and spend, and how to approve
+    /// (`specs/Spend-Circuit-Breakers.md` § "Release when no cap blocks").
+    #[test]
+    fn a_paused_by_budget_refusal_names_the_cap_that_blocks() {
+        let cap = pause("campaign", "per_campaign", "usd", 20_000_000, 30_000_000);
+        let detail = |error: ServerError| {
+            let ServerError::SpendApproval { status, body } = error else {
+                panic!("a spend refusal: {error:?}");
+            };
+            assert_eq!(
+                (status, body.error.as_str()),
+                (StatusCode::CONFLICT, SESSION_PAUSED_BY_BUDGET)
+            );
+            body.detail
+        };
+        let named = detail(paused_by_budget_refusal("s-1", Some(&cap)));
+        assert!(
+            named.contains("its campaign per_campaign ceiling of $20.00 is spent ($30.00 spent)"),
+            "{named}"
+        );
+        assert!(
+            named.contains("ah session resume s-1 --approve-budget <delta>` (for example +$15.00)"),
+            "the suggested top-up is the cap's: {named}"
+        );
+        let unnamed = detail(paused_by_budget_refusal("s-1", None));
+        assert!(
+            unnamed.contains("a hard spend ceiling tripped"),
+            "{unnamed}"
+        );
+        assert!(unnamed.contains("--approve-budget"), "{unnamed}");
+    }
+
     #[test]
     fn a_tripped_amount_beyond_the_ledger_integer_is_invalid() {
         let usd = pause("campaign", "per_campaign", "usd", 10_000_000, 10_040_000);

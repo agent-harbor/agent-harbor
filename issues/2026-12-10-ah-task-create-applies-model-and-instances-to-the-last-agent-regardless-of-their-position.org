@@ -1,0 +1,60 @@
+#+TITLE: =ah task create --agent A --model M --instances N --agent B= gives =M= and =N= to =B=, not to =A=
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/task.rs= (=TaskCreateArgs::parse_agents=, the =agents=/=models=/=instances= fields)
+  :spec: =specs/CLI/task.md= § "Multiple Agent Support", lines 523-536 @0abed1535a
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  clap collects =--agent=, =--model= and =--instances= into three separate
+  =Vec=s (=agents=, =models=, =instances=), so their relative order on the
+  command line is lost. =parse_agents=
+  (=crates/ah-cli/src/task.rs:3651-3745@0abed1535a=) first pushes every
+  agent, then applies every =--model= and then every =--instances= to the
+  last selection (a value is "pending" only when there is no =--agent= at
+  all). Hence:
+
+  - =--agent claude --model sonnet --instances 2 --agent codex= yields
+    claude x1 with the default model and codex x2 with =sonnet=.
+  - =--model m --agent a --agent b= gives =m= to =b=.
+  - =--agent a --model m1 --agent b --model m2= gives =b= =m2= and =a=
+    no model.
+
+  The only parse test uses a single =--agent= (=parse_extended_task_flags=,
+  =:5461-5515=).
+
+* Expected
+
+  =specs/CLI/task.md:529@0abed1535a=: "=--agent claude --model sonnet
+  --instances 2 --agent codex=: Launches 2 Claude instances with ... Sonnet
+  ... and 1 Codex instance with its default model". Lines 533-534:
+  "=--instances= and =--model= apply to the last =--agent= parameter
+  specified"; "If ... supplied before any =--agent= parameter, they apply to
+  the first agent".
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading; the order can be recovered with clap's
+  =ArgMatches::indices_of=, which the code does not use.
+
+* Related
+
+  None found.
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Unit test: parse the spec's example through =crate::Cli::try_parse_from=
+  and assert =parse_agents()= returns claude(sonnet, 2) then codex(None, 1);
+  today it returns claude(None, 1), codex(sonnet, 2).

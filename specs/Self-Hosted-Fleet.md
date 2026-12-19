@@ -1,4 +1,4 @@
-<!-- cspell:words Yubi YubiKey psmux webauthn -->
+<!-- cspell:words Yubi YubiKey psmux webauthn arised goven -->
 
 # Self-Hosted Fleet: every machine of one operator as an executor
 
@@ -102,6 +102,43 @@ Authorization: ApiKey <key>
   signing key and the hub-side remedy (`--server-token-key`, `AH_JWT_SECRET`).
 - Without a catalog entry, `ah login --server <URL> --api-key-file <PATH>` works
   and offers to add one.
+
+#### Authoritative Requirements
+
+Decision of the operator, 2026-11-18, answering why a capture taken through
+one host could name only that host's sessions: the hub withheld every other
+host's prompt, workspace and branch from the credential the capture used.
+It changes only by the operator's decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+The operator's words:
+
+> I don't understand how this issue arised. I definitely expect all my fleet
+> hosts to be logged in with the hub, and when you are logged it, I expect the
+> credentials of the user to goven what is accessible, not the credentials of
+> the device. Device credentials are only for enrolling with the hub, not for
+> exercising any other API
+
+##### SHF-AREQ6: A logged-in host reaches the hub as its user; its device credential only enrolls it
+
+☐ Not verified. On 2026-12-18 the hub key in m3's catalog read other hosts'
+sessions with their titles, but that key is the hub's own API key, not a
+person's login, so it does not tell whether reads follow the user or the
+device.
+
+Every host of a fleet is logged in with its hub. What a request made from a
+logged-in host may read or change on the hub, through its daemon or directly,
+is decided by the logged-in user's credentials and permissions, the same on
+every host of that user. A host's device credential (its enrollment identity)
+is used to enroll the host with the hub and for nothing else: the hub accepts
+it on no other route, and it neither widens nor narrows what the user sees.
+
+- _Rationale:_ access follows the person, not the machine they happen to be
+  on.
+- _Observed:_ on two hosts logged in as the same user, `ah session list` and
+  `GET /api/v1/sessions` through each host's daemon list the same sessions of
+  every host of the fleet, with the prompt, workspace and branch the user may
+  read; a request to any hub route other than enrollment that presents only a
+  device credential is refused.
 
 ### 3.2 Operator enrollment ergonomics
 
@@ -724,7 +761,7 @@ and listener binding, and an API key read from a file.
   names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
 - Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
   holds one key file per client name, next to the shared `AH_API_KEY` (or
-  `AH_API_KEY_FILE`, read only if it is a regular file owned by the server's user or by root (root can rewrite any file, so a root-owned key is no one else's choice), which its group may not write or execute and others may not access, and which its group may read only when it is root's and, once symbolic links are resolved, directly in the unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`, itself root's, writable by no one else and inaccessible to others): a `LoadCredential=` file is root's, mode 0400, and the service user reads it through an ACL whose mask `stat` reports as group read (operator, 2026-11-19: the pin-23 hub refused its own credential and could not start); no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). A session exchanged for a named key carries the key's name
+  `AH_API_KEY_FILE`, read only if it is a regular file owned by the server's user or by root (root can rewrite any file, so a root-owned key is no one else's choice), which its group may not write or execute and others may not access, and which its group may read only when it is root's and, once symbolic links are resolved, directly in the unit's systemd credentials directory (`$CREDENTIALS_DIRECTORY`, itself root's, writable by no one else and inaccessible to others): a `LoadCredential=` file is root's, mode 0400, and the service user reads it through an ACL whose mask `stat` reports as group read (operator, 2026-11-19: the pin-23 hub refused its own credential and could not start); no agent launch inherits it, `AH_API_KEY`, `AH_API_KEYS_DIR`, `AH_JWT_SECRET` or `AH_VAULT_PASSPHRASE`). Each key file in `AH_API_KEYS_DIR` is held to the same rule as `AH_API_KEY_FILE`, and the directory itself must be owned by the server's user or by root and inaccessible to its group and others (a symbolic link to either is followed, and what it names is checked). A refusal names the file or directory, never its content, and the server does not start. A session exchanged for a named key carries the key's name
   and a binding to its value; removing the key or replacing its value revokes
   that client's key, sessions and refresh grant only. The server reads its keys
   when it starts, so adding, removing or replacing a key takes effect at the
@@ -896,7 +933,11 @@ the entry's session or API key, including the attach WebSocket.
 - **Session renewal.** A stored session whose access token is past its expiry
   (the recorded expiry, else the token's own `exp` claim) is renewed before the
   first request; one the server refuses with `401` is renewed and the request
-  retried once. The endpoint follows how the session was obtained, which the
+  retried once. A client that lives longer than its token (the daemon's
+  connection to a hub) checks again before every request: a bearer token whose
+  `exp` is past, or within 30 s, is renewed before it is presented, so no
+  request (a reply on the daemon channel among them, whose streamed body cannot
+  be sent again after a `401`) goes out with a token that expires on the way. The endpoint follows how the session was obtained, which the
   session store records (`kind`): an OSS API-key session uses the
   `refresh_token` grant at `POST /api/v1/auth/token` (§3.1), a hosted platform
   session `POST /api/v1/auth/refresh`; a session stored before `kind` existed

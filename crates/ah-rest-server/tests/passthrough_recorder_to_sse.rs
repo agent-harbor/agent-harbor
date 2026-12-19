@@ -131,6 +131,7 @@ impl PassthroughRecorderTestHarness {
             ahr_event_writers: None,
             tray_metrics: None,
             fleet_balance: None,
+            fleet_remedy_events: Default::default(),
             multi_server_tray: None,
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(
@@ -142,6 +143,7 @@ impl PassthroughRecorderTestHarness {
             handoff_hosts: Default::default(),
             onboarding: None,
             sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            session_listener: Default::default(),
             session_exporters: Default::default(),
             ui_auth: Default::default(),
             data_access: Default::default(),
@@ -160,6 +162,9 @@ impl PassthroughRecorderTestHarness {
             inbox: Default::default(),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+            voice_endpoints: std::sync::Arc::new(
+                ah_rest_server::voice_endpoints::VoiceEndpoints::default(),
+            ),
             voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
                 &ah_rest_server::config::VoiceCallServerConfig::default(),
             ),
@@ -311,6 +316,7 @@ impl PassthroughRecorderTestHarness {
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(
                 ah_rest_server::ask_service::AskAccounting::default(),
@@ -422,6 +428,7 @@ impl PassthroughRecorderTestHarness {
             priority: None,
             origin_front_end: None,
             allowed_tools: None,
+            completion_criteria: None,
         };
 
         let session_ids =

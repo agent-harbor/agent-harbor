@@ -183,4 +183,4 @@ per-session CA private key the recorder mints in-memory.
   — host SSE endpoint
 - `specs/AHR-Event-Fusion.md` — observer fusion design
 - `specs/Command-Execution-Tracing.md` — shim mechanics
-- `milestones/LLM-API-Proxy-MITM.status.md` — MITM transport status
+- `docs/archive/milestone-status/LLM-API-Proxy-MITM.md` — MITM transport status

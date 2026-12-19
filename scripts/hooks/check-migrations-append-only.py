@@ -390,6 +390,7 @@ class BlobReader:
             self._process = subprocess.Popen(
                 ["git", "cat-file", "--batch"],
                 cwd=ROOT,
+                env=git_env(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
             )
@@ -426,9 +427,149 @@ class GitError(Exception):
     """A git command failed or returned something unexpected."""
 
 
+# The variables through which an inherited environment tells git WHICH
+# repository, index or object store to use instead of discovering them from
+# the working directory (git(1), "ENVIRONMENT VARIABLES" -> "The Git
+# Repository", https://git-scm.com/docs/git#_the_git_repository). The same
+# list as `REPOSITORY_LOCATING_GIT_ENV` in crates/ah-repo/src/test_helpers.rs,
+# plus `GIT_PREFIX`, which git exports to hooks alongside them and which is
+# relative to the committing repository's top level, not to ROOT's.
+REPOSITORY_LOCATING_GIT_ENV: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_PREFIX",
+)
+
+_git_env_cache: dict[tuple[str, tuple[str | None, ...]], dict[str, str]] = {}
+
+
+def git_env() -> dict[str, str]:
+    """The environment every git process of this hook runs with: ROOT's own
+    repository, never one an inherited variable names.
+
+    Git exports `GIT_INDEX_FILE` to a `pre-commit` hook (`.git/index`
+    RELATIVE to the committing repository's top level for a plain commit; the
+    absolute temporary index `<git dir>/next-index-<pid>.lock` for
+    `git commit --only`, `<git dir>/index.lock` for `-a`/`-i`), and also
+    `GIT_DIR` when the checkout's `.git` is a file (a submodule or a linked
+    worktree). Those name the repository that RAN the hook, which is not
+    always ROOT: prek in workspace mode runs a nested project's hooks (the
+    `platform` submodule, whose wrapper loads this module and re-roots ROOT
+    there) with `cwd` set to that project and the parent's environment
+    inherited. `cwd=ROOT` does not undo that, because git believes the
+    explicit variables. Observed 2026-12-15: every commit in agent-harbor
+    failed in platform's copy of this gate, with `.git/index: index file open
+    failed: Not a directory` (the parent's relative `.git/index`, resolved in
+    platform, where `.git` is a file) or, for `--only`, with every platform
+    migration reported `deleted` (platform's paths looked up in the parent's
+    temporary index).
+
+    So every repository-locating variable is removed and git discovers ROOT's
+    repository from the working directory, which is exactly what an inherited
+    `GIT_DIR` would have said when it was ROOT's own. `GIT_INDEX_FILE` alone
+    may be put back, as an absolute path (a relative one resolved against
+    ROOT, as a git process started in ROOT would resolve it). The index is
+    the one the commit in progress is made from, so when it is ROOT's,
+    checking any other index lets the commit through unchecked: `--only`
+    commits from a temporary index the real one does not match, and so does
+    `GIT_INDEX_FILE=<file> git commit`. The rule (`_inherited_index_of_root`):
+      1. A file directly inside ROOT's own git directory (as discovered
+         without the inherited variables) is ROOT's: honoured. Every index
+         git creates for a commit lives there (`index`, `index.lock`,
+         `next-index-<pid>.lock`), in every layout: a `.git` directory, a
+         submodule's `.git/modules/<name>`, a linked worktree's
+         `.git/worktrees/<name>`, a `--separate-git-dir`.
+      2. A path that names no file from ROOT is dropped: git writes the index
+         before it runs the hook, so such a path was meant for another top
+         level (the parent's relative `.git/index`, resolved where `.git` is
+         a file).
+      3. A file directly inside ANOTHER repository's git directory is that
+         repository's index: dropped. This is the nested case of `--only`
+         and of a parent that is a submodule or linked worktree.
+      4. Any other existing file is an index the committer placed outside
+         every git directory (`GIT_INDEX_FILE=/tmp/idx git commit`, whose
+         `-a` lock git puts beside it): honoured. Nothing ties it to ROOT,
+         but nothing ties it to another repository either, and the two ways
+         of being wrong are not symmetric: honouring a foreign one makes the
+         gate refuse loudly (none of ROOT's migrations are in it), while
+         dropping ROOT's own would pass a frozen deletion it holds silently.
+    """
+    inherited = tuple(os.environ.get(name) for name in REPOSITORY_LOCATING_GIT_ENV)
+    key = (str(ROOT), inherited)
+    cached = _git_env_cache.get(key)
+    if cached is not None:
+        return dict(cached)
+    env = {name: value for name, value in os.environ.items() if name not in REPOSITORY_LOCATING_GIT_ENV}
+    index_file = os.environ.get("GIT_INDEX_FILE")
+    if index_file:
+        index_path = _inherited_index_of_root(index_file, env)
+        if index_path is not None:
+            env["GIT_INDEX_FILE"] = index_path
+    _git_env_cache[key] = env
+    return dict(env)
+
+
+def _is_git_directory(path: str, env: dict[str, str]) -> bool:
+    """Whether git accepts `path` itself as a repository's git directory
+    (a `.git` directory, a bare repository, `.git/modules/<name>`,
+    `.git/worktrees/<name>`), asked of git rather than guessed from its
+    contents."""
+    result = subprocess.run(
+        ["git", f"--git-dir={path}", "rev-parse", "--absolute-git-dir"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _same_directory(a: str, b: str) -> bool:
+    """Whether two paths name the same directory, by inode rather than by
+    spelling (symbolic links, and the case-insensitive file systems of macOS
+    and Windows, give one directory many spellings)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _inherited_index_of_root(index_file: str, env: dict[str, str]) -> str | None:
+    """The absolute path of an inherited `GIT_INDEX_FILE` when it is ROOT's
+    index, else None; `env` is the environment without the inherited
+    repository-locating variables. The rule is documented on `git_env`."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--absolute-git-dir"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise GitError(f"git rev-parse --absolute-git-dir failed in {ROOT}: {result.stderr.strip()}")
+    own_git_dir = result.stdout.strip()
+    index_path = os.path.abspath(os.path.join(ROOT, index_file))
+    index_dir = os.path.dirname(index_path)
+    if _same_directory(index_dir, own_git_dir):
+        return index_path
+    if not os.path.isfile(index_path):
+        return None
+    if _is_git_directory(index_dir, env):
+        return None
+    return index_path
+
+
 def git(*args: str, check: bool = True) -> str:
     result = subprocess.run(
-        ["git", *args], cwd=ROOT, capture_output=True, text=True, check=False
+        ["git", *args], cwd=ROOT, env=git_env(), capture_output=True, text=True, check=False
     )
     if check and result.returncode != 0:
         raise GitError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
@@ -1294,6 +1435,7 @@ def fetch_remote_tags(remote: str, branch: str | None) -> str | None:
     result = subprocess.run(
         ["git", "fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "--refmap=", remote, *refspecs],
         cwd=ROOT,
+        env=git_env(),
         capture_output=True,
         text=True,
         check=False,

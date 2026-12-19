@@ -154,13 +154,7 @@ impl TripEscalation {
             .into_iter()
             .map(|id| EscalationPerson {
                 id: id.to_string(),
-                account: ctx
-                    .people
-                    .iter()
-                    .find(|person| person.id == id)
-                    .and_then(|person| person.ah_user_ids.as_ref())
-                    .and_then(|ids| ids.first())
-                    .cloned(),
+                account: ctx.paging_account(id).map(str::to_string),
             })
             .collect();
         TripEscalation {
@@ -171,7 +165,11 @@ impl TripEscalation {
     }
 
     /// The person the page is delivered to and their account: the first
-    /// person, in chain order, bound to an account ("first reachable wins").
+    /// person, in chain order, bound to an account ("first reachable wins"),
+    /// as `OrgContext::circuit_breaker_first_reachable` reads the same
+    /// context. A workspace whose configuration resolves with a ceiling
+    /// always has one (`OrgContext::with_governance_from_config` refuses it
+    /// otherwise).
     pub fn first_reachable(&self) -> Option<(&str, &str)> {
         self.next_reachable_from(0).map(|(_, person, account)| (person, account))
     }
@@ -385,8 +383,9 @@ fn wait_text(secs: u64) -> String {
 
 /// Page the trip of the window `measured` found tripped, unless its page
 /// exists (module docs). `transitioned` says whether this measurement recorded
-/// the trip; it only decides how loudly a trip that pages nobody is logged
-/// (once, by the measurement that recorded it).
+/// the trip; it only decides whether a trip that pages nobody (no notification
+/// store or router is wired) is logged (once, by the measurement that recorded
+/// it).
 ///
 /// Never fails the measurement: the dispatch decision does not depend on the
 /// page, and a page that could not be stored is retried by the next
@@ -463,28 +462,21 @@ async fn page_recorded_trip(
         return Ok(());
     }
     let Some((index, person, account)) = escalation.next_reachable_from(0) else {
-        let log = |what: &str| {
-            if transitioned {
-                tracing::warn!(
-                    org_id = %row.org_id,
-                    workspace_uid = %row.workspace_uid,
-                    window = row.window_kind.as_str(),
-                    window_start_ms = row.window_start_ms,
-                    chain = ?escalation.chain,
-                    "a workspace breaker tripped and nobody is paged: {what}"
-                );
-            } else {
-                tracing::debug!(
-                    workspace_uid = %row.workspace_uid,
-                    window = row.window_kind.as_str(),
-                    "a tripped workspace breaker still pages nobody: {what}"
-                );
-            }
-        };
-        if escalation.chain.is_empty() {
-            log("the workspace has no spend.approve or default escalation chain");
-        } else {
-            log("no person of the spend.approve escalation chain is bound to an account");
+        // Not reached for a workspace whose configuration resolves: a policy
+        // with a ceiling (the only kind that trips) and nobody reachable on
+        // its chain is refused by `OrgContext::with_governance_from_config`,
+        // and `escalation` is resolved from the same context as that policy
+        // (`workspace_breaker::workspace_policy`). Logged rather than assumed.
+        if transitioned {
+            tracing::warn!(
+                org_id = %row.org_id,
+                workspace_uid = %row.workspace_uid,
+                window = row.window_kind.as_str(),
+                window_start_ms = row.window_start_ms,
+                chain = ?escalation.chain,
+                "a workspace breaker tripped and its spend.approve chain has nobody bound to an \
+                 account, so nobody is paged"
+            );
         }
         return Ok(());
     };
@@ -921,18 +913,35 @@ mod tests {
             Some(("fiona", "acct-f")),
             "nora has no account, so fiona is the first reachable"
         );
+        assert_eq!(
+            escalation.first_reachable(),
+            ctx.circuit_breaker_first_reachable(),
+            "the page and the configuration rule read reachability alike"
+        );
     }
 
     /// Without a `spend.approve` chain the `default` chain is paged; without
     /// either, nobody is.
     #[test]
     fn the_default_chain_stands_in_and_no_chain_pages_nobody() {
-        let escalation = TripEscalation::of(&org(json!({ "default": ["contributor"] })));
+        let default_ctx = org(json!({ "default": ["contributor"] }));
+        let escalation = TripEscalation::of(&default_ctx);
         assert_eq!(escalation.first_reachable(), Some(("sam", "acct-s")));
         assert_eq!(escalation.last_resort.as_deref(), Some("contributor"));
-        let nobody = TripEscalation::of(&org(json!({})));
+        assert_eq!(
+            escalation.first_reachable(),
+            default_ctx.circuit_breaker_first_reachable(),
+            "the configuration rule reads the default chain as the page does"
+        );
+        let nobody_ctx = org(json!({}));
+        let nobody = TripEscalation::of(&nobody_ctx);
         assert!(nobody.chain.is_empty() && nobody.people.is_empty());
         assert_eq!(nobody.first_reachable(), None);
+        assert_eq!(
+            nobody_ctx.circuit_breaker_first_reachable(),
+            None,
+            "the configuration rule finds nobody where the page does"
+        );
     }
 
     /// One key per window epoch and ceiling in force: a measurement in the

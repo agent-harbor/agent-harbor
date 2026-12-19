@@ -1,0 +1,78 @@
+#+TITLE: The account detail of ah account-limits never shows the last refresh or the device that made it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (spec-vs-implementation audit, code reading)
+  :area: =crates/ah-cli/src/credentials/status.rs= (=render_account_details=)
+  :spec: =specs/CLI/account-limits.md= § "One account"
+  :severity: medium
+  :END:
+
+* Observed
+
+  =ah account-limits <ACCOUNT>= prints its one-account detail through
+  =render_account_details= (crates/ah-cli/src/credentials/status.rs:3753@0abed1535a).
+  The only per-collector output is one line per collector, with no device
+  and no time of the last refresh (status.rs:4027-4037@0abed1535a):
+
+  #+begin_src rust
+  for collector in &account.collectors {
+      let outcome = collector.last_outcome.as_deref().unwrap_or("not run yet");
+      ...
+      detail_line(text, 2, &format!("Collector {}", collector.collector), &value);
+  #+end_src
+
+  The served account carries the record the spec asks for,
+  =AccountLimits::last_refresh= (and =last_fallback=), with =finished_at_ms=,
+  =device_id= and =served_by=
+  (crates/ah-rest-api-contract/src/account_limits.rs:382@0abed1535a).
+  No CLI code reads it. The other display surfaces do: the =ah tui= limits page prints
+  "Last refresh {age} ago on {device} via {path}: {outcome}"
+  (crates/ah-tui/src/account_limits/view_model.rs:694-705@0abed1535a,
+  =account.last_refresh=), and the WebUI view model does the same
+  (webui/app/src/pages/account-limits/account-limits-page-vm.ts:259).
+
+* Expected
+
+  specs/CLI/account-limits.md:270-276@0abed1535a, § "One account":
+
+  #+begin_quote
+  The detail lists every window (...), the 5-hour pace (...), the
+  availability, the banked resets with their as-of time, each device's
+  collector state and last refresh ("dev-desk: last refresh 2m ago via
+  provider API"), and the credential and session badges of
+  `ah credentials status`.
+  #+end_quote
+
+  specs/Account-Limits-Dashboard.md (Open Question 18, decided 2026-11-04)
+  adds: "The detail names the device of each account's last refresh by its
+  `device_id` (AL39)". With the hub as the source, this is how the operator
+  finds out which device last refreshed an account.
+
+* Evidence
+
+  Inferred from code reading, not measured.
+  =grep -rn "\.last_refresh\b\|last_refresh\.\|last_fallback" crates/ah-cli/src/credentials/ crates/ah-account-limits-hub/src/dense.rs=
+  finds only test fixtures (=last_fallback: None= in status.rs:4264 and
+  dense_table.rs:300). =grep -ni "last refresh" crates/ah-cli/src/credentials/status.rs=
+  finds nothing.
+
+* Reproduction or test idea
+
+  A unit test next to the existing detail tests in status.rs: build an
+  =AccountLimits= with =last_refresh: Some(AccountLastRefresh { finished_at_ms: now - 2 min,
+  device_id: Some("dev-desk"), served_by: Some("provider_api"), outcome: "ok", .. })=,
+  call =render_details(&list, &HeldCells::default(), true)=, and assert that the
+  text contains "last refresh 2m ago" and "dev-desk". It fails today. Live:
+  =ah account-limits claude:<acct>= after =ah account-limits claude:<acct> --refresh=
+  prints no last-refresh line, while =ah tui= (F7) shows one for the same account.
+
+* Related
+
+  - milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org
+    AL42 (the verb) and its manual step 1, which checks the device of the last
+    refresh in the WebUI only.
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org AL26 (the
+    last-refresh record).

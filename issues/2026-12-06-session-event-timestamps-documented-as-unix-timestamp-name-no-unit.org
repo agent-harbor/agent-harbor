@@ -1,0 +1,34 @@
+#+TITLE: SessionEvent timestamps documented as "Unix timestamp" name no unit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor =halt-leaves= @ =d0f726c976= (Session-Analytics M7 D6)
+  :area: =crates/ah-rest-api-contract/src/types.rs= (the =timestamp= field docs of the SessionEvent payload structs), =ah session-file inspect-ahr --prevented-halts= (=crates/ah-cli/src/session_file_cmd.rs=)
+  :owner: [[file:../specs/Session-Events.md][Session-Events.md]]
+  :related: [[file:2026-10-12-analytics-treats-millisecond-events-as-seconds.org][Analytics treats millisecond lifecycle intervals as seconds]]
+  :severity: low (a reader cannot tell how to render the field; the related issue shows the units really are mixed)
+  :END:
+
+* Observed
+
+  The field docs disagree on what an event's time means. Fourteen fields in
+  =types.rs= say "Unix milliseconds". Seventeen structs document =timestamp=
+  only as "Unix timestamp", with no unit. These include
+  =SessionStatusEvent=, =SessionLogEvent=, =SessionToolUseEvent=,
+  =SessionTurnCompleteEvent= and =SessionUserInputEvent=. Two prevented-halt
+  sources, =SessionProxyRateLimitAbsorbedEvent= and =SessionResumedEvent=,
+  say "Unix timestamp." the same way.
+
+  =ah session-file inspect-ahr --prevented-halts= lists each episode with its
+  source event's =timestamp=. With no unit to rely on, M7 D6 prints the raw
+  value (=t=13=, ="timestamp": 13= in =--json=). =specs/CLI/session.md= says
+  so ("printed unconverted").
+
+* Expected
+
+  Each =timestamp= field states its unit, and one unit holds across the
+  SessionEvent union, or each variant names its own. Tools that show the
+  time, such as the inspect tool and the analytics intervals of the related
+  issue, can then render it as a date.

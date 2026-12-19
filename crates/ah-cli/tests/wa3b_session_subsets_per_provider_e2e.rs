@@ -181,9 +181,9 @@ fn store(base: &Path, ops: AhSubsetOperations) -> SessionSubsetStore {
 /// after `end_session` plus `cleanup`, the baseline is unchanged, the
 /// parking time is recorded, and the baseline's snapshot is released.
 ///
-/// Linux only: the copy-on-write providers it drives (ZFS, Btrfs,
-/// AgentHarborFS over FUSE) have Linux cells only.
-#[cfg(target_os = "linux")]
+/// Linux and macOS: the copy-on-write providers it drives have Linux cells
+/// (ZFS, Btrfs, AgentHarborFS over FUSE) and one macOS cell (AgentHarborFS
+/// over FSKit).
 fn two_subsets_through_ah(
     env: &Env,
     fixture_root: &Path,

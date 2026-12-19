@@ -310,9 +310,11 @@ async fn the_password_session_cookie_is_refused_from_another_site_and_for_change
 
     let change_same_site =
         with_cookie("same-site", reqwest::Method::PUT).send().await.expect("request");
+    // Refused before the route by the server's Origin check: the browser
+    // marked it same-site (specs/REST-Service/API.md § Security and Tenancy).
     assert_eq!(
         change_same_site.status(),
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "a state-changing request must prove it is the WebUI's own"
     );
 
@@ -366,48 +368,58 @@ async fn a_change_without_fetch_metadata_is_admitted_only_from_the_hubs_own_orig
         "a change from the hub's own origin over plain HTTP is admitted"
     );
 
-    // Everything else is refused.
-    let refused: Vec<(&str, Option<String>, Option<&'static str>)> = vec![
-        ("no Origin", None, None),
-        ("Origin: null", Some("null".to_string()), None),
+    // Everything else is refused: by the server's Origin check (`403`) when
+    // the origin is another than the request host's own, else by the route
+    // (`401`; specs/REST-Service/API.md § Security and Tenancy). The own
+    // origin counts over either scheme there.
+    let refused: Vec<(&str, Option<String>, Option<&'static str>, StatusCode)> = vec![
+        ("no Origin", None, None, StatusCode::UNAUTHORIZED),
+        (
+            "Origin: null",
+            Some("null".to_string()),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
         (
             "another host",
             Some("http://evil.example".to_string()),
             None,
+            StatusCode::FORBIDDEN,
         ),
         (
             "another port",
             Some(format!("http://127.0.0.1:{}", port.wrapping_add(1).max(1))),
             None,
+            StatusCode::FORBIDDEN,
         ),
         (
             "another scheme",
             Some(format!("https://127.0.0.1:{port}")),
             None,
+            StatusCode::UNAUTHORIZED,
         ),
         (
             "a longer origin",
             Some(format!("{own_origin}.evil.example")),
             None,
+            StatusCode::FORBIDDEN,
         ),
         (
             "Fetch Metadata says same-site",
             Some(own_origin.clone()),
             Some("same-site"),
+            StatusCode::UNAUTHORIZED,
         ),
         (
             "Fetch Metadata says none",
             Some(own_origin.clone()),
             Some("none"),
+            StatusCode::UNAUTHORIZED,
         ),
     ];
-    for (what, origin, site) in refused {
+    for (what, origin, site, expected) in refused {
         let response = change(origin, site).await.expect("request");
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "{what}: a change is refused"
-        );
+        assert_eq!(response.status(), expected, "{what}: a change is refused");
     }
 
     // The fallback covers the routes beyond the data endpoints only: a data

@@ -80,8 +80,8 @@ pub enum LandSource {
 /// One landing to run.
 #[derive(Debug, Clone)]
 pub struct LandRequest {
-    /// The session (an id `ah_claude_cloud::client::validate_session_id`
-    /// accepted).
+    /// The session (an id `ah_claude_cloud::client::validate_session_id`, or
+    /// another service's id `is_service_session_id` accepted).
     pub session_id: String,
     /// A checkout of the repository to land in.
     pub checkout: PathBuf,

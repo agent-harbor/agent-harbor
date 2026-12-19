@@ -15,7 +15,14 @@ import { Show, type JSX } from 'solid-js';
 
 import type { SessionHandleDisplay } from '../../lib/session-handle.js';
 import type { CompactCostChip } from '../../viewmodel/watch-stream-vm.js';
-import { ProgressDot, progressDotTone, type ProgressDotTone } from './ProgressDot.js';
+import { format, t } from '../../l10n';
+import {
+  ProgressDot,
+  progressDotTone,
+  stateWithPercentDone,
+  toneLabel,
+  type ProgressDotTone,
+} from './ProgressDot.js';
 
 export interface TaskListItemProps {
   /** Unique session identifier */
@@ -59,20 +66,43 @@ interface StatusStyle {
 }
 
 /** The label and pulse of a status; its colour is the shared status tone's. */
-const STATUS_STYLES: Record<string, Omit<StatusStyle, 'tone'>> = {
-  running: { pulse: true, label: 'Running' },
-  completed: { label: 'Done' },
-  failed: { label: 'Failed' },
-  queued: { label: 'Queued' },
-  paused: { label: 'Paused' },
-  stopping: { label: 'Stopping' },
-  cancelled: { label: 'Cancelled' },
-  provisioning: { pulse: true, label: 'Starting' },
-};
+function statusStyleOf(status: string): Omit<StatusStyle, 'tone'> {
+  switch (status) {
+    case 'running':
+      return { pulse: true, label: toneLabel('running') };
+    case 'completed':
+      return { label: toneLabel('done') };
+    case 'failed':
+      return { label: toneLabel('failed') };
+    case 'paused':
+      return { label: toneLabel('paused') };
+    case 'stopping':
+      return { label: format(t({ ctx: 'session state' })`Stopping`) };
+    case 'cancelled':
+      return { label: toneLabel('cancelled') };
+    case 'provisioning':
+      return { pulse: true, label: toneLabel('starting') };
+    default:
+      // `queued`, and a status this list does not know.
+      return { label: format(t({ ctx: 'session state' })`Queued`) };
+  }
+}
+
+/** The status dot's tooltip: the state, and the progress when there is some. */
+function statusTitle(state: string, percent: number | undefined, progress: string | undefined) {
+  if (percent == null) return state;
+  if (progress === undefined) return stateWithPercentDone(state, Math.round(percent));
+  return format(
+    t({
+      comment:
+        'state: a session state such as Running; progress: a short progress label such as "2/5 milestones"',
+    })`${state} · ${progress}`,
+  );
+}
 
 export function TaskListItem(props: TaskListItemProps): JSX.Element {
   const statusStyle = (): StatusStyle => ({
-    ...(STATUS_STYLES[props.status] ?? { label: 'Queued' }),
+    ...statusStyleOf(props.status),
     tone: progressDotTone(props.status),
   });
 
@@ -80,7 +110,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
     <button
       onClick={() => props.onClick?.(props.sessionId)}
       class={`
-        w-full text-left px-3 py-2 rounded-lg
+        w-full text-start px-3 py-2 rounded-lg
         transition-colors duration-fast cursor-pointer
         ${
           props.isSelected
@@ -98,11 +128,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
           tone={statusStyle().tone}
           fraction={props.progressPercent != null ? props.progressPercent / 100 : undefined}
           pulse={statusStyle().pulse === true && props.progressPercent == null}
-          title={
-            props.progressPercent != null
-              ? `${statusStyle().label} · ${props.progressLabel ?? `${Math.round(props.progressPercent)}% done`}`
-              : statusStyle().label
-          }
+          title={statusTitle(statusStyle().label, props.progressPercent, props.progressLabel)}
           testId={`task-list-item-status-${props.sessionId}`}
         />
         <span
@@ -110,6 +136,7 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
             text-xs font-mono truncate
             ${props.isSelected ? 'text-primary' : 'text-secondary'}
           `}
+          dir="auto"
         >
           {props.prompt}
         </span>
@@ -135,10 +162,11 @@ export function TaskListItem(props: TaskListItemProps): JSX.Element {
       <Show when={props.handle}>
         {handle => (
           <div
-            class={`ml-4 mt-0.5 truncate font-mono text-[10px] text-muted ${
+            class={`ms-4 mt-0.5 truncate font-mono text-[10px] text-muted ${
               handle().superseded ? 'line-through opacity-70' : ''
             }`}
             title={handle().text}
+            dir="ltr"
             data-testid={`task-list-item-handle-${props.sessionId}`}
           >
             {handle().text}

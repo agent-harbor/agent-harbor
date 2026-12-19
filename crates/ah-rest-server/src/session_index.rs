@@ -195,6 +195,9 @@ mod test_hooks {
         pub(super) rebuild_discarded: HashMap<String, usize>,
         /// Per session: the entries created from queued frames.
         pub(super) created_from_frames: HashMap<String, usize>,
+        /// Holds the background open of the store at its start until the
+        /// test adds a permit ([`super::SessionIndexService::hold_background_open`]).
+        pub(super) open_hold: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     }
 }
 
@@ -279,6 +282,29 @@ impl SessionIndexService {
             hooks.snapshot_hold = Some((sender, Arc::clone(&permits)));
         }
         (receiver, permits)
+    }
+
+    /// Hold the background open of the store ([`start_background_open`]) at
+    /// its start, before it opens anything, until a permit of the returned
+    /// semaphore is added: the store stays "opening" meanwhile, as it does
+    /// while the first open after an upgrade migrates a large history
+    /// (`tests/chat_history_import_route.rs`). Set it before the server
+    /// starts, which starts the open.
+    pub fn hold_background_open(&self) -> Arc<tokio::sync::Semaphore> {
+        let permits = Arc::new(tokio::sync::Semaphore::new(0));
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.open_hold = Some(Arc::clone(&permits));
+        }
+        permits
+    }
+
+    async fn hold_before_open(&self) {
+        let hold = self.hooks.lock().ok().and_then(|hooks| hooks.open_hold.clone());
+        if let Some(permits) = hold {
+            if let Ok(permit) = permits.acquire().await {
+                permit.forget();
+            }
+        }
     }
 
     /// How many rebuilds of `session_id` removed the entry they wrote, which a
@@ -488,16 +514,45 @@ impl OpenFailure {
     }
 }
 
-/// Whether the store is not open and a request must not open it itself: it is
-/// being opened right now (the first open after an upgrade, which can include
-/// the SDS3 migration), or its open failed moments ago and is backing off. A
-/// request that opened `history.sqlite` itself in the second case would re-run
-/// a failing multi-hour migration inside the request. Unlike [`index_store`]
-/// this starts nothing and asks nothing of the key store.
-pub(crate) async fn is_opening(state: &AppState) -> bool {
-    (state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst)
-        || recent_open_failure(state).is_some())
-        && opened_store(state).await.is_none()
+/// Why a request must not open the store itself ([`not_open`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotOpen {
+    /// The store is being opened, or its open failed moments ago for a
+    /// reason other than the master key and is backing off: "not ready".
+    Opening,
+    /// The last open failed moments ago because the master key could not be
+    /// loaded (the reason): the history is unavailable, not opening, and
+    /// stays so until the key store answers ([`OPEN_RETRY_AFTER`]).
+    KeyUnavailable(String),
+}
+
+/// Whether the store is not open and a request must not open it itself, and
+/// why: it is being opened right now (the first open after an upgrade, which
+/// can include the SDS3 migration), or its open failed moments ago and is
+/// backing off. A request that opened `history.sqlite` itself in the second
+/// case would re-run a failing multi-hour migration inside the request.
+/// Unlike [`index_store`] this starts nothing and asks nothing of the key
+/// store.
+///
+/// A missing master key is told apart ([`NotOpen::KeyUnavailable`]), so a
+/// caller answers it as the history being unavailable
+/// (`503 history-unavailable`) rather than "still opening"; a failed open
+/// records which it was ([`start_background_open`]).
+pub(crate) async fn not_open(state: &AppState) -> Option<NotOpen> {
+    let opening = state.session_index.opening.load(std::sync::atomic::Ordering::SeqCst);
+    let failure = recent_open_failure(state);
+    if !opening && failure.is_none() {
+        return None;
+    }
+    if opened_store(state).await.is_some() {
+        return None;
+    }
+    match failure {
+        // A retry may be running after a key failure; until it succeeds the
+        // key is still the reason.
+        Some(failure) if failure.unavailable => Some(NotOpen::KeyUnavailable(failure.message)),
+        _ => Some(NotOpen::Opening),
+    }
 }
 
 async fn opened_store(state: &AppState) -> Option<IndexStore> {
@@ -536,6 +591,8 @@ pub fn start_background_open(state: &AppState) {
         // every later caller would be told "not ready" for the life of the
         // process.
         let _opening = OpeningGuard(Arc::clone(&state.session_index));
+        #[cfg(feature = "test-support")]
+        state.session_index.hold_before_open().await;
         let started = Instant::now();
         match open_index_store(&state).await {
             Ok(store) => {
@@ -2250,20 +2307,36 @@ mod tests {
             .expect("mock dependencies")
             .into_state();
         state.chat_history_keys = Arc::new(FixedKey);
-        assert!(!is_opening(&state).await, "nothing is opening yet");
+        assert_eq!(not_open(&state).await, None, "nothing is opening yet");
         *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
             at: Instant::now(),
             unavailable: false,
             message: "disk full".to_string(),
         });
-        assert!(is_opening(&state).await, "a fresh failure closes the gate");
+        assert_eq!(
+            not_open(&state).await,
+            Some(NotOpen::Opening),
+            "a failure other than the key is 'not ready'"
+        );
+        // HSS6: a missing master key closes the gate too, and says so, so a
+        // request answers "history unavailable", not "still opening".
+        *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
+            at: Instant::now(),
+            unavailable: true,
+            message: "no master key".to_string(),
+        });
+        assert_eq!(
+            not_open(&state).await,
+            Some(NotOpen::KeyUnavailable("no master key".to_string()))
+        );
         *state.session_index.open_failure.lock().expect("lock") = Some(OpenFailure {
             at: Instant::now() - OPEN_OTHER_RETRY_AFTER - Duration::from_secs(1),
             unavailable: false,
             message: "disk full".to_string(),
         });
-        assert!(
-            !is_opening(&state).await,
+        assert_eq!(
+            not_open(&state).await,
+            None,
             "an aged failure lets the next open retry"
         );
     }

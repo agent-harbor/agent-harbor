@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-29
+last_updated: 2026-12-11
 ---
 
 # Hosted Tenant Isolation
@@ -231,6 +231,7 @@ through inheritance. "gated" means maintenance reads only through
 | `imported_sessions`                   | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | imported sessions' provenance and registration state (Fleet-Session-Archive.md §3): registered, read and given new native-file values by `POST /api/v1/sessions/import`, read by the recording routes to admit an executor's `session_import` token (the key's `origin_node`) and by the session index for the provenance; the recording generation is `sessions.recording_generation` since FSA10 (this table's `recording_generation` column is unread); deleted only by the cascade of its session's deletion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `inbound_login_mailbox_owners`        | `org_id`                                    | R     | yes        | S/I/U/D               | —             | —                             | —                     | S (gated)        | owners of the inbound email bridge's login mailboxes (Email-Login-Link-Forwarding "Production Login-Mailbox Entry Point"); set up, read, rotated, given their open login's profile and revoked by `/api/v1/login-mailboxes`, all through the request login; the two tenant-less login tables it keys by `mailbox_id` (`inbound_login_addresses`, `inbound_login_requests`) are not tenant relations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `login_requests`                      | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | request USAGE, SELECT on `login_requests_id_seq`; `ah_owner_compute_order_enrollment` (owner SELECT) and `ah_owner_compute_order_enrollment_update` (owner UPDATE of `approval`) for the gateway's compute-order definers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `manager_session_installers`          | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | the installer of each Manager session (Manager-Agent FM-AREQ52, FM23 step 5); one row per session, written once when the Manager session is launched and read whenever its credential is minted (a dispatch, a recovered dispatch, a resume), through the request login (never the worker)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `org_executor_policies`               | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | an absent row is the default policy, so reads must be signed; no hosted writer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `policy_decision_log`                 | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | append-only trigger; per-org chain lock; also appended by the session search and excerpt (`data-source.read`, one record per read in the caller's organization's chain, Sensitive-Data-Sources.md § "Read budgets on a multi-tenant server")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `resource_branches`                   | `owner_org_id` (nullable)                   | R     | yes        | S/I + U(`last_seen`)  | —             | —                             | —                     | S (gated)        | NULL owner = local or deployment row; no request DELETE (it would cascade into intents); the schema owner holds S/D + U(`last_seen`) for `org_resource_ledger_clear`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -456,6 +457,56 @@ Two more groups join the registry later:
   database: by the operator's decision of 2026-11-17, moves from OSS into
   the commercial platform wait for it, and no import path is built into
   today's shared tables.
+
+### ☐ Planned: call records
+
+`voice_call_records`, the hub's call records
+([Voice-Channel.md → Records](Voice-Channel.md#records)), is a request-signed
+tenant relation (class R): forced row-level security keyed by `org_id`, SELECT,
+INSERT and UPDATE for the request login, and nothing for either worker, since
+only request traffic records a call and reads the history.
+
+- It joins `REQUEST_SIGNED_TENANT_TABLES`, so a `full-current` migration
+  converges its floor and grant;
+- it joins `REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES`, so a hosted server whose
+  posture for it drifts refuses to start;
+- `platform`'s cross-tenant test reads and writes it as another organization and
+  finds nothing.
+
+_Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 2: request-signed)._
+
+**Proposed 2026-12-09, for ZK's review:** each row also names the user the call
+rang (`user_id`), and an owner policy, as the history's `ah_history_owner`, shows
+each member of an organization only their own calls. A call's brief and
+transcript are that user's, as their chats are.
+
+### Hub HA relations
+
+The hub HA presence, route and pre-warm relations
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways))
+are class N. No hosted serving path reads or writes them: multi-replica mode
+runs only on a single-owner hub, never on a hosted database.
+
+| Relation                  | Tenant column       | Class | Forced RLS | `ah_request` | `ah_worker` | `ah_session_delivery_worker` | `ah_executor_gateway` | `ah_maintenance` | Notes                       |
+| ------------------------- | ------------------- | ----- | ---------- | ------------ | ----------- | ---------------------------- | --------------------- | ---------------- | --------------------------- |
+| `daemon_channels`         | `org_id`            | N     | no         | —            | —           | —                            | —                     | S (ungated)      | a daemon's stream presence  |
+| `executor_session_routes` | `org_id` (nullable) | N     | no         | —            | —           | —                            | —                     | S (ungated)      | a session's executor route  |
+| `prewarm_claims`          | `org_id`            | N     | no         | —            | —           | —                            | —                     | S (ungated)      | one warm per scheduled fire |
+
+- `ah-migrate` revokes every privilege of the request login and of PUBLIC on
+  each relation, as it does for `start_token_uses`, so a `full-current`
+  migration converges it and the request login holds nothing on it.
+  Maintenance keeps the platform's read-only SELECT.
+- The hosted boot refuses to start when the request login holds any table or
+  column privilege on one of the three relations.
+- `platform`'s catalog guardrail lists the three as reviewed
+  no-request-access relations.
+- A test runs SELECT, INSERT, UPDATE and DELETE on the three relations
+  through the real request login and is refused each time.
+- Hosted multi-replica HA needs its own coordination login first
+  ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)).
+
+_Decided 2026-12-18 (audit-mgr, SEC-890)._
 
 ## SECURITY DEFINER resolvers
 
@@ -1449,11 +1500,15 @@ host or network. This is the network counterpart of
 
 One classifier decides what is global, for every server-side connection to a
 supplied destination (`ah_rest_server::outbound_address`): the repository state
-fetcher below, the egress proxy of the project materializers' fetches
-([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
-"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
+fetcher below, the GitLab install flow's `platform_base_url` guard, and the chat
 channels' install validation and workers, which connect to a tenant's IMAP and
-SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+SMTP hosts (Email), IRC server and Matrix homeserver. ☐ Planned (WA9 in
+[2026-10-06-Workspace-and-Execution-Profiles.milestones.org](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)):
+the project materializers' fetches leave through an egress proxy that applies
+the same classifier
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"). Not built: the materializers' fetches are not
+yet held to the classifier. Each user of the classifier resolves the host
 once, refuses it when any resolved address is not global and not allow-listed,
 and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,

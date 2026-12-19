@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * ClaudeService operations report only what they observed or did
- * (crates/cloud-providers/docs/Claude-Adapter.md § Claude-Specific Interface,
+ * (electron-app/src/main/browser-automation/adapters/docs/Claude-Adapter.md § Claude-Specific Interface,
  * ChatInterface-Design.md § Error Handling): an operation whose element the page
  * does not show fails with ElementNotFound instead of resolving empty or as done.
  *

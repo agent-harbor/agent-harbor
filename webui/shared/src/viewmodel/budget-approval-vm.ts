@@ -36,23 +36,25 @@ import type {
   SpendTopUpGap,
 } from '@agent-harbor/rest-client';
 
-import {
-  API_EQUIVALENT_LABEL,
-  API_EQUIVALENT_TOOLTIP,
-  REAL_COST_TOOLTIP,
-  formatMicroUsd,
-} from './cost-figures';
+import { format, t, tn } from '../l10n';
+import { apiEquivalentTooltip, formatMicroUsd, realCostTooltip } from './cost-figures';
 
 const MICRODOLLARS_PER_DOLLAR = 1_000_000;
 
 /** How a scope reads on the card: `Campaign`, `Role implementer`, ... */
 export function budgetScopeLabel(scope: string): string {
-  if (scope === 'branch') return 'This session';
-  if (scope === 'campaign') return 'Campaign';
-  if (scope === 'org') return 'Organization';
+  if (scope === 'branch' || scope === 'campaign' || scope === 'org')
+    return ancestorLevelLabel(scope);
   const [kind, id] = scope.split(':', 2);
-  if (kind === 'role' && id) return `Role ${id}`;
-  if (kind === 'department' && id) return `Department ${id}`;
+  if (kind === 'role' && id)
+    return format(
+      t({ comment: 'id: the name of an organization role, such as implementer' })`Role ${id}`,
+    );
+  if (kind === 'department' && id)
+    return format(
+      t({ comment: 'id: the name of a department of the organization' })`Department ${id}`,
+    );
+  // An unknown scope is shown as its key.
   return scope;
 }
 
@@ -60,10 +62,11 @@ export function budgetScopeLabel(scope: string): string {
 export function budgetWindowLabel(window: string): string {
   switch (window) {
     case 'per_branch':
-      return 'per-session';
+      return format(t({ ctx: 'budget window' })`per-session`);
     case 'per_campaign':
-      return 'per-campaign';
+      return format(t({ ctx: 'budget window' })`per-campaign`);
     default:
+      // Other windows (daily, ...) are shown as their keys.
       return window;
   }
 }
@@ -72,11 +75,12 @@ export function budgetWindowLabel(window: string): string {
 function unitLabel(unit: string): string {
   switch (unit) {
     case 'usd':
+      // The currency code, the same in every language.
       return 'USD';
     case 'tokens':
-      return 'token';
+      return format(t({ ctx: 'budget unit, used as an adjective' })`token`);
     case 'subscription_window_percent':
-      return 'subscription window';
+      return format(t({ ctx: 'budget unit, used as an adjective' })`subscription window`);
     default:
       return unit;
   }
@@ -108,11 +112,27 @@ export function usedPercent(pause: BudgetPauseState): number {
  * also states its figures, which are not money.
  */
 export function budgetHeadline(pause: BudgetPauseState): string {
-  const what = `${budgetScopeLabel(pause.scope)} ${budgetWindowLabel(pause.window)} ${unitLabel(pause.unit)} budget reached`;
+  const scope = budgetScopeLabel(pause.scope);
+  const window = budgetWindowLabel(pause.window);
   if (pause.unit === 'tokens') {
-    return `${what}: ${formatTokens(pause.spentValue)} of ${formatTokens(pause.limitValue)} tokens used`;
+    const spent = formatTokens(pause.spentValue);
+    const limit = formatTokens(pause.limitValue);
+    return format(
+      t({
+        comment:
+          'scope: whose budget (This session, Campaign, Role implementer, ...); window: its window (per-session, daily, ...); spent, limit: token counts such as 12.5k',
+      })`${scope} ${window} token budget reached: ${spent} of ${limit} tokens used`,
+    );
   }
-  return `${what}: ${usedPercent(pause)}% used`;
+  const unit = unitLabel(pause.unit);
+  // Pre-formatted so English keeps its ungrouped digits.
+  const percent = String(usedPercent(pause));
+  return format(
+    t({
+      comment:
+        'scope: whose budget (This session, Campaign, Role implementer, ...); window: its window (per-session, daily, ...); unit: the ceiling unit (USD, subscription window); percent: whole percent of the ceiling used',
+    })`${scope} ${window} ${unit} budget reached: ${percent}% used`,
+  );
 }
 
 /** A money row of the card's details: the figure's name, the figure and what it is. */
@@ -138,27 +158,44 @@ export function budgetSpendRows(
 ): BudgetMoneyRow[] {
   let api: string;
   if (pause.unit === 'usd') {
-    api = `${formatMicroUsd(pause.spentValue)} of the ${formatMicroUsd(pause.limitValue)} ceiling`;
+    const spent = formatMicroUsd(pause.spentValue);
+    const limit = formatMicroUsd(pause.limitValue);
+    api = format(
+      t({
+        comment: 'spent, limit: dollar amounts such as $10.04',
+      })`${spent} of the ${limit} ceiling`,
+    );
   } else if (spend) {
-    const unpriced = spend.unpricedTurns;
-    api = `${formatMicroUsd(spend.costMicrodollars)}${
-      unpriced > 0 ? ` (${unpriced} turn${unpriced === 1 ? '' : 's'} not priced)` : ''
-    }`;
+    const cost = formatMicroUsd(spend.costMicrodollars);
+    const count = spend.unpricedTurns;
+    api =
+      count > 0
+        ? format(
+            tn(
+              '{$cost} ({$count} turn not priced)',
+              '{$cost} ({$count} turns not priced)',
+              { count, cost },
+              {
+                comment: 'cost: a dollar amount such as $10.04; count: turns whose cost is unknown',
+              },
+            ),
+          )
+        : cost;
   } else {
     return [];
   }
   return [
     {
       key: 'real',
-      label: 'Real cost',
-      value: 'not known: the budget counts its spend at API rates',
-      title: REAL_COST_TOOLTIP,
+      label: format(t`Real cost`),
+      value: format(t`not known: the budget counts its spend at API rates`),
+      title: realCostTooltip(),
     },
     {
       key: 'api-equivalent',
-      label: `${API_EQUIVALENT_LABEL} cost`,
+      label: format(t`API-equivalent cost`),
       value: api,
-      title: API_EQUIVALENT_TOOLTIP,
+      title: apiEquivalentTooltip(),
     },
   ];
 }
@@ -172,12 +209,27 @@ export interface BreakdownRow {
   percent: number;
 }
 
-const CATEGORY_LABELS: ReadonlyArray<[BreakdownRow['key'], string]> = [
-  ['uncachedInput', 'Uncached input'],
-  ['cacheRead', 'Cache read'],
-  ['cacheWrite', 'Cache write'],
-  ['output', 'Output'],
+/** The breakdown's categories, in the card's order. */
+const CATEGORY_KEYS: ReadonlyArray<BreakdownRow['key']> = [
+  'uncachedInput',
+  'cacheRead',
+  'cacheWrite',
+  'output',
 ];
+
+/** How a token category reads, in the current locale. */
+function categoryLabel(key: BreakdownRow['key']): string {
+  switch (key) {
+    case 'uncachedInput':
+      return format(t({ ctx: 'token category' })`Uncached input`);
+    case 'cacheRead':
+      return format(t({ ctx: 'token category' })`Cache read`);
+    case 'cacheWrite':
+      return format(t({ ctx: 'token category' })`Cache write`);
+    case 'output':
+      return format(t({ ctx: 'token category' })`Output`);
+  }
+}
 
 function percentOf(part: number, whole: number): number {
   return whole > 0 ? Math.round((part * 100) / whole) : 0;
@@ -190,9 +242,9 @@ export function breakdownRows(spend: InboxBudgetSpend): BreakdownRow[] {
     spend.tokens.cacheRead +
     spend.tokens.cacheWrite +
     spend.tokens.output;
-  return CATEGORY_LABELS.map(([key, label]) => ({
+  return CATEGORY_KEYS.map(key => ({
     key,
-    label,
+    label: categoryLabel(key),
     tokens: formatTokens(spend.tokens[key]),
     percent: percentOf(spend.tokens[key], total),
   }));
@@ -219,11 +271,16 @@ export function spenderRows(
       spend.tokens.cacheRead +
       spend.tokens.cacheWrite +
       spend.tokens.output;
-  return list.map(share => ({
-    id: share.id,
-    share: `${percentOf(byCost ? share.costMicrodollars : share.tokens, whole)}%`,
-    tokens: formatTokens(share.tokens),
-  }));
+  return list.map(share => {
+    const percent = percentOf(byCost ? share.costMicrodollars : share.tokens, whole);
+    return {
+      id: share.id,
+      share: format(
+        t({ comment: 'percent: a whole-number share of the budget window' })`${percent}%`,
+      ),
+      tokens: formatTokens(share.tokens),
+    };
+  });
 }
 
 /**
@@ -239,10 +296,28 @@ export function cacheLine(item: InboxItem, serverNowMs: number): string | null {
   const leftMs = deadline ? Date.parse(deadline) - serverNowMs : Number.NaN;
   if (!Number.isFinite(leftMs) || leftMs <= 0) return null;
   const secs = Math.floor(leftMs / 1000);
-  const minutes = Math.floor(secs / 60);
+  // Minutes are pre-formatted so English keeps its ungrouped digits.
+  const minutes = String(Math.floor(secs / 60));
   const seconds = secs % 60;
-  const left = minutes > 0 ? `${minutes}m ${String(seconds).padStart(2, '0')}s` : `${seconds}s`;
-  return `Cache warm for ${left}: resuming before it expires reuses the cached prompt instead of writing it again`;
+  let left: string;
+  if (secs >= 60) {
+    const paddedSeconds = String(seconds).padStart(2, '0');
+    left = format(
+      t({
+        comment:
+          'Time left. minutes, paddedSeconds: minutes and two-digit seconds ("m", "s" abbreviate them)',
+      })`${minutes}m ${paddedSeconds}s`,
+    );
+  } else {
+    left = format(
+      t({ comment: 'Time left. seconds: whole seconds ("s" abbreviates seconds)' })`${seconds}s`,
+    );
+  }
+  return format(
+    t({
+      comment: 'left: how long the prompt cache stays warm, such as "4m 05s"',
+    })`Cache warm for ${left}: resuming before it expires reuses the cached prompt instead of writing it again`,
+  );
 }
 
 /** A one-click top-up the card offers. */
@@ -259,15 +334,23 @@ export interface QuickTopUp {
  */
 export function quickTopUps(pause: BudgetPauseState): QuickTopUp[] {
   if (pause.unit === 'usd') {
-    return [10, 50].map(dollars => ({
-      label: `Approve +$${dollars} & Resume`,
-      request: { unit: 'usd', mode: 'add', amount: dollars * MICRODOLLARS_PER_DOLLAR },
-    }));
+    return [10, 50].map(dollars => {
+      const amount = formatTopUpDollars(dollars * MICRODOLLARS_PER_DOLLAR);
+      return {
+        label: format(
+          t({ comment: 'amount: a dollar amount such as $10' })`Approve +${amount} & Resume`,
+        ),
+        request: { unit: 'usd', mode: 'add', amount: dollars * MICRODOLLARS_PER_DOLLAR },
+      };
+    });
   }
   if (pause.unit === 'tokens' && pause.suggestedTopUp > 0) {
+    const tokens = formatTokens(pause.suggestedTopUp);
     return [
       {
-        label: `Approve +${formatTokens(pause.suggestedTopUp)} tokens & Resume`,
+        label: format(
+          t({ comment: 'tokens: a token count such as 12.5k' })`Approve +${tokens} tokens & Resume`,
+        ),
         request: { unit: 'tokens', mode: 'add', amount: pause.suggestedTopUp },
       },
     ];
@@ -338,12 +421,24 @@ export function parseTopUp(
   text: string,
   unit: string,
   reason?: string,
-  ceiling = 'The tripped ceiling',
+  ceilingName?: string,
 ): ParsedTopUp {
+  const ceiling = ceilingName ?? format(t`The tripped ceiling`);
   const fail = (error: string): ParsedTopUp => ({ ok: false, error });
-  const grammar =
-    'write +$50, +$12.50 or +50usd to raise a USD ceiling, $150 to set it, or +2M-tokens, +500k-tokens or +20000t to raise a token ceiling';
   const trimmed = text.trim();
+  // The grammar's examples (+$50, +2M-tokens, ...) are input syntax: a
+  // translation keeps them as written.
+  const notATopUp = () => {
+    const input = trimmed;
+    return fail(
+      format(
+        t({
+          comment:
+            'input: what the operator typed. Keep the examples (+$50, +$12.50, +50usd, $150, +2M-tokens, +500k-tokens, +20000t) and "usd" exactly as written: they are input syntax.',
+        })`"${input}" is not a top-up: write +$50, +$12.50 or +50usd to raise a USD ceiling, $150 to set it, or +2M-tokens, +500k-tokens or +20000t to raise a token ceiling`,
+      ),
+    );
+  };
   const add = trimmed.startsWith('+');
   const rest = add ? trimmed.slice(1) : trimmed;
   const lower = rest.toLowerCase();
@@ -365,15 +460,47 @@ export function parseTopUp(
     parsedUnit = 'tokens';
     amount = scaledBy(rest.slice(0, -1), 1);
   } else {
-    return fail(`"${trimmed}" is not a top-up: ${grammar}`);
+    return notATopUp();
   }
   if (amount === null || amount === 0n || (parsedUnit === 'tokens' && !add)) {
-    return fail(`"${trimmed}" is not a top-up: ${grammar}`);
+    return notATopUp();
   }
-  if (amount > BigInt(Number.MAX_SAFE_INTEGER)) return fail(`"${trimmed}" is too large`);
+  if (amount > BigInt(Number.MAX_SAFE_INTEGER)) {
+    const input = trimmed;
+    return fail(
+      format(t({ comment: 'input: the top-up the operator typed' })`"${input}" is too large`),
+    );
+  }
   if (parsedUnit !== unit) {
-    const ceilingUnit = unit === 'usd' ? 'USD' : unit === 'tokens' ? 'tokens' : unitLabel(unit);
-    return fail(`${ceiling} is in ${ceilingUnit}: enter a ${unitLabel(unit)} top-up`);
+    if (unit === 'usd') {
+      return fail(
+        format(
+          t({
+            comment:
+              'ceiling: which ceiling, such as "The tripped ceiling" or "The campaign ceiling"',
+          })`${ceiling} is in USD: enter a USD top-up`,
+        ),
+      );
+    }
+    if (unit === 'tokens') {
+      return fail(
+        format(
+          t({
+            comment:
+              'ceiling: which ceiling, such as "The tripped ceiling" or "The campaign ceiling"',
+          })`${ceiling} is in tokens: enter a token top-up`,
+        ),
+      );
+    }
+    const unitName = unitLabel(unit);
+    return fail(
+      format(
+        t({
+          comment:
+            'ceiling: which ceiling, such as "The tripped ceiling"; unitName: the ceiling unit, such as "subscription window"',
+        })`${ceiling} is in ${unitName}: enter a ${unitName} top-up`,
+      ),
+    );
   }
   const trimmedReason = reason?.trim();
   return {
@@ -394,15 +521,35 @@ export function parseTopUp(
 export function ancestorLevelLabel(level: BudgetAncestorLevel): string {
   switch (level) {
     case 'branch':
-      return 'This session';
+      return format(t({ ctx: 'budget scope' })`This session`);
     case 'campaign':
-      return 'Campaign';
+      return format(t({ ctx: 'budget scope' })`Campaign`);
     case 'role':
-      return 'Role';
+      return format(t({ ctx: 'budget scope' })`Role`);
     case 'department':
-      return 'Department';
+      return format(t({ ctx: 'budget scope' })`Department`);
     case 'org':
-      return 'Organization';
+      return format(t({ ctx: 'budget scope' })`Organization`);
+  }
+}
+
+/**
+ * How a level's ceiling is named at the start of a top-up error: "The
+ * campaign ceiling", and for the branch level, which reads "This session",
+ * "The session's ceiling" rather than "the this session ceiling".
+ */
+function ancestorCeilingName(level: BudgetAncestorLevel): string {
+  switch (level) {
+    case 'branch':
+      return format(t`The session's ceiling`);
+    case 'campaign':
+      return format(t`The campaign ceiling`);
+    case 'role':
+      return format(t`The role ceiling`);
+    case 'department':
+      return format(t`The department ceiling`);
+    case 'org':
+      return format(t`The organization ceiling`);
   }
 }
 
@@ -462,17 +609,20 @@ export function withAncestorTopUps(
   const topUps: NonNullable<ApproveBudgetRequest['topUps']> = [];
   for (const field of fields) {
     const text = texts[ancestorFieldKey(field)] ?? '';
-    const parsed = parseTopUp(
-      text,
-      field.unit,
-      undefined,
-      // The branch level reads "This session", so its ceiling is the
-      // session's, not "the this session ceiling".
-      field.level === 'branch'
-        ? "The session's ceiling"
-        : `The ${field.label.toLowerCase()} ceiling`,
-    );
-    if (!parsed.ok) return { ok: false, error: `${field.label}: ${parsed.error}` };
+    const parsed = parseTopUp(text, field.unit, undefined, ancestorCeilingName(field.level));
+    const label = field.label;
+    if (!parsed.ok) {
+      const error = parsed.error;
+      return {
+        ok: false,
+        error: format(
+          t({
+            comment:
+              'label: the budget level (Campaign, Organization, ...); error: why its top-up is refused',
+          })`${label}: ${error}`,
+        ),
+      };
+    }
     if (parsed.request.mode === 'set') {
       topUps.push({
         level: field.level,
@@ -483,7 +633,16 @@ export function withAncestorTopUps(
       continue;
     }
     if (parsed.request.amount < field.minimum) {
-      return { ok: false, error: `${field.label} needs at least ${field.minimumText}` };
+      const minimum = field.minimumText;
+      return {
+        ok: false,
+        error: format(
+          t({
+            comment:
+              'label: the budget level (Campaign, Organization, ...); minimum: the smallest top-up, such as +$2.05 or +40001t',
+          })`${label} needs at least ${minimum}`,
+        ),
+      };
     }
     topUps.push({ level: field.level, unit: field.unit, amount: parsed.request.amount });
   }
@@ -548,63 +707,78 @@ export function refusalMessage(
       return askNext
         ? {
             ...base,
-            title: 'You cannot approve this budget from here.',
+            title: format(t`You cannot approve this budget from here.`),
             askNext,
             refresh: false,
           }
         : {
             ...base,
-            title:
-              "You can't approve this budget from here. Approve it from a terminal on the machine running Agent Harbor:",
+            title: format(
+              t`You can't approve this budget from here. Approve it from a terminal on the machine running Agent Harbor:`,
+            ),
             command: approveCommand(sessionId, request),
             refresh: false,
           };
     case 'spend_envelope_exceeded':
       return {
         ...base,
-        title: 'This top-up exceeds your monthly approval envelope.',
+        title: format(t`This top-up exceeds your monthly approval envelope.`),
         ...(askNext ? { askNext } : {}),
         refresh: false,
       };
     case 'spend_pause_already_approved':
       return {
         ...base,
-        title: 'Someone already approved this budget; its sessions are resuming.',
+        title: format(t`Someone already approved this budget; its sessions are resuming.`),
         refresh: true,
       };
     case 'not_paused_by_budget':
-      return { ...base, title: 'The session is no longer paused by budget.', refresh: true };
+      return {
+        ...base,
+        title: format(t`The session is no longer paused by budget.`),
+        refresh: true,
+      };
     case 'spend_approval_ambiguous':
       return {
         ...base,
-        title:
-          "The campaign's sessions are paused on more than one budget: approve each from its session's page.",
+        title: format(
+          t`The campaign's sessions are paused on more than one budget: approve each from its session's page.`,
+        ),
         refresh: true,
       };
-    case 'spend_top_up_invalid':
+    case 'spend_top_up_invalid': {
       // The server's detail quotes the window's spend in the ceiling's unit
       // ("$10.04 spent leaves a ceiling of …"). For a USD ceiling those are
       // API-equivalent dollars, which the card shows labelled as such
       // (specs/WebUI-PRD.md § WUI-AREQ1). A token ceiling's detail is in tokens.
+      const detail = refusal.detail;
       return {
-        ...(refusal.detail
+        ...(detail
           ? {
               detail:
                 request.unit === 'usd'
-                  ? `${API_EQUIVALENT_LABEL} dollars: ${refusal.detail}`
-                  : refusal.detail,
+                  ? format(
+                      t({
+                        comment:
+                          "detail: the server's explanation, in English, quoting dollar amounts",
+                      })`API-equivalent dollars: ${detail}`,
+                    )
+                  : detail,
             }
           : {}),
-        title:
-          'This top-up does not resume the session: the raised ceiling is still at or below what the window has used. Approve a larger top-up.',
+        title: format(
+          t`This top-up does not resume the session: the raised ceiling is still at or below what the window has used. Approve a larger top-up.`,
+        ),
         refresh: false,
       };
+    }
     case 'spend_ancestor_top_up_required': {
       const ancestors = ancestorTopUpFields(refusal.topUpGaps ?? []);
       return {
         ...base,
-        title:
-          'Raising this budget alone would pause the session again: other budgets of this session are at their limit too. Enter a top-up for each:',
+        title: format(
+          t`Raising this budget alone would pause the session again: other budgets of this session are at their limit too. Enter a top-up for each:`,
+        ),
         ...(ancestors.length > 0 ? { ancestors } : {}),
         refresh: false,
       };
@@ -612,34 +786,75 @@ export function refusalMessage(
     case 'spend_top_up_not_required':
       return {
         ...base,
-        title: 'A level you topped up does not need it. Remove its top-up and approve again.',
+        title: format(
+          t`A level you topped up does not need it. Remove its top-up and approve again.`,
+        ),
         refresh: false,
       };
-    default:
+    default: {
+      const status = String(refusal.status);
       return {
         ...base,
         title:
           refusal.status === 0
-            ? 'The approval could not reach the server.'
-            : `The approval failed (HTTP ${refusal.status}).`,
+            ? format(t`The approval could not reach the server.`)
+            : format(
+                t({
+                  comment: 'status: the HTTP status code',
+                })`The approval failed (HTTP ${status}).`,
+              ),
         refresh: false,
       };
+    }
   }
 }
 
 /** The card's line after an approval. */
 export function approvedMessage(response: ApproveBudgetResponse): string {
-  const amount = (unit: string, delta: number) =>
-    unit === 'usd' ? `+${formatTopUpDollars(delta)}` : `+${formatTokens(delta)} tokens`;
+  const amount = (unit: string, delta: number) => {
+    if (unit === 'usd') return `+${formatTopUpDollars(delta)}`;
+    const tokens = formatTokens(delta);
+    return format(t({ comment: 'tokens: a token count such as 12.5k' })`+${tokens} tokens`);
+  };
   const raised = amount(response.unit, response.delta);
-  const ancestors = (response.ancestors ?? []).map(
-    ancestor =>
-      `${amount(ancestor.unit, ancestor.delta)} on ${budgetScopeLabel(ancestor.scope)} ${budgetWindowLabel(ancestor.window)}`,
+  const ancestorParts = (response.ancestors ?? []).map(ancestor => {
+    const added = amount(ancestor.unit, ancestor.delta);
+    const scope = budgetScopeLabel(ancestor.scope);
+    const window = budgetWindowLabel(ancestor.window);
+    return format(
+      t({
+        comment:
+          'added: the top-up, such as +$10 or +12.5k tokens; scope: whose budget (Campaign, Organization, ...); window: its window (per-session, daily, ...)',
+      })`${added} on ${scope} ${window}`,
+    );
+  });
+  const count = response.resumed.filter(session => session.status !== 'paused_by_budget').length;
+  const approver = response.approvedBy;
+  if (ancestorParts.length > 0) {
+    const ancestors = ancestorParts.join(', ');
+    return format(
+      tn(
+        'Approved {$raised} (and {$ancestors}) by {$approver}; {$count} session resumed.',
+        'Approved {$raised} (and {$ancestors}) by {$approver}; {$count} sessions resumed.',
+        { count, raised, ancestors, approver },
+        {
+          comment:
+            'raised: the top-up, such as +$10; ancestors: the other levels topped up, such as "+$5 on Campaign per-campaign"; approver: who approved; count: sessions resumed',
+        },
+      ),
+    );
+  }
+  return format(
+    tn(
+      'Approved {$raised} by {$approver}; {$count} session resumed.',
+      'Approved {$raised} by {$approver}; {$count} sessions resumed.',
+      { count, raised, approver },
+      {
+        comment:
+          'raised: the top-up, such as +$10; approver: who approved; count: sessions resumed',
+      },
+    ),
   );
-  const also = ancestors.length > 0 ? ` (and ${ancestors.join(', ')})` : '';
-  const resumed = response.resumed.filter(session => session.status !== 'paused_by_budget').length;
-  const sessions = resumed === 1 ? '1 session' : `${resumed} sessions`;
-  return `Approved ${raised}${also} by ${response.approvedBy}; ${sessions} resumed.`;
 }
 
 /**
@@ -653,7 +868,7 @@ export function budgetItemFor(
   return items.find(
     item =>
       item.kind === 'budget_approval_required' &&
-      (item.session.id === sessionId || item.budget?.pausedSessions.includes(sessionId) === true),
+      (item.session?.id === sessionId || item.budget?.pausedSessions.includes(sessionId) === true),
   );
 }
 

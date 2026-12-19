@@ -12,9 +12,22 @@
 
 import type { FeedbackResponseItem, FeedbackType, InboxItem } from '@agent-harbor/rest-client';
 
-/** The word a request is shown under: "Notice" for `information`, else "Question". */
+import { format, t } from '../l10n';
+
+/**
+ * The kind a request is shown under: "Notice" for `information`, else
+ * "Question". This is the machine value callers compare; show
+ * `feedbackRequestKindText` instead.
+ */
 export function feedbackRequestKindLabel(type: FeedbackType | string): 'Question' | 'Notice' {
   return type === 'information' ? 'Notice' : 'Question';
+}
+
+/** The word a request is shown under, in the current locale. */
+export function feedbackRequestKindText(type: FeedbackType | string): string {
+  return feedbackRequestKindLabel(type) === 'Notice'
+    ? format(t({ ctx: 'feedback request kind' })`Notice`)
+    : format(t({ ctx: 'feedback request kind' })`Question`);
 }
 
 /**
@@ -52,8 +65,22 @@ export function questionStripHeader(
   perPage = QUESTIONS_PER_PAGE,
 ): string {
   const { start, end } = questionPageSlice(page, total, perPage);
-  const range = end - start > 1 ? `${start + 1}–${end}` : `${start + 1}`;
-  return `Questions ${range} of ${total}`;
+  const first = start + 1;
+  if (end - start > 1) {
+    const last = end;
+    return format(
+      t({
+        comment:
+          'Header of a paged list of questions: first and last are the 1-based positions shown, total how many there are.',
+      })`Questions ${first}–${last} of ${total}`,
+    );
+  }
+  return format(
+    t({
+      comment:
+        'Header of a paged list of questions showing one: first is its 1-based position, total how many there are.',
+    })`Questions ${first} of ${total}`,
+  );
 }
 
 /**
@@ -64,7 +91,7 @@ export function questionStripHeader(
  * when the item is not a question of this page.
  */
 export function questionForInboxItem(
-  item: Pick<InboxItem, 'id' | 'kind' | 'question'> & { session: { id: string } },
+  item: Pick<InboxItem, 'id' | 'kind' | 'question' | 'session'>,
   questions: readonly Pick<FeedbackResponseItem, 'id' | 'question' | 'sessionId'>[],
 ): string | null {
   if (item.kind !== 'async_feedback' && item.kind !== 'blocked_question') return null;
@@ -76,5 +103,7 @@ export function questionForInboxItem(
   }
   // A stopped agent's question that is no request here opens nothing.
   if (item.kind !== 'async_feedback') return null;
-  return questions.find(question => question.sessionId === item.session.id)?.id ?? null;
+  const session = item.session?.id;
+  if (session === undefined) return null;
+  return questions.find(question => question.sessionId === session)?.id ?? null;
 }

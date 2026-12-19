@@ -354,6 +354,9 @@ drop-privs-exec` decides again as the account it drops to; a socket not yet
 > by a shim-path setting is a client under any file name; a value that is
 > not valid Unicode is withheld and marked; the PTY spawn decides for every
 > recorder path. Reported to the operator.
+>
+> Decided 2026-12-06: the re-injection of a dropped blessing (Propagation)
+> was confirmed by the operator, Zahary Karadjov (relayed by rq-reform-mgr).
 
 **Why Agent Harbor sets a reprobuild variable.** Agent Harbor requires no
 particular build system or development tool. It does know the quirks of
@@ -480,11 +483,9 @@ removes the marker.
   when the shim loaded; the child's socket is still that one; the child is
   given the libraries (the shim's strip path restores no blessing); and the
   child is not marked withheld.
-  The operator's approval did not answer this point explicitly. This
-  re-injection is rq-reform-mgr's reading of the stance that the sandbox does
-  not interfere with the build tool, and it awaits the operator's
-  confirmation: without it, a child whose caller dropped the variable would
-  lose the blessing its action's root has.
+  This re-injection is decided: confirmed by the operator, Zahary Karadjov,
+  2026-12-06 (relayed by rq-reform-mgr). Without it, a child whose caller
+  dropped the variable would lose the blessing its action's root has.
 - A caller's own non-empty value stands, and Agent Harbor does not rewrite it.
 
 **Who decides whether the blessing holds.** Agent Harbor only sets the
@@ -1052,7 +1053,7 @@ We run these scenarios via `cargo test -p ah-command-trace-e2e-tests <test_name>
 
 ## Future Work
 
-- **MacOS parity**: The self-reporting + chunk-capture stack now runs on macOS via `__interpose` hooks, so Linux/macOS have feature parity through M2. Remaining mac gaps (e.g., safe `fcntl` interception for variadic commands) are tracked in `milestones/R9.status.md`.
+- **MacOS parity**: The self-reporting + chunk-capture stack now runs on macOS via `__interpose` hooks, so Linux/macOS have feature parity through M2. Remaining mac gaps (e.g., safe `fcntl` interception for variadic commands) are tracked in `docs/archive/milestone-status/R9.md`.
 - **Command deduplication**: The server currently treats every `CommandStart` as authoritative. Long term we should merge parent- and child-reported metadata (e.g., keep parent-supplied argv when the child fails before self-reporting).
 - **Backpressure-aware streaming**: The shim sends `CommandChunk` messages synchronously. Introducing bounded buffers or batching could reduce syscall overhead without sacrificing attribution fidelity.
 
@@ -1062,6 +1063,6 @@ We run these scenarios via `cargo test -p ah-command-trace-e2e-tests <test_name>
 - `crates/ah-command-trace-shim/src/platform/linux.rs`
 - `crates/ah-command-trace-client/src/lib.rs`
 - `crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs`
-- `milestones/R9.status.md`
+- `docs/archive/milestone-status/R9.md`
 - [SC8-In-VM-Recording.md](SC8-In-VM-Recording.md) — the milestone that wires the shim into the in-VM `PassthroughRecorder`; SC17 ships the image bake (`/usr/local/lib/ah-trace-shim.{so,dylib}`) + `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` env injection
 - [AHR-Event-Fusion.md](AHR-Event-Fusion.md) — the fusion layer that consumes the shim's `CommandStart`/`CommandExecuted` events as the primary snapshot trigger

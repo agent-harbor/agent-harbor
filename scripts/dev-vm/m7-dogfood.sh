@@ -9,7 +9,7 @@
 # Claude Code inside the dev VM, tasking it with diagnosing and fixing
 # the Interpose mode_t reading bug that CV1-AWS research identified as
 # the largest single failure cluster (52 tests) in the Mac AgentHarborFS
-# Sandbox suite — see Mac-AgentHarborFS-Sandbox-Tests.status.md and
+# Sandbox suite — see docs/archive/milestone-status/2026-03-11-Mac-AgentHarborFS-Sandbox-Tests.md and
 # crates/agentharborfs-interpose-shim/src/unix/mod.rs.
 #
 # IMPORTANT — what this script is NOT:

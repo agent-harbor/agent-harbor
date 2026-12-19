@@ -1,0 +1,6 @@
+{"metric": "cloud-fit.bundle.nixUnpacked", "value": 3221225472, "unit": "bytes", "labels": {"repo": "zeta-tool", "commit": "9999999999999999999999999999999999999999", "url": "https://github.com/example/zeta-tool"}, "ts": "2026-12-15T08:00:00Z"}
+{"metric": "cloud-fit.bundle.restorePeak", "value": 4294967296, "unit": "bytes", "labels": {"repo": "zeta-tool", "commit": "9999999999999999999999999999999999999999", "url": "https://github.com/example/zeta-tool"}, "ts": "2026-12-15T08:00:00Z"}
+{"metric": "cloud-fit.memory.testPeak", "value": 734003200, "unit": "bytes", "labels": {"repo": "zeta-tool", "commit": "9999999999999999999999999999999999999999", "provenance": "passive-bundle"}, "ts": "2026-12-15T08:00:00Z"}
+{"metric": "coverage.line", "value": 87.4, "unit": "percent", "file": "src/main.rs", "labels": {"project": "core"}}
+{"metric": "cloud-fit.memory.nope", "value": 1, "labels": {"repo": "zeta-tool", "commit": "9999999999999999999999999999999999999999"}, "ts": "2026-12-15T08:00:00Z"}
+{"metric": "cloud-fit.disk.clean", "value": 1, "unit": "percent", "labels": {"repo": "zeta-tool", "commit": "9999999999999999999999999999999999999999"}, "ts": "2026-12-15T08:00:00Z"}

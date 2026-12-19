@@ -31,6 +31,8 @@ import {
 } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 
+import { format, t, type Msg } from '@agent-harbor/webui-shared/l10n';
+
 import {
   emptyHistoryFacets,
   type HistoryFacets,
@@ -150,11 +152,18 @@ export interface TreeReadError {
 }
 
 const TREE_READS = ['conversations', 'initiatives', 'sessions'] as const;
-const TREE_READ_NAMES = {
-  conversations: 'conversations',
-  initiatives: 'active branches',
-  sessions: 'sessions',
-} as const;
+/**
+ * The error's title when some of the lists failed, keyed by the failed lists
+ * in `TREE_READS` order (all three failed: "Couldn't load the sidebar").
+ */
+const TREE_READ_TITLES: Record<string, Msg> = {
+  conversations: t`Couldn't load conversations`,
+  initiatives: t`Couldn't load active branches`,
+  sessions: t`Couldn't load sessions`,
+  'conversations,initiatives': t`Couldn't load conversations or active branches`,
+  'conversations,sessions': t`Couldn't load conversations or sessions`,
+  'initiatives,sessions': t`Couldn't load active branches or sessions`,
+};
 
 function treeReadError(results: PromiseSettledResult<unknown>[]): TreeReadError | undefined {
   const failed = TREE_READS.filter((_, i) => results[i]?.status === 'rejected');
@@ -163,11 +172,14 @@ function treeReadError(results: PromiseSettledResult<unknown>[]): TreeReadError 
   const detail = reasons.join('\n');
   const status = /\b([45]\d\d)\b/.exec(reasons[0] ?? '')?.[1];
   return {
-    title:
+    title: format(
       failed.length === TREE_READS.length
-        ? "Couldn't load the sidebar"
-        : `Couldn't load ${failed.map(name => TREE_READ_NAMES[name]).join(' or ')}`,
-    summary: status ? `Server error ${status}` : 'The server did not answer.',
+        ? t`Couldn't load the sidebar`
+        : (TREE_READ_TITLES[failed.join(',')] ?? t`Couldn't load the sidebar`),
+    ),
+    summary: status
+      ? format(t({ comment: 'status is an HTTP status code such as 500' })`Server error ${status}`)
+      : format(t`The server did not answer.`),
     detail,
     failed: new Set(failed),
   };
@@ -236,6 +248,25 @@ export function createWorkspaceSidebarVM(
     if (listsAnswered && sessionsAnswered) setLoaded(true);
   };
 
+  /** Optimistically inserted conversations not yet returned by `listConversations()`. */
+  const optimisticConversations = new Map<string, ConversationSummary>();
+  /** Optimistically inserted sessions not yet returned by `listSessions()`. */
+  const optimisticSessions = new Map<string, TreeSession>();
+
+  const mergeConversations = (fetched: ConversationSummary[]): ConversationSummary[] => {
+    const known = new Set(fetched.map(c => c.id));
+    for (const id of known) optimisticConversations.delete(id);
+    if (optimisticConversations.size === 0) return fetched;
+    return [...optimisticConversations.values(), ...fetched];
+  };
+
+  const mergeSessions = (fetched: TreeSession[]): TreeSession[] => {
+    const known = new Set(fetched.map(s => s.id));
+    for (const id of known) optimisticSessions.delete(id);
+    if (optimisticSessions.size === 0) return fetched;
+    return [...[...optimisticSessions.values()].filter(s => !removed.has(s.id)), ...fetched];
+  };
+
   // A lists read applies only if no later one started meanwhile: a slow read
   // must not undo what a later read brought.
   let listsSeq = 0;
@@ -265,7 +296,7 @@ export function createWorkspaceSidebarVM(
     if (seq !== listsSeq) return;
     results.conversations = c;
     results.initiatives = i;
-    if (c.status === 'fulfilled') setConversations(c.value);
+    if (c.status === 'fulfilled') setConversations(mergeConversations(c.value));
     if (i.status === 'fulfilled') setInitiatives(i.value);
     showError();
   };
@@ -302,7 +333,7 @@ export function createWorkspaceSidebarVM(
         if (s.status === 'fulfilled') {
           // The list replaces the rows; a removed session is not looked up any more.
           missing.clear();
-          setSessions(s.value);
+          setSessions(mergeSessions(s.value));
         }
         for (const event of pending) applyChange(event);
         answered();
@@ -370,6 +401,7 @@ export function createWorkspaceSidebarVM(
     const index = rows.findIndex(s => s.id === id);
     if (event.kind === 'session_removed') {
       missing.delete(id);
+      optimisticSessions.delete(id);
       removed.add(id);
       if (index >= 0) setSessions(rows.filter(s => s.id !== id));
       return;
@@ -380,7 +412,10 @@ export function createWorkspaceSidebarVM(
       return;
     }
     const next = applyLifecycleChange(rows[index]!, event);
-    if (next !== rows[index]) setSessions(rows.map((s, i) => (i === index ? next : s)));
+    if (next !== rows[index]) {
+      if (optimisticSessions.has(id)) optimisticSessions.set(id, next);
+      setSessions(rows.map((s, i) => (i === index ? next : s)));
+    }
   };
 
   /** Read what is due: on show, on the slow poll's tick, after the feed changed. */
@@ -454,6 +489,38 @@ export function createWorkspaceSidebarVM(
   /** Re-reads the whole tree now. */
   const refresh = async () => {
     await Promise.all([readLists(), readSessions()]);
+  };
+
+  /**
+   * Immediately inserts or updates a conversation in the sidebar tree (e.g.
+   * right after `sendAndStay` creates one) so it shows up without waiting for
+   * the next `listConversations()` round-trip; the follow-up `refresh()`
+   * reconciles it with the server's authoritative list.
+   */
+  const upsertConversation = (summary: ConversationSummary) => {
+    optimisticConversations.set(summary.id, summary);
+    setConversations(prev => {
+      const list = prev ?? [];
+      const idx = list.findIndex(c => c.id === summary.id);
+      if (idx >= 0) return list.map((c, i) => (i === idx ? summary : c));
+      return [summary, ...list];
+    });
+  };
+
+  /**
+   * Immediately inserts or updates a session in the sidebar tree (e.g. right
+   * after `sendAndStay` launches a coding task) so it appears immediately and
+   * receives subsequent live status updates from the lifecycle feed and polls.
+   */
+  const upsertSession = (session: TreeSession) => {
+    removed.delete(session.id);
+    optimisticSessions.set(session.id, session);
+    setSessions(prev => {
+      const list = prev ?? [];
+      const idx = list.findIndex(s => s.id === session.id);
+      if (idx >= 0) return list.map((s, i) => (i === idx ? { ...s, ...session } : s));
+      return [session, ...list];
+    });
   };
 
   // The tree is a store reconciled by id: a refresh that brings the same
@@ -545,8 +612,8 @@ export function createWorkspaceSidebarVM(
 
   /** Every session the tree holds, so the history list does not repeat one. */
   const treeSessionIds = createMemo(() => {
-    const t = tree();
-    const forests = [...t.initiatives.flatMap(initiativeSessions), ...t.history];
+    const current = tree();
+    const forests = [...current.initiatives.flatMap(initiativeSessions), ...current.history];
     return new Set(flattenSessions(forests).map(entry => entry.node.id));
   });
 
@@ -626,6 +693,10 @@ export function createWorkspaceSidebarVM(
     error,
     /** Re-reads the tree now. */
     refresh,
+    /** Optimistically inserts/updates a conversation so it shows immediately. */
+    upsertConversation,
+    /** Optimistically inserts/updates a session so it shows immediately. */
+    upsertSession,
 
     selectedSessionId,
     selectedConversationId,
@@ -678,14 +749,30 @@ export function createWorkspaceSidebarVM(
     /** The REST record a session's card draws. */
     cardRecord: sessionCardRecord,
     stopSession: (id: string) => {
-      services.cards
-        .stop(id)
-        .catch(error => setNotice({ kind: 'error', message: `Stop failed: ${message(error)}` }));
+      services.cards.stop(id).catch(error => {
+        const reason = message(error);
+        setNotice({
+          kind: 'error',
+          message: format(
+            t({
+              comment: 'reason is the error the server or the browser reported',
+            })`Stop failed: ${reason}`,
+          ),
+        });
+      });
     },
     cancelSession: (id: string) => {
-      services.cards
-        .cancel(id)
-        .catch(error => setNotice({ kind: 'error', message: `Cancel failed: ${message(error)}` }));
+      services.cards.cancel(id).catch(error => {
+        const reason = message(error);
+        setNotice({
+          kind: 'error',
+          message: format(
+            t({
+              comment: 'reason is the error the server or the browser reported',
+            })`Cancel failed: ${reason}`,
+          ),
+        });
+      });
     },
     notice,
     notify: (kind: 'success' | 'error', text: string) => setNotice({ kind, message: text }),

@@ -6,8 +6,10 @@
 //!
 //! Spec: `specs/OpenTelemetry-Observability-Export.md` § "Exporter
 //! Lifecycle". The server exports a session's telemetry with that session's
-//! table — its organization's and team's database layers over the file
-//! layers of its workspace — and never with the daemon's host table: one
+//! table — its task's own configuration (`specs/Configuration.md` §
+//! "Per-task resolution", [`crate::task_config`]: the host files, its
+//! workspace's workspace file, its repository's files and the database
+//! layers its scope selects) — and never with the daemon's host table: one
 //! repository's session must not reach a collector another repository, or
 //! the host, configured. Two producers use it:
 //!
@@ -50,52 +52,59 @@ pub(crate) async fn session_scope(
     }
 }
 
-/// The `[telemetry.otel]` table of `session`'s own configuration — its
-/// organization's and team's database layers over the file layers of its
-/// workspace (`resolve_session_config`), their `enforced` pins applied, and
-/// the export settings honoured only from trusted layers (M6) — when one is
-/// set. `Err`: the configuration cannot be resolved or the table does not
+/// The `[telemetry.otel]` table of `session`'s own configuration — the
+/// resolution its launch recorded, or one made now from its workspace and
+/// `scope` ([`crate::task_config::session_task_config`]) — when one is set.
+/// `Err`: the configuration cannot be resolved or the table does not
 /// deserialize (the reason).
 pub(crate) async fn session_otel_table(
     db: &Database,
     session: &Session,
     scope: &ah_local_db::SessionConfigScope,
 ) -> Result<Option<OtelConfig>, String> {
-    let workspace = (!session.workspace.mount_path.is_empty())
-        .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
-    let paths = config_core::paths::discover_paths(workspace.as_deref());
-    crate::config::resolve_session_config(
-        db,
-        &crate::config::DbLayerSelectors::for_session(scope),
-        &paths,
-        None,
-    )
-    .await
-    .map_err(|error| error.to_string())
-    .and_then(|resolved| {
-        // OpenTelemetry M6: the loader kept the repository's export
-        // settings out of the table (`config_core::otel_floor`); say
-        // which, per session, naming keys and never values.
-        if !resolved.otel_floor.is_empty() {
-            let keys: Vec<&str> =
-                resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
-            tracing::warn!(
-                session_id = %session.id,
-                ?keys,
-                "[telemetry.otel] settings from an untrusted layer were ignored; only a \
-                 trusted layer chooses where telemetry is exported and which credentials it \
-                 sends"
-            );
-        }
-        resolved
-            .json
-            .get("telemetry")
-            .and_then(|telemetry| telemetry.get("otel"))
-            .cloned()
-            .map(serde_json::from_value::<OtelConfig>)
-            .transpose()
-            .map_err(|error| error.to_string())
-    })
+    let launch_dir = crate::executor::rest_child_socket_dir(&session.id);
+    let task = crate::task_config::session_task_config(db, session, scope, &launch_dir)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    task_otel_table(&session.id, task).await
+}
+
+/// The `[telemetry.otel]` table of the task whose configuration inputs are
+/// `task` ([`crate::task_config::resolve_task_configuration`]): every layer
+/// of the task, their `enforced` pins applied, and the export settings
+/// honoured only from trusted layers (M6). `Err`: the configuration cannot be
+/// resolved or the table does not deserialize (the reason).
+pub(crate) async fn task_otel_table(
+    session_id: &str,
+    task: crate::task_config::TaskConfigInputs,
+) -> Result<Option<OtelConfig>, String> {
+    crate::task_config::resolve_task_configuration_blocking(task, Vec::new())
+        .await
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|resolved| {
+            // OpenTelemetry M6: the loader kept the repository's export
+            // settings out of the table (`config_core::otel_floor`); say
+            // which, per session, naming keys and never values.
+            if !resolved.otel_floor.is_empty() {
+                let keys: Vec<&str> =
+                    resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
+                tracing::warn!(
+                    session_id = %session_id,
+                    ?keys,
+                    "[telemetry.otel] settings from an untrusted layer were ignored; only a \
+                     trusted layer chooses where telemetry is exported and which credentials it \
+                     sends"
+                );
+            }
+            resolved
+                .json
+                .get("telemetry")
+                .and_then(|telemetry| telemetry.get("otel"))
+                .cloned()
+                .map(serde_json::from_value::<OtelConfig>)
+                .transpose()
+                .map_err(|error| error.to_string())
+        })
 }
 
 /// The exporters started for session tables: one per distinct table, started

@@ -50,6 +50,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
+use crate::open_streams::UpstreamStreamKind;
 use crate::server_pool::{PoolEvent, WeakServerConnectionPool, describe_error};
 use crate::session_index::RemoteSessionIndex;
 
@@ -522,8 +523,12 @@ async fn run_elevation(
             Some(after) => format!("{base_path}?after={after}"),
             None => base_path,
         };
+        // Each stream is counted on the server's connection while it is open,
+        // and counted down with it when the elevation's task ends or is
+        // aborted.
+        let counted = |kind| pool.upgrade().map(|pool| pool.open_streams().open(&server, kind));
         let events = match client.open_event_stream(&events_path).await {
-            Ok(stream) => stream,
+            Ok(stream) => stream.holding(counted(UpstreamStreamKind::ElevatedEvents)),
             Err(RestClientError::ServerError { status, .. }) if status.as_u16() == 404 => {
                 fanout.publish(ElevatedFrame::Ended {
                     reason: Some("the server does not know this session".to_string()),
@@ -540,7 +545,7 @@ async fn run_elevation(
         };
         let pty =
             match client.open_event_stream(&config.pty_path.replace("{id}", &session_id)).await {
-                Ok(stream) => Some(stream),
+                Ok(stream) => Some(stream.holding(counted(UpstreamStreamKind::ElevatedPty))),
                 // A server that cannot stream this session's PTY (no executor
                 // attached, an older server) still streams its events.
                 Err(RestClientError::ServerError { status, .. })

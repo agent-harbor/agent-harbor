@@ -1,0 +1,77 @@
+#+TITLE: Browser-Session-Migration marks the built profile-identity and web-mail discovery as planned, and the unbuilt Windows decryption and CDP dump import as supported
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: specs/Browser-Session-Migration.md, crates/browser-credentials-migration/src/scan.rs, crates/ah-browser-detect/src/lib.rs, milestones/Credential-Automation.milestones.org
+  :kind: stale
+  :severity: low
+  :source: spec-impl audit ah-top-1 (2026-12-10), specs/Browser-Session-Migration.md vs crates/browser-credentials-migration and crates/ah-browser-detect
+  :END:
+
+* Observed
+  =specs/Browser-Session-Migration.md= (status Draft) states implementation
+  status in two places, and both disagree with the code in opposite
+  directions.
+
+  1. Built work marked planned. § "Implementation Status" (line 49@0abed1535a):
+     "| Rich Chromium `Local State` / `Preferences` profile-identity & web-mail
+     discovery | ☐ | Planned (M20): resolve human profile names, emails, and
+     co-located web-mail sessions alongside `Default` / `Profile N` paths |".
+     The same document says the scan is built ("The scan (✓, M20) is
+     specified precisely …", line 143) and lists
+     =crates/browser-credentials-migration/src/scan.rs= under § "Implementation"
+     as "the read-only multi-profile scan … (identity resolution, session-cookie
+     signatures, migratability per detected session)" (line 295). The code
+     does it: =scan.rs= reads =Local State= =info_cache= and =Preferences=
+     (calling =read_local_state_info_cache= and =read_preferences_identity=
+     of =chromium.rs= lines 960, 1001; =scan.rs= lines 28,
+     351-363, 384) and =profiles.ini= (line 430), and its service table
+     covers the web-mail hosts the spec lists (gmail, outlook, yahoo, proton,
+     icloud, fastmail, zoho; lines 256-322). =milestones/Credential-Automation.milestones.org=
+     line 1262 marks this deliverable =[X]=.
+  2. Unbuilt work marked supported. § "Per-Browser Support Matrix" (line
+     226): Chromium "Direct Store Decrypt (Path B1)" is
+     "✓ (macOS Keychain, Linux v10/v11, Win DPAPI/COM v20)" and "Drive + Dump
+     via CDP/Playwright (Path B2)" is "✓ (via throwaway `--user-data-dir` copy)"
+     for Chromium and Firefox. In the code, the decryption schemes are
+     =ChromiumBasic=, =ChromiumV11=, =ChromiumMacosKeychain=,
+     =FirefoxSqlitePlaintext=, =SafariBinaryCookies=
+     (=crates/ah-browser-detect/src/lib.rs=, =CookieStoreScheme=, line 47; the
+     crate has =linux.rs= and =macos.rs= only); nothing handles DPAPI or
+     App-Bound v20, and no import path launches a browser with
+     =--remote-debugging-port= on a copied profile
+     (=rg -n -i 'remote-debugging-port|Storage\.getCookies' crates/browser-credentials-migration crates/ah-cli/src/login_acquisition crates/ah-cli/src/credentials=
+     finds nothing). Both are open deliverables of
+     =milestones/Credential-Automation.milestones.org= M8 "Personal-browser
+     import hardening" (lines 740-741, =[ ]=; tests
+     =test_cdp_launch_and_dump_beats_appbound_encryption= =pending=).
+
+* Expected
+  The status table and the support matrix say what is built: the
+  identity/web-mail discovery row ✓ (M20), and the Windows v20/DPAPI cell and
+  the Path B2 column ☐ (planned, M8).
+
+* Evidence
+  Inferred from reading at 0abed1535a; nothing was run. Read the spec,
+  =scan.rs=, =ah-browser-detect/src/lib.rs= and the M8 and M20 entries of the
+  Credential-Automation milestones. Unchanged at the GitHub tip f358c1fb7f.
+  Related but different: the same kind of drift in
+  Hard-Credential-Enrollment-and-Transfer.md, since corrected there.
+
+* Suggested direction
+  Flip the row to ✓ with the scan's test, and mark the Windows and Path B2
+  cells "☐ planned (Credential-Automation M8)". No code change.
+
+* Related
+  - [[file:../specs/Browser-Session-Migration.md][Browser-Session-Migration.md]] § "Implementation Status", § "Per-Browser Support Matrix".
+  - [[file:../milestones/Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M8, M20.
+
+* Confirmation
+  Not yet confirmed. A documentation check: for each ✓ cell of the support
+  matrix, name the code path and the test that cover it (Windows v20: none;
+  Path B2: none), and for the ☐ row, run the existing scan test
+  (=crates/browser-credentials-migration= scan tests, which resolve display
+  names and signed-in emails from =Local State=/=Preferences=) and see it
+  pass. Exact; platform independent except the Windows cell.

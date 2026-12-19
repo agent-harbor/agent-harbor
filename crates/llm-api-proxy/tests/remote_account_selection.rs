@@ -611,6 +611,158 @@ async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
     );
 }
 
+/// The opening of a fork child: its own AH session id, the parent's in
+/// `forked_from`, and the device row's inherited `associated_account`.
+fn fork_of(id: &str, parent: &str, hint: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ah_session_id": id, "agent": "claude", "associated_account": hint,
+        "forked_from": parent
+    })
+}
+
+/// ABG-M1 (spec § Which account a session gets, step 2; § Affinity): a fork
+/// child follows its parent's *current* account. A parent bound to `alpha`
+/// is switched to `beta` by a far usage limit; a fork of it, whose device
+/// row still names `alpha` (the row does not follow proxy-side switches),
+/// names the parent in `forked_from` and is bound to `beta` with reason
+/// `session_affinity`, and is served there. Control: a fork of a parent that
+/// never switched lands on that parent's `gamma`, by the same step. (The
+/// control has its own account: with no limit data the gate is unavailable,
+/// so a hint is honoured only below min(cap, 2) live sessions, and the
+/// control's two sessions would otherwise fill `alpha`.)
+#[tokio::test]
+async fn a_fork_after_a_switch_starts_on_the_parents_current_account() {
+    let mut log = TestLog::new("a_fork_after_a_switch_starts_on_the_parents_current_account");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(LimitScript::default()));
+    let mut provider =
+        ProviderSim::start_with(work.path(), limited_provider_responder(script.clone())).await;
+    // Each scenario binds at most two sessions to one account, so no hint
+    // here meets its bound (min(cap, 2) while the gate has no limit data).
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta", "gamma"],
+        "[credentials.selection]\nmax-concurrent-per-account = 10\n\
+         [credentials.switching]\nwait-out-session-limit-up-to = \"15m\"\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // ---- control: the parent never switched ----
+    let steady = open(&proxy, &ca_pem, hinted_session("fork-steady", "gamma")).await;
+    log.check(
+        steady.account() == "gamma",
+        format!("the steady parent is bound to gamma: {}", steady.json),
+    );
+    let steady_child = open(
+        &proxy,
+        &ca_pem,
+        fork_of("fork-steady-child", "fork-steady", "gamma"),
+    )
+    .await;
+    log.check(
+        steady_child.status == 201
+            && steady_child.account() == "gamma"
+            && steady_child.reason() == "session_affinity",
+        format!(
+            "a fork of a parent that never switched lands on gamma from the parent's record: {} {}",
+            steady_child.status, steady_child.json
+        ),
+    );
+
+    // ---- the parent is switched from alpha to beta ----
+    let parent = open(&proxy, &ca_pem, hinted_session("fork-parent", "alpha")).await;
+    log.check(
+        parent.account() == "alpha",
+        format!("the parent is bound to alpha: {}", parent.json),
+    );
+    script.lock().expect("script").limits.insert(key_of("alpha"), (1, 7200));
+    log.check(
+        call(&proxy, &ca_pem, &parent.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["alpha".to_string(), "beta".to_string()],
+        "the parent's far limit on alpha switched it to beta",
+    );
+
+    let child = open(
+        &proxy,
+        &ca_pem,
+        fork_of("fork-parent-child", "fork-parent", "alpha"),
+    )
+    .await;
+    log.check(
+        child.status == 201 && child.account() == "beta" && child.reason() == "session_affinity",
+        format!(
+            "the fork starts on the parent's current account beta, not the device hint's alpha: \
+             {} {}",
+            child.status, child.json
+        ),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &child.auth()).await.status == 200
+            && served_accounts(&mut provider) == vec!["beta".to_string()],
+        "the fork is served on beta",
+    );
+}
+
+/// ABG-M1 mixed rollout, the proxy's side: an opening that carries a field
+/// this proxy does not know (what a proxy older than `forked_from` sees) is
+/// refused `400 remote_proxy_invalid_capture_session_request` before anything
+/// is issued: no capture session is created, so no binding counts against any
+/// account's bound. Control: the same opening without the field is issued.
+#[tokio::test]
+async fn an_opening_with_an_unknown_field_is_refused_and_opens_nothing() {
+    let mut log = TestLog::new("an_opening_with_an_unknown_field_is_refused_and_opens_nothing");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let sessions_dir = setup.state_dir.join("capture-sessions");
+    let count = || std::fs::read_dir(&sessions_dir).map(|dir| dir.count()).unwrap_or(0);
+    let before = count();
+
+    let refused = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "from-a-newer-device", "agent": "claude",
+            "associated_account": "alpha", "a_field_from_the_future": "parent-1"
+        }),
+    )
+    .await;
+    log.check(
+        refused.status == 400
+            && refused.json["error"] == "remote_proxy_invalid_capture_session_request",
+        format!(
+            "an unknown field is refused as invalid: {} {}",
+            refused.status, refused.json
+        ),
+    );
+    log.check(
+        count() == before,
+        format!(
+            "the refused opening created no capture session ({before} before, {} after)",
+            count()
+        ),
+    );
+
+    let issued = open(
+        &proxy,
+        &ca_pem,
+        hinted_session("from-a-newer-device", "alpha"),
+    )
+    .await;
+    log.check(
+        issued.status == 201 && count() == before + 1,
+        format!(
+            "control: the same opening without the field is issued: {}",
+            issued.json
+        ),
+    );
+}
+
 /// A base-URL Messages request of the conversation `conversation` whose
 /// body is `body`.
 async fn call_in_conversation_with(
@@ -3243,4 +3395,612 @@ async fn a_limit_without_a_permitted_alternate_is_passed_on_and_counted() {
         format!("metrics has {line:?}"),
     );
     check_build(&mut log, &status);
+}
+
+/// Move `capture_session_id`'s issue time in its `session.json` back by
+/// `hours`, as if the session had been issued that long ago.
+fn backdate_issue(setup: &ProxySetup, capture_session_id: &str, hours: i64) {
+    let path = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(capture_session_id)
+        .join("session.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("session.json")).expect("json");
+    let issued: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(record["created_at"].clone()).expect("created_at");
+    record["created_at"] =
+        serde_json::to_value(issued - chrono::Duration::hours(hours)).expect("created_at");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).expect("json")).expect("write");
+}
+
+/// A non-inference request through `auth`'s capture session (the provider's
+/// model list): it binds, and after a restart reloads, the session, and is
+/// no inference.
+async fn call_models(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    let request = format!(
+        "GET /p/{PROVIDER_HOST}/v1/models HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\n\r\n"
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// EWS14 `test_last_inference_at_survives_a_restart` (MAS-AREQ10): a
+/// restarted proxy that reloads a session counts it by its persisted last
+/// inference, not by the reload. Both sessions were issued 5 hours ago (past
+/// the 30-minute grace); one made an inference before the restart, the
+/// other only non-inference requests. After the restart both are reloaded by
+/// a non-inference request: only the first is live load. (Before EWS14 both
+/// counted: a reload is a use.)
+///
+/// Mocks: the simulated provider (`ProviderSim`), as in every test of this
+/// file; the proxy, its state directory and the restart are real.
+#[tokio::test]
+async fn test_last_inference_at_survives_a_restart() {
+    let mut log = TestLog::new("test_last_inference_at_survives_a_restart");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "first").await;
+    let ca_pem = setup.ca_pem();
+    let live_line = |n: u32| {
+        format!("ah_llm_proxy_account_live_sessions{{agent=\"claude\",account=\"alpha\"}} {n}")
+    };
+
+    let working = open(&proxy, &ca_pem, session("infer-1")).await;
+    let waiting = open(&proxy, &ca_pem, session("infer-2")).await;
+    log.check(
+        working.status == 201 && waiting.status == 201 && working.account() == "alpha",
+        "both sessions are issued on alpha",
+    );
+    log.check(
+        call(&proxy, &ca_pem, &working.auth()).await.status == 200,
+        "the working session's inference is answered",
+    );
+    let models = call_models(&proxy, &ca_pem, &waiting.auth()).await;
+    log.line(format!("non-inference answer: {}", models.status));
+
+    drop(proxy);
+    backdate_issue(&setup, &working.id(), 5);
+    backdate_issue(&setup, &waiting.id(), 5);
+    let proxy = setup.start(&mut log, "second").await;
+    for opened in [&working, &waiting] {
+        let answer = call_models(&proxy, &ca_pem, &opened.auth()).await;
+        log.check(
+            answer.status != 407 && answer.status != 401,
+            format!("reloaded by a non-inference request: {}", answer.status),
+        );
+    }
+    let metrics = admin_get(&proxy, &ca_pem, "metrics").await;
+    let text = metrics.body_text();
+    log.line(format!("metrics:\n{text}"));
+    log.check(
+        text.lines().any(|line| line == live_line(1)),
+        "only the session whose inference survived the restart is live load",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Early limit recovery and out-of-order response concurrency
+// ---------------------------------------------------------------------------
+
+/// Find `limited_until_ms` for `(agent, account)` in the `/status` document.
+fn status_limited_until_ms(status: &serde_json::Value, agent: &str, account: &str) -> Option<i64> {
+    status["accounts"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["agent"] == agent && entry["account"] == account)
+        .and_then(|entry| entry["limited_until_ms"].as_i64())
+}
+
+/// Send an arbitrary method/path/body through `auth`'s capture session to the
+/// simulated Anthropic provider.
+async fn call_path(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> HttpResponse {
+    let content_headers = if body.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "content-type: application/json\r\ncontent-length: {}\r\n",
+            body.len()
+        )
+    };
+    let request = format!(
+        "{method} /p/{PROVIDER_HOST}{path} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\n{content_headers}\r\n{body}"
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// Build an Anthropic-shaped `429` or `200` response carrying unified limit
+/// headers for `5h`, `7d`, and optional `overage`.
+fn anthropic_unified_response(
+    status: u16,
+    five_hour: Option<(&str, f64, u64)>,
+    seven_day: Option<(&str, f64, u64)>,
+    overage_status: Option<&str>,
+) -> SimResponse {
+    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+    if let Some((st, util, reset_secs)) = five_hour {
+        headers.push(("anthropic-ratelimit-unified-5h-status".into(), st.into()));
+        headers.push((
+            "anthropic-ratelimit-unified-5h-utilization".into(),
+            format!("{util:.2}"),
+        ));
+        headers.push((
+            "anthropic-ratelimit-unified-5h-reset".into(),
+            reset_secs.to_string(),
+        ));
+    }
+    if let Some((st, util, reset_secs)) = seven_day {
+        headers.push(("anthropic-ratelimit-unified-7d-status".into(), st.into()));
+        headers.push((
+            "anthropic-ratelimit-unified-7d-utilization".into(),
+            format!("{util:.2}"),
+        ));
+        headers.push((
+            "anthropic-ratelimit-unified-7d-reset".into(),
+            reset_secs.to_string(),
+        ));
+    }
+    if let Some(st) = overage_status {
+        headers.push((
+            "anthropic-ratelimit-unified-overage-status".into(),
+            st.into(),
+        ));
+    }
+    let body = if status == 429 {
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+            .as_bytes()
+            .to_vec()
+    } else {
+        PROVIDER_BODY.as_bytes().to_vec()
+    };
+    SimResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+/// Regression test for stale `LimitBook` holds blocking rollover after early
+/// recovery (`issues/2026-12-15-limit-book-stale-limited-until-blocks-rollover-after-early-recovery.org`):
+///
+/// 1. `alpha` hits a `429` with a 5-hour and 3-day weekly reset; `/status`
+///    reports `alpha` held until the 3-day reset.
+/// 2. Headerless `200 OK` answers on non-inference endpoints
+///    (`/api/event_logging/v2/batch`, `/api/oauth/profile`) do NOT clear the
+///    hold.
+/// 3. Partial recovery (`5h` allowed, `7d` still rejected) does NOT over-clear
+///    the 3-day hold.
+/// 4. Inference `200 OK` with `5h` and `7d` allowed and `overage=rejected`
+///    clears `alpha`'s `limited_until_ms` in `/status`.
+/// 5. Active session on `beta` hits `429` -> rolls over onto recovered `alpha`
+///    with `200 OK` and zero `no_permitted_alternate` passed-on `429`s.
+/// 6. Subsequent session still bound to `beta` is pre-switched by
+///    `skip_known_limited` onto `alpha` with zero upstream attempts on `beta`.
+#[tokio::test]
+async fn early_limit_recovery_clears_stale_hold_and_restores_rollover() {
+    let mut log = TestLog::new("early_limit_recovery_clears_stale_hold_and_restores_rollover");
+    let work = tempfile::tempdir().expect("tempdir");
+
+    #[derive(Clone, Copy)]
+    enum AlphaMode {
+        LimitedBoth,
+        PartialRecovery,
+        FullRecovery,
+    }
+
+    struct RecoveryScript {
+        alpha_mode: AlphaMode,
+        beta_limited: bool,
+        five_hour_reset: u64,
+        three_day_reset: u64,
+    }
+
+    let now_secs = unix_now_secs();
+    let script = Arc::new(Mutex::new(RecoveryScript {
+        alpha_mode: AlphaMode::LimitedBoth,
+        beta_limited: false,
+        five_hour_reset: now_secs + 5 * 3600,
+        three_day_reset: now_secs + 3 * 86_400,
+    }));
+
+    let responder_script = script.clone();
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        let account = account_of(&request.header_values("x-api-key").concat());
+        let state = responder_script.lock().expect("script");
+        let target = request.target();
+        if target != "/v1/messages" {
+            // Non-inference endpoint: headerless 200 OK.
+            return SimResponse::ok();
+        }
+        match account.as_str() {
+            "alpha" => match state.alpha_mode {
+                AlphaMode::LimitedBoth => anthropic_unified_response(
+                    429,
+                    Some(("rejected", 1.0, state.five_hour_reset)),
+                    Some(("rejected", 1.0, state.three_day_reset)),
+                    Some("rejected"),
+                ),
+                AlphaMode::PartialRecovery => anthropic_unified_response(
+                    200,
+                    Some(("allowed", 0.10, state.five_hour_reset)),
+                    Some(("rejected", 1.0, state.three_day_reset)),
+                    Some("rejected"),
+                ),
+                AlphaMode::FullRecovery => anthropic_unified_response(
+                    200,
+                    Some(("allowed", 0.10, state.five_hour_reset)),
+                    Some(("allowed", 0.54, state.three_day_reset)),
+                    Some("rejected"),
+                ),
+            },
+            "beta" if state.beta_limited => anthropic_unified_response(
+                429,
+                Some(("rejected", 1.0, state.five_hour_reset)),
+                Some(("allowed", 0.20, state.three_day_reset)),
+                Some("rejected"),
+            ),
+            _ => SimResponse::ok(),
+        }
+    });
+
+    let mut provider = ProviderSim::start_with(work.path(), responder).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha", "beta"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "early-recovery").await;
+    let ca_pem = setup.ca_pem();
+
+    // Named session on `alpha` to drive `alpha` directly; two unnamed sessions
+    // bound to `beta` (policy permits both `alpha` and `beta`).
+    let alpha_named = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "recovery-alpha-named",
+            "agent": "claude",
+            "account": "alpha",
+        }),
+    )
+    .await;
+    let beta_active = open(
+        &proxy,
+        &ca_pem,
+        ranked_session(
+            "recovery-beta-1",
+            "claude",
+            &["alpha", "beta"],
+            &["beta"],
+            None,
+        ),
+    )
+    .await;
+    let beta_subsequent = open(
+        &proxy,
+        &ca_pem,
+        ranked_session(
+            "recovery-beta-2",
+            "claude",
+            &["alpha", "beta"],
+            &["beta"],
+            None,
+        ),
+    )
+    .await;
+    log.check(
+        alpha_named.account() == "alpha"
+            && beta_active.account() == "beta"
+            && beta_subsequent.account() == "beta",
+        format!(
+            "initial bindings: alpha={}, beta1={}, beta2={}",
+            alpha_named.account(),
+            beta_active.account(),
+            beta_subsequent.account()
+        ),
+    );
+
+    // ---- 1. alpha gets 429 with 5h + 3d weekly reset ----
+    let resp = call(&proxy, &ca_pem, &alpha_named.auth()).await;
+    log.check(resp.status == 429, "named alpha session sees 429");
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    let alpha_until = status_limited_until_ms(&status, "claude", "alpha");
+    let expected_3d_ms = (script.lock().expect("script").three_day_reset * 1000) as i64;
+    log.check(
+        alpha_until == Some(expected_3d_ms),
+        format!("alpha held until 3-day weekly reset ({expected_3d_ms}), got {alpha_until:?}"),
+    );
+
+    // ---- 2. headerless non-inference 200 OKs MUST NOT clear alpha's hold ----
+    for (method, path, body) in [
+        ("POST", "/api/event_logging/v2/batch", "{}"),
+        ("GET", "/api/oauth/profile", ""),
+        ("GET", "/v1/models", ""),
+    ] {
+        let non_inf = call_path(&proxy, &ca_pem, &alpha_named.auth(), method, path, body).await;
+        log.check(
+            non_inf.status == 200,
+            format!(
+                "non-inference {method} {path} returned 200, got {}",
+                non_inf.status
+            ),
+        );
+    }
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "non-inference 200 OKs did not clear alpha's hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 3. partial recovery (5h allowed, 7d still rejected) does NOT clear ----
+    script.lock().expect("script").alpha_mode = AlphaMode::PartialRecovery;
+    let partial = call(&proxy, &ca_pem, &alpha_named.auth()).await;
+    log.check(
+        partial.status == 200,
+        "partial recovery request returned 200",
+    );
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "partial recovery kept alpha held until 7d reset: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 4. full recovery (5h + 7d allowed, overage=rejected) clears hold ----
+    script.lock().expect("script").alpha_mode = AlphaMode::FullRecovery;
+    let recovered = call(&proxy, &ca_pem, &alpha_named.auth()).await;
+    log.check(
+        recovered.status == 200,
+        "full recovery request returned 200",
+    );
+    let _ = served_accounts(&mut provider);
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha").is_none(),
+        format!(
+            "full recovery cleared alpha's limited_until_ms (ignoring overage=rejected): {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 5. beta hits 429 -> active session rolls over onto recovered alpha ----
+    script.lock().expect("script").beta_limited = true;
+    let rolled = call(&proxy, &ca_pem, &beta_active.auth()).await;
+    log.check(
+        rolled.status == 200,
+        format!(
+            "beta session rolled over onto recovered alpha with 200 OK, got {}",
+            rolled.status
+        ),
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["beta".to_string(), "alpha".to_string()],
+        format!("provider saw beta 429 then rollover onto alpha: {served:?}"),
+    );
+    let (status, metrics) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    let passed_on = status["switching"]["passed_on"].as_array().cloned().unwrap_or_default();
+    log.check(
+        !passed_on.iter().any(|entry| entry["cause"] == "no_permitted_alternate"),
+        format!(
+            "zero no_permitted_alternate 429s passed on (only step 1's named 429): {}",
+            status["switching"]
+        ),
+    );
+    log.check(
+        !metrics.contains("no_permitted_alternate"),
+        "zero no_permitted_alternate samples in /metrics",
+    );
+
+    // ---- 6. skip_known_limited pre-switches subsequent session onto alpha ----
+    let preswitched = call(&proxy, &ca_pem, &beta_subsequent.auth()).await;
+    log.check(
+        preswitched.status == 200,
+        format!(
+            "subsequent beta session pre-switched to alpha with 200 OK, got {}",
+            preswitched.status
+        ),
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["alpha".to_string()],
+        format!("skip_known_limited sent zero requests to beta: {served:?}"),
+    );
+    log.check(
+        events_of(&setup, &beta_subsequent.id()).contains("\"known_limited\""),
+        "subsequent session recorded known_limited switch",
+    );
+}
+
+/// Concurrency barrier regression test: a slow in-flight `200 OK` whose
+/// upstream request started BEFORE a fast `429` was recorded finishes
+/// afterward with `allowed` headers and MUST NOT clear the newer `429` hold.
+/// A subsequent fresh `200 OK` started after the `429` DOES clear the hold
+/// (vacuity guard).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn out_of_order_slow_200_does_not_clear_newer_429_hold() {
+    let mut log = TestLog::new("out_of_order_slow_200_does_not_clear_newer_429_hold");
+    let work = tempfile::tempdir().expect("tempdir");
+
+    #[derive(Default)]
+    struct BarrierState {
+        slow_arrived: bool,
+        release_slow: bool,
+    }
+
+    let barrier = Arc::new((
+        Mutex::new(BarrierState::default()),
+        std::sync::Condvar::new(),
+    ));
+    let now_secs = unix_now_secs();
+    let five_hour_reset = now_secs + 5 * 3600;
+    let three_day_reset = now_secs + 3 * 86_400;
+
+    let responder_barrier = barrier.clone();
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        let body = String::from_utf8_lossy(&request.body);
+        if body.contains("slow-200") {
+            tokio::task::block_in_place(|| {
+                let (lock, cvar) = &*responder_barrier;
+                let mut state = lock.lock().expect("barrier lock");
+                state.slow_arrived = true;
+                cvar.notify_all();
+                let (guard, timeout) = cvar
+                    .wait_timeout_while(state, Duration::from_secs(15), |s| !s.release_slow)
+                    .expect("barrier wait");
+                assert!(
+                    !timeout.timed_out(),
+                    "timed out waiting to release slow-200"
+                );
+                drop(guard);
+            });
+            return anthropic_unified_response(
+                200,
+                Some(("allowed", 0.10, five_hour_reset)),
+                Some(("allowed", 0.20, three_day_reset)),
+                Some("rejected"),
+            );
+        }
+        if body.contains("fast-429") {
+            return anthropic_unified_response(
+                429,
+                Some(("rejected", 1.0, five_hour_reset)),
+                Some(("rejected", 1.0, three_day_reset)),
+                Some("rejected"),
+            );
+        }
+        anthropic_unified_response(
+            200,
+            Some(("allowed", 0.10, five_hour_reset)),
+            Some(("allowed", 0.20, three_day_reset)),
+            Some("rejected"),
+        )
+    });
+
+    let provider = ProviderSim::start_with(work.path(), responder).await;
+    let mut setup = setup_with(work.path(), &provider, &["alpha", "beta"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "concurrency-barrier").await;
+    let ca_pem = setup.ca_pem();
+
+    let slow_session = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "barrier-slow",
+            "agent": "claude",
+            "account": "alpha",
+        }),
+    )
+    .await;
+    let fast_session = open(
+        &proxy,
+        &ca_pem,
+        serde_json::json!({
+            "ah_session_id": "barrier-fast",
+            "agent": "claude",
+            "account": "alpha",
+        }),
+    )
+    .await;
+
+    // ---- 1. Start slow-200 and wait until the provider has received it ----
+    let slow_addr = proxy.addr();
+    let slow_ca = ca_pem.clone();
+    let slow_auth = slow_session.auth();
+    let slow_task = tokio::spawn(async move {
+        let body = r#"{"model":"test-model","messages":[{"role":"user","content":"slow-200"}]}"#;
+        let request = format!(
+            "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {slow_auth}\r\nx-api-key: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        fetch(slow_addr, &slow_ca, &request).await
+    });
+
+    tokio::task::block_in_place(|| {
+        let (lock, cvar) = &*barrier;
+        let state = lock.lock().expect("barrier lock");
+        let (_guard, timeout) = cvar
+            .wait_timeout_while(state, Duration::from_secs(15), |s| !s.slow_arrived)
+            .expect("wait slow_arrived");
+        assert!(
+            !timeout.timed_out(),
+            "timed out waiting for slow-200 to arrive"
+        );
+    });
+
+    // ---- 2. Send fast-429 while slow-200 is still in flight ----
+    let fast_body = r#"{"model":"test-model","messages":[{"role":"user","content":"fast-429"}]}"#;
+    let fast_resp = call_path(
+        &proxy,
+        &ca_pem,
+        &fast_session.auth(),
+        "POST",
+        "/v1/messages",
+        fast_body,
+    )
+    .await;
+    log.check(fast_resp.status == 429, "fast-429 received 429");
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    let expected_3d_ms = (three_day_reset * 1000) as i64;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "fast-429 established 3-day hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 3. Release slow-200 and verify it does NOT clear the newer 429 hold ----
+    {
+        let (lock, cvar) = &*barrier;
+        let mut state = lock.lock().expect("barrier lock");
+        state.release_slow = true;
+        cvar.notify_all();
+    }
+    let slow_resp = slow_task.await.expect("slow task joined");
+    log.check(slow_resp.status == 200, "slow-200 completed with 200 OK");
+
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha") == Some(expected_3d_ms),
+        format!(
+            "out-of-order slow-200 MUST NOT clear the newer 429 hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
+
+    // ---- 4. Vacuity guard: a fresh 200 OK started after the 429 DOES clear it ----
+    let fresh_body = r#"{"model":"test-model","messages":[{"role":"user","content":"fresh-200"}]}"#;
+    let fresh_resp = call_path(
+        &proxy,
+        &ca_pem,
+        &fast_session.auth(),
+        "POST",
+        "/v1/messages",
+        fresh_body,
+    )
+    .await;
+    log.check(fresh_resp.status == 200, "fresh-200 completed with 200 OK");
+    let (status, _) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status_limited_until_ms(&status, "claude", "alpha").is_none(),
+        format!(
+            "fresh 200 OK started after the 429 cleared the hold: {:?}",
+            status_limited_until_ms(&status, "claude", "alpha")
+        ),
+    );
 }

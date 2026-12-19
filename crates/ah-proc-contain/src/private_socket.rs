@@ -154,7 +154,7 @@ pub fn parent_pid(pid: i32) -> Option<i32> {
     // SAFETY: an out-buffer of the size given.
     let read =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    (read == size).then(|| info.pbi_ppid as i32)
+    (read == size).then_some(info.pbi_ppid as i32)
 }
 
 /// No parent lookup on other platforms.

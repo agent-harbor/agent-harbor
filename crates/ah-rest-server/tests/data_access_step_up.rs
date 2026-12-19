@@ -811,9 +811,17 @@ async fn step_up_routes_accept_only_ui_credentials_and_lock_out_guessing() {
         }
         request.send()
     };
-    for site in [None, Some("same-site"), Some("cross-site")] {
+    // Without Fetch Metadata the route refuses the cookie (`401`); a request
+    // the browser marks same-site or cross-site is refused before it by the
+    // server's Origin check (`403`; specs/REST-Service/API.md § Security and
+    // Tenancy).
+    for (site, want) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("same-site"), StatusCode::FORBIDDEN),
+        (Some("cross-site"), StatusCode::FORBIDDEN),
+    ] {
         let (status, _, _) = read(post(site).await.expect("request")).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "cookie PUT with {site:?}");
+        assert_eq!(status, want, "cookie PUT with {site:?}");
     }
     let (status, body, _) = read(post(Some("same-origin")).await.expect("request")).await;
     assert_eq!(
@@ -1398,6 +1406,7 @@ fn sample_task_request() -> CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 

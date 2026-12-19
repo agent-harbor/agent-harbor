@@ -24,9 +24,10 @@ _Approved 2026-11-21 by ZK._
 
 - Nothing from voice input is committed without the user's OK on its read-back, unless
   `auto_submit` is set for that surface, or the user closed the dictation with a go-ahead-now
-  phrase ([Closing phrases](#closing-phrases)).
+  phrase ([Closing phrases](#closing-phrases)). Neither exception applies to ambient input
+  ([Ambient input](#ambient-input)).
 - A keyboard path to edit and confirm the read-back, always: voice is never the only way.
-- Read-back latency measured, from the end of input to the read-back shown and to its first audible sample.
+- Read-back latency measured, from the true end of speech to the read-back shown and to its first audible sample.
 
 ## Non-Goals
 
@@ -65,6 +66,21 @@ with "Confirm, change, or discard?". The answer is parsed as any read-back answe
 
 Doubt never confirms and never discards. A confirm or a discard is followed by "Done. Say undo to
 take it back", and "undo" within 10 s reverses it.
+
+A verdict whose decision the user delegated
+([Voice-Channel.md → The Prepared Call](Voice-Channel.md#the-prepared-call)) is read back once,
+as "Recorded: …", with no "Confirm, change, or discard?"; "undo" within 10 s reverses it.
+_Approved 2026-12-16 by ZK (call-demo q21)._
+
+**When a call's verdict is read back.** An inbox call's verdicts are read back after each item
+or after the mode ends (`verdict_review`,
+[Voice-Channel.md → The Inbox Voice Mode](Voice-Channel.md#the-inbox-voice-mode)). Any other
+call's verdict is read back before the call closes. On an end phrase, or when the caller marks the
+situation decided, Agent Harbor says it is noting the decision, writes the verdict, reads it back
+and waits for the answer; the call closes after the answer and its 10 s undo. Hang up, or the
+call's idle or maximum-duration limit, ends the call at once: its verdict is written after the
+call and left to confirm, as after "later".
+_Approved 2026-12-18 by ZK (q25)._
 
 _The call's verdict: approved 2026-11-30 by ZK (call-surfaces q4)._
 
@@ -164,6 +180,85 @@ dictation (§ Closing phrases). Whether they may is set by `override_phrases` (d
 
 _Approved 2026-11-24 by ZK._
 
+### Ambient input
+
+Input heard by an always-on microphone is ambient
+([Voice Apps → Ambient and explicit input](Voice-Apps.md#ambient-and-explicit-input)): anyone in
+the room, a recording or a television can produce it, closing phrases included. Its read-back
+always waits for OK. `auto_submit` and the go-ahead-now closing phrases do not apply to it, and
+"go ahead right away" in an ambient utterance is dictated text.
+
+The ambient commit gate of `ah-voice` (`ah_voice::ambient_commit`) accepts an OK only on the device
+that heard the request, bound to the read-back, once and in time, and only when the gate's own
+confirm surface attests the confirming input as a person's (`InputOrigin::Person`). Its threat model
+is the one this section follows:
+
+- **Untrusted:** every audio source; sandboxed processes, among them the agents the listener
+  starts; remote input; and Agent Harbor's own desktop automation (`ah desktop` in `current_user`
+  mode, [Computer Use → Execution Modes](Computer-Use/Computer-Use.md#execution-modes)), which acts
+  for a sandboxed agent on the person's own desktop. An agent on the same desktop is an adversary:
+  its click must never count as the person's.
+- **Trusted:** unsandboxed processes of the user that act for the user.
+
+On the desktop (`crates/ah-background`, `voice_confirm`):
+
+- **One module reaches the gate.** The listener never holds the gate, its confirm control, its
+  confirm surface or a proof; a source-level test pins every name and call of them to that module.
+- **What each surface reports.** The surface reports what the platform tells it, never more:
+
+  | Surface                                      | Reported as                           | Confirms            |
+  | -------------------------------------------- | ------------------------------------- | ------------------- |
+  | Launcher confirm view, native Wayland client | `WaylandUnreported`                   | yes                 |
+  | Launcher confirm view under X11 or Xwayland  | `Unreported` (source not read)        | no                  |
+  | Launcher confirm view on macOS or Windows    | `Unreported` (source not read)        | no                  |
+  | Notification of an allowlisted server¹       | relayed activation, sender in `/proc` | yes, if unsandboxed |
+  | Any notification on an X11 session           | relayed activation on X11             | no                  |
+
+  ¹ The notification allowlist ships **empty**, so today no notification server gets the read-back
+  and every on-device confirm is the launcher's confirm view as a native Wayland client, or is
+  refused.
+
+  The view's toolkit reports neither an X11 event's source device nor its `send_event` flag, nor a
+  macOS event's posting process, nor Windows' injected flags, so XTEST, `XSendEvent`, a posted
+  `CGEvent` and `SendInput` cannot be told from a person there. Until a reader of those fields
+  exists, the view is not offered on those desktops and an always-on request is refused with "use
+  hold-to-talk or the launcher". An accessibility action is no input event: the view's buttons have
+  no default accessibility action.
+
+- **Automation suspends every attestation.** While any `ah desktop` session is registered (a live
+  entry in the automation session registry), or while that cannot be determined, no input and no
+  relayed activation is attested at all. A session's metadata never exempts it, not even when it
+  says the session drives an isolated session of its own: that metadata lives in a shared temporary
+  directory that a sandboxed agent may be able to write. Any future trust in an automation session
+  must come from the daemon's own record of that session, never from a file in a shared or
+  agent-writable location. The confirm view checks at both ends of a click: a press that began
+  while automation ran does not confirm, even when released after it ended.
+- **A click that does not confirm spends nothing.** Injected, unreported or unverified input, and
+  any input while automation runs, leave the read-back pending and on screen, with a note saying why
+  (for automation: that it is running and that the request is still waiting). Only a person's
+  attested click, Cancel, a dismissal, the deadline or a stop ends it.
+- **Arming.** The confirm view's "Run task" takes only a pointer press that begins at least 1 s
+  after the view appeared and after its last change (a new read-back, a note, a layout change, the
+  button or window moving, the window resizing or gaining or losing focus, the launcher being shown
+  again after it was hidden, or starting to hide); any such change re-arms it. Its buttons take no
+  keyboard focus, and while it shows the composer neither changes nor sends.
+- **The notification.** Only a server on the allowlist, by `GetServerInformation` and by its
+  process's executable, gets the notification read-back. The allowlist ships empty: its one
+  candidate, GNOME Shell, stays off it until the nixosTest `ah-voice-read-back-desktop-test` has
+  run under the VM isolation unit and shown GNOME Shell's action path to be sound; that run gates
+  any non-empty allowlist. For an allowlisted server, the actions carry a per-read-back nonce, are
+  taken only from the server's unique bus name for the notification's own id, and have no `default`
+  action; a "Run task" sooner than 1 s after the notification was shown is ignored; a "Run task" is
+  attested from the sender's process as `/proc` shows it. The notification is resident, so a "Run
+  task" that does not confirm leaves it on screen.
+- The text read back is exactly what is committed: a command with a character a read-back cannot
+  show faithfully, or wider than 100 display columns, is refused, not cleaned or cut.
+
+No spoken answer confirms ambient input here: the listener proposes every read-back with no operator
+input, and the gate's default policy refuses a spoken OK.
+
+_Proposed, 2026-12-10, revised 2026-12-12 (security fix); awaiting operator approval._
+
 ## Answering a Read-Back
 
 While a read-back is pending, an utterance is parsed as an answer, not as new content:
@@ -250,15 +345,27 @@ What is measured so far, in the voice prototypes:
 The share confirmed with no correction and the rounds to OK are unmeasured. The metrics, all run on
 the [Voice Backend System](Voice-Backend-System.md) benchmark harness:
 
-- read-back latency: from the end of input to the read-back shown, and to its first audible
+- read-back latency: from the true end of speech to the read-back shown, and to its first audible
   sample: the first 20 ms of its audio with an RMS above 300, as in VUC-R2. With voice-tts this
-  is its first audio sample (VUC-R1), with a per-stage breakdown. The read-back budget runs from the moment input ends, whatever the
-  context's end rule is (a key release, a closing phrase, a turn end or a silence); the wait for
-  the end of input itself is measured separately (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
+  is its first audio sample (VUC-R1), with a per-stage breakdown. It counts from the true end of
+  speech, what the user experiences, so it includes the wait for the end of input, whatever the
+  context's end rule is (a key release, a closing phrase, a turn end or a silence); that wait is
+  also reported on its own (VUC-R2, VUC-R6). VUC-R1 (an Apple M1 Pro laptop, synthetic
   speech, 2026-11-26): shown 1.29 s median (p90 1.47 s) and first audio 1.48 s (p90 1.72 s)
-  after a 0.6 s turn end. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
+  from the true end of speech, a 0.6 s turn end included. _Approved 2026-11-26 by ZK (R1-1)._ _Approved 2026-11-26 by ZK (S-1, G2)._
 - the share of read-backs confirmed with no correction;
 - the rounds to OK.
+
+The bars a build must meet before it ships, as starting points that evidence may revise:
+
+- **Read-back latency:** the read-back shown p50 ≤ 1.5 s and p90 ≤ 2.5 s, and its first audible
+  sample p50 ≤ 2.5 s and p90 ≤ 4.0 s, after the true end of speech. The turn-end wait and the rest
+  of the per-stage breakdown are reported, with no bar per stage. _Approved 2026-12-07 by ZK
+  (read-back latency from end of speech)._
+- **The model fallback for answers** ([Answering a Read-Back](#answering-a-read-back)), on answers
+  no pattern matches: at least 80 % interpreted right (a correction, a confirmation or a cancel), at
+  most 15 % asked about, no wrong commit (an answer that is not OK taken as OK), and latency p90 ≤
+  1.5 s. _Approved 2026-12-07 by ZK (VUC milestones-to-specs)._
 
 ## Configuration
 

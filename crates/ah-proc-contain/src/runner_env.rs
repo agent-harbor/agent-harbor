@@ -196,6 +196,142 @@ pub fn user_manager_reachable() -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// How long the probe of [`user_manager_sees`] may take as a whole. A user
+/// manager that does not answer within it is treated as one that does not
+/// see the caller's files: the caller then keeps the runner as its child.
+pub const USER_MANAGER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Whether a transient service the user manager starts finds `dir` and
+/// `program` at the paths this process knows them by. `Err` says why not.
+///
+/// The user manager starts a unit in its own mount namespace, not in its
+/// caller's. A caller hosted in a sandboxed system service (`PrivateTmp=`,
+/// `ProtectHome=tmpfs`, a CI runner's service, …) sees a different
+/// filesystem: a runner started as a unit of its own then fails before it
+/// runs, because the run directory its output goes to, or the `ah` it
+/// executes, is not there (`status=209/STDOUT`, `200/CHDIR`, `203/EXEC`;
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Process%20Exit%20Codes>).
+/// The mount namespaces cannot be compared directly: the user manager's
+/// `/proc/<pid>/ns/mnt` is not readable by its user. So this asks the
+/// manager itself: it starts a probe service whose working directory is
+/// `dir` and which tests that `program` exists, and waits for it. The manager
+/// fails the probe at `chdir` when `dir` is not in its view, and `test`
+/// fails when `program` is not.
+///
+/// The probe is bounded twice ([`USER_MANAGER_PROBE_TIMEOUT`]): the unit
+/// carries `RuntimeMaxSec=`, so the manager ends it by itself, and this
+/// process waits for `systemd-run` no longer than the bound. When the bound
+/// passes, it kills `systemd-run`, stops the probe unit by name and returns
+/// `Err`, so a caller that falls back on `Err` never waits on a manager that
+/// does not answer.
+///
+/// Linux only; `Err` elsewhere.
+pub fn user_manager_sees(dir: &Path, program: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("a systemd user manager exists only on Linux".to_string());
+    }
+    probe_with(
+        OsStr::new("systemd-run"),
+        OsStr::new("systemctl"),
+        dir,
+        program,
+        USER_MANAGER_PROBE_TIMEOUT,
+    )
+}
+
+/// [`user_manager_sees`] with the two programs it runs and its bound given,
+/// so a test can stand in for the user manager.
+fn probe_with(
+    systemd_run: &OsStr,
+    systemctl: &OsStr,
+    dir: &Path,
+    program: &Path,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::process::Stdio;
+    use std::time::Instant;
+    // `%` starts a unit specifier in WorkingDirectory=
+    // (<https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Specifiers>).
+    let mut working_directory = b"--property=WorkingDirectory=".to_vec();
+    for &byte in dir.as_os_str().as_bytes() {
+        if byte == b'%' {
+            working_directory.push(b'%');
+        }
+        working_directory.push(byte);
+    }
+    let working_directory = OsString::from_vec(working_directory);
+    // A name of its own, so that a probe this process gave up on can be
+    // stopped by name.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let unit = format!("ah-runner-probe-{}-{nanos}", std::process::id());
+    // Whole seconds, at least one: the unit's own bound.
+    let runtime_max = format!("--property=RuntimeMaxSec={}", timeout.as_secs().max(1));
+    let mut child = Command::new(systemd_run)
+        .args(["--user", "--wait", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .arg("--property=Type=exec")
+        .arg(runtime_max)
+        .arg(working_directory)
+        .args(["--", "test", "-e"])
+        .arg(escape_unit_argument(program.as_os_str()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("`systemd-run --user` cannot be run: {error}"))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            outcome => {
+                // Out of time, or the wait itself failed: kill the client,
+                // stop the probe unit, and refuse.
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = Command::new(systemctl)
+                    .args(["--user", "stop", "--no-block"])
+                    .arg(format!("{unit}.service"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                return Err(match outcome {
+                    Err(error) => {
+                        format!("the probe service {unit} could not be waited for: {error}")
+                    }
+                    _ => format!(
+                        "the probe service {unit} did not finish within {} s; it was stopped",
+                        timeout.as_secs_f64()
+                    ),
+                });
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    // The client has exited, so its stderr is complete and reading it cannot
+    // block.
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    let stderr = stderr.trim();
+    Err(format!(
+        "a probe service of the user manager did not find {} and {} ({}{}{})",
+        dir.display(),
+        program.display(),
+        status,
+        if stderr.is_empty() { "" } else { ": " },
+        stderr
+    ))
+}
+
 /// When this process was started in [`ARGUMENT`] mode, take the environment
 /// file and execute the command under it; return only on failure, with the
 /// exit status the caller must exit with. `None` when the mode was not
@@ -447,5 +583,127 @@ mod tests {
             escape_unit_argument(OsStr::new("$HOME $$")),
             os("$$HOME $$$$")
         );
+    }
+
+    /// A stand-in `systemd-run` (and `systemctl`, which records what it was
+    /// asked) in a directory of its own. `body` is the stand-in's shell body.
+    fn stand_in(dir: &Path, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let run = dir.join("systemd-run");
+        let ctl = dir.join("systemctl");
+        let calls = dir.join("systemctl.calls");
+        std::fs::write(&run, format!("#!/bin/sh\n{body}\n")).expect("stand-in systemd-run");
+        std::fs::write(
+            &ctl,
+            format!("#!/bin/sh\necho \"$*\" >>'{}'\n", calls.display()),
+        )
+        .expect("stand-in systemctl");
+        for file in [&run, &ctl] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+        (run, ctl)
+    }
+
+    /// What the probe asks the manager for: a named unit, bounded by
+    /// `RuntimeMaxSec=`, in the directory, testing the program. A manager
+    /// that answers success is a manager that sees both.
+    #[test]
+    fn the_probe_asks_for_a_bounded_unit_and_accepts_its_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = dir.path().join("args");
+        let (run, ctl) = stand_in(
+            dir.path(),
+            &format!("printf '%s\\n' \"$@\" >'{}'", args.display()),
+        );
+        let program = dir.path().join("ah%x");
+        probe_with(
+            run.as_os_str(),
+            ctl.as_os_str(),
+            dir.path(),
+            &program,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("a probe that succeeds");
+        let args = std::fs::read_to_string(&args).expect("args");
+        let args: Vec<&str> = args.lines().collect();
+        assert!(
+            args.contains(&"--wait") && args.contains(&"--user"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a.starts_with("--unit=ah-runner-probe-")),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--property=RuntimeMaxSec=5"), "{args:?}");
+        let working = format!("--property=WorkingDirectory={}", dir.path().display());
+        assert!(args.contains(&working.as_str()), "{args:?}");
+        assert_eq!(
+            args[args.len() - 3..],
+            ["test", "-e", program.to_str().unwrap()]
+        );
+    }
+
+    /// A manager that cannot start the probe in the directory (what a daemon's
+    /// private /tmp is to it: `200/CHDIR`) is a refusal, with its message.
+    #[test]
+    fn a_failed_probe_is_a_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (run, ctl) = stand_in(dir.path(), "echo 'Job failed: CHDIR' >&2; exit 1");
+        let refused = probe_with(
+            run.as_os_str(),
+            ctl.as_os_str(),
+            dir.path(),
+            &dir.path().join("ah"),
+            std::time::Duration::from_secs(5),
+        )
+        .expect_err("a probe that fails");
+        assert!(
+            refused.contains("did not find") && refused.contains("CHDIR"),
+            "{refused}"
+        );
+    }
+
+    /// A manager that does not answer is a refusal within the bound, and the
+    /// probe unit is stopped by the name it was started under.
+    #[test]
+    fn a_probe_that_does_not_answer_is_refused_in_time_and_its_unit_stopped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (run, ctl) = stand_in(dir.path(), "exec sleep 30");
+        let started = std::time::Instant::now();
+        let refused = probe_with(
+            run.as_os_str(),
+            ctl.as_os_str(),
+            dir.path(),
+            &dir.path().join("ah"),
+            std::time::Duration::from_millis(300),
+        )
+        .expect_err("a probe that hangs");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(refused.contains("did not finish"), "{refused}");
+        let calls = std::fs::read_to_string(dir.path().join("systemctl.calls")).expect("calls");
+        assert!(
+            calls.starts_with("--user stop --no-block ah-runner-probe-")
+                && calls.trim_end().ends_with(".service"),
+            "{calls}"
+        );
+    }
+
+    /// No `systemd-run` at all is a refusal, not a panic.
+    #[test]
+    fn a_missing_systemd_run_is_a_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refused = probe_with(
+            dir.path().join("absent").as_os_str(),
+            OsStr::new("true"),
+            dir.path(),
+            &dir.path().join("ah"),
+            std::time::Duration::from_secs(1),
+        )
+        .expect_err("no systemd-run");
+        assert!(refused.contains("cannot be run"), "{refused}");
     }
 }

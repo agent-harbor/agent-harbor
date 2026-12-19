@@ -77,7 +77,7 @@ Tests:
 Goal: verify Electron automation wiring independent of provider logic.
 
 - Test: "Can open a hidden Codex session"
-  - Start `cloud-worker` with a disposable Agent Browser Profile.
+  - Start the Electron automation host with a disposable Agent Browser Profile.
   - Assert an Electron automation host process is spawned.
   - Assert via IPC that a hidden Codex window reached `https://chatgpt.com/codex`.
 - Test: "Stale login raises a login request"

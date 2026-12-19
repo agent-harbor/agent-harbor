@@ -497,14 +497,15 @@
       overridden), =RequestCaptureSetting= (the parse of =AH_REQUEST_CAPTURE=:
       Default / Required / Disabled), the nesting marker check and
       =provider_endpoint_env_vars=. Order: monitoring off or nested → no;
-      AntiGravity's =--llm-api= backend → yes; disabled → no; required → yes;
-      otherwise yes unless the launch has an endpoint of its own.
-    - A launch with its own endpoint (=--llm-api=, =--llm-api-proxy-url=, or
-      the agent's base-URL variable such as =ANTHROPIC_BASE_URL=) is not wrapped
-      by default, only when capture is required. Capture routes cover production
-      hosts only, and the Claude wrapper points =ANTHROPIC_BASE_URL= at the MITM,
-      which would have moved a user's gateway or a test's mock endpoint to the
-      real provider. Spec'd in the same section.
+      AntiGravity's =--llm-api= backend → yes; disabled → no; otherwise yes
+      unless the launch was given =--llm-api-proxy-url= (the Agent Harbor
+      proxy captures it). Required and the default give the same answer.
+    - A launch with its own endpoint (=--llm-api=, or the agent's base-URL
+      variable such as =ANTHROPIC_BASE_URL=) is wrapped like any other, and
+      its traffic goes to that endpoint (HL24, which replaced this rule's
+      original form: such a launch was not wrapped unless capture was
+      required, because the routes then covered production hosts only).
+      Spec'd in the same section.
     - Callers: =AgentStartArgs::request_capture_should_wrap_agent= (start.rs)
       supplies the launch's facts; the wrapper builder in =agent_launchers.rs=
       no longer gates at all; the Grok adapter reads monitoring from the launch
@@ -3687,10 +3688,16 @@
 
 ** HL24: A launch with its own endpoint is captured, and its traffic goes to that endpoint
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL4
    :complexity: medium
    :END:
+
+   Delivered by VUC-T7b (milestones/2026-11-21-Voice-Use-Cases.milestones.org):
+   the operator, 2026-12-09 (relayed by voice-mgr), gave HL24 to VUC-T7b,
+   whose one-shot calls to a configured provider reach it through this route
+   (specs/One-Shot-LLM-Calls.md § A configured provider as the proxy's
+   upstream). This campaign finished in October and no lane owns the plan.
 
    Serves specs/LLM-Request-Capture.md § "When capture runs: the default and
    the opt-outs" (the paragraph "A launch with its own endpoint is captured")
@@ -3712,37 +3719,59 @@
    wrapped). No new flag or variable.
 
 *** Deliverables
-    - [ ] The predicate wraps a launch with its own endpoint by default; a
+    - [x] The predicate wraps a launch with its own endpoint by default; a
       launch given =--llm-api-proxy-url= stays unwrapped (the Agent Harbor
       proxy captures it); =AH_REQUEST_CAPTURE= =1=/=required= no longer
       changes the outcome. =CaptureLaunch= distinguishes the two (an endpoint
       of the launch's own vs an Agent Harbor proxy).
-    - [ ] The wrapper builds the launch's route with the named endpoint as
+    - [x] The wrapper builds the launch's route with the named endpoint as
       its upstream: Claude's =ANTHROPIC_BASE_URL= points at the MITM, which
       forwards to the launch's value; for an agent redirected at the network
       the route covers the endpoint's host and port (TLS and plain HTTP),
       besides the production hosts. Requests to the endpoint are classified
       by the agent's provider protocol, so inference exchanges become
       =LlmApiCall= records.
-    - [ ] Hermetic tests that set =AH_REQUEST_CAPTURE=1= to reach a local
+    - [x] Hermetic tests that set =AH_REQUEST_CAPTURE=1= to reach a local
       backend keep passing without it.
-    - [ ] The module documentation of =request_capture.rs= and HL4's rule
+      addressed: not-applicable (decided 2026-12-11 by ZK) no hermetic test reaches its backend through an endpoint of its own: every test that sets the variable redirects a production host with AH_REQUEST_CAPTURE_ROUTES, and since 124b623d9d2d =1=/=required= gives the predicate the same answer as the default (a_launch_with_its_own_endpoint_is_captured_by_default asserts it)
+    - [x] The module documentation of =request_capture.rs= and HL4's rule
       list follow the spec.
 
 *** Verification
     - test_name: a_launch_with_its_own_endpoint_is_captured_by_default
       description: The predicate returns true for a monitored launch with endpoint_overridden and an empty environment, and false for one given --llm-api-proxy-url; --no-monitoring, AH_REQUEST_CAPTURE=0 and the nesting marker still turn capture off.
       file: crates/ah-agents/src/request_capture.rs
-      status: pending
+      status: passing 2026-12-10 (just test-rust-package ah-agents request_capture; landed 124b623d9d2d)
     - test_name: own_endpoint_capture_forwards_to_the_named_endpoint
       description: ah claude with ANTHROPIC_BASE_URL pointing at a local provider-shaped backend and no capture variable leaves an AHR with one token-bearing LlmRequest, and the backend (not the production host route) received the inference request; the same launch with AH_REQUEST_CAPTURE=0 reaches the backend and records no LlmRequest (control).
       file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
-      status: pending
+      status: passing 2026-12-11 (nixos-ci-bare-003 run with own_ filter; landed 124b623d9d2d)
+      negative_control: The AH_REQUEST_CAPTURE=0 arm reaches the endpoint directly and records no LlmRequest.
+    - test_name: own_plain_http_endpoint_of_a_network_agent_is_captured
+      description: ah codex (an environment-proxied agent) with OPENAI_BASE_URL naming a plain-HTTP endpoint on loopback and no capture variable sends its inference request through the capture proxy (the loopback bypass no longer covers the endpoint's host); the endpoint receives it and the AHR has one token-bearing LlmRequest; with AH_REQUEST_CAPTURE=0 the endpoint receives it directly and no LlmRequest is recorded (control).
+      file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
+      status: passing 2026-12-11 (landed c9e64bebc861)
+      negative_control: The AH_REQUEST_CAPTURE=0 arm reaches the endpoint directly and records no LlmRequest.
+      falsifying_mutation: Making the listener take no plain-HTTP route (route_upstream_is_plain_http never true) turns it red.
+      vacuity_guard: Asserts the endpoint received POST /v1/responses and exactly one token-bearing LlmRequest.
+    - test_name: request_capture_wrapper_routes_a_network_agent_to_its_own_endpoint
+      description: For a Codex launch with its own endpoint the wrapper adds a route keyed by the endpoint's host and port with the endpoint's origin as upstream, keeps the production routes, adds the endpoint as a redirect origin, drops a loopback endpoint's host from NO_PROXY, and does not pin the scenario key's base URLs; without an endpoint nothing changes.
+      file: crates/ah-cli/src/agent_launchers.rs
+      status: passing 2026-12-11 (landed c9e64bebc861)
+      falsifying_mutation: Keeping a loopback endpoint's host in NO_PROXY turns it red.
+      negative_control: Without an endpoint of its own the bypass list and the scenario key's base-URL pins are unchanged.
+    - test_name: a_plain_http_request_for_a_routed_endpoint_is_forwarded_and_captured
+      description: The capture listener serves a plain-HTTP/1.1 request, absolute-form (environment proxy) or origin-form (redirected connect), for a route with a port and a plain-HTTP upstream; it is forwarded to the endpoint and captured. Its companion a_plain_http_request_for_an_unrouted_host_is_relayed_unchanged relays any other plain request byte for byte, uncaptured, and never upgrades one to an HTTPS route.
+      file: crates/llm-api-proxy/src/mitm.rs
+      status: passing 2026-12-11 (landed c9e64bebc861)
+      falsifying_mutation: Making the listener take no plain-HTTP route turns it red.
+      negative_control: a_plain_http_request_for_an_unrouted_host_is_relayed_unchanged relays any other plain request byte for byte and records no capture.
 
 *** Key Source Files
     - crates/ah-agents/src/request_capture.rs - The predicate, =CaptureLaunch=, =provider_endpoint_env_vars=.
     - crates/ah-cli/src/agent/start.rs - =request_capture_should_wrap_agent=.
     - crates/ah-cli/src/agent_launchers.rs - The wrapper builder and its routes.
+    - crates/llm-api-proxy/src/mitm.rs - Routes with a port (=route_key=, =lookup_route=) and the plain-HTTP connection.
 
 *** Outstanding Tasks
-    - [ ] The deliverables above.
+    - [x] The deliverables above.

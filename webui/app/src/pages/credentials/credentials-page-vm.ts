@@ -30,6 +30,7 @@ import type {
   LoginAutonomy,
   LoginPurpose,
 } from '@agent-harbor/rest-client';
+import { t, type Msg } from '@agent-harbor/webui-shared/l10n';
 
 import {
   FALLBACK_PROVIDERS,
@@ -90,15 +91,16 @@ export function createCredentialsPageVM(services: CredentialsPageServices) {
     }
   };
 
-  const METHOD_LABEL: Record<EnrollFactor, string> = {
-    passkey: 'Register an Agent Harbor passkey',
-    totp: 'Save your authenticator (2FA) code',
-    email_channel: 'Receive sign-in links by email',
+  // Messages, formatted by the View where they are shown.
+  const METHOD_LABEL: Record<EnrollFactor, Msg> = {
+    passkey: t`Register an Agent Harbor passkey`,
+    totp: t`Save your authenticator (2FA) code`,
+    email_channel: t`Receive sign-in links by email`,
   };
-  const METHOD_HINT: Record<EnrollFactor, string> = {
-    passkey: 'One approval now; unattended forever. Revoke by removing it from your account.',
-    totp: "You'll scan a new code or paste your setup key during sign-in.",
-    email_channel: 'A private, revocable forwarding address — sign-in emails only.',
+  const METHOD_HINT: Record<EnrollFactor, Msg> = {
+    passkey: t`One approval now; unattended forever. Revoke by removing it from your account.`,
+    totp: t`You'll scan a new code or paste your setup key during sign-in.`,
+    email_channel: t`A private, revocable forwarding address — sign-in emails only.`,
   };
 
   type ActiveLogin = {

@@ -1,0 +1,4 @@
+{
+  "install": "bash .cursor/ah-setup.sh",
+  "start": "repro hooks ensure --vcs"
+}

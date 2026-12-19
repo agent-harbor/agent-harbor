@@ -782,28 +782,40 @@ fn scenario_for(case: Case, ui: ManagerUi) -> PathBuf {
     }
 }
 
-/// agy's test credential: an OAuth token file in `home` whose access token
-/// is the scenario's key, as `agent_fork_harness`'s `agy_acp` writes it.
-fn write_agy_token(home: &Path) -> Result<()> {
-    let token = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
-    std::fs::create_dir_all(token.parent().context("the token path has a parent")?)?;
-    std::fs::write(
-        &token,
-        serde_json::to_vec_pretty(&json!({
-            "auth_method": "consumer",
-            "token": {
-                "access_token": "test-key-main_agent",
-                "token_type": "Bearer",
-                "refresh_token": "agent-harbor-test-refresh-token",
-                "expiry": "2099-01-01T00:00:00Z"
-            }
-        }))?,
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
-    }
+/// The agy account the agy Manager runs on (`manager.account`).
+const AGY_ACCOUNT: &str = "full-loop-agy";
+
+/// Store [`AGY_ACCOUNT`] in the server's isolated `AH_HOME`: an agy login
+/// whose access token is the scenario's key, which `ah agent start
+/// --account` projects into the ACP agent's isolated home, where agy reads
+/// it (`specs/Manager-Agent.md` § The long-lived ACP agent host, "Start").
+async fn store_agy_account(ah_home: &Path) -> Result<()> {
+    let config = ah_credentials::CredentialsConfig {
+        ah_home_override: Some(ah_home.to_path_buf()),
+        ..ah_credentials::CredentialsConfig::default()
+    };
+    let account = ah_credentials::Account::new(
+        AGY_ACCOUNT.to_string(),
+        ah_credentials::AgentSoftware::AntiGravity,
+    );
+    let stored = json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": "test-key-main_agent",
+            "token_type": "Bearer",
+            "refresh_token": "agent-harbor-test-refresh-token",
+            "expiry": "2099-01-01T00:00:00Z"
+        }
+    });
+    let registry = ah_credentials::AccountRegistry::new(config.clone());
+    ah_credentials::storage::write_account_credentials(&config, &account, &stored, None, None)
+        .await
+        .context("store the agy Manager's login")?;
+    registry
+        .add_account(account)
+        .await
+        .context("register the agy Manager's account")?;
+    registry.save().await.context("save the account registry")?;
     Ok(())
 }
 
@@ -884,20 +896,15 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     let backend = format!("http://127.0.0.1:{}", proxy.port());
     drop(proxy);
     let acp_command = acp_program.as_deref().map(|program| match ui {
-        // `ah agent start --agent acp` runs agy in the ACP agent's own
-        // isolated home, so `--gemini_dir` points agy at the fixture's
-        // `.gemini`, where `write_agy_token` puts its credential.
+        // Its login is the account `manager.account` names, projected into
+        // the ACP agent's isolated home (`store_agy_account`).
         ManagerUi::AcpAgy => format!(
-            "{} acp --cloud_code_endpoint {backend} --gemini_dir {} --disable-telemetry \
+            "{} acp --cloud_code_endpoint {backend} --disable-telemetry \
              --dangerously-skip-permissions",
-            path(program),
-            path(&home.join(".gemini"))
+            path(program)
         ),
         _ => path(program),
     });
-    if ui == ManagerUi::AcpAgy {
-        write_agy_token(&home)?;
-    }
 
     // Both sides go through the capture proxy: the Manager's feed stage runs
     // in it. Each launch keeps its own capture directory, the default
@@ -997,6 +1004,9 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
                 config.manager_agent_ui_style = AgentUiStyle::Ah;
                 config.manager_acp_command = Some(command.clone());
             }
+            if ui == ManagerUi::AcpAgy {
+                config.manager_account = Some(AGY_ACCOUNT.to_string());
+            }
             config.manager_agent = Some(Ok(match ui {
                 // agy runs on its own default model; the host keeps a
                 // fork on the baseline's model when agy reports one.
@@ -1023,6 +1033,17 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     }
     let mut harness = builder.build().await.context("build the REST harness")?;
     let base_url = harness.start_server_only().await.context("start the server")?;
+    if ui == ManagerUi::AcpAgy {
+        // Before the first spawn starts the Manager's process.
+        store_agy_account(harness.ah_home().context("the server's isolated AH_HOME")?).await?;
+    }
+    // The server's record of the narrowed browser networks its sessions
+    // reported (`POST /api/v1/browser-network`): the harness keeps the
+    // server's state because the test configures the server.
+    let direct_sessions = harness
+        .app_state()
+        .map(|state| Arc::clone(&state.direct_sessions))
+        .context("the harness keeps the configured server's state")?;
 
     // The leaf's id once it exists, so the cleanup can stop it: an
     // interactive session never ends by itself, and the harness stops only
@@ -1098,6 +1119,16 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
                 .await?;
             }
         }
+        // The leaf names no sandbox, so its launcher ran it under `local`
+        // with no browser network and, before its agent started, reported
+        // that narrowing to the server through the session listener the
+        // server told it (`AH_DAEMON_SESSION_URL`); a launch that cannot
+        // report it never starts its agent.
+        ensure!(
+            direct_sessions.narrowed_networks().is_narrowed(&leaf),
+            "the leaf's launch did not report its narrowed browser network to the server"
+        );
+        progress.record("the leaf's narrowed browser network reached the server");
         // Moved only once the wait is an inbox item: an item first seen after
         // the move would be timed from the moved clock, and its acting point
         // would be as far on again.

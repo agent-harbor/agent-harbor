@@ -334,6 +334,13 @@ impl ScreenMultiplexer {
     }
 }
 
+/// The windows of a listing whose ids are their titles (as GNU screen's
+/// are) that are titled exactly `title`: the substring filter of
+/// `list_windows` also returns `ah-editor-s-10` for `ah-editor-s-1`.
+fn windows_titled(windows: Vec<WindowId>, title: &str) -> Vec<WindowId> {
+    windows.into_iter().filter(|window| window == title).collect()
+}
+
 impl Multiplexer for ScreenMultiplexer {
     fn id(&self) -> &'static str {
         "screen"
@@ -689,6 +696,13 @@ impl Multiplexer for ScreenMultiplexer {
         Ok(windows)
     }
 
+    /// Screen's windows are known by their titles ([`Multiplexer::list_windows`]
+    /// reports titles), so the exact lookup keeps the listed titles equal to
+    /// `title`.
+    fn list_windows_titled(&self, title: &str) -> Result<Vec<WindowId>, MuxError> {
+        Ok(windows_titled(self.list_windows(Some(title))?, title))
+    }
+
     /// Screen keeps no per-window data but the title, so the marker is the
     /// window's title ([`pane_marker_name`], `-p <number> -X title`). Only a
     /// window known by number (a split region's window) is marked: a window
@@ -705,12 +719,25 @@ impl Multiplexer for ScreenMultiplexer {
     /// off`, GNU screen 5.0+; an older screen refuses it and only the
     /// confirmation below applies), and the title is set again until the
     /// window listing shows it (bounded by [`SCREEN_TITLE_SETTLE_TIMEOUT`]).
+    ///
+    /// The title holds every marker the window was given
+    /// ([`merge_pane_marker_name`]): the markers its title already carries
+    /// are kept, so marking a window with a second key does not erase the
+    /// first (the split routine's `ah_side_split` and a workspace tool's
+    /// `ah_workspace_tool` on one split window).
     fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
-        let title = pane_marker_name(key, value)?;
+        pane_marker_name(key, value)?;
         let session_name = std::env::var("STY").unwrap_or_default();
         if session_name.is_empty() || !is_screen_window_number(pane) {
             return Err(MuxError::NotAvailable("screen"));
         }
+        // Read once, before the title is touched: a window whose dynamic
+        // titles were turned off by an earlier marker keeps that marker's
+        // title, and a new window's title is its program's (replaced).
+        let current = self.window_records()?.and_then(|records| {
+            records.into_iter().find(|(number, _)| number == pane).map(|(_, title)| title)
+        });
+        let title = merge_pane_marker_name(current.as_deref(), key, value)?;
         let window_command = |args: &[&str]| {
             let mut command = screen_command();
             command.arg("-S").arg(&session_name).arg("-p").arg(pane).arg("-X").args(args);
@@ -741,16 +768,18 @@ impl Multiplexer for ScreenMultiplexer {
         }
     }
 
-    /// Windows of `$STY` whose title is the marker; each is reported as
-    /// both window and pane (screen's windows are what its regions show).
+    /// Windows of `$STY` whose title carries the marker (alone or beside
+    /// other markers, [`pane_marker_name_carries`]); each is reported as both
+    /// window and pane (screen's windows are what its regions show).
     fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
-        let title = pane_marker_name(key, value)?;
+        // Validates the key and value as `tag_pane` does.
+        pane_marker_name(key, value)?;
         let Some(records) = self.window_records()? else {
             return Err(MuxError::NotAvailable("screen"));
         };
         Ok(records
             .into_iter()
-            .filter(|(_, window_title)| *window_title == title)
+            .filter(|(_, window_title)| pane_marker_name_carries(window_title, key, value))
             .map(|(number, _)| TaggedPane {
                 window: number.clone(),
                 pane: number,
@@ -760,6 +789,13 @@ impl Multiplexer for ScreenMultiplexer {
 
     fn pane_markers_replace_window_titles(&self) -> bool {
         true
+    }
+
+    /// `split` divides the focused region, and no command moves the focus to
+    /// a given region (`specs/Terminal-Multiplexers/GNU-Screen.md` § Region
+    /// Navigation): a chosen pane cannot be split.
+    fn can_split_a_chosen_pane(&self) -> bool {
+        false
     }
 
     #[instrument(skip(self), fields(component = "ah-mux", operation = "list_panes"))]
@@ -1399,6 +1435,21 @@ mod tests {
         let windows = ScreenMultiplexer::parse_windows_output(output, Some("vim")).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0], "vim");
+    }
+
+    /// The exact title lookup keeps only the windows titled exactly so: the
+    /// substring listing of `ah-editor-s-1` also has `ah-editor-s-10`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_windows_titled_matches_the_whole_title() {
+        let output = "0* ah-editor-s-10  1- ah-editor-s-1  2  xah-editor-s-1";
+        let listed =
+            ScreenMultiplexer::parse_windows_output(output, Some("ah-editor-s-1")).unwrap();
+        assert_eq!(listed.len(), 3, "the substring filter: {listed:?}");
+        assert_eq!(windows_titled(listed, "ah-editor-s-1"), ["ah-editor-s-1"]);
+        let listed =
+            ScreenMultiplexer::parse_windows_output(output, Some("ah-editor-s-2")).unwrap();
+        assert!(windows_titled(listed, "ah-editor-s-2").is_empty());
     }
 
     /// Verifies current window resolution from STY and WINDOW variables.

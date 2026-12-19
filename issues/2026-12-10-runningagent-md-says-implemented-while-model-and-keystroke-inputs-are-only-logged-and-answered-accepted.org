@@ -1,0 +1,134 @@
+#+TITLE: RunningAgent.md says the trait, remote adapter and typed-input routing are implemented, but /model and keystroke or ACP /input are only logged and still answered accepted: true
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 56b0a9b1b7
+  :area: =crates/ah-rest-server/src/handlers/running_agent.rs= (=post_input=, =post_set_model=), =crates/ah-running-agent/src/remote.rs= (=RemoteAgentTransport=)
+  :spec: =specs/RunningAgent.md= § Implementation Status, § How the hybrid ACP server consumes the trait (item 3), § Trait surface, § Wire schema
+  :kind: contradiction
+  :severity: medium
+  :source: audit-ah-top-8, spec-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  - =post_input= (crates/ah-rest-server/src/handlers/running_agent.rs:178@56b0a9b1b7)
+    delivers only =AgentInput::Prompt=. For =keystrokes= and =acp_request=
+    (lines 224-257) it adds a =SessionEvent::log= line
+    ="RunningAgent input received: ..."= and returns
+    ={session_id, accepted: true}=. Nothing reaches the agent.
+  - =post_set_model= (same file, 267-298) checks that =modelId= is not empty,
+    logs ="RunningAgent set_model: <id>"= and returns =accepted: true=. The
+    model is not changed.
+  - The route wrapper =manager_consent::guarded::post_input=
+    (crates/ah-rest-server/src/manager_consent.rs:1126@56b0a9b1b7) adds the
+    consent check only.
+  - =RemoteAgentTransport= has one implementation,
+    =MockRemoteAgentTransport= (crates/ah-running-agent/src/remote.rs:282@56b0a9b1b7).
+    Nothing in the workspace calls =RemoteRunningAgent::connect= or =::new=
+    outside the crate, so no production remote adapter exists. The module
+    doc (remote.rs:11-16) describes a =SendInput= PullRpc forward for
+    executor-resident sessions. No such RPC exists in
+    =ah-executor-control-proto= or anywhere else.
+  - The trait (crates/ah-running-agent/src/lib.rs:315-369@56b0a9b1b7) is
+    =send_input(&self, AgentInput) -> Result<()>=,
+    =subscribe_events(&self) -> broadcast::Receiver<SessionEvent>= (no replay
+    for a late joiner), and =set_model= / =respond_to_permission= without
+    =InputIdempotency= or =InputAck=. =Cursor=, =CursorExpired= (in this
+    sense), =GapDetected=, =InputIdempotency=, =InputAck=, =client_seq= and
+    =inputSeq= do not occur in =crates/=.
+
+  Impact: a REST client is told its model switch or keystrokes were accepted
+  when nothing reached the agent, and the spec tells it they were
+
+* Expected
+  specs/RunningAgent.md@56b0a9b1b7:
+  - Lines 5-8: "Status: Implemented (✓)", "Core RunningAgent Trait & Remote
+    Adapter: ✓", "REST Handlers & Adapters: ✓".
+  - Lines 200-204 (§ How the hybrid ACP server consumes the trait, item 3):
+    =POST /api/v1/sessions/{id}/input= "accepts the typed AgentInput envelope
+    and routes it to the active running-agent handle. For local sessions it
+    dispatches in-process; for executor-resident sessions it forwards as a
+    =SendInput= PullRpc over the executor QUIC channel."
+  - Lines 28-46 present the trait with =InputIdempotency=, =InputAck= and
+    =Cursor= as the current surface. Lines 103-188 present the durable stream
+    and the idempotency ledger as current behaviour. Lines 233-272 present
+    =Idempotency-Key=, =clientSeq= and =inputSeq= on the wire. None of these
+    sections says it is planned.
+  - Line 312: =tests/session_lifecycle_events.rs= "Verifies sequence-numbered,
+    replayable event streaming subscriptions". That test checks the
+    Session-Lifecycle M3 transition events (its header, lines 4-8) and has no
+    sequence numbers.
+
+  Other documents disagree with this spec:
+  - specs/REST-Service/API.md:2127-2128@56b0a9b1b7: "=POST
+    /api/v1/sessions/{id}/input= with =keystrokes= or an =acp_request= only
+    writes a log line."
+  - milestones/RunningAgent.milestones.org has M0 (durable sequenced
+    stream), M1 (input idempotency) and M2 (REST envelope) as =planned=.
+  - milestones/AH-Server-Consolidation.plan.org:1685-1698 ("What's deferred")
+    lists the server-side dispatch of =/input= into a =RunningAgent=
+    registry and the generic =AcpRequest= passthrough as deferred. It cites
+    "=RunningAgent.md= §Status" for this, but the spec has no such list. The
+    plan marks SC32 =[X]= (line 1645).
+
+* Evidence
+  Inferred from reading the specifications and the code at `agents` 56b0a9b1b7; nothing
+  was built or run (code reading during the ah-top-8 spec/implementation audit; not
+  measured in a process).
+
+  - Read the handlers named above. The only non-prompt branch is the log line
+    and the =Ok(Json(... accepted: true))= return.
+  - =rg 'impl RemoteAgentTransport for' crates/= finds only the mock.
+    =rg 'RemoteRunningAgent::(connect|new)' crates/= finds nothing outside
+    =ah-running-agent/src=. =rg '\bSendInput\b' crates/= finds only the
+    doc comment in remote.rs.
+
+* Suggested direction
+  One of these is needed:
+  - Make the spec match the code. Mark the durable stream, idempotency and
+    wire-envelope sections as planned (RunningAgent M0-M2). Mark the remote
+    adapter and the non-prompt =/input= and =/model= routing as deferred,
+    and fix the test description.
+  - Or, until the routing lands, answer non-prompt =/input= and =/model=
+    with =501= / =accepted: false= and a reason, as =/permissions= and
+    =/interrupt= already do. Do not answer =accepted: true= for an input
+    that was dropped.
+
+* Related
+  - milestones/RunningAgent.milestones.org (M0, M1, M2: planned)
+  - milestones/AH-Server-Consolidation.plan.org SC32 "What's deferred"
+  - specs/REST-Service/API.md § Interrupt the Current Turn
+  - specs/ACP.md:5 (SC32 note pointing clients at these endpoints)
+
+* Confirmation
+
+  Not yet confirmed. What would demonstrate it: integration tests in
+  =crates/ah-rest-server/tests/= (beside =acp_models.rs= and =acp_prompt.rs=)
+  that drive the REST routes against the ACP mock agent and a PTY session.
+  Test idea from the audit: start a session with the ACP mock agent, then
+  =POST /api/v1/sessions/{id}/model {"modelId":"other"}=. The answer is
+  =accepted: true=, but the agent's next =session/prompt= runs on the old
+  model and the server sends no ACP =session/set_model=. Similarly,
+  =POST .../input {"kind":"keystrokes","payload":[13]}= to a PTY session
+  answers =accepted: true= and writes no byte to the PTY.
+  - Assertion 1 (=/model=): per spec lines 5-8 and the trait surface, the
+    mock agent receives =session/set_model= with =other= and its next
+    =session/prompt= runs on it. Fails today.
+  - Assertion 2 (keystrokes): the byte =13= reaches the PTY. Fails today.
+  - Assertion 3 (=acp_request=): an =acp_request= input is forwarded to the
+    agent. Fails today.
+  - Assertion 4 (wire surface, lines 28-46 and 233-272): a repeated
+    =/input= with the same =Idempotency-Key= is answered with the first
+    =InputAck= and delivered once. Fails today: no such header is read.
+  - Assertion 5 (line 312): =tests/session_lifecycle_events.rs= is not a
+    test of sequence-numbered, replayable streams; this is a text check of
+    its header against the spec line.
+  If the spec is changed to mark these planned instead, the tests become:
+  the non-prompt =/input= and =/model= answer =accepted: false= (or =501=)
+  with a reason.
+  Control: =POST .../input= with a =prompt= is delivered to the mock agent
+  and answered =accepted: true= today, and =/permissions= and =/interrupt=
+  already answer an unsupported case without =accepted: true=.
+  Platform-independent.

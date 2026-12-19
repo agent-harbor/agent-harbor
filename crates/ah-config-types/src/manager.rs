@@ -228,7 +228,7 @@ pub enum ManagerSeedSandbox {
 }
 
 /// One watch: a command the operator's fork runs under its stream-watching
-/// tool (`ah agent monitor …`, or any command that prints one event a line).
+/// tool (`ah agent notifications …`, or any command that prints one event a line).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ManagerSeedWatch {

@@ -357,6 +357,24 @@ fn require_automation_host(world: &World) {
     }
 }
 
+/// Add to the test profile an `agent` site rule for `site` as enabling a
+/// site pack writes it (SITE-AREQ4): carrying the pack as its `source`.
+fn add_pack_written_site_rule(world: &World, site: &str) {
+    let path = world.profiles_dir.join(PROFILE).join("metadata.json");
+    let mut metadata: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read metadata.json"))
+            .expect("metadata.json is JSON");
+    metadata["siteModes"]["sites"]
+        .as_array_mut()
+        .expect("the profile's site rules")
+        .push(json!({
+            "site": site,
+            "mode": "agent",
+            "source": "site-pack:example-extension/supplier",
+        }));
+    fs::write(&path, serde_json::to_string_pretty(&metadata).unwrap()).expect("metadata.json");
+}
+
 // ---------------------------------------------------------------------------
 // Fixture sites
 // ---------------------------------------------------------------------------
@@ -1642,10 +1660,19 @@ impl Daemon {
         if let Some(parent) = database.parent() {
             fs::create_dir_all(parent).expect("daemon dir");
         }
+        // The daemon's user is the one whose home the helpers run with: its
+        // configuration names the captcha solver and the user's own cap,
+        // which the daemon, holding the ledger, reads
+        // (`ah_rest_server::captcha_ledger::resolve_provider`).
+        let user_config_path = helper_env
+            .iter()
+            .find(|(key, _)| *key == "AH_HOME")
+            .map(|(_, home)| Path::new(home).join("config.toml"));
         let config = ah_rest_server::ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("addr"),
             database_path: database.to_string_lossy().to_string(),
             recordings_dir: Some(database.with_file_name("recordings")),
+            user_config_path,
             ..ah_rest_server::ServerConfig::default()
         };
         let user = json!({ "data-sources": { format!("browser-profile:{PROFILE}"): { "agent-access": "granted" } } });
@@ -1689,6 +1716,7 @@ impl Daemon {
                     .with_current_dir(repo_root())
                     .with_store(store)
                     .with_daemon_ports([main_port, session_port])
+                    .with_ledger_url(format!("http://127.0.0.1:{main_port}"))
                     .with_handoff_hosts(Arc::clone(&state.handoff_hosts))
                     .with_ledger(database.with_file_name("browser-session-instances.json"));
             let hosts = helper_env
@@ -1860,6 +1888,7 @@ fn task_request() -> ah_rest_api_contract::CreateTaskRequest {
         priority: None,
         origin_front_end: None,
         allowed_tools: None,
+        completion_criteria: None,
     }
 }
 
@@ -3094,10 +3123,18 @@ fn browser_handoff_inside_the_real_macos_agent_sandbox() {
 /// `*.localhost` name, by `goto` and by `fetch`, and so is the named site's
 /// own port under a name the profile does not name; every refusal is a
 /// `network_refused` event. The site the profile names stays reachable.
+///
+/// A site mode is not network authority (milestone AQ6; Browser-Command.md
+/// § "From inside a sandbox"): a subdomain of the operator's
+/// `shop.localhost` entry keeps that entry's mode but is refused on
+/// loopback, and so are an entry a site pack wrote (`source`) and its
+/// subdomain, although all of them are of mode `agent`; only
+/// `shop.localhost` itself reaches the loopback site.
 #[test]
 fn a_session_browser_reaches_no_local_service_its_profile_does_not_name() {
     let world = World::new("a_session_browser_reaches_no_local_service_its_profile_does_not_name");
     require_automation_host(&world);
+    add_pack_written_site_rule(&world, "supplier.localhost");
     let site = challenge_site();
     let other = challenge_site();
     let daemon = Daemon::start(&world, &world.tmp.path().join("daemon/daemon.sqlite"));
@@ -3108,6 +3145,13 @@ fn a_session_browser_reaches_no_local_service_its_profile_does_not_name() {
         format!("http://dev.localhost:{}/item", other.port),
         format!("http://127.0.0.1:{}/item", site.port),
         format!("http://[::1]:{}/item", other.port),
+        // A subdomain of the operator's entry, on another loopback service
+        // and on the named site's own port.
+        format!("http://a.shop.localhost:{}/item", other.port),
+        format!("http://a.shop.localhost:{}/item?via=subdomain", site.port),
+        // The pack-written entry itself and its subdomain.
+        format!("http://supplier.localhost:{}/item", other.port),
+        format!("http://a.supplier.localhost:{}/item", other.port),
     ];
     let script = format!(
         r#"
@@ -3162,6 +3206,9 @@ return {{ reached, lot, codes }};
     }
     if other.saw("GET", "/item") {
         world.fail("a refused request reached the other loopback service");
+    }
+    if site.saw("GET", "/item?via=subdomain") {
+        world.fail("a subdomain of the profile's entry reached the named site on loopback");
     }
     let codes = payload["codes"].as_array().cloned().unwrap_or_default();
     if codes.len() != 2 * targets.len() || codes.iter().any(|code| code != "NETWORK_REFUSED") {
@@ -3963,21 +4010,18 @@ fn captcha_solver_used_only_with_capability() {
         world.fail("the script never posted the solver's token to the site");
     }
 
-    // The cost counted against the cap, in the ledger beside the database.
-    let ledger_path = database.with_file_name("browser-captcha-spend.json");
-    let ledger_text = fs::read_to_string(&ledger_path).unwrap_or_else(|err| {
-        world.fail(format!(
-            "no spend ledger at {}: {err}",
-            ledger_path.display()
-        ))
-    });
-    world.log(format!("ledger={ledger_text}"));
-    let ledger: Value = serde_json::from_str(&ledger_text).expect("ledger json");
+    // The cost counted against the cap, in the daemon's ledger.
     let month = Utc::now().format("%Y-%m").to_string();
-    let spend = &ledger["providers"]["fixture-solver:USD"][&month];
-    if spend["spent_minor"] != SOLVE_COST_MINOR || spend["attempts"] != 1 {
+    let spend = daemon.runtime.block_on(async {
+        ah_local_db::CaptchaLedgerStore::new(daemon.state.db.pool())
+            .spend(ORG, "fixture-solver", "USD", &month, None)
+            .await
+            .expect("the ledger")
+    });
+    world.log(format!("ledger spend={spend:?}"));
+    if spend.spent_minor != SOLVE_COST_MINOR || spend.attempts != 1 {
         world.fail(format!(
-            "the ledger must count the reported cost once: {ledger_text}"
+            "the ledger must count the reported cost once: {spend:?}"
         ));
     }
 
@@ -4015,7 +4059,7 @@ fn captcha_solver_used_only_with_capability() {
         ));
     }
     let everything = format!(
-        "{envelope}{ledger_text}{grant}{}",
+        "{envelope}{spend:?}{grant}{}",
         serde_json::to_string(&rows).unwrap_or_default()
     );
     if everything.contains(SOLVER_SECRET) {

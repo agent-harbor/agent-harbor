@@ -257,7 +257,7 @@ async fn a_peeked_batch_is_claimed_at_most_once() {
     );
 }
 
-/// M5: the Active Proxy note and the session's own `ah agent monitor` deliver
+/// M5: the Active Proxy note and the session's own `ah agent notifications` deliver
 /// into the same agent, so a claim is refused while the monitor is attached
 /// (checked inside the claim's write transaction), and the note's next batch
 /// skips what the monitor has written out — even after the monitor withdrew.

@@ -1,0 +1,65 @@
+#+TITLE: =approvals.md= still quotes "its Secure Enclave key store is not implemented" as the refusal, while its status note (and the code) say the macOS store exists
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 0abed1535a
+  :area: =crates/ah-cli/src/approvals_cmd.rs= (=platform_decision_keys=)
+  :spec: =specs/CLI/approvals.md= (status note and introduction)
+  :kind: contradiction
+  :severity: low
+  :source: audit-ah-cli-a, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =platform_decision_keys= (crates/ah-cli/src/approvals_cmd.rs:117-145@0abed1535a)
+  uses the Secure Enclave store on macOS (=SecureEnclaveDecisionKeys(MacDecisionKeys)=,
+  :124-131) and the key-custody broker on Linux (:118-123). The only remaining
+  "not implemented" refusal is Windows':
+
+  #+begin_src rust
+  "this build cannot hold a decision key yet: its Windows Hello key store is not \
+   implemented (APR-AREQ12)"
+  #+end_src
+
+  No build produces the quoted Secure Enclave text.
+
+* Expected
+
+  The spec contradicts itself (CONTRADICTS):
+
+  specs/CLI/approvals.md:7-12@0abed1535a (status): "On Linux the key store is
+  the key-custody broker (APR-AREQ14, 2026-12-08). On macOS it is a Secure
+  Enclave key kept as the enclave's wrapped blob (2026-12-08; provisional ...).
+  On Windows there is none yet, so enrolling and deciding there are refused
+  with the reason below."
+
+  specs/CLI/approvals.md:24-27@0abed1535a: "On a platform whose key store this
+  build cannot use yet, =enrol=, =revoke= and =decide= are refused with a
+  reason that names what is missing (=its Secure Enclave key store is not
+  implemented=), and point to Agent Harbor's own app or WebUI."
+
+  The example should name the Windows Hello store. Separately,
+  specs/Interactive-Login-Requests.md:1138-1142 still lists "*Not yet:* the
+  macOS and Windows key stores", although the 2026-12-08 decision below it
+  (≈:1145-1172) implements the macOS one.
+
+* Evidence
+
+  Found by reading code at 0abed1535a; nothing was run.
+
+  Inferred from code reading, not measured.
+
+* Related
+
+  - specs/Interactive-Login-Requests.md APR-AREQ12 (the "Not yet" bullet).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  Doc-only: replace the example with =its Windows Hello key store is not
+  implemented= and update the APR-AREQ12 "Not yet" bullet. A unit test could
+  pin the Windows string under =#[cfg(windows)]=.

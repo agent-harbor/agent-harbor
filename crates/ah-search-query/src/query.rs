@@ -35,6 +35,8 @@ pub struct Filter {
 ///   the named scopes (alternatives).
 /// - `scoped_text`: terms that must match in their scope.
 /// - `text`: free text; every term must match (in a named scope, if any).
+/// - `excluded`: exclusions (`-word`); a session that any of them matches
+///   anywhere is dropped with all its hits, whatever the scopes.
 /// - `filters`: one entry per key and negation; values of one entry are
 ///   alternatives, entries combine with AND.
 /// - `after` / `before`: the time bounds (`since:` sets `after`), still
@@ -48,6 +50,9 @@ pub struct SessionQuery {
     pub scoped_text: Vec<ScopedText>,
     /// Free text terms.
     pub text: Vec<TextTerm>,
+    /// Excluded text terms (`-draft`), each as it would match without the
+    /// `-`.
+    pub excluded: Vec<TextTerm>,
     /// The filters, in order of first appearance.
     pub filters: Vec<Filter>,
     /// On or after this day.
@@ -75,6 +80,11 @@ impl SessionQuery {
             match term.kind {
                 TermKind::Pending | TermKind::Invalid(_) => {}
                 TermKind::Text(text) => query.text.push(text),
+                TermKind::Exclusion(text) => {
+                    if !query.excluded.contains(&text) {
+                        query.excluded.push(text);
+                    }
+                }
                 TermKind::Scope { key, text, .. } => {
                     if !query.scopes.contains(&key) {
                         query.scopes.push(key.clone());

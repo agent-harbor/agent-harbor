@@ -60,6 +60,10 @@ ah-extensions = { workspace = true }
 ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# Shared Agent Configuration's model tiers come from ah-lib's world data
+# (`world-data/providers/<provider>.toml`, `agent_config::model_tiers`), read
+# through the overlay chain the launch selects.
+ah-lib-loader = { workspace = true }
 # EP16: a compaction record's context tokens are the prompt tokens of the
 # typed usage EP14's normaliser fills.
 ah-llm-cost = { workspace = true }
@@ -67,6 +71,7 @@ ah-process-output = { workspace = true }
 ah-recovery-capability = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
+ah-world-data = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 # `claude_code::session_verify` answers the resumed `claude`'s model requests
@@ -173,7 +178,7 @@ workspace = true
 
 [dev-dependencies]
 # M10 bridge tests: the prevented-halts derivation the resume-confirmed event
-# feeds, the daemon database `ah agent monitor` reads (and its `sessions`
+# feeds, the daemon database `ah agent notifications` reads (and its `sessions`
 # row), and the built `ah` binary.
 ah-analytics = { workspace = true }
 ah-local-db = { workspace = true }

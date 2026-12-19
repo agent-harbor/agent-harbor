@@ -5,7 +5,7 @@
 > and the safe checkpoint of
 > [LU-AREQ8](Live-Upgrades.md#lu-areq8-a-safe-checkpoint-is-the-end-of-a-turn).
 > Open decisions: [NI-OD1 to NI-OD6](#open-decisions) (NI-OD5 and NI-OD6 decided by
-> the operator, 2026-11-10). Plan:
+> the operator, 2026-11-10; NI-OD3 and NI-OD4, 2026-12-11). Plan:
 > [`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`](../milestones/2026-11-05-Needs-Input-Classifier.milestones.org).
 
 ## Overview
@@ -38,15 +38,15 @@ above `stopped`, `interrupted` and `ended`
 ([§ A stop or a lost execution does not end a session](#a-stop-or-a-lost-execution-does-not-end-a-session),
 operator decision, 2026-11-10).
 
-| State                   | Holds when                                                                                                                                                                                                                                                                                                                         | Needs input |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
-| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                     | no          |
-| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                | no          |
-| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                    | no          |
-| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                      | no          |
-| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                  | no          |
-| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                         | no          |
+| State                   | Holds when                                                                                                                                                                                                                                                                                                                                                                                                     | Needs input |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `waiting_on_operator`   | (a) a question, permission prompt, menu or login request is open, or the agent's login has expired ([§ An expired login](#an-expired-login)), **whatever else runs**, and also after the agent process has exited ([§ A question outlives its agent](#a-question-outlives-its-agent)); or (b) the turn has ended and the record holds no self-resuming work, also after the session was stopped or interrupted | **yes**     |
+| `stopped`               | an operator, a manager or policy stopped the session deliberately (status `stopped`); it is resumed on request                                                                                                                                                                                                                                                                                                 | no          |
+| `interrupted`           | the session's execution was lost without anyone deciding to stop it: its host crashed, restarted or went away, its recorder vanished, or its agent process crashed (status `interrupted`); it is expected to resume                                                                                                                                                                                            | no          |
+| `ended`                 | the session's work has ended: a final status other than `stopped` and `interrupted` (`completed`, `failed`, `cancelled`, `finished`, `reclaimed`), which the REST server keeps beside the state                                                                                                                                                                                                                | no          |
+| `waiting_on_background` | the turn has ended and self-resuming work runs: sub-agents, tool executions, background commands, watchers, pending schedules                                                                                                                                                                                                                                                                                  | no          |
+| `working`               | a turn is running                                                                                                                                                                                                                                                                                                                                                                                              | no          |
+| `idle`                  | the agent sits at its prompt and no turn has run since it started: a session launched without a task, or not yet given one                                                                                                                                                                                                                                                                                     | no          |
 
 The recorder publishes `ended` when the agent process exits (rule T6). That
 is a fact about one execution, not about the session: the REST server reads
@@ -71,10 +71,13 @@ class no signal observes:
 | --------------------------------- | ----------------------------------------- | -------------------------------------- |
 | `sub_agents`, `tool_executions`   | yes                                       | yes                                    |
 | `background`                      | yes                                       | no (captured and re-armed, LU-AREQ9)   |
-| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))          | no (LU-AREQ8)                          |
+| `watchers`                        | yes ([NI-OD1](#ni-od1-monitors))¹         | no (LU-AREQ8)                          |
 | `schedules` (pending)             | yes ([NI-OD2](#ni-od2-scheduled-wakeups)) | no                                     |
 | `queued_input` (T9)               | yes                                       | no                                     |
 | a class this agent cannot observe | **no**: read as empty                     | **yes**: read as not empty (OD-19 (c)) |
+
+¹ Except the notifications Monitor that Agent Harbor's proxy synthesised for
+the session ([NI-OD1](#ni-od1-monitors)).
 
 The asymmetry on unobservable classes is deliberate. A wrong `checkpoint`
 restarts an agent mid-work, so it errs toward waiting. A wrong
@@ -136,6 +139,153 @@ whatever its recorder publishes. A multi-tenant server keeps no such rows,
 and its session list carries none of these fields (same section). A question on a session that will not be resumed stays an inbox
 item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
+
+### Native questions need positive proof
+
+#### SAS-AREQ-R94: a native question is a picker the agent drew, and a later turn end retires it [status:approved]
+
+_Approved 2026-12-18 by the operator (Ledger R94): native questions are the
+inbox's highest layer, so a false one must never be raised._
+
+A question an agent draws in its own terminal (the recorder's native-TUI park,
+request `<session>:native-question:<n>`) is raised only on **positive proof** that
+an interactive prompt is on screen:
+
+- The agent's tool call (`AskUserQuestion`, `request_user_input`,
+  `ask_question`, `ask_user`) seen by the LLM proxy is authoritative for the
+  question's content; the screen confirms that it is drawn.
+- Read from the screen alone, a Claude Code picker counts only with its own
+  frame: its key footer (`Enter to select`, `Esc to cancel`, …) under its
+  options or its top rule above them, and no live composer (a `❯` row under a
+  rule) below them, since a picker replaces the composer. A prompt that is a
+  transcript row (a turn's footer `✻ Worked for 4s · done`, a `⎿` notice such
+  as a usage limit, a `⏺` message such as unfinished background tasks) is never
+  a question. A message submitted into an idle session, echoed as `❯ <text>` with
+  its wrapped rows indented under it, is therefore not a cursor and options.
+
+A native question's wait ends:
+
+- when it leaves the screen without an answer (the recorder publishes a
+  resume by an unknown deliverer);
+- when a later turn end is recorded (an agent never ends its turn while its own
+  picker waits): the wait becomes that turn end;
+- as any question's does (§ A question outlives its agent).
+
+The fold also undoes a native park whose question is a transcript row, which a
+recorder before this rule could raise: the session keeps the wait it had before
+the park (fold version 4 refolds the kept rows). A question parked by an agent
+that has exited outlives it as before, and the inbox marks only a running
+agent's question as blocking live
+([Inbox-Prioritization.md § Live blocking questions](Inbox-Prioritization.md#live-blocking-questions)).
+
+### An expired login
+
+> _Approved 2026-12-10 by ZK (login_expired)._ Relayed by fm-mgr. Serves
+> [NI-AREQ3](WebUI-PRD.md#needs-input-authoritative-requirements).
+
+When a turn ends because the provider no longer accepts the agent's login, the
+session waits on the operator with the wait reason `login_expired`. This is a
+wait of kind (a): it holds whatever else runs and outlives the agent process,
+as an open question does ([§ A question outlives its agent](#a-question-outlives-its-agent)),
+because no work the agent resumes by itself can succeed without a login.
+
+**What the detector reads.** The runner sets `login_expired` at the turn end
+when either of the following signals was seen in that turn:
+
+- **The agent's own expired-login message.** For Claude Code this is a main-transcript
+  `assistant` line with `model: "<synthetic>"`, `isApiErrorMessage: true` and
+  `error: "authentication_failed"`, an API-error turn end (§ Turn starts).
+  The detector keys on the `error` field, not on the wording, because the
+  wording changes between releases. Measured examples:
+  - Claude Code 2.1.322 writes "Login reached its time limit · Please run
+    /login" (four home-pc sessions, 2026-12-08).
+  - Claude Code 2.1.198 writes "Not logged in · Please run /login".
+  - The provider's `401` body behind both reads `authentication_error`,
+    "OAuth token has expired."
+    ([Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md), Q2).
+
+  Each other agent's expired-login message is recognised from captures, one
+  recognizer per agent, beside its other turn-end signals
+  ([§ Other agents](#other-agents)). An agent with no recognised message uses
+  the proxy's signal alone.
+
+- **The `401` the LLM proxy passed to the agent.** The proxy, remote or local,
+  records a provider `401` that it passes on to the agent for the session's
+  request ([Remote-LLM-Proxy-Account-Selection.md § What each state does](Remote-LLM-Proxy-Account-Selection.md#what-each-state-does)).
+  A `401` the proxy detoured to an alternate account and answered with a
+  success does not count. Neither do the proxy's own `401`/`407` answers, nor
+  the `401` the switch coordinator sends to make the agent re-read its
+  login (M1′), because the agent's next request succeeds
+  ([§ What counts as a `401`](Remote-LLM-Proxy-Account-Selection.md#what-counts-as-a-401)).
+  The proxy's `403` organization refusal is not an expired login; it keeps
+  its own handling ([§ The organization refusal](Remote-LLM-Proxy-Account-Selection.md#the-organization-refusal)).
+
+A turn that ends on any other API error (a rate limit, a lost connection, a
+refused proxy tunnel) is an ended turn, as before.
+
+**How it travels.** The recorder parks with the `SessionAwaitingInputKind`
+refinement `login_expired`, which is appended to `AwaitingInputKind` under
+rule 3 of
+[Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union).
+A peer that predates it reads the wait as a park of unknown kind, so the
+session still needs input. The recorder also publishes `session.activity.state`
+with `reason: "login_expired"`, and when it knows the session's account
+(`<agent>:<name>`, as the proxy keys it), it adds `account`. The session view
+and the inbox read it as `state_reason` (§ Where the state is computed and how
+it travels).
+
+_Approved 2026-12-10 by ZK (login_expired rotation)._ Relayed by fm-mgr.
+
+**Credential rotation.** The item is not answered with text. The inbox hands
+it to credential rotation, which tries these remedies in order:
+
+1. **Switch the account.** If a remote proxy of the organization serves the
+   session, its policy permits another account and the session is not named
+   to one account, the session is switched to that account. Rotation asks for
+   the switch that the operator's `POST /api/v1/sessions/{id}/account-switch`
+   performs, with the `balanced` strategy, and the switch is recorded as
+   `SessionAccountSwitched` with the reason `auth_failure`.
+2. **Renew the login.** Otherwise (no remote proxy serves the session, as
+   for the agent's own login behind the host's local proxy, or the switch is
+   refused: `no_alternate`, `pinned`, …), rotation renews the login itself
+   by raising a login request bound to the session
+   ([Interactive-Login-Requests.md](Interactive-Login-Requests.md)), for the
+   agent's login provider (`claude`, `chatgpt`, `gemini`, …), without waiting
+   for anyone to ask for it (operator decision, 2026-12-10). The request is
+   the interactive part: a person completes the sign-in in its login
+   surface. The server runs nothing interactive itself.
+
+Once the session has a working login (the switch is done, or the login
+request is completed), rotation resumes it automatically with a
+continuation prompt, so the interrupted turn runs again. A completed
+rotation login request delivers that prompt in place of the generic
+login-completed message. No one confirms
+the resume (operator decision, 2026-12-10). The prompt is delivered as any
+prompt is (a direct session's through its origin), at most once per wait,
+and rotation then records `SessionResumed` (deliverer `system`), which
+releases the wait whatever the recorder publishes.
+
+Rotation runs on the server that holds the session's inbox item, once for
+each wait. It runs whoever manages the session, and the Manager's scheduler
+leaves `login_expired` items to it. The item carries what rotation did as
+its `rotation` block: `outcome` (`rotating`; `login_requested`, with the
+`loginRequestId`, once it raised the login request; `needs_operator` when it
+could neither switch nor raise one), the `reason` (the switch's refusal code,
+such as `holder_unreachable` or `no_alternate`) and the operator's `actions`
+([REST-Service/API.md](REST-Service/API.md), the inbox item). A switched
+and resumed session leaves the inbox.
+
+A Manager may run the whole rotation on a session it manages: the switch to a
+permitted alternate account, and the login request, which reaches the
+operator as any login request does (operator decision, 2026-12-10).
+
+Besides completing the login request, the item offers `send_login`: it sends
+`/login` to the session, after which the agent's sign-in is an
+[AQA-AREQ4](Agent-Question-Automation.md#aqa-areq4) prompt of kind `login`.
+
+**Release.** The wait is released as a question's is: by a resume, by a
+published state other than `waiting_on_operator` and `ended`, or by
+`cancelled` or `reclaimed`.
 
 ### A stop or a lost execution does not end a session
 
@@ -227,10 +377,18 @@ outcome would end the session and release its turn end's wait:
   own failure settles the row `failed` and exits non-zero, and the recorder
   that wraps it reads that exit as a crash (decision 2). A later status of
   any other kind still decides, as before.
-- A session whose recorder process (`ah agent record --session-id <id>`)
-  still runs reads `running` even when its row or recording says it ended,
-  because a row can be stale while its recorder records on. That does not
-  apply to a `failed` session, nor to an `interrupted` one whose recording
+- A session whose recorder process still runs reads `running` even when
+  its row or recording says it ended, because a row can be stale while its
+  recorder records on. The recorder is known by either of two facts: the
+  process the daemon attested when it registered the session's control link
+  (its record in the session's recording directory and the live-recorder
+  index beside the recordings, with the process's start time where the
+  system reports it, so a reused pid is not taken for it), or a command line
+  `ah agent record --session-id <id>`. The first is what names an
+  `ah <agent>` launch's recorder, which records in-process and whose command
+  line names no session (issue
+  `2026-12-08-the-session-view-never-sees-an-ah-lite-recorder-as-live-because-it-matches-only-agent-record-session-id-command-lines`).
+  That does not apply to a `failed` session, nor to an `interrupted` one whose recording
   holds its agent's exit since its latest start (the `[exit] status=N` or
   `[pty:exit] code=N` the daemon logs for the exit its recorder reported, or
   a published `ended` state): that recorder reported its own agent's end and
@@ -401,7 +559,7 @@ that publishes no state at all.
     the notification channel
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)): the
     server publishes it into the parent's queue in its notification store
-    (the queue the parent's `ah agent monitor` reads) with source
+    (the queue the parent's `ah agent notifications` reads) with source
     `agent_harbor:session_deletion`, under an allowlist that arms
     `session.finished` alone, and mirrors it into the parent's workspace
     feed. It is published once the session is deleted, and a failure to
@@ -745,6 +903,7 @@ transcripts of 214 sessions on one host (§ Evidence).
 | the main transcript `<native id>.jsonl` and every sub-agent transcript `<native id>/subagents/agent-<id>.jsonl` | `sub_agents`, `background`, `watchers`, `schedules` (the task ledger below) |
 | a user entry's `origin.kind` (`human`, `task-notification`, `peer`, `coordinator`, `auto-continuation`)         | that a turn started, and who started it (§ Turn starts)                     |
 | the agent process exiting                                                                                       | every task of that process ends (rule T6)                                   |
+| a `<synthetic>` API-error line with `error: "authentication_failed"`, or a proxy-passed `401` in the turn       | `waiting_on_operator`, reason `login_expired` (§ An expired login)          |
 
 `SubagentStop` fires when a sub-agent finishes, but no hook announces that
 a background task or Monitor started or ended, and none carries the task's
@@ -813,7 +972,13 @@ the main one) and keeps one ledger of tasks, keyed by task id:
 - **T2. Background command and watcher start.** A `toolUseResult` with
   `backgroundTaskId` starts a background command; the result of a `Monitor`
   tool call (`taskId`, `timeoutMs`, `persistent`) starts a watcher. An
-  auto-backgrounded command (the 2-minute limit) has the same shape.
+  auto-backgrounded command (the 2-minute limit) has the same shape. The one
+  exception is the notifications Monitor the LLM proxy synthesised in its
+  first-response bootstrap: the proxy records that tool call's id
+  ([Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)),
+  and the ledger leaves exactly the task that call started out of
+  `watchers` ([NI-OD1](#ni-od1-monitors)). A Monitor the agent armed itself
+  is a watcher, even one that runs `ah agent notifications`.
 - **T3. Schedule.** The result of `ScheduleWakeup` (`scheduledFor`, epoch
   ms) is pending until it fires (a `system` line of subtype
   `scheduled_task_fire`, which takes the oldest pending wakeup) or until
@@ -841,9 +1006,10 @@ the main one) and keeps one ledger of tasks, keyed by task id:
 - **T8. Unobservable ends.** A background command whose end no rule above
   observes can stay in the ledger after it has ended (on this corpus,
   mostly commands started by sub-agents that never sent a notification).
-  The ledger presumes it ended after the bound of
-  [NI-OD3](#ni-od3-a-bound-on-unobservable-background-work), counted from
-  the launch line's own timestamp. The relay keepers (Live-Upgrades.md
+  The ledger keeps it as running, with no presumed end
+  ([NI-OD3](#ni-od3-a-bound-on-unobservable-background-work)): the session
+  stays `waiting_on_background` until the command is seen to end or the
+  agent process exits (T6). The relay keepers (Live-Upgrades.md
   § Generic signals) see the same commands under a process id, not the
   task id, so a keeper's exit cannot end a task until NI-M3 links the two
   (by the command line and its output file); until then the recorder
@@ -1049,7 +1215,7 @@ gains a sub-agent report moves that agent onto the full rule.
   }
   ```
 
-  `next_deadline` is the earliest T3, T7 or T8 deadline, so a reader can
+  `next_deadline` is the earliest T3 or T7 deadline, so a reader can
   say when the state can next change by itself. `source` is
   `native-question` while an open question decides the state, and the
   feed's own source otherwise. A class the agent cannot observe is absent
@@ -1083,6 +1249,7 @@ gains a sub-agent report moves that agent onto the full rule.
   | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
   | `state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator`, `stopped`, `interrupted` or `ended` (§ States)                                                                                                                                                                                                                |
   | `state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's status: `stopped`, `interrupted` or `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
+  | `state_reason`       | ☐ for `waiting_on_operator`, the wait's reason, named as the inbox item's `kind` (`blocked_question`, `permission_gate`, `login_request`, `login_expired`, `ended_turn`, …; [§ An expired login](#an-expired-login))                                                                                                             |
   | `state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                                    |
   | `state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                                                 |
   | `state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                                                  |
@@ -1364,6 +1531,12 @@ fleet hub's four async workers spent their time on that alone.
     just past the last complete block folded, the recording's first 256
     bytes and the 256 bytes before that offset, and the recording's
     length and modification time at that point;
+  - `latest_record_at`: when the recording last grew, the time in the
+    header of the newest block the fold has read (RFC 3339). The fold
+    takes it from the block headers it reads anyway and decodes no payload
+    for it, so it is not part of the fold's rules and has no fold version
+    of its own. A row written before this column has none until the
+    backfill gives it one (below);
   - `fold_version`, the version of the fold's rules that wrote it.
 - **Kept as the recording is written.** Every writer of an `events.ahr`
   writes through `AhrEventWriterRegistry`: the recording upload
@@ -1410,7 +1583,20 @@ fleet hub's four async workers spent their time on that alone.
   recording once. The hub's 3,445 recordings take minutes, and requests
   are served throughout.
   A row of an older `fold_version` is listed as it is until its fold is
-  redone. A backfill only deletes a row for a recording it finds missing:
+  redone.
+  A row without `latest_record_at` (folded before the column existed) is
+  given the recording's modification time that the row already keeps, when
+  its file was last written. This is not a refold: no recording is read
+  and no fold runs, it is one row update per recording, so the rule that
+  ended and imported sessions refold lazily does not apply to it. The
+  backfill fills such rows after its folds, newest recording first, one
+  row at a time at its pace, at most 100,000 in a pass and the rest in the
+  next pass, and tells the roster and the recent recordings, as a fold
+  does, so the list shows the value at once. A later fold of that
+  recording replaces the value with its newest block's header time. A
+  session that only waits (on a question, say) appends nothing, so no fold
+  would give it one.
+  A backfill only deletes a row for a recording it finds missing:
   a recordings directory that cannot be listed ends the pass without
   changes, and a recording that cannot be `stat`ed for any reason but not
   existing keeps its row.
@@ -1431,6 +1617,16 @@ fleet hub's four async workers spent their time on that alone.
   and after the upgrade, once the backfill reaches it. The session detail,
   the event streams and the chat history still read the recording itself,
   as before.
+
+- **A session was updated when its recording last grew.** The list and
+  the show report a session's `updatedAt` as the later of its latest
+  event's time and its row's `latest_record_at`
+  ([Session-Analytics.md](Session-Analytics.md): activity advances
+  `updatedAt`). The list's fold reads only the session-info records, so
+  without the column a session whose last records were tool calls, logs
+  or usage would list the time of its last status. The show reads that
+  one column of the row, on a server whose list reads the rows. A
+  session's `endedAt` stays its events'.
 
 - **Deletion.** Deleting a session ([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it))
   deletes its row. A recording carrying `deleted.json` gets no row, and
@@ -1508,7 +1704,7 @@ The required scenarios:
 | `turn_end_with_nothing_running.yaml`           | a plain turn end needs input and is a checkpoint                                                                                |
 | `scheduled_wakeup.yaml`                        | a pending wakeup keeps the session out of the inbox until it fires                                                              |
 | `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
-| `unobservable_background_end.yaml`             | a background command that never notifies stops hiding the session after the NI-OD3 bound (T8)                                   |
+| `unobservable_background_end.yaml`             | a background command that never notifies keeps the session `waiting_on_background` however long it runs (T8, NI-OD3)            |
 | `stop_hook_feedback_continues_the_turn.yaml`   | a `Stop` hook's feedback, and peer and auto-continuation messages, continue the turn: not a wait                                |
 | `stop_hook_block_cap_ends_the_turn.yaml`       | a turn whose `Stop` hook blocked it until Claude Code's cap overrode the hook ("Goal paused") ends at `turn_duration`           |
 | `late_transcript_line_after_stop.yaml`         | a line written before the `Stop` and read after it does not restart the turn                                                    |
@@ -1532,14 +1728,17 @@ operator prompt (`origin.kind: human`, or a plain prompt with no origin) or
 the session's end means it waited on the operator (385 `Stop`s); anything
 else (a task notification, a peer message, a further `Stop` with no prompt
 between) means it resumed by itself. The host's sessions were live, so the
-two runs below differ by one `Stop` of ground truth.
+two runs below differ by one `Stop` of ground truth. The detector runs
+without the bound (the operator's decision on
+[NI-OD3](#ni-od3-a-bound-on-unobservable-background-work)); the breakdowns
+after the table were measured with it.
 
 | Classifier                                                 | Flagged | Precision | Recall |
 | ---------------------------------------------------------- | ------: | --------: | -----: |
 | Today: every `Stop` needs input                            |   4,366 |     0.088 |  1.000 |
 | The quiet period alone, without the ledger                 |   4,293 |     0.090 |  1.000 |
-| `waiting_on_operator`, with the NI-OD3 bound of 2 h        |     194 |     0.851 |  0.429 |
-| Same, without the bound                                    |     140 |     0.886 |  0.321 |
+| `waiting_on_operator`, with the 2 h bound NI-OD3 proposed  |     194 |     0.851 |  0.429 |
+| `waiting_on_operator`, no bound (the detector)             |     140 |     0.886 |  0.321 |
 | With the bound, Monitors not blocking (NI-OD1 alternative) |     724 |     0.278 |  0.522 |
 
 Today about nine in ten turn ends put in front of the operator are
@@ -1564,7 +1763,7 @@ because the ground truth is coarse:
 
 NI-M6 measures the same on the live hub, against the sessions' screens.
 The replay is `cargo run -p ah-agent-activity --example replay_transcripts
--- [PROJECTS_DIR] [--no-bound]`; it prints counts only.
+-- [PROJECTS_DIR] [--bound]` (`--bound` measures the rejected 2 h bound); it prints counts only.
 
 ## Open decisions
 
@@ -1573,23 +1772,69 @@ decides.
 
 ### NI-OD1: Monitors
 
-A Monitor's events resume the agent, and a non-persistent one ends by its
-deadline. **Proposed:** a running Monitor keeps a session out of the inbox
-(`waiting_on_background`), but does not block a checkpoint (LU-AREQ8
-unchanged). Alternative: a session whose only running work is Monitors
-needs input. On the corpus, the proposal has precision 0.85 against 0.28,
-at recall 0.43 against 0.52 (§ Evidence).
+_Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._ A running Monitor keeps a session out of
+the inbox (`waiting_on_background`) but does not block a checkpoint
+(LU-AREQ8 unchanged), except one Monitor: the notifications Monitor that
+Agent Harbor's proxy synthesised in its first-response bootstrap. The proxy
+records the id of that tool call, and the task ledger leaves exactly the
+task it started out of `watchers` (T2). A Monitor the agent armed itself
+still counts, even one that runs `ah agent notifications`.
+
+On a fleet host's Claude Code sessions (2026-11-12 to 2026-12-11: 628
+sessions, 22,233 turn ends with only Monitors running, the bootstrapped one
+left out), the Monitor itself resumed 83% of such waits and the operator 7%;
+of the waits not yet woken after 15 minutes, 94% and 5%. The alternative, a
+session whose only running work is Monitors needs input, has precision 0.28
+against the decision's 0.85 (§ Evidence).
 
 ### NI-OD2: Scheduled wakeups
 
-**Proposed:** a pending `ScheduleWakeup` keeps the session
-`waiting_on_background` until it fires (its delay is at most an hour), and
-the card says when. Alternative: a wakeup does not hide the session.
+_Approved 2026-12-18 by ZK (NI-OD1/OD2, edit drought, expectations; q-20261218T191348-453867)._ A pending `ScheduleWakeup` is work in flight
+([NI-OD8](#ni-od8-what-is-inbox-worthy-and-where-the-state-is-kept)): it
+keeps the session `waiting_on_background` until it fires (its delay is at
+most an hour), and the card says when.
+
+☐ **Wakeup turns that do not progress.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._ On the corpus of NI-OD1, 31% of consecutive turns that a wakeup or
+a loop re-injection started (2,914 of 9,468) end with a report that repeats
+the previous one, and the operator answered 1% of them; 3,674 turn ends ask
+the operator in prose with no interactive question, and the operator
+answered 24%. Each such turn is an attention signal for the session's
+Manager, which already looks into a stalled session: a stall or halt wakes
+the session's Manager ([Manager-Agent.md § Triggers](Manager-Agent.md#triggers)),
+and the event fork it wakes investigates
+([FM-AREQ25](Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)).
+In front of that fork sits an optional, cheap pre-filter: a decision agent
+(Claude Haiku 5.5, a fixed prompt, about $0.002 a check) reads the last
+turns and answers `waiting_on_operator`, `stuck` or `working`. A `working`
+signal is dropped; the others wake the fork, the pre-filter's answer
+attached. The pre-filter decides only whether the fork is woken, never what
+is done: raising the session to the inbox is the fork's decision. It is
+turned on and off with `[manager.attention_pre_filter] enabled`, which is
+`true` by default ("We can try this"; _Manager decision 2026-12-19, open to the operator's veto._); with it off,
+every attention signal wakes the fork. The operator (2026-12-19): "We can
+try this. Doesn't the spec already say that a manager fork would look into
+such sessions? I guess this may be an optional cheap pre-filter".
+
+☐ **A session without a Manager.** _Approved 2026-12-19 by ZK (NI-OD2 attention pre-filter, signals of a session without a Manager, 15-minute drought)._
+A signal meant for a session's Manager goes to the operator's inbox, as an
+item of the session, when the session has no Manager. That covers its edit
+drought and its attention signals, a passed `expect_input_by` (_Manager
+decision 2026-12-19, open to the operator's veto_; only the operator's
+credentials set it on such a session,
+[Manager-Agent.md § FM-AREQ56](Manager-Agent.md#fm-areq56-a-manager-sets-a-sessions-expectations-and-a-stalled-session-wakes-it)),
+and every such signal added later (_Manager decision 2026-12-19, open to the operator's veto_). With the pre-filter on, a
+`working` signal is dropped there too (_Manager decision 2026-12-19, open to the operator's veto_).
 
 ### NI-OD3: A bound on unobservable background work
 
+**Decided by the operator, 2026-12-11 (relayed by fm-mgr):** no bound.
+Background work whose end Agent Harbor cannot observe keeps its session
+`waiting_on_background`; nothing presumes it ended (T8). On the corpus the
+detector then flags 140 turn ends at precision 0.886 and recall 0.321
+(§ Evidence).
+
 A background command whose end Agent Harbor cannot observe would hide its
-session forever. **Proposed:** the ledger presumes such a command ended 2 hours after it started
+session forever. **Proposed before the decision:** the ledger presumes such a command ended 2 hours after it started
 (`inbox.background-presumed-ended-after`, default `"2h"`), and the session's
 card shows "background work presumed ended". Sub-agents are not bounded:
 their end is always observed. On the corpus the bound raises recall from
@@ -1599,10 +1844,10 @@ Alternative: no bound, relying on T6 and the keeper link alone.
 
 ### NI-OD4: A question while sub-agents run
 
-The operator's request names sub-agents but not questions. NI-AREQ1's last
-clause is this design's reading, to be confirmed: a question, permission or
-login prompt needs input at once, even while sub-agents run, because
-nothing but the operator answers it.
+**Decided by the operator, 2026-12-11 (relayed by fm-mgr):** confirmed as
+proposed. A question, permission or login prompt needs input at once, even
+while sub-agents run, because nothing but the operator answers it
+(NI-AREQ1's last clause).
 
 ### NI-OD5: A turn end whose session is `stopped`
 

@@ -1,0 +1,70 @@
+#+TITLE: Dragged sidebar widths and a maximized sidebar are lost on Next in inbox
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/shared/src/components/task-details/TaskDetailsShell.tsx= (=ResizableShell=: =left=, =rightDragged=), =webui/app/src/pages/task-details/task-details-page-vm.ts= (=expandedSidebar=, =createTaskDetailsViewerState=), =webui/app/src/pages/task-details/task-details-pages-vm.ts= (=createTaskDetailsPagesVM=)
+  :spec: =specs/Design-System/WebUI/task-details.md= TDP-10 (§ 2.2 Page-level states)
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  Each inbox item is its own page with its own shell. The warm cache mounts one
+  =TaskDetailsPageView= per id (=webui/app/src/pages/task-details/TaskDetailsWarmPageView.tsx:33-35@70a2eb2cae=,
+  =WarmEntry=), and each page renders its own =TaskDetailsShell= in resizable mode
+  (=TaskDetailsPageView.tsx:1446=).
+
+  - The column widths are signals of that shell:
+    =const [left, setLeft] = createSignal(288);= and
+    =const [rightDragged, setRight] = createSignal<number | null>(null);=
+    (=webui/shared/src/components/task-details/TaskDetailsShell.tsx:475,479@70a2eb2cae=).
+  - The maximized side is a signal of the page ViewModel:
+    =const [expandedSidebar, setExpandedSidebar] = createSignal<'left' | 'right' | null>(options.expanded ?? null);=
+    (=webui/app/src/pages/task-details/task-details-page-vm.ts:537-539@70a2eb2cae=).
+  - The pages share only =createTaskDetailsViewerState= (=task-details-pages-vm.ts:68-85@70a2eb2cae=):
+    the centre view choice, the left sidebar's visibility and the per-session files sidebar
+    store (=task-details-page-vm.ts:353-364@70a2eb2cae=). Widths and the maximized side are not in it.
+
+  So after the operator drags the left sidebar to 400 px, or maximizes the right sidebar,
+  Next (=Alt+]=) shows the next item at 288 px, with the even split and nothing maximized.
+
+  Severity: medium. An operator who widens a sidebar or maximizes Code loses
+  it on every Next while triaging the inbox.
+
+* Expected
+
+  =specs/Design-System/WebUI/task-details.md:117-119@70a2eb2cae= (TDP-10 Next in inbox): "the next
+  item replaces the shown one within one frame; column widths, sidebar open/closed states
+  and the right sidebar's tab are unchanged (TDP-AREQ1, TDP-AREQ16)."
+
+  The open/closed and tab parts of TDP-10 conflict with other specs; that is filed
+  separately (see Related). The column widths part conflicts with nothing.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Read the lines above at =70a2eb2cae=; =git grep -n 'createSignal(288)\|rightDragged' origin/agents -- webui/=.
+  - Inferred from source, not exercised.
+
+* Related
+
+  - =issues/2026-12-10-task-details-md-keeps-sidebar-states-and-the-right-tab-on-next-where-plb-areq8-and-rs-areq13-change-them-per-item.org=
+    (the other halves of TDP-10, which other specs contradict).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Reproduction: open an inbox item, drag the left resize handle to about 400 px, press
+    =Alt+]=. The next item's left sidebar is 288 px.
+
+  - Test idea: in =webui/e2e-tests/tests/task-details/e2e_task_details_instant_next.spec.ts=,
+    drag =[data-testid=task-details-left-resize-handle]=, press Next, and assert the width of
+    =[data-testid=task-details-task-list-panel]= is unchanged. Fix idea: keep the dragged
+    widths and the maximized side in =TaskDetailsViewerState= and pass them to the shell.

@@ -1,0 +1,72 @@
+#+TITLE: =ah executor enroll= is documented with a flag set its parser does not accept, so the "preserved parser" claim is false
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =crates/ah-cli/src/agent/enroll.rs= (=EnrollArgs=, =IdentityProvider=), =crates/ah-cli/src/executor/mod.rs= (=ExecutorCommands::Enroll=, =run_deprecated_enroll=)
+  :spec: =specs/CLI/server.md= § ah executor enroll, lines 1530-1599 @0abed1535a
+  :kind: divergence
+  :severity: low
+  :source: audit-ah-cli-c, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+
+  =ah executor enroll= parses =EnrollArgs= (crates/ah-cli/src/agent/enroll.rs:120@0abed1535a)
+  and dispatches to =run_deprecated_enroll= (crates/ah-cli/src/executor/mod.rs:98@0abed1535a),
+  which writes one operator row to =enrollments.toml= and sends =Reload= to the
+  enrollment daemon. The accepted flags are: =--remote-server= (required, no
+  config default), =--expected-server-id=, =--connect-timeout=,
+  =--heartbeat-interval=, =--identity spiffe|files|vault|exec= (no =insecure=),
+  =--spiffe-socket=, =--cert-file=, =--key-file=, =--ca-file=, =--vault-addr=,
+  =--vault-pki-role=, =--exec-command=, =--name=, =--os=, =--tag=,
+  =--transport=, =--fleet=, =--real-exec=, =--mock-exec=, =--non-interactive=,
+  =--config=, =--repo=.
+
+  The spec's flags =--rest-api=, =--bind=, =--port=, =--db=, =--labels=,
+  =--resources=, =--resources-file=, =--tags=, =--max-concurrent-tasks=,
+  =--ssh=, =--ssh-dst=, =--spiffe-mode=, =--server-san=, =--vault-role=,
+  =--vault-path=, =--dynamic-cert-cmd=, =--dynamic-cert-ttl=, =--acp-uds=,
+  =--acp-ws= and =--identity insecure= are not defined anywhere in
+  =EnrollArgs= (and are not flattened in from another struct). Clap rejects
+  them with =unexpected argument=. =--remote-server= is required, while the spec
+  says it defaults to the configuration. The REST-API behaviour (=--rest-api yes=
+  turns the executor into a =remote-server=) and the SSH/OpenTcp policy do not
+  exist on this path.
+
+* Expected
+
+  specs/CLI/server.md:1532-1538@0abed1535a (§ ah executor enroll): "The legacy
+  alias prints a deprecation note to stderr and forwards the equivalent install
+  side effect ... The parser is preserved so existing integrations continue to
+  work." The OPTIONS block (lines 1547-1580) and the BEHAVIOR notes (lines
+  1584-1599) document the flags listed above, including
+  "=--remote-server <URL>= Server URL (default: from config)".
+
+  Either the section lists the flags the preserved parser really accepts, or
+  it says that the documented set was never implemented.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run. Line references given
+  @0abed1535a are unchanged at 70a2eb2cae.
+
+  Inferred from code reading: =grep -n 'arg(' crates/ah-cli/src/agent/enroll.rs=
+  lists the flags above; =git grep -n -e rest-api -e ssh-dst -e server-san -e acp-uds -- crates/ah-cli/src=
+  finds none of them in the enroll args. =IdentityProvider= (enroll.rs:77) has
+  =Spiffe=, =Files=, =Vault=, =Exec= only.
+
+* Related
+
+  - milestones/CLI-Feature-Implementation.milestones.org (the =ah agent enroll= to =ah executor enroll= rename)
+  - specs/Executor-Enrollment.md (the unattended =ah login= that supersedes it)
+
+* Confirmation
+
+  Not yet confirmed.
+
+  =ah executor enroll --remote-server https://ap.example --rest-api yes= and
+  =ah executor enroll --labels region=us= both fail with =unexpected argument=.
+  =ah executor enroll --help= shows the real set.

@@ -1,0 +1,106 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: Apache-2.0
+
+# Anthropic's current models, their prices and the models filling each model
+# tier (world data, specs/ah-lib/ah-lib-overview.md § 5 "World Data"). Updated
+# independently of Agent Harbor releases; Agent Harbor reads this file through
+# the ah-lib overlay chain on every use.
+#
+# Sources:
+# - Models and aliases: the baked-in model catalog of the installed Claude
+#   Code 2.1.322 (Nix package claude-code-2.1.322, bin/.claude-wrapped;
+#   `aliases` and `latest_per_family`): `haiku` → claude-haiku-5-5,
+#   `sonnet` → claude-sonnet-5-5, `opus` → claude-opus-5-5, `fable` →
+#   claude-fable-5-2, and `best = "opus"`. On
+#   Bedrock, Vertex, Foundry and gateways the same alias maps to other ids,
+#   which is why the tiers name the aliases (as SAC-M4's shipped model-tier
+#   defaults, which this catalog replaces, did; measured on 2.1.322: a
+#   subagent with `model: haiku` sent its requests to claude-haiku-5-5).
+# - Prices: Anthropic's pricing page, "Model pricing", USD per million tokens,
+#   read 2026-12-08. `cache-write` is the 5-minute cache write.
+
+schema = "provider-models"
+schema-version = 1
+provider = "anthropic"
+display-name = "Anthropic"
+refresh-interval-days = 30
+
+[[models]]
+id = "claude-haiku-5-5"
+aliases = ["haiku"]
+description = "Haiku 5.5"
+as-of = 2026-12-08
+source = "Claude Code 2.1.322 baked-in model catalog (aliases.haiku.default)"
+
+[models.price]
+input = 0.10
+cached-input = 0.01
+cache-write = 0.125
+output = 0.50
+as-of = 2026-12-08
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+note = "For prompts up to 100,000 tokens; over 100,000 tokens: input 0.50, cache hits 0.05, 5m cache writes 0.625, output 2.50."
+
+[[models]]
+id = "claude-sonnet-5-5"
+aliases = ["sonnet"]
+description = "Sonnet 5.5"
+as-of = 2026-12-08
+source = "Claude Code 2.1.322 baked-in model catalog (aliases.sonnet.default)"
+
+[models.price]
+input = 2.00
+cached-input = 0.10
+cache-write = 2.50
+output = 10.00
+as-of = 2026-12-08
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+
+[[models]]
+id = "claude-opus-5-5"
+aliases = ["opus"]
+description = "Opus 5.5"
+as-of = 2026-12-08
+source = "Claude Code 2.1.322 baked-in model catalog (aliases.opus.default)"
+
+[models.price]
+input = 4.00
+cached-input = 0.20
+cache-write = 5.00
+output = 20.00
+as-of = 2026-12-08
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+note = "Fast mode: input 8, output 40."
+
+[[models]]
+id = "claude-fable-5-2"
+aliases = ["fable"]
+description = "Fable 5.2"
+as-of = 2026-12-08
+source = "Claude Code 2.1.322 baked-in model catalog (aliases.fable.default)"
+
+[models.price]
+input = 8.00
+cached-input = 0.20
+cache-write = 10.00
+output = 40.00
+as-of = 2026-12-08
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+note = "Fast mode: input 16, output 80."
+
+[tiers.fast]
+models = ["haiku"]
+as-of = 2026-12-08
+source = "SAC-M4 model-tier defaults (formerly ah-lib://agent-config/model-tiers.toml), measured on Claude Code 2.1.322"
+
+[tiers.balanced]
+models = ["sonnet"]
+as-of = 2026-12-08
+source = "SAC-M4 model-tier defaults (formerly ah-lib://agent-config/model-tiers.toml), measured on Claude Code 2.1.322"
+
+# Claude Code 2.1.322's catalog names `opus` its best model (`best = "opus"`),
+# although Fable 5.2 is priced higher.
+[tiers.strongest]
+models = ["opus"]
+as-of = 2026-12-08
+source = "Claude Code 2.1.322 baked-in model catalog (best = \"opus\"); SAC-M4 model-tier defaults (formerly ah-lib://agent-config/model-tiers.toml)"

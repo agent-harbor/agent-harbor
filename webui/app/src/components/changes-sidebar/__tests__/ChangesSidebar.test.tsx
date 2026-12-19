@@ -12,7 +12,7 @@ import type { ChangesScope } from '../changes-api';
 import { createBranchSessionFixture, createMockChangesApi } from '../../../stand-ins/changes';
 import { ChangesSidebar } from '../ChangesSidebar';
 
-const PROPOSED_A = 'proposal:operator-notified-on-stuck-plans';
+const PROPOSED_A = 'agent-harbor:FM-AREQ901@areq/add-fm-areq901';
 
 /** Selects `text` inside `el`, as a drag of the mouse would. */
 function selectText(el: HTMLElement, text: string): void {
@@ -448,17 +448,19 @@ describe('ChangesSidebar', () => {
 
     it('approving a proposal changes what the next read shows (stateful stand-in)', async () => {
       const api = renderBranch();
-      const card = await screen.findByTestId('areq-card-proposal:refresh-reuse-revokes-family');
+      const card = await screen.findByTestId(
+        'areq-card-agent-harbor:OA-AREQ904@areq/add-oa-areq904',
+      );
       fireEvent.click(within(card).getByRole('button', { name: /approve/i }));
       await waitFor(() =>
         expect(
-          api.state.areqs.find(a => a.key === 'proposal:refresh-reuse-revokes-family')?.stage,
+          api.state.areqs.find(a => a.key === 'agent-harbor:OA-AREQ904@areq/add-oa-areq904')?.stage,
         ).toBe('approved'),
       );
       await waitFor(() =>
         expect(
           within(screen.getByTestId('areqs-needs-approval')).queryByTestId(
-            'areq-card-proposal:refresh-reuse-revokes-family',
+            'areq-card-agent-harbor:OA-AREQ904@areq/add-oa-areq904',
           ),
         ).toBeNull(),
       );

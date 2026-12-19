@@ -1,0 +1,12 @@
+{
+  "config": {
+    "network_config": {
+      "access": "limited",
+      "allowed_hosts": [
+        "devshells.example.com"
+      ]
+    }
+  },
+  "kind": "anthropic_cloud",
+  "name": "ah-reprobuild"
+}

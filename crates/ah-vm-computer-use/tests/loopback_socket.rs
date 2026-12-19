@@ -56,7 +56,9 @@ fn tcp_loopback_handshake_and_capture() {
     });
 
     let url = VncUrl::parse(&format!("vnc://{}:{}", addr.ip(), addr.port())).unwrap();
-    let mut client = VncClient::connect(&url).unwrap();
+    // The fake server offers only security type None: the explicit opt-in is
+    // what lets this (legitimate, local) session through.
+    let mut client = VncClient::connect_with(&url, true).unwrap();
 
     let si = client.server_init().unwrap();
     assert_eq!((si.width, si.height), (2, 1));

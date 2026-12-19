@@ -18,6 +18,7 @@
  * Types and pure derivations only.
  */
 
+import { format, t, tn } from '../../l10n';
 import type { SeriesPoint } from '../charts/series-geometry.js';
 
 /** The data source gaps of Fleet-Summary.md § Data sources and gaps, by id. */
@@ -265,7 +266,12 @@ export interface BalancePool {
   label: string;
   compute: number;
   inference: number;
-  backlog: number;
+  /**
+   * The backlog supply; `null` when the server has no source of ready work
+   * (Balance-Model.md § Backlog supply `B`, decided 2026-11-27): not known,
+   * never 0.
+   */
+  backlog: number | null;
   /** The operator supply; `null` (or absent, from an older server) when unknown. */
   operator?: number | null;
   throughput: number;
@@ -273,7 +279,7 @@ export interface BalancePool {
   state: string;
   deficit_sessions: number | null;
   waiting_on_operator: WaitingOnOperator;
-  unknown: { executors: number; accounts: number; operator?: number };
+  unknown: { executors: number; accounts: number; operator?: number; backlog?: number };
 }
 
 export type PerishableEntry =
@@ -288,7 +294,10 @@ export type PerishableEntry =
       kind: 'rented_compute_idling';
       executor: string;
       ownership: 'managed' | 'cloud';
+      /** Hours run with no session so far: elapsed idle time only. */
       idle_hours: number;
+      /** `idle_hours` plus the hours left until the auto-stop; `null` without one. */
+      projected_idle_hours: number | null;
       auto_stop_at: string | null;
     };
 
@@ -315,11 +324,11 @@ export interface BalanceSnapshot {
   total: {
     compute: number;
     inference: number;
-    backlog: number;
+    backlog: number | null;
     operator?: number | null;
     throughput: number;
     waiting_on_operator: WaitingOnOperator;
-    unknown: { executors: number; accounts: number };
+    unknown: { executors: number; accounts: number; operator?: number; backlog?: number };
   };
   perishable: PerishableEntry[];
   /** The operator capacity's block (absent from a server before 2026-11-24). */
@@ -346,7 +355,8 @@ export interface BalanceSnapshot {
       soonest_reset_at: string | null;
       needs_login: number;
     };
-    work: { running: number; ready: number; waiting_on_operator: number };
+    /** `ready` is `null` when the server has no source of ready work (decided 2026-11-27). */
+    work: { running: number; ready: number | null; waiting_on_operator: number };
   };
 }
 
@@ -363,8 +373,12 @@ export interface RemedySummary {
   summary: string;
   /** Whether the action runs from the summary (no money, no decision). */
   runs_inline: boolean;
-  /** Where the remedy's page is (the WebUI path). */
-  href: string;
+  /**
+   * Where the remedy's page is (the WebUI path); `null` while the server has
+   * no page for it (FBAL-M4: the remedy page is not specified yet), which
+   * renders no link.
+   */
+  href: string | null;
 }
 
 /** One balance history sample (Balance-Model.md § Balance history). */
@@ -459,52 +473,141 @@ export function poolAny(snapshot: BalanceSnapshot): BalancePool | undefined {
 }
 
 /**
+ * A factor of a pool's state as the headline names it: the capacity's
+ * technical name (`backlog`, `compute`); a state the WebUI does not know is
+ * shown as the server wrote it.
+ */
+function headlineFactorName(factor: string): string {
+  switch (factor) {
+    case 'operator':
+      return format(t({ ctx: 'capacity: technical name in the balance headline' })`operator`);
+    case 'inference':
+      return format(t({ ctx: 'capacity: technical name in the balance headline' })`inference`);
+    case 'compute':
+      return format(t({ ctx: 'capacity: technical name in the balance headline' })`compute`);
+    case 'backlog':
+      return format(t({ ctx: 'capacity: technical name in the balance headline' })`backlog`);
+    default:
+      return factor;
+  }
+}
+
+/** Capacity names joined as the headline and the verdict join them: "backlog and compute". */
+function joinCapacityNames(names: readonly string[]): string {
+  if (names.length === 0) return '';
+  return names.reduce((joined, name) =>
+    format(
+      t({
+        comment:
+          'joined: one or more capacity names already joined ("backlog"); name: the next capacity name',
+      })`${joined} and ${name}`,
+    ),
+  );
+}
+
+/** "ready work not known": the Ready work supply when no source reports it. */
+function readyWorkNotKnown(): string {
+  return format(t`ready work not known`);
+}
+
+/** Why a pool's balance is unknown, one phrase each ("3 accounts not checked"). */
+function unknownReasons(pool: BalancePool): string[] {
+  const parts: string[] = [];
+  if (pool.operator === null || (pool.unknown.operator ?? 0) > 0)
+    parts.push(format(t`operator not measured`));
+  // No source of ready work (decided 2026-11-27): said, not dropped.
+  if (pool.backlog === null || (pool.unknown.backlog ?? 0) > 0) parts.push(readyWorkNotKnown());
+  if (pool.unknown.accounts > 0) {
+    const count = pool.unknown.accounts;
+    parts.push(
+      format(tn('{$count} account not checked', '{$count} accounts not checked', { count })),
+    );
+  }
+  if (pool.unknown.executors > 0) {
+    const count = pool.unknown.executors;
+    parts.push(
+      format(tn('{$count} machine not reporting', '{$count} machines not reporting', { count })),
+    );
+  }
+  return parts;
+}
+
+/**
  * The balance headline (Fleet-Popup.md § Balance, kept by Fleet-Summary.md):
  * "Limited by backlog: 6 of 14 sessions", "Balanced: 9 sessions", "Balance
  * unknown: 3 accounts not checked".
  */
 export function balanceHeadline(pool: BalancePool): string {
   if (pool.throughput === 0 && pool.state !== 'unknown') {
-    const names =
-      pool.state === 'balanced' ? 'every capacity' : pool.state.split('+').join(' and ');
-    return `Nothing can run: limited by ${names}`;
+    if (pool.state === 'balanced') return format(t`Nothing can run: limited by every capacity`);
+    const names = joinCapacityNames(pool.state.split('+').map(headlineFactorName));
+    return format(
+      t({
+        comment: 'names: the limiting capacities ("backlog and compute")',
+      })`Nothing can run: limited by ${names}`,
+    );
   }
   if (pool.state === 'unknown') {
-    const parts: string[] = [];
-    if (pool.operator === null || (pool.unknown.operator ?? 0) > 0)
-      parts.push('operator not measured');
-    if (pool.unknown.accounts > 0)
-      parts.push(
-        `${pool.unknown.accounts} account${pool.unknown.accounts === 1 ? '' : 's'} not checked`,
-      );
-    if (pool.unknown.executors > 0)
-      parts.push(
-        `${pool.unknown.executors} machine${pool.unknown.executors === 1 ? '' : 's'} not reporting`,
-      );
-    return parts.length > 0 ? `Balance unknown: ${parts.join(', ')}` : 'Balance unknown';
+    const parts = unknownReasons(pool);
+    if (parts.length === 0) return format(t`Balance unknown`);
+    const reasons = parts.join(', ');
+    return format(
+      t({
+        comment: 'reasons: why, comma-separated ("operator not measured, 3 accounts not checked")',
+      })`Balance unknown: ${reasons}`,
+    );
   }
-  if (pool.state === 'balanced') return `Balanced: ${fmtSessions(pool.throughput)} sessions`;
-  const names = pool.state.split('+').join(' and ');
-  const next = pool.throughput + (pool.deficit_sessions ?? 0);
-  return `Limited by ${names}: ${fmtSessions(pool.throughput)} of ${fmtSessions(next)} sessions`;
+  const sessions = fmtSessions(pool.throughput);
+  if (pool.state === 'balanced') {
+    return format(
+      t({
+        comment: 'sessions: how many sessions can run (a number, maybe with one decimal)',
+      })`Balanced: ${sessions} sessions`,
+    );
+  }
+  const names = joinCapacityNames(pool.state.split('+').map(headlineFactorName));
+  const possible = fmtSessions(pool.throughput + (pool.deficit_sessions ?? 0));
+  return format(
+    t({
+      comment:
+        'names: the limiting capacities ("backlog and compute"); sessions: how many sessions can run; possible: how many could without the limit (numbers, maybe with one decimal)',
+    })`Limited by ${names}: ${sessions} of ${possible} sessions`,
+  );
 }
 
 /**
  * The capacities in the operator's words (the dialog's rows and the
  * bottleneck sentence; the technical name stays in the drill-down's title).
+ * Each entry is a getter, read in the current locale.
  */
 export const CAPACITY_NAME: Record<Factor, string> = {
-  operator: 'You',
-  inference: 'Inference',
-  compute: 'Machines',
-  backlog: 'Ready work',
+  get operator() {
+    return format(t({ ctx: 'capacity name: the operator' })`You`);
+  },
+  get inference() {
+    return format(t({ ctx: 'capacity name' })`Inference`);
+  },
+  get compute() {
+    return format(t({ ctx: 'capacity name' })`Machines`);
+  },
+  get backlog() {
+    return format(t({ ctx: 'capacity name' })`Ready work`);
+  },
 };
-/** A capacity as the bottleneck sentence names it. */
+/** A capacity as the bottleneck sentence names it (getters, read in the current locale). */
 export const BOTTLENECK_PHRASE: Record<Factor, string> = {
-  operator: 'your answers',
-  inference: 'inference',
-  compute: 'machines',
-  backlog: 'ready work',
+  get operator() {
+    return format(t({ ctx: 'capacity in "the current bottleneck is …"' })`your answers`);
+  },
+  get inference() {
+    return format(t({ ctx: 'capacity in "the current bottleneck is …"' })`inference`);
+  },
+  get compute() {
+    return format(t({ ctx: 'capacity in "the current bottleneck is …"' })`machines`);
+  },
+  get backlog() {
+    return format(t({ ctx: 'capacity in "the current bottleneck is …"' })`ready work`);
+  },
 };
 
 /**
@@ -519,28 +622,56 @@ export function bottleneckSentence(
   options: { inferenceCapped?: boolean } = {},
 ): string {
   const phrase = (f: string) => BOTTLENECK_PHRASE[f as Factor] ?? f;
-  const names = (state: string) => state.split('+').map(phrase).join(' and ');
+  const namesOf = (state: string) => joinCapacityNames(state.split('+').map(phrase));
   if (pool.state === 'unknown') {
-    const headline = balanceHeadline(pool);
-    const reason = headline.replace(/^Balance unknown:?\s*/, '');
-    return `The current bottleneck is not known${reason ? `: ${reason}` : ''}.`;
+    const reasons = unknownReasons(pool).join(', ');
+    if (!reasons) return format(t`The current bottleneck is not known.`);
+    return format(
+      t({
+        comment: 'reasons: why, comma-separated ("operator not measured, 3 accounts not checked")',
+      })`The current bottleneck is not known: ${reasons}.`,
+    );
   }
-  if (pool.throughput === 0)
-    return pool.state === 'balanced'
-      ? 'Nothing can run: every capacity is at zero.'
-      : `The current bottleneck is ${names(pool.state)}: nothing can run.`;
-  if (pool.state === 'balanced')
-    return `There is no bottleneck: the four capacities are balanced at ${fmtSessions(pool.throughput)} sessions.`;
-  const next = pool.throughput + (pool.deficit_sessions ?? 0);
+  if (pool.throughput === 0) {
+    if (pool.state === 'balanced') return format(t`Nothing can run: every capacity is at zero.`);
+    const names = namesOf(pool.state);
+    return format(
+      t({
+        comment: 'names: the limiting capacities ("your answers and machines")',
+      })`The current bottleneck is ${names}: nothing can run.`,
+    );
+  }
+  const sessions = fmtSessions(pool.throughput);
+  if (pool.state === 'balanced') {
+    return format(
+      t({
+        comment: 'sessions: how many sessions can run (a number, maybe with one decimal)',
+      })`There is no bottleneck: the four capacities are balanced at ${sessions} sessions.`,
+    );
+  }
+  const names = namesOf(pool.state);
+  const possible = fmtSessions(pool.throughput + (pool.deficit_sessions ?? 0));
   // Two capacities at once are "them", one is "it".
-  const them = pool.state.includes('+') ? 'them' : 'it';
+  const verdict = pool.state.includes('+')
+    ? format(
+        t({
+          comment:
+            'names: two limiting capacities ("your answers and machines"); sessions: how many sessions can run; possible: how many could without them',
+        })`The current bottleneck is ${names}: ${sessions} sessions can run; ${possible} could without them.`,
+      )
+    : format(
+        t({
+          comment:
+            'names: the limiting capacity ("your answers"); sessions: how many sessions can run; possible: how many could without it',
+        })`The current bottleneck is ${names}: ${sessions} sessions can run; ${possible} could without it.`,
+      );
   // While the workspace caps acquisition, the verdict says so after it
   // (the operator, 2026-11-25; Inference-Remedies.md § Acquisition open or capped).
-  const capped =
-    options.inferenceCapped && pool.state.split('+').includes('inference')
-      ? " Inference is at the workspace's limit."
-      : '';
-  return `The current bottleneck is ${names(pool.state)}: ${fmtSessions(pool.throughput)} sessions can run; ${fmtSessions(next)} could without ${them}.${capped}`;
+  if (options.inferenceCapped && pool.state.split('+').includes('inference')) {
+    const capped = format(t`Inference is at the workspace's limit.`);
+    return `${verdict} ${capped}`;
+  }
+  return verdict;
 }
 
 /** A session count as the summary prints it: whole numbers, one decimal under 10. */
@@ -571,6 +702,17 @@ export function lossSeries(samples: readonly BalanceSample[], factor: Factor): S
   });
 }
 
+/**
+ * The Ready work row where its supply is not measured: the ready count, or
+ * "ready work not known" when `fleet.work.ready` is `null` (decided
+ * 2026-11-27), never "null" or 0.
+ */
+export function readyWorkProxy(ready: number | null): string {
+  if (ready === null) return readyWorkNotKnown();
+  const count = ready;
+  return format(tn('{$count} ready to start', '{$count} ready to start', { count }));
+}
+
 /** A pool's operator supply: `null` when unknown or not reported. */
 export function operatorSupply(pool: BalancePool): number | null {
   return typeof pool.operator === 'number' && Number.isFinite(pool.operator) ? pool.operator : null;
@@ -587,32 +729,76 @@ export function sessionHours(points: readonly SeriesPoint[], stepSeconds: number
  * What each gap needs from the server, in the words the unavailable states
  * show: what is missing, never a route or a gap's id (Fleet-Summary.md §
  * Data sources and gaps holds the full list; `GAP_SOURCE` names the read
- * for a tooltip).
+ * for a tooltip). Each entry is a getter, read in the current locale.
  */
 export const GAP_NEEDS: Record<FleetGap, string> = {
-  activity: 'This server does not stream fleet activity yet.',
-  'activity-history': 'The server does not keep activity from before this page opened yet.',
-  balance: 'The server does not measure the four capacities yet.',
-  'balance-history': 'The server does not record the capacities over time yet.',
-  'executor-history': 'Machines do not report their CPU over time yet.',
-  accounts: 'The account limits are not available to this browser.',
-  'account-history': 'The server does not record the account limits over time yet.',
-  remedies: 'The server does not suggest remedies.',
-  'executor-cpu': 'Machines report their load and free slots, not their CPU use, yet.',
-  'executor-cpu-history': 'The server does not keep CPU from before this page opened yet.',
-  'operator-history': 'The server does not record your answer times and who answered yet.',
-  attention: 'Your own daemon does not record your active time, input and reading yet.',
-  'response-times': 'The server does not record when requests are answered yet.',
-  'by-model': 'The server does not count tokens per model yet.',
-  'sessions-breakdown': 'The server does not group sessions by project and agent yet.',
-  'response-histogram': 'The server does not keep how long your answers took yet.',
-  'git-activity': 'The git activity collector is not running yet.',
-  policies: 'The server does not count the policies codified from your interviews yet.',
+  get activity() {
+    return format(t`This server does not stream fleet activity yet.`);
+  },
+  get 'activity-history'() {
+    return format(t`The server does not keep activity from before this page opened yet.`);
+  },
+  get balance() {
+    return format(t`The server does not measure the four capacities yet.`);
+  },
+  get 'balance-history'() {
+    return format(t`The server does not record the capacities over time yet.`);
+  },
+  get 'executor-history'() {
+    return format(t`Machines do not report their CPU over time yet.`);
+  },
+  get accounts() {
+    return format(t`The account limits are not available to this browser.`);
+  },
+  get 'account-history'() {
+    return format(t`The server does not record the account limits over time yet.`);
+  },
+  get remedies() {
+    return format(t`The server does not suggest remedies.`);
+  },
+  get 'executor-cpu'() {
+    return format(t`Machines report their load and free slots, not their CPU use, yet.`);
+  },
+  get 'executor-cpu-history'() {
+    return format(t`The server does not keep CPU from before this page opened yet.`);
+  },
+  get 'operator-history'() {
+    return format(t`The server does not record your answer times and who answered yet.`);
+  },
+  get attention() {
+    return format(t`Your own daemon does not record your active time, input and reading yet.`);
+  },
+  get 'response-times'() {
+    return format(t`The server does not record when requests are answered yet.`);
+  },
+  get 'by-model'() {
+    return format(t`The server does not count tokens per model yet.`);
+  },
+  get 'sessions-breakdown'() {
+    return format(t`The server does not group sessions by project and agent yet.`);
+  },
+  get 'response-histogram'() {
+    return format(t`The server does not keep how long your answers took yet.`);
+  },
+  get 'git-activity'() {
+    return format(t`The git activity collector is not running yet.`);
+  },
+  get policies() {
+    return format(t`The server does not count the policies codified from your interviews yet.`);
+  },
 };
 
-/** The read each gap stands for (Fleet-Summary.md § Data sources and gaps), for a tooltip. */
+/**
+ * The read each gap stands for (Fleet-Summary.md § Data sources and gaps), for
+ * a tooltip: the routes stay as they are; the two with words are getters.
+ */
 export const GAP_SOURCE: Record<FleetGap, string> = {
-  activity: 'GET /api/v1/metrics/tokens, the activity stream (A1)',
+  get activity() {
+    const route = 'GET /api/v1/metrics/tokens';
+    return format(
+      t({ comment: 'route: an HTTP request, kept as it is' })`${route}, the activity stream (A1)`,
+    );
+  },
   'activity-history': 'GET /api/v1/metrics/tokens/history (G1)',
   balance: 'GET /api/v1/fleet/balance (G2)',
   'balance-history': 'GET /api/v1/fleet/balance/history (G3)',
@@ -623,7 +809,12 @@ export const GAP_SOURCE: Record<FleetGap, string> = {
   'executor-cpu': 'GET /api/v1/fleet/executors/cpu (G4)',
   'executor-cpu-history': 'GET /api/v1/fleet/executors/cpu/history (G4)',
   'operator-history': 'GET /api/v1/inbox/response-times/history (G7)',
-  attention: 'GET /api/v1/operator/attention on your own daemon (G8)',
+  get attention() {
+    const route = 'GET /api/v1/operator/attention';
+    return format(
+      t({ comment: 'route: an HTTP request, kept as it is' })`${route} on your own daemon (G8)`,
+    );
+  },
   'response-times': 'GET /api/v1/inbox/response-times (G6)',
   'by-model': 'GET /api/v1/metrics/tokens/by-model (G10)',
   'sessions-breakdown': 'GET /api/v1/sessions/breakdown (G11)',

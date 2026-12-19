@@ -21,11 +21,12 @@
 //! What a request must carry, in this order (each refusal is audited as
 //! `handoff_view_refused` with its reason):
 //!
-//! 1. **A `Host` this daemon answers to** ([`host_is_allowed`]): an IP literal,
-//!    `localhost`, the host of the configured public base URL or canonical
-//!    origin, or one listed in `AH_DAEMON_ALLOWED_HOSTS`. A DNS-rebinding
-//!    page names its own host and is refused (`421`), as the view itself
-//!    refuses a foreign `Host`.
+//! 1. **A `Host` this daemon answers to** ([`host_is_allowed`]): the
+//!    allow-list every listener of the server applies
+//!    ([`crate::host_guard::host_allow_list`]: IP literals, `localhost`,
+//!    configured names, `AH_DAEMON_ALLOWED_HOSTS`, this machine's name over
+//!    its own TLS). A DNS-rebinding page names its own host and is refused
+//!    (`421`), as the view itself refuses a foreign `Host`.
 //! 2. **No foreign `Origin`**: when present it must be this `Host`'s origin
 //!    (`http` or `https`); the WebSocket must present one (`403`). This is the
 //!    cross-site WebSocket hijacking defence the view applies to its own
@@ -74,7 +75,6 @@
 //! view's token never reaches the person's browser: it is not in any URL,
 //! header or body the daemon sends.
 
-use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::{
@@ -92,7 +92,7 @@ use ah_notification_routing::session_handoff::{RemoteViewEndpoint, remote_view_e
 use ah_notification_routing::{VISUAL_HANDOFF_URL_EXTRAS_KEY, requires_person_answer};
 
 /// Extra hosts the daemon answers to, comma separated (`ah.example.lan`).
-pub const ALLOWED_HOSTS_ENV: &str = "AH_DAEMON_ALLOWED_HOSTS";
+pub use crate::host_guard::ALLOWED_HOSTS_ENV;
 /// Bound on fetching the control page from the view.
 const PAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest control page accepted from the view (it is a few KiB).
@@ -158,46 +158,11 @@ fn refuse(refusal: Refusal, id: &str) -> Response {
     refusal.response()
 }
 
-/// The host part of a `Host` header value (`[::1]:8080` → `::1`), lowercase.
-fn host_name(authority: &str) -> Option<String> {
-    let authority = authority.trim();
-    if authority.is_empty()
-        || authority
-            .bytes()
-            .any(|b| matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\') || b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let url = url::Url::parse(&format!("http://{authority}/")).ok()?;
-    let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']');
-    Some(host.to_ascii_lowercase())
-}
-
 /// Whether `authority` (a `Host` header) names this daemon (module docs).
 /// IP literals are always accepted: DNS rebinding needs a name the attacker
 /// controls, and a page served under an IP literal is of that origin.
-pub fn host_is_allowed(state: &AppState, authority: &str) -> bool {
-    let Some(host) = host_name(authority) else {
-        return false;
-    };
-    if host.parse::<IpAddr>().is_ok() || host == "localhost" {
-        return true;
-    }
-    let configured = [
-        state.config.public_base_url.as_deref(),
-        state.config.platform.canonical_origin.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|base| url::Url::parse(base).ok())
-    .filter_map(|url| url.host_str().map(str::to_ascii_lowercase));
-    let listed = std::env::var(ALLOWED_HOSTS_ENV)
-        .unwrap_or_default()
-        .split(',')
-        .map(|name| name.trim().to_ascii_lowercase())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>();
-    configured.chain(listed).any(|allowed| allowed == host)
+pub fn host_is_allowed(state: &AppState, authority: &str, over_tls: bool) -> bool {
+    crate::host_guard::host_allow_list(&state.config).allows(authority, over_tls)
 }
 
 /// Whether `origin` is `authority`'s own origin, over either scheme (the
@@ -214,7 +179,8 @@ fn check_host<'a>(state: &AppState, headers: &'a HeaderMap) -> Result<&'a str, R
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .ok_or(Refusal::Host)?;
-    if !host_is_allowed(state, host) {
+    let over_tls = headers.contains_key(crate::tls_serve::TLS_MARKER_HEADER);
+    if !host_is_allowed(state, host, over_tls) {
         return Err(Refusal::Host);
     }
     Ok(host)
@@ -536,19 +502,6 @@ pub async fn socket(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn host_names_are_parsed_strictly() {
-        assert_eq!(host_name("127.0.0.1:8080").as_deref(), Some("127.0.0.1"));
-        assert_eq!(host_name("[::1]:8080").as_deref(), Some("::1"));
-        assert_eq!(
-            host_name("Daemon.Example.Lan").as_deref(),
-            Some("daemon.example.lan")
-        );
-        for bad in ["", "a b", "x@127.0.0.1", "127.0.0.1/x", "h?x", "h#x"] {
-            assert_eq!(host_name(bad), None, "{bad:?}");
-        }
-    }
 
     #[test]
     fn an_origin_matches_only_its_own_host() {

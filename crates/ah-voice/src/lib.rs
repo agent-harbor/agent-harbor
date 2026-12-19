@@ -4,8 +4,10 @@
 //! Voice processing for Agent Harbor.
 //!
 //! Provides audio recording, transcription, and domain error correction.
-//! See `specs/Voice-Channel.md` for the full specification.
+//! The crate serves every voice surface; `specs/Voice-Backend-System.md`
+//! § Crate Architecture (`ah-voice`) describes it.
 
+pub mod ambient_commit;
 pub mod artifacts;
 pub mod backend;
 pub mod benchmark;
@@ -21,6 +23,7 @@ pub mod fixtures;
 /// audio server (Voice-Backend-System.md § Self-Hosted Server Backends).
 #[cfg(feature = "openai-audio-http")]
 pub mod http_backends;
+pub mod kokoro_speakers;
 pub mod leader;
 pub mod manager_call;
 pub mod manager_voice;
@@ -29,6 +32,8 @@ pub mod model_manager;
 pub mod pipeline;
 pub mod privacy;
 pub mod real_corpus;
+#[cfg(feature = "realtime-ws")]
+pub mod realtime_ws;
 pub mod recorder;
 pub mod registry;
 pub mod resource_budget;
@@ -42,6 +47,15 @@ pub mod tts;
 pub mod vad;
 pub mod whisper_local;
 
+pub use ambient_commit::{
+    AMBIENT_COMMIT_TTL, AMBIENT_PRESENCE_WINDOW, AMBIENT_VOICE_READ_BACKS_IN_A_ROW,
+    AmbientCommitGate, AmbientCommitRefusal, AmbientConfirmPolicy, AmbientConfirmation,
+    AmbientConfirmationKind, AmbientDeviceId, AmbientProposeError, ConfirmInputProof,
+    ConfirmedAmbientCommit, DisplayServer, InputOrigin, OnDeviceAction, OnDeviceConfirmControl,
+    OnDeviceConfirmSurface, PeerProcess, PeerSandbox, PendingAmbientCommit, PersonInput,
+    PersonInputSource, PlatformInputReport, READ_BACK_TAIL_GUARD, ReadBackNonce,
+    ReadBackPlaybackError, SpeakerVerdict, is_confirm_utterance,
+};
 pub use artifacts::{VoiceArtifactKind, VoiceArtifactRecord, VoiceArtifactStore};
 pub use backend::{
     AsrBackend, AsrCapabilities, AsrStreamEvent, AsrStreamOptions, AsrStreamTranscriptEvent,
@@ -72,10 +86,11 @@ pub use capture::{
     AudioCaptureBackend, AudioCaptureDevice, AudioDeviceSelection, CaptureDeviceState,
     FakeAudioCaptureBackend, PlatformAudioDiagnostic, run_platform_audio_diagnostic,
 };
-pub use config::{VoiceConfig, VoiceNotesConfig};
+pub use config::{NoteInboxPriority, VoiceConfig, VoiceNotesConfig};
 pub use content::{ContentAdaptation, ContentAdaptationRule, adapt_tts_content};
 pub use correction::DomainErrorCorrector;
 pub use fixtures::{FixtureAsrBackend, FixtureTtsBackend, FixtureVadBackend};
+pub use kokoro_speakers::{KOKORO_RELEASES, KokoroRelease};
 pub use leader::{
     LeaderPhraseConfig, LeaderPhraseRejectReason, LeaderPhraseResult, strip_leader_phrase,
 };
@@ -138,6 +153,9 @@ pub use vad::{ONNX_VAD_ID, OnnxVadBackend, THRESHOLD_VAD_ID, ThresholdVadBackend
 /// The `kind` of a backend entry served by a self-hosted OpenAI-compatible
 /// audio server, by URL (Voice-Backend-System.md § Self-Hosted Server Backends).
 pub const OPENAI_AUDIO_HTTP_KIND: &str = "openai-audio-http";
+/// The configuration `kind` of a full voice-dialogue backend that speaks the
+/// talker's Realtime-subset WebSocket protocol.
+pub const REALTIME_WS_KIND: &str = "realtime-ws";
 
 /// Errors from the voice processing pipeline.
 #[derive(Debug, thiserror::Error)]

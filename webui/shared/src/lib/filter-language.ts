@@ -25,6 +25,8 @@
  * loses focus, and the page URL's `?q=` holds the box's text.
  */
 
+import { format, t } from '../l10n';
+
 /** A span of the input, in UTF-16 code units. */
 export interface FilterQuerySpan {
   start: number;
@@ -51,7 +53,12 @@ export type FilterQueryErrorCode =
    */
   | 'regex_unsupported'
   /** A `prefix*` of fewer than three letters or digits (the session search). */
-  | 'prefix_too_short';
+  | 'prefix_too_short'
+  /**
+   * An exclusion (`-word`) in a query with no term that selects: no positive
+   * text term, scope or filter (the session search).
+   */
+  | 'exclusion_only';
 
 // =============================================================================
 // Tokenizer
@@ -111,12 +118,34 @@ export function splitTerms(input: string): RawTerm[] {
 export const FILTER_SIGILS = ['#', '@', '!'] as const;
 export type FilterSigil = (typeof FILTER_SIGILS)[number];
 
-/** What each sigil means in general; a sidebar maps it to one of its keys. */
+/**
+ * What each sigil means in general; a sidebar maps it to one of its keys.
+ * Getters, read in the current locale.
+ */
 export const FILTER_SIGIL_MEANING: Record<FilterSigil, string> = {
-  '#': 'a branch or plan',
-  '@': 'an agent, person or account',
-  '!': 'a priority or status',
+  get '#'() {
+    return format(t`a branch or plan`);
+  },
+  get '@'() {
+    return format(t`an agent, person or account`);
+  },
+  get '!'() {
+    return format(t`a priority or status`);
+  },
 };
+
+/**
+ * `Unknown filter key "foo"`: the error of a `key:` the language does not
+ * have (every filter language's one wording).
+ */
+export function unknownFilterKeyMessage(key: string): string {
+  return format(t({ comment: 'key: the key as typed' })`Unknown filter key "${key}"`);
+}
+
+/** `-branch: is not supported`: the error of a `-` before a key that cannot be negated. */
+export function negationUnsupportedMessage(key: string): string {
+  return format(t({ comment: 'key: a filter key, kept as it is' })`-${key}: is not supported`);
+}
 
 /** A term as the parser reads it, after the shortcuts. */
 export type DesugaredTerm =
@@ -370,11 +399,14 @@ export function parseFilterQuery(input: string, spec: FilterLanguageSpec): Parse
     const negated = match[1] === '-';
     const key = (match[2] ?? '').toLowerCase();
     if (!spec.keys.includes(key)) {
-      invalid(raw, { code: 'unknown_key', message: `Unknown filter key "${match[2]}"` });
+      invalid(raw, { code: 'unknown_key', message: unknownFilterKeyMessage(match[2] ?? '') });
       continue;
     }
     if (negated && spec.negatable && !spec.negatable(key)) {
-      invalid(raw, { code: 'negation_unsupported', message: `-${key}: is not supported` });
+      invalid(raw, {
+        code: 'negation_unsupported',
+        message: negationUnsupportedMessage(key),
+      });
       continue;
     }
     const valueText = term.text.slice(match[0].length);
@@ -445,7 +477,7 @@ export function canonicalFilterQuery(input: string, terms: readonly FilterQueryT
   }
   out += input.slice(at);
   const changed = terms.some(
-    t => t.type === 'pending' || (t.type === 'filter' && t.canonical !== t.text),
+    term => term.type === 'pending' || (term.type === 'filter' && term.canonical !== term.text),
   );
   return changed ? out.replace(/ {2,}/g, ' ').trim() : input;
 }
@@ -496,7 +528,9 @@ export function parseValues(key: string, text: string): ValuesResult {
         return {
           ok: false,
           code: 'unterminated_quote',
-          message: `Unclosed quote in ${key}:`,
+          message: format(
+            t({ comment: 'key: a filter key, kept as it is' })`Unclosed quote in ${key}:`,
+          ),
           offset: open,
         };
       }
@@ -504,14 +538,22 @@ export function parseValues(key: string, text: string): ValuesResult {
         return {
           ok: false,
           code: 'invalid_value',
-          message: `Unexpected text after the closing quote in ${key}:`,
+          message: format(
+            t({
+              comment: 'key: a filter key, kept as it is',
+            })`Unexpected text after the closing quote in ${key}:`,
+          ),
         };
       }
       if (value.includes(',')) {
         return {
           ok: false,
           code: 'invalid_value',
-          message: `A ${key} value cannot contain a comma`,
+          message: format(
+            t({
+              comment: 'key: a filter key, kept as it is',
+            })`A ${key} value cannot contain a comma`,
+          ),
         };
       }
     } else {
@@ -521,7 +563,11 @@ export function parseValues(key: string, text: string): ValuesResult {
           return {
             ok: false,
             code: 'invalid_value',
-            message: `Quote a ${key} value as a whole: ${key}:"…"`,
+            message: format(
+              t({
+                comment: 'key: a filter key, kept as it is',
+              })`Quote a ${key} value as a whole: ${key}:"…"`,
+            ),
           };
         }
         value += ch;
@@ -529,14 +575,24 @@ export function parseValues(key: string, text: string): ValuesResult {
       }
     }
     if (value.trim() === '') {
-      return { ok: false, code: 'missing_value', message: `Empty ${key} value` };
+      return {
+        ok: false,
+        code: 'missing_value',
+        message: format(t({ comment: 'key: a filter key, kept as it is' })`Empty ${key} value`),
+      };
     }
     values.push(value);
     if (i >= length) return { ok: true, values };
     // text.charAt(i) is a comma: another alternative follows.
     i++;
     if (i >= length) {
-      return { ok: false, code: 'missing_value', message: `Empty ${key} value after the comma` };
+      return {
+        ok: false,
+        code: 'missing_value',
+        message: format(
+          t({ comment: 'key: a filter key, kept as it is' })`Empty ${key} value after the comma`,
+        ),
+      };
     }
   }
 }
@@ -553,8 +609,8 @@ export function replaceFilterKey(
 ): string {
   const { terms } = parseFilterQuery(input, spec);
   const kept = terms
-    .filter(t => !(t.type === 'filter' && t.key === key && !t.negated))
-    .map(t => input.slice(t.start, t.end));
+    .filter(entry => !(entry.type === 'filter' && entry.key === key && !entry.negated))
+    .map(entry => input.slice(entry.start, entry.end));
   const quote = (v: string) =>
     v !== '' && !/[\s,"\\]/.test(v) ? v : `"${v.replace(/[\\"]/g, ch => `\\${ch}`)}"`;
   const term = values.length > 0 ? `${key}:${values.map(quote).join(',')}` : '';

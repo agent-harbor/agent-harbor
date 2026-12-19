@@ -1,0 +1,69 @@
+#+TITLE: The recorded-changes overlay and its confirm dialogs are hand-built divs with no dialog role, Escape or focus handling
+# cspell:ignore labelledby
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 70a2eb2cae
+  :area: =webui/app/src/pages/task-details/TaskDetailsPageView.tsx= (=snapshot-browser-overlay=), =webui/shared/src/components/task-details/SnapshotBrowser.tsx= (reclaim and fork confirms)
+  :spec: =specs/Design-System/WebUI/modals-and-popups.md= POP-40 (The other dialogs), POP-17, POP-19 to POP-24
+  :kind: divergence
+  :severity: medium
+  :source: audit-ah-ds-b, spec-vs-implementation audit (Measurements/2026-12-10-spec-impl-audit-ah-ds-b.md), 2026-12-10
+  :END:
+
+* Observed
+
+  The overlay, opened by the "changes recorded" chip (=TaskDetailsPageView.tsx:1978-1995@70a2eb2cae=):
+
+  - a =div= =modal-backdrop fixed inset-0 z-40= (=:1980=) holding a =popup-surface … max-w-3xl … rounded-xl p-5= panel (=:1983=);
+  - no =role="dialog"=, no =aria-modal=, no =aria-labelledby=;
+  - no Escape handling and no focus move or Tab containment
+    (=git grep -n -E 'Escape|role=' origin/agents -- …/SnapshotBrowser.tsx= finds nothing; the page has no
+    Escape case for =showSnapshotBrowser=);
+  - a 14 px title (=<h3 class="text-sm font-semibold">Recorded changes=, =:1985=) and a text "Close" button
+    (=:1986-1993=), not the 28 px × of POP-21;
+  - z-40, under the popover level (see the elevation issue).
+
+  The confirms inside =SnapshotBrowser= (=SnapshotBrowser.tsx:457-460@70a2eb2cae=, "Delete recorded changes?", and
+  =:575-578@70a2eb2cae=, "Create fork") are =fixed inset-0 z-50 modal-backdrop= divs with a =popup-surface w-96 p-6= panel:
+  no dialog role, no Escape, no header/body/footer structure.
+
+  None of them uses the shared =Modal= (=webui/shared/src/components/common/Modal.tsx=), which =StepUpPrompt=,
+  =AccountPickerDialog=, =ApiKeyManager=, =PortalApiKeyManager= and =LiveSessionCard= do.
+
+  Severity: medium. A modal surface with a destructive "Delete recorded
+  changes?" confirm that screen readers do not see as a dialog and that
+  keyboard users cannot leave with Escape.
+
+* Expected
+
+  =specs/Design-System/WebUI/modals-and-popups.md:330-337@70a2eb2cae= (POP-40): "The other dialogs follow POP-19 to POP-24
+  with no exceptions: … the recorded-changes overlay (=SnapshotBrowser= in the task page) and its confirm dialogs".
+  POP-17 (=:167-172=): =role="dialog"= + =aria-modal="true"=, labelled by the title, focus moves in, Tab cycles inside,
+  Escape closes, focus returns to the trigger. POP-21 (=:195-198=): title 16 px 600, a 28 px × close.
+
+* Evidence
+
+  Found by reading code at 70a2eb2cae; nothing was run.
+
+  - Reads of the lines above.
+  - Inferred from source, not exercised.
+  - Repro: on the task page open "changes recorded", press Escape (nothing happens), then press Tab
+    repeatedly (focus moves to the page behind the backdrop).
+
+* Related
+
+  - =issues/2026-12-10-app-toasts-sit-under-open-modals-and-popup-z-levels-are-still-mixed.org= (its z-40 / z-50 levels).
+  - =issues/2026-12-10-the-shared-modal-does-not-keep-tab-inside-and-focuses-the-panel-not-the-first-field.org=
+    (moving to =Modal= would still need that fix).
+  - Inventory row #56 in =modals-and-popups.md= ("Recorded changes overlay + confirms", "◐ xl").
+  - =milestones/Session-Analytics.milestones.org= (M4, the snapshot browser).
+
+* Confirmation
+
+  Not yet confirmed.
+
+  - Test idea: render the overlay and assert =getByRole('dialog', { name: 'Recorded changes' })= exists and
+    that Escape closes it; the same for the reclaim confirm.

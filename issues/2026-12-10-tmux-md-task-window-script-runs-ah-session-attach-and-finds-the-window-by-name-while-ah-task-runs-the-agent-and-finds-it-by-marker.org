@@ -1,0 +1,62 @@
+#+TITLE: tmux.md's task-window script runs =ah session attach= and finds the window by name, while =ah task= runs the agent's launch command and is found by its pane marker
+# cspell:ignore bce
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor @ 6f500b6726
+  :area: crates/ah-tui-multiplexer/src/session_launcher.rs (=SessionLauncher= tmux path), crates/ah-tui/src/external_focus.rs (=MarkerFocus=)
+  :spec: =specs/Terminal-Multiplexers/tmux.md= § Creating a Task Window, § Focusing an Existing Task's Pane/Window, § Example: Focus or Create Flow
+  :kind: stale
+  :severity: low
+  :source: audit-ah-tmux, spec-vs-implementation audit, 2026-12-10
+  :END:
+
+* Observed
+  The dashboard launcher (=crates/ah-tui-multiplexer/src/session_launcher.rs@6f500b6726=):
+  - runs the prepared agent command =prepared.agent_argv= (:330-336), wrapped in =env TERM=screen-256color-bce=
+    when that terminfo exists (:171-177, :337-341); not =ah session attach <id>=;
+  - opens a new window regardless of the launch split mode for the first session under tmux
+    (:362-366), then renames it =<title> [<last 4 of session id>]= when a title was given, else
+    =ah-task-<session id>= (:553-561);
+  - stamps the pane with =@ah_task_id=, =@ah_session_id= and =@ah_attach_session= (:44-58, :568-573)
+    and sets =remain-on-exit on= (:61-65);
+  - places the further sessions of a multi-agent launch as splits of that same window (:600-640),
+    so a "task window" can hold several session panes.
+  Focusing an existing session's pane goes by the =@ah_attach_session= marker
+  (=crates/ah-tui/src/external_focus.rs:306-316@6f500b6726=;
+  =crates/ah-tui-multiplexer/src/attach_placement.rs:115-126@6f500b6726=), never by window name.
+
+  Impact: Documentation of AH's own tmux layout; a script written from it finds no window when
+  =--title= was given and focuses by a name the code does not rely on.
+
+* Expected
+  =specs/Terminal-Multiplexers/tmux.md@6f500b6726=:
+  - :38-39 =tmux new-window -P -F '#{pane_id}' -t "$SESSION" -n "ah-task-${TASK_ID}" -c "$WORKSPACE" "ah session attach ${TASK_ID}"=
+  - :32 "a task window holds one pane, running the session TUI"
+  - :100-102 focus by =list-windows -a -F '#S:#I:#W'= and the window name =ah-task-${TASK_ID}=
+  - :122-123 contradicts :100-102 within the page: "focus an existing =ah-task-<id>= window (found by
+    its =@ah_attach_session= pane marker)".
+
+* Evidence
+  Nothing was run: the finding is inferred from reading the code and the specifications at
+  agent-harbor 6f500b6726. It was first read at 3ea0520f05; none of the files it cites changed
+  between the two commits, so its line numbers hold at 6f500b6726.
+  - =sed -n 30,41p specs/Terminal-Multiplexers/tmux.md=; =sed -n 97,123p specs/Terminal-Multiplexers/tmux.md=
+  - =sed -n 330,366p crates/ah-tui-multiplexer/src/session_launcher.rs=; =sed -n 548,575p ...=
+
+* Suggested direction
+  Describe the agent command, the name rule (title or =ah-task-<session id>=), the three pane
+  stamps, multi-agent splits, and focus by =@ah_attach_session= only.
+
+* Related
+  - =specs/TUI-PRD.md= TWT-AREQ1 ("=ah task= under tmux creates one pane per task window, marked =@ah_attach_session=")
+  - =specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md:301= ("placed by =open_window= or =split_pane= per the launch split mode"; tmux always opens a window for the first session)
+
+* Confirmation
+  Not yet confirmed.
+
+  Under tmux, =ah task --title fix-login ...=: the window is =fix-login [9f0e]=, so the spec's
+  :100-102 script finds nothing, while =tmux list-panes -a -F '#{@ah_attach_session}'= shows the
+  session id.

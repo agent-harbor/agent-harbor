@@ -107,6 +107,45 @@ REST, ACP, GUI-automation, and cloud-job surfaces. Every surface must use the
 same library-owned admission and start transaction. A process launched directly
 through a vendor CLI, without AH enrollment, is outside this contract.
 
+**Surfaces that stay unmanaged.** The production launch inventory
+(`PRODUCTION_LAUNCH_INVENTORY`, `crates/ah-session-supervision/src/production_inventory.rs`)
+classifies every surface. A launch through a surface not yet admitted is
+unmanaged and claims no ledger row; its session row, once `stopped` or
+`interrupted`, is labelled `legacy_unmanaged` as SS-2 says.
+_Operator decisions 2026-12-10:_
+
+- **Unmanaged for now.** VM, in-VM and cloud-VM launches
+  (`RestVmOrContainerSession`, `InVmExecuteAgent`, `CloudVmOutbox`) and
+  `ah ask` / `ah research` (`AskOrResearchLocalAgent`).
+- **Which ledgers M4 admits.** Milestone M4 (deliverable 3) admits the
+  launches of a single-owner daemon and of a self-hosted daemon whose ledger
+  is PostgreSQL. A hosted server that runs no session itself waits for M5's
+  executor assignments; until then its launches stay unmanaged or
+  `legacy_unmanaged`, with no ledger row.
+- **Direct launchers** are supervised by default on Linux once §3.2
+  "Supervised by default" holds; until then, and when opted out, they are
+  unmanaged.
+
+_Operator decision 2026-12-19 (a manager decision of 2026-12-10, now
+operator-approved):_ the low-level spawn primitives, `AgentExecutor::spawn_agent_process_with_env` and
+`PtyRunningAgent::spawn`, start nothing without one of two witnesses: an
+`AttestedManagedLaunch` (the launch adapter committed the obligation and
+consumed the launch fence, §3.1 rule 4), or an
+`UnmanagedLaunch::declare(surface)` naming a surface the inventory classifies
+as unmanaged. Every unmanaged launch is therefore declared and attributed to
+an inventory surface.
+
+_Operator decisions 2026-12-19:_
+
+- **Container sessions.** The inventory's `RestVmOrContainerSession` covers
+  container sessions as well as VM sessions. Container sessions stay
+  unmanaged with it, since one handler serves both.
+- **Declaring a surface that may be managed.** A direct launch is managed by
+  default and unmanaged when opted out. `declare` accepts a surface whose
+  launch can be unmanaged (not yet routed, or managed only on request), and
+  refuses one the inventory classifies `Managed`, so a managed surface cannot
+  bypass admission by declaring itself unmanaged.
+
 ### SS-2: Remain open until proven terminal
 
 An obligation remains open while its desired state is `progressing`,
@@ -347,7 +386,8 @@ different boot or executor to recover it without relying on lost memory:
 - agent software, integration kind, exact version or version constraint, and
   selected recovery-capability revision;
 - native session, ACP session, remote thread, conversation, or job identity;
-- redacted launch capsule: executable/runtime identity, working directory,
+- the reference to its current redacted launch capsule ("Launch capsules"
+  below): executable/runtime identity, working directory,
   arguments and policy settings, environment allowlist, sandbox and approval
   policy, model selection, workspace provider, and activation payload identity;
 - process or remote-execution identity, process-tree containment identity,
@@ -362,6 +402,42 @@ different boot or executor to recover it without relying on lost memory:
 
 Secrets are stored only as references to the existing secret system. Logs,
 events, API projections, and recovery messages never expose secret values.
+
+**Launch capsules.** _Manager decision 2026-12-10, pending the operator's
+review._ A launch capsule is a record of its own, one per profile generation
+and execution epoch of the obligation, immutable once written; the
+obligation names its current capsule, and "the launch capsule" elsewhere in
+this specification means that one. A target launch writes the capsule of its
+generation and epoch before it spawns (SS-1); no capsule is rewritten. The
+one replacement is the first launch's: its provisional capsule is replaced
+by the final one exactly once (§3.1 rule 7).
+
+**`ContinuationLaunchSpec`.** _Manager decision 2026-12-10, pending the
+operator's review._ What a target launch consumes: a recovery relaunch (crash,
+OOM, host reboot, maintenance, dormant resume) and the target launch of an
+admitted profile or version transition (§7.5). It is read from the ledger,
+never from the launching process's configuration:
+
+- For an automatic relaunch it is the obligation's current capsule: agent
+  software, integration, exact version, the recorded agent executable (its
+  `sha256:` digest and canonical path, recorded at admission, SS-7), model
+  selection, provider account and credential references, policy digests,
+  AHR import mode and context policy, workspace provider, bound workspace
+  and working directory.
+- For a transition it is the admitted, open operation's target profile
+  (§7.3) at the next profile generation; its executable is the one the
+  target's own probe selects within the target's version constraint.
+- Not pinned: the Agent Harbor runner of an automatic relaunch, which
+  [Live-Upgrades.md](Live-Upgrades.md) OD-10 decides (the current runner,
+  the recorded one when the current capability revision does not admit the
+  recorded agent version); the capability revision, which SS-8 re-resolves;
+  argv and environment names, rendered from the selected registry entry.
+
+Before it spawns, a target launch compares the capsule projection of its
+prepared launch with the spec (`ContinuationLaunchSpec::check`) and starts
+nothing when any pinned field differs. Only an admitted profile transition,
+or a `version_transition` for a newer executable of the same agent (§7.5),
+changes the agent's identity; ambient drift is refused, not followed.
 
 The runtime or installed-version payload named by an open obligation is a live
 resource reference. Activation cleanup cannot remove it until the obligation is
@@ -407,19 +483,81 @@ so no adapter invents its own:
    vault as an entry associated with the session, and the capsule records the
    variable name and a `vault://` reference to the entry, never the value,
    because §3 allows a secret to be stored only as a reference. Recovery of
-   the session reads the entry through the reference. The entry is deleted
-   automatically when the session is cleaned up, so no key outlives its
-   session. A launch with a one-off key is refused, before anything starts,
-   when the vault is locked; the error asks the owner to unlock it. Retaining
-   a one-off key for recovery needs its own permit, separate from the checks
-   that govern the launch, which an organisation can switch off. When the
-   permit is off, the launch proceeds without retention and prints a warning
-   that the session cannot recover unattended; its recovery then reports the
-   missing-credential cause below. When the
+   the session reads the entry through the reference. _Operator decisions
+   2026-12-10 (this wording pending the operator's review):_
+   - **Deletion.** The entry is deleted when the session's obligation becomes
+     terminal (SS-2) or the session is removed, so no key outlives its
+     session. A REST status of `Failed` or `Cancelled` does not delete it: a
+     session that looks failed may still hold an open obligation (SS-3), and
+     its recovery needs the key. _Operator decisions 2026-12-18:_ as long as
+     no relaunch of milestone M5 exists, a REST status of `Completed` deletes
+     the entry at once; once one exists, `Completed` keeps the entry as `Failed` and `Cancelled` do, until the
+     obligation's terminal commit or the session's removal. _Manager decision
+     2026-12-19, open to the operator's veto:_ the relaunch that starts this
+     second phase is M5's deliverable "Recover a session whose launch held a
+     one-off provider key"; no other relaunch of M5 or M5a starts it. A session with no
+     managed obligation row (one that never launched, or a `legacy_unmanaged`
+     or `legacy_terminal` record) has its entry deleted at `Completed`,
+     `Failed` or `Cancelled`.
+   - **A key from the environment.** A provider key the user has already
+     exported in the launching environment, one of the variables of
+     [Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)
+     item 2 listed below, is carried to the daemon by a supervised launch and
+     held in the vault under this rule like an explicit key. This settles, for
+     provider keys, the §3.2 amendment of 2026-12-03 ("a setting the launch
+     resolves from its environment ... is not dropped silently"). _Operator
+     decision 2026-12-18:_ the provider keys are the API keys
+     `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`,
+     `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AMP_API_KEY` and
+     `COPILOT_PROVIDER_API_KEY`, and the subscription tokens
+     `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`. `GH_TOKEN` and
+     `GITHUB_TOKEN` are not provider keys here; they stay with the
+     forge-credential path. _Operator decision 2026-12-19:_ a launch carries
+     every one of these variables that the launched agent itself reads and
+     the environment exports, and no other, and the session's one entry
+     holds them all as a versioned name→value map; an entry holding a bare
+     key is read as an explicit key.
+   - **The permit.** Retaining a one-off key for recovery needs its own
+     permit, separate from the checks that govern the launch: the
+     configuration key `supervision.retain-one-off-keys`
+     ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)),
+     on by default, which an administrator can pin off. It is `org-scoped`
+     ([Configuration.md § Organization-scoped values](Configuration.md#organization-scoped-values)):
+     a launch uses its organization's value (operator decision 2026-12-18).
+     When the permit is off, the launch proceeds without holding the key and
+     warns that the session cannot recover unattended, with the code
+     `one-off-key-retention-disabled` through the channel of the no-vault
+     warning below (operator decision 2026-12-18); its recovery then reports
+     the missing-credential cause below.
+   - **No vault.** On a device with no vault the launch proceeds without
+     retention, as with the permit off, and warns that the session cannot
+     recover unattended: on stderr for the CLI, in the task-creation response
+     for REST ([REST-Service/API.md § Create Task / Session: a one-off provider key](REST-Service/API.md#create-task--session-a-one-off-provider-key)).
+     _Operator decision 2026-12-18:_ the warning's code is
+     `one-off-key-not-retained`. The `201 Created` body carries it in a
+     `warnings` array of `{ code, message }`; `SupervisedLaunchReply` carries
+     the same warnings to the CLI, which prints each on stderr. _Manager
+     decisions 2026-12-19, open to the operator's veto:_ the `201 Created`
+     body leaves out `warnings` when there is nothing to warn about, so a
+     launch with no one-off-key warning gets the body without the field; a
+     launch with no vault and the permit off warns
+     `one-off-key-retention-disabled` only, not `one-off-key-not-retained`.
+
+   A launch with a one-off key is refused, before anything starts, when the
+   vault is locked; the error asks the owner to unlock it. _Manager decision 2026-12-19, open to the operator's veto:_ with the
+   permit off a locked vault does not refuse the launch: the key will not be
+   held, so the launch proceeds and warns `one-off-key-retention-disabled`.
+   _Manager decision
+   2026-12-10, pending the operator's review:_ the daemon checks the vault
+   before the task row is written, so a refused creation leaves no task,
+   session, obligation, workspace or process; over REST the refusal is
+   `423 Locked` with the error code `vault-locked` and the unlock message in
+   its body. When the
    entry is gone or cannot be read, recovery reports the
    missing-credential cause of SS-3: it does not guess a value, and it does
    not reuse another key, such as the credential of a different account. The
    obligation stays open, and the owner can supply the key again.
+
 4. **Order.** The adapter commits the obligation and capsule (for a launch that
    allocates its own workspace, the obligation first and the final capsule once
    the workspace exists: rule 7) and pins the runtime payload; commits the
@@ -457,10 +595,32 @@ so no adapter invents its own:
      not name, before it allocates anything. That covers another session's id,
      an id no launch reserved and an obligation that is already terminal. A
      launcher whose ledger is not a SQLite file (PostgreSQL, or in memory)
-     cannot name it to another process. Its allocator accepts only an id that
-     the daemon's default database names, so such a server cannot allocate a
-     workspace this way until the hosted ledger path (milestone M4) gives the
-     allocator a way to reach that ledger.
+     cannot hand the allocator a file. _Operator decision 2026-12-19 (a
+     manager decision of 2026-12-10, now operator-approved):_ the allocator asks the launching server, over that
+     server's control socket, whether an open obligation in its ledger names
+     the branch id. The server answers from its ledger, and the allocator
+     allocates only when the answer is that one does; any other answer is
+     refused as above, before anything is allocated. Until this is built,
+     such a launcher's allocator accepts only an id that the daemon's
+     default database names, so it cannot allocate a workspace this way
+     (milestone M4, deliverable 3;
+     `issues/2026-11-15-a-rest-server-whose-ledger-is-not-a-sqlite-file-cannot-allocate-a-workspace-through-ah-branch-create.org`).
+     _Operator decisions 2026-12-19:_
+     - _The request and its answer._ A read-only control request carrying
+       the branch id, answered with whether an open obligation names it and
+       the session that obligation belongs to. It changes nothing and may be
+       repeated without effect; it reserves nothing.
+     - _How the allocator finds the socket._ The launcher names it in the
+       allocator's environment, as it names a SQLite file with
+       `AH_WORKSPACE_RESERVATION_DB_PATH`, never on a command line.
+     - _Who may ask._ The control socket is owner-only (§3.2 "Callers").
+       The server answers only a peer the kernel attests outside every
+       sandbox and refuses a sandboxed peer, as a launch is refused; the
+       answer reveals only whether a named id is reserved.
+     - _A server that cannot be reached._ The allocator refuses before
+       allocating anything and does not fall back to the daemon's default
+       database; the obligation stays open and `planned`, as for a failed
+       allocator below.
    - Before the allocator runs, the adapter commits the obligation with a
      _provisional_ capsule: everything known without the workspace, with
      `workspaceBinding` = `provisional`, no arguments, and as working directory
@@ -480,7 +640,9 @@ so no adapter invents its own:
      probing the agent binary in the environment the launcher is handed, which
      does not exist before the workspace does, so the provisional capsule
      records that nothing was probed and recovery never relaunches from it. An
-     exact replay returns the stored obligation.
+     exact replay returns the stored obligation. This is the only replacement
+     of a capsule; a later generation or epoch writes a capsule of its own
+     (§3 "Launch capsules").
    - An obligation that names a branch protects it for as long as the
      obligation is open, against two reapers. The death of the process that
      created or owned the workspace, a launcher or the daemon that ran the
@@ -510,6 +672,49 @@ so no adapter invents its own:
    development/source runtime. A process with an installed marker and an
    incomplete installation (a loaded runtime root and no activation store, or an
    activation store with no usable runtime) launches nothing.
+
+**Account.** _Manager decision 2026-12-10, pending the operator's review._
+The daemon resolves the session's account at admission, whether the launch
+named it (`--account`, or `settings.account` over REST) or the selection
+chose it, and pins it as an `AccountCredentialReference` bound to the
+account's creation (`ah-credentials`). It passes the pinned reference to the
+runner; nothing after admission resolves the account again. An account
+replaced or recreated since, and a locked or malformed account registry,
+refuse the launch before any allocation. A supervised direct launch can name
+an account once the request carries `--account`, which §3.2 "The CLI" still
+refuses (milestone M4, deliverable 2).
+
+### SS-17: A native launch fixes and records its native session id before the spawn
+
+_Operator decision 2026-12-09 (milestone M5a, Q2); this text approved by the
+operator on 2026-12-09._ When a supervised session runs a native CLI whose
+selected capability entry declares a launch option that fixes the native
+session id (`DiscoveryMethod::FixedAtLaunch`, section 6), the daemon chooses
+that id itself and records it before anything starts. Rationale: §3 requires
+the obligation to hold the native session identity, and SS-4 requires
+recovery to reuse a proven one; an id that only the lost process knew cannot
+be resumed, and one AH chose and recorded first can. Satisfaction is observed
+in the obligation of a supervised native launch, which names the native
+session id before its launch fence is consumed, and in the argv the agent
+was started with, which passes that same id.
+
+- **Chosen by the daemon.** The daemon generates a fresh random UUID for the
+  launch, in the format the entry's identity accepts.
+- **Recorded before the spawn.** The id is committed as the obligation's
+  native session id (`native_session_id`) before the one-shot launch fence is
+  consumed (§3.1 rule 4, SS-1), so a crash at any later point leaves the id
+  with the recoverable intent.
+- **Passed with the entry's option.** The launch passes the recorded id with
+  the option the entry declares (`claude --session-id <uuid>` for Claude
+  Code). The capsule's arguments are the arguments actually passed, so they
+  name the same id.
+- **Write-once.** A recorded native session id is never replaced. Recording
+  the same value again changes nothing; recording a different value is
+  refused, and the recorded value stays.
+- **No fixed-id option, no recorded-id resume.** An entry that declares no
+  such option is not recoverable by resuming a recorded native id. Learning
+  the id after the launch (from a hook, the native store or an output
+  stream) is not specified here.
 
 ### 3.2 The daemon launches supervised sessions
 
@@ -559,9 +764,15 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   launch, the same across its retries (1 to 128 ASCII letters, digits, `-`,
   `_`, `.`, `:`); `payload_hash` is `sha256:<hex>` of the request body, a
   JSON `SupervisedLaunchRequest` whose `task` is the body
-  `POST /api/v1/tasks` takes, run on this host. The reply's result is a
+  `POST /api/v1/tasks` takes, run on this host; its `providerKeys`, a
+  name→value map left out when empty, carries the provider keys of §3.1
+  rule 3 "A key from the environment". _Operator decisions 2026-12-19:_ a
+  request with `providerKeys` and an explicit `llmProvider.apiKey` is refused
+  with `invalid-request`; a sandboxed (sub-session) caller that sends
+  `providerKeys` is refused with `unauthorized`. The reply's result is a
   `SupervisedLaunchReply` (task id, session id, execution epoch, the parent
-  session for a sub-session, and the handle: the session id, the `ah`
+  session for a sub-session, the task creation's `warnings` (§3.1 rule 3),
+  and the handle: the session id, the `ah`
   arguments `session attach --launched <id>` and the REST path of its event
   stream) or a `SupervisedLaunchRefusal` with a code: `invalid-request`,
   `unauthorized`, `payload-mismatch`, `refused` and `unconfigured` started
@@ -632,8 +843,10 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   routes a direct launch through this request and then becomes its viewer
   (`--detach` prints the session id instead). Options the request cannot
   carry yet (arguments after `--`, `--server`, `--executor`, `--account`,
-  `--working-copy auto`) are refused, never dropped. Without it, a direct
-  launch is unchanged and stays unmanaged. The agent command a runner
+  `--working-copy auto`) are refused, never dropped, and never run unmanaged
+  instead. A direct launch that is not routed (the key `false` and no
+  `--supervised`, or an explicit unmanaged mode, "Supervised by default"
+  below) is unmanaged and claims no ledger row. The agent command a runner
   records is never routed again. _Amendment (M4 P3b review, 2026-11-26):_
   the request carries `--model`, `--cwd`, `--working-copy`, `--no-sandbox`
   and the prompt; every other launcher option is compared with its default
@@ -652,7 +865,9 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   treated as `ambiguous`: only the codes listed above as starting nothing
   may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
   resolves from its environment and configuration as well as from a flag is
-  not dropped silently either, since the daemon's task sees neither. A grant
+  not dropped silently either, since the daemon's task sees neither. A
+  provider key exported in the environment is carried and held in the vault
+  (§3.1 rule 3, operator decision 2026-12-10). A grant
   to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
   before anything starts, as `--auto-answer` does (the review found it was
   dropped, so the session ran without the question automation the launch
@@ -687,9 +902,64 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   request's task single-turn and without a terminal: a session created from
   a task keeps no output configuration, so its agent is launched
   non-interactive (Claude with `--print`) and no keystroke a viewer sends
-  reaches it. Whether a supervised direct launch is to be an interactive
-  terminal session, and how the request then carries that, is an open
-  question for the operator (milestone M4, deliverable 2).
+  reaches it. The target is an interactive session ("Supervised by default"
+  below).
+
+**Supervised by default.** _Operator decisions 2026-12-10._
+
+- **The target default.** On Linux, `ah <agent>` is supervised by default:
+  `supervision.launch` defaults to `true`
+  ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)).
+  macOS and Windows keep "Where no identity can be verified" below until
+  M4m and M4w.
+- **An interactive session.** The daemon runs a supervised direct launch as
+  an interactive PTY session whose output is retained, the kind of session
+  `POST /api/v1/sessions` creates, not as a single-turn task: its agent is
+  not launched `--non-interactive` (Claude not with `--print`), and the
+  keystrokes a viewer sends reach it.
+- **Until the default flips.** The default stays `false` until the request
+  carries every launcher option and the interactive session works. The
+  request is extended one option at a time, the most-used first. Until an
+  option is carried, a supervised launch that sets it is refused before
+  anything starts, as above; it is never run unmanaged instead.
+
+_Operator decisions 2026-12-19 (manager decisions of 2026-12-10, now
+operator-approved):_
+
+- **Opting out.** `supervision.launch = false`, or `--unsupervised` for one
+  launch, makes a direct launch unmanaged. `--no-record` and the passthrough
+  modes are explicit unmanaged modes: they are never routed, whatever the
+  key says.
+- **The Manager.** The task carries the launch's resolved `manager` block
+  (from `--auto-answer`, `AH_AUTO_ANSWER` or `[manager] auto-answer`, with
+  its timing), as `CreateTaskRequest.manager` does on `POST /api/v1/tasks`.
+  The daemon's Manager answers the session's waiting items under it, and the
+  runner-side native TUI auto-answer takes its grant from the task, not from
+  the launching process. Until the request carries the block, a grant
+  refuses the launch, as above.
+- **Workspace-layer settings.** The task carries every other setting the
+  launch resolves from layers the daemon's task does not see (the model and
+  the sandbox among them). A launch that resolved a setting the task cannot
+  carry is refused before anything starts; the setting is never dropped.
+- **The surface.** The obligation names the surface that launched it: the
+  `launch_surface_id` of a supervised direct launch names the direct
+  launcher, not `rest-task`.
+
+_Operator decisions 2026-12-19:_
+
+- **How the request asks for an interactive session.** The request keeps
+  the task body (the `manager` block and `completionCriteria` already ride
+  it) and adds a field asking the daemon to create the session as
+  `POST /api/v1/sessions` does. There is no second request shape.
+- **Which modes "the passthrough modes" are.** Each is named by its flag
+  in [CLI/direct-launchers.md](CLI/direct-launchers.md) before the default
+  flips.
+- **Conflicting requests.** `--supervised` together with `--unsupervised`,
+  or with an explicit unmanaged mode, refuses the launch before anything
+  starts, naming both flags; neither wins.
+- **The direct launcher's surface id.** `direct-cli`, after the inventory's
+  `DirectCliAgent` (SS-1 "Surfaces that stay unmanaged"), for every
+  `ah <agent>` launcher.
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
@@ -767,6 +1037,10 @@ The details below were settled in implementing these requirements (M4 P3,
   under a sequence number of its own) is dropped on any connection, never
   stored, written, uploaded or served: it carries PIDs and a cgroup path,
   which product events keep out. _Amendment (M4 P3 review, 2026-11-25)._
+  A daemon stores no report of a runner it refused to adopt (§4,
+  "Validating a reconnecting runner"): a runner that is not the obligation's
+  validated execution must not keep it looking alive. _Amendment (M4
+  deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._
 - **Replay.** The runner keeps its latest report (an `ended` one is never
   replaced by a heartbeat) and sends it again after every registration of its
   control connection; storing the same report twice changes nothing.
@@ -800,9 +1074,23 @@ The details below were settled in implementing these requirements (M4 P3,
   larger than the cap is still kept, alone, so the cap never costs the latest
   report. A runner that starts finds its session's spool and replays its
   latest report first. A spool whose last report was delivered is gone when
-  the runner exits; one whose last report never reached a daemon stays, for
-  the session's next runner. _Amendments (M4 P3 review, 2026-11-25): the
+  the runner exits; one whose last report never reached a daemon stays, as
+  evidence only (next paragraph). _Amendments (M4 P3 review, 2026-11-25): the
   encoded name, the single-report case and the undelivered spool._
+  **What the spool is for.** _Operator decision 2026-12-09; this text is
+  pending the operator's review of this edit._ The spool covers only the
+  daemon's absences while the runner is alive: a runner that is still running
+  when a daemon comes back delivers its kept report through Replay. It is not
+  the path by which the end record of a runner that has exited reaches the
+  daemon: a later runner runs under a later epoch and stores nothing of an
+  earlier one. The end record of a gone runner is the `ExecutionEndRecord` the
+  runner writes in its manifest (§3.4), which recovery (milestone M5) reads
+  from there. An undelivered spool that outlives its runner is evidence only,
+  removed by the spool cleanup below. Rationale: the manifest already holds
+  that record, and a second store of it would have to agree with the first.
+  Observation: an agent that ends while no daemon runs leaves its end record
+  in the manifest, and a daemon that returns while the runner is still alive
+  stores the runner's kept report.
 - **Spool cleanup.** _Manager decision 2026-11-26, not yet seen by the
   operator._ Rehydration removes the spool of a session whose obligation is
   terminal when the file holds no report or its latest report was delivered
@@ -894,13 +1182,200 @@ sequence:
     session identity and current epoch, persist the new execution identity, and
     only then report the session as live.
 
+**When the supervisor runs.** _Operator decision 2026-12-09 (milestone M5a,
+Q6); this text approved by the operator on 2026-12-09._ Besides its pass at
+startup, the daemon runs a supervisor pass whenever it stores an `ended`
+runner report (§3.3), and a periodic pass every `supervision.reconcile-interval`
+([Configuration.md § `[supervision]` Section](Configuration.md#supervision-section);
+default 30 s, from 5 s to 10 min). The triggers of §10 that start an
+immediate eligible reconciliation are additional to these.
+
+**No snapshot restore after a confirmed local loss.** _Operator decision
+2026-12-09 (milestone M5a, Q4); this text approved by the operator on
+2026-12-09._ Step 8's restore of the last fenced branch snapshot is not
+required when step 6 confirmed the old execution gone through the
+session-cgroup tier (§3.4 rule 3) and the session's workspace is a local
+working copy on the host where that confirmation was made. Recovery then
+resumes on the workspace as it is, with the durable session history.
+Rationale: after that confirmation no process of the old execution exists to
+write to the workspace, so there is no stale write after the fence to
+discard. Any other confirmation tier, and any workspace that is not such a
+local working copy (on another host or inside a VM, for example), still
+restores as step 8 states. Satisfaction is
+observed in a recovery after a session-cgroup confirmation, whose relaunch
+runs on the unchanged workspace with no snapshot selected or restored.
+
 A surviving current-epoch runner may be adopted without launching a process or
 rerunning a prerequisite command. Its readiness is reconciled independently;
 any later replacement remains gated on a current ready proof.
 
+_Operator decision 2026-12-06._ These three are authoritative requirements
+for a runner that survives the loss of its daemon:
+
+1. **Finding a surviving runner.** The obligation's `runner_manifest_id`
+   records the path of its runner's manifest. The path is keyed by the
+   session and stable across daemon restarts: it never names a daemon's
+   process. A restarted daemon finds a surviving runner through the ledger
+   and reads its manifest at that path, and the fence keeps cross-checking
+   the ledger's identity against the manifest. The manifest stays the
+   runner's own write-ahead evidence (its baseline, its identity and the
+   result it collected) and is not removed when the runner exits;
+   rehydration removes it. Rationale: the ledger is what a supervisor that
+   lost its memory reads first, so it must lead to the evidence, and the
+   evidence must outlive the daemon and the runner until it is consumed.
+   Satisfaction is observed in a restarted daemon that reads the surviving
+   runner's manifest at the path its obligation records, and in a manifest
+   that remains after its runner exits until rehydration consumes it.
+2. **Reconnect address.** The daemon gives every supervised runner it
+   launches the address of its stable task-manager socket, whose path does not
+   depend on the daemon's process id, and the runner reconnects to that
+   address. Rationale: a restarted daemon listens at the same path, so a
+   surviving runner reaches it, and the runner's reports reach the socket the
+   daemon stores them from (§3.3). Satisfaction is observed in a runner that
+   survives the daemon's `SIGKILL` and whose next heartbeat the restarted
+   daemon stores.
+3. **Adoption record.** Adopting a surviving execution (step 3) appends the
+   `execution_adopted` event (§10.1) and records the adopting daemon's boot
+   identity as the obligation's `daemon_boot_id`, in one transaction.
+   Rationale: a supervisor that lost its memory reads from the ledger which
+   daemon owns the execution, and the event and that ownership never disagree.
+   Satisfaction is observed in the ledger after an adoption: the event and the
+   new `daemon_boot_id` are both present, or neither is.
+
+**Validating a reconnecting runner (implementation, Linux).** _Amendment (M4
+deliverable 4, 2026-12-06), approved by the operator on 2026-12-06._ A runner
+writes its manifest before its agent starts
+([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
+at the path its obligation records (requirement 1): its PID, start time and
+host boot, the session, and the execution epoch and execution id the
+daemon's launch hands it (`--execution-epoch`, `--execution-id`), with the
+daemon's stable task-manager socket as the address its control link
+reconnects to (requirement 2). When a runner's recorder control link
+registers with a daemon that did not launch it (the obligation's
+`daemon_boot_id` names another daemon boot, or none is published for a
+session the daemon found at its start), the daemon validates the runner
+before treating it as the obligation's execution
+(`ah_session_supervision::runner_adoption`): the manifest at the recorded
+path is a regular, owner-only file of this user; it names the obligation's
+session, its current epoch and its published execution id; its PID and
+start time are the published `process_id` and `process_birth_identity`, the
+process holding that PID has that start time, and it is the process the
+kernel attests on the connection; the manifest's and the obligation's boot
+are this boot; the process runs the executable the manifest names; and the
+recorded agent execution, when there is one, is not outside its session
+cgroup or unreadable (§3.4). Adoption keeps the epoch and the execution
+identity as they are and makes no recovery instruction (§5, "Same
+current-epoch execution reconnects during salvage"); it writes the adoption
+record of requirement 3. A refused runner is logged
+(`execution_not_adopted`), its reports are not stored (§3.3), and its
+connection is still served: fencing it is the reconciliation's decision
+(milestone M5). A runner of a hand-over's later generation is not the
+identity the obligation published, so a daemon that restarted after a
+hand-over refuses it until the hand-over publishes its successor's identity.
+
+**Pausing and resuming a daemon-launched session.** _Operator decisions
+2026-12-08 (the first, which refused a session without a session cgroup, was
+changed the same day: pause must work on every operating system, also where
+cgroups cannot be used); this text approved by the operator on 2026-12-08,
+the per-thread reading marked below by the manager._ This is an authoritative
+requirement for every supervised session the daemon launched or adopted, on
+every platform:
+
+- **Outcome.** A pause stops every process of the session's containment, the
+  agent and the builds and helpers it started, and a resume lets all of them
+  continue. The session's containment controller (§9) performs both, behind
+  the same `ProcessContainer` pause contract on every platform, with the first
+  mechanism below that it can use for this session:
+  - **Linux, session cgroup.** The controller freezes the session cgroup of
+    §3.4 through the cgroup v2 `cgroup.freeze` interface, and thaws it on
+    resume. This is the preferred mechanism.
+  - **Linux, process tree.** Where the session cgroup cannot be used (no
+    cgroup v2, no delegated cgroup, a cgroup this user cannot write, or a
+    runner started without the containment of §3.4), the controller stops
+    the exact process tree with signals: `SIGSTOP` to the execution's
+    recorded process group and to every descendant of the recorded root,
+    found through pidfd or `/proc` and each checked against its birth
+    identity, repeated until a pass finds no member left running so that a
+    process forked during the pass is stopped too. A resume sends `SIGCONT`
+    to the same members. A member that has left both the process group and
+    the root's descendants cannot be found, the same limit as the
+    process-group tier of §3.4 rule 2.
+  - **macOS.** The macOS controller stops the same process tree the same way,
+    through its process-group and birth-identity containment (milestone M4m).
+  - **Windows.** The controller suspends every process of the session's Job
+    Object and resumes them on resume (milestone M4w).
+- **Answered only once verified.** A pause is answered as paused only after
+  the controller has observed every process of the containment stopped: the
+  kernel reports the cgroup frozen (`frozen 1` in its `cgroup.events`), every
+  thread of every member found reads as stopped (state `T` in
+  `/proc/<pid>/task/<tid>/stat` on Linux; _amendment (M4 review, 2026-12-08),
+  approved by the manager on the operator's decision of 2026-12-08, checked
+  against the diff: every thread, not only the main thread_,
+  where a thread stopped by its tracer (`t`) or exited (`Z`) cannot run
+  either; a process's own `/proc/<pid>/stat` shows only its main thread,
+  which can read `T` while another thread has not stopped; the equivalent
+  state on macOS), or every thread of every process
+  of the Job Object is suspended. A resume is answered as running only after
+  the controller has observed the same processes running again. The answer,
+  and the paused state the daemon records, name the mechanism used
+  (`cgroup-freeze`, `signal-stop` or `job-suspend`), and a resume, also one
+  after a daemon restart, undoes the mechanism the pause used.
+- **Refused only when nothing works.** Where no mechanism can stop the
+  containment, for example every signal is refused, or the processes are not
+  all observed stopped within the bound, the controller undoes what it did
+  (thaws the cgroup, sends `SIGCONT` to the members it stopped, resumes the
+  threads it suspended) and the pause is refused with an error that says why;
+  the session's recorded state is not changed. The daemon never answers that
+  a session is paused while any of its processes keeps running.
+- **Only the session's containment.** A pause touches nothing outside the
+  session's containment: not the runner's own unit or process, not the
+  daemon, not a process outside the recorded tree (a PID reused by another
+  process fails its birth-identity check and is not signalled), and not a
+  shared service prepared outside the session's containment (§9.1).
+- **Rationale.** A session's work is every process in its containment, so
+  signalling only the agent lets its builds and helpers run on, and a pause
+  that reports success while the work goes on misleads the operator. A pause
+  that works only where a cgroup can be written would leave sessions on
+  macOS, Windows and restricted Linux hosts without one.
+- **Observation.** Satisfaction is observed in a paused session whose whole
+  process tree, a child the agent started included, makes no progress while
+  it is paused and continues after the resume, once through the session
+  cgroup and once on Linux with the session cgroup made unusable (the
+  process-tree mechanism), each answer naming its mechanism; and in a pause
+  that no mechanism can perform, which is refused while the session keeps
+  running and its recorded state is unchanged.
+
 No replacement may run while a previous execution can still mutate shared
 state or produce authoritative output. This is the same epoch fencing plus
 STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart).
+
+### SS-18: A relaunched execution is verified as the expected session before it is live
+
+_Operator decision 2026-12-09 (milestone M5a, Q3); this text approved by the
+operator on 2026-12-09._ Step 12's "the recovered actor represents the
+expected session identity and current epoch" is established, for a native
+CLI execution that resumed a recorded native session id (SS-17), by all of
+the following:
+
+- the runner's verified process identity (§3.1 rule 5) is reported at the new
+  execution epoch the recovery claim advanced to;
+- the argv rendered for the relaunch, from the entry recovery selected (SS-8),
+  names the recorded native session id in the entry's resume operation; and
+- where the capability entry declares a hook that reports the agent's own
+  session id, that report, received from the relaunched execution, names the
+  recorded id. Whether an entry declares such a hook is recorded per entry in
+  the capability registry (section 6). Where it declares none, the first two
+  suffice.
+
+Until all that apply hold, the execution identity is not persisted as the
+obligation's and the session is not reported live; a check that fails is a
+failed recovery attempt (SS-19). Rationale: a process at the right epoch
+running the right argv may still have started a fresh native session (for
+example when the native store of the id was missing), and only the agent's
+own report can show that; an entry without such a report gives no stronger
+evidence than its argv. Satisfaction is observed in a relaunch whose hook
+report names another id, which is refused and never reported live, and in
+one whose checks all hold, which is.
 
 ## 5. Recovery classification and continuation input
 
@@ -928,6 +1403,14 @@ reboot, maintenance) resumes with the binaries
 selects: the recorded agent executable under `new-sessions`, the current one
 under `eager`. A planned daemon upgrade with a surviving execution changes no
 binary in the runner.
+
+**The OOM row's resource policy is the backoff.** _Operator decision
+2026-12-09 (milestone M5a, Q9); this text approved by the operator on
+2026-12-09._ "Apply resource/backoff policy" in the OOM row means the
+recovery backoff of SS-19 and nothing else: the relaunch keeps the launch
+capsule as recorded, its resource settings included. Giving a relaunch other
+resources (a memory limit, for example) changes the capsule, and needs a
+requirement of its own before any recovery does it.
 
 OOM-specific wording is forbidden without authoritative OOM evidence. A host
 boot change is durable evidence of restart, not of OOM. Planned-maintenance
@@ -1107,6 +1590,14 @@ alike, in
 [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
 (LU-AREQ8, LU-AREQ9).
 
+**Known gap: no restart capture yet.** _Operator decision 2026-12-09
+(milestone M5a, Q8); this text approved by the operator on 2026-12-09._ No
+producer of the capture exists until Live-Upgrades' capture (LU-AREQ8) is
+implemented. Until then recovery passes no restart capture to the recovery
+decision (`decide_recovery`), so no capture forces an instruction or adds a
+summary to one. The requirement above is unchanged: it is unmet until the
+capture exists, and every recovery then passes it.
+
 ### SS-10: A recovery instruction is a typed, versioned, system-attributed record
 
 A recovery instruction is recorded as facts, and its text is rendered from
@@ -1140,6 +1631,32 @@ such a row, "only if needed" means that the capability's `WakeBehavior` is
 `ResumeAwaitingInput` waits for authorized input. A non-empty restart capture
 selects the instruction whatever the wake behavior. An attach-only capability
 cannot restore and resume a lost execution.
+
+- **Delivery while awaiting input.** When a non-empty restart capture
+  selects the instruction for a capability whose `WakeBehavior` is
+  `ResumeAwaitingInput`, the instruction is delivered just before the next
+  authorized input, and never at once: it never starts a turn by itself.
+  Rationale: operator decision, 2026-12-05. An agent resumed into a wait for
+  input is idle, and an upgrade at an idle prompt delivers its summary the
+  same way
+  ([Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)),
+  so the agent reads the summary with the input that starts its next turn.
+  Satisfaction is observed in the recovery decision, which names the next
+  authorized input as the instruction's delivery point, and in the
+  instruction's delivery record (SS-12), which is consumed no earlier than
+  that input, with no turn between the resume and it.
+- **No prompt transport.** When the instruction is required (the
+  `WakeBehavior` is `ResumeWithPrompt`, or the restart capture is not empty)
+  but the capability declares no prompt transport, the session is resumed
+  without the instruction, and the drop is recorded as evidence of the
+  session: the instruction that would have been selected (its template, its
+  cause and the capture summary) and the reason, no prompt transport.
+  Rationale: operator decision, 2026-12-05. Resuming keeps the obligation
+  progressing instead of blocking it on a capability gap nobody can close at
+  recovery time, and the recorded drop keeps the missing instruction
+  visible. Satisfaction is observed in the recovery decision, which resumes
+  and selects no instruction to send, and in the durable record of the drop,
+  written before the resume (§5, "Persistence").
 
 ### SS-11: A turn end is a wait for the operator, never a completion
 
@@ -1224,6 +1741,15 @@ in the recovery decision, which starts nothing.
   through an authorized terminal action (SS-2 items 2 and 3). Nothing turns
   such a close into a committed terminal action yet, as for SS-11 (Outstanding
   Tasks of milestone M3).
+- **Unless the task declared completion criteria.** A session whose task
+  declared completion criteria
+  ([Task-Completion-Criteria.md](Task-Completion-Criteria.md)) has them
+  evaluated at that exit before this wait is published. A met verdict is the
+  authorized terminal action `complete`, decided in advance by the task's
+  creator: AH commits it and publishes `completed` (TCC-AREQ6). A verdict of
+  not met, or a validator that cannot run, publishes this wait under its own
+  request and reason (TCC-AREQ7, TCC-AREQ8). _Amendment (2026-12-05,
+  implemented): the first production caller of `commit_terminal`._
 - **Supervised sessions only.** It applies to a session with a managed
   obligation (§1). An unsupervised session's exit 0 stays `completed`
   ([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
@@ -1336,6 +1862,8 @@ Resume support is a property of the exact agent integration and version, not a
 timeless Boolean on an agent enum. A versioned `RecoveryCapability` defines:
 
 - durable identity kind and discovery method;
+- whether a hook of the agent reports its own session id, which recovery
+  verification checks (SS-18);
 - native-state export/import or provider-query method;
 - resume, attach, and request-status operations;
 - `WakeBehavior`: `AttachOnly`, `NativeAutoContinue`,
@@ -1496,22 +2024,22 @@ catalog is the baseline established by current vendor interfaces; every entry
 still requires a real version probe and integration proof before being marked
 supported.
 
-| Family                                  | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                               |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Claude Code                             | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                      |
-| Codex                                   | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                                 |
-| Goose                                   | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                                   |
-| OpenCode                                | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                                |
-| Gemini CLI                              | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                          |
-| Qwen Code                               | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                                 |
-| Grok Build                              | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                                  |
-| AntiGravity CLI                         | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.                 |
-| GitHub Copilot CLI                      | Local session identifier and native continuation.                                                             | Resume the recorded id natively only (SS-9); prove prompt delivery through the actual supported interface. |
-| Cursor Agent CLI                        | Chat identifier and native resume.                                                                            | Resume the recorded chat id natively only (SS-9); prove interrupted continuation.                          |
-| Amp                                     | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication.       |
-| ACP adapter                             | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                             |
-| Cursor and AntiGravity GUI              | Provider conversation identity, sometimes importable into a CLI.                                              | Attach only to the recorded conversation (SS-9); an import or clone into a CLI is a fork, labelled as one. |
-| Cloud Codex, Copilot, Cursor, and Jules | Remote job/session identifier and provider state.                                                             | Attach only (SS-9): reconnect while active; never retry or create a job in place of the recorded one.      |
+| Family                          | Durable identity and recovery shape                                                                           | Required supervisor behavior                                                                               |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Claude Code                     | Local session identifier; native resume accepts an optional prompt.                                           | Native local resume; choose auto-continuation or one prompt from capability evidence.                      |
+| Codex                           | Local thread identifier; headless CLI or app-server thread resume.                                            | Preserve model, sandbox, approval, working directory, and thread identity.                                 |
+| Goose                           | Local session identifier and native headless resume.                                                          | Preserve its database/schema and provider configuration.                                                   |
+| OpenCode                        | Local session identifier and native run/resume.                                                               | Probe CLI and storage schema before admission and recovery.                                                |
+| Gemini CLI                      | Project-scoped session identifier and native resume.                                                          | Preserve project registry and checkpoint history.                                                          |
+| Qwen Code                       | Project-scoped session identifier and native resume.                                                          | Preserve chat history and project mapping.                                                                 |
+| Grok Build                      | Session identifier and native resume.                                                                         | Resume by immutable identifier, never an ambiguous title.                                                  |
+| AntiGravity CLI                 | Backend conversation identifier plus local state.                                                             | Treat as hybrid local/remote; prove reconstructed-history continuation with a real binary.                 |
+| GitHub Copilot CLI              | Local session identifier and native continuation.                                                             | Resume the recorded id natively only (SS-9); prove prompt delivery through the actual supported interface. |
+| Cursor Agent CLI                | Chat identifier and native resume.                                                                            | Resume the recorded chat id natively only (SS-9); prove interrupted continuation.                          |
+| Amp                             | Server-authoritative thread identifier.                                                                       | Query the thread first; attach to active work or continue the same thread without blind duplication.       |
+| ACP adapter                     | Negotiated protocol session identity and resume/load capability, or the wrapped agent's proven native recipe. | Negotiate capability; never infer support from a display name.                                             |
+| Cursor and AntiGravity GUI      | Provider conversation identity, sometimes importable into a CLI.                                              | Attach only to the recorded conversation (SS-9); an import or clone into a CLI is a fork, labelled as one. |
+| Cloud Codex, Copilot and Cursor | Remote job/session identifier and provider state.                                                             | Attach only (SS-9): reconnect while active; never retry or create a job in place of the recorded one.      |
 
 Unknown software, unrecognized aliases, and capability-probe failures fail
 closed for supervised launch. Canonicalization must ensure `Opencode` versus
@@ -2047,7 +2575,12 @@ durable acceptance event identity, result/history durability evidence, stale
 claim/input decision, and prior-publisher fencing or absence decision. An
 authorized cancellation, abandonment, or deletion retains the equivalent
 session/epoch binding, authorization acceptance, durable event, staleness, and
-publisher-fencing decisions. Restored supervisors validate these bindings when
+publisher-fencing decisions.
+The authorized terminal actions are `cancel`, `abandon`, `delete` and
+`complete`. `complete` is the task creator's decision, exercised when the
+task's completion criteria are met
+([Task-Completion-Criteria.md](Task-Completion-Criteria.md) TCC-AREQ6,
+2026-12-05), and it is the only one that publishes `completed`. Restored supervisors validate these bindings when
 deserializing the record and reject stale, cross-session, mismatched,
 non-durable, superseded, or unfenced terminal evidence.
 
@@ -2120,6 +2653,20 @@ attempt and operation rows after a race.
   instruction, and a second fence with another id is refused. Stopping the
   fenced replacement physically is the runner's (milestone M4) and precedes
   the release of resources (§12.2).
+  _Amendment (M4, 2026-12-07), approved by the operator on 2026-12-08:_ it also
+  precedes the terminal commit that names the fence, as milestone M4's
+  deliverable states. The commit is refused until each launched replacement
+  of the current epoch carrying that fence is recorded stopped: the stop acts
+  only on the recorded fence, finds the replacement's runner from its
+  manifest, which must name the session and the attempt's epoch (a manifest
+  of another epoch is not the replacement's, and nothing is signalled through
+  it), retires the runner by its PID and start time (its unit's stop, or a
+  pidfd), fences the agent's recorded execution through the containment
+  controller, and records the confirmation with the boundary that proved
+  absence (§3.4 rule 3) on the attempt. A tree that is not confirmed gone
+  records nothing, and the commit stays refused (§4 step 6: an unreachable
+  execution is not assumed dead). A replacement of an earlier epoch needs its
+  fence only.
 - **Stale completion.** A proof for another execution epoch loses the swap.
   While an open in-place operation has fenced its source generation, the
   terminal commit is refused: a completion of that generation is stale, and
@@ -2127,9 +2674,14 @@ attempt and operation rows after a race.
   rollback (§7.8). A fork child records its own identities, so its source's
   proof names none of them and is refused.
 
-A refusal changes nothing. The store's implementation is `commit_terminal`
-and `fence_recovery_replacement` in
-`crates/ah-local-db/src/session_obligations.rs`.
+A refusal changes nothing. The store's implementation is `commit_terminal`,
+`fence_recovery_replacement` and `record_replacement_stop` in
+`crates/ah-local-db/src/session_obligations.rs` (migration
+`20261208130000_session_recovery_replacement_stop`); the physical stop is
+`stop_fenced_replacement` in
+`crates/ah-session-supervision/src/replacement_stop.rs`, through the kill
+path it shares with an adopted runner's owner
+(`crates/ah-session-supervision/src/runner_stop.rs`).
 
 **Implementation.** The capability's decision is
 `RecoveryCapability::evaluate_completion` and `judge_execution_end` in
@@ -2414,6 +2966,42 @@ AH exposes, without secrets:
 - current attempt, next retry, blocking reason, and message disposition; and
 - an append-only timeline of claim, fence, stop, restore, attach/launch,
   instruction, adoption, completion, and terminal actions.
+
+### SS-19: Automatic recovery attempts are limited per session and backed off
+
+_Operator decision 2026-12-09 (milestone M5a, Q5); this text approved by the
+operator on 2026-12-09._ The bounded exponential backoff with jitter above
+has these numbers, each a `host` configuration key of
+[Configuration.md § `[supervision]` Section](Configuration.md#supervision-section):
+
+- **Attempt limit.** A session makes at most
+  `supervision.recovery-max-attempts` automatic recovery attempts in a row
+  (default 3).
+- **Delay.** After the n-th failed attempt in a row, the next attempt is
+  scheduled no earlier than a delay drawn uniformly from zero to
+  min(`supervision.recovery-backoff-max`,
+  `supervision.recovery-backoff-initial` × 2^(n−1)): doubling from the
+  initial delay (default 5 s), capped at the maximum (default 5 min), with
+  full jitter
+  ([Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)).
+  The scheduled time is the decision's `backoff_not_before_ms`.
+- **Failed attempt.** An attempt fails when its launch fails, when its
+  relaunched execution is not verified as the expected session (SS-18), or
+  when that execution is lost again before the count resets.
+- **Reset.** The count returns to zero once a recovered execution has stayed
+  live for `supervision.recovery-backoff-max`. It counts attempts for the
+  backoff only: the recovery generation (SS-12) never resets.
+- **Exhaustion.** When an attempt fails and no attempt remains, the
+  supervisor records `recovery_blocked` with the cause of the failure and
+  `automatic_attempts_exhausted` set, and schedules no further automatic
+  attempt. The obligation stays open and non-terminal (SS-3).
+
+Rationale: a session whose recovery keeps failing, for example one that
+exhausts its memory again on every resume, must not relaunch in a tight
+loop, and it must not close either: SS-3 makes an exhausted budget a visible
+block, not an end. Satisfaction is observed in the scheduled times of
+successive failed attempts, which stay within the bounds above, and in the
+block recorded after the last attempt with the obligation still open.
 
 ### 10.1 Canonical product events
 

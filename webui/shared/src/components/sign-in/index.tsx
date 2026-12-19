@@ -28,9 +28,9 @@ export {
   type SignInTone,
 } from './SignInParts.js';
 export {
-  INSECURE_ORIGIN_WARNING,
+  insecureOriginWarning,
   PasswordSignInView,
-  SIGN_IN_CONTEXT,
+  signInContext,
   type PasswordSignInViewProps,
 } from './PasswordSignInView.js';
 export {
@@ -40,6 +40,7 @@ export {
 } from './DeviceVerificationView.js';
 export {
   InviteAcceptView,
+  type InviteAcceptInvitation,
   type InviteAcceptViewProps,
   type InviteAcceptViewState,
 } from './InviteAcceptView.js';
@@ -49,7 +50,7 @@ export {
   type VerifyEmailViewState,
 } from './VerifyEmailView.js';
 export {
-  PASSKEY_INSECURE_WARNING,
+  passkeyInsecureWarning,
   PasskeySignInView,
   type PasskeySignInViewProps,
 } from './PasskeySignInView.js';

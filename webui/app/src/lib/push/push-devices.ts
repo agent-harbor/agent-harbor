@@ -20,6 +20,7 @@
  */
 
 import { createSignal, type Accessor } from 'solid-js';
+import { format, t } from '@agent-harbor/webui-shared/l10n';
 
 /** The user a single-user daemon's push routes are asked to act for. */
 export const SINGLE_USER_NAME = 'operator';
@@ -105,8 +106,9 @@ export function createPushApi(options: PushApiOptions = {}): PushApi {
     return response;
   }
 
-  async function ok(response: Response, what: string): Promise<Response> {
-    if (!response.ok) throw new Error(`${what}: HTTP ${response.status}`);
+  /** The response, or an error `describe` words from its HTTP status. */
+  async function ok(response: Response, describe: (status: number) => string): Promise<Response> {
+    if (!response.ok) throw new Error(describe(response.status));
     return response;
   }
 
@@ -116,30 +118,37 @@ export function createPushApi(options: PushApiOptions = {}): PushApi {
         credentials: 'same-origin',
       });
       if (response.status === 503) return null;
-      const body = (await (await ok(response, 'the VAPID key')).json()) as { key: string };
+      const body = (await (
+        await ok(response, status =>
+          format(t({ comment: 'status: the HTTP status code' })`the VAPID key: HTTP ${status}`),
+        )
+      ).json()) as { key: string };
       return body.key;
     },
     async register(registration) {
-      const response = await ok(
-        await call('POST', '/subscriptions', { ...registration }),
-        'registering this device',
+      const response = await ok(await call('POST', '/subscriptions', { ...registration }), status =>
+        format(
+          t({ comment: 'status: the HTTP status code' })`registering this device: HTTP ${status}`,
+        ),
       );
       return ((await response.json()) as { id: string }).id;
     },
     async list() {
-      const response = await ok(await call('GET', '/subscriptions'), 'listing devices');
+      const response = await ok(await call('GET', '/subscriptions'), status =>
+        format(t({ comment: 'status: the HTTP status code' })`listing devices: HTTP ${status}`),
+      );
       return (await response.json()) as PushDevice[];
     },
     async remove(id) {
-      await ok(
-        await call('DELETE', `/subscriptions/${encodeURIComponent(id)}`),
-        'removing a device',
+      await ok(await call('DELETE', `/subscriptions/${encodeURIComponent(id)}`), status =>
+        format(t({ comment: 'status: the HTTP status code' })`removing a device: HTTP ${status}`),
       );
     },
     async test(id) {
       const response = await ok(
         await call('POST', `/subscriptions/${encodeURIComponent(id)}/test`),
-        'sending a test',
+        status =>
+          format(t({ comment: 'status: the HTTP status code' })`sending a test: HTTP ${status}`),
       );
       return ((await response.json()) as { status: string }).status;
     },
@@ -157,9 +166,9 @@ export function devicePlatform(userAgent: string, maxTouchPoints: number): strin
 
 /** The label a device starts with; the user may change it before turning on. */
 export function defaultDeviceLabel(platform: string): string {
-  if (platform === 'web-android') return 'Android phone';
+  if (platform === 'web-android') return format(t`Android phone`);
   if (platform === 'web-ios') return 'iPhone';
-  return 'This browser';
+  return format(t`This browser`);
 }
 
 /** A browser push subscription's endpoint and keys. */
@@ -228,18 +237,53 @@ export function createThisDeviceVM(deps: ThisDeviceDeps): ThisDeviceVM {
 
   const thisDevice = () => devices().find(d => d.device_id === deps.deviceId());
 
+  // What the page says when an action fails, around the error's own text.
+  const loadingFailed = (detail: string) =>
+    format(
+      t({
+        comment: 'detail: why it failed, as the hub or the browser said it',
+      })`Loading failed: ${detail}`,
+    );
+  const turningOnFailed = (detail: string) =>
+    format(
+      t({
+        comment: 'detail: why it failed, as the hub or the browser said it',
+      })`Turning on failed: ${detail}`,
+    );
+  const turningOffFailed = (detail: string) =>
+    format(
+      t({
+        comment: 'detail: why it failed, as the hub or the browser said it',
+      })`Turning off failed: ${detail}`,
+    );
+  const sendingTestFailed = (detail: string) =>
+    format(
+      t({
+        comment: 'detail: why it failed, as the hub or the browser said it',
+      })`Sending a test failed: ${detail}`,
+    );
+  const removingDeviceFailed = (detail: string) =>
+    format(
+      t({
+        comment: 'detail: why it failed, as the hub or the browser said it',
+      })`Removing a device failed: ${detail}`,
+    );
+
   async function refresh() {
     setDevices(await deps.api.list());
   }
 
-  /** Run an action, keeping its failure as the message rather than throwing. */
-  async function act(what: string, action: () => Promise<void>) {
+  /**
+   * Run an action, keeping its failure as the message rather than throwing.
+   * `failed` words the failure around the error's own text.
+   */
+  async function act(failed: (detail: string) => string, action: () => Promise<void>) {
     setBusy(true);
     setMessage(null);
     try {
       await action();
     } catch (error) {
-      setMessage(`${what} failed: ${error instanceof Error ? error.message : String(error)}`);
+      setMessage(failed(error instanceof Error ? error.message : String(error)));
     } finally {
       setBusy(false);
     }
@@ -257,7 +301,7 @@ export function createThisDeviceVM(deps: ThisDeviceDeps): ThisDeviceVM {
         setState('unsupported');
         return;
       }
-      await act('Loading', async () => {
+      await act(loadingFailed, async () => {
         vapidKey = await deps.api.vapidKey();
         if (vapidKey === null) {
           setState('not-configured');
@@ -274,7 +318,7 @@ export function createThisDeviceVM(deps: ThisDeviceDeps): ThisDeviceVM {
     async turnOn() {
       if (vapidKey === null) return;
       const key = vapidKey;
-      await act('Turning on', async () => {
+      await act(turningOnFailed, async () => {
         // The user's tap: the only place permission is asked.
         const permission = await deps.browser.requestPermission();
         if (permission !== 'granted') {
@@ -291,32 +335,32 @@ export function createThisDeviceVM(deps: ThisDeviceDeps): ThisDeviceVM {
         });
         await refresh();
         setState('on');
-        setMessage('Notifications are on for this device.');
+        setMessage(format(t`Notifications are on for this device.`));
       });
     },
     async turnOff() {
-      await act('Turning off', async () => {
+      await act(turningOffFailed, async () => {
         await deps.browser.unsubscribe();
         const mine = thisDevice();
         if (mine) await deps.api.remove(mine.id);
         await refresh();
         setState('off');
-        setMessage('Notifications are off for this device.');
+        setMessage(format(t`Notifications are off for this device.`));
       });
     },
     async sendTest(id) {
-      await act('Sending a test', async () => {
+      await act(sendingTestFailed, async () => {
         const status = await deps.api.test(id);
         setMessage(
           status === 'gone'
-            ? 'That device no longer accepts notifications; it was removed.'
-            : 'A test notification was sent.',
+            ? format(t`That device no longer accepts notifications; it was removed.`)
+            : format(t`A test notification was sent.`),
         );
         await refresh();
       });
     },
     async removeDevice(id) {
-      await act('Removing a device', async () => {
+      await act(removingDeviceFailed, async () => {
         const removingThis = thisDevice()?.id === id;
         await deps.api.remove(id);
         if (removingThis) {

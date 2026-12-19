@@ -207,9 +207,19 @@ async fn run_cell(
 ) -> Result<()> {
     let software = agent_software_for(agent);
     let caps = software.extra_translation_capability();
+    // The skill and MCP facets are the configuration facet's records
+    // (SAC-M10), read as the Extensions translator reads them.
+    let skills_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Skill,
+    );
+    let mcp_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Mcp,
+    );
     info!(
         "EX2b cell {:?}: facet skills={:?} mcp={:?} (verified {})",
-        agent, caps.skills, caps.mcp, caps.verified_version
+        agent, skills_facet, mcp_facet, caps.verified_version
     );
 
     let working = TempDir::new().context("cell working dir")?;
@@ -335,7 +345,7 @@ async fn run_cell(
                 "{:?} (mcp facet {:?}): expected the fixture MCP tool '{}' in the captured \
                  request `tools`, but it was absent. Observed tools: {:?}",
                 agent,
-                caps.mcp,
+                mcp_facet,
                 FIXTURE_MCP_TOOL_NAME,
                 observed_tools
             );
@@ -345,7 +355,7 @@ async fn run_cell(
                 "{:?} (mcp facet {:?}): expected honest absence of the fixture MCP tool, but it \
                  was advertised. Observed tools: {:?}",
                 agent,
-                caps.mcp,
+                mcp_facet,
                 observed_tools
             );
         }
@@ -356,7 +366,7 @@ async fn run_cell(
                 "{:?} (skill facet {:?}): expected the skill '{}' in the captured request \
                  `system`, but it was absent",
                 agent,
-                caps.skills,
+                skills_facet,
                 FIXTURE_SKILL_NAME
             );
         }
@@ -365,7 +375,7 @@ async fn run_cell(
                 "{:?} (skill facet {:?}): expected honest absence of the skill in `system`, but \
                  it was present",
                 agent,
-                caps.skills
+                skills_facet
             );
         }
     }

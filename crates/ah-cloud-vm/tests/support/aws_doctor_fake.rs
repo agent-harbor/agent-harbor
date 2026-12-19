@@ -12,20 +12,21 @@
 //! campaign touches none before the proof run (AWC-AREQ10). Every request's
 //! SigV4 signature is verified against the shared key store, as AWS would.
 //!
-//! The simulator's answers are the files in `tests/fixtures/aws_doctor/`,
-//! whose shape is copied from the API reference's sample responses
+//! The simulator's answers are the files in `tests/fixtures/aws_doctor/`.
+//! Two follow the API reference's sample responses
 //! (<https://docs.aws.amazon.com/IAM/latest/APIReference/API_SimulatePrincipalPolicy.html>,
 //! "Example: Simulating a Policy" and "Example: Same-Account Simulation"):
 //! `allowed` is example 1's first member with example 2's
 //! `PermissionsBoundaryDecisionDetail`; `implicitDeny` is example 1's third
-//! member; `explicitDeny` is the same member shape with the third value the
+//! member. `explicitDeny` is constructed by hand, because the reference has
+//! no sample of it: the same member shape with the third value the
 //! `EvaluationResult` reference documents
 //! (<https://docs.aws.amazon.com/IAM/latest/APIReference/API_EvaluationResult.html>)
-//! and example 3's `AllowedByPermissionsBoundary` false (the reference has
-//! no sample of that value). Only `{action}`, `{resource}`, `{policy}` and
-//! `{request}` are filled in. The decision itself comes from the account's
-//! rules ([`decide`]), which model the reference policies (the conforming
-//! account's decisions are the probes' `expect`, which
+//! and example 3's `AllowedByPermissionsBoundary` false. Only `{action}`,
+//! `{resource}`, `{policy}` and `{request}` are filled in. The decision
+//! itself comes from the account's rules ([`decide`]), which model the
+//! reference policies (the conforming account's decisions are the probes'
+//! `expect`, which
 //! `aws_doctor_reference_policies.py` checks against those policies with an
 //! independent evaluator).
 //!
@@ -61,6 +62,7 @@ const ALLOWED_XML: &str =
     include_str!("../fixtures/aws_doctor/simulate_principal_policy_allowed.xml");
 const IMPLICIT_DENY_XML: &str =
     include_str!("../fixtures/aws_doctor/simulate_principal_policy_implicit_deny.xml");
+// Built from the documented `EvaluationResult` shape: the reference has no explicitDeny sample.
 const EXPLICIT_DENY_XML: &str =
     include_str!("../fixtures/aws_doctor/simulate_principal_policy_explicit_deny.xml");
 

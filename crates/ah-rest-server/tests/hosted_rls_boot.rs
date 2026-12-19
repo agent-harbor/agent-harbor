@@ -1634,6 +1634,89 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 sec = names.sec_schema
             ),
         ),
+        // FBAL-M4: the fleet balance history.
+        (
+            "fleet_balance_samples",
+            "ALTER TABLE public.fleet_balance_samples NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_balance_samples FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "fleet_balance_samples",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_balance_samples TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_balance_samples FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_balance_rollups",
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_balance_rollups FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_balance_rollups TO {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_balance_waste",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_balance_waste TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_balance_waste FROM {}",
+                names.request
+            ),
+        ),
+        // FBAL-M4: the Fleet Balance remedies, their snoozes and rules.
+        (
+            "fleet_remedies",
+            "ALTER TABLE public.fleet_remedies NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_remedies FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "fleet_remedies",
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_remedies TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_remedies FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_remedy_snoozes",
+            format!(
+                "GRANT DELETE ON TABLE public.fleet_remedy_snoozes TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.fleet_remedy_snoozes FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_remedy_rules",
+            format!(
+                "GRANT UPDATE ON TABLE public.fleet_remedy_rules TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.fleet_remedy_rules FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "fleet_remedy_rules",
+            "ALTER TABLE public.fleet_remedy_rules NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.fleet_remedy_rules FORCE ROW LEVEL SECURITY".to_string(),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -1699,6 +1782,95 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
         "the undrifted (reverted) drafts/events/login_requests/org_executor_policies/\
          policy_decision_log catalog must boot"
     );
+}
+
+/// SEC-890: the hub HA relations (`daemon_channels`,
+/// `executor_session_routes`, `prewarm_claims`; class N of
+/// `specs/Hosted-Tenant-Isolation.md`) are converged by ah-migrate with no
+/// request-login privilege at all, and the boot posture check is what notices
+/// drift. Independent drifts, one at a time, each reverted exactly: a direct
+/// request-login table grant, a direct request-login column grant alone, and a
+/// PUBLIC grant the request login inherits. Each must refuse the real hosted
+/// boot naming the relation; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_request_privilege_on_hub_ha_tables() {
+    let mut log = FailureLog::new("hub-ha-tables-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_hub_ha_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let request = &names.request;
+
+    // (table, [(drift, exact revert)])
+    let cases = [
+        (
+            "daemon_channels",
+            vec![
+                (
+                    format!("GRANT SELECT ON TABLE public.daemon_channels TO {request}"),
+                    format!("REVOKE SELECT ON TABLE public.daemon_channels FROM {request}"),
+                ),
+                (
+                    format!(
+                        "GRANT UPDATE (owner_node) ON TABLE public.daemon_channels TO {request}"
+                    ),
+                    format!(
+                        "REVOKE UPDATE (owner_node) ON TABLE public.daemon_channels FROM {request}"
+                    ),
+                ),
+            ],
+        ),
+        (
+            "executor_session_routes",
+            vec![
+                (
+                    "GRANT DELETE ON TABLE public.executor_session_routes TO PUBLIC".to_string(),
+                    "REVOKE DELETE ON TABLE public.executor_session_routes FROM PUBLIC".to_string(),
+                ),
+                (
+                    format!(
+                        "GRANT SELECT (org_id) ON TABLE public.executor_session_routes TO {request}"
+                    ),
+                    format!(
+                        "REVOKE SELECT (org_id) ON TABLE public.executor_session_routes \
+                         FROM {request}"
+                    ),
+                ),
+            ],
+        ),
+        (
+            "prewarm_claims",
+            vec![
+                (
+                    format!("GRANT INSERT ON TABLE public.prewarm_claims TO {request}"),
+                    format!("REVOKE INSERT ON TABLE public.prewarm_claims FROM {request}"),
+                ),
+                (
+                    format!("GRANT SELECT (warm_key) ON TABLE public.prewarm_claims TO {request}"),
+                    format!(
+                        "REVOKE SELECT (warm_key) ON TABLE public.prewarm_claims FROM {request}"
+                    ),
+                ),
+            ],
+        ),
+    ];
+    for (table, drifts) in &cases {
+        assert_hosted_boot_refuses_drifts(
+            &mut log,
+            &db_url,
+            || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+            table,
+            drifts,
+        )
+        .await;
+    }
+    fixture.release().await;
 }
 
 /// Seed each drift on a freshly prepared real-hosted catalog, one at a time,

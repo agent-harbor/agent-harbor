@@ -314,6 +314,64 @@ only once every OpenAI account is really exhausted.
   account is exhausted, and with the setting off it never carries it; Codex's own state shows the feature enabled in
   the first two cases; the decision to pass or strip is an audit event and a metric.
 
+### RLP-AREQ9: `agy`'s cloud Remote Agents (`aicode.googleapis.com`) and Remote Control RPCs are served by the remote proxy
+
+🚧 Implemented and verified hermetically for unary, server-streaming and
+bidirectional gRPC, agy's voice RPCs included (approved 2026-12-14 and
+2026-12-15, operator decisions; M1–M3). The live
+observation below awaits the rotation of the proxy CA on
+the fleet's proxy host, because a CA generated before RLP-AREQ9 does not
+permit `aicode.googleapis.com` (it then refuses that host with
+`remote_proxy_ca_rotation_required` and keeps serving `agy`'s Cloud Code
+hosts). Plan: [2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org](../milestones/2026-12-14-Agy-Remote-Proxy-Aicode.milestones.org).
+Design: [Remote-LLM-Proxy-Google-Logins.md § Serving without custody](Remote-LLM-Proxy-Google-Logins.md#serving-without-custody);
+the paths admitted on `aicode.googleapis.com`:
+[LLM-Request-Capture.md § Remote proxy service](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote), "Path allowlist".
+
+`aicode.googleapis.com` (used by `agy --remote-agent`,
+`/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*`) is included in
+`agy`'s intercepted provider hosts and receives the same proxy-side Google
+OAuth credential injection as `agy`'s Cloud Code hosts, and Antigravity's
+Remote Control RPCs (`/v1internal:listInstances`,
+`/v1internal:connectInstance`, `/v1internal:proxyCommand`) are admitted on
+`agy`'s Cloud Code hosts rather than denied in `CLOUD_CODE_DENIED`, so
+launching and managing Antigravity cloud and Remote Control sessions works
+under remote-proxy / held-login mode without opting `agy` out via
+`llm-proxy.direct-agents` or bypassing `ah`. Credential-minting,
+device-revocation, web-push, and global user-settings-write methods remain
+denied, on `aicode.googleapis.com` as on the Cloud Code hosts. gRPC
+responses reach the agent with their trailers (`grpc-status`,
+`grpc-message`), and a gRPC client's `te: trailers` reaches the upstream.
+`aicode.googleapis.com` is an optional CA host, like the auth hosts
+(decision Q26): a CA from before RLP-AREQ9 keeps serving every other host.
+Bidirectional gRPC streaming over HTTP/2 is part of this requirement, so
+`agy`'s voice RPCs on `aicode.googleapis.com` (`StreamVoice`,
+`StreamAudioTranscription`, `PredictionService/BidiGenerateContent`) work
+too (operator, 2026-12-15): the MITM streams a gRPC request's DATA frames
+upstream as they arrive, so the answer to a voice call's first message
+reaches `agy` while its request stream is still open. Credential-minting
+methods and a login without the `aicode` scope are refused on the request
+head, before anything is forwarded, as for every other call.
+
+- _Rationale:_ `agy --remote-agent` and `agy --remote-control` are built-in
+  Antigravity CLI workflows; leaving `aicode.googleapis.com` outside the
+  proxy's intercepted set tunnels the held-login placeholder Bearer token
+  straight to Google (`401 UNAUTHENTICATED`), and denying Remote Control
+  RPCs forces the operator off the proxy to manage remote sessions.
+- _Verified:_ `e2e_remote_proxy_aicode_grpc_http2_injection` and
+  `a_ca_from_before_aicode_keeps_serving_cloud_code_and_names_the_rotation`
+  (`crates/llm-api-proxy/tests/remote_google_login.rs`): unary and
+  server-streaming gRPC over HTTP/2 through the real device relay and
+  `serve-remote`, the real access token upstream, trailers intact, the
+  refusals, and the per-host CA rule.
+- _Observed:_ an `agy --remote-agent` launch through the remote proxy
+  (without `llm-proxy.direct-agents`) connects to `aicode.googleapis.com`
+  through the relay, receives the proxy-injected Google OAuth access token
+  over HTTP/2 gRPC, and creates and runs a cloud conversation without
+  `401 UNAUTHENTICATED`; Remote Control RPCs (`listInstances`,
+  `connectInstance`, `proxyCommand`) pass the Cloud Code path policy while
+  minting/revocation/settings-write methods stay refused `403`.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |
@@ -594,6 +652,7 @@ digest, credential, device id or capture session id is exported.
 | `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                                | gauge          | serve-remote |
 | `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                          | gauge          | serve-remote |
 | `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                             | gauge          | serve-remote |
+| `account_live_sessions_by_idle{agent,account,idle}` (EWS14 D4; `idle` is `lt_5m`, `lt_30m`, `lt_3h`, CUMULATIVE: see below)                                                                                                                                   | gauge          | serve-remote |
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
 | `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
@@ -616,6 +675,23 @@ digest, credential, device id or capture session id is exported.
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+`account_live_sessions{agent,account}` counts the open capture sessions bound
+to the account that are live load (Credentials-Management.md `MAS-AREQ10`):
+the last answered inference is less than 3 hours old, or, with none yet, the
+session was issued less than 30 minutes ago.
+`account_live_sessions_by_idle{agent,account,idle}` splits them by the time
+since the last answered inference, in **cumulative** buckets: `lt_5m` (less
+than 5 minutes), `lt_30m` (less than 30 minutes) and `lt_3h` (less than 3
+hours), so `lt_5m <= lt_30m <= lt_3h` and the buckets are never summed. A
+session live only by the 30-minute grace (no inference yet) is in no bucket,
+so `account_live_sessions - lt_3h` is the sessions live by the grace. The
+three values are the only `idle` values; the labels are `agent` and the raw
+`account` label of the other `account_*` families, never a session, request
+or device id. A pair is written exactly when `account_live_sessions` writes
+it, with all three buckets (zeros included): at most 3 series per live
+(agent, account), 105 for 35 accounts (observability-mgr's bound,
+2026-12-07).
 
 #### Request accounting
 

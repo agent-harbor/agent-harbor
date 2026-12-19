@@ -20,6 +20,7 @@
  */
 
 import type { SessionSearchHit, SessionSearchParams, SessionSearchResponse } from '../api.js';
+import { format, t } from '../l10n';
 import type { Candidate } from './history-completion.js';
 import {
   SESSION_SEARCH_CATALOGUE,
@@ -108,6 +109,12 @@ export interface PlannedSearch {
  * What the box sends for `text`: every scope, filter and text term in
  * canonical form (a sigil or `?key:` written out), in the order typed; a
  * pending `?` and the terms with an error are left out.
+ *
+ * An exclusion (`-draft`) is left out too, until the hub reads the language
+ * (backend work after SDS30): today's hub reads `q` as plain words, so
+ * `-draft` sent there would search for `draft`, the opposite of what was
+ * asked. Left out, the search finds more than was asked, never the
+ * opposite (specs/Hub-Synced-Session-Search.md, "What the box sends").
  */
 export function planSearch(text: string): PlannedSearch {
   const parsed = parseSessionSearchQuery(text);
@@ -115,6 +122,7 @@ export function planSearch(text: string): PlannedSearch {
   for (const term of parsed.terms) {
     if (term.type === 'scope' || term.type === 'filter') parts.push(term.canonical);
     else if (term.type === 'text') parts.push(term.text);
+    // `term.type === 'exclusion'`: not sent to today's hub (above).
   }
   return { parsed, query: parts.join(' ') };
 }
@@ -216,7 +224,7 @@ export function sessionSearchHit(hit: SessionSearchHit): SearchHit {
   if (hit.session_kind === 'agent_harbor') {
     links.push({
       kind: 'recording',
-      label: 'Recording',
+      label: format(t({ ctx: 'noun: a link to the session recording' })`Recording`),
       href: sessionRecordingHref(hit.session_id),
     });
   }
@@ -250,7 +258,9 @@ export function createSessionsSearchSource(search: SearchSessionsCall): SearchSo
   return {
     id: 'sessions',
     items: 'sessions',
-    label: 'Sessions',
+    get label() {
+      return format(t({ ctx: 'search source' })`Sessions`);
+    },
     search: async (request, signal) => {
       const response = await search({ q: request.query, limit: SESSION_SEARCH_LIMIT }, signal);
       return response.hits.map(sessionSearchHit);
@@ -317,8 +327,14 @@ export async function loadSessionSearchValues(
 
 /** The box's placeholder: the kinds it searches, then "Type ? for help" (WHOME-AREQ9). */
 export function searchBoxPlaceholder(sources: readonly SearchSource[]): string {
-  const kinds = sources.map(s => s.label.toLowerCase());
-  return `Search ${kinds.length > 0 ? kinds.join(', ') : 'everything'}… Type ? for help`;
+  if (sources.length === 0) return format(t`Search everything… Type ? for help`);
+  const kinds = sources.map(s => s.label.toLowerCase()).join(', ');
+  return format(
+    t({
+      comment:
+        'kinds: the kinds of things searched, lower case and comma-separated (sessions, tasks)',
+    })`Search ${kinds}… Type ? for help`,
+  );
 }
 
 // =============================================================================

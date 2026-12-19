@@ -5,7 +5,7 @@
 //! (`specs/Auto-Daemonization.md` § "Work that runs once per host", R9;
 //! RA-M7a of the Single-Instance Work plan).
 //!
-//! A reader of a session's queue (`ah agent monitor`, the recorder's
+//! A reader of a session's queue (`ah agent notifications`, the recorder's
 //! injection) used to look at it on a timer. The daemon writes the queue
 //! rows ([`crate::AgentEventQueue`]'s append, supersede and retract), so it
 //! can say when one was written instead: each of the three calls

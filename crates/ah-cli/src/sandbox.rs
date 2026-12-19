@@ -13,8 +13,17 @@
 
 use crate::agent::launch_worktree::GitWorktreeRemovedOnReturn;
 use crate::tui::FsSnapshotsType;
-use ah_config_types::sandbox::{SandboxConfig, SandboxMode};
-use ah_config_types::sandbox_defaults::{SandboxHostCapacity, resolve_sandbox_config_for_host};
+use ah_config_types::sandbox::SandboxMode;
+// Only the Linux sandbox takes resolved `[sandbox]` settings; the unit tests
+// build them on every platform.
+#[cfg(any(target_os = "linux", test))]
+use ah_config_types::sandbox::SandboxConfig;
+// Only the Linux sandbox resolves its resource defaults against the host;
+// the unit tests lower settings against a fixed host on every platform.
+#[cfg(any(target_os = "linux", test))]
+use ah_config_types::sandbox_defaults::SandboxHostCapacity;
+#[cfg(target_os = "linux")]
+use ah_config_types::sandbox_defaults::resolve_sandbox_config_for_host;
 use ah_fs_snapshots::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode,
 };
@@ -410,6 +419,35 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
 #[cfg(target_os = "linux")]
 pub(crate) fn relaunches_into_delegated_scope() -> bool {
     std::env::var_os(DELEGATED_SCOPE_ENV).is_none()
+        && !matches!(in_place_delegated_root(), Ok(Some(_)))
+}
+
+/// The delegated root this process may use where it runs, without a scope of
+/// its own: the cgroup-namespace root an outer sandbox that allows nesting
+/// delegated to it (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.3).
+///
+/// - `Ok(Some(root))`: use it in place; no user manager is involved.
+/// - `Ok(None)`: nothing is delegated here; ask the user manager.
+/// - `Err`: refuse the launch. Either the delegation is marked but unusable
+///   (fail closed: never fall back to the user manager), or this process runs
+///   in an Agent Harbor sandbox that does not allow nesting, where the user
+///   manager is hidden and the cgroupfs read-only, so the only useful answer
+///   is which flag its creator has to pass.
+#[cfg(target_os = "linux")]
+fn in_place_delegated_root() -> Result<Option<PathBuf>> {
+    use sandbox_core::nested_cgroups;
+    match nested_cgroups::detect_in_place_root() {
+        Ok(Some(root)) => Ok(Some(root)),
+        Ok(None) => {
+            if nested_cgroups::inside_sandbox_without_delegation(
+                std::env::var_os("container").as_deref(),
+            ) {
+                return Err(anyhow::anyhow!(nested_cgroups::NOT_OPTED_IN_MESSAGE));
+            }
+            Ok(None)
+        }
+        Err(refusal) => Err(anyhow::Error::new(refusal)),
+    }
 }
 
 /// What [`acquire_delegated_scope`] did.
@@ -499,6 +537,8 @@ pub(crate) fn acquire_delegated_scope(
     >,
     handover: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<DelegatedScope> {
+    // The relaunched invocation (marker set) is checked first: a relaunch is
+    // never redirected to an in-place delegation.
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -507,6 +547,15 @@ pub(crate) fn acquire_delegated_scope(
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
         None => {
+            // Inside a sandbox that allows nesting, the delegated subtree is
+            // used where it is (§31.3); it needs no relaunch and no handover.
+            if let Some(root) = in_place_delegated_root()? {
+                tracing::info!(
+                    root = %root.display(),
+                    "using the cgroup subtree delegated by the enclosing sandbox"
+                );
+                return Ok(DelegatedScope::Entered(root));
+            }
             return relaunch_in_delegated_scope(early, handover).map(DelegatedScope::Relaunched);
         }
     };
@@ -534,6 +583,10 @@ pub(crate) fn acquire_delegated_scope(
 /// process's `ah-supervisor` leaf, which is what the marker check accepts.
 #[cfg(target_os = "linux")]
 pub(crate) fn hand_delegated_scope_to_rerun(root: &Path) -> Result<()> {
+    // An in-place delegation keeps no state: the re-run detects it again.
+    if matches!(in_place_delegated_root(), Ok(Some(ref in_place)) if in_place == root) {
+        return Ok(());
+    }
     let leaf = root.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
         anyhow::anyhow!("delegated cgroup root {} has no scope name", root.display())
     })?;
@@ -1279,6 +1332,15 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub overrides: crate::sandbox_selection::SandboxOverrideArgs,
 
+    /// Let the workload start its own `ah sandbox` (Linux, default: no). The
+    /// sandbox delegates a cgroup subtree below its own limits, in a cgroup
+    /// namespace of its own; only the creator of this sandbox can allow it
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31). Not one of the
+    /// shared override flags: no other launching command offers nesting.
+    #[arg(long = "allow-nested-sandbox", value_name = "BOOL")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_nested_sandbox: Option<String>,
+
     /// Accepted for compatibility and has no effect: seccomp-based file access
     /// gating is the dynamic mode (`--mode dynamic`), which enables it
     /// (`specs/Sandboxing/Sandbox-Spec.md` § The type).
@@ -1420,6 +1482,27 @@ impl From<SandboxModeArg> for SandboxMode {
 }
 
 impl SandboxRunArgs {
+    /// `--allow-nested-sandbox`, refused off Linux
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31.1). There is
+    /// deliberately no configuration key for it: only the creator of a
+    /// sandbox decides, per launch.
+    pub(crate) fn allow_nested_sandbox(&self) -> Result<bool> {
+        let allowed = self
+            .allow_nested_sandbox
+            .as_deref()
+            .map(parse_bool_flag)
+            .transpose()
+            .context("invalid --allow-nested-sandbox value")?
+            .unwrap_or(false);
+        if allowed && !cfg!(target_os = "linux") {
+            anyhow::bail!(
+                "--allow-nested-sandbox yes is supported only on Linux: nested sandboxes \
+                 rely on cgroup v2 delegation with a cgroup namespace"
+            );
+        }
+        Ok(allowed)
+    }
+
     /// The deprecated `--type` alias as an extra selection.
     fn extra_selections(&self) -> Vec<crate::sandbox_selection::ExtraSelection> {
         self.deprecated_type
@@ -1475,22 +1558,26 @@ impl SandboxRunArgs {
         names
     }
 
-    /// The `[sandbox]` settings this invocation's launchers consume: the
-    /// resolved spec lowered by `crate::sandbox_selection::lower_to_sandbox_config`.
-    /// `ah sandbox` runs only the `local` kind today (`specs/CLI/sandbox.md` §
-    /// Planned Changes: `ah sandbox` on Every Sandbox Kind), so another kind is
-    /// refused naming the field.
-    fn lowered_config(
+    /// The spec admitted by its backend, as this invocation's launchers
+    /// consume it (`crate::sandbox_selection::admit_sandbox`): the
+    /// `[sandbox]` settings and, on Linux, the `local` lowering. `ah sandbox`
+    /// runs only the `local` kind (`specs/CLI/sandbox.md`, SBP-M11 for the
+    /// others), so another kind is refused naming the field.
+    fn admitted_config(
         resolved: &crate::sandbox_selection::ResolvedSandbox,
-    ) -> std::result::Result<SandboxConfig, crate::sandbox_selection::SandboxSelectionRefused> {
+    ) -> std::result::Result<
+        crate::sandbox_selection::AdmittedSandbox,
+        crate::sandbox_selection::SandboxSelectionRefused,
+    > {
         crate::sandbox_selection::refuse_other_kinds(
             &resolved.spec,
             &[ah_domain_types::sandbox::SandboxKind::Local],
             "ah sandbox runs only the local kind until SBP-M11",
         )?;
-        crate::sandbox_selection::lower_to_sandbox_config(
+        crate::sandbox_selection::admit_sandbox(
             &resolved.spec,
             &crate::sandbox_selection::sensitive_data_paths(),
+            crate::sandbox_selection::LinuxLocalLaunchPath::Sandbox,
         )
     }
 
@@ -1510,6 +1597,11 @@ impl SandboxRunArgs {
         }
         let mut fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let phase_clock = std::time::Instant::now();
+        // Read before anything is acquired: a refused value must cost
+        // nothing (§31.1).
+        let allow_nested_sandbox = self.allow_nested_sandbox()?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = allow_nested_sandbox;
         tracing::info!(
             target: "ah::sandbox::phases",
             phase = "start",
@@ -1517,22 +1609,41 @@ impl SandboxRunArgs {
             "Sandbox run starting"
         );
 
-        // The spec lowered onto the `[sandbox]` settings the launchers below
-        // consume; every resource key is already resolved against this host.
-        let effective_config = Self::lowered_config(&resolved)?;
+        // The spec admitted by the local backend and lowered onto what the
+        // launchers below consume; every resource key is already resolved
+        // against this host.
+        let admitted = Self::admitted_config(&resolved)?;
+        let effective_config = admitted.settings.clone();
+        #[cfg(target_os = "linux")]
+        let lowering = admitted.linux_local.clone().ok_or_else(|| {
+            anyhow::anyhow!("the local backend admitted the spec without its Linux lowering")
+        })?;
 
         // Validate the effective configuration
         effective_config.validate().map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        // A nested sandbox starts by creating a user namespace, which
+        // `containers = false` denies the workload (Local-Sandboxing-on-Linux
+        // §9, §31.1): refused before anything is acquired, with the exit
+        // code and id of a selection refusal, as sandbox-core would refuse
+        // the launch itself.
+        if allow_nested_sandbox && !effective_config.effective_containers() {
+            return Err(crate::sandbox_selection::conflicting_settings(
+                &resolved.spec,
+                "allow-nested-sandbox",
+                "--allow-nested-sandbox yes needs containers = true: a nested sandbox creates \
+                 a user namespace, which --allow-containers no denies the workload"
+                    .to_string(),
+            )
+            .into());
+        }
 
         // Every Linux sandbox has default PID/memory limits, so cgroup
         // enforcement is mandatory even when the caller supplies no explicit
         // limit flags. Delegation happens before preparing a writable
         // workspace, ensuring failure is closed and side-effect free.
         #[cfg(target_os = "linux")]
-        let cgroup_config = cgroup_config_for_limits(
-            acquire_delegated_cgroup_root()?,
-            &effective_config.effective_limits(),
-        )?;
+        let cgroup_config = lowering.cgroup_config(acquire_delegated_cgroup_root()?);
 
         // Before starting another sandbox, end any of this user's sandboxes
         // whose launcher died without taking them along (a pre-fix `ah` or
@@ -1698,11 +1809,13 @@ impl SandboxRunArgs {
         #[allow(unused_variables)]
         let blacklist: Vec<PathBuf> =
             effective_config.blacklist_paths.iter().map(PathBuf::from).collect();
+        // Only the Linux sandbox mounts a private `/tmp` and resolves its size
+        // against the host; elsewhere the setting is only logged, as set.
+        #[cfg(target_os = "linux")]
         #[allow(unused_variables)]
-        let tmpfs_size = effective_config
-            .tmpfs_size
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
+        let tmpfs_size = resolved_tmpfs_size(&effective_config)?;
+        #[cfg(not(target_os = "linux"))]
+        let tmpfs_size = effective_config.tmpfs_size.clone().unwrap_or_default();
         #[allow(unused_variables)]
         let mmap_exec_policy = effective_config.effective_mmap_exec_policy();
         #[allow(unused_variables)]
@@ -2322,12 +2435,26 @@ impl SandboxRunArgs {
 
             // SDS7: `ah sandbox run` grants no data source, so every configured
             // directory source is hidden from what it runs.
-            let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
+            let mut data_source_hidden = crate::agent::data_source_grant::directory_exposure(
                 &crate::data_access_cmd::configured_data_access_policy(),
                 &[],
                 &[],
             )?
             .hidden;
+            // The spec's host view: what is outside it is hidden in every
+            // posture, as Agent Harbor's own state is. The working directory,
+            // the writable and overlay paths and the endpoint directories the
+            // launch carries in stay.
+            let mut host_view_keep = vec![sandbox_working_dir.clone()];
+            host_view_keep.extend(mount_rw.iter().cloned());
+            host_view_keep.extend(ipc_endpoint_dirs.iter().cloned());
+            data_source_hidden.extend(
+                lowering.host_view_hidden_paths(&host_view_keep).map_err(anyhow::Error::msg)?,
+            );
+            // The spec's egress: an allowlist is an uplink behind the
+            // deny-by-default firewall; `ah sandbox` runs no egress broker, so
+            // a brokered sandbox has no route out.
+            let egress = lowering.egress(false).map_err(anyhow::Error::msg)?;
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -2338,7 +2465,6 @@ impl SandboxRunArgs {
                 mount_rw: &mount_rw,
                 overlay: &overlay,
                 working_dir: Some(sandbox_working_dir.as_path()),
-                tmpfs_size: Some(&tmpfs_size),
                 cgroup: cgroup_config,
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
@@ -2353,6 +2479,7 @@ impl SandboxRunArgs {
                     .as_deref()
                     .and_then(Path::parent)
                     .filter(|dir| dir.is_absolute()),
+                allow_nested_sandbox,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -2404,21 +2531,22 @@ impl SandboxRunArgs {
                     env: env_vars,
                     tmpfs_size: Some(tmpfs_size.clone()),
                     net_isolation: true,
-                    allow_internet: allow_network,
+                    allow_internet: egress.allow_internet,
                     agentharborfs_overlay: agentharborfs_overlay_config,
                     agentharborfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
-                    // `ah sandbox` does not derive an Extras egress
-                    // allowlist; egress posture is applied by the agent-launch
-                    // path (EX8). Empty ⇒ no per-host egress filter here.
+                    // The spec's allowlist (no Extension posture applies to
+                    // `ah sandbox`): its hosts through the filtering resolver,
+                    // its address ranges below.
                     egress_allowlist_ips: Vec::new(),
-                    egress_allowlist_hosts: Vec::new(),
+                    egress_allowlist_hosts: egress.hosts.clone(),
                     dns_upstream: None,
                     dns_min_ttl_secs: None,
                     resolver_control_fd: None,
                 }
             })
+            .with_egress_allowlist_networks(egress.networks.clone())
             // This process is the sandbox's stand-in: `SIGHUP`/`SIGINT`/
             // `SIGTERM` are passed on to the sandbox so this process survives
             // them and still tears the workspace down below, and the sandbox
@@ -5092,11 +5220,9 @@ pub struct SandboxArgs<'a> {
     pub mount_rw: &'a [PathBuf],
     pub overlay: &'a [PathBuf],
     /// The process cwd, bound writable; `mount_rw` also binds the workspace.
+    /// The private `/tmp`'s size is not set here: sandbox-core reads it from
+    /// the process's `ProcessConfig::tmpfs_size` ([`resolved_tmpfs_size`]).
     pub working_dir: Option<&'a Path>,
-    /// Size limit for isolated /tmp tmpfs mount (e.g., "256m", "1G").
-    /// Set to "0" to disable /tmp isolation entirely.
-    /// Default: "256m"
-    pub tmpfs_size: Option<&'a str>,
     /// Writable cgroup-v2 root delegated exclusively to this invocation and
     /// the exact effective resource limits to enforce below it.
     pub cgroup: CgroupConfig,
@@ -5124,6 +5250,10 @@ pub struct SandboxArgs<'a> {
     /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
     /// resolves it from this process's environment.
     pub agent_harbor_daemon_dir: Option<&'a Path>,
+    /// Let the workload start its own `ah sandbox`: delegate a cgroup subtree
+    /// below the sandbox's limits (`--allow-nested-sandbox`,
+    /// `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §31).
+    pub allow_nested_sandbox: bool,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -5183,7 +5313,7 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
 /// session and its own reader. A nested `ah agent start` uses whichever its
 /// session needs — the hook's for an agent with a verified hook, the note's for
 /// a transparent-capture proxy running in here with an agent of the
-/// `proxy-inject` tier, the monitor's for the agent's own `ah agent monitor`,
+/// `proxy-inject` tier, the monitor's for the agent's own `ah agent notifications`,
 /// which records its presence and deliveries through it so the note never
 /// delivers what it streams — and the others stay idle; none can drain another
 /// session's queue or act as another reader.
@@ -5438,6 +5568,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     let _ = (args.seccomp, args.seccomp_debug);
 
     sandbox = sandbox.with_cgroups(args.cgroup);
+    if args.allow_nested_sandbox {
+        sandbox = sandbox.allowing_nested_sandboxes();
+    }
 
     // If allow_network is true, configure network manager for internet access via slirp4netns
     // If false (default), network is isolated (loopback only)
@@ -5468,6 +5601,22 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         };
         sandbox = sandbox.with_seccomp(seccomp_config);
     }
+
+    // `containers = false` denies the user namespace a rootless container
+    // runtime starts with (Local-Sandboxing-on-Linux §9), on every launch
+    // path built here. The mechanism is sandbox-core's namespace-creation
+    // seccomp filter: the session sandbox's deny-risky filter's namespace
+    // rules alone, installed on the workload right before its `execve`, so
+    // the sandbox's own setup still creates its namespaces. The whole
+    // deny-risky filter would also deny `ptrace` (which `debug = true`
+    // grants), `mount`, `io_uring`, `keyctl` and socket families that
+    // `containers` does not govern. A `user.max_user_namespaces` of 0 in the
+    // sandbox's user namespace was the alternative; it leaves `unshare` of
+    // the other namespace types to the missing capabilities instead of
+    // denying it, and fails with `ENOSPC` rather than `EPERM`. With
+    // `containers = true` nothing is installed and a rootless runtime
+    // creates its user namespace as on the host (§23).
+    sandbox = sandbox.with_namespace_creation_denied(!args.allow_containers);
 
     if args.allow_containers || args.allow_kvm {
         if args.allow_containers && args.allow_kvm {
@@ -5599,21 +5748,34 @@ pub fn create_sandbox_from_args(
     )
 }
 
-/// The cgroup limits and `/tmp` size of an `ah agent start` sandbox, from
-/// `resources`: the `[sandbox]` settings its resolved spec lowers to
+/// The cgroup limits of an `ah agent start` sandbox, from `resources`: the
+/// `[sandbox]` settings its resolved spec lowers to
 /// (`crate::sandbox_selection::lower_to_sandbox_config`), whose resource keys
 /// are already resolved against the host.
 #[cfg(target_os = "linux")]
 fn launch_resources(
     delegated_cgroup_root: PathBuf,
     resources: &SandboxConfig,
-) -> Result<(CgroupConfig, String)> {
-    let cgroup = cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())?;
-    let tmpfs_size = resources
+) -> Result<CgroupConfig> {
+    cgroup_config_for_limits(delegated_cgroup_root, &resources.effective_limits())
+}
+
+/// The size of a sandbox's private `/tmp` (`tmpfs-size`, `"0"` for none),
+/// from `[sandbox]` settings whose resource keys are resolved against the
+/// host. Each Linux launch path hands it to sandbox-core as
+/// `ProcessConfig::tmpfs_size`, which sizes the mount
+/// (`specs/Configuration.md` § Host-relative resource defaults).
+///
+/// # Errors
+///
+/// The settings were not resolved for this host (no `tmpfs-size`).
+// Its callers, the test among them, are all Linux-only.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolved_tmpfs_size(resources: &SandboxConfig) -> Result<String> {
+    resources
         .tmpfs_size
         .clone()
-        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))?;
-    Ok((cgroup, tmpfs_size))
+        .ok_or_else(|| anyhow::anyhow!("sandbox tmpfs-size was not resolved for this host"))
 }
 
 /// Build the local namespace sandbox from an already-acquired delegated cgroup.
@@ -5644,7 +5806,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     mode: SandboxMode,
     agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
-    let (cgroup, tmpfs_size) = launch_resources(delegated_cgroup_root, resources)?;
+    let cgroup = launch_resources(delegated_cgroup_root, resources)?;
     create_sandbox(SandboxArgs {
         allow_network,
         allow_containers,
@@ -5654,7 +5816,6 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         mount_rw,
         overlay,
         working_dir,
-        tmpfs_size: Some(&tmpfs_size),
         cgroup,
         // The posture `ah agent start` builds. It defaults to DYNAMIC, and
         // for the reason this comment carried before it was a parameter:
@@ -5678,6 +5839,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         data_source_hidden,
         data_source_read_only,
         agent_harbor_daemon_dir,
+        allow_nested_sandbox: false,
     })
 }
 
@@ -5830,7 +5992,27 @@ pub fn configure_macos_launcher(
         .harden_process(true)
         .mmap_exec_policy(mmap_exec_policy)
         // Needed for AF_UNIX socket metadata access used by the interpose daemon handshake.
-        .allow_file_map();
+        .allow_file_map()
+        // MACSB-AREQ5: the workload inherits this process's standard
+        // streams, and with them its terminal; without this an interactive
+        // agent cannot set raw mode, and its terminal echoes what is typed.
+        .allow_inherited_terminal();
+
+    // SEC-498: a desktop session's Appium server, and the WebDriverAgent the Mac2
+    // driver starts, drive the operator's login session. Appium admits only
+    // callers that know its secret base path, but a workload of the same uid
+    // may be able to read that from the session registry, and WebDriverAgent
+    // has no secret at all. With the network allowed, Seatbelt would let the
+    // workload reach every loopback port, so their ports — a fixed range,
+    // denied whole, so a session started after this launch is covered too —
+    // are denied here, for every profile this function builds (`ah sandbox`
+    // and `ah <agent>` alike). With the network denied they were never
+    // reachable.
+    if allow_network {
+        for port in crate::use_cmd::desktop::appium_server::sandbox_denied_loopback_ports() {
+            config = config.deny_loopback_tcp_port(port);
+        }
+    }
 
     if let Some(root) = root {
         let root_string = root.to_string_lossy().to_string();
@@ -9618,6 +9800,7 @@ mod tests {
             deprecated_type: None,
             selection: Default::default(),
             overrides: Default::default(),
+            allow_nested_sandbox: None,
             seccomp: None,
             agentharborfs_socket: None,
             branch_id: None,
@@ -9642,8 +9825,19 @@ mod tests {
         config: &ah_config_types::sandbox_profiles::EffectiveConfig,
         host: SandboxHostCapacity,
     ) -> SandboxConfig {
+        let resolved = resolved_for_test(args, config, host);
+        SandboxRunArgs::admitted_config(&resolved).expect("lowers").settings
+    }
+
+    /// The spec `args` resolves to on `host`, against `config` and no
+    /// environment.
+    fn resolved_for_test(
+        args: &SandboxRunArgs,
+        config: &ah_config_types::sandbox_profiles::EffectiveConfig,
+        host: SandboxHostCapacity,
+    ) -> crate::sandbox_selection::ResolvedSandbox {
         let extra = args.extra_selections();
-        let resolved = crate::sandbox_selection::resolve_invocation_on(
+        crate::sandbox_selection::resolve_invocation_on(
             crate::sandbox_selection::SandboxInvocation {
                 selection: &args.selection,
                 overrides: &args.overrides,
@@ -9655,8 +9849,7 @@ mod tests {
             &|_| None,
             host,
         )
-        .expect("resolves");
-        SandboxRunArgs::lowered_config(&resolved).expect("lowers")
+        .expect("resolves")
     }
 
     /// The delegated-scope relaunch passes ah's own argv through
@@ -10225,22 +10418,82 @@ mod tests {
         effective.validate().expect("default sandbox CLI config should validate");
     }
 
+    /// The admission refusal `args` gets from `ah sandbox`
+    /// (`sandbox_field_not_enforced`), which must name `field`.
+    #[cfg(target_os = "linux")]
+    fn assert_refused_naming(args: &SandboxRunArgs, field: &str) {
+        let resolved = resolved_for_test(args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+        let refused = SandboxRunArgs::admitted_config(&resolved)
+            .expect_err("a value no Linux local launcher enforces is refused");
+        assert_eq!(
+            refused.ids(),
+            vec![crate::sandbox_selection::NOT_ENFORCED_ID]
+        );
+        assert!(
+            refused.to_string().contains(&format!("`{field}`")),
+            "{refused}"
+        );
+    }
+
+    /// Explicit `--allow-containers`, `--allow-vms` and `--allow-kvm` values
+    /// reach the lowered settings in place of the profile's defaults
+    /// (`--allow-kvm yes` against its default off). On Linux `local`,
+    /// `--allow-containers no` and `--allow-vms no` are refused before they
+    /// are lowered, since no launcher enforces them (SBP-M4), so there each
+    /// is checked to be refused naming its field; elsewhere they are lowered
+    /// as given.
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
-        args.overrides.allow_containers = Some(false);
-        args.overrides.allow_vms = Some(false);
-        args.overrides.allow_kvm = Some(false);
+        args.overrides.allow_containers = Some(true);
+        args.overrides.allow_vms = Some(true);
+        args.overrides.allow_kvm = Some(true);
 
         let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
-        assert_eq!(effective.containers, Some(false));
-        assert_eq!(effective.vm, Some(false));
-        assert_eq!(effective.allow_kvm, Some(false));
-        effective.validate().expect("explicit VM disable should validate");
+        assert_eq!(effective.containers, Some(true));
+        assert_eq!(effective.vm, Some(true));
+        assert_eq!(effective.allow_kvm, Some(true));
+        effective.validate().expect("explicit nesting overrides should validate");
+
+        #[cfg(target_os = "linux")]
+        {
+            // Enforced on Linux `local` (namespace creation denied, SBP-M4):
+            // admitted and lowered as given.
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_containers = Some(false);
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+            assert_eq!(effective.containers, Some(false));
+            effective.validate().expect("explicit containers disable should validate");
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_vms = Some(false);
+            assert_refused_naming(&args, "nesting.vms");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut args = sandbox_run_args_for_test();
+            args.overrides.allow_containers = Some(false);
+            args.overrides.allow_vms = Some(false);
+            args.overrides.allow_kvm = Some(false);
+
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+
+            assert_eq!(effective.containers, Some(false));
+            assert_eq!(effective.vm, Some(false));
+            assert_eq!(effective.allow_kvm, Some(false));
+            effective.validate().expect("explicit VM disable should validate");
+        }
     }
 
+    /// `--allow-kvm yes` implies VM workloads even under `--allow-vms no`.
+    /// On Linux `local`, `--allow-vms no` is refused before it is lowered
+    /// (no launcher reads it, SBP-M4), so there the pair is checked to be
+    /// refused naming `nesting.vms`; the implication itself is checked on
+    /// the lowering by `sandbox_selection`'s
+    /// `kvm_implies_vms_in_the_lowered_settings`.
     #[test]
     #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
@@ -10248,15 +10501,21 @@ mod tests {
         args.overrides.allow_vms = Some(false);
         args.overrides.allow_kvm = Some(true);
 
-        let effective = lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
+        #[cfg(target_os = "linux")]
+        assert_refused_naming(&args, "nesting.vms");
+        #[cfg(not(target_os = "linux"))]
+        {
+            let effective =
+                lowered_for_test(&args, &Default::default(), SandboxHostCapacity::UNKNOWN);
 
-        assert_eq!(
-            effective.vm,
-            Some(true),
-            "--allow-kvm yes should imply VM workloads are allowed"
-        );
-        assert_eq!(effective.allow_kvm, Some(true));
-        effective.validate().expect("kvm with implied vm validates");
+            assert_eq!(
+                effective.vm,
+                Some(true),
+                "--allow-kvm yes should imply VM workloads are allowed"
+            );
+            assert_eq!(effective.allow_kvm, Some(true));
+            effective.validate().expect("kvm with implied vm validates");
+        }
     }
 
     #[test]
@@ -10621,8 +10880,9 @@ mod tests {
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
         let args = sandbox_run_args_for_test();
         let resources = lowered_for_test(&args, &Default::default(), incident_host());
-        let (cgroup, tmpfs_size) = launch_resources(PathBuf::from("/delegated"), &resources)
+        let cgroup = launch_resources(PathBuf::from("/delegated"), &resources)
             .expect("resolve agent sandbox resources");
+        let tmpfs_size = resolved_tmpfs_size(&resources).expect("resolve agent sandbox /tmp");
         let memory_max = (128u64 << 30) * 8 / 10;
         assert_eq!(cgroup.cpu.max, None, "no cpu.max quota by default");
         assert_eq!(cgroup.memory.max, Some(memory_max));
@@ -11241,6 +11501,39 @@ mod tests {
         /// its command: a `SIGHUP` this process receives afterwards no
         /// longer reaches the command.
         ///
+        /// SEC-498: with the network allowed, the profile denies every port a
+        /// desktop session's Appium server can listen on and the Mac2
+        /// WebDriverAgent port; with the network denied nothing is added
+        /// (nothing on loopback is reachable anyway).
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        fn a_network_allowed_profile_denies_the_desktop_automation_ports() {
+            let build = |allow_network: bool| {
+                configure_macos_launcher(
+                    vec!["/usr/bin/true".to_owned()],
+                    allow_network,
+                    None,
+                    None,
+                    &[],
+                    ah_macos_launcher::MmapExecPolicy::Allow,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+            };
+            let allowed = build(true);
+            for port in crate::use_cmd::desktop::appium_server::sandbox_denied_loopback_ports() {
+                assert!(
+                    allowed.deny_loopback_tcp_ports.contains(&port),
+                    "port {port} is reachable from a network-allowed sandbox"
+                );
+            }
+            assert!(build(false).deny_loopback_tcp_ports.is_empty());
+        }
+
         /// Ablation: hold the forwarder without a guard (the thread and
         /// handle closed only after `child.wait()` returns, as before), and
         /// the `SIGHUP` is passed on and ends the command.
@@ -11997,7 +12290,6 @@ exit 0"#;
             mount_rw: &[],
             overlay: &[],
             working_dir: Some(&workspace),
-            tmpfs_size: None,
             cgroup: CgroupConfig {
                 cgroup_root: cgroup_root.clone(),
                 ..CgroupConfig::default()
@@ -12008,6 +12300,7 @@ exit 0"#;
             data_source_hidden: &[],
             data_source_read_only: &[],
             agent_harbor_daemon_dir: Some(&run_root),
+            allow_nested_sandbox: false,
         })
         .expect("ah sandbox run builds its sandbox");
         let first = assert_proposal_dir(&run_root, "ah sandbox run");

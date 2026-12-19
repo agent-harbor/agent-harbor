@@ -1,0 +1,43 @@
+#+TITLE: auth.md still describes the device, invite and verify pages as unmigrated, with white/black button labels and dark-only tones the code no longer has
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-10
+  :observed_in: agent-harbor agents 0abed1535a (code reading, spec-vs-implementation audit ah-ds-a; not measured at runtime)
+  :area: =specs/Design-System/WebUI/auth.md= (AUTH-1, AUTH-3, AUTH-33, AUTH-34, AUTH-63, AUTH-90, AUTH-101)
+  :spec: =specs/Design-System/WebUI/auth.md= AUTH-1, AUTH-3, AUTH-33, AUTH-34, AUTH-63, AUTH-90, AUTH-101
+  :severity: low -- stale "today … fails" notes make a reviewer score passing pages as failing
+  :END:
+
+* Observed
+
+  The code at 0abed1535a has migrated the three pages: =DeviceVerificationView=, =InviteAcceptView= and
+  =VerifyEmailView= (webui/shared/src/components/sign-in/*.tsx) all render =SignInShell= (mark, 384 px card, =h1=
+  heading in the card), use =SignInMessage= tones from =--status-*=, and use =.btn= (Manrope) with =.btn-primary=,
+  whose label is =var(--action-primary-text)= = =--text-inverse= (webui/app/src/app.css:2525-2530@0abed1535a).
+  =HostedRouteUnavailable= uses =btn btn-primary= (webui/app/src/components/platform/HostedOnlyRoute.tsx:47@0abed1535a).
+
+* Expected
+
+  The spec still says, at 0abed1535a:
+  - auth.md:61-63 (AUTH-1): "Today the device, invite and verify pages use their own frame (448 px, `p-8`, a mono brand-cyan "Agent Harbor" text instead of the mark): **fails** until migrated."
+  - auth.md:70-71 (AUTH-3): "today "Approve a Device" is a subtitle under the logo".
+  - auth.md:142-143 (AUTH-33): "today `text-white` on `--brand-primary`: 1.26:1 in dark, 3.7:1 in light: **fails**".
+  - auth.md:149-151 (AUTH-34): "today `border-green-800 bg-green-900/20`, `border-red-800 bg-red-900/20`".
+  - auth.md:220-221 (AUTH-63): "Its button label is `text-black` on `bg-brand` today".
+  - auth.md:263-265 (AUTH-90): "today the device, invite and verify pages set buttons and links in mono: fails".
+  - auth.md:274-275 (AUTH-101): "the device page's `text-white` and the not-available page's `text-black` both move to `--text-inverse`".
+  Proposed: drop these "today" clauses (keep the requirements), and update the "Surfaces" table date ("code checked 2026-11-21").
+
+* Evidence
+
+  Read of the Views listed and the spec lines above. =grep -n "text-white\|text-black\|green-800\|red-800\|font-mono" webui/shared/src/components/sign-in/*.tsx webui/app/src/components/platform/HostedOnlyRoute.tsx= finds only =font-mono= on the device code/name/fingerprint (allowed by AUTH-90). Inferred from code reading.
+
+* Reproduction / test idea
+
+  Spec edit; then a reviewer run of =states-auth= scores AUTH-1/3/33/34/63/90 as passing.
+
+* Related
+
+  baseline-review.md states-auth items 1-2 (the pre-migration captures).

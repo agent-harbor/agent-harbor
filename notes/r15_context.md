@@ -6,7 +6,7 @@
 
 ## Key specs/docs
 
-- `milestones/R15.status.md` — milestone/verification checklist (M1 done, M2 done, M3–M5 pending)
+- `docs/archive/milestone-status/R15.md` — milestone/verification checklist (M1 done, M2 done, M3–M5 pending)
 - `specs/CLI.md` — `ah task` spec; browser automation explicitly excluded for R15
 - `specs/Scenario-Format.md` — scenario YAML structure
 - `AGENTS.md` — repo-specific contributing/testing notes

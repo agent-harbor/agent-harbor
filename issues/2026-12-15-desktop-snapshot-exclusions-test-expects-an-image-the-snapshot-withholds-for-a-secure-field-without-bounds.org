@@ -1,0 +1,40 @@
+#+TITLE: The desktop snapshot exclusions test expects an image that the snapshot withholds for a secure field without bounds
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-15
+  :observed_in: agent-harbor @ 61cf092f1f and fd7f40eeac
+  :area: crates/ah-cli/tests/desktop_snapshot_cli.rs (=ah_desktop_snapshot_applies_the_configured_exclusions=), the snapshot's secure-field redaction
+  :kind: test-failure
+  :severity: low
+  :END:
+
+* Observed
+
+  =ah-cli::desktop_snapshot_cli ah_desktop_snapshot_applies_the_configured_exclusions=
+  fails on Linux (arch host, guiassert desktop):
+
+  - the snapshot of the fixture login window succeeds: =status=
+    =captured=, =redactions.secureFields= 1, the fixture password is not
+    in stdout;
+  - it reports =redactions.pixelsWithheld= =secure-field-without-bounds=
+    and writes no file at =--image=;
+  - the test then panics at =desktop_snapshot_cli.rs:181:70=
+    (=--image was written: NotFound=).
+
+  Three runs at plain agents =61cf092f1f=: two failed this way; one failed
+  earlier, when the fixture app opened no window within 30 s
+  (=ah-private-desktop/src/scene.rs:126=). Four runs at =84de153bb465=
+  (computer-use, landed in =fd7f40eeac=) failed the same way.
+
+* Expected
+
+  Either the fixture's secure field reports accessibility bounds, so the
+  snapshot masks it and writes the image, or the test accepts a snapshot
+  that withholds every pixel when a secure field has no bounds.
+
+* Notes
+
+  The failure withholds more, never less: with no bounds for the secure
+  field the snapshot writes no pixels at all.

@@ -60,31 +60,14 @@ desktop app's AppImage is the only package electron-builder builds for Linux.
 
 ## Migration Steps
 
-### From the APT, YUM, Arch or Alpine repository
+### A development machine with an earlier package
 
-**No action is needed.** The next `apt upgrade`, `dnf upgrade`, `pacman -Syu` or `apk upgrade`
-moves an earlier `agent-harbor` to the new one with its two components, as an ordinary upgrade: the
-AgentHarborFS files pass to `agent-harbor-fs`, a snapshot socket you enabled stays enabled, and no
-removal script runs. A host where `dnf` had chosen electron-builder's `agent-harbor` 0.6.17-1
-upgrades to the nFPM one the same way; `/opt/Agent Harbor/` is removed with it, and an AppArmor
-profile its install script left at `/etc/apparmor.d/agent-harbor-gui` is removed too.
-
-### From agent-harbor-cli
-
-Install `agent-harbor`. It conflicts with `agent-harbor-cli`, so the package manager replaces it in
-the same transaction (`dnf` asks for `--allowerasing` to remove the conflicting package):
-
-```bash
-sudo apt install agent-harbor                     # Debian, Ubuntu
-sudo dnf install --allowerasing agent-harbor      # Fedora, RHEL
-```
-
-The removal runs `agent-harbor-cli`'s final-removal script, which stops the snapshot daemon. Enable
-its socket again afterwards if you used it:
-
-```bash
-sudo systemctl enable --now ah-fs-snapshots-daemon.socket
-```
+The packages declare no relation to the packages Agent Harbor no longer builds, because no
+user ever installed them. On a development machine that still has `agent-harbor-cli`,
+`agent-harbor-gui`, or an `agent-harbor` from before the split into components, remove it by
+hand before installing `agent-harbor` (`sudo apt remove agent-harbor-cli`,
+`sudo dnf remove agent-harbor-cli`, and likewise for the others), then enable the snapshot
+daemon's socket again if you used it (`sudo systemctl enable --now ah-fs-snapshots-daemon.socket`).
 
 ### On a host without a display (a server or CI)
 

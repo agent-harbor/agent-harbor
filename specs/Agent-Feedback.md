@@ -1,7 +1,7 @@
 ---
 title: Agent Feedback Subsystem
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-12-16
 ---
 
 <!-- cspell:ignore prenents implemneted configurators -->
@@ -38,6 +38,11 @@ covers four orthogonal concerns:
 > bindings within those SDKs — they are part of the SDK delivery, not a
 > thing called "the SDK" on their own.
 
+How an agent writes a question that saves the operator's time (the story,
+the evidence, rich media, the lightest form, asking asynchronously) is the
+guide [ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md);
+this spec defines what it relies on.
+
 The REST endpoints that back this design live in
 [REST-Service/API.md §Feedback](REST-Service/API.md#feedback). The execution
 narrative — where in the long-horizon loop feedback fits — lives in
@@ -63,6 +68,81 @@ durable record — the agent's audit trail must remember what the user was
 shown and what they decided. The feedback subsystem exists to support
 all of that with one shape, so the TaskOrchestrationSDK is small, the WebUI has one
 renderer, and the server has one set of endpoints.
+
+## Authoritative requirements
+
+Stated by the operator on 2026-12-16, relayed by agy-cloud-mgr (operator-requests
+ledger R78 and R79). Namespace `AFB`. Only the operator changes these; the design
+below serves them.
+
+### AFB-AREQ1: A request carries the files it mentions, shown in a sidebar
+
+Every file a feedback request's content mentions is packaged with the request as a
+snapshot, and every surface that shows the request lists those files in a sidebar
+beside the form and opens one when its mention is clicked. Operator, verbatim: "Is it
+possible to create some kind of automation that will package all mentioned files in
+the HTML document with the submitted question, so we can implement some kind of
+sidebar where I will be able to display the mentioned files?" _Why:_ a decision page
+cites code, specs and diffs, and the person deciding must read them without leaving
+the page or finding the files by hand. _Observed:_ a request whose page cites five
+files lists five snapshots in the sidebar, and clicking each mention opens its file at
+the cited lines.
+
+### AFB-AREQ2: Mentions are found by the workspace's file-name recognizer, in plain text too
+
+A mention is any path-shaped token in the page's visible text, plain or quoted prose
+as well as code, recognized by the same whole-workspace file index that makes paths
+clickable in session output ([Clickable-Identifiers.md](Clickable-Identifiers.md)
+CLK-AREQ1, CLK-AREQ5, CLK-AREQ9). Text that names no file of the workspace is not a
+mention. Operator, verbatim: "I think files are quite often just mentioned as plain
+text or quoted. We need some kind of generic file name recognizer to find them. agent
+harbor itself has a similar spec. It looks for filenames within the whole workspace".
+_Why:_ agents cite files the way they write, and one recognizer keeps the feedback
+form and the session viewers from disagreeing about what a path is. _Observed:_ a page
+citing `link_resolver.rs`, `"specs/Agent-Feedback.md"` and `ask/tui.nim:10-20` in
+prose packages all three; English prose and names of missing files package nothing.
+
+### AFB-AREQ3: Requests work across hosts
+
+A request asked from any host of a deployment, whatever executor or machine the
+asking session runs on, reaches the surfaces that serve it with all its content and
+referenced files, and its answer, comments and revisions come back to that session.
+Operator, verbatim: "Please note that the solution we are developing here must work
+across the fleet". _Why:_ the person answering works in one place while the askers
+run everywhere. _Observed:_ a request asked from a remote executor shows its
+snapshots in the WebUI, and its answer reaches the session there.
+
+### AFB-AREQ4: A comment reaches the asker without answering the request
+
+The comment field of every feedback surface can send a message to the session that
+asked, without answering: the request stays pending, and the comment is delivered to
+that session in real time on its notification channel
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) ANC-AREQ7). Operator,
+verbatim: "The 'Comment' strip at the bottom of each question should allow me to send
+a message to the agent that posted the question without answering it." _Why:_ a
+question that lacks something is cheaper to fix by asking the agent than by answering
+it badly. _Observed:_ a comment on a pending request shows on the session's
+`ah agent notifications` within seconds, and the request is still pending.
+
+### AFB-AREQ5: The asker revises a pending request in place, and every surface reloads it
+
+The session that asked can replace a pending request's question, options, content
+and referenced files in place; each replacement is a new revision of the same
+request, and every surface showing it reloads to the new revision at once, keeping
+what the person had typed in fields the revision did not change. Operator, verbatim:
+"The agent should be able to edit in place the question which should result in
+automatic reloading in the UIs". _Why:_ a clarified question keeps its place, its
+comment thread and the person's draft, instead of arriving as a second request.
+_Observed:_ revising an open request reloads it in the WebUI and the terminal client
+within a second, with revision 2 shown and the draft in an unchanged field kept.
+
+### AFB-AREQ6: FastHTML supports `<video>` and allows author scripting
+
+The portable subset (FastHTML) supports `<video>` (and `<source>`, with standard playback/poster attributes) so video-review questions render without falling back to web-only, and allows inline/content-directory `<script>` so forms whose interactivity strongly improves a decision remain portable. Operator, 2026-12-18 (`q-20261217T231142-49bb0b`), verbatim: "I think it's important that videos are supported in FastHTML As I said previously, scripting should also be allowed." (Extending UIK-AREQ4, 2026-12-17: agents still prefer declarative markup/charts by default and use script only when interactivity strongly enhances decision-making.) _Why:_ short screen recordings and interactive parameter controls are often the fastest way for an operator to verify a change; forcing them out of FastHTML blocks native and terminal review. _Observed:_ `<video>` with local/content-directory sources and inline/local `<script>` pass `validatePortableForm` (external script URLs and unknown `ah-` classes remain violations), `notice-video` and `chart-with-control` validate as portable, and FastHTML renders `<video>` (poster/frame preview + playback/open controls) and runs sandboxed form scripts.
+
+### AFB-AREQ7: FastHTML supports `<audio>` and safe inline/file `<svg>` via modular add-on capabilities
+
+The portable subset (FastHTML) supports `<audio>` (and `<source>`, with `controls`, `preload`, `muted`, `loop`, `src`, `type`) so audio-review questions render without falling back to web-only, and admits a safe vector subset of SVG, inline `<svg>` and `<img>` whose source is an SVG file of the content directory or a `data:image/svg+xml` URL, rendered by an existing mature in-process SVG library. Audio, video and SVG are add-on modules of the FastHTML runtime: a client app compiles in only the ones it needs, and a client without one treats a form that uses it as it treats a non-portable form. Operator, 2026-12-18 (R98), verbatim: "The FastHTML runtime also needs to support audio. If it can support SVG with reasonable performance through existing mature libraries, this is on the table too" and "it can benefit from a modular implementation where audio, video and SVG are add-on modules that don't have to be compiled in all client apps". _Why:_ spoken notes, sound regressions and diagrams are often the shortest evidence for a decision, and a vector diagram stays sharp at every size and theme; keeping the media modular keeps small clients small. _Observed:_ `<audio>` and `<source>` with content-directory or `data:` sources, an inline `<svg>` diagram of the safe subset, and `<img src="diagram.svg">` pass `validatePortableForm`, while an external (`http:`, `https:`, `javascript:`) media source, `<script>`, `<foreignObject>`, animation elements, `<filter>`, an external `<image>` and any `on*` attribute inside `<svg>` each report a violation; the `notice-audio` and `inline-svg-diagram` fixtures validate as portable.
 
 ## Feedback types
 
@@ -676,6 +756,119 @@ user's surface without the agent knowing where it runs
 The TaskOrchestrationSDK (and AgentHarborSDK) hides the distinction — callers always pass a local
 path or an inline string; the SDK uploads if needed.
 
+## Referenced files
+
+_Serves: AFB-AREQ1, AFB-AREQ2, AFB-AREQ3._ ☐ Proposed, not built.
+
+A request's content directory holds a snapshot of every file its page mentions, and
+the request lists them, so a surface can show them in a sidebar beside the form:
+
+```
+.ah/feedback/{taskId}/{feedbackId}/
+├── index.html              # mentions rewritten as links into files/
+├── files/                  # one snapshot per referenced file or diff
+│   ├── ah-recorder--src--link_resolver.rs
+│   ├── 3f2a9c1e04b7--specs--Agent-Feedback.md
+│   └── diff-3f2a9c1e04b7.diff
+└── …
+```
+
+**The list.** A request carries `referencedFiles` (on the wire, §1 of the wire
+contract), and the content directory's manifest `request.json` carries the same list
+as `referenced_files`, so a client that reads the directory alone (a terminal client,
+the fleet's file-based question tooling) needs no server call. Each entry:
+
+| Field       | Meaning                                                                                                          |
+| ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| `id`        | the entry's id within the request (`f1`, `f2`, …)                                                                |
+| `label`     | the name to show: the workspace-relative path, or the path as cited                                              |
+| `origin`    | where the snapshot was taken: `<host>:<path>`, `<host>:<repo>@<rev>:<path>`, or `<host>:<repo>@<rev>` for a diff |
+| `rev`       | the revision, for a file read at a commit or a diff (optional)                                                   |
+| `lines`     | `[start, end]`, the cited lines (optional; one line is `[n, n]`)                                                 |
+| `kind`      | `file` or `diff`                                                                                                 |
+| `src`       | the snapshot, `files/<slug>`, relative to the content directory                                                  |
+| `size`      | the size of the original in bytes                                                                                |
+| `truncated` | `true` when the snapshot holds only the first part of a larger file (optional)                                   |
+
+A file cited several times is snapshotted once; each distinct line range is its own
+entry pointing at the same `src`. A snapshot is the file as it was when the request
+was created (or revised), not a live link: the person decides on what the agent saw.
+
+**Recognizing mentions.** The executor that creates the request recognizes mentions
+with the file-index source of the identifier registry
+([Clickable-Identifiers.md § Registry sources](Clickable-Identifiers.md#registry-sources);
+`WorkspaceIndex`, `scan_path_tokens` and `resolve_token` in
+`crates/ah-recorder/src/link_resolver.rs`): the index of the whole workspace,
+`basename -> [workspace-relative paths]`, honoring the VCS and Agent Harbor ignore rules
+(`.git`, `target`, `node_modules`, build caches, dotfiles), already built per
+`(session, snapshot)` for the session viewers. It does not build a second index.
+
+- **Where it looks.** Every visible text node of the page: prose, quoted strings
+  (single, double, backtick), parenthesized paths and `code`/`pre`. It skips text that
+  is already a link (`a`), the document head, `style`, `script` and form controls
+  (`textarea`, `select`/`option`, `button`), and attributes.
+- **What is a token.** Whitespace-separated words (and quoted spans that hold a space)
+  with surrounding quotes, brackets and sentence punctuation trimmed, and a location
+  suffix split off: `:line`, `:line:col`, `:start-end`, `(line)`, `#Lline`,
+  `#Lstart-Lend`. URL schemes, flags (`--foo`) and words with neither a `/` nor an
+  extension holding a letter are never looked up, as in session output.
+- **Resolution.** Filename-first lookup of the token's basename, then the prefix
+  filter (a candidate must end with the cited `…/dir/name`), ranked cwd-first, then
+  paths the session modified, then shortest path, then lexicographic. A full citation
+  (absolute, `./`, `../`, `~/`, or a workspace-relative path under an ignored
+  directory) is checked with one `stat`. Zero candidates leave the text inert; several
+  package the first-ranked and the create call reports the token as ambiguous with the
+  number of candidates.
+- **Other spellings.** `file://<path>`; a path on another host,
+  `sshfs://<host>/<path>[:line]` and `<host>:<path>`, read through that host's
+  executor; `<repo>@<rev>:<path>`, read with `git show <rev>:<path>`, and a bare
+  `<repo>@<rev>` followed in the same block by a path, which reads that path at the
+  revision. A repository is a workspace root or a repository directly inside one.
+- **Explicit attachments.** The create call (and the SDK wrappers) take
+  `attachFiles` (paths, each with an optional range) and `attachDiffs` (revisions,
+  `git show <rev>`), packaged whether or not the page mentions them. An explicit
+  attachment that cannot be packaged fails the create call; a mention that cannot is
+  reported and left inert.
+
+**Safety.** Packaging never reads a file the denylist matches, and checks it before
+any byte is read, on whichever host the file lives:
+
+- names `.env*`, `*.age`, `*secret*`, `*token*`, `*key*`, `*.pem`, `*.p12`,
+  `*credentials*`; directories `*secret*`, `*credentials*`, `.ssh`; anything under the
+  user's `~/.ssh/` or `~/.config/`;
+- a diff omits the denylisted paths it touches (each reported), rather than carrying
+  their changes;
+- a file with a NUL byte in its first 8 KiB is binary and skipped;
+- a snapshot is capped at 512 KiB (the rest cut at a line boundary, `truncated: true`)
+  and a request's snapshots at 5 MiB, inside the content caps of
+  [Security and abuse](#security-and-abuse); a file past the total cap is skipped.
+
+The create call returns what it packaged and, for every mention it did not package,
+why (`blocked`, `binary`, `cap`, `not found`, `ambiguous`), so the agent can fix the
+page before the person sees it.
+
+**Links in the page.** Each packaged mention is wrapped in place as
+`<a class="ah-file-ref" href="files/<slug>">…</a>`, with `#L<start>-L<end>` (or
+`#L<n>`) when lines were cited. The link is inside the portable subset (an `a` with
+`class` and an `href` into the content directory), so rewriting never makes a portable
+form non-portable. A surface opens an `ah-file-ref` link in its sidebar, scrolled to
+and highlighting the cited lines, instead of navigating the form away; the sidebar also
+lists the entries no mention links to (explicit attachments, diffs).
+
+**Across hosts.** When the asking session runs on another executor, the executor
+packages the files where they are, before the content is uploaded
+([Two ways to populate the directory](#two-ways-to-populate-the-directory)), so the
+server never reaches into the executor's workspace for them. The upload publishes
+the request only when the whole directory, `files/` included, is in place: a surface
+never shows a request whose snapshots are partly missing.
+
+_Observed by:_ a request created from a page citing a bare file name, a quoted path, a
+partial suffix with a range, a path on another host and a commit lists each in
+`referencedFiles` with its snapshot; English prose, flags, URLs and missing names
+package nothing; a denylisted file, a binary file and a file over the cap are blocked,
+skipped and truncated as above; the rewritten page validates as portable; clicking a
+mention in the WebUI opens the sidebar at the cited lines.
+
 ## Iframe rendering and the `postMessage` protocol
 
 The WebUI renders every feedback content directory inside a **sandboxed
@@ -765,10 +958,11 @@ The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 
 ### Parent → iframe messages
 
-| `type`             | Payload                                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------ | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ah.feedback.init` | `{ taskId, feedbackId, locale, theme: "dark" \| "light", themeId?, tokens?, font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `theme` is the WebUI theme's base, dark or light, as before. `themeId` (optional) is the theme's id (`dark`, `light`, `fjord`, `daylight`, …; [Themes.md](Design-System/Themes.md)). `tokens` (optional) maps the kit's `--ah-*` tokens to their values resolved in that theme (CSS colours, e.g. `{ "--ah-page": "#353c4a", "--ah-brand": "#88c0d0" }`); the kit sets them on its root, so the page matches every theme, not only the two bases. A page or kit that ignores `themeId` and `tokens` keeps working from `theme`. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it (nor `themeId` or `tokens`); the kit then keeps its fallback sans and its own dark/light tokens. |
-| `ah.feedback.echo` | `{ message: string }`                                                                | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `type`              | Payload                                                                              | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.init`  | `{ taskId, feedbackId, locale, theme: "dark" \| "light", themeId?, tokens?, font? }` | Sent immediately after the iframe posts `ready` (once the WebUI's font is read). Carries the context the page needs to render. `theme` is the WebUI theme's base, dark or light, as before. `themeId` (optional) is the theme's id (`dark`, `light`, `fjord`, `daylight`, …; [Themes.md](Design-System/Themes.md)). `tokens` (optional) maps the kit's `--ah-*` tokens to their values resolved in that theme (CSS colours, e.g. `{ "--ah-page": "#353c4a", "--ah-brand": "#88c0d0" }`); the kit sets them on its root, so the page matches every theme, not only the two bases. A page or kit that ignores `themeId` and `tokens` keeps working from `theme`. `font` is `{ family, weight, data: ArrayBuffer }`, the WebUI's sans face, which the page's opaque origin cannot fetch itself; the kit adds it. `font` is optional: the WebUI sends `init` without it when it cannot read the font, and an older WebUI never sends it (nor `themeId` or `tokens`); the kit then keeps its fallback sans and its own dark/light tokens. |
+| `ah.feedback.theme` | `{ theme, themeId?, tokens? }`                                                       | ✓ Implemented (UIK-M2, [Design-System/UI-Kit.md](Design-System/UI-Kit.md#how-the-tokens-arrive)): the theme part of `init`, sent again whenever the WebUI's theme changes while the form is open. The kit applies it as it applies `init`'s, replacing the previous theme's tokens, and then runs the page's `AhFeedback.onTheme` handlers; a page that ignores it keeps the theme it opened with.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `ah.feedback.echo`  | `{ message: string }`                                                                | Optional debug hook for round-trip testing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Helper library
 
@@ -816,16 +1010,29 @@ form creating agent must learn how to use our tooling.").
 Next to the helper, the server serves a **kit** that makes a well-designed
 form the short path, without hiding plain HTML:
 
+✓ Implemented (UIK-M2, 2026-12-17): the kit is the Question Kit layer of the shared UI kit,
+[Design-System/UI-Kit.md](Design-System/UI-Kit.md), which defines its tokens,
+controls and classes once for question forms and extension pages; this
+section keeps what is particular to a form. `feedback-kit.css` is the
+foundation's document build followed by the question layer
+(`assets/feedback-kit/question-layer.css`), and `feedback-client.js` draws
+with the foundation's chart module.
+
 - **`GET /api/v1/feedback-kit.css`** carries:
-  - the WebUI's design tokens for both base themes, switched by the `theme`
-    the parent sends in `ah.feedback.init`, and overridden by the theme's
-    resolved `tokens` when the parent sends them (every WebUI theme);
+  - the WebUI's design tokens for both base themes, generated from the
+    themes, switched by the `theme` the parent sends in `ah.feedback.init`
+    (and `ah.feedback.theme`), and overridden by the theme's resolved
+    `tokens` when the parent sends them (every WebUI theme);
   - classless defaults for the native elements: text, headings, tables,
     inputs, selects, radios, checkboxes, sliders and buttons, looking like
     the WebUI's own controls;
-  - a few layout classes: `ah-stack`, `ah-row`, `ah-grid` (an auto-fit card
-    grid), `ah-card`, `ah-compare` (two or three candidates side by side at
-    equal scale), `ah-callout`, `ah-actions` (the submit row).
+  - the foundation's classes ([UI-Kit.md § Classes](Design-System/UI-Kit.md#classes)):
+    layout (`ah-stack`, `ah-row`, `ah-grid`, `ah-split`, `ah-card`,
+    `ah-compare`, `ah-callout`), tones (`ah-tone-<state>`), badges, tables,
+    headline figures and button variants;
+  - the question layer: the submit row (`ah-actions`), `[data-ah-title]`
+    hiding when hosted, the diff block (`ah-diff`), the annotation
+    affordances, and `ah-file-ref` with the referenced-files sidebar.
 
   An agent that writes plain semantic HTML and links the stylesheet gets a
   form that matches the WebUI.
@@ -836,11 +1043,18 @@ form the short path, without hiding plain HTML:
     values, typed by the control: numbers for `type=number|range`, booleans
     for checkboxes, arrays for multi-selects and repeated names.
   - `data-ah-required` blocks submit until the field is filled.
+  - `data-ah-choice`, on the controls that make up the answer's choice or on
+    an element containing them, marks the choice. A client that refuses an
+    empty answer reads it: when every marked control is empty and the comment
+    is empty, the answer says nothing and is refused (the fleet's questions
+    app, isonim-pm `spec/FastHTML-Ask.md` § 4.4). Agent Harbor's
+    clients accept the attribute and do not act on it yet.
   - Script is needed only for behaviour beyond that, such as a chart that
     redraws on a slider.
   - `AhFeedback.resize()` is automatic: the helper observes the body's size.
-- **A tiny chart helper**, `AhFeedback.chart(el, spec)`. It draws line, bar
-  and scatter charts as inline SVG in the kit's palette, both themes, from
+- **A tiny chart helper**, `AhFeedback.chart(el, spec)`, and its declarative
+  form `<figure data-ah-chart='…'>`, which needs no script. It draws line, bar
+  and scatter charts as inline SVG in the kit's palette, every theme, from
   `{type, x, series:[{name, values}], xLabel, yLabel}`. Plotting data, the
   most common custom content, then needs no library. Any other library must
   be inside the content directory, because the CSP forbids CDNs
@@ -851,9 +1065,13 @@ form the short path, without hiding plain HTML:
   - a chart with a control;
   - three designs to compare;
   - a confirmation with a diff and a diagram;
-  - a notice with a video.
+  - a notice with a video;
+  - a portable decision: numbers, a declarative chart, a table and a choice,
+    written with the kit's classes only.
 
-  An agent starts from the nearest template.
+  An agent starts from the nearest template. Only the portable decision is
+  inside the portable subset; the others need a script, nested pages or a
+  video, which the WebUI renders and a native client cannot.
 
 - **Learning cost.** The kit is optional, and plain HTML with hand-written
   `postMessage` keeps working. Its whole reference is one short page,
@@ -877,8 +1095,11 @@ without starting a web view. Such a client translates a portable form into its
 own controls, so the form appears as fast as the rest of its screen and
 looks like the client.
 
-The subset is the feedback kit plus static content, with no script of the
-form's own:
+The subset is the feedback kit plus static content, `<video>` and `<audio>`
+media, the safe vector subset of SVG (AFB-AREQ7), and optional inline/content-directory `<script>` (per AFB-AREQ6 and UIK-AREQ4:
+declarative markup and declarative charts stay the default; author script is
+allowed when interactivity strongly improves the operator's decision, and
+external script URLs remain disallowed):
 
 - **Elements.**
   - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
@@ -886,15 +1107,22 @@ form's own:
     `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
     `figcaption`.
   - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
-  - Media: `img`, whose source is a file of the content directory or a
-    `data:` URL; `a`, which opens outside the form.
+  - Media: `img`, `video`, and `source`, whose source is a file of the content
+    directory or a `data:` URL (with `controls`, `poster`, `muted`, `loop`,
+    `playsinline`, `autoplay`, `width`, `height`, `type`); `a`, which opens
+    outside the form, except `a` with class `ah-file-ref` and an `href` into
+    `files/`, which opens the referenced file in the client's sidebar
+    ([Referenced files](#referenced-files)).
+  - Scripting: `script` (inline or referencing a file inside the content
+    directory; no external URLs), run within the surface's sandbox.
   - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
     `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
     `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
 - **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
   `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
-  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
-  `rowspan`, `open`, `style`.
+  `data-ah-choice`, `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`,
+  `poster`, `controls`, `muted`, `loop`, `playsinline`, `autoplay`, `width`,
+  `height`, `href`, `colspan`, `rowspan`, `open`, `style`.
 - **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
   Author CSS, in a `<style>` element or a `style` attribute, is limited to:
   - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
@@ -909,15 +1137,39 @@ form's own:
   child combinations. There are no `@import` rules, animations, transitions,
   fixed or absolute positioning, or pseudo-elements.
 
+- **Media & vector graphics (AFB-AREQ7).** `audio`, with `source`, whose
+  source is a file of the content directory or a `data:` URL (`controls`,
+  `preload`, `muted`, `loop`, `src`, `type`). Inline `svg` limited to the
+  safe vector subset: the elements `svg`, `g`, `rect`, `line`, `polyline`,
+  `polygon`, `circle`, `ellipse`, `path`, `text`, `tspan`, `defs` and
+  `clipPath`; geometry, paint, stroke, text and transform presentation
+  attributes (`viewBox`, `preserveAspectRatio`, `clipPathUnits`, `xmlns`,
+  `x`, `y`, `x1`–`y2`, `cx`, `cy`, `r`, `rx`, `ry`, `d`, `points`, `dx`, `dy`,
+  `fill`, `stroke` and the `stroke-*` attributes, the opacities, `transform`,
+  `text-anchor`, `dominant-baseline`, the `font-*` attributes and
+  `clip-path`), plus `id`, `class`, `role`, `aria-label` and `aria-hidden`.
+  Inside `svg` there is no `script`, `foreignObject`, animation (`animate*`,
+  `set`), `filter`, `image`, other external reference, or `on*` attribute. An
+  `img` may show an SVG file of the content directory or a
+  `data:image/svg+xml` URL. A client renders these through add-on modules
+  (audio, video and a modular in-process SVG add-on built on a mature
+  library), compiled in only where needed; a client without the module shows
+  the form as it shows a non-portable one.
 - **Charts.** A chart is written declaratively, as
   `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
   with the spec of `AhFeedback.chart`, so a portable form needs no script to
   plot data.
 
-**The definition lives here, and a validator applies it.** The server serves
-the subset as a machine-readable allowlist (`GET
-/api/v1/feedback-portable-subset.json`) and validates a request's content
-directory against it on creation. It records `portable: true`, or `false`
+**The definition lives here, and a validator applies it.** ✓ The allowlist
+and the validator exist (UIK-M2): `assets/feedback-kit/feedback-portable-subset.json`,
+generated from `FEEDBACK_PORTABLE_SUBSET`, and `validatePortableForm`
+(`webui/shared/src/lib/feedback-portable-subset.ts`). The allowlist adds to the
+lists above the UI kit's classes ([Design-System/UI-Kit.md § The portable subset](Design-System/UI-Kit.md#the-portable-subset)),
+the ARIA states the kit styles and `role`, and the page skeleton (the kit's
+stylesheet and helper); an `ah-` class the kit does not define is a violation.
+☐ Proposed, not built: the server serves the subset as a machine-readable
+allowlist (`GET /api/v1/feedback-portable-subset.json`) and validates a
+request's content directory against it on creation. It records `portable: true`, or `false`
 with the first violations (element, attribute, property or selector, with
 the file and line). The fork that authors a form targets the subset by
 default and runs the validator before creating the request
@@ -933,10 +1185,16 @@ violations, so an author who meant to stay portable sees why it did not.
 The WebUI keeps rendering every form in its sandboxed iframe, portable or
 not; nothing in this subsection changes how the WebUI renders a form.
 
-_Observed by:_ every kit template validates as portable; a test form using
-each element, attribute and CSS property of the allowlist validates as
-portable, and adding a script element, a disallowed property or a disallowed
-selector makes it non-portable, with that violation reported.
+_Observed by:_ every kit template validates with its updated verdict under
+AFB-AREQ6 (`portable-decision`, `notice-video`, and scripted templates with
+allowed CSS/markup validate as portable; disallowed external script URLs,
+disallowed CSS properties or selectors, and unknown `ah-` classes report
+violations); a test form using each element, attribute and CSS property of the
+allowlist (including `<video>`/`<source>` and inline `<script>`) validates as
+portable. Under AFB-AREQ7 the `notice-audio` and `inline-svg-diagram` fixtures
+validate as portable, while an external `<audio>` source and an `<svg>` holding
+`foreignObject`, `script`, `filter`, an external `image` or an `on*` attribute
+each report a violation.
 
 ### Who authors a custom form: a forked sub-agent
 
@@ -949,8 +1207,9 @@ request), it does not author the content itself:
 
 1. It **forks** itself into a sub-agent. The fork inherits the session's
    context, so it knows what is being asked and why.
-2. The fork receives the kit's reference (`feedback-kit.md`) and the
-   templates.
+2. The fork receives the kit's reference (`feedback-kit.md`), the
+   templates and the authoring guide
+   ([ah-lib/guides/Authoring-Questions-For-Operators.md](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
 3. The fork writes the content directory, checks it, and creates the request.
    It targets the portable subset
    ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
@@ -1036,6 +1295,74 @@ Error / timeout branches:
   ([Communication-Channels.md §Withdrawal retracts the delivery](Communication-Channels.md#withdrawal-retracts-the-delivery)).
 - The user can dismiss the iframe (`ah.feedback.cancel`) without
   submitting. The request stays `pending` and can be answered later.
+
+## Comments and in-place revisions
+
+_Serves: AFB-AREQ3, AFB-AREQ4, AFB-AREQ5._ ☐ Proposed, not built.
+
+**A comment does not answer.** Every surface that shows a pending request has a
+comment strip below the form. Sending it records a comment on the request and leaves
+the request `pending`; the response, when it comes, is still given with
+`POST /respond`. A comment is
+
+```json
+{ "id": "c-01JF…", "ts": "2026-12-16T12:30:00Z", "author": "user" | "agent",
+  "by": "alice@acme.dev", "surface": "webui" | "tui" | "editor" | "<channel>",
+  "revision": 1, "text": "Which commit is this measured on?" }
+```
+
+kept in order with the request (`GET /api/v1/tasks/{tid}/feedback/{fid}/comments`;
+`POST` the same path with `{text}` adds one) and mirrored into the content
+directory's `comments.jsonl`, one comment per line, for clients that read the
+directory. A comment's `revision` is the revision the person was looking at.
+
+**Delivery.** A person's comment is delivered to the asking session on its
+notification channel as a class 3 event of kind `feedback.commented`
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md)), with the follow-up
+`ah feedback show <id> --comments`. As with `session.messaged`, the event quotes the
+comment (at most 160 characters) only in a frame that names the commenter the hub
+vouches for and marks the text as that person's words, data rather than instructions;
+otherwise it is a pointer alone. A session with no active channel gets the comment on
+its next turn through the durable inbox, as a response would. `ah feedback show <id>`
+prints the thread whenever there is one, and `--comments` asks for it explicitly; the
+JSON form always has `comments`.
+
+**A revision replaces the request in place.** The asking session (its task's
+credentials) can revise a pending request:
+
+```
+PATCH /api/v1/tasks/{taskId}/feedback/{feedbackId}
+{ "revision": 1, "question"?: "…", "options"?: [...], "attachments"?: [...],
+  "contentDir"?: "…", "attachFiles"?: [...], "attachDiffs"?: [...], "note"?: "Measured on 3f2a9c1." }
+
+→ 200 { "id": "fb-…", "revision": 2, "updatedAt": "…", "portable": {...}, "referencedFiles": [...] }
+```
+
+- `revision` is the revision the agent revised from; a stale one is `409` with the
+  current revision. A request that is not `pending` (responded, expired, withdrawn) is
+  `409` and stays as it was.
+- The new content is staged beside the old and swapped in by renames, every entry but
+  `comments.jsonl`, with the request record last, so a reader never sees half of a
+  revision. The referenced files are packaged again from the new page, the portable
+  check runs again, and the comment thread is kept. A `note` is appended to the thread
+  as the agent's comment, so the person sees what changed.
+- The revision is recorded in the audit trail (`* Feedback Log`, a `Revision 2` entry)
+  and announced to every surface showing the request as the SSE event
+  `feedback_updated` with the new revision.
+
+**Surfaces reload without losing the draft.** On `feedback_updated` a surface
+reloads the request at the new revision, the iframe or the native form, and restores
+what the person had entered into each field whose `name` and control type the new
+revision still has; a field the revision removed drops its value, and a field whose
+options changed keeps the value only if it is still an option. A response carries the
+revision it was given on, and a response to a stale revision is `409`, so the person
+sees the new revision before an answer to the old one is recorded.
+
+_Observed by:_ a comment on a pending request appears on the session's
+`ah agent notifications` and in `ah feedback show --comments` while the request stays
+pending; a revision bumps `revision`, keeps the thread and appends the note, re-packages
+the referenced files, and reloads the WebUI and the terminal client with the draft of an
+unchanged field kept; revising a responded or withdrawn request is refused with `409`.
 
 ## Speculative exploration
 
@@ -1152,7 +1479,12 @@ Content-Type: application/json
   "timeout"?: "24h" | "30m" | ISO-8601 duration,
   "sessionId": "01HVZ6...",
   "context"?: { /* arbitrary JSON the WebUI can use for grouping */ },
-  "origin"?: { "channel": "launcher" }   // normally omitted: copied from the task
+  "origin"?: { "channel": "launcher" },  // normally omitted: copied from the task
+  "attachFiles"?: [{ "path": "src/foo.rs", "lines"?: [10, 40] }],
+  "attachDiffs"?: ["3f2a9c1"],
+  "autoAttach"?: true,                   // false: package only attachFiles / attachDiffs
+  "priorityBoost"?: false,               // the asker asks for one level sooner (never urgent)
+  "boostReason"?: "string"               // why, at most 160 characters; implies priorityBoost
 }
 
 → 201 Created
@@ -1170,9 +1502,17 @@ Content-Type: application/json
   "expiresAt": "2026-05-13T10:00:00Z",
   "origin": { "channel": "launcher" },        // the channel recorded on the request
   "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
-  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] }
+  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] },
+  "revision": 1,
+  "referencedFiles"?: [{ "id": "f1", "label": "crates/ah-recorder/src/link_resolver.rs", "origin": "host:/…/link_resolver.rs", "kind": "file", "src": "files/ah-recorder--src--link_resolver.rs", "size": 18211 }],
+  "packaging"?: [{ "mention": "config/.env.local", "outcome": "blocked", "reason": ".env*" }]
 }
 ```
+
+☐ `revision`, `referencedFiles` and `packaging` (proposed, not built): the
+request's revision ([Comments and in-place revisions](#comments-and-in-place-revisions)),
+the snapshots the executor packaged, and every mention or attachment it did not
+package with the reason ([Referenced files](#referenced-files)).
 
 ☐ `portable` (proposed, not built) is present when the request has a content
 directory. It reports whether the content conforms to the portable subset
@@ -1183,10 +1523,45 @@ and the first violations when it does not.
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
 a task with no recorded origin and a request without `origin` is `400`.
 
-☐ `sessionId` is required (operator, 2026-11-27; proposed, not built): every feedback request
+✓ `sessionId` is required (operator, 2026-11-27): every feedback request
 names the session that asks it, so an async request is an inbox item of that session, and
-a request without it is refused with `400`. The TypeScript and Python wrappers take the
-session id, and their callers pass the session they run in.
+a request without it is refused with `400`. The TypeScript and Python wrappers send the
+session they are given, else `AH_SESSION_ID`, and with neither refuse before calling the
+server.
+
+☐ `priorityBoost` and `boostReason` (operator, 2026-12-17, ledger R83; proposed, not
+built): the asking agent may ask the user to take this request one level sooner. The
+CLI form is `ah feedback create ... --priority-boost [--boost-reason "<why>"]`;
+`--boost-reason` implies the boost, and `--from-tool` also reads `priority_boost` and
+`boost_reason` from the tool call's payload. The reason is trimmed, its whitespace
+collapsed, and cut to 160 characters. The server records both on the request and
+returns them, and the inbox raises the request's item one level: `low` to `normal`,
+`normal` to `high`, a `high` item stays `high` and is marked boosted
+([Inbox-Prioritization.md → Next-Item Selector](Inbox-Prioritization.md#next-item-selector),
+"Agent asked"). A boost never reaches `urgent`: only the user sets that, on the
+session ([Session Priority](Inbox-Prioritization.md#session-priority)). The boost
+belongs to the one request; the session's own level is unchanged. A manager agent
+triaging the request before the user may clear it. Agents boost sparingly
+([Authoring Questions for Operators](../ah-lib/guides/Authoring-Questions-For-Operators.md)).
+
+☐ Two requests are raised by the server itself rather than sent to this endpoint
+(ah-manager-questions q6):
+
+- A request mirrored from a task handed off to another server names the session that
+  handed the task off. The agent that asked runs on the other server; here the hand-off
+  session stands for it, and the answer still reaches the agent through the relay.
+- A human-response wait's request ([Graph-Workflows.md](Graph-Workflows.md)) names no
+  session, because whoever starts a wait may run in none (a workflow node, an `ah exec`
+  script). So may any other request the server raises outside a session.
+
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
+
+☐ A request that names no session is still an inbox item (operator, 2026-12-04, q6:
+"They need to reach the inbox"). It is listed and answered like any other, and opens on
+its task's page. There the parts that need a session (the agent activity feed, the
+instructions composer, the terminal) are empty or absent, and the request's form works
+as usual ([Inbox-Prioritization.md → How the server serves it](Inbox-Prioritization.md#how-the-server-serves-it)).
+_Approved 2026-12-10 by ZK (ah-manager-questions q6: sessionless inbox requests)._
 
 ### 2. Upload content files (optional, remote agents)
 
@@ -1425,10 +1800,10 @@ durable audit trail; the database row is the index.
    Comment: Looks good, ship it.
 ```
 
-☐ **A reframed question** is a request a Manager's event fork creates while it evaluates
-an inbox item. The server stamps it with `reframes` (`inboxItemId`, `sessionId`,
-`requestId`), naming that item, and refuses a `reframes` naming any other
-([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
+**A reframed question** is a request a Manager creates for an inbox item. It carries
+`reframes` (`inboxItemId`, `sessionId`, `requestId`), which the Manager sends and the server
+checks names an item waiting in the organization's inbox; it is raised as the Manager's own
+session ([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
 
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render
@@ -1437,6 +1812,23 @@ it as a timeline.
 A request's speculative exploration (see "Speculative exploration") is part of
 the database row and is returned with the request, so it outlives the sessions
 it names.
+
+## Asynchronous questions from the LLM proxy
+
+With [`active-proxy.rewrite-sync-questions`](Active-Proxy.md#asynchronous-question-rewrite)
+on (AP-AREQ1), the LLM proxy rewrites an agent's blocking question tool call
+into a shell call of `<target-cmd> --tool <name>`, with the raw JSON arguments
+in `--payload-file <path> --unlink` (a `0600` file the target reads and
+removes) or on stdin (a here-document). `ah feedback create --from-tool` is the
+native target. It reads the payload, maps the tool's question shape
+(`AskUserQuestion` `questions[]` with `options[]`, `request_user_input`,
+`ask_question`) onto a `question` or `options` request of the session it runs
+in (`AH_SESSION_ID`), packages referenced files as any request does
+(AFB-AREQ1, AFB-AREQ2), and prints the request id, its status and the
+`ah feedback show --task <tid> <fid> --with-request` command to stdout. It
+exits 0 once the request is created. A payload's optional `priority_boost` and
+`boost_reason` become the request's `priorityBoost` and `boostReason`. The fleet
+adapter `fleet-ask submit-from-tool` has the same argument and output contract.
 
 ## Cross-references
 

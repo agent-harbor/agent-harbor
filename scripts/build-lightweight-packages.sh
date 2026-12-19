@@ -18,12 +18,20 @@
 #
 # M20: AI coding agents are in the separate agent-harbor-ai-tools package
 #
+# agent-harbor-archive-keyring: the keys the APT and YUM repositories are
+# signed with, as .deb and .rpm only (specs/Packaging.md § "The release key and
+# its keyring package"). Its files are built from the trusted keys in
+# packaging/keys/ (or AH_ARCHIVE_KEYS_DIR) by scripts/archive_keyring.py; it
+# needs no payload, so building it alone builds nothing with Nix.
+#
 # Usage:
 #   ./scripts/build-lightweight-packages.sh <format> [package] [output-dir]
 #
 # Arguments:
 #   format      Package format: deb, rpm, archlinux, or apk
-#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, or all
+#   package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools,
+#               agent-harbor-archive-keyring (deb and rpm only), or all (the
+#               keyring package with the others in deb and rpm)
 #   output-dir  Output directory (default: dist/)
 #
 # Examples:
@@ -43,9 +51,20 @@
 #               channel-bearing payloads (ah, ah-fs-snapshots-daemon,
 #               llm-api-proxy) come from. release.yml's build-linux sets
 #               release, so the published packages carry release builds.
+#   AH_ARCHIVE_KEYS_DIR - the trusted keys the keyring package carries
+#               (default: packaging/keys). Only scripts/build-test-repos.sh
+#               sets it, to the throwaway key its test repositories are
+#               signed with.
+#   AH_CLI_PAYLOAD_DIR - a directory holding the CLI binaries the Electron app
+#               carries (ah, ah-fs-snapshots-daemon, llm-api-proxy, oq,
+#               ah-mcp-connector); they are taken from it instead of built.
+#               build-linux sets it to the app's checked CLI (BPP-M2m).
 #
 #   $0 --print-payload-attributes prints each payload and the flake attribute
 #   it is built from, tab-separated, and builds nothing.
+#   $0 --print-payload-sources prints each payload and where it would come
+#   from (`dir <path>` from AH_CLI_PAYLOAD_DIR, or `nix <attribute>`),
+#   tab-separated, and builds nothing.
 #   $0 --print-version prints the package version the other modes would use
 #   (VERSION, else `git describe`, normalised), and builds nothing.
 
@@ -85,13 +104,15 @@ Usage: $0 <format> [package] [output-dir]
 
 Arguments:
   format      Package format: deb, rpm, archlinux, or apk
-  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools, or all
+  package     Package to build: agent-harbor, agent-harbor-fs, agent-harbor-ai-tools,
+              agent-harbor-archive-keyring (deb and rpm only), or all
               (default: agent-harbor)
   output-dir  Output directory (default: dist/)
 
 Environment Variables:
   VERSION   - Package version (default: derived from git describe)
   ARCH      - Package architecture (default: amd64)
+  AH_ARCHIVE_KEYS_DIR - the keys of agent-harbor-archive-keyring (default: packaging/keys)
 
 Examples:
   $0 deb                           # Build agent-harbor .deb
@@ -181,6 +202,54 @@ build_payload() {
   nix build ".#${attribute}" --print-out-paths --out-link "${staging_dir}/.gcroots/${attribute}"
 }
 
+# The payloads the Electron Linux app also carries, in its resources/cli/.
+# When AH_CLI_PAYLOAD_DIR names a directory, these are taken from it instead
+# of being built: release.yml's build-linux points it at the app's own CLI,
+# which `just unpack-electron-linux-x64-app` extracts from the
+# electron-linux-x64-app artifact and checks against the manifest's SHA-256
+# of each file. The unified packages then carry the CLI bytes the app was
+# built with by construction. Built again here, ah-portable-release had
+# other bytes than the app's, and the unified-package check failed v0.6.18
+# (issues/2026-12-07-ah-portable-release-is-not-byte-reproducible.org;
+# specs/Packaging.md § "WebUI embedding and verification", Build contract).
+# A named directory that lacks one of them is refused, never filled in by a
+# build.
+APP_CLI_PAYLOADS="ah ah-fs-snapshots-daemon llm-api-proxy oq ah-mcp-connector"
+
+# Where a single-binary payload comes from: `dir<TAB><path>` when
+# AH_CLI_PAYLOAD_DIR supplies it, else `nix<TAB><flake attribute>`. Exits 1
+# when AH_CLI_PAYLOAD_DIR is set and lacks an executable regular file for
+# one of APP_CLI_PAYLOADS.
+payload_source() {
+  local payload="$1"
+  if [[ -n "${AH_CLI_PAYLOAD_DIR:-}" && " ${APP_CLI_PAYLOADS} " == *" ${payload} "* ]]; then
+    local file="${AH_CLI_PAYLOAD_DIR}/${payload}"
+    if [[ ! -f "${file}" || -L "${file}" || ! -x "${file}" ]]; then
+      error "AH_CLI_PAYLOAD_DIR has no executable regular file ${payload}: ${AH_CLI_PAYLOAD_DIR}"
+      return 1
+    fi
+    printf 'dir\t%s\n' "${file}"
+  else
+    printf 'nix\t%s\n' "$(payload_attribute "${payload}")"
+  fi
+}
+
+# Stage the single-binary payload <name> into <staging>/bin/, from
+# AH_CLI_PAYLOAD_DIR or from its Nix build (payload_source).
+stage_binary_payload() {
+  local staging_dir="$1" payload="$2" source kind location output
+  source="$(payload_source "${payload}")" || exit 1
+  kind="${source%%$'\t'*}"
+  location="${source#*$'\t'}"
+  if [[ "${kind}" == dir ]]; then
+    info "  ${payload}: from ${location}"
+    cp "${location}" "${staging_dir}/bin/${payload}"
+  else
+    output="$(build_payload "${staging_dir}" "${payload}")"
+    cp "${output}/bin/${payload}" "${staging_dir}/bin/"
+  fi
+}
+
 # Collect portable binaries from Nix store
 # Creates a staging directory with all required files for packaging
 collect_binaries() {
@@ -198,13 +267,8 @@ collect_binaries() {
   info "Building and collecting portable binaries via Nix..."
 
   # Agent Harbor core binaries
-  local ah_portable
-  ah_portable=$(build_payload "${staging_dir}" ah)
-  cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
-
-  local daemon_portable
-  daemon_portable=$(build_payload "${staging_dir}" ah-fs-snapshots-daemon)
-  cp "${daemon_portable}/bin/ah-fs-snapshots-daemon" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" ah
+  stage_binary_payload "${staging_dir}" ah-fs-snapshots-daemon
 
   local agentharborfs_portable
   agentharborfs_portable=$(build_payload "${staging_dir}" agentharborfs-fuse)
@@ -219,24 +283,18 @@ collect_binaries() {
   cp "${agentharborfs_interpose_shim_portable}/lib/libagentharborfs_interpose_shim.so" "${staging_dir}/lib/"
 
   # LLM API proxy
-  local llm_api_proxy_portable
-  llm_api_proxy_portable=$(build_payload "${staging_dir}" llm-api-proxy)
-  cp "${llm_api_proxy_portable}/bin/llm-api-proxy" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" llm-api-proxy
 
   # oq, the Org query/schema CLI the TypeScript plan readers run, at the
   # revision Cargo.lock pins for org-query (static musl). It ships beside `ah`,
   # which names it in AH_OQ_BIN for the processes it starts.
-  local oq_portable
-  oq_portable=$(build_payload "${staging_dir}" oq)
-  cp "${oq_portable}/bin/oq" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" oq
 
   # The built-in SaaS connector server (static musl, built without the
   # test-only `test-hooks` feature). It ships beside `ah`, the only place the
   # Connector Tool Gateway starts it from (decision S,
   # specs/Department-SaaS-Connectors.md § The connector server).
-  local ah_mcp_connector_portable
-  ah_mcp_connector_portable=$(build_payload "${staging_dir}" ah-mcp-connector)
-  cp "${ah_mcp_connector_portable}/bin/ah-mcp-connector" "${staging_dir}/bin/"
+  stage_binary_payload "${staging_dir}" ah-mcp-connector
 
   # AI coding tools
   local ai_tools_portable
@@ -291,6 +349,21 @@ EOF
   ls -lh "${staging_dir}/bin/" | tail -n +2 | while read -r line; do
     echo "      ${line}"
   done
+}
+
+# The architecture-independent package of the repositories' signing keys.
+KEYRING_PACKAGE="agent-harbor-archive-keyring"
+
+# Build the keyring package's two files into <staging>/keyring/ from the
+# trusted keys (AH_ARCHIVE_KEYS_DIR, default packaging/keys/). archive_keyring.py
+# refuses a keys directory that breaks its rules (one <FINGERPRINT>.asc file
+# per key), so a misnamed or foreign file stops the build.
+collect_keyring() {
+  local staging_dir="$1"
+  local keys_dir="${AH_ARCHIVE_KEYS_DIR:-${PROJECT_ROOT}/packaging/keys}"
+  info "Building the archive keyring from ${keys_dir}..."
+  python3 "${SCRIPT_DIR}/archive_keyring.py" build "${keys_dir}" "${staging_dir}/keyring" >/dev/null
+  info "  trusted keys: $(python3 "${SCRIPT_DIR}/archive_keyring.py" fingerprints "${keys_dir}" | tr '\n' ' ')"
 }
 
 # Build a single package
@@ -377,6 +450,8 @@ build_package() {
     fi
   fi
   local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
+  # The keyring package's files, built by collect_keyring into the staging dir.
+  local KEYRING_DIR="${staging_dir}/keyring"
 
   # nfpm only expands env vars at top level, not in contents[].src paths.
   # Use sed to expand the specific variables we use in the config.
@@ -394,6 +469,7 @@ build_package() {
     -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
     -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
     -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \
+    -e "s|\${KEYRING_DIR}|${KEYRING_DIR}|g" \
     "${config_file}" >"${expanded_config}"
 
   # Build the package
@@ -404,14 +480,19 @@ build_package() {
 
   rm -f "${expanded_config}"
 
-  # Find the generated package
-  local pkg_file
+  # Find the generated package. The keyring package is architecture-independent:
+  # nFPM names it `all` in the .deb and `noarch` in the .rpm.
+  local pkg_file deb_arch="${arch}" rpm_arch="${arch}"
+  if [[ "${package}" == "${KEYRING_PACKAGE}" ]]; then
+    deb_arch="all"
+    rpm_arch="noarch"
+  fi
   case "${format}" in
   deb)
-    pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${arch}.deb" -type f -print -quit 2>/dev/null || true)
+    pkg_file=$(find "${output_dir}" -name "${package}_${version}*_${deb_arch}.deb" -type f -print -quit 2>/dev/null || true)
     ;;
   rpm)
-    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${arch}.rpm" -type f -print -quit 2>/dev/null || true)
+    pkg_file=$(find "${output_dir}" -name "${package}-${version}*.${rpm_arch}.rpm" -type f -print -quit 2>/dev/null || true)
     ;;
   archlinux)
     # Arch Linux packages use .pkg.tar.zst extension
@@ -454,6 +535,16 @@ main() {
     return 0
   fi
 
+  # Where each payload would come from (payload_source), building nothing.
+  if [[ "${format}" == "--print-payload-sources" ]]; then
+    local payload source
+    for payload in ${PAYLOADS}; do
+      source="$(payload_source "${payload}")" || exit 1
+      printf '%s\t%s\n' "${payload}" "${source}"
+    done
+    return 0
+  fi
+
   # Validate arguments
   if [[ -z "${format}" ]]; then
     error "Missing required argument: format"
@@ -469,10 +560,15 @@ main() {
     ;;
   esac
 
-  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-ai-tools all"
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-ai-tools ${KEYRING_PACKAGE} all"
   if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
     error "Unknown package: ${package}"
     echo "Valid packages: ${valid_packages}" >&2
+    exit 1
+  fi
+  # The Arch and Alpine repositories are not signed with these keys.
+  if [[ "${package}" == "${KEYRING_PACKAGE}" && "${format}" != deb && "${format}" != rpm ]]; then
+    error "${KEYRING_PACKAGE} is built as deb and rpm only, not ${format}"
     exit 1
   fi
 
@@ -494,14 +590,23 @@ main() {
   # Files copied from Nix store are read-only; ensure write permissions before cleanup
   trap "chmod -R u+w '${staging_dir}' 2>/dev/null; rm -rf '${staging_dir}'" EXIT
 
-  # Collect binaries
-  collect_binaries "${staging_dir}"
+  # Collect binaries (the keyring package alone needs none) and the keyring.
+  if [[ "${package}" != "${KEYRING_PACKAGE}" ]]; then
+    collect_binaries "${staging_dir}"
+  fi
+  if [[ "${package}" == "${KEYRING_PACKAGE}" || ("${package}" == all && ("${format}" == deb || "${format}" == rpm)) ]]; then
+    collect_keyring "${staging_dir}"
+  fi
 
   # Build packages
   if [[ "${package}" == "all" ]]; then
-    # Build in dependency order: the two components, then agent-harbor,
-    # which depends on both at its own version. The CLI-only agent-harbor-cli
-    # is retired (BPP-M2p, specs/Packaging.md PKG-AREQ10).
+    # Build in dependency order: the components, then agent-harbor, which
+    # depends on them at its own version (on the keyring package in deb and
+    # rpm only). The CLI-only agent-harbor-cli is retired (BPP-M2p,
+    # specs/Packaging.md PKG-AREQ10).
+    if [[ "${format}" == deb || "${format}" == rpm ]]; then
+      build_package "${format}" "${KEYRING_PACKAGE}" "${output_dir}" "${staging_dir}" "${version}"
+    fi
     build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor-ai-tools" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor" "${output_dir}" "${staging_dir}" "${version}"

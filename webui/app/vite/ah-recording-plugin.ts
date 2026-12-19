@@ -42,6 +42,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -76,8 +77,17 @@ export const RECORDING_FILES = {
   keyframes: 'keyframes.json',
 } as const;
 
+/**
+ * The recording itself, kept beside its exports: the TUI captures replay it in
+ * the real viewer (WTA-AREQ15, vite/ah-tui-capture-plugin.ts).
+ */
+export const RECORDING_AHR = 'session.ahr';
+
+/** What a finished recording's directory holds. */
+const REQUIRED_FILES = [...Object.values(RECORDING_FILES), RECORDING_AHR];
+
 /** Written last into a finished recording's directory. */
-const COMPLETE = '.complete';
+export const COMPLETE = '.complete';
 
 /** The agent CLI each recorder agent runs, and the environment variable that overrides it. */
 const AGENT_TOOL: Record<string, { tool: string; env: string }> = {
@@ -132,6 +142,12 @@ export interface RecordingCache {
   bundle(name: string): Promise<Record<keyof typeof RECORDING_FILES, unknown>>;
   /** The files whose change changes the key (the dev server watches them). */
   inputs(name: string): string[];
+  /**
+   * A tool the pipeline runs, located as the recorder locates it (`AH`, `CODEX`
+   * … override PATH), with its `--version` line; `name` is the scenario the
+   * error message names. Throws {@link MissingToolError} when it is missing.
+   */
+  tool(name: string, tool: string, override?: string): { path: string; version: string };
 }
 
 /** A tool the recorder needs is not installed. */
@@ -161,6 +177,55 @@ function alive(pid: number): boolean {
   }
 }
 
+/**
+ * Takes a cache entry's lock directory, waiting while a live worker holds it,
+ * so parallel workers do not produce the same entry twice. Returns the release,
+ * or `null` when `done()` says another worker finished the entry meanwhile. A
+ * lock whose owner died is stale and broken.
+ */
+export async function takeCacheLock(
+  lockDir: string,
+  done: () => boolean,
+  timeoutMs: number,
+): Promise<(() => void) | null> {
+  const started = Date.now();
+  for (;;) {
+    try {
+      mkdirSync(lockDir);
+      writeFileSync(join(lockDir, 'pid'), String(process.pid));
+      return () => rmSync(lockDir, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (done()) return null;
+    let owner = NaN;
+    try {
+      owner = Number(readFileSync(join(lockDir, 'pid'), 'utf8'));
+    } catch {
+      /* being written */
+    }
+    if (Number.isFinite(owner) && owner > 0 && !alive(owner)) {
+      rmSync(lockDir, { recursive: true, force: true });
+      continue;
+    }
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`timed out waiting for the cache lock ${lockDir}`);
+    }
+    await sleep(250);
+  }
+}
+
+/**
+ * The recordings being made in this process, by cache root and scenario. One
+ * map for the process, not one per cache: Storybook and Vitest create a cache
+ * for each plugin (`ah-recording`, `ah-tui-capture`), and a second cache that
+ * waited on the first's file lock would wait on its own process, and time out.
+ */
+const IN_FLIGHT = new Map<string, Promise<string>>();
+
+/** Tools the workspace builds; its own build is used before the one on PATH. */
+const WORKSPACE_BUILT = new Set(['ah']);
+
 export function createRecordingCache(options: RecordingCacheOptions): RecordingCache {
   const repoRoot = resolve(options.repoRoot);
   const cacheRoot = options.cacheRoot ?? join(repoRoot, 'target', 'webui-recordings');
@@ -188,9 +253,18 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     if (located.has(cacheKey)) return located.get(cacheKey) ?? null;
     let found: string | null = null;
     const explicit = override ? env[override] : undefined;
+    // The checkout's own build of a tool it builds (newest first), so that
+    // captures and recordings use the code being reviewed, not an older
+    // installed binary that lacks its flags; then PATH.
+    const built = WORKSPACE_BUILT.has(tool)
+      ? ['debug', 'release']
+          .map(profile => join(env['CARGO_TARGET_DIR'] ?? join(repoRoot, 'target'), profile, tool))
+          .filter(path => existsSync(path))
+          .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)
+      : [];
     const candidates = explicit
       ? [explicit]
-      : (env['PATH'] ?? '').split(delimiter).map(dir => join(dir, tool));
+      : [...built, ...(env['PATH'] ?? '').split(delimiter).map(dir => join(dir, tool))];
     for (const candidate of candidates) {
       try {
         accessSync(candidate, constants.X_OK);
@@ -286,35 +360,8 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     }
   };
 
-  /** Takes the lock directory, waiting while a live worker holds it. */
-  const lock = async (lockDir: string, done: () => boolean): Promise<(() => void) | null> => {
-    const started = Date.now();
-    for (;;) {
-      try {
-        mkdirSync(lockDir);
-        writeFileSync(join(lockDir, 'pid'), String(process.pid));
-        return () => rmSync(lockDir, { recursive: true, force: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-      if (done()) return null;
-      let owner = NaN;
-      try {
-        owner = Number(readFileSync(join(lockDir, 'pid'), 'utf8'));
-      } catch {
-        /* being written */
-      }
-      // A lock whose owner died is stale.
-      if (Number.isFinite(owner) && owner > 0 && !alive(owner)) {
-        rmSync(lockDir, { recursive: true, force: true });
-        continue;
-      }
-      if (Date.now() - started > lockTimeoutMs) {
-        throw new Error(`ah-recording: timed out waiting for the recording lock ${lockDir}`);
-      }
-      await sleep(250);
-    }
-  };
+  const lock = (lockDir: string, done: () => boolean) =>
+    takeCacheLock(lockDir, done, lockTimeoutMs);
 
   const record = (name: string, out: string, log: string): Promise<void> =>
     new Promise((resolveRun, reject) => {
@@ -336,11 +383,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
       });
     });
 
-  // One recording per scenario at a time in this process too.
-  const pending = new Map<string, Promise<string>>();
-
   const ensure = (name: string): Promise<string> => {
-    let run = pending.get(name);
+    // One recording per scenario at a time in this process too, across caches.
+    const slot = `${cacheRoot}\0${name}`;
+    let run = IN_FLIGHT.get(slot);
     if (!run) {
       run = (async () => {
         const id = key(name);
@@ -363,7 +409,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
               env[FAILED_ENV] = JSON.stringify({ ...failures(env), [id]: error.message });
               throw error;
             });
-            for (const file of Object.values(RECORDING_FILES)) {
+            for (const file of REQUIRED_FILES) {
               if (!existsSync(join(tmp, file))) {
                 throw new Error(
                   `ah-recording:${name}: \`${RECIPE} ${name}\` wrote no ${file}; see ${join(cacheRoot, `${id}.log`)}`,
@@ -385,10 +431,10 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
           release();
         }
       })();
-      pending.set(name, run);
+      IN_FLIGHT.set(slot, run);
       run.then(
-        () => pending.delete(name),
-        () => pending.delete(name),
+        () => IN_FLIGHT.delete(slot),
+        () => IN_FLIGHT.delete(slot),
       );
     }
     return run;
@@ -408,7 +454,12 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     };
   };
 
-  return { scenarios, key, isRecorded, ensure, bundle, inputs };
+  const tool = (name: string, toolName: string, override?: string) => ({
+    path: requireTool(name, toolName, override),
+    version: version(name, toolName, override),
+  });
+
+  return { scenarios, key, isRecorded, ensure, bundle, inputs, tool };
 }
 
 /** The repository root, from this file (webui/app/vite/). */

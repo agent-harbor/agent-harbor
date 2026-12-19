@@ -322,6 +322,39 @@ fn test_milestone_per_entry_spec_approval_real_cli() {
     );
 }
 
+/// Operator ruling 2026-12-12: `approved <date> by <who>` may be followed by a
+/// parenthesised note of free text that is never checked, and no approver name
+/// is required. The real `ah milestone complete` accepts every such record and
+/// still refuses a bad date, a blank or bracketed `<who>` and an unclosed note.
+#[test]
+fn test_milestone_spec_approval_note_is_free_text_real_cli() {
+    let mut h = Harness::new();
+    for value in [
+        "approved 2026-12-12 by ZK",
+        "approved 2026-12-12 by Ana Ruiz (RM-1)",
+        "approved 2026-12-12 by operator (relayed by the operator's manager)",
+        "approved 2026-12-12 by operator (feedback fb-1)",
+        "approved 2026-12-12 by x (anything: at all, even (nested))",
+        "'approved 2026-12-12 by Ana Ruiz (RM-1)'",
+        "\"approved 2026-12-12 by ZK\"",
+    ] {
+        let source = APPROVED.replacen(APPROVAL, &format!("approval: {value}"), 1);
+        h.gate(&source, false, true, "All gates passed");
+    }
+    for value in [
+        "approved 2026-02-30 by ZK (RM-1)",
+        "approved +2026-11-04 by ZK (RM-1)",
+        "approved 2026-12-12 by  (RM-1)",
+        "approved 2026-12-12 by ZK)",
+        "approved 2026-12-12 by ZK (RM-1",
+        "approvedx 2026-12-12 by ZK",
+        "approved 2026-12-12",
+    ] {
+        let source = APPROVED.replacen(APPROVAL, &format!("approval: {value}"), 1);
+        h.gate(&source, false, false, "malformed spec approval");
+    }
+}
+
 #[test]
 fn test_milestone_per_entry_spec_approval_wiki_cli() {
     let mut h = Harness::new();

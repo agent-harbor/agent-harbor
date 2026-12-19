@@ -145,7 +145,7 @@ It is just **not** the native-TUI pipe, which remains the gap above.
   [`Manager-Agent.md`](Manager-Agent.md) and its milestones; this spec covers the _mechanism
   and its tests_.
 - The full scenario-format ACP extension backlog — tracked in
-  [`Scenario-Format.status.md`](../milestones/Scenario-Format.status.md); this spec adds only the
+  [`Scenario-Format.status.md`](../docs/archive/milestone-status/Scenario-Format.md); this spec adds only the
   `agentQuestion` event and its per-agent automation.
 
 ## Synchronous Blocking Questions vs. Async Feedback Requests
@@ -330,7 +330,8 @@ The answer reaches the held question by the route that parked it:
 A person's answer to a held question takes the same route as the Manager's, with the person as
 the deliverer: a feedback request through the feedback table, a native TUI question through the
 session's recorder as `DeliverQuestionAnswer`
-([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ4](#aqa-areq4), ☐ proposed).
+([AQA-AREQ1](#aqa-areq1) – [AQA-AREQ3](#aqa-areq3), ☐ proposed; [AQA-AREQ4](#aqa-areq4),
+approved).
 
 <a id="answering-a-permission-gate"></a>
 
@@ -776,7 +777,9 @@ keeps the question).
 
 ### AQA-AREQ4: Every prompt a terminal agent shows reaches the browser whole, and any of its options can be submitted from there
 
-☐ Proposed (2026-12-03). Operator requirement (2026-12-03), verbatim: "The browser should be
+_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._
+
+Operator requirement (2026-12-03), verbatim: "The browser should be
 able to recreate any prompt or dialog displayed by the terminal agent and we should be able to
 reliably submit the choice made in the browser. THis needs to be true for all third-party agent
 harnesses"
@@ -830,11 +833,6 @@ and **⟨label⟩, run it**. Focus moves to **Keep it stopped**, and focus never
 button by itself, so Enter cannot approve. The refusing option answers in one action. The
 confirmation uses the danger colours without a side stripe (no left-border highlight), the
 `focus-ring` utility, and transitions at `duration-base`, which follow `ui.motion`.
-
-Built in the WebUI (2026-12-03, branch `ux-prompt-parity`): the shape in js-libs/rest-client,
-the card, the stand-in of captured prompts and its stories. ☐ Not built: the recorder filling the
-shape, a parked safety prompt taking a person's answer, and the confirmation; each is a line of
-the handover list (Agent-Prompt-Parity.md and ~/ah/ux-prompt-parity-handover.md).
 
 Observed by: per supported agent, a native-TUI E2E in
 `tests/e2e-tests/acp-client-runs-scenario` (milestone [M14](../milestones/Agent-Question-Automation.milestones.org))
@@ -1292,7 +1290,7 @@ answer (human path and Manager path with the M8 golden). See
 
 ## Cross-References
 
-- [`Scenario-Format.md`](Scenario-Format.md) / [`Scenario-Format.status.md`](../milestones/Scenario-Format.status.md) — where `agentQuestion` is added.
+- [`Scenario-Format.md`](Scenario-Format.md) / [`Scenario-Format.status.md`](../docs/archive/milestone-status/Scenario-Format.md) — where `agentQuestion` is added.
 - [`Agent-Request-Fixtures.md`](Agent-Request-Fixtures.md) — the tool-definition fixture corpus + the M2 schema-drift check (`present_question_tools`/`extract_question_tool`/`TRACKED_QUESTION_TOOLS`) that is the **validation substrate** for the fixture-grounded capability registry (M9), keeping this spec's per-agent capability table honest.
 - [`Manager-Agent.md`](Manager-Agent.md), [`Session-Lifecycle.md`](Session-Lifecycle.md) — the Manager-reply behavior and the delivery path under test.
 - [`Configuration.md`](Configuration.md) — the `[manager] auto-answer` knob (CLI/env/TOML/REST surfaces, precedence, engine-derived default).
