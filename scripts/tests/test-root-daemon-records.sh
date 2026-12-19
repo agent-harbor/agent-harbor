@@ -128,15 +128,25 @@ DAEMON_PHYSICAL="$(cd -P "$INSTALL/target/release" && pwd -P)/ah-fs-snapshots-da
 
 # daemonctl stand-in: `ping` succeeds while the process whose PID is in
 # $AH_TEST_MAINPID_FILE runs; the path queries are pinned by the environment.
+# A killed daemon that its parent has not reaped yet (state Z or X, the field
+# after the parenthesised command name in /proc/<pid>/stat) answers on no
+# socket, although `kill -0` still succeeds on it. The stand-in systemd-run
+# leaves the daemon an orphan, and how soon an orphan is reaped depends on the
+# host's PID 1, so the zombie must count as gone.
 cat >"$CTL_BIN" <<'EOF'
 #!/bin/sh
 case "$1" in
 --socket-path)
   [ "${3:-}" = ping ] || exit 2
   pid="$(cat "$AH_TEST_MAINPID_FILE" 2>/dev/null)" || { echo "connection refused" >&2; exit 1; }
-  kill -0 "$pid" 2>/dev/null && exit 0
-  echo "connection refused" >&2
-  exit 1
+  state="$(sed -n 's/^.*) \(.\) .*$/\1/p' "/proc/$pid/stat" 2>/dev/null)"
+  case "$state" in
+  "" | Z | X)
+    echo "connection refused" >&2
+    exit 1
+    ;;
+  esac
+  exit 0
   ;;
 *) exit 2 ;;
 esac
