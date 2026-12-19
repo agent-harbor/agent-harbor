@@ -1,0 +1,94 @@
+#+TITLE: Clippy 1.97 reports nineteen lints in ah-agents and the workspace crates it depends on, which a toolchain bump must fix rather than allow
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: agent-harbor branch claude/role-materialize-symlink-fix-p7rq5e @ 58a03dc640 (agents @ 9a6b05cb95 merged), first @ cbc63fc709; clippy 0.1.97 (2d8144b788 2026-07-07), the cloud container's rustup toolchain, not the dev shell's
+  :area: crates/ah-agents, crates/ah-account-limits, crates/ah-command-trace-proto, crates/ah-credentials, crates/ah-bot-manager, crates/ah-active-proxy, crates/ah-static-inject, crates/ah-core, crates/ah-scenario-format
+  :kind: defect
+  :severity: low: no behaviour changes; the lint fails under -D warnings once the toolchain reaches 1.97
+  :source: audit #560's acceptance command, =cargo clippy -p ah-agents -- -D warnings=; filed at the campaign manager's request
+  :END:
+
+* Observed
+
+  With clippy 1.97, =cargo clippy -p ah-agents -- -D warnings= fails in
+  ah-account-limits, a dependency, before it reaches ah-agents. Run without
+  =-D warnings= and with =--keep-going=, it reports these nineteen places in
+  the library targets of ah-agents and of the workspace crates it depends
+  on. The branch the runs were made on changes none of these files.
+
+  | Place                                                         | Lint                  |
+  |---------------------------------------------------------------+-----------------------|
+  | crates/ah-account-limits/src/screens/text.rs:48               | =question_mark=       |
+  | crates/ah-account-limits/src/screens/text.rs:95               | =question_mark=       |
+  | crates/ah-command-trace-proto/src/exec_veto.rs:663            | =question_mark=       |
+  | crates/ah-credentials/src/types.rs:80                         | =manual_checked_ops=  |
+  | crates/ah-credentials/src/types.rs:735                        | =unnecessary_sort_by= |
+  | crates/ah-bot-manager/src/adapters/github/client.rs:621       | =useless_conversion=  |
+  | crates/ah-bot-manager/src/forge_write/fake/mod.rs:690         | =unnecessary_sort_by= |
+  | crates/ah-active-proxy/src/sse.rs:129                         | =while_let_loop=      |
+  | crates/ah-static-inject/src/elf_loader.rs:315                 | =collapsible_match=   |
+  | crates/ah-core/src/agent_catalog.rs:847                       | =collapsible_match=   |
+  | crates/ah-core/src/autocomplete.rs:188                        | =question_mark=       |
+  | crates/ah-core/src/local_repositories_enumerator.rs:129       | =unnecessary_sort_by= |
+  | crates/ah-core/src/session.rs:73                              | =collapsible_match=   |
+  | crates/ah-scenario-format/src/agent_question/tui.rs:3685      | =question_mark=       |
+  | crates/ah-agents/src/agy_session/live_state.rs:347            | =some_filter=         |
+  | crates/ah-agents/src/agy_session/live_state.rs:393            | =question_mark=       |
+  | crates/ah-agents/src/agent_process_group/watchdog.rs:297      | =byte_char_slices=    |
+  | crates/ah-agents/src/session_watchers/recorder_ingest.rs:6984 | =while_let_loop=      |
+  | crates/ah-agents/src/codex.rs:391                             | =collapsible_match=   |
+
+  The same run also prints six rustc warnings in =vendor/crossterm=. That
+  crate is patched in and is not a workspace member, so clippy does not
+  lint it and =-D warnings= does not make them errors.
+
+  The Nix dev shell takes rust-overlay's =stable.latest= as locked on
+  2026-05-03 (dbba5f888c), a release older than 1.97. Nothing here ran
+  that toolchain, so whether it reports any of these is not confirmed.
+
+* Expected
+
+  When the toolchain moves to 1.97 or later, the workspace stays clean
+  under =-D warnings= because these places are rewritten, not because the
+  lints are allowed: no =#[allow]= (AGENTS.md, "Don't disable lints just
+  to make the linter happy"; the campaign manager's direction,
+  2026-12-19).
+
+* Evidence
+
+  All on Linux x86_64 with clippy 0.1.97:
+
+  - At 58a03dc640, =timeout 2400 cargo clippy -p ah-agents -- -D warnings=:
+    exit 101, 31 s; the two =question_mark= errors in
+    =ah-account-limits/src/screens/text.rs= (lines 48 and 95), then
+    "could not compile =ah-account-limits=".
+  - At 58a03dc640, =timeout 2400 cargo clippy -p ah-agents --keep-going=:
+    exit 0, 140 s; the nineteen warnings above. Its summaries offer
+    machine-applicable fixes for twelve of them (=cargo clippy --fix=).
+  - At cbc63fc709, =cargo clippy -p ah-agents -- -D warnings=: exit 101,
+    44 s, the same two errors; with =--no-deps=: exit 101, 125 s, the five
+    ah-agents rows above.
+
+* Suggested direction
+
+  In the change that moves the dev shell to 1.97 or later, apply clippy's
+  rewrites to these places (=cargo clippy --fix= takes twelve), then lint
+  the whole workspace with =just lint-rust= on the new toolchain. Only the
+  library targets of ah-agents and its workspace dependencies were linted
+  here: no test targets, no other crates, and no Windows or macOS =cfg=,
+  so expect more.
+
+* Related
+
+  - [[file:2026-12-11-role-extensions-follow-a-link-at-the-role-root-into-the-users-home-and-teardown-deletes-the-users-whole-mcp-config-security.org][Role Extensions follow a link at the role's root into the user's home]]:
+    its acceptance run found these.
+  - [[file:2026-12-10-agent-config-teardown-follows-a-symbolic-link-the-agent-planted-and-deletes-outside-the-delivery-root-security.org][Agent-config teardown follows a symbolic link the agent planted]]:
+    its Confirmation lists the five ah-agents rows, from the same 1.97
+    toolchain.
+  - [[file:2026-11-29-narrow-package-clippy-gives-false-positive-dead-code-findings-on-eli-pc-that-just-lint-rust-does-not.org][Narrow-package clippy gives false-positive findings on eli-pc]]:
+    reports the two =question_mark= lints in =text.rs= from a narrow
+    clippy run on that host.
+  - [[file:2026-12-01-repro-exec-cannot-find-real-cargo-exe-so-an-ambient-rustup-toolchain-shadows-the-pin-on-eli-pc.org][An ambient rustup toolchain shadows the pin on eli-pc]].

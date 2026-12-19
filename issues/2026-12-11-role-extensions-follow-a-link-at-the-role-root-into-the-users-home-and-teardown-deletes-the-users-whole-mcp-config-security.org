@@ -66,29 +66,57 @@
 
 * Suggested direction
 
-  Apply the fleet half
-  ([[file:2026-12-11-role-extensions-follow-a-link-at-the-role-root-into-the-users-home-and-teardown-deletes-the-users-whole-mcp-config-security.fleet-half.patch]],
-  =git am= on top of 85bb689190), build and test it on the fleet
-  (=ah-cli=, =ah-rest-server=), and land both halves together:
+  Land the fleet half in the same landing as this branch: until it lands,
+  ah-cli and ah-rest-server still follow a link at the role's root (Left
+  open).
 
-  - ah-cli materializes a role with =extensions_translate::materialize_role=
-    and the task's own set with =materialize_in= under
-    =MaterializeRoot::trusted=; =MaterializedLaunch= and =RoleMaterialization=
-    carry the =Materialization=, and =ExtensionsTeardownGuard= tears each down
-    by its record (=Materialization::teardown=), as does the failure path
-    after a credential-injection error;
-  - ah-rest-server's =translate_and_materialize= takes a =MaterializeRoot=:
-    the provisioned workspace trusted, a role's root =MaterializeRoot::role=,
-    which also refuses a role name that is not one plain directory name;
-  - its regression test,
-    =role_materialize_refuses_a_role_root_linked_out_of_the_task= in
-    =crates/ah-cli/tests/extensions_launch_resolver.rs=, is red until the
-    ah-cli half is applied.
+  - The patch is
+    [[file:2026-12-11-role-extensions-follow-a-link-at-the-role-root-into-the-users-home-and-teardown-deletes-the-users-whole-mcp-config-security.fleet-half.patch]],
+    one commit, "fix(ah-cli,ah-rest-server): materialize role Extensions
+    under a confined root".
+  - Its base is 85bb689190, the ah-agents half: it was made with
+    =git format-patch --base=85bb689190=, and its =base-commit:= line names
+    it. It applies with =git am= on 85bb689190 and on this branch's later
+    heads; =git apply --check= passes at 58a03dc640 (=agents= @ 9a6b05cb95
+    merged), where none of its four files has changed since.
+  - What it changes:
+    - ah-cli materializes a role with
+      =extensions_translate::materialize_role=, and the task's own set with
+      =materialize_in= under =MaterializeRoot::trusted=;
+      =MaterializedLaunch= and =RoleMaterialization= carry the
+      =Materialization=, and =ExtensionsTeardownGuard= tears each down by its
+      record (=Materialization::teardown=), as does the failure path after a
+      credential-injection error;
+    - ah-rest-server's =translate_and_materialize= takes a =MaterializeRoot=:
+      the provisioned workspace trusted, a role's root
+      =MaterializeRoot::role=, which also refuses a role name that is not one
+      plain directory name;
+    - a regression test,
+      =role_materialize_refuses_a_role_root_linked_out_of_the_task=, in
+      =crates/ah-cli/tests/extensions_launch_resolver.rs=.
+  - To confirm it, on a host that may build ah-cli and ah-rest-server, in
+    the dev shell. None of this has run: the session that wrote the patch
+    may not build either crate.
+    1. Red first. Apply only the test,
+       =git apply --include='crates/ah-cli/tests/*' <the patch>=, and run
+       =just test-rust-package-focused ah-cli role_materialize_refuses_a_role_root_linked_out_of_the_task=.
+       It should fail on "a role root linked out of the task must be
+       refused": without the ah-cli half, =materialize_role_extensions=
+       hands the joined root to =materialize=, which opens it by its path,
+       follows the link and writes the skill into the user's home.
+    2. Green. =git checkout -- crates/ah-cli/tests=, =git am= the patch,
+       and run the same command: it should pass.
+    3. The changed callers' tests, then clippy on both crates:
+       =just test-rust-package-focused ah-cli -E 'binary(extensions_launch_resolver) | test(/^agent::extensions_launch::/)'=
+       and
+       =just test-rust-package-focused ah-rest-server -E 'binary(task_create_extensions_consume) | binary(server_extensions_entitlement_and_credentials)'=.
 
-  Once both halves have landed, =extensions_translate::materialize= and
-  =teardown= (no record) have only one caller left,
-  =extensions_remote.rs=, which materializes into a staging directory it
-  made and never tears down; whether to keep them is the owner's question.
+  Follow-up once both halves have landed (the campaign manager's answer,
+  2026-12-19): remove the record-less =extensions_translate::materialize=
+  and =teardown=, and move their one remaining caller,
+  =extensions_remote.rs= (it materializes into a staging directory it made,
+  and never tears down), to =materialize_in= under
+  =MaterializeRoot::trusted=.
 
 * Related
 
@@ -115,6 +143,9 @@
     Extension's version, and the user's lies only in the lost record.
     Merging into the TOML file (as the MCP JSON file is merged into), or
     keeping the record on disk in the session's directory, would close that.
+    Which one is the operator's decision, not this branch's (the campaign
+    manager's answer, 2026-12-19); the conservative direction is the record
+    on disk, so that a crash before teardown cannot lose the user's version.
   - The task root itself is opened by its path: nothing pins its identity
     between materialize and teardown. The agent can put a link in its place
     only if it can write the task root's parent.
@@ -182,4 +213,24 @@
       control =roles_materialize_and_teardown_a_normal_role= ("teardown must
       leave the task's tree as it was").
   - The acceptance runs, with the committed manifest and every test target,
-    are in the message of the commit that adds this record.
+    are in the message of the commit that adds this record (on cbc63fc709).
+  - Again at 58a03dc640, this branch with =agents= @ 9a6b05cb95 merged,
+    with the committed manifest, after =cargo test -p ah-agents --no-run=
+    (exit 0, 1090 s):
+    - =timeout 3000 cargo test -p ah-agents roles=: exit 101, 2 s, on
+      =copilot::tests::placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles=
+      alone, as on cbc63fc709;
+    - the same with =GH_TOKEN= and =GITHUB_TOKEN= unset and
+      =--no-fail-fast=: exit 0, 2 s, 8 passed in 38 targets (this record's
+      five tests among them);
+    - =--lib --test extensions_translation --test agent_config_delivery_teardown --test extensions_roles_confinement=,
+      filtered to =agent_config extensions_translate verify_ delivery_ roles_=:
+      exit 0, 4 s; 148, 8, 6 and 5 passed;
+    - =cargo fmt --check -p ah-agents=: exit 0;
+    - =timeout 2400 cargo clippy -p ah-agents -- -D warnings=: exit 101,
+      31 s, on the two =question_mark= errors in =ah-account-limits=.
+  - The Copilot test's failure and the clippy 1.97 lints are in code this
+    fix does not touch. Each has its own record:
+    [[file:2026-12-19-copilots-credential-test-fails-when-gh-token-is-exported-because-the-processs-gh-token-outranks-the-launchs-github-token.org]]
+    and
+    [[file:2026-12-19-clippy-1-97-reports-nineteen-lints-in-ah-agents-and-the-crates-it-depends-on-which-a-toolchain-bump-must-fix.org]].
