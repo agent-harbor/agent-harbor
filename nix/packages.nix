@@ -467,10 +467,22 @@
       # `ah-release` (below) is the release-channel output. Setting the
       # revision makes these derivations differ per commit, by design.
       flakeRevision = inputs.self.rev or inputs.self.dirtyRev or inputs.self.narHash;
+      # The commit a dev build's `ah_build_info` and `ah_hub_build_info`
+      # series name (specs/Versioning-Strategy.md § Build info metric):
+      # `self.rev` of a committed tree. Dev outputs only: a dev derivation
+      # already differs per commit (the checkout id above). A packaged
+      # (release-channel) build embeds no commit, by the operator's decision
+      # of 2026-11-04 (fleet builds bump the version instead;
+      # issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org),
+      # so `withReleaseChannel` drops it.
+      sourceRevisionEnv = pkgs.lib.optionalAttrs (inputs.self ? rev) {
+        AH_BUILD_SOURCE_REVISION = inputs.self.rev;
+      };
       devChannelEnv = {
         AH_BUILD_CHANNEL = "dev";
         AH_BUILD_CHECKOUT_REVISION = flakeRevision;
-      };
+      }
+      // sourceRevisionEnv;
 
       # The release channel, shared by every release-channel output
       # (`ah-release`, `agent-harbor-release`, `agent-harbor-macos-app-release`)
@@ -495,13 +507,18 @@
             "release";
       };
       # `drv` (a workspace Rust derivation) built for the release channel. A
-      # release build has no checkout id, so a dev derivation's
-      # `AH_BUILD_CHECKOUT_REVISION` is dropped.
+      # release build has no checkout id and embeds no commit, so a dev
+      # derivation's `AH_BUILD_CHECKOUT_REVISION` and
+      # `AH_BUILD_SOURCE_REVISION` are dropped.
       withReleaseChannel =
         what: drv:
         drv.overrideAttrs (old: {
           env =
-            (builtins.removeAttrs (old.env or { }) [ "AH_BUILD_CHECKOUT_REVISION" ]) // releaseChannelEnv what;
+            (builtins.removeAttrs (old.env or { }) [
+              "AH_BUILD_CHECKOUT_REVISION"
+              "AH_BUILD_SOURCE_REVISION"
+            ])
+            // releaseChannelEnv what;
         });
 
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
