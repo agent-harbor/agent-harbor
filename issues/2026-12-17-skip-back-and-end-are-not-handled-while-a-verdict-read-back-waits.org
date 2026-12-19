@@ -1,0 +1,35 @@
+#+TITLE: Skip, back and end are not handled while a verdict read-back waits for its answer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-17
+  :observed_in: agents @ 5c0c4ea7a4 (VCP-M1j); fleet-review-2's post-hoc review, low 4
+  :area: PoC/voice-mode/conductor/call_server.py (=_read_back=)
+  :spec: specs/Voice-Channel.md § The Inbox Voice Mode → Moving between items
+  :owner: the call engine (call-demo)
+  :END:
+
+* Observed
+
+  While a verdict's read-back waits for its answer, only "next" is handled as a
+  command: it is asked about ("Confirm, change or discard this one first?").
+  - Spoken "skip", "go back" or "that's all" is parsed as an answer to the
+    read-back, so it counts as doubt: "I didn't catch that."
+  - A =skip= or =back= frame from the hub is dropped silently. There is no
+    =end= frame: the hub ends a call with =hangup=, which is handled.
+
+* Expected
+
+  The spec doesn't settle this. Its bullet puts the two side by side: "While a
+  verdict read-back is pending, "next" is asked about … "Skip" leaves the item
+  waiting, with no verdict." It doesn't say what skip, back or end do *during*
+  a pending read-back. Two readings:
+
+  1. Skip, back and end act during a read-back too. The verdict is left to
+     confirm (=later=), and the command acts.
+  2. Only "next" is handled there. The others are asked about, as "next" is.
+
+  Either way, a command should not be heard as doubt or dropped without a word.
+  Which reading holds is the operator's decision. The spec then says so, and
+  the engine follows it.

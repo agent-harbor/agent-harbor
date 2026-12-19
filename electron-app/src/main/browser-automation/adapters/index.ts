@@ -28,7 +28,8 @@
  * }
  * ```
  *
- * @see ChatServiceAdapter.status.md for the full design specification
+ * @see docs/ChatServiceAdapter.design.md for the historical design.
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current milestones.
  */
 
 // Re-export all types from types.ts

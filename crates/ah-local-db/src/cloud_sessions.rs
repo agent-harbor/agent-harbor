@@ -38,7 +38,8 @@ const WRITE_ATTEMPTS: usize = 5;
 
 const COLUMNS: &str = "session_id, url, account, repo, revision, branches, batch_id, task_key, \
                        launch_host, state, state_detail, worker_status, status_line, title, \
-                       created_at_ms, last_event_at_ms, observed_at_ms, last_event_seq, lands, shared";
+                       created_at_ms, last_event_at_ms, observed_at_ms, last_event_seq, lands, shared, \
+                       service";
 
 /// Whose copy a merged record came from, which decides the `shared` marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +106,10 @@ impl<'a> CloudSessionStore<'a> {
         if filter.state.is_some() {
             sql.push_str(" AND state = ?");
         }
+        if filter.service.is_some() {
+            // A row that names no service is Claude Code's (CENV-M4).
+            sql.push_str(" AND (service = ? OR (service = '' AND ? = 'claude'))");
+        }
         sql.push_str(" ORDER BY session_id");
         let sql = portable(self.pool, &sql).await?;
         let mut query = sqlx::query(&sql).bind(org_id);
@@ -116,6 +121,9 @@ impl<'a> CloudSessionStore<'a> {
         }
         if let Some(state) = filter.state {
             query = query.bind(state.as_str());
+        }
+        if let Some(service) = &filter.service {
+            query = query.bind(service.as_str()).bind(service.as_str());
         }
         let rows = query.fetch_all(self.pool).await?;
         rows.iter().map(stored_of_row).collect()
@@ -284,7 +292,7 @@ async fn merge_on(
         &mut *conn,
         &format!(
             "INSERT INTO cloud_sessions (org_id, {COLUMNS}, updated_at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (org_id, session_id) DO {}",
             if current.is_some() {
                 "UPDATE SET url = excluded.url, account = excluded.account, \
@@ -297,7 +305,7 @@ async fn merge_on(
                  last_event_at_ms = excluded.last_event_at_ms, \
                  observed_at_ms = excluded.observed_at_ms, \
                  last_event_seq = excluded.last_event_seq, lands = excluded.lands, \
-                 shared = excluded.shared, \
+                 shared = excluded.shared, service = excluded.service, \
                  updated_at_ms = excluded.updated_at_ms"
             } else {
                 // The row was absent when read; a concurrent first insert
@@ -328,6 +336,7 @@ async fn merge_on(
         .bind(merged.last_event_seq)
         .bind(lands)
         .bind(i64::from(shared))
+        .bind(merged.service.as_str())
         .bind(now_ms)
         .execute(&mut *conn)
         .await?
@@ -371,6 +380,7 @@ fn stored_of_row(row: &sqlx::any::AnyRow) -> Result<StoredCloudSession> {
             observed_at_ms: row.try_get("observed_at_ms")?,
             last_event_seq: row.try_get("last_event_seq")?,
             lands,
+            service: row.try_get("service")?,
             session_id,
         },
         shared: shared != 0,
@@ -556,5 +566,64 @@ mod tests {
             .unwrap();
         assert_eq!(by_state.len(), 3);
         assert!(store.list("1", &CloudSessionFilter::default()).await.unwrap().is_empty());
+    }
+
+    /// The `service` column (CENV-M4): stored and read back, a launch fact
+    /// (a second value is a conflict and writes nothing), and a filter on
+    /// `claude` also matches rows that name no service, as every row
+    /// written before the column did. Real SQLite file, no mock.
+    #[tokio::test]
+    async fn cloud_sessions_keep_the_service_and_filter_by_it() {
+        let mut log = TestLog::new("cloud-sessions-service");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let db = Database::open_sqlite_path(&path, &PoolConfig::default()).await.expect("open");
+        let store = CloudSessionStore::new(db.pool());
+        let org = "0";
+
+        store.merge(org, &record("session_legacy", 1), 10).await.unwrap();
+        let mut cursor = record("bc-cursor-agent-1", 1);
+        cursor.service = "cursor".to_string();
+        store.merge(org, &cursor, 11).await.unwrap();
+
+        let read = store.get(org, "bc-cursor-agent-1").await.unwrap().unwrap();
+        assert_eq!(read.record.service, "cursor");
+        let legacy = store.get(org, "session_legacy").await.unwrap().unwrap();
+        assert_eq!(
+            legacy.record.service, "",
+            "a record that names none keeps none"
+        );
+
+        let by = |service: &str| CloudSessionFilter {
+            service: Some(service.to_string()),
+            ..CloudSessionFilter::default()
+        };
+        let ids = |rows: Vec<StoredCloudSession>| {
+            rows.into_iter().map(|s| s.record.session_id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(store.list(org, &by("claude")).await.unwrap()),
+            ["session_legacy"]
+        );
+        assert_eq!(
+            ids(store.list(org, &by("cursor")).await.unwrap()),
+            ["bc-cursor-agent-1"]
+        );
+        assert!(store.list(org, &by("codex")).await.unwrap().is_empty());
+
+        let mut moved = cursor.clone();
+        moved.service = "codex".to_string();
+        moved.last_event_seq = Some(2);
+        match store.merge(org, &moved, 12).await {
+            Err(crate::Error::CloudSessionConflict(conflict)) => {
+                log.record(format!("service conflict: {conflict}"));
+                assert_eq!(conflict.field, "service");
+            }
+            other => panic!("a second service was not refused: {other:?}"),
+        }
+        assert_eq!(
+            store.get(org, "bc-cursor-agent-1").await.unwrap().unwrap().record.service,
+            "cursor"
+        );
     }
 }

@@ -162,6 +162,9 @@ impl PassthroughRecorderTestHarness {
             inbox: Default::default(),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
+            voice_endpoints: std::sync::Arc::new(
+                ah_rest_server::voice_endpoints::VoiceEndpoints::default(),
+            ),
             voice_rings: ah_rest_server::voice_engine::VoiceCalls::new(
                 &ah_rest_server::config::VoiceCallServerConfig::default(),
             ),
@@ -313,6 +316,7 @@ impl PassthroughRecorderTestHarness {
             scheduled_tasks_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             vm_session_launcher: ah_rest_server::vm_session_launcher::unconfigured_launcher(),
             sandbox_jobs: Default::default(),
+            cloud_capture: Default::default(),
             ask_service: ah_rest_server::ask_service::unconfigured_ask_service(),
             ask_accounting: std::sync::Arc::new(
                 ah_rest_server::ask_service::AskAccounting::default(),

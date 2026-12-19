@@ -16,7 +16,7 @@ msgid ""
 "* {{hide {$count} unchanged messages}}"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:224
+#: webui/app/src/components/calls/CallPanel.tsx:392
 #: webui/app/src/components/calls/CallRecord.tsx:118
 #: webui/app/src/components/calls/CallRecord.tsx:123
 msgctxt "call heading"
@@ -28,7 +28,7 @@ msgstr ""
 msgid "+{$minutes}m{$seconds}s"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:65
+#: webui/app/src/components/call/CallPanel.tsx:69
 msgid "Cascaded: Whisper → Qwen → Kokoro"
 msgstr ""
 
@@ -80,6 +80,11 @@ msgstr ""
 
 #: webui/app/src/viewmodel/llm-traffic-table.ts:713
 msgid "HTTP status or class: 529, 5xx"
+msgstr ""
+
+#. label is the name of the screen the call is being sent to
+#: webui/app/src/components/calls/CallPanel.tsx:130
+msgid "Showing on {$label}…"
 msgstr ""
 
 #: webui/app/src/components/calls/VerdictCard.tsx:33
@@ -136,8 +141,8 @@ msgstr ""
 msgid "Show in TUI at this moment"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:82
-#: webui/app/src/lib/voice/calls/call.ts:468
+#: webui/app/src/components/call/CallPanel.tsx:86
+#: webui/app/src/lib/voice/calls/call.ts:516
 msgid "Speaking"
 msgstr ""
 
@@ -168,7 +173,7 @@ msgid "Next exchange (j)"
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:76
+#: webui/app/src/components/calls/CallPanel.tsx:82
 msgid "Dropped: the conversation moved on ({$secs} s)"
 msgstr ""
 
@@ -176,7 +181,7 @@ msgstr ""
 msgid "Previous exchange (k)"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:397
+#: webui/app/src/components/calls/CallPanel.tsx:574
 msgctxt "call heading"
 msgid "Decisions"
 msgstr ""
@@ -198,7 +203,7 @@ msgstr ""
 msgid "Errors only (!error)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:159
+#: webui/app/src/components/call/CallPanel.tsx:163
 msgid "Call in progress"
 msgstr ""
 
@@ -214,6 +219,10 @@ msgstr ""
 
 #: webui/app/src/pages/call-demo/CallDemoPageView.tsx:129
 msgid "one long call"
+msgstr ""
+
+#: webui/app/src/lib/voice/calls/inbox-mode.ts:99
+msgid "Inbox by voice"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/ChatBlocks.tsx:466
@@ -260,7 +269,7 @@ msgstr ""
 msgid "(no description)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:88
+#: webui/app/src/components/call/CallPanel.tsx:92
 msgid "You ended the call."
 msgstr ""
 
@@ -282,7 +291,7 @@ msgstr ""
 msgid "Urgent call: {$title}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:199
+#: webui/app/src/components/call/CallPanel.tsx:205
 msgid "From the thinking assistant"
 msgstr ""
 
@@ -395,16 +404,16 @@ msgstr ""
 msgid "uncached input"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:297
+#: webui/app/src/components/call/CallPanel.tsx:303
 msgid "The call brief"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:344
+#: webui/app/src/components/calls/CallPanel.tsx:521
 msgctxt "call heading"
 msgid "Conversation"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:201
+#: webui/app/src/components/calls/CallPanel.tsx:237
 #: webui/app/src/lib/voice/calls/activation.ts:31
 msgid "Hold to talk"
 msgstr ""
@@ -466,8 +475,8 @@ msgctxt "content block kind"
 msgid "thinking"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:89
-#: webui/app/src/lib/voice/calls/call.ts:484
+#: webui/app/src/components/call/CallPanel.tsx:93
+#: webui/app/src/lib/voice/calls/call.ts:532
 msgid "You hung up."
 msgstr ""
 
@@ -499,7 +508,7 @@ msgid "The verdict's text"
 msgstr ""
 
 #. title is the call title the agent wrote
-#: webui/app/src/components/calls/CallPanel.tsx:108
+#: webui/app/src/components/calls/CallPanel.tsx:114
 #: webui/app/src/components/calls/RingToast.tsx:52
 #: webui/app/src/components/calls/large-screen/LargeScreenCall.tsx:56
 msgid "Call: {$title}"
@@ -514,14 +523,14 @@ msgstr ""
 msgid "Third-party access"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:244
-#: webui/app/src/components/calls/CallPanel.tsx:352
+#: webui/app/src/components/call/CallPanel.tsx:250
+#: webui/app/src/components/calls/CallPanel.tsx:529
 msgctxt "transcript speaker"
 msgid "You:"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:170
-#: webui/app/src/components/calls/CallPanel.tsx:46
+#: webui/app/src/components/call/CallPanel.tsx:174
+#: webui/app/src/components/calls/CallPanel.tsx:52
 msgid "Microphone on"
 msgstr ""
 
@@ -567,7 +576,7 @@ msgstr ""
 msgid "Loading the exchanges"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:490
+#: webui/app/src/lib/voice/calls/call.ts:538
 msgid "The call was declined."
 msgstr ""
 
@@ -601,7 +610,7 @@ msgstr ""
 msgid "The capture stopped at its limit ({$bytes} bytes); later exchanges are not recorded."
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:170
+#: webui/app/src/components/call/CallPanel.tsx:174
 msgid "Microphone off"
 msgstr ""
 
@@ -678,7 +687,7 @@ msgctxt "timing fact"
 msgid "account"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:230
+#: webui/app/src/components/calls/CallPanel.tsx:398
 msgid "Writing the verdict…"
 msgstr ""
 
@@ -697,7 +706,7 @@ msgid "transport"
 msgstr ""
 
 #. message is the server error
-#: webui/app/src/components/calls/CallPanel.tsx:116
+#: webui/app/src/components/calls/CallPanel.tsx:122
 msgid "Could not hang up: {$message}"
 msgstr ""
 
@@ -754,7 +763,7 @@ msgid "Audio on {$surface}"
 msgstr ""
 
 #. what is the hub measure name, e.g. first audio
-#: webui/app/src/components/calls/CallPanel.tsx:97
+#: webui/app/src/components/calls/CallPanel.tsx:103
 msgid "Turn {$turn}, {$what}: {$secs} s (prepared)"
 msgstr ""
 
@@ -767,7 +776,12 @@ msgstr ""
 msgid "st"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:69
+#. label is the screen the call was sent to; message is the server error
+#: webui/app/src/components/calls/CallPanel.tsx:136
+msgid "Could not show it on {$label}: {$message}"
+msgstr ""
+
+#: webui/app/src/components/call/CallPanel.tsx:73
 msgid "Thinking…"
 msgstr ""
 
@@ -780,7 +794,7 @@ msgid "No urgent calls yet."
 msgstr ""
 
 #. secs is a duration such as 1.25 s, or a dash
-#: webui/app/src/components/call/CallPanel.tsx:127
+#: webui/app/src/components/call/CallPanel.tsx:131
 msgid "Median reply: {$secs}"
 msgstr ""
 
@@ -824,7 +838,7 @@ msgid "{$prompt} prompt ({$share}% cached)"
 msgstr ""
 
 #. what is the hub measure name, e.g. first audio
-#: webui/app/src/components/calls/CallPanel.tsx:100
+#: webui/app/src/components/calls/CallPanel.tsx:106
 msgid "Turn {$turn}, {$what}: {$secs} s (not prepared)"
 msgstr ""
 
@@ -839,7 +853,7 @@ msgid "Prompt {$total} tokens"
 msgstr ""
 
 #. text is what the talker read back to the user
-#: webui/app/src/components/calls/CallPanel.tsx:120
+#: webui/app/src/components/calls/CallPanel.tsx:146
 msgid "Read back: {$text}"
 msgstr ""
 
@@ -848,12 +862,12 @@ msgid "The microphone is blocked in this browser."
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:72
+#: webui/app/src/components/calls/CallPanel.tsx:78
 msgid "Nothing found ({$secs} s)"
 msgstr ""
 
 #. talker is the speech model that voices the call
-#: webui/app/src/components/call/CallPanel.tsx:123
+#: webui/app/src/components/call/CallPanel.tsx:127
 msgid "Talker: {$talker}"
 msgstr ""
 
@@ -861,11 +875,11 @@ msgstr ""
 msgid "The last exchange of the thread"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:78
+#: webui/app/src/components/call/CallPanel.tsx:82
 msgid "Connected"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:91
+#: webui/app/src/components/call/CallPanel.tsx:95
 msgid "The call reached its maximum duration."
 msgstr ""
 
@@ -909,7 +923,7 @@ msgstr ""
 msgid "Yes"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:98
+#: webui/app/src/components/call/CallPanel.tsx:102
 msgctxt "call timing kind"
 msgid "reply"
 msgstr ""
@@ -959,7 +973,7 @@ msgstr ""
 msgid "Compare with"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:70
+#: webui/app/src/components/call/CallPanel.tsx:74
 msgctxt "noun"
 msgid "Finding"
 msgstr ""
@@ -968,7 +982,7 @@ msgstr ""
 msgid "Exchange number"
 msgstr ""
 
-#: webui/app/src/components/calls/ActiveCall.tsx:200
+#: webui/app/src/components/calls/ActiveCall.tsx:209
 msgctxt "noun"
 msgid "Call"
 msgstr ""
@@ -1020,17 +1034,17 @@ msgstr ""
 msgid "Compared with {$number}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:81
-#: webui/app/src/lib/voice/calls/call.ts:467
+#: webui/app/src/components/call/CallPanel.tsx:85
+#: webui/app/src/lib/voice/calls/call.ts:515
 msgid "Thinking"
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:82
+#: webui/app/src/components/calls/CallPanel.tsx:88
 msgid "Failed ({$secs} s)"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:48
+#: webui/app/src/components/calls/CallPanel.tsx:54
 msgid "No microphone"
 msgstr ""
 
@@ -1098,7 +1112,7 @@ msgstr ""
 msgid "Staged: what starts the call. Real: everything you say and hear. Use headphones."
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:489
+#: webui/app/src/components/calls/CallPanel.tsx:673
 msgid "Mute the microphone"
 msgstr ""
 
@@ -1120,7 +1134,7 @@ msgstr ""
 msgid "{$label}: {$state} ({$reason})"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:325
+#: webui/app/src/components/calls/CallPanel.tsx:502
 #: webui/app/src/components/calls/CallRecord.tsx:152
 #: webui/app/src/components/calls/CallRecord.tsx:154
 msgctxt "call heading"
@@ -1141,7 +1155,7 @@ msgstr ""
 msgid "Copy ▾"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:203
+#: webui/app/src/components/calls/CallPanel.tsx:239
 msgid "Stop talking"
 msgstr ""
 
@@ -1202,8 +1216,8 @@ msgstr ""
 msgid "Metadata only: request and response bodies were not captured for this session."
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:84
-#: webui/app/src/lib/voice/calls/call.ts:471
+#: webui/app/src/components/call/CallPanel.tsx:88
+#: webui/app/src/lib/voice/calls/call.ts:519
 msgid "Call ended"
 msgstr ""
 
@@ -1211,7 +1225,7 @@ msgstr ""
 msgid "In 1 hour"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:97
+#: webui/app/src/components/call/CallPanel.tsx:101
 msgctxt "call timing kind"
 msgid "opening"
 msgstr ""
@@ -1229,8 +1243,8 @@ msgstr ""
 msgid "Stage a call"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:83
-#: webui/app/src/lib/voice/calls/call.ts:469
+#: webui/app/src/components/call/CallPanel.tsx:87
+#: webui/app/src/lib/voice/calls/call.ts:517
 msgid "Interrupted"
 msgstr ""
 
@@ -1239,12 +1253,17 @@ msgstr ""
 msgid "System prompt · {$chars} chars, ~{$tokens} tokens"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:204
+#: webui/app/src/components/calls/CallPanel.tsx:314
+msgctxt "group of screens to show the call on"
+msgid "Show on"
+msgstr ""
+
+#: webui/app/src/components/calls/CallPanel.tsx:240
 msgctxt "verb"
 msgid "Talk"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:245
+#: webui/app/src/components/call/CallPanel.tsx:251
 msgctxt "transcript speaker"
 msgid "Agent:"
 msgstr ""
@@ -1273,8 +1292,8 @@ msgstr ""
 msgid "the microphone could not be opened: {$detail}"
 msgstr ""
 
-#: webui/app/src/components/calls/ActiveCall.tsx:142
-#: webui/app/src/components/calls/ActiveCall.tsx:255
+#: webui/app/src/components/calls/ActiveCall.tsx:151
+#: webui/app/src/components/calls/ActiveCall.tsx:264
 msgctxt "verb"
 msgid "Close"
 msgstr ""
@@ -1305,7 +1324,7 @@ msgstr ""
 msgid "Previous exchange of the thread (K)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:71
+#: webui/app/src/components/call/CallPanel.tsx:75
 msgid "Nothing to add"
 msgstr ""
 
@@ -1332,7 +1351,7 @@ msgctxt "timing fact"
 msgid "ended"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:495
+#: webui/app/src/components/calls/CallPanel.tsx:679
 msgid "Muted"
 msgstr ""
 
@@ -1351,11 +1370,11 @@ msgid "now"
 msgstr ""
 
 #. what is the hub measure name, e.g. first audio
-#: webui/app/src/components/calls/CallPanel.tsx:93
+#: webui/app/src/components/calls/CallPanel.tsx:99
 msgid "Turn {$turn}, {$what}: {$secs} s"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:292
+#: webui/app/src/components/calls/CallPanel.tsx:468
 msgid "Collapse"
 msgstr ""
 
@@ -1377,7 +1396,7 @@ msgctxt "call outcome"
 msgid "Answered"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:237
+#: webui/app/src/components/call/CallPanel.tsx:243
 msgctxt "call transcript heading"
 msgid "Spoken"
 msgstr ""
@@ -1432,7 +1451,7 @@ msgstr ""
 msgid "Exchanges (j/k to move)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:90
+#: webui/app/src/components/call/CallPanel.tsx:94
 msgid "The agent completed the call."
 msgstr ""
 
@@ -1450,7 +1469,7 @@ msgid "Maximum audience any member may mint"
 msgstr ""
 
 #. secs is a number of seconds; s is the unit
-#: webui/app/src/components/call/CallPanel.tsx:133
+#: webui/app/src/components/call/CallPanel.tsx:137
 msgid "{$secs} s"
 msgstr ""
 
@@ -1465,6 +1484,10 @@ msgstr ""
 
 #: webui/app/src/components/calls/VerdictCard.tsx:32
 msgid "High confidence"
+msgstr ""
+
+#: webui/app/src/components/calls/CallPanel.tsx:309
+msgid "Show on…"
 msgstr ""
 
 #: webui/app/src/viewmodel/llm-traffic-turn.ts:348
@@ -1502,7 +1525,7 @@ msgid ""
 "* {{The thread's first request ({$count} messages)}}"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:67
+#: webui/app/src/components/calls/CallPanel.tsx:73
 msgid "Told the call"
 msgstr ""
 
@@ -1510,8 +1533,8 @@ msgstr ""
 msgid "Filter the exchanges"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:79
-#: webui/app/src/lib/voice/calls/call.ts:465
+#: webui/app/src/components/call/CallPanel.tsx:83
+#: webui/app/src/lib/voice/calls/call.ts:513
 msgid "Listening"
 msgstr ""
 
@@ -1567,7 +1590,7 @@ msgctxt "call"
 msgid "Later"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:187
+#: webui/app/src/components/call/CallPanel.tsx:192
 msgid "Prototype talker: it may state details the brief does not back. Check its answers against the brief."
 msgstr ""
 
@@ -1594,7 +1617,7 @@ msgstr ""
 msgid "Uncached {$uncachedTokens} ({$uncachedShare})"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:472
+#: webui/app/src/lib/voice/calls/call.ts:520
 msgctxt "call state"
 msgid "Error"
 msgstr ""
@@ -1637,7 +1660,7 @@ msgstr ""
 msgid "Expand {$path}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:99
+#: webui/app/src/components/call/CallPanel.tsx:103
 msgctxt "call timing kind"
 msgid "finding"
 msgstr ""
@@ -1668,6 +1691,10 @@ msgstr ""
 #: webui/app/src/components/llm-traffic/TimingTab.tsx:149
 msgctxt "timing"
 msgid "streaming"
+msgstr ""
+
+#: webui/app/src/components/calls/CallPanel.tsx:326
+msgid "Looking for your screens…"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/BodyViewer.tsx:447
@@ -1718,7 +1745,7 @@ msgstr ""
 msgid "Revoking…"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:71
+#: webui/app/src/components/calls/CallPanel.tsx:77
 msgid "Nothing found"
 msgstr ""
 
@@ -1731,7 +1758,7 @@ msgstr ""
 msgid "Show in GUI feed"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:171
+#: webui/app/src/components/calls/CallPanel.tsx:207
 msgctxt "activation mode label"
 msgid "Microphone:"
 msgstr ""
@@ -1741,12 +1768,16 @@ msgctxt "traffic detail tab"
 msgid "Request"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:466
+#: webui/app/src/lib/voice/calls/call.ts:514
 msgid "You're speaking"
 msgstr ""
 
 #: webui/app/src/components/llm-traffic/traffic-keys.ts:87
 msgid "This moment in the GUI"
+msgstr ""
+
+#: webui/app/src/components/calls/CallPanel.tsx:342
+msgid "No other screen is open"
 msgstr ""
 
 #. area is what the route is, such as The admin dashboard
@@ -1759,7 +1790,7 @@ msgid "non-inference"
 msgstr ""
 
 #. reason is the server end-reason identifier
-#: webui/app/src/lib/voice/calls/call.ts:493
+#: webui/app/src/lib/voice/calls/call.ts:541
 msgid "The call ended ({$reason})."
 msgstr ""
 
@@ -1800,7 +1831,7 @@ msgctxt "body format"
 msgid "Tree"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:80
+#: webui/app/src/components/call/CallPanel.tsx:84
 msgid "You are speaking"
 msgstr ""
 
@@ -1814,7 +1845,7 @@ msgid "Request and response bytes: size:>1mb"
 msgstr ""
 
 #. message is the server error
-#: webui/app/src/components/calls/CallPanel.tsx:112
+#: webui/app/src/components/calls/CallPanel.tsx:118
 #: webui/app/src/components/calls/CallRecord.tsx:51
 msgid "Could not answer the verdict: {$message}"
 msgstr ""
@@ -1842,7 +1873,7 @@ msgid "Authentication required"
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:68
+#: webui/app/src/components/calls/CallPanel.tsx:74
 msgid "Told the call ({$secs} s)"
 msgstr ""
 
@@ -1889,7 +1920,7 @@ msgctxt "call heading"
 msgid "Transcript"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:81
+#: webui/app/src/components/calls/CallPanel.tsx:87
 msgctxt "call assistant outcome"
 msgid "Failed"
 msgstr ""
@@ -1923,7 +1954,7 @@ msgstr ""
 msgid "{$secs}s"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:470
+#: webui/app/src/lib/voice/calls/call.ts:518
 msgid "Reconnecting"
 msgstr ""
 
@@ -1931,23 +1962,23 @@ msgstr ""
 msgid "Missed call. It is in your inbox."
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:512
+#: webui/app/src/components/calls/CallPanel.tsx:696
 msgid "Open call"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:47
+#: webui/app/src/components/calls/CallPanel.tsx:53
 msgid "Microphone muted"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:269
+#: webui/app/src/components/call/CallPanel.tsx:275
 msgid "End of speech → first audible"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:257
+#: webui/app/src/components/call/CallPanel.tsx:263
 msgid "Decisions (read back and confirmed)"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:486
+#: webui/app/src/lib/voice/calls/call.ts:534
 msgid "The call ended when this page closed."
 msgstr ""
 
@@ -1959,7 +1990,7 @@ msgstr ""
 msgid "Copy menu"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:202
+#: webui/app/src/components/call/CallPanel.tsx:208
 msgid "Not asked yet."
 msgstr ""
 
@@ -1992,8 +2023,8 @@ msgctxt "verdict state"
 msgid "To confirm"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:77
-#: webui/app/src/lib/voice/calls/call.ts:464
+#: webui/app/src/components/call/CallPanel.tsx:81
+#: webui/app/src/lib/voice/calls/call.ts:512
 msgid "Connecting"
 msgstr ""
 
@@ -2002,7 +2033,7 @@ msgstr ""
 msgid "Could not read the LLM traffic: {$error}"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:92
+#: webui/app/src/components/call/CallPanel.tsx:96
 msgid "The connection was lost."
 msgstr ""
 
@@ -2028,7 +2059,7 @@ msgstr ""
 msgid "Non-inference traffic (kind:other)"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:73
+#: webui/app/src/components/call/CallPanel.tsx:77
 msgid "Failed"
 msgstr ""
 
@@ -2085,7 +2116,7 @@ msgid ""
 "* {{{$count} earlier messages (#{$first}–{$last}), ~{$tokens} tokens}}"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:332
+#: webui/app/src/components/calls/CallPanel.tsx:509
 msgid "Facts"
 msgstr ""
 
@@ -2110,7 +2141,7 @@ msgstr ""
 msgid "cached above (≈ {$tokens} tokens)"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:430
+#: webui/app/src/components/calls/CallPanel.tsx:607
 msgctxt "call heading"
 msgid "Timings"
 msgstr ""
@@ -2153,8 +2184,8 @@ msgstr ""
 msgid "HTTP status or state"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:249
-#: webui/app/src/components/calls/CallPanel.tsx:359
+#: webui/app/src/components/call/CallPanel.tsx:255
+#: webui/app/src/components/calls/CallPanel.tsx:536
 msgid "(interrupted)"
 msgstr ""
 
@@ -2182,7 +2213,7 @@ msgstr ""
 msgid "messages unchanged"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:75
+#: webui/app/src/components/calls/CallPanel.tsx:81
 msgid "Dropped: the conversation moved on"
 msgstr ""
 
@@ -2213,7 +2244,7 @@ msgctxt "sse events column"
 msgid "type"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:60
+#: webui/app/src/components/calls/CallPanel.tsx:66
 msgid "Looking…"
 msgstr ""
 
@@ -2234,13 +2265,13 @@ msgctxt "call"
 msgid "Accept"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:63
+#: webui/app/src/components/calls/CallPanel.tsx:69
 msgctxt "call assistant outcome"
 msgid "Found"
 msgstr ""
 
 #. code is the server end-reason identifier
-#: webui/app/src/components/call/CallPanel.tsx:108
+#: webui/app/src/components/call/CallPanel.tsx:112
 msgid "The call ended ({$code})."
 msgstr ""
 
@@ -2272,7 +2303,7 @@ msgstr ""
 msgid "<${$least}"
 msgstr ""
 
-#: webui/app/src/lib/voice/calls/call.ts:488
+#: webui/app/src/lib/voice/calls/call.ts:536
 msgid "The call could not be connected."
 msgstr ""
 
@@ -2318,6 +2349,11 @@ msgstr ""
 msgid "{$minutes}m{$seconds}s"
 msgstr ""
 
+#. label is the name of the screen the call is sent to
+#: webui/app/src/components/calls/CallPanel.tsx:126
+msgid "Showing on {$label}"
+msgstr ""
+
 #: webui/app/src/components/llm-traffic/DiffTab.tsx:116
 msgid "Compared with nothing (the previous request of the thread)"
 msgstr ""
@@ -2341,6 +2377,11 @@ msgid ""
 ".match $__n\n"
 "one {{{$count} decision}}\n"
 "* {{{$count} decisions}}"
+msgstr ""
+
+#. message is the server error
+#: webui/app/src/components/calls/CallPanel.tsx:142
+msgid "Could not list your screens: {$message}"
 msgstr ""
 
 #: webui/app/src/components/calls/VerdictCard.tsx:34
@@ -2380,8 +2421,8 @@ msgstr ""
 msgid "Next exchange"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:181
-#: webui/app/src/components/calls/CallPanel.tsx:132
+#: webui/app/src/components/call/CallPanel.tsx:185
+#: webui/app/src/components/calls/CallPanel.tsx:158
 msgid "Hang up"
 msgstr ""
 
@@ -2394,7 +2435,7 @@ msgstr ""
 msgid "{$minutes} min"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:495
+#: webui/app/src/components/calls/CallPanel.tsx:679
 msgid "Mic on"
 msgstr ""
 
@@ -2411,7 +2452,7 @@ msgstr ""
 msgid "Output tokens: out:>2k"
 msgstr ""
 
-#: webui/app/src/components/calls/CallPanel.tsx:370
+#: webui/app/src/components/calls/CallPanel.tsx:547
 msgid "Looked up during the call"
 msgstr ""
 
@@ -2421,7 +2462,7 @@ msgid "${$amount}"
 msgstr ""
 
 #. turn is the conversation turn number
-#: webui/app/src/components/call/CallPanel.tsx:119
+#: webui/app/src/components/call/CallPanel.tsx:123
 msgid "turn {$turn}"
 msgstr ""
 
@@ -2452,7 +2493,7 @@ msgid "The request has no parsable body; see the Request tab."
 msgstr ""
 
 #. secs: seconds the lookup took
-#: webui/app/src/components/calls/CallPanel.tsx:64
+#: webui/app/src/components/calls/CallPanel.tsx:70
 msgid "Found ({$secs} s)"
 msgstr ""
 
@@ -2490,6 +2531,11 @@ msgstr ""
 
 #: webui/app/src/components/platform/TenantSharePolicyEditor.tsx:82
 msgid "The ceiling caps every share minted in this tenant. Enabling \"Anyone with the link\" is an explicit opt-in and can be forbidden or TTL-limited by enterprise policy."
+msgstr ""
+
+#. n of total: the item’s place in the inbox voice mode call; title: the item’s title
+#: webui/app/src/lib/voice/calls/call.ts:126
+msgid "Item {$n} of {$of}: {$title}"
 msgstr ""
 
 #. reason is the provider stop reason, such as end_turn
@@ -2536,7 +2582,7 @@ msgctxt "call kind"
 msgid "Kind"
 msgstr ""
 
-#: webui/app/src/components/call/CallPanel.tsx:72
+#: webui/app/src/components/call/CallPanel.tsx:76
 msgid "Dropped (the conversation moved on)"
 msgstr ""
 

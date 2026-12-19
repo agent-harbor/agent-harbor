@@ -47,7 +47,11 @@
 //!   from the evidence available (no agy 1.4 binary to observe); its
 //!   namespace is allowed and the methods that mint, list or revoke device
 //!   credentials or change settings are denied. agy's Google login is not
-//!   held (decision Q32), and the API serves Code Assist only.
+//!   held (decision Q32), and the API serves Code Assist only. The same
+//!   holds for agy's Remote Agents service on `aicode.googleapis.com`
+//!   (gRPC, 163 methods in agy 1.5.18; RLP-AREQ9): the service is allowed
+//!   and its credential-minting, credential-storing, account-settings and
+//!   account-deletion methods are denied.
 //!
 //! # Matching
 //!
@@ -318,8 +322,12 @@ const CLOUD_CODE: &[Rule] = &[
 
 /// The Cloud Code methods that are refused although their namespace is
 /// allowed: agy 1.3.5's bundle-write mint, its authorised-device listing and
-/// revocation, web-push registration, user settings writes, and the
-/// remote-instance methods.
+/// revocation, web-push registration and user settings writes.
+///
+/// Antigravity Remote Control's remote-instance methods
+/// (`:listInstances`, `:connectInstance`, `:proxyCommand`; agy 1.5.18 calls
+/// the last two) are allowed since RLP-AREQ9 (`specs/Remote-LLM-Proxy.md`):
+/// they drive the user's own instances and mint no credential.
 const CLOUD_CODE_DENIED: &[Rule] = &[
     rule(GET | POST, "/v1internal:getBundleWriteMint"),
     rule(GET | POST, "/v1internal:listAuthorizedDevices"),
@@ -327,9 +335,116 @@ const CLOUD_CODE_DENIED: &[Rule] = &[
     rule(GET | POST, "/v1internal:registerWebPush"),
     rule(GET | POST, "/v1internal:setUserSettings"),
     rule(GET | POST, "/v1internal:setCodeAssistGlobalUserSetting"),
-    rule(GET | POST, "/v1internal:listInstances"),
-    rule(GET | POST, "/v1internal:connectInstance"),
-    rule(GET | POST, "/v1internal:proxyCommand"),
+];
+
+/// `aicode.googleapis.com`: agy's cloud Remote Agents (`agy --remote-agent`,
+/// RLP-AREQ9), gRPC over HTTP/2, so every call is a `POST` of
+/// `/<package>.<Service>/<Method>`
+/// (<https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md>). agy
+/// 1.5.18 embeds the descriptors of three `google.gca.aicode.v1main`
+/// services (its `strings`, and the `ServiceDescriptorProto`s in the binary):
+///
+/// - `JetskiRemoteAgentProxyService` (163 methods: projects, agents, remote
+///   sessions and their messages, terminals, workspaces, files, triggers,
+///   plugins, permission grants): the whole service, less [`AICODE_DENIED`].
+/// - `ManagementService`: the reads (`FetchConfig`, `FetchLicenses`,
+///   `GetUserInfo`, `GetUserSettings`); not `UpdateUserSettings`, a global
+///   settings write like Cloud Code's `:setUserSettings`.
+/// - `PredictionService`: inference (`GenerateContent`, the server-streaming
+///   `StreamGenerateContent`) and the quota read (`FetchQuotaStatus`); not
+///   `ClaimBankedQuotaReset`, which spends one of the account's banked
+///   quota resets, and the bidirectional `BidiGenerateContent` (agy's live
+///   input), which the MITM forwards full duplex: a gRPC request's DATA
+///   frames are streamed upstream as they arrive (`crate::mitm`,
+///   `handle_h2_request`).
+const AICODE: &[Rule] = &[
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/*",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.ManagementService/FetchConfig",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.ManagementService/FetchLicenses",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.ManagementService/GetUserInfo",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.ManagementService/GetUserSettings",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.PredictionService/GenerateContent",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.PredictionService/StreamGenerateContent",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.PredictionService/FetchQuotaStatus",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent",
+    ),
+];
+
+/// The `JetskiRemoteAgentProxyService` methods refused although the service
+/// is allowed: the ones that mint, store or delete credentials
+/// (`GeneratePluginAccessToken`, `SaveUserCredential`, `DeleteUserCredential`,
+/// `RenewTriggerCredentials`, and the plugin sign-in flow
+/// `StartLocalPluginSignIn` / `CompleteLocalPluginSignIn`, which hands a
+/// plugin login to the account), the account-wide settings write
+/// (`SetUserAccountSettings`) and the deletion of all the account's data
+/// (`DeleteAllUserData`). A credential minted or stored through the device
+/// would defeat the rule that devices hold only placeholders.
+///
+/// The service's two bidirectional voice methods, `StreamVoice` and
+/// `StreamAudioTranscription`, are not refused: the MITM streams a gRPC
+/// request's DATA frames upstream as they arrive, so a call that reads
+/// answers before it ends its request stream is served full duplex
+/// (RLP-AREQ9; operator, 2026-12-15: "I don't see a good reason to break
+/// agy's voice features").
+const AICODE_DENIED: &[Rule] = &[
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/GeneratePluginAccessToken",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SaveUserCredential",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteUserCredential",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/RenewTriggerCredentials",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StartLocalPluginSignIn",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/CompleteLocalPluginSignIn",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SetUserAccountSettings",
+    ),
+    rule(
+        POST,
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteAllUserData",
+    ),
 ];
 
 /// `opencode.ai`: OpenCode's Zen and Go gateways, which serve the OpenAI
@@ -631,6 +746,11 @@ const POLICIES: &[HostPolicy] = &[
         denied: CLOUD_CODE_DENIED,
     },
     HostPolicy {
+        host: "aicode.googleapis.com",
+        allowed: AICODE,
+        denied: AICODE_DENIED,
+    },
+    HostPolicy {
         host: "opencode.ai",
         allowed: OPENCODE_GATEWAY,
         denied: &[],
@@ -786,6 +906,46 @@ pub const KNOWN_MINTING: &[(&str, &str, &str)] = &[
         "/v1internal:revokeAuthorizedDevice",
     ),
     (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/GeneratePluginAccessToken",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SaveUserCredential",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteUserCredential",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/RenewTriggerCredentials",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SetUserAccountSettings",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteAllUserData",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.ManagementService/UpdateUserSettings",
+    ),
+    (
+        "aicode.googleapis.com",
+        "POST",
+        "/google.gca.aicode.v1main.PredictionService/ClaimBankedQuotaReset",
+    ),
+    (
         "generativelanguage.googleapis.com",
         "POST",
         "/upload/v1beta/files",
@@ -884,6 +1044,16 @@ pub fn has_policy(host: &str) -> bool {
     POLICIES.iter().any(|policy| policy.host == host)
 }
 
+/// Whether [`rpc_allowed`] decides a request to `host`'s `path` by its body
+/// (Amp's `/api/internal`). Such a request is read whole before it is
+/// decided and forwarded, never streamed upstream as it arrives: the MITM
+/// streams a gRPC request's body only where this is `false`
+/// (`crate::mitm`, `handle_h2_request`; RLP-AREQ9).
+pub fn rpc_reads_body(host: &str, path: &str) -> bool {
+    crate::mitm::normalize_host(host) == ah_domain_types::REMOTE_PROXY_AMP_HOST
+        && path == "/api/internal"
+}
+
 /// For a request whose path [`is_allowed`], whether the operation it names
 /// in its query or body is allowed too: on Amp's `POST /api/internal`, the
 /// method named first in the query (`?getUserInfo`, `?getUserInfo&...`),
@@ -895,9 +1065,7 @@ pub fn has_policy(host: &str) -> bool {
 /// wins) or names a non-string method is refused. Every other request names
 /// no operation beyond its path: `true`.
 pub fn rpc_allowed(host: &str, path: &str, query: Option<&str>, body: &[u8]) -> bool {
-    if crate::mitm::normalize_host(host) != ah_domain_types::REMOTE_PROXY_AMP_HOST
-        || path != "/api/internal"
-    {
+    if !rpc_reads_body(host, path) {
         return true;
     }
     let allowed = |name: &str| AMP_INTERNAL_METHODS.contains(&name);
@@ -1194,6 +1362,87 @@ mod tests {
         }
     }
 
+    /// RLP-AREQ9: agy's Remote Agents gRPC calls on `aicode.googleapis.com`
+    /// are allowed, its other services' writes and every other path are
+    /// not; only `POST` is a gRPC call.
+    #[test]
+    fn aicode_remote_agent_paths_are_allowed_and_the_rest_refused() {
+        const HOST: &str = "aicode.googleapis.com";
+        assert!(has_policy(HOST));
+        for path in [
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/CreateProject",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/CreateAgentRemoteSession",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/ListAgentRemoteSessionMessages",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SendUserCascadeMessage",
+            "/google.gca.aicode.v1main.ManagementService/FetchLicenses",
+            "/google.gca.aicode.v1main.ManagementService/GetUserInfo",
+            "/google.gca.aicode.v1main.PredictionService/GenerateContent",
+            "/google.gca.aicode.v1main.PredictionService/StreamGenerateContent",
+            "/google.gca.aicode.v1main.PredictionService/FetchQuotaStatus",
+            // agy's bidirectional voice and live-input methods (RLP-AREQ9,
+            // M3): the MITM streams their request bodies full duplex.
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamVoice",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamAudioTranscription",
+            "/google.gca.aicode.v1main.PredictionService/BidiGenerateContent",
+        ] {
+            assert!(is_allowed(HOST, "POST", path), "POST {path}");
+            assert!(!is_allowed(HOST, "GET", path), "GET {path}");
+        }
+        for path in [
+            "/google.gca.aicode.v1main.ManagementService/UpdateUserSettings",
+            "/google.gca.aicode.v1main.PredictionService/ClaimBankedQuotaReset",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/GeneratePluginAccessToken",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteAllUserData",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StartLocalPluginSignIn",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SaveUserCredential",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/DeleteUserCredential",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/RenewTriggerCredentials",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/CompleteLocalPluginSignIn",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/SetUserAccountSettings",
+            // A voice method's name under another service is not admitted.
+            "/google.gca.aicode.v1main.ManagementService/StreamVoice",
+            // Another service, a nested path, the bare service, a Cloud Code
+            // method on the wrong host.
+            "/google.gca.aicode.v1main.OtherService/Anything",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/CreateProject/x",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/",
+            "/v1internal:loadCodeAssist",
+            "/",
+        ] {
+            assert!(!is_allowed(HOST, "POST", path), "POST {path}");
+        }
+    }
+
+    /// RLP-AREQ9: Antigravity Remote Control's remote-instance methods pass
+    /// every Cloud Code host's policy; the minting, device-revocation,
+    /// web-push and settings-write methods stay refused.
+    #[test]
+    fn cloud_code_remote_control_rpcs_allowed_and_minting_denied() {
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "businessaicode.googleapis.com",
+        ] {
+            for method in ["listInstances", "connectInstance", "proxyCommand"] {
+                let path = format!("/v1internal:{method}");
+                assert!(is_allowed(host, "POST", &path), "POST {host}{path}");
+            }
+            for method in [
+                "getBundleWriteMint",
+                "listAuthorizedDevices",
+                "revokeAuthorizedDevice",
+                "registerWebPush",
+                "setUserSettings",
+                "setCodeAssistGlobalUserSetting",
+            ] {
+                let path = format!("/v1internal:{method}");
+                assert!(!is_allowed(host, "POST", &path), "POST {host}{path}");
+                assert!(!is_allowed(host, "GET", &path), "GET {host}{path}");
+            }
+        }
+    }
+
     #[test]
     fn known_minting_and_admin_requests_are_refused() {
         for (host, method, path) in KNOWN_MINTING {
@@ -1386,6 +1635,21 @@ mod tests {
         ] {
             assert!(!is_allowed(host, method, &path), "{method} {host}{path}");
         }
+    }
+
+    /// Only Amp's `/api/internal` is decided by its body, so only it must be
+    /// read whole before it is forwarded; a gRPC call to aicode (agy's voice
+    /// methods included) may be streamed.
+    #[test]
+    fn only_amp_internal_is_decided_by_its_body() {
+        assert!(rpc_reads_body("ampcode.com", "/api/internal"));
+        assert!(rpc_reads_body("AmpCode.com.", "/api/internal"));
+        assert!(!rpc_reads_body("ampcode.com", "/api/other"));
+        assert!(!rpc_reads_body("aicode.googleapis.com", "/api/internal"));
+        assert!(!rpc_reads_body(
+            "aicode.googleapis.com",
+            "/google.gca.aicode.v1main.JetskiRemoteAgentProxyService/StreamVoice"
+        ));
     }
 
     #[test]

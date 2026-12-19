@@ -5,7 +5,7 @@ msgstr ""
 "X-L10N-Format: messageformat-2\n"
 
 #. the command succeeded although a stage failed; stageNumber: that stage (1, 2, …)
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1136
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1142
 msgid "ok · stage {$stageNumber} failed"
 msgstr ""
 
@@ -85,7 +85,7 @@ msgctxt "plan phase"
 msgid "Fix {$iteration}"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1681
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1687
 msgctxt "what a sub-agent answered"
 msgid "Response"
 msgstr ""
@@ -167,13 +167,23 @@ msgstr ""
 msgid "Waiting for CPU"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1875
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1753
+msgctxt "anti-halting event badge"
+msgid "Timeout extended"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2279
 #: webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx:766
 msgid "Your answer"
 msgstr ""
 
 #: webui/shared/src/viewmodel/account-limits-vm.ts:323
 msgid "updating every 60 s"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1789
+msgctxt "anti-halting classification"
+msgid "Interactive prompt"
 msgstr ""
 
 #: webui/shared/src/viewmodel/task-details-starting-point-event-vm.ts:227
@@ -184,7 +194,7 @@ msgid ""
 "* {{{$refs} provider-native refs}}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:403
+#: webui/shared/src/components/task-details/ActivityCard.tsx:408
 msgctxt "verb"
 msgid "Expand"
 msgstr ""
@@ -194,7 +204,7 @@ msgstr ""
 msgid "You've been invited to join {$organization} as {$role}."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:893
+#: webui/shared/src/lib/activity-feed/feed-items.ts:941
 msgctxt "activity row fact"
 msgid "Task"
 msgstr ""
@@ -212,7 +222,7 @@ msgctxt "file status"
 msgid "Modified"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:646
+#: webui/shared/src/viewmodel/voice-vm.ts:651
 msgid "Microphone unavailable"
 msgstr ""
 
@@ -221,7 +231,7 @@ msgstr ""
 msgid "⟳ resets {$duration}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:690
+#: webui/shared/src/lib/activity-feed/feed-items.ts:738
 msgctxt "pipeline stage status"
 msgid "running"
 msgstr ""
@@ -276,7 +286,7 @@ msgstr ""
 msgid "{$head} and {$last}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:141
+#: webui/shared/src/lib/activity-presentation.ts:142
 msgctxt "activity verbosity level"
 msgid "Everything"
 msgstr ""
@@ -304,7 +314,7 @@ msgid "--pages <file>: the provider's authenticator-app setup page, or --totp-ke
 msgstr ""
 
 #. status: the sub-agent's reported status, as the agent reports it (killed)
-#: webui/shared/src/lib/activity-presentation.ts:1064
+#: webui/shared/src/lib/activity-presentation.ts:1158
 msgid "Failed ({$status})"
 msgstr ""
 
@@ -369,6 +379,7 @@ msgid "Why is this rejected? (required)"
 msgstr ""
 
 #. hours: a number of hours (3 h)
+#. hours: a whole number of hours ("h" abbreviates hours)
 #: webui/shared/src/viewmodel/activity-strip-vm.ts:291
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:205
 msgid "{$hours} h"
@@ -379,7 +390,7 @@ msgstr ""
 msgid "backing off until {$until}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:879
+#: webui/shared/src/lib/activity-feed/feed-items.ts:927
 msgctxt "activity row fact"
 msgid "Row id"
 msgstr ""
@@ -464,7 +475,7 @@ msgstr ""
 msgid "the proxy did not answer in time"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1430
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1700
 msgctxt "activity row fact"
 msgid "Answers"
 msgstr ""
@@ -483,7 +494,7 @@ msgctxt "session state"
 msgid "Resuming"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:393
+#: webui/shared/src/viewmodel/voice-vm.ts:398
 msgctxt "microphone mode"
 msgid "Hold-to-talk"
 msgstr ""
@@ -559,7 +570,7 @@ msgstr ""
 msgid "Target branch cannot be empty"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:956
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1004
 msgctxt "activity row fact"
 msgid "Output metrics"
 msgstr ""
@@ -579,17 +590,17 @@ msgstr ""
 msgid "{$score}× ideal pace"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:279
+#: webui/shared/src/viewmodel/voice-vm.ts:284
 msgctxt "voice call state"
 msgid "Reconnecting"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:688
+#: webui/shared/src/lib/activity-feed/feed-items.ts:736
 msgctxt "pipeline stage status"
 msgid "skipped"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:494
+#: webui/shared/src/viewmodel/voice-vm.ts:499
 msgid "No active call"
 msgstr ""
 
@@ -660,7 +671,7 @@ msgctxt "plan phase"
 msgid "Final Review"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:810
+#: webui/shared/src/lib/activity-presentation.ts:811
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -668,7 +679,7 @@ msgid ""
 "* {{used {$count} tools}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:428
+#: webui/shared/src/viewmodel/voice-vm.ts:433
 msgctxt "screen-context mode"
 msgid "Screen off"
 msgstr ""
@@ -707,7 +718,7 @@ msgid "Back"
 msgstr ""
 
 #. cards: the number of activity cards in the timeline (count selects the form)
-#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1280
+#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1281
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -733,7 +744,7 @@ msgstr ""
 msgid "Answering “{$answer}” lets the agent run this command:"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:546
+#: webui/shared/src/viewmodel/voice-vm.ts:551
 msgid "Selected voice backend is unavailable"
 msgstr ""
 
@@ -742,7 +753,7 @@ msgctxt "column header"
 msgid "Metric points"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1353
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1359
 msgctxt "verb: a file edit"
 msgid "Edit"
 msgstr ""
@@ -784,7 +795,7 @@ msgstr ""
 msgid "Task Details"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1688
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1694
 msgid "Still working…"
 msgstr ""
 
@@ -868,11 +879,22 @@ msgstr ""
 msgid "auto (leave blank)"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1793
+msgctxt "anti-halting classification"
+msgid "Waiting for event"
+msgstr ""
+
 #: webui/shared/src/components/charts/CpuProfile.tsx:82
 #: webui/shared/src/components/scheduled-tasks/ScheduledTaskDetail.tsx:230
 #: webui/shared/src/components/telemetry/TelemetryHealthPanel.tsx:278
 msgctxt "column header"
 msgid "State"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1783
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1890
+msgctxt "anti-halting event badge"
+msgid "Anti-Halt"
 msgstr ""
 
 #: webui/shared/src/components/task-details/ContextFilesPanel.tsx:49
@@ -882,6 +904,11 @@ msgstr ""
 #. state: the image cleanup state (pending intents, reconcile failed)
 #: webui/shared/src/viewmodel/task-details-starting-point-event-vm.ts:205
 msgid "Image cleanup {$state}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1757
+msgctxt "anti-halting event badge"
+msgid "Terminated"
 msgstr ""
 
 #: webui/shared/src/viewmodel/enrollment-vm.ts:64
@@ -933,7 +960,7 @@ msgctxt "browser handoff outcome"
 msgid "Done"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1051
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1099
 msgctxt "activity row fact"
 msgid "Tool input"
 msgstr ""
@@ -973,7 +1000,7 @@ msgstr ""
 msgid "Every question needs a header"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:985
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1033
 msgctxt "activity row fact"
 msgid "Chain"
 msgstr ""
@@ -1021,9 +1048,13 @@ msgstr ""
 msgid "last reconciliation {$reconciliationStatus}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:851
+#: webui/shared/src/lib/activity-feed/feed-items.ts:899
 msgctxt "activity row fact"
 msgid "Exit code"
+msgstr ""
+
+#: webui/shared/src/lib/activity-presentation.ts:1050
+msgid "Agent resumed after {$stallType} recovery"
 msgstr ""
 
 #: webui/shared/src/components/common/SessionUpgradeBadges.tsx:34
@@ -1133,12 +1164,17 @@ msgstr ""
 msgid "{$session}: sessions of this task"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:139
+#: webui/shared/src/lib/activity-presentation.ts:140
 msgctxt "activity verbosity level"
 msgid "Detailed"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:267
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1825
+msgctxt "anti-halting recovery action"
+msgid "Notified agent monitor"
+msgstr ""
+
+#: webui/shared/src/viewmodel/voice-vm.ts:272
 msgctxt "voice call state"
 msgid "Connecting"
 msgstr ""
@@ -1195,7 +1231,7 @@ msgstr ""
 msgid "Most recently updated first"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:371
+#: webui/shared/src/components/task-details/ActivityCard.tsx:376
 #: webui/shared/src/components/task-details/OutputInspectionModal.tsx:538
 msgid "Copied!"
 msgstr ""
@@ -1235,7 +1271,7 @@ msgstr ""
 msgid "No [telemetry.otel] table is configured, or a test export is already running."
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1688
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1694
 msgid "No response"
 msgstr ""
 
@@ -1249,7 +1285,7 @@ msgctxt "subscription account"
 msgid "Account"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:808
+#: webui/shared/src/lib/activity-presentation.ts:809
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -1262,7 +1298,7 @@ msgctxt "activity feed style"
 msgid "Compact"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1173
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1221
 msgctxt "an activity author: an unnamed sub-agent"
 msgid "Sub-agent"
 msgstr ""
@@ -1282,6 +1318,10 @@ msgstr ""
 
 #: webui/shared/src/lib/session-search-query.ts:125
 msgid "Search session handles and ids"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2125
+msgid "Open in sidebar"
 msgstr ""
 
 #. hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"
@@ -1311,7 +1351,7 @@ msgstr ""
 msgid "Allow Shared Session"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:377
+#: webui/shared/src/viewmodel/voice-vm.ts:382
 msgctxt "voice transcript speaker"
 msgid "You"
 msgstr ""
@@ -1343,11 +1383,11 @@ msgstr ""
 msgid "Invalid schedule expression"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1292
+#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1293
 msgid "auto-following"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:391
+#: webui/shared/src/viewmodel/voice-vm.ts:396
 msgctxt "microphone mode"
 msgid "Push-to-talk"
 msgstr ""
@@ -1376,6 +1416,10 @@ msgid ""
 ".match $__n\n"
 "one {{{$count} candidate - click to choose}}\n"
 "* {{{$count} candidates - click to choose}}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2032
+msgid "Process"
 msgstr ""
 
 #: webui/shared/src/viewmodel/draft-card-vm.ts:320
@@ -1427,7 +1471,7 @@ msgstr ""
 msgid "--consent-url <url>: the provider's CLI-token consent page."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1023
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1071
 msgctxt "activity row fact"
 msgid "Orchestration"
 msgstr ""
@@ -1442,7 +1486,7 @@ msgctxt "thinking level"
 msgid "Deep Think"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1108
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1156
 msgctxt "an activity author: the viewer"
 msgid "You"
 msgstr ""
@@ -1497,7 +1541,7 @@ msgstr ""
 msgid "Prompt parts"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:432
+#: webui/shared/src/viewmodel/voice-vm.ts:437
 msgctxt "screen-context mode"
 msgid "Screenshot/OCR"
 msgstr ""
@@ -1535,7 +1579,7 @@ msgctxt "arena mode"
 msgid "Random"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:825
+#: webui/shared/src/lib/activity-presentation.ts:826
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -1581,12 +1625,12 @@ msgid "ordering decided this binding"
 msgstr ""
 
 #. Describes the hold-to-talk microphone mode
-#: webui/shared/src/viewmodel/voice-vm.ts:409
+#: webui/shared/src/viewmodel/voice-vm.ts:414
 msgid "Held capture"
 msgstr ""
 
 #. count: the number of steps the sub-agent took
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1629
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1635
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -1595,7 +1639,7 @@ msgid ""
 msgstr ""
 
 #. summary: what the sub-agent used, joined by " · " (4 tool uses · 2k tokens · 2s)
-#: webui/shared/src/lib/activity-presentation.ts:1093
+#: webui/shared/src/lib/activity-presentation.ts:1187
 msgid "Done ({$summary})"
 msgstr ""
 
@@ -1647,7 +1691,7 @@ msgid "Tie"
 msgstr ""
 
 #. count: the number of events in the agent turn
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2044
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2448
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -1659,7 +1703,7 @@ msgstr ""
 msgid "Channel name is required"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:137
+#: webui/shared/src/lib/activity-presentation.ts:138
 msgctxt "activity verbosity level"
 msgid "Default"
 msgstr ""
@@ -1670,7 +1714,7 @@ msgctxt "account switch disabled"
 msgid "pinned"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:275
+#: webui/shared/src/viewmodel/voice-vm.ts:280
 msgctxt "voice call state"
 msgid "Assistant speaking"
 msgstr ""
@@ -1689,7 +1733,7 @@ msgstr ""
 msgid "Recent handoffs ({$count})"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:169
+#: webui/shared/src/components/task-details/ActivityCard.tsx:173
 msgctxt "activity card kind"
 msgid "LLM request"
 msgstr ""
@@ -1756,13 +1800,18 @@ msgctxt "feature origin"
 msgid "Agent-proposed"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1751
+msgctxt "anti-halting event badge"
+msgid "PTY returned"
+msgstr ""
+
 #. A spending rate per hour. amount: a dollar figure such as $4.20 or ~$4.20
 #: webui/shared/src/viewmodel/status-chips-vm.ts:125
 msgid "{$amount}/h"
 msgstr ""
 
 #. Voice call detail; callId: the call identifier
-#: webui/shared/src/viewmodel/voice-vm.ts:493
+#: webui/shared/src/viewmodel/voice-vm.ts:498
 msgid "Call {$callId}"
 msgstr ""
 
@@ -1852,7 +1901,7 @@ msgid "Pipe after {$command}: {$bytes}. Inspect the bytes"
 msgstr ""
 
 #: webui/shared/src/components/markdown/render-markdown.ts:35
-#: webui/shared/src/components/task-details/ActivityCard.tsx:371
+#: webui/shared/src/components/task-details/ActivityCard.tsx:376
 #: webui/shared/src/components/task-details/SessionHandleChip.tsx:77
 #: webui/shared/src/components/telemetry/TelemetryBadgePanel.tsx:346
 msgctxt "verb"
@@ -1884,15 +1933,20 @@ msgid "Another change was saved first: {$message}. Reload the policy and apply y
 msgstr ""
 
 #: webui/shared/src/hooks/useAccessibility.ts:552
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1247
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1278
 msgid "Running command"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1768
+msgctxt "anti-halting event badge"
+msgid "Feedback"
 msgstr ""
 
 #: webui/shared/src/viewmodel/account-popup-vm.ts:105
 msgid "the hub lists no such account"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1864
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2268
 msgctxt "the answer that was picked"
 msgid "· chosen"
 msgstr ""
@@ -1947,7 +2001,7 @@ msgid ""
 "* {{… {$count :number} more bytes}}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:149
+#: webui/shared/src/components/task-details/ActivityCard.tsx:151
 msgctxt "activity card kind"
 msgid "Read"
 msgstr ""
@@ -2038,7 +2092,7 @@ msgstr ""
 msgid "Subscription-equivalent: a subscription request costs its share of the plan's price for the quota it used; an API-key request costs what it was charged at API rates."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:585
+#: webui/shared/src/viewmodel/voice-vm.ts:590
 msgid "Selected TTS engine has no configured voices"
 msgstr ""
 
@@ -2074,7 +2128,7 @@ msgid "The current bottleneck is not known."
 msgstr ""
 
 #. count: the number of hidden lines; a click shows them
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:421
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:424
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -2087,7 +2141,7 @@ msgstr ""
 msgid "Answered."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:591
+#: webui/shared/src/viewmodel/voice-vm.ts:596
 msgid "No TTS engine"
 msgstr ""
 
@@ -2096,7 +2150,7 @@ msgctxt "usage limits"
 msgid "Limits"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:840
+#: webui/shared/src/lib/activity-presentation.ts:841
 msgid "Error: failed"
 msgstr ""
 
@@ -2121,7 +2175,7 @@ msgstr ""
 msgid "Your badge, dark theme"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1004
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1052
 msgctxt "activity row fact"
 msgid "Request"
 msgstr ""
@@ -2154,9 +2208,13 @@ msgctxt "telemetry exporter state"
 msgid "Stale"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/Disclosure.tsx:39
+#: webui/shared/src/components/activity-feed/Disclosure.tsx:40
 msgctxt "verb: open a feed row"
 msgid "Expand"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2018
+msgid "Diagnostic level"
 msgstr ""
 
 #: webui/shared/src/components/analytics/AnalyticsScreen.tsx:283
@@ -2164,7 +2222,7 @@ msgid "Avg idle"
 msgstr ""
 
 #. tokens: a rounded token count (2k, 666)
-#: webui/shared/src/lib/activity-presentation.ts:1088
+#: webui/shared/src/lib/activity-presentation.ts:1182
 msgid "{$tokens} tokens"
 msgstr ""
 
@@ -2179,6 +2237,10 @@ msgstr ""
 #: webui/shared/src/components/analytics/CommercialAnalyticsSections.tsx:176
 msgctxt "column header"
 msgid "model"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2049
+msgid "Escalation ladder"
 msgstr ""
 
 #. score: a number with two decimals, e.g. "0.40"
@@ -2239,7 +2301,7 @@ msgid "Question"
 msgstr ""
 
 #. when: the full date and time; duration: how long it took (2.400 s)
-#: webui/shared/src/lib/activity-feed/feed-items.ts:574
+#: webui/shared/src/lib/activity-feed/feed-items.ts:622
 msgid "{$when} · took {$duration}"
 msgstr ""
 
@@ -2342,7 +2404,7 @@ msgid ""
 "* {{{$passing} passing}}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:153
+#: webui/shared/src/components/task-details/ActivityCard.tsx:155
 msgctxt "activity card kind"
 msgid "Plan"
 msgstr ""
@@ -2422,7 +2484,7 @@ msgstr ""
 msgid "Back to sign in"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:407
+#: webui/shared/src/components/task-details/ActivityCard.tsx:412
 msgid "Collapse activity content"
 msgstr ""
 
@@ -2545,7 +2607,7 @@ msgctxt "feature complexity"
 msgid "very high"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:911
+#: webui/shared/src/lib/activity-feed/feed-items.ts:959
 msgctxt "activity row fact"
 msgid "Command"
 msgstr ""
@@ -2564,7 +2626,12 @@ msgctxt "search result kind"
 msgid "session"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/Disclosure.tsx:54
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1487
+#: webui/shared/src/lib/activity-presentation.ts:1064
+msgid "Handed to operator for interactive input"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/Disclosure.tsx:55
 msgid "Show raw event"
 msgstr ""
 
@@ -2688,7 +2755,7 @@ msgstr ""
 msgid "The server could not be reached."
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:171
+#: webui/shared/src/components/task-details/ActivityCard.tsx:175
 msgctxt "activity card kind"
 msgid "Started"
 msgstr ""
@@ -2825,7 +2892,7 @@ msgstr ""
 msgid "Name for this passkey"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1002
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1050
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -2852,7 +2919,7 @@ msgid "idle"
 msgstr ""
 
 #. kind: the orchestration event key (milestone_updated, session_orchestrated, review_requested); description: its description, possibly empty
-#: webui/shared/src/viewmodel/activity-card-vm.ts:691
+#: webui/shared/src/viewmodel/activity-card-vm.ts:714
 msgid "Orchestration {$kind}: {$description}"
 msgstr ""
 
@@ -2920,6 +2987,8 @@ msgid "added"
 msgstr ""
 
 #. days, hours: numbers; d and h abbreviate days and hours
+#. days, hours: a span in days and hours, abbreviated (2d 3h)
+#. Time left. days, hours: whole days and hours ("d", "h" abbreviate them)
 #: webui/shared/src/viewmodel/account-limits-vm.ts:1987
 #: webui/shared/src/viewmodel/account-picker-vm.ts:187
 #: webui/shared/src/viewmodel/approval-request-vm.ts:126
@@ -3057,7 +3126,7 @@ msgstr ""
 msgid "Account ({$agent})"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1001
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1049
 msgctxt "activity row fact"
 msgid "Question"
 msgstr ""
@@ -3075,7 +3144,7 @@ msgstr ""
 msgid "The list could not be read; the page keeps trying."
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:806
+#: webui/shared/src/lib/activity-presentation.ts:807
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -3091,7 +3160,7 @@ msgstr ""
 msgid "No result reached this page; the limits show what is stored"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2245
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2652
 #: webui/shared/src/components/markdown/Markdown.tsx:88
 #: webui/shared/src/components/sign-in/SignInParts.tsx:359
 #: webui/shared/src/components/task-details/SessionHandleChip.tsx:18
@@ -3127,7 +3196,7 @@ msgstr ""
 msgid "{$label} {$age} on {$deviceId} via {$source}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:823
+#: webui/shared/src/lib/activity-presentation.ts:824
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -3140,7 +3209,7 @@ msgstr ""
 msgid "Not configured. Add a {$table} table to the server configuration to export traces and metrics."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:436
+#: webui/shared/src/viewmodel/voice-vm.ts:441
 msgctxt "screen-context mode"
 msgid "Screen context"
 msgstr ""
@@ -3170,7 +3239,7 @@ msgid "not executed"
 msgstr ""
 
 #. active: sub-agents running now; count: sub-agents in the delegation
-#: webui/shared/src/viewmodel/activity-card-vm.ts:668
+#: webui/shared/src/viewmodel/activity-card-vm.ts:691
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -3195,7 +3264,7 @@ msgstr ""
 msgid "No refresh is possible here: refresh runs in the Agent Harbor daemon"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:619
+#: webui/shared/src/viewmodel/activity-card-vm.ts:642
 msgid "No files deleted"
 msgstr ""
 
@@ -3221,6 +3290,7 @@ msgid ""
 msgstr ""
 
 #. days: a number of days, abbreviated (2d)
+#. Time left. days: whole days ("d" abbreviates days)
 #: webui/shared/src/viewmodel/account-picker-vm.ts:162
 #: webui/shared/src/viewmodel/approval-request-vm.ts:130
 msgid "{$days}d"
@@ -3357,13 +3427,22 @@ msgid ""
 "* {{{$count} machines not reporting}}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:785
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1252
+#: webui/shared/src/lib/activity-presentation.ts:786
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1283
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
 "one {{Edited {$count} file}}\n"
 "* {{Edited {$count} files}}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1795
+msgctxt "anti-halting classification"
+msgid "Busy loop"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2079
+msgid "Inspect in sidebar"
 msgstr ""
 
 #: webui/shared/src/components/task-details/TaskListItem.tsx:87
@@ -3408,7 +3487,7 @@ msgid ""
 "* {{needs {$count}}}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:920
+#: webui/shared/src/lib/activity-feed/feed-items.ts:968
 msgctxt "activity row fact"
 msgid "Ended"
 msgstr ""
@@ -3592,6 +3671,10 @@ msgctxt "session status, lower case"
 msgid "running"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2007
+msgid "Classification"
+msgstr ""
+
 #. hub: "hub hub-a" or "the hub"; since: a local clock time such as "13:02"
 #: webui/shared/src/viewmodel/account-limits-vm.ts:715
 msgid "This device's readings have not reached {$hub} since {$since} (it refused this device's credential)"
@@ -3642,7 +3725,7 @@ msgstr ""
 msgid "avg turn"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:604
+#: webui/shared/src/viewmodel/activity-card-vm.ts:627
 msgid "No files read"
 msgstr ""
 
@@ -3664,7 +3747,7 @@ msgstr ""
 msgid "Use the left and right arrow keys to read each machine."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:676
+#: webui/shared/src/viewmodel/voice-vm.ts:681
 msgctxt "permission action"
 msgid "Check"
 msgstr ""
@@ -3790,7 +3873,7 @@ msgstr ""
 msgid "Write {$path}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1290
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1321
 msgctxt "activity card"
 msgid "Activity"
 msgstr ""
@@ -3821,7 +3904,7 @@ msgstr ""
 msgid "Describe what you want the agent to do..."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1011
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1059
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -3829,7 +3912,7 @@ msgid ""
 "* {{{$count :number} characters}}"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:206
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:209
 msgctxt "command status"
 msgid "failed"
 msgstr ""
@@ -3854,13 +3937,17 @@ msgstr ""
 msgid "5h underutilization"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:916
+#: webui/shared/src/lib/activity-feed/feed-items.ts:964
 msgctxt "an exit code"
 msgid "not reported"
 msgstr ""
 
 #: webui/shared/src/viewmodel/tool-configuration-vm.ts:182
 msgid "Execute commands and run scripts"
+msgstr ""
+
+#: webui/shared/src/lib/activity-presentation.ts:1051
+msgid "Agent resumed cleanly"
 msgstr ""
 
 #. days: how many days ago the event happened
@@ -3874,6 +3961,10 @@ msgstr ""
 
 #: webui/shared/src/lib/session-search-query.ts:133
 msgid "Agent that ran the session (@)"
+msgstr ""
+
+#: webui/shared/src/lib/activity-presentation.ts:1087
+msgid "Interactive command exited"
 msgstr ""
 
 #. status: the task status, e.g. Running; title: the task title
@@ -3899,7 +3990,7 @@ msgctxt "feature priority"
 msgid "Medium"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1676
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1682
 msgctxt "what a sub-agent was asked"
 msgid "Prompt"
 msgstr ""
@@ -3962,7 +4053,7 @@ msgstr ""
 msgid "Edit suggestion before approving"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1103
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1151
 msgctxt "an activity author"
 msgid "Agent"
 msgstr ""
@@ -3980,7 +4071,7 @@ msgstr ""
 msgid "Sandbox Profile"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1016
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1064
 msgctxt "activity row fact"
 msgid "Input type"
 msgstr ""
@@ -4120,6 +4211,11 @@ msgstr ""
 msgid "Regular expressions are not supported ({$operator}); quote the term to search for it as text"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1801
+msgctxt "anti-halting classification"
+msgid "Resource wait"
+msgstr ""
+
 #: webui/shared/src/lib/session-search-query.ts:221
 msgctxt "session kind"
 msgid "Chats"
@@ -4225,7 +4321,7 @@ msgstr ""
 msgid "Relevant Specs"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:937
+#: webui/shared/src/lib/activity-feed/feed-items.ts:985
 msgctxt "activity row fact"
 msgid "Stderr"
 msgstr ""
@@ -4235,12 +4331,17 @@ msgctxt "browser handoff timing"
 msgid "Requested"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:672
+#: webui/shared/src/viewmodel/voice-vm.ts:677
 msgid "Open browser settings"
 msgstr ""
 
 #: webui/shared/src/viewmodel/task-details-starting-point-event-vm.ts:145
 msgid "Source commit"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1759
+msgctxt "anti-halting event badge"
+msgid "Loop detected"
 msgstr ""
 
 #. hub: "Hub hub-a" or "The hub", the subject; since: a local clock time such as "13:02" or "Thu 13:02"
@@ -4271,7 +4372,8 @@ msgid "Stop agent"
 msgstr ""
 
 #. a duration: minutes and seconds (m and s are their unit symbols)
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:196
+#. A countdown. minutes: whole minutes; seconds: two digits
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:199
 #: webui/shared/src/viewmodel/session-account-affinity-vm.ts:84
 msgid "{$minutes}m {$seconds}s"
 msgstr ""
@@ -4280,7 +4382,7 @@ msgstr ""
 msgid "Your badge, light theme"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:159
+#: webui/shared/src/components/task-details/ActivityCard.tsx:161
 msgctxt "activity card kind"
 msgid "Feedback"
 msgstr ""
@@ -4322,6 +4424,9 @@ msgid "collector rejected or unreachable"
 msgstr ""
 
 #. hours: a number; h abbreviates hours
+#. hours: whole hours since the battle started (abbreviated "h")
+#. hours: whole hours in the past (abbreviated "h")
+#. Snapshot age. hours: whole hours
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2305
 #: webui/shared/src/viewmodel/arena-vm.ts:200
 #: webui/shared/src/viewmodel/credentials-vm.ts:58
@@ -4419,12 +4524,21 @@ msgctxt "completion key hint"
 msgid "insert"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1821
+msgctxt "anti-halting recovery action"
+msgid "Terminated process"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1872
+msgid "Subprocess terminated by operator"
+msgstr ""
+
 #. amount: a dollar amount such as $10
 #: webui/shared/src/viewmodel/budget-approval-vm.ts:341
 msgid "Approve +{$amount} & Resume"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:1054
+#: webui/shared/src/lib/activity-presentation.ts:1148
 msgctxt "an unnamed sub-agent"
 msgid "sub-agent"
 msgstr ""
@@ -4443,7 +4557,7 @@ msgstr ""
 msgid "list prices, table {$version}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:783
+#: webui/shared/src/lib/activity-presentation.ts:784
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4628,6 +4742,11 @@ msgstr ""
 msgid "Changes only"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1893
+msgctxt "anti-halting event badge"
+msgid "PTY killed"
+msgstr ""
+
 #: webui/shared/src/components/task-details/FeatureCatalog.tsx:1401
 msgid "priority below a dependency"
 msgstr ""
@@ -4669,7 +4788,7 @@ msgstr ""
 msgid "· now {$current}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1240
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1271
 msgid "Thinking..."
 msgstr ""
 
@@ -4705,7 +4824,7 @@ msgid ""
 "* {{{$count :number} lines}}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:147
+#: webui/shared/src/components/task-details/ActivityCard.tsx:149
 msgctxt "activity card kind"
 msgid "Edit"
 msgstr ""
@@ -4719,7 +4838,7 @@ msgstr ""
 msgid "The account limits are not available to this browser."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:884
+#: webui/shared/src/lib/activity-feed/feed-items.ts:932
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4840,7 +4959,7 @@ msgid "{$id} ({$os})"
 msgstr ""
 
 #. count: technical events not shown
-#: webui/shared/src/lib/activity-presentation.ts:1120
+#: webui/shared/src/lib/activity-presentation.ts:1214
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -4873,7 +4992,7 @@ msgstr ""
 msgid "the session has ended, so its request is no longer held"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:456
+#: webui/shared/src/viewmodel/voice-vm.ts:461
 msgid "Leader and wake phrases are required"
 msgstr ""
 
@@ -4908,6 +5027,11 @@ msgstr ""
 
 #: webui/shared/src/lib/history-completion.ts:127
 msgid "Browser profile"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1748
+msgctxt "anti-halting event badge"
+msgid "Interactive PTY"
 msgstr ""
 
 #: webui/shared/src/components/task-details/agent-roles.ts:64
@@ -4979,7 +5103,7 @@ msgstr ""
 msgid "No requests yet"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:167
+#: webui/shared/src/components/task-details/ActivityCard.tsx:171
 msgctxt "activity card kind"
 msgid "Harbor"
 msgstr ""
@@ -5015,7 +5139,12 @@ msgid ""
 "* {{{$count} tasks need input}}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:804
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1766
+msgctxt "anti-halting event badge"
+msgid "Output capped"
+msgstr ""
+
+#: webui/shared/src/lib/activity-presentation.ts:805
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -5034,7 +5163,7 @@ msgstr ""
 msgid "{$feature} depends on “{$dependency}”, which is no feature file"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1769
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2173
 msgctxt "question state"
 msgid "Answered"
 msgstr ""
@@ -5065,8 +5194,12 @@ msgid "Dark"
 msgstr ""
 
 #. position: the 0-based index of the card the timeline forks at
-#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1299
+#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1300
 msgid "forked at {$position}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2112
+msgid "Live interactive subprocess terminal"
 msgstr ""
 
 #: webui/shared/src/components/task-details/ShareControl.tsx:765
@@ -5092,7 +5225,7 @@ msgctxt "cited sources"
 msgid "Sources"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:273
+#: webui/shared/src/viewmodel/voice-vm.ts:278
 msgctxt "voice call state"
 msgid "Thinking"
 msgstr ""
@@ -5111,7 +5244,7 @@ msgid "A query has one after: or since: bound"
 msgstr ""
 
 #. kind: the card kind key (ran, edited, user, ...); title: the card title
-#: webui/shared/src/components/task-details/ActivityCard.tsx:260
+#: webui/shared/src/components/task-details/ActivityCard.tsx:265
 msgid "{$kind} activity card: {$title}"
 msgstr ""
 
@@ -5125,7 +5258,7 @@ msgstr ""
 msgid "the server answered HTTP {$status}"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1339
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1345
 msgctxt "a file the session created"
 msgid "new"
 msgstr ""
@@ -5218,6 +5351,11 @@ msgstr ""
 msgid "High priority"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1921
+msgctxt "anti-halting short status"
+msgid "Recovered"
+msgstr ""
+
 #: webui/shared/src/lib/themes.ts:71
 msgctxt "colour theme name"
 msgid "Fjord"
@@ -5278,8 +5416,12 @@ msgstr ""
 msgid "Session on {$server}"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1021
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1027
 msgid "Thinking"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2026
+msgid "Recovery action"
 msgstr ""
 
 #: webui/shared/src/viewmodel/advanced-options-vm.ts:272
@@ -5352,7 +5494,7 @@ msgctxt "server status"
 msgid "unreachable"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:909
+#: webui/shared/src/lib/activity-feed/feed-items.ts:957
 msgctxt "activity row fact"
 msgid "Row model"
 msgstr ""
@@ -5450,7 +5592,7 @@ msgid ""
 "# \"how\" into milestones."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:297
+#: webui/shared/src/viewmodel/voice-vm.ts:302
 msgctxt "voice backend availability"
 msgid "available"
 msgstr ""
@@ -5637,6 +5779,9 @@ msgid "Reviews"
 msgstr ""
 
 #. days: a number; d abbreviates days
+#. days: whole days since the battle started (abbreviated "d")
+#. days: whole days in the past (abbreviated "d")
+#. Snapshot age. days: whole days
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2308
 #: webui/shared/src/viewmodel/arena-vm.ts:208
 #: webui/shared/src/viewmodel/credentials-vm.ts:65
@@ -5714,6 +5859,7 @@ msgid "Spending rate (last {$minutes} min)"
 msgstr ""
 
 #. code: the exit status of a command (a number, or ? when unknown)
+#. code: the exit status of a failed command stage, or ? when unknown
 #: webui/shared/src/components/activity-feed/StagePanel.tsx:151
 #: webui/shared/src/components/task-details/cards/CommandLine.tsx:161
 msgid "exit {$code}"
@@ -5817,6 +5963,10 @@ msgid "Session name"
 msgstr ""
 
 #. minutes: a number; m abbreviates minutes
+#. minutes: a number; m abbreviates minutes (compact)
+#. minutes: a number of minutes, abbreviated (12m)
+#. Time left. minutes: whole minutes ("m" abbreviates minutes)
+#. Compact time left: minutes is a number of minutes, m abbreviates minutes.
 #: webui/shared/src/viewmodel/account-limits-vm.ts:1995
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2275
 #: webui/shared/src/viewmodel/account-picker-vm.ts:152
@@ -5843,7 +5993,7 @@ msgstr ""
 msgid "Order other than the default ranking: recent"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:1075
+#: webui/shared/src/lib/activity-presentation.ts:1169
 msgctxt "a sub-agent that never reported"
 msgid "Launched"
 msgstr ""
@@ -5866,7 +6016,7 @@ msgctxt "limit window"
 msgid "5-hour"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1836
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2240
 msgctxt "label of a question the agent asked"
 msgid "Question"
 msgstr ""
@@ -5962,11 +6112,12 @@ msgctxt "keyboard key"
 msgid "Tab"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1241
+#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1242
 msgid "Top-level Agent"
 msgstr ""
 
 #. status: a session or task status, e.g. running
+#. status: the raw status key reported by the agent
 #: webui/shared/src/components/task-feed/session/SessionCardView.tsx:82
 #: webui/shared/src/viewmodel/sub-agent-card-vm.ts:71
 msgid "Status: {$status}"
@@ -6001,7 +6152,7 @@ msgid "close"
 msgstr ""
 
 #. action: what the button does (Expand, Show details); model: the model name
-#: webui/shared/src/components/activity-feed/Disclosure.tsx:66
+#: webui/shared/src/components/activity-feed/Disclosure.tsx:67
 msgid "{$action} · {$model}"
 msgstr ""
 
@@ -6068,12 +6219,12 @@ msgstr ""
 msgid "Not refreshed: probes are turned off for this account (credentials.account-limits.probe.exclude-accounts)"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:269
+#: webui/shared/src/viewmodel/voice-vm.ts:274
 msgctxt "voice call state"
 msgid "Listening"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:277
+#: webui/shared/src/viewmodel/voice-vm.ts:282
 msgctxt "voice call state"
 msgid "Interrupted"
 msgstr ""
@@ -6087,12 +6238,17 @@ msgstr ""
 msgid "Related specs"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:790
+#: webui/shared/src/lib/activity-presentation.ts:791
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
 "one {{Used {$count} tool}}\n"
 "* {{Used {$count} tools}}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1791
+msgctxt "anti-halting classification"
+msgid "Deadlock / contention"
 msgstr ""
 
 #. at: a local clock time such as "18:00" when the next reset becomes available
@@ -6102,6 +6258,11 @@ msgstr ""
 
 #: webui/shared/src/components/common/TomSelect.tsx:284
 msgid "Type to filter, arrow keys to navigate, Enter to select, Esc to close"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1894
+msgctxt "anti-halting event badge"
+msgid "PTY done"
 msgstr ""
 
 #: webui/shared/src/viewmodel/cost-figures.ts:59
@@ -6175,7 +6336,7 @@ msgctxt "column header"
 msgid "Detail"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:922
+#: webui/shared/src/lib/activity-feed/feed-items.ts:970
 msgctxt "activity row fact"
 msgid "Duration"
 msgstr ""
@@ -6190,13 +6351,15 @@ msgid "Documentation referenced by specs"
 msgstr ""
 
 #. percent: a whole number
+#. percent: a whole percentage of a usage limit (42)
+#. percent: a whole-number share of the budget window
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2466
 #: webui/shared/src/viewmodel/account-popup-vm.ts:115
 #: webui/shared/src/viewmodel/budget-approval-vm.ts:279
 msgid "{$percent}%"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:640
+#: webui/shared/src/viewmodel/voice-vm.ts:645
 msgid "Microphone granted"
 msgstr ""
 
@@ -6363,7 +6526,7 @@ msgstr ""
 msgid "Share the code / branch (filesystem state)"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:135
+#: webui/shared/src/lib/activity-presentation.ts:136
 msgctxt "activity verbosity level"
 msgid "Summary"
 msgstr ""
@@ -6381,11 +6544,11 @@ msgstr ""
 msgid "Pairs top-tier models for maximum quality"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1935
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2339
 msgid "Hide these events"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:918
+#: webui/shared/src/lib/activity-feed/feed-items.ts:966
 msgctxt "activity row fact"
 msgid "Started"
 msgstr ""
@@ -6517,6 +6680,7 @@ msgid "{$label}, {$time}"
 msgstr ""
 
 #. seconds: a number; s abbreviates seconds
+#. Snapshot age. seconds: whole seconds
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2297
 #: webui/shared/src/viewmodel/snapshot-vm.ts:147
 msgid "{$seconds}s ago"
@@ -6564,7 +6728,7 @@ msgstr ""
 msgid "stale: a newer request finished; press Refresh"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:670
+#: webui/shared/src/viewmodel/voice-vm.ts:675
 msgctxt "permission action"
 msgid "Allow"
 msgstr ""
@@ -6601,8 +6765,13 @@ msgstr ""
 msgid "Interactive Mode"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:912
+#: webui/shared/src/lib/activity-presentation.ts:913
 msgid "(no output)"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1827
+msgctxt "anti-halting recovery action"
+msgid "Truncated output"
 msgstr ""
 
 #: webui/shared/src/viewmodel/context-breakdown-vm.ts:120
@@ -6611,11 +6780,11 @@ msgid "unknown"
 msgstr ""
 
 #. Describes the always-on microphone mode, which listens for a spoken leader phrase
-#: webui/shared/src/viewmodel/voice-vm.ts:412
+#: webui/shared/src/viewmodel/voice-vm.ts:417
 msgid "Leader wake"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:1006
+#: webui/shared/src/lib/activity-presentation.ts:1007
 msgctxt "an activity row: the agent asks"
 msgid "Question"
 msgstr ""
@@ -6680,12 +6849,17 @@ msgctxt "role abbreviation: Manager"
 msgid "MGR"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:408
+#: webui/shared/src/components/task-details/ActivityCard.tsx:413
 msgid "Expand activity content"
 msgstr ""
 
 #: webui/shared/src/components/task-feed/draft/LaunchOptionsModal.tsx:1037
 msgid "Launch Shortcuts"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1832
+msgctxt "anti-halting recovery action"
+msgid "Handed back to agent"
 msgstr ""
 
 #: webui/shared/src/viewmodel/status-chips-vm.ts:365
@@ -6742,6 +6916,11 @@ msgstr ""
 msgid "Publish a badge of your Agent Harbor activity for a GitHub README. It is off by default, and each category stays private until you turn it on."
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1778
+msgctxt "anti-halting event badge"
+msgid "Waiting"
+msgstr ""
+
 #: webui/shared/src/viewmodel/account-popup-vm.ts:706
 msgid "no proxy is serving this session"
 msgstr ""
@@ -6758,7 +6937,7 @@ msgstr ""
 msgid "Enter a schedule (a cron expression) to schedule the task."
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:283
+#: webui/shared/src/viewmodel/voice-vm.ts:288
 msgctxt "voice call state"
 msgid "Error"
 msgstr ""
@@ -6766,6 +6945,11 @@ msgstr ""
 #. Part of the starting-point headline. state: the build state (built, failed)
 #: webui/shared/src/viewmodel/task-details-starting-point-event-vm.ts:91
 msgid "build {$state}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1925
+msgctxt "anti-halting short status"
+msgid "Terminated"
 msgstr ""
 
 #: webui/shared/src/viewmodel/telemetry-health-vm.ts:120
@@ -6857,6 +7041,11 @@ msgctxt "tool category"
 msgid "Search"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1803
+msgctxt "anti-halting classification"
+msgid "Legitimate progress"
+msgstr ""
+
 #: webui/shared/src/components/inbox/InboxChips.tsx:96
 msgid "Prompt cache expired"
 msgstr ""
@@ -6890,7 +7079,7 @@ msgctxt "AI model"
 msgid "Model"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:827
+#: webui/shared/src/lib/activity-presentation.ts:828
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -6969,6 +7158,11 @@ msgctxt "prompt cache"
 msgid "Cache"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1838
+msgctxt "anti-halting recovery action"
+msgid "Condition cleared"
+msgstr ""
+
 #: webui/shared/src/viewmodel/task-details-contraction-vm.ts:50
 msgid "full selection: nothing removed"
 msgstr ""
@@ -6997,12 +7191,12 @@ msgctxt "planning iterations"
 msgid "1 (single-pass)"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:910
+#: webui/shared/src/lib/activity-feed/feed-items.ts:958
 msgctxt "activity row fact"
 msgid "Tool"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:655
+#: webui/shared/src/viewmodel/voice-vm.ts:660
 msgid "Screen context needs permission"
 msgstr ""
 
@@ -7020,6 +7214,10 @@ msgstr ""
 #: webui/shared/src/components/task-feed/session/SessionCardView.tsx:53
 msgctxt "session state"
 msgid "Running"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2061
+msgid "Recent output"
 msgstr ""
 
 #: webui/shared/src/viewmodel/account-limits-vm.ts:3457
@@ -7056,12 +7254,12 @@ msgid "FS Snapshots"
 msgstr ""
 
 #: webui/shared/src/hooks/useAccessibility.ts:509
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1273
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1304
 msgid "User message"
 msgstr ""
 
 #. Voice call detail; nextSequence: number of the next audio chunk
-#: webui/shared/src/viewmodel/voice-vm.ts:511
+#: webui/shared/src/viewmodel/voice-vm.ts:516
 msgid "next chunk {$nextSequence}"
 msgstr ""
 
@@ -7099,13 +7297,13 @@ msgstr ""
 msgid "No account could be refreshed now"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:165
+#: webui/shared/src/components/task-details/ActivityCard.tsx:169
 msgctxt "activity card kind"
 msgid "Delegation"
 msgstr ""
 
 #. stageNumber: the failed stage (1, 2, …); code: its exit status
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1126
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1132
 msgid "stage {$stageNumber}: exit {$code}"
 msgstr ""
 
@@ -7115,7 +7313,7 @@ msgid "Branch {$branch}"
 msgstr ""
 
 #. count: the number of events in the agent turn
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2072
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2476
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -7128,7 +7326,7 @@ msgstr ""
 msgid "{$route} on your own daemon (G8)"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:659
+#: webui/shared/src/viewmodel/voice-vm.ts:664
 msgid "Screen context unavailable"
 msgstr ""
 
@@ -7188,12 +7386,12 @@ msgid "characters / 4"
 msgstr ""
 
 #. answer: the answer, as written
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1069
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1117
 msgid "“{$answer}”"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:883
-#: webui/shared/src/lib/activity-feed/feed-items.ts:886
+#: webui/shared/src/lib/activity-feed/feed-items.ts:931
+#: webui/shared/src/lib/activity-feed/feed-items.ts:934
 msgctxt "activity row fact"
 msgid "Status"
 msgstr ""
@@ -7217,7 +7415,7 @@ msgstr ""
 msgid "{$ended} · flow not completed"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:163
+#: webui/shared/src/components/task-details/ActivityCard.tsx:167
 msgctxt "activity card kind"
 msgid "Sub-agent"
 msgstr ""
@@ -7285,7 +7483,7 @@ msgstr ""
 msgid "Updated since: 7d, 4w, 6m, 1y or a date"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1033
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1081
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -7344,7 +7542,7 @@ msgid "Replace previous"
 msgstr ""
 
 #. count: the number of further lines of the agent's thought
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:982
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:988
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -7369,7 +7567,7 @@ msgstr ""
 msgid "Updated before a date"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:813
+#: webui/shared/src/lib/activity-feed/feed-items.ts:861
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -7420,7 +7618,7 @@ msgstr ""
 msgid "(running now)"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:984
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1032
 msgctxt "activity row fact"
 msgid "Pipeline"
 msgstr ""
@@ -7476,7 +7674,7 @@ msgid "Deferred"
 msgstr ""
 
 #. line: the first line of the failed call's output
-#: webui/shared/src/lib/activity-presentation.ts:841
+#: webui/shared/src/lib/activity-presentation.ts:842
 msgid "Error: {$line}"
 msgstr ""
 
@@ -7493,7 +7691,7 @@ msgstr ""
 msgid "Output: {$output} tokens"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:997
+#: webui/shared/src/lib/activity-presentation.ts:998
 msgctxt "an activity row: the agent's reasoning"
 msgid "Thinking"
 msgstr ""
@@ -7553,12 +7751,12 @@ msgstr ""
 msgid "was {$previous} · saved"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:677
+#: webui/shared/src/lib/activity-feed/feed-items.ts:725
 msgctxt "pipeline stage status"
 msgid "ok"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/Disclosure.tsx:52
+#: webui/shared/src/components/activity-feed/Disclosure.tsx:53
 msgid "Show details"
 msgstr ""
 
@@ -7671,7 +7869,7 @@ msgstr ""
 msgid "Binary output: shown in the Hex view."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:977
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1025
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -7732,7 +7930,7 @@ msgctxt "telemetry drop reason"
 msgid "queue full"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:155
+#: webui/shared/src/components/task-details/ActivityCard.tsx:157
 msgctxt "activity card kind"
 msgid "Message"
 msgstr ""
@@ -7833,7 +8031,7 @@ msgid "Balance unknown"
 msgstr ""
 
 #. name: who answered; answer: their answer
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1742
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2146
 msgid "{$name}: {$answer}"
 msgstr ""
 
@@ -7850,7 +8048,7 @@ msgid "Collector did not accept"
 msgstr ""
 
 #. name: who answered the question
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1065
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1113
 msgid "by {$name}"
 msgstr ""
 
@@ -7922,7 +8120,7 @@ msgstr ""
 msgid "Answer sent; waiting for the agent to continue."
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1820
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2224
 msgctxt "verb: the agent asked a question"
 msgid "Asked"
 msgstr ""
@@ -8134,6 +8332,11 @@ msgctxt "verb"
 msgid "Reject"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1836
+msgctxt "anti-halting recovery action"
+msgid "Terminated by operator"
+msgstr ""
+
 #: webui/shared/src/components/task-details/ShareControl.tsx:840
 msgid "Who can open the link"
 msgstr ""
@@ -8183,7 +8386,7 @@ msgctxt "noun"
 msgid "Feedback"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:203
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:206
 msgctxt "the signed-in person"
 msgid "You"
 msgstr ""
@@ -8210,6 +8413,11 @@ msgstr ""
 #. name: the suggester display name; category: the request category
 #: webui/shared/src/viewmodel/suggestion-vm.ts:132
 msgid "{$name} ({$category})"
+msgstr ""
+
+#. status: formatted exit label such as exit 0
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1866
+msgid "Subprocess completed ({$status}) — agent resumed"
 msgstr ""
 
 #: webui/shared/src/components/task-details/VoicePanel.tsx:612
@@ -8326,12 +8534,12 @@ msgctxt "cache lifetime"
 msgid "provider default"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:454
+#: webui/shared/src/components/task-details/ActivityCard.tsx:459
 msgctxt "fork state"
 msgid "Forked"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2241
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2648
 msgid "Copy text"
 msgstr ""
 
@@ -8410,7 +8618,7 @@ msgid ""
 "* {{{$minutes} min ago}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:644
+#: webui/shared/src/viewmodel/voice-vm.ts:649
 msgid "Microphone blocked"
 msgstr ""
 
@@ -8419,6 +8627,8 @@ msgid "Each machine's CPU now, the most loaded first"
 msgstr ""
 
 #. hours, minutes: numbers; h and m abbreviate hours and minutes
+#. Time left. hours, minutes: whole hours and minutes ("h", "m" abbreviate them)
+#. A countdown. hours: whole hours; minutes: two digits
 #: webui/shared/src/viewmodel/account-limits-vm.ts:1991
 #: webui/shared/src/viewmodel/approval-request-vm.ts:135
 #: webui/shared/src/viewmodel/session-account-affinity-vm.ts:75
@@ -8532,7 +8742,7 @@ msgctxt "verb"
 msgid "Trigger"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:373
+#: webui/shared/src/components/task-details/ActivityCard.tsx:378
 msgid "Copy activity content"
 msgstr ""
 
@@ -8580,6 +8790,10 @@ msgstr ""
 msgid "The provider refused the credential; refresh stops until it changes"
 msgstr ""
 
+#: webui/shared/src/lib/activity-presentation.ts:1092
+msgid "Handed back to agent"
+msgstr ""
+
 #: webui/shared/src/components/telemetry/TelemetryHealthPanel.tsx:252
 msgid "Items dropped"
 msgstr ""
@@ -8596,6 +8810,10 @@ msgstr ""
 
 #: webui/shared/src/viewmodel/account-popup-vm.ts:642
 msgid "The next request rewrites the cached prefix: the cache has expired: no extra cost"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1874
+msgid "Subprocess handed back to agent"
 msgstr ""
 
 #: webui/shared/src/components/task-details/FeatureCatalog.tsx:1022
@@ -8619,7 +8837,7 @@ msgstr ""
 msgid "This machine"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:896
+#: webui/shared/src/lib/activity-feed/feed-items.ts:944
 msgctxt "activity row fact"
 msgid "Author"
 msgstr ""
@@ -8664,6 +8882,11 @@ msgstr ""
 msgid "the held request could not be read"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1809
+msgctxt "anti-halting classification"
+msgid "Unknown"
+msgstr ""
+
 #: webui/shared/src/components/task-details/agent-roles.ts:58
 msgctxt "agent role"
 msgid "Reviewer"
@@ -8690,7 +8913,12 @@ msgstr ""
 msgid "Could not load the badge settings"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:1084
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1770
+msgctxt "anti-halting event badge"
+msgid "Diagnosing"
+msgstr ""
+
+#: webui/shared/src/lib/activity-presentation.ts:1178
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -8776,6 +9004,7 @@ msgid ""
 msgstr ""
 
 #. hours, minutes: numbers (minutes as two digits); compact, no space
+#. hours, minutes: a span in hours and minutes, abbreviated without a space (1h12m)
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2282
 #: webui/shared/src/viewmodel/account-popup-vm.ts:148
 msgid "{$hours}h{$minutes}m"
@@ -8841,7 +9070,7 @@ msgctxt "agent role"
 msgid "Research"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:668
+#: webui/shared/src/viewmodel/voice-vm.ts:673
 msgctxt "permission state"
 msgid "Ready"
 msgstr ""
@@ -8898,7 +9127,7 @@ msgctxt "image cleanup state"
 msgid "clear"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:657
+#: webui/shared/src/viewmodel/voice-vm.ts:662
 msgid "Screen context blocked"
 msgstr ""
 
@@ -8912,6 +9141,11 @@ msgstr ""
 
 #: webui/shared/src/lib/session-search-query.ts:131
 msgid "Search milestones"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1819
+msgctxt "anti-halting recovery action"
+msgid "Extended timeout"
 msgstr ""
 
 #. secs: a number of seconds
@@ -8970,7 +9204,7 @@ msgctxt "completion kind"
 msgid "agent"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1876
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2280
 msgid "Type an answer…"
 msgstr ""
 
@@ -8983,7 +9217,7 @@ msgctxt "automatic account selection"
 msgid "Auto"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:787
+#: webui/shared/src/lib/activity-presentation.ts:788
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -9047,7 +9281,7 @@ msgid "The {$label} limit is reached; the reset time is not known"
 msgstr ""
 
 #. answer: the answer the signed-in person gave
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1739
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2143
 msgid "You: {$answer}"
 msgstr ""
 
@@ -9068,7 +9302,7 @@ msgctxt "column header"
 msgid "Actions"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:913
+#: webui/shared/src/lib/activity-feed/feed-items.ts:961
 msgctxt "activity row fact"
 msgid "Path"
 msgstr ""
@@ -9169,12 +9403,12 @@ msgstr ""
 msgid "image {$artifact}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:379
+#: webui/shared/src/viewmodel/voice-vm.ts:384
 msgctxt "voice transcript speaker"
 msgid "Agent"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:157
+#: webui/shared/src/components/task-details/ActivityCard.tsx:159
 msgctxt "activity card kind"
 msgid "Completed"
 msgstr ""
@@ -9280,7 +9514,7 @@ msgstr ""
 msgid "Fork Instructions, from {$time}: scroll down to the fork point"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:509
+#: webui/shared/src/viewmodel/voice-vm.ts:514
 msgctxt "voice call"
 msgid "closed"
 msgstr ""
@@ -9347,7 +9581,7 @@ msgid "Updated on or after a date"
 msgstr ""
 
 #. count: the number of events the current detail level hides
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1898
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2302
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -9391,7 +9625,7 @@ msgstr ""
 msgid "Close the feature"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1281
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1312
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -9436,7 +9670,8 @@ msgid "Milestones"
 msgstr ""
 
 #. seconds: a duration in seconds
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:191
+#. seconds: a whole number of seconds ("s" abbreviates seconds)
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:194
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:183
 msgid "{$seconds} s"
 msgstr ""
@@ -9554,7 +9789,7 @@ msgstr ""
 msgid "Session timeout must be at most {$maximum} minutes"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:869
+#: webui/shared/src/lib/activity-feed/feed-items.ts:917
 msgctxt "activity row fact"
 msgid "Entry"
 msgstr ""
@@ -9574,7 +9809,7 @@ msgid "Switch to {$role}: {$agentLabel}"
 msgstr ""
 
 #. duration: how long the turn worked (12s, 2m 5s, 1h 4m)
-#: webui/shared/src/lib/activity-presentation.ts:1281
+#: webui/shared/src/lib/activity-presentation.ts:1375
 msgid "Worked {$duration}"
 msgstr ""
 
@@ -9665,11 +9900,11 @@ msgid "Re-authenticate {$name}"
 msgstr ""
 
 #. Describes the push-to-talk microphone mode
-#: webui/shared/src/viewmodel/voice-vm.ts:407
+#: webui/shared/src/viewmodel/voice-vm.ts:412
 msgid "Single turn"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:265
+#: webui/shared/src/viewmodel/voice-vm.ts:270
 msgctxt "voice call state"
 msgid "Idle"
 msgstr ""
@@ -9683,7 +9918,7 @@ msgstr ""
 msgid "Nothing to offer here."
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:161
+#: webui/shared/src/components/task-details/ActivityCard.tsx:163
 msgctxt "activity card kind"
 msgid "Question"
 msgstr ""
@@ -9762,7 +9997,7 @@ msgstr ""
 msgid "Access token"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:395
+#: webui/shared/src/viewmodel/voice-vm.ts:400
 msgctxt "microphone mode"
 msgid "Always-on"
 msgstr ""
@@ -9812,7 +10047,7 @@ msgstr ""
 msgid "Search specs, tasks, sessions…"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1286
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1317
 msgid "Agent plan"
 msgstr ""
 
@@ -9840,7 +10075,7 @@ msgid ""
 "* {{Refreshed from the provider API ({$windows} windows)}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1258
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1289
 msgctxt "past tense"
 msgid ""
 ".local $__n = {$count :number}\n"
@@ -9894,7 +10129,7 @@ msgstr ""
 msgid "Messages; each run of tool work in one row"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:829
+#: webui/shared/src/lib/activity-presentation.ts:830
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -9919,8 +10154,13 @@ msgstr ""
 msgid "No viewers"
 msgstr ""
 
+#: webui/shared/src/components/task-details/ActivityCard.tsx:165
+msgctxt "activity card kind"
+msgid "Anti-Halt"
+msgstr ""
+
 #. file: the name of the file the call wrote
-#: webui/shared/src/lib/activity-presentation.ts:911
+#: webui/shared/src/lib/activity-presentation.ts:912
 msgid "Updated {$file}"
 msgstr ""
 
@@ -9990,6 +10230,10 @@ msgstr ""
 msgid "{$value} refused: {$message}"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2113
+msgid "Interactive subprocess terminal"
+msgstr ""
+
 #: webui/shared/src/viewmodel/task-details-starting-point-event-vm.ts:110
 msgctxt "starting point headline"
 msgid "image"
@@ -10019,6 +10263,8 @@ msgid "{$title} ({$host})"
 msgstr ""
 
 #. seconds: a number; s abbreviates seconds (compact)
+#. Time left. seconds: whole seconds ("s" abbreviates seconds)
+#. A countdown. seconds: whole seconds
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2269
 #: webui/shared/src/viewmodel/budget-approval-vm.ts:313
 #: webui/shared/src/viewmodel/session-account-affinity-vm.ts:90
@@ -10115,7 +10361,7 @@ msgid ""
 "* {{K {$k} ({$interval}, {$state}, {$observations} observations)}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:430
+#: webui/shared/src/viewmodel/voice-vm.ts:435
 msgctxt "screen-context mode"
 msgid "Metadata only"
 msgstr ""
@@ -10123,6 +10369,11 @@ msgstr ""
 #. outcome: the agent’s reported outcome keyword, e.g. done, blocked
 #: webui/shared/src/components/task-feed/session/SessionCardView.tsx:555
 msgid "outcome: {$outcome}"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1764
+msgctxt "anti-halting event badge"
+msgid "Thinking stall"
 msgstr ""
 
 #: webui/shared/src/components/sign-in/InviteAcceptView.tsx:176
@@ -10182,7 +10433,7 @@ msgstr ""
 msgid "Embed in a README"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:661
+#: webui/shared/src/viewmodel/voice-vm.ts:666
 msgctxt "permission"
 msgid "Screen context"
 msgstr ""
@@ -10192,7 +10443,7 @@ msgstr ""
 msgid "Test export failed: {$error}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:674
+#: webui/shared/src/viewmodel/voice-vm.ts:679
 msgctxt "permission state"
 msgid "Unavailable"
 msgstr ""
@@ -10248,7 +10499,7 @@ msgstr ""
 msgid "{$label}, {$time}, fork point"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:586
+#: webui/shared/src/viewmodel/voice-vm.ts:591
 msgid "Selected TTS engine is unavailable"
 msgstr ""
 
@@ -10270,7 +10521,7 @@ msgstr ""
 msgid "backing off"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:373
+#: webui/shared/src/components/task-details/ActivityCard.tsx:378
 msgid "Activity content copied"
 msgstr ""
 
@@ -10335,6 +10586,11 @@ msgstr ""
 msgid "Sign in with a passkey"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1807
+msgctxt "anti-halting classification"
+msgid "Analysis paralysis"
+msgstr ""
+
 #: webui/shared/src/viewmodel/account-limits-vm.ts:3401
 msgid "Available now"
 msgstr ""
@@ -10386,7 +10642,7 @@ msgstr ""
 msgid "No usage limits for this account"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:836
+#: webui/shared/src/lib/activity-presentation.ts:837
 msgid "Running…"
 msgstr ""
 
@@ -10436,7 +10692,7 @@ msgid "A 401/403 was observed for this credential — re-run the login flow to r
 msgstr ""
 
 #. count: the number of events the current detail level hides
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1912
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2316
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -10467,6 +10723,7 @@ msgid "To the Manager, in a new conversation"
 msgstr ""
 
 #. hours: a number of hours, abbreviated (3h)
+#. Time left. hours: whole hours ("h" abbreviates hours)
 #: webui/shared/src/viewmodel/account-picker-vm.ts:157
 #: webui/shared/src/viewmodel/approval-request-vm.ts:140
 msgid "{$hours}h"
@@ -10495,11 +10752,11 @@ msgstr ""
 msgid "{$earlier} or {$alternative}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:980
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1028
 msgid "stage results reported by the agent"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1041
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1089
 msgctxt "activity row fact"
 msgid "Source events"
 msgstr ""
@@ -10541,7 +10798,7 @@ msgctxt "session participant kind"
 msgid "system"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1264
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1295
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -10562,7 +10819,7 @@ msgstr ""
 msgid "Not switched: {$words}"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:145
+#: webui/shared/src/components/task-details/ActivityCard.tsx:147
 msgctxt "activity card kind"
 msgid "Command"
 msgstr ""
@@ -10580,12 +10837,16 @@ msgstr ""
 msgid "Showing data that is not the hub's fleet view"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2068
+msgid "Process tree"
+msgstr ""
+
 #: webui/shared/src/lib/themes.ts:95
 msgctxt "colour theme name"
 msgid "Charcoal"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1096
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1144
 msgctxt "an activity author"
 msgid "System"
 msgstr ""
@@ -10598,6 +10859,11 @@ msgstr ""
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:242
 msgctxt "browser handoff outcome"
 msgid "Withdrawn"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1774
+msgctxt "anti-halting event badge"
+msgid "Busy loop"
 msgstr ""
 
 #: webui/shared/src/viewmodel/credentials-vm.ts:606
@@ -10623,6 +10889,11 @@ msgstr ""
 msgid "Signed out"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1781
+msgctxt "anti-halting event badge"
+msgid "Interactive"
+msgstr ""
+
 #. Comment lines of the planning editor: keep every line starting with "# "; the values are aligned. outputPath: the milestone file path the plan is written to; iterations: the iteration setting (auto, 1, 2…)
 #: webui/shared/src/viewmodel/plan-modal-vm.ts:99
 msgid ""
@@ -10630,7 +10901,7 @@ msgid ""
 "# Iterations:       {$iterations}"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1032
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1080
 msgctxt "activity row fact"
 msgid "Members"
 msgstr ""
@@ -10665,6 +10936,11 @@ msgstr ""
 msgid "Device approved"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1761
+msgctxt "anti-halting event badge"
+msgid "Cleared"
+msgstr ""
+
 #: webui/shared/src/components/task-details/HarnessActivityCards.tsx:219
 msgctxt "delegation phase"
 msgid "Completed"
@@ -10680,8 +10956,9 @@ msgid "{$session} ({$status})"
 msgstr ""
 
 #. kind: the delegation event kind (started, completed); detail: its description
+#. kind: the delegation event key (started, step, completed); detail: its description or the sub-agent counts
 #: webui/shared/src/state/types/index.ts:295
-#: webui/shared/src/viewmodel/activity-card-vm.ts:679
+#: webui/shared/src/viewmodel/activity-card-vm.ts:702
 msgid "Delegation {$kind}: {$detail}"
 msgstr ""
 
@@ -10707,7 +10984,7 @@ msgstr ""
 msgid "OpenTelemetry export health is available to host administrators only. Ask a host administrator to check it."
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:151
+#: webui/shared/src/components/task-details/ActivityCard.tsx:153
 msgctxt "activity card kind"
 msgid "Deleted"
 msgstr ""
@@ -10761,6 +11038,11 @@ msgstr ""
 
 #: webui/shared/src/components/task-feed/draft/LaunchOptionsModal.tsx:739
 msgid "Working Copy Mode"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1817
+msgctxt "anti-halting recovery action"
+msgid "Backgrounded to interactive PTY"
 msgstr ""
 
 #: webui/shared/src/lib/themes.ts:56
@@ -10821,6 +11103,11 @@ msgstr ""
 msgid "A refresh of this account is already running"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1805
+msgctxt "anti-halting classification"
+msgid "Command loop"
+msgstr ""
+
 #. profile: the name of the browser profile
 #: webui/shared/src/components/inbox/BrowserHandoffCard.tsx:42
 msgid "profile {$profile}"
@@ -10852,7 +11139,7 @@ msgstr ""
 msgid "No files match the current filters"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1071
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1119
 msgctxt "a question is answered"
 msgid "yes"
 msgstr ""
@@ -10862,7 +11149,7 @@ msgid "Approve a device"
 msgstr ""
 
 #: webui/shared/src/hooks/useAccessibility.ts:524
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1269
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1300
 msgid "Task completed"
 msgstr ""
 
@@ -10943,7 +11230,7 @@ msgstr ""
 msgid "the proxy host does not serve that strategy"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1017
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1065
 msgctxt "activity row fact"
 msgid "User id"
 msgstr ""
@@ -10975,7 +11262,7 @@ msgstr ""
 msgid "No repositories matching \"{$query}\""
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1010
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1058
 msgctxt "activity row fact"
 msgid "Text"
 msgstr ""
@@ -11015,7 +11302,7 @@ msgstr ""
 msgid "This top-up does not resume the session: the raised ceiling is still at or below what the window has used. Approve a larger top-up."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1018
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1066
 msgctxt "activity row fact"
 msgid "User name"
 msgstr ""
@@ -11038,7 +11325,7 @@ msgstr ""
 msgid "Assistant findings"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:927
+#: webui/shared/src/lib/activity-feed/feed-items.ts:975
 msgctxt "activity row fact"
 msgid "Output"
 msgstr ""
@@ -11097,7 +11384,7 @@ msgid "Re-apply the priority and dependency order"
 msgstr ""
 
 #. exitCode: the exit code of a shell command
-#: webui/shared/src/viewmodel/activity-card-vm.ts:587
+#: webui/shared/src/viewmodel/activity-card-vm.ts:610
 msgid "Exit code: {$exitCode}"
 msgstr ""
 
@@ -11139,6 +11426,10 @@ msgstr ""
 
 #: webui/shared/src/viewmodel/account-limits-vm.ts:4738
 msgid "Backing off"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2043
+msgid "Diagnostic evidence"
 msgstr ""
 
 #. typed: the text typed after the completion trigger
@@ -11197,7 +11488,7 @@ msgstr ""
 msgid "Plan updated"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:781
+#: webui/shared/src/lib/activity-presentation.ts:782
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -11252,7 +11543,7 @@ msgctxt "image cleanup state"
 msgid "intent state unavailable"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:981
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1029
 msgid "parsed from the command; stage results not reported"
 msgstr ""
 
@@ -11276,6 +11567,9 @@ msgid "{$label}…"
 msgstr ""
 
 #. minutes: a number; m abbreviates minutes
+#. minutes: whole minutes since the battle started (abbreviated "m")
+#. minutes: whole minutes in the past (abbreviated "m")
+#. Snapshot age. minutes: whole minutes
 #: webui/shared/src/viewmodel/account-limits-vm.ts:2301
 #: webui/shared/src/viewmodel/arena-vm.ts:192
 #: webui/shared/src/viewmodel/credentials-vm.ts:51
@@ -11312,13 +11606,14 @@ msgstr ""
 msgid "Cancel session"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2225
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2632
 msgid "Open in LLM"
 msgstr ""
 
 #. count: the number of calls in the group that failed
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1535
-#: webui/shared/src/lib/activity-presentation.ts:1267
+#. count: tool calls that failed
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1541
+#: webui/shared/src/lib/activity-presentation.ts:1361
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -11390,6 +11685,10 @@ msgstr ""
 msgid "Nothing can run: every capacity is at zero."
 msgstr ""
 
+#: webui/shared/src/lib/activity-presentation.ts:1085
+msgid "Exited with status {$code}"
+msgstr ""
+
 #: webui/shared/src/components/task-details/OutputInspectionModal.tsx:434
 #: webui/shared/src/lib/pipe-bytes.ts:66
 msgid ""
@@ -11412,7 +11711,7 @@ msgstr ""
 msgid "No served-token facts in scope."
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:953
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:959
 msgctxt "the agent finished its task"
 msgid "Completed"
 msgstr ""
@@ -11459,6 +11758,16 @@ msgctxt "planning phase status"
 msgid "done"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1797
+msgctxt "anti-halting classification"
+msgid "Network wait"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1830
+msgctxt "anti-halting recovery action"
+msgid "Forward progress resumed"
+msgstr ""
+
 #: webui/shared/src/viewmodel/account-limits-vm.ts:3519
 msgid "passkey"
 msgstr ""
@@ -11486,7 +11795,7 @@ msgstr ""
 msgid "The agent requested to run `{$command}` as {$user} in order to: '{$reason}'"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:434
+#: webui/shared/src/viewmodel/voice-vm.ts:439
 msgctxt "screen-context mode"
 msgid "Vision summary"
 msgstr ""
@@ -11545,13 +11854,13 @@ msgstr ""
 msgid "Search or filter… Type ? for help"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:648
+#: webui/shared/src/viewmodel/voice-vm.ts:653
 msgctxt "permission"
 msgid "Microphone"
 msgstr ""
 
 #. count: the number of events in the agent turn
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2058
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2462
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -11586,7 +11895,7 @@ msgstr ""
 msgid "Regarding the whole feature “{$feature}”"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:143
+#: webui/shared/src/components/task-details/ActivityCard.tsx:145
 msgctxt "activity card kind"
 msgid "Thought"
 msgstr ""
@@ -11610,7 +11919,7 @@ msgctxt "feature field"
 msgid "Effort"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:397
+#: webui/shared/src/viewmodel/voice-vm.ts:402
 msgctxt "microphone mode"
 msgid "Voice"
 msgstr ""
@@ -11729,7 +12038,7 @@ msgstr ""
 msgid "A turn cites sources"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:281
+#: webui/shared/src/viewmodel/voice-vm.ts:286
 msgctxt "voice call state"
 msgid "Ended"
 msgstr ""
@@ -11759,7 +12068,7 @@ msgstr ""
 msgid "File deleted"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:551
+#: webui/shared/src/viewmodel/voice-vm.ts:556
 msgid "No voice backend"
 msgstr ""
 
@@ -11768,7 +12077,7 @@ msgstr ""
 msgid "Output of {$command}"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/Disclosure.tsx:42
+#: webui/shared/src/components/activity-feed/Disclosure.tsx:43
 msgctxt "verb: close a feed row"
 msgid "Collapse"
 msgstr ""
@@ -11777,12 +12086,12 @@ msgstr ""
 msgid "Agent is required"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:593
+#: webui/shared/src/viewmodel/voice-vm.ts:598
 msgid "No voice"
 msgstr ""
 
 #. kind: the lifecycle event key (spawned, progress, completed, failed, report_received); detail: the sub-agent task, message or id
-#: webui/shared/src/viewmodel/activity-card-vm.ts:653
+#: webui/shared/src/viewmodel/activity-card-vm.ts:676
 msgid "Sub-agent {$kind}: {$detail}"
 msgstr ""
 
@@ -11818,7 +12127,7 @@ msgid ""
 "* {{{$count} available}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:596
+#: webui/shared/src/viewmodel/activity-card-vm.ts:619
 msgid "No files edited"
 msgstr ""
 
@@ -11849,6 +12158,11 @@ msgstr ""
 #: webui/shared/src/components/task-details/HarnessActivityCards.tsx:282
 msgctxt "orchestration event kind"
 msgid "tool started"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1834
+msgctxt "anti-halting recovery action"
+msgid "Subprocess exited"
 msgstr ""
 
 #: webui/shared/src/viewmodel/autocomplete-vm.ts:165
@@ -11887,7 +12201,7 @@ msgstr ""
 msgid "No approval-request withdrawer configured"
 msgstr ""
 
-#: webui/shared/src/lib/activity-presentation.ts:904
+#: webui/shared/src/lib/activity-presentation.ts:905
 msgctxt "a read call's result"
 msgid ""
 ".local $__n = {$count :number}\n"
@@ -11925,7 +12239,7 @@ msgid "Regular expressions are not supported ({$operator}); the language has non
 msgstr ""
 
 #. count: the number of lines of output
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1155
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1161
 #: webui/shared/src/components/task-details/OutputInspectionModal.tsx:438
 msgid ""
 ".local $__n = {$count :number}\n"
@@ -11943,7 +12257,7 @@ msgstr ""
 msgid "Type an instruction first"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:1284
+#: webui/shared/src/viewmodel/activity-card-vm.ts:1315
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -11969,7 +12283,7 @@ msgstr ""
 msgid "Consecutive failures"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:939
+#: webui/shared/src/lib/activity-feed/feed-items.ts:987
 msgid ""
 ".local $__n = {$count :number}\n"
 ".match $__n\n"
@@ -11998,12 +12312,22 @@ msgstr ""
 msgid "Focus variants"
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1776
+msgctxt "anti-halting event badge"
+msgid "Network wait"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1799
+msgctxt "anti-halting classification"
+msgid "File I/O wait"
+msgstr ""
+
 #: webui/shared/src/components/sign-in/VerifyEmailView.tsx:33
 msgid "Verify your email"
 msgstr ""
 
 #. code: the exit code, or ? when unknown
-#: webui/shared/src/lib/activity-feed/feed-items.ts:681
+#: webui/shared/src/lib/activity-feed/feed-items.ts:729
 msgctxt "pipeline stage status"
 msgid "exit {$code}"
 msgstr ""
@@ -12013,7 +12337,7 @@ msgid "Claude subscription"
 msgstr ""
 
 #. Voice call detail; turns: completed conversation turns
-#: webui/shared/src/viewmodel/voice-vm.ts:497
+#: webui/shared/src/viewmodel/voice-vm.ts:502
 msgid ""
 ".local $__n = {$turns :number}\n"
 ".match $__n\n"
@@ -12026,11 +12350,12 @@ msgid "No sudo approval resolver configured"
 msgstr ""
 
 #. query: the text the user searches the timeline for
-#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1310
+#: webui/shared/src/viewmodel/activity-timeline-vm.ts:1311
 msgid "searching \"{$query}\""
 msgstr ""
 
 #. minutes: a number of minutes (12 min)
+#. minutes: a whole number of minutes ("min" abbreviates minutes)
 #: webui/shared/src/viewmodel/activity-strip-vm.ts:285
 #: webui/shared/src/viewmodel/browser-handoff-vm.ts:191
 msgid "{$minutes} min"
@@ -12041,7 +12366,7 @@ msgctxt "capacity name"
 msgid "Machines"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:445
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:448
 msgctxt "collapse a clamped text"
 msgid "less"
 msgstr ""
@@ -12056,7 +12381,7 @@ msgstr ""
 msgid "{$key}: needs a value"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1005
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1053
 msgctxt "activity row fact"
 msgid "Answered"
 msgstr ""
@@ -12168,7 +12493,7 @@ msgctxt "feature field"
 msgid "Technical description"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:291
+#: webui/shared/src/viewmodel/voice-vm.ts:296
 msgctxt "voice state or speaker"
 msgid "Unknown"
 msgstr ""
@@ -12267,6 +12592,10 @@ msgstr ""
 msgid "Quote a {$key} value as a whole: {$key}:\"…\""
 msgstr ""
 
+#: webui/shared/src/lib/activity-presentation.ts:1079
+msgid "Terminated by operator"
+msgstr ""
+
 #: webui/shared/src/viewmodel/account-limits-vm.ts:4828
 msgid "Could not reach the daemon to refresh"
 msgstr ""
@@ -12359,12 +12688,13 @@ msgstr ""
 msgid "URL is required"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:902
+#: webui/shared/src/lib/activity-feed/feed-items.ts:950
 msgctxt "activity row fact"
 msgid "Model"
 msgstr ""
 
 #. less than one minute, abbreviated
+#. Less than one minute left (abbreviated "m")
 #: webui/shared/src/viewmodel/account-picker-vm.ts:147
 #: webui/shared/src/viewmodel/credentials-vm.ts:346
 msgid "<1m"
@@ -12466,11 +12796,11 @@ msgctxt "scheduled task status"
 msgid "Paused"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:653
+#: webui/shared/src/viewmodel/voice-vm.ts:658
 msgid "Screen context granted"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:912
+#: webui/shared/src/lib/activity-feed/feed-items.ts:960
 msgctxt "activity row fact"
 msgid "Working directory"
 msgstr ""
@@ -12513,7 +12843,7 @@ msgctxt "feature change"
 msgid "new"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:642
+#: webui/shared/src/viewmodel/voice-vm.ts:647
 msgid "Microphone needs permission"
 msgstr ""
 
@@ -12533,6 +12863,16 @@ msgstr ""
 #. reason: why the account limits could not be read (the hub did not answer)
 #: webui/shared/src/viewmodel/account-popup-vm.ts:513
 msgid "{$reason}; showing the last answer"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1823
+msgctxt "anti-halting recovery action"
+msgid "Injected agent feedback"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1755
+msgctxt "anti-halting event badge"
+msgid "Resumed"
 msgstr ""
 
 #: webui/shared/src/components/task-details/StatusRowChips.tsx:171
@@ -12589,11 +12929,11 @@ msgstr ""
 msgid "People in your org"
 msgstr ""
 
-#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1859
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2263
 msgid "(recommended)"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1061
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1109
 msgctxt "a question is answered"
 msgid "no (open)"
 msgstr ""
@@ -12611,6 +12951,10 @@ msgstr ""
 msgid "No output yet."
 msgstr ""
 
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:2088
+msgid "Feedback delivered to agent"
+msgstr ""
+
 #: webui/shared/src/components/task-details/ActivityStrip.tsx:577
 msgid "Fork point · right-click the dot"
 msgstr ""
@@ -12623,7 +12967,7 @@ msgstr ""
 msgid "Open the link from your invitation email again, or ask the organization admin to send you a new invitation."
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:992
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1040
 msgctxt "activity row fact"
 msgid "Diff"
 msgstr ""
@@ -12662,18 +13006,23 @@ msgstr ""
 msgid "Reason (optional)"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:298
+#: webui/shared/src/viewmodel/voice-vm.ts:303
 msgctxt "voice backend availability"
 msgid "unavailable"
 msgstr ""
 
-#: webui/shared/src/viewmodel/voice-vm.ts:271
+#: webui/shared/src/viewmodel/voice-vm.ts:276
 msgctxt "voice call state"
 msgid "User speaking"
 msgstr ""
 
 #: webui/shared/src/components/task-details/ShareControl.tsx:152
 msgid "Signed-in users"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1909
+msgctxt "live subprocess terminal status"
+msgid "PTY live"
 msgstr ""
 
 #: webui/shared/src/viewmodel/budget-approval-vm.ts:230
@@ -12729,7 +13078,7 @@ msgstr ""
 msgid "{$diffWeeks}w ago"
 msgstr ""
 
-#: webui/shared/src/components/task-details/ActivityCard.tsx:402
+#: webui/shared/src/components/task-details/ActivityCard.tsx:407
 msgctxt "verb"
 msgid "Collapse"
 msgstr ""
@@ -12742,7 +13091,7 @@ msgid ""
 "* {{{$count} stderr lines}}"
 msgstr ""
 
-#: webui/shared/src/viewmodel/activity-card-vm.ts:630
+#: webui/shared/src/viewmodel/activity-card-vm.ts:653
 msgid "Accomplishments:"
 msgstr ""
 
@@ -12774,7 +13123,7 @@ msgstr ""
 msgid "Workspace name must be at most 50 characters"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:889
+#: webui/shared/src/lib/activity-feed/feed-items.ts:937
 msgctxt "activity row fact"
 msgid "Sub-agent"
 msgstr ""
@@ -12813,6 +13162,11 @@ msgstr ""
 #: webui/shared/src/viewmodel/snapshot-vm.ts:91
 msgctxt "snapshot provider"
 msgid "Overlay"
+msgstr ""
+
+#: webui/shared/src/components/activity-feed/ActivityFeedView.tsx:1772
+msgctxt "anti-halting event badge"
+msgid "Deadlock"
 msgstr ""
 
 #: webui/shared/src/components/scheduled-tasks/ScheduledTasksList.tsx:34
@@ -12855,7 +13209,7 @@ msgctxt "expiry"
 msgid "not stated"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1037
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1085
 msgctxt "activity row fact"
 msgid "Hidden"
 msgstr ""
@@ -12901,7 +13255,7 @@ msgstr ""
 msgid "Models"
 msgstr ""
 
-#: webui/shared/src/lib/activity-feed/feed-items.ts:1027
+#: webui/shared/src/lib/activity-feed/feed-items.ts:1075
 msgctxt "activity row fact"
 msgid "Payload"
 msgstr ""

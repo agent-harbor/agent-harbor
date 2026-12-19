@@ -1,0 +1,46 @@
+#+TITLE: The tailwind colour test reads composer-autosize's CSS property names as unknown classes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-13
+  :observed_in: agent-harbor call-surfaces merged with agents 732bd38a6d; =webui/app/src/architecture/tailwind-colour-classes.test.ts=, run alone
+  :area: =webui/shared/src/lib/composer-autosize.ts= (from 6d585eacd5, "every composer wraps long lines and grows upwards") and =webui/app/src/architecture/tailwind-colour-classes.test.ts=
+  :END:
+
+* Expected
+
+  The architecture test "tailwind colour utilities > every colour class in the
+  markup generates CSS with the theme" passes on =agents=. It scans the app's
+  and the shared library's sources for colour-class candidates and checks that
+  Tailwind generates CSS for each, skipping the strings in =NOT_CLASSES=.
+
+* Observed
+
+  It fails with ten candidates that are not classes at all. They are CSS
+  property names in =MIRRORED=, the list of properties the composer's
+  measuring copy takes from the composer:
+
+  #+begin_example
+  "text-transform (ed/src/lib/composer-autosize.ts)",
+  "text-indent (ed/src/lib/composer-autosize.ts)",
+  "border-top-width (ed/src/lib/composer-autosize.ts)",
+  "border-bottom-width (ed/src/lib/composer-autosize.ts)",
+  "border-left-width (ed/src/lib/composer-autosize.ts)",
+  "border-right-width (ed/src/lib/composer-autosize.ts)",
+  "border-top-style (ed/src/lib/composer-autosize.ts)",
+  "border-bottom-style (ed/src/lib/composer-autosize.ts)",
+  "border-left-style (ed/src/lib/composer-autosize.ts)",
+  "border-right-style (ed/src/lib/composer-autosize.ts)",
+  #+end_example
+
+  The failure does not depend on the change under test: the file and the list
+  are unchanged on =origin/agents= (732bd38a6d). Under load the test also
+  reaches 30–80 s, close to its 60 s limit.
+
+* Next
+
+  The owner of the composer change or of the test decides which side moves:
+  add these property names to =NOT_CLASSES=, or tighten the candidate pattern
+  so a CSS property name in a string array is not read as a utility class.
+  Either way the test should run green on =agents= again.

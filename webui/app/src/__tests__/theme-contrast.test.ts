@@ -35,6 +35,7 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+import { STATUS_PILL_CLASS } from '@agent-harbor/webui-shared/components/common/status-tone';
 import { THEMES, themeInfo, type ThemeInfo } from '@agent-harbor/webui-shared/lib/themes';
 
 import { LARGE_SCREEN_THEME_SUBSTITUTES } from '~/lib/voice/calls/large-screen-theme';
@@ -241,9 +242,10 @@ const SYNTAX_TEXT = [
 ];
 const LANES = Array.from({ length: 12 }, (_, i) => `--lane-${i + 1}`);
 /** The `:root` tokens that are layout, not colour: the same in every theme (the focus ring
- * width is one token for every theme; large-screen mode widens it, Design-System.md). */
+ * width is one token for every theme; large-screen mode widens it, Design-System.md; the
+ * status chips' tint is one share for every theme, THM-6). */
 const NOT_THEMED =
-  /^--(card-|content-|center-column-|window-|motion-|focus-ring-|touch-target|safe-area-inset-)/;
+  /^--(card-|content-|center-column-|window-|motion-|focus-ring-|touch-target|safe-area-inset-|status-tint$)/;
 /** Derived tokens, one rule for every theme: the syntax colours are the command line's. */
 const DERIVED = /^--syntax-/;
 
@@ -593,6 +595,159 @@ describe('themes', () => {
       });
     });
   }
+});
+
+/**
+ * A status chip's word on its tint (THM-6): >= 4.5:1 over every surface a
+ * chip sits on, in every theme. A WebUI status chip comes two ways, both
+ * held here:
+ *
+ * - the `.chip` class with its state's modifier (`STATUS_PILL_CLASS`, the
+ *   session and task cards' status): the background and the word are read
+ *   from the `.chip` and `.chip-<modifier>` rules, cascaded in that order;
+ * - the Tailwind pair `bg-status-<state>-bg text-status-<state>-text` (an ad
+ *   hoc chip): `--color-status-<state>-bg` from the `@theme` block and the
+ *   state's word token.
+ *
+ * A tint is `color-mix(in oklab, <tone> N%, transparent)`: the tone at alpha
+ * N % (premultiplied interpolation with transparent keeps the hue),
+ * composited over the surface in sRGB, as the UI kit's tone guard measures
+ * it (specs/Design-System/UI-Kit.md, "Tones"). At 14 % the words fell under
+ * 4.5:1 over the popup and elevated surfaces of five themes; 9 %
+ * (`--status-tint`) holds them all.
+ *
+ * Not yet held (`it.fails` below): the neutral chip (`.chip-neutral`, the
+ * secondary text on its own 20 % tint of it, which is also the generic grey
+ * chip) and the hover fill (a chip in a hovered row).
+ */
+describe('status chip words on their tint (THM-6)', () => {
+  /** The surfaces a status chip is drawn on: the page, a card, its elevated and popup fills. */
+  const CHIP_SURFACES = [
+    '--surface-page',
+    '--surface-section',
+    '--surface-chrome',
+    '--surface-card',
+    '--surface-elevated',
+    '--surface-popup',
+  ];
+
+  /** The declarations of the rule for `.className` alone (the first such rule). */
+  function ruleOf(className: string): Record<string, string> {
+    const escaped = className.replace(/-/g, '\\-');
+    const m = new RegExp(`(?:^|[\\s}])\\.${escaped}\\s*\\{([^}]*)\\}`).exec(CSS);
+    if (!m) throw new Error(`no rule .${className}`);
+    const decls: Record<string, string> = {};
+    for (const decl of m[1]!.split(';')) {
+      const d = /^\s*([\w-]+)\s*:\s*([\s\S]+?)\s*$/.exec(decl);
+      if (d) decls[d[1]!] = d[2]!;
+    }
+    return decls;
+  }
+
+  type Chip = { label: string; background: string; word: string };
+
+  /** A declaration on one line: prettier wraps a long `color-mix(…)` over several. */
+  const oneLine = (value: string) =>
+    value.replace(/\s+/g, ' ').replace(/\(\s/g, '(').replace(/\s\)/g, ')');
+
+  /** A `.chip` with its modifiers: the background and the word its rules give it. */
+  function pillChip(classes: string): Chip {
+    // The cascade of the chip's own rules, in source order (.chip first).
+    const decls = Object.assign({}, ...classes.split(/\s+/).map(ruleOf)) as Record<string, string>;
+    const word = decls['--chip-fg'];
+    if (!word || word === 'initial') throw new Error(`.chip ${classes} sets no word token`);
+    // The chip's own variables resolve before the theme's.
+    const background = decls['background-color']!.replace(
+      /var\((--chip-[\w-]+)\)/g,
+      (whole, name: string) => decls[name] ?? whole,
+    );
+    return { label: classes, background: oneLine(background), word };
+  }
+
+  const THEME_UTILITIES = tokensOf('@theme')!;
+  const utilityChip = (state: string): Chip => ({
+    label: `bg-status-${state}-bg`,
+    background: oneLine(THEME_UTILITIES[`--color-status-${state}-bg`]!),
+    word: `var(--status-${state}-text)`,
+  });
+
+  /** The neutral pill is the generic grey chip, on a tint of its own (not yet held). */
+  const UNTINTED_PILLS = new Set(['neutral']);
+  const PILLS = Object.entries(STATUS_PILL_CLASS);
+  const CHIPS: Chip[] = [
+    ...PILLS.filter(([tone]) => !UNTINTED_PILLS.has(tone)).map(([, classes]) => pillChip(classes)),
+    ...STATES.map(utilityChip),
+  ];
+
+  /** The word of each chip on its tint over each surface, under 4.5:1. */
+  function shortfalls(theme: ThemeInfo, chips: Chip[], surfaces: string[]) {
+    const tokens = effectiveTokens(theme);
+    const failures: string[] = [];
+    let checked = 0;
+    for (const { label, background, word } of chips) {
+      const value = resolveVar(tokens, background);
+      const m = /^color-mix\(in oklab,\s*(.+?)\s+([\d.]+)%,\s*transparent\)$/.exec(value);
+      if (!m) throw new Error(`${label} is not a tint: ${value}`);
+      const tone = parseColour(m[1]!);
+      const alpha = Number(m[2]) / 100;
+      const ink = parseMixedColour(resolveVar(tokens, word));
+      for (const surfaceName of surfaces) {
+        const surface = parseMixedColour(resolveVar(tokens, tokens[surfaceName]!));
+        const tint = tone.map((c, i) => Math.round(c * alpha + surface[i]! * (1 - alpha))) as Rgb;
+        const ratio = contrast(ink, tint);
+        checked++;
+        if (ratio < 4.5) failures.push(`${label} over ${surfaceName}: ${ratio.toFixed(2)}`);
+      }
+    }
+    return { failures, checked };
+  }
+
+  it('checks every tinted status chip in every theme (anti-vacuity)', () => {
+    expect(THEMES).toHaveLength(11);
+    // Every state has a pill; only the neutral one is left out, and the rest
+    // are the eight tinted modifiers plus the nine utilities.
+    expect(PILLS.map(([tone]) => tone).sort()).toEqual([...STATES].sort());
+    expect(CHIPS).toHaveLength(STATES.length - UNTINTED_PILLS.size + STATES.length);
+    for (const { label, background } of CHIPS) {
+      expect(background, label).toMatch(/^color-mix\(in oklab,/);
+    }
+    // The `.chip` word reads the modifier's token, so the pairs measured are the ones drawn.
+    expect(ruleOf('chip')['color']).toMatch(/^var\(--chip-fg,/);
+  });
+
+  for (const theme of THEMES) {
+    it(theme.id, () => {
+      const { failures, checked } = shortfalls(theme, CHIPS, CHIP_SURFACES);
+      expect(checked).toBe(CHIPS.length * CHIP_SURFACES.length);
+      expect(failures).toEqual([]);
+    });
+  }
+
+  it('negative control: a 14 % tint is caught where it falls short (Fjord warning over the popup)', () => {
+    const fjord = themeInfo('fjord');
+    const at = (share: string): Chip => ({
+      label: `warning at ${share}`,
+      background: `color-mix(in oklab, var(--status-warning) ${share}, transparent)`,
+      word: 'var(--status-warning-text)',
+    });
+    expect(shortfalls(fjord, [at('14%')], ['--surface-popup']).failures).toHaveLength(1);
+    expect(shortfalls(fjord, [at('9%')], ['--surface-popup']).failures).toEqual([]);
+  });
+
+  /**
+   * `it.fails`: the neutral chip's word is under 4.5:1 over the elevated and
+   * popup fills of Onyx, Dusk and Solar Dark (3.89 in Dusk), and at 9 %
+   * several words fall under it over the hover fill (Charcoal's warning
+   * 4.16). Fixing either flips this to `it`.
+   */
+  it.fails('also holds the neutral chip, and every chip over the hover fill', () => {
+    const neutral = PILLS.filter(([tone]) => UNTINTED_PILLS.has(tone)).map(([, c]) => pillChip(c));
+    const failures = THEMES.flatMap(theme => [
+      ...shortfalls(theme, neutral, CHIP_SURFACES).failures,
+      ...shortfalls(theme, [...CHIPS, ...neutral], ['--surface-hover']).failures,
+    ]);
+    expect(failures).toEqual([]);
+  });
 });
 
 /**

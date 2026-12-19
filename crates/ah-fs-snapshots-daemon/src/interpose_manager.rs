@@ -11,7 +11,7 @@ mod platform {
     use std::sync::Arc;
 
     use serde_json::json;
-    use tokio::process::{Child, Command};
+    use tokio::process::Child;
     use tokio::sync::Mutex;
     use tokio::task::JoinHandle;
     use tokio::time::{Duration, Instant, sleep, timeout};
@@ -24,7 +24,8 @@ mod platform {
     use crate::helper_bin::{INTERPOSE_DAEMON, is_terminal_spawn_error};
     use crate::supervisor_process::{
         OwnedSupervisor, ProcessGroupGuard, RetainedCapabilities, TRANSPORT_TERMINATION_POLICY,
-        configure_owned_process, drop_privileges_before_exec, drops_privileges, terminate_and_reap,
+        configure_owned_process, daemon_command, drop_privileges_before_exec, drops_privileges,
+        terminate_and_reap,
     };
     use crate::types::{
         AgentHarborFsFuseState, AgentHarborFsInterposeMountHints,
@@ -1412,7 +1413,7 @@ mod platform {
         gid: u32,
         log_config: &LogConfig,
     ) -> Result<SupervisedInterposeChild, InterposeError> {
-        let mut cmd = Command::new(binary);
+        let mut cmd = daemon_command(binary);
         configure_owned_process(&mut cmd);
         cmd.arg(&runtime.socket_path).arg("--lower-dir").arg(repo_root);
         match runtime.branch_view_root() {

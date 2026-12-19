@@ -367,6 +367,32 @@ pub(crate) fn default_set_allows_feedback(preferences: &UserPreferences) -> bool
     set.iter().any(|name| name == "feedback" || name == "all")
 }
 
+/// Whether `value` is a preference token: 1–64 characters of `[a-z0-9-]`
+/// (specs/REST-Service/API.md § User Preferences).
+fn is_preference_token(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Refuses a `PUT` whose `motion` or `motion_speed` is not a preference
+/// token. The values themselves are opaque, as `theme`'s are: a value a newer
+/// client adds is stored, and clients treat one they do not know as unset.
+fn validate_preferences(incoming: &UserPreferences) -> Result<(), ServerError> {
+    for (field, value) in [
+        ("motion", &incoming.motion),
+        ("motion_speed", &incoming.motion_speed),
+    ] {
+        if let Some(value) = value {
+            if !is_preference_token(value) {
+                return Err(ServerError::BadRequest(format!(
+                    "{field} must be 1-64 characters of [a-z0-9-], not {value:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) {
     if incoming.auto_show_inbox.is_some() {
         existing.auto_show_inbox = incoming.auto_show_inbox;
@@ -376,6 +402,12 @@ fn merge_preferences(existing: &mut UserPreferences, incoming: UserPreferences) 
     }
     if incoming.theme.is_some() {
         existing.theme = incoming.theme;
+    }
+    if incoming.motion.is_some() {
+        existing.motion = incoming.motion;
+    }
+    if incoming.motion_speed.is_some() {
+        existing.motion_speed = incoming.motion_speed;
     }
     if incoming.open_ide_preference.is_some() {
         existing.open_ide_preference = incoming.open_ide_preference;
@@ -435,6 +467,7 @@ pub async fn update_preferences(
     if let Some(set) = body.preferences.manager_default_auto_answer.as_deref() {
         validate_default_auto_answer(set).map_err(ServerError::BadRequest)?;
     }
+    validate_preferences(&body.preferences)?;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     apply_update(&state.config, &tenant_ctx, &principal, body.preferences).map(Json)
 }
@@ -784,6 +817,8 @@ mod tests {
             auto_show_inbox: Some(true),
             agent_selection: Some(json!({"agent": "codex"})),
             theme: Some("dark".to_string()),
+            motion: Some("off".to_string()),
+            motion_speed: Some("slow".to_string()),
             open_ide_preference: Some(OpenIdePreference::Cursor),
             show_real_cost: Some(false),
             manager_default_auto_answer: Some(vec!["questions".to_string()]),

@@ -68,6 +68,7 @@ import {
   createLargeScreenService,
 } from '../../lib/voice/calls/large-screen-mode';
 import type { CallVM } from '../../lib/voice/calls/call';
+import { createInboxModeVM } from '../../lib/voice/calls/inbox-mode';
 import { createLiveCallsServices } from '../calls/live-services';
 import type { AnsweredCallServices } from '../../lib/voice/calls/answered';
 import {
@@ -158,6 +159,26 @@ function ShellRings(props: {
     onDisplay: call => props.onCallDisplay?.(call.callId),
   });
   onCleanup(() => vm.dispose());
+  // "Inbox by voice" (WCALL-AREQ6): its call is held as an answered ring's,
+  // and the mode is off once that call ends, however it ended.
+  const start = props.services.startInboxMode;
+  const stop = props.services.stopInboxMode;
+  const inboxMode =
+    start && stop && props.answeredCalls
+      ? createInboxModeVM(
+          {
+            surface: props.services.surface,
+            requestMicrophone: () => props.services.requestMicrophone(),
+            start: on => start.call(props.services, on),
+            stop: () => stop.call(props.services),
+          },
+          { onStarted: call => setActive(call) },
+        )
+      : undefined;
+  createEffect(() => {
+    const call = callVM();
+    if (inboxMode && call && call.endedReason() !== undefined) inboxMode.ended(call.callId);
+  });
   props.ringAlert?.(() =>
     vm
       .shown()
@@ -165,7 +186,7 @@ function ShellRings(props: {
       .map(item => item.ring),
   );
   return (
-    <ShellCallsContext.Provider value={{ rings: vm, answered: active, call: callVM }}>
+    <ShellCallsContext.Provider value={{ rings: vm, answered: active, call: callVM, inboxMode }}>
       {props.children}
       <RingToast
         vm={vm}
@@ -184,7 +205,10 @@ function ShellRings(props: {
             barMount={props.band}
             panelPlace={props.panelPlace}
             onPanelOpen={props.onPanelOpen}
-            onDismiss={() => setActive(undefined)}
+            onDismiss={() => {
+              inboxMode?.ended(call.callId);
+              setActive(undefined);
+            }}
             onCallVM={setCallVM}
             largeScreen={largeScreen.enabled}
             ring={

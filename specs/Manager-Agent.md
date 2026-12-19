@@ -316,6 +316,21 @@ mechanism (§ How a Manager Session Is Made), with the event's prompt after
 the seed. The events are:
 
 - an inbox item coming due for evaluation;
+- an inbox item's brief needed for the inbox voice mode
+  (`inbox_item_brief_needed`, raised by the hub; _Approved 2026-12-17 by
+  ZK (inbox voice brief event and toggle)._). The hub raises it for the first item when
+  the mode starts, and for the next item each time an item becomes current.
+  Its fields: `item_id` (the inbox item), `call_id` (the inbox voice mode's
+  call), `position` and `of` (the item's place, "Item k of N"),
+  `template` (`call-brief`, [Voice-Channel.md → The call
+  brief](Voice-Channel.md#the-call-brief)) and `item_revision` (the item's
+  state the brief is to describe). The fork writes the brief into that
+  template and stores it on the item, where the voice side reads it
+  (`GET /api/v1/manager/inbox-items/{itemId}/brief`,
+  [API.md](REST-Service/API.md)); it relays and journals nothing else, as a
+  draft answer's fork does (FM-AREQ55). A brief that names an older
+  `item_revision` than the item's current one is stale, and the hub raises
+  the event again;
 - an operator message in a Manager conversation, except a message in a live
   back-and-forth, which stays in that conversation's session under FM-AREQ27's
   stickiness whatever these knobs say (§ Manager Conversations, FM-AREQ47);

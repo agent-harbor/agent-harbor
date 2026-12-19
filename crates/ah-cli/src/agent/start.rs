@@ -182,10 +182,9 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::Zcode => Box::new(ah_agents::zcode()),
         AgentSoftware::MinimaxCode => Box::new(ah_agents::minimax_code()),
-        AgentSoftware::CloudCodex
-        | AgentSoftware::CloudCopilot
-        | AgentSoftware::CloudCursor
-        | AgentSoftware::CloudJules => return None,
+        AgentSoftware::CloudCodex | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor => {
+            return None;
+        }
         AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
         AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
         AgentSoftware::Goose => Box::new(ah_agents::goose()),
@@ -463,7 +462,9 @@ pub(crate) fn bind_monitor_drain_endpoint(
 /// ([`crate::notification_drain::database_accepts_writes`]): inside an
 /// enclosing sandbox that declared no session it cannot.
 pub(crate) async fn own_monitor_can_record(agent_in_local_sandbox: bool, database: &Path) -> bool {
-    !agent_in_local_sandbox && crate::notification_drain::database_accepts_writes(database).await
+    !agent_in_local_sandbox
+        && !crate::daemon::direct_db_open::skip_monitor_write_probe()
+        && crate::notification_drain::database_accepts_writes(database).await
 }
 
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
@@ -577,6 +578,9 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
         // Hidden here (a Linux sandbox's `/dev/null`, a Seatbelt deny), or
         // unreadable for another reason.
         _ => return None,
+    }
+    if crate::daemon::direct_db_open::skip_monitor_bootstrap_check() {
+        return None;
     }
     let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
     let unknown = |error: &dyn std::fmt::Display| {
@@ -4336,8 +4340,8 @@ pub struct AgentStartArgs {
     /// When using the agent-harbor task executor, a Node.js runtime is required
     /// to execute the TypeScript loop driver. This option controls which
     /// interpreter is used:
-    /// - auto: Automatically detect the best available interpreter (default).
-    ///   Prefers Electron when available, falls back to system node.
+    /// - auto: The node on PATH (default). The GUI app's Electron is never
+    ///   chosen automatically: its RunAsNode fuse is off.
     /// - electron: Use the Electron binary bundled with the GUI application.
     ///   Sets ELECTRON_RUN_AS_NODE=1 environment variable.
     /// - <path>: Use a specific Node.js executable at the given path.
@@ -4486,6 +4490,17 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
+    /// The agent's version as Shared Agent Configuration probed it for this
+    /// launch (`crate::agent_config_launch`), so request capture reuses it
+    /// instead of running the agent's `--version` a second time. Not a flag.
+    #[arg(skip)]
+    pub agent_config_probed_version: std::sync::OnceLock<Option<String>>,
+
+    /// The report keys of the values for which the proxy turns agy's rule
+    /// flag on (SAC-M16), for [`Self::agent_config_delivery_spec`]. Not a flag.
+    #[arg(skip)]
+    pub agent_config_experiment_flag: std::sync::OnceLock<Vec<String>>,
 
     /// The recorder that holds this launch's prompt, to type after the
     /// agent's first turn ([`hand_launch_prompt_to_recorder`]): its IPC
@@ -5827,6 +5842,17 @@ impl AgentStartArgs {
         LlmTrafficRoute::ShieldingProxy
     }
 
+    /// Whether an LLM API proxy of this host relays the agent's model
+    /// traffic: a managed proxy (`--llm-api-proxy-url`) or transparent request
+    /// capture, and no remote-mode proxy (which has no local MITM). The
+    /// monitor bootstrap, the proxy note and Shared Agent Configuration's
+    /// `agents-md` chain (`crate::agent_config_launch`) all decide from it.
+    pub(crate) fn launch_is_proxied(&self, agent_software: AgentSoftware) -> bool {
+        self.remote_llm_proxy.is_none()
+            && (self.llm_api_proxy_url.is_some()
+                || self.request_capture_should_wrap_agent(agent_software))
+    }
+
     /// Whether this launch wraps the agent with transparent request capture.
     ///
     /// Capture is on by default; the decision, its opt-outs and the launches
@@ -6457,7 +6483,8 @@ impl AgentStartArgs {
             .map(|hook| hook.agent_version.clone())
             .or_else(|| {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
-            });
+            })
+            .or_else(|| self.agent_config_probed_version.get().cloned());
         let mut prepared = agent.prepare_launch(config).await?;
         // The adapter has carried a seeded session into the agent's home: its
         // seed directory leaves the working directory before the agent runs.
@@ -6645,6 +6672,15 @@ impl AgentStartArgs {
         // session whose tier is `proxy-inject`.
         let proxy_args = match &self.proxy_note {
             Some(spec) => crate::agent_launchers::with_proxy_note_args(proxy_args, spec),
+            None => proxy_args,
+        };
+        // SAC-M16 (Proxy-Delivery.md § Start and lifecycle): and Shared Agent
+        // Configuration's proxy delivery, which the agent-config plan asked
+        // for (Antigravity CLI's rule flag).
+        let proxy_args = match self.agent_config_delivery_spec(&session_id) {
+            Some(spec) => {
+                crate::agent_launchers::with_agent_config_delivery_args(proxy_args, &spec)
+            }
             None => proxy_args,
         };
         // Account Limits Dashboard AL2b: and the limit recorder, which writes
@@ -9232,10 +9268,7 @@ impl AgentStartArgs {
         // dispatch (mirrors the `ah task` policy and the local `run()` guard).
         if matches!(
             self.agent,
-            AgentSoftware::CloudCodex
-                | AgentSoftware::CloudCopilot
-                | AgentSoftware::CloudCursor
-                | AgentSoftware::CloudJules
+            AgentSoftware::CloudCodex | AgentSoftware::CloudCopilot | AgentSoftware::CloudCursor
         ) {
             anyhow::bail!(
                 "Cloud agent {} cannot be dispatched via --api-base-url; use `ah task --agent {}` \
@@ -10587,9 +10620,7 @@ impl AgentStartArgs {
         // alone or with further arguments such as the re-arm's `--since`
         // (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
         // launch (decided above) has no local MITM to start it.
-        let proxied = self.remote_llm_proxy.is_none()
-            && (self.llm_api_proxy_url.is_some()
-                || self.request_capture_should_wrap_agent(agent_software));
+        let proxied = self.launch_is_proxied(agent_software);
         // A one-shot launch (`claude -p`, `codex exec`, `--non-interactive`,
         // ...) takes one turn and exits, and its output is its caller's
         // result. Nothing may give it another turn or add Agent Harbor text to
@@ -16203,7 +16234,6 @@ impl AgentStartArgs {
                         | AgentSoftware::CloudCodex
                         | AgentSoftware::CloudCopilot
                         | AgentSoftware::CloudCursor
-                        | AgentSoftware::CloudJules
                 )
         })
     }
@@ -16818,7 +16848,6 @@ impl AgentStartArgs {
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
             AgentSoftware::CloudCursor => "cloud-cursor",
-            AgentSoftware::CloudJules => "cloud-jules",
         }
     }
 
@@ -22248,6 +22277,10 @@ mod direct_remote_extensions;
 // Registers the session's connector record (M8 E2b).
 #[path = "start_session_registration.rs"]
 mod session_registration;
+
+// Shared Agent Configuration's proxy delivery hand-over (SAC-M16).
+#[path = "start_agent_config_delivery.rs"]
+mod agent_config_delivery;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]

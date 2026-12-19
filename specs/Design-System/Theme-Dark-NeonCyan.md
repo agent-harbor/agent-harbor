@@ -45,7 +45,7 @@ This was the default Agent Harbor theme until 2026-11-25; the default on a dark 
 ### Status
 
 One hue per state (dot / ring at the first value, the word at the
-`-text` value, a chip tint at 14 % of the dot), the same hues in both
+`-text` value, a chip tint at 9 % of the dot, `--status-tint`), the same hues in both
 themes; `webui/app/src/app.css` is the source of truth.
 
 | Token              | Dot       | `-text`            | State                                 |

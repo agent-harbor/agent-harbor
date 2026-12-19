@@ -389,13 +389,9 @@ mod windows_impl {
         let mut changed_paths = 0usize;
         let mut unenforced_third_party: Vec<(PathBuf, String)> = Vec::new();
 
-        if let Err(e) = protect_current_process() {
-            tracing::warn!(
-                target: "ah::sandbox::windows",
-                error = %e,
-                "Windows sandbox: could not protect the launcher's process from the workload"
-            );
-        }
+        // Fail closed: a launcher the workload could open would give it this
+        // process's token and memory, past every hidden path.
+        protect_current_process()?;
 
         for dir in plan.hidden_roots.iter().chain(&plan.dirs_to_create).chain(&plan.read_write) {
             if std::fs::symlink_metadata(dir).is_err() {

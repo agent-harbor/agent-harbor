@@ -15,6 +15,7 @@
 import { createContext, useContext, type Accessor } from 'solid-js';
 
 import type { CallVM } from '~/lib/voice/calls/call';
+import type { InboxModeVM } from '~/lib/voice/calls/inbox-mode';
 import type { AnsweredCall, RingsVM } from '~/lib/voice/calls/rings';
 
 export interface ShellCalls {
@@ -23,6 +24,8 @@ export interface ShellCalls {
   answered: Accessor<AnsweredCall | undefined>;
   /** That call's ViewModel, once `ActiveCall` created it. */
   call: Accessor<CallVM | undefined>;
+  /** "Inbox by voice" (WCALL-AREQ6), when the hub's routes are there. */
+  inboxMode?: InboxModeVM | undefined;
 }
 
 export const ShellCallsContext = createContext<ShellCalls>();

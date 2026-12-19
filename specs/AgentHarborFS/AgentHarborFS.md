@@ -472,4 +472,4 @@ App calls read(fd, buf, size) → goes directly to kernel!
 - [AgentHarborFS: Per-process FS mounts](AgentHarborFS-Per-process-FS-mounts.md): Detailed specification for per-process mount namespace simulation
 - [AgentHarborFS: Snapshots and Branching](AgentHarborFS-Snapshots-and-Branching.md): Comprehensive specification for snapshot and branching functionality
 
-Implementation Status: See [AgentHarborFS.status.md](../../milestones/AgentHarborFS/AgentHarborFS.status.md) for current milestones, tasks, and success criteria.
+Implementation Status: See [AgentHarborFS plan](../../milestones/AgentHarborFS/Adapter-Thinning.milestones.org) for current milestones, tasks, and success criteria.

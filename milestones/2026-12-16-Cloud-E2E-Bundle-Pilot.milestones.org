@@ -1,0 +1,165 @@
+#+TITLE: Cloud E2E Reprobuild-Bundle Pilot Milestones
+
+* Document
+  :PROPERTIES:
+  :last_updated: 2026-12-16
+  :current_milestone: CEBP-M1
+  :manager: @agy-cloud-mgr
+  :next_steps: Pilot 4 done on Cursor and Antigravity (verified); Copilot needs the coding agent enabled for zah; Claude Code needs a cleared account (cloud-mgr launches); Codex waits on Track A (install_script not run, no root); cross-host action-cache reuse needs nix tool provisioning (isonim-pm 52c52488).
+  :executive_summary: Pilots 1-4 fixed and independently verified on Cursor and Antigravity (setup 26-290 s from public bundles; runquota's 22 GiB repo-set bundle 112-288 s); action cache local-only across hosts; Copilot, Claude Code and Codex blocked.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Show the whole route end to end on real open-source fits repositories with real open issues. The route is: create and publish a Reprobuild bundle, configure each service's environment to restore it, then launch, follow and land real coding sessions while confirming the caches are used. Operator request R77.
+  :related_specs: [[file:../specs/Cloud-Environments.md][Cloud-Environments.md]] (CENV, proposed, on origin/cloud-env-orchestration-wip), [[file:../specs/3rd-Party-Agents/Cloud-Coding-Agents-Summary.md][Cloud-Coding-Agents-Summary.md]], [[file:../specs/3rd-Party-Agents/Claude-Code-Web.md][Claude-Code-Web.md]] (CLD), reprobuild-pm spec/Workspace-Bundles.md
+  :END:
+
+  This file plans an operational pilot. It defines no product behaviour.
+  Requirements it uncovers go to the owning spec (CENV for Agent Harbor,
+  Workspace-Bundles for Reprobuild) or to an issue file. The live scorecard
+  is reprobuild-pm =Measurements/2026-12-16-Cloud-E2E-Bundle-Pilot.md=.
+
+  Pilot repositories, in order (fit figures from reprobuild-pm
+  =Measurements/2026-12-15-Workspace-Cloud-Fit-Baseline.md=, edition 4):
+
+  | # | Repository | Siblings | Steady / restore peak / RAM (GiB) | Target issue |
+  |---+------------+----------+-----------------------------------+--------------|
+  | 1 | metacraft-labs/nim-libvterm (public) | none | 6.36 / 8.23 / 0.31 | isonim-pm issues/2026-11-09-nim-libvterm-crashes-on-an-sgr-sequence-of-more-than-16-parameters.md |
+  | 2 | metacraft-labs/GuiAssert (public) | none | 8.42 / 11.21 / 0.97 | GuiAssert-pm issues (ffmpeg paths with a leading dash, and others) |
+  | 3 | metacraft-labs/isonim-gpui (public) | none | 12.38 / 11.67 / 1.76 | isonim-pm gpui issues |
+  | 4 | metacraft-labs/runquota (public) | nim-shm-lease, nim-shm-queue, reprobuild | 13.50 / 15.13 / 4.02 | reprobuild-pm issues; RunQuota milestones |
+
+  Visibility constraint: the workspace root, metacraft-labs/repro-workspace,
+  is PRIVATE and every bundle includes it in its sources half. A public
+  bundle is therefore created with =--no-sources=. Each service clones the
+  repository under work itself.
+
+** Executor table
+   | Milestone | Executor (host:window@manager) | Depends on |
+   |-----------+--------------------------------+------------|
+   | CEBP-M0 audit and plan | arch:cloud-e2e-pilot@agy-cloud-mgr | none |
+   | CEBP-M1 Pilot 1 bundle | arch:cloud-e2e-pilot@agy-cloud-mgr | M0 |
+   | CEBP-M2 five environments | arch:cloud-e2e-pilot@agy-cloud-mgr; Claude Code through @cloud-mgr's m1-mini profiles | M1 |
+   | CEBP-M3 Pilot 1 sessions | arch:cloud-e2e-pilot@agy-cloud-mgr | M2 |
+   | CEBP-M4..M6 Pilots 2-4 | arch:cloud-e2e-pilot@agy-cloud-mgr | M3 |
+
+* Milestones
+
+** CEBP-M0: Audit the services, credentials and coordination partners
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Ledger row R77 quotes the operator's 2026-12-16 13:04-13:11 words.
+    - [X] Credentials per service recorded in the scorecard (host, account or profile, route).
+    - [X] A browser login reported to @agy-cloud-mgr for every service that needs one (exact host, profile, URL).
+
+*** Verification
+    - test_name: cebp_m0_every_service_has_a_route_or_a_login_request
+      description: the scorecard's credentials table names, for each of the five services, either a working launch route or an open login request with host, profile and URL.
+      status: pending
+
+** CEBP-M1: Pilot 1 bundle created, published publicly and restored cleanly
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CEBP-M0
+   :END:
+
+*** Deliverables
+    - [X] =repro bundle create nim-libvterm --no-sources= on arch, from a workspace whose action cache holds a passing =repro test= of nim-libvterm; creation wall time, max RSS and each half's sizes recorded.
+    - [X] Published with =repro bundle publish --to=github:<public repo>=; =restore.sh= and =latest.json= fetched with no credentials.
+    - [ ] A clean restore in a fresh container from the public URL: wall time, then =repro test= of a fresh nim-libvterm clone reporting action-cache hits.
+      Progress 2026-12-16 (arch:cloud-e2e-pilot):
+      Bundles are built from a minimal public workspace root at fixed paths (=/var/tmp/cebp/ws=, =REPRO_STORE_ROOT=/var/tmp/cebp/repro-store=), with sources included (all public), not =--no-sources=: the native half requires identical absolute paths (Store-Bundles.md §3).
+      Fresh GitHub VMs (metacraft-labs/repro-cloud-bundles =restore-check=): nim-libvterm setup 35-44 s and 135/135 tests; GuiAssert 66 s, =just test= green; isonim-gpui 66 s, =rust-test= and =test= green.
+      Cross-host action-cache reuse: 0 hits. Under =--tool-provisioning=path= records are =local-only=; nix provisioning of nim-libvterm is refused (ambiguous contributors). Within one VM: 632 s to 17 s.
+      Scorecard: reprobuild-pm =Measurements/2026-12-16-Cloud-E2E-Bundle-Pilot.md=.
+
+*** Verification
+    - test_name: cebp_m1_public_restore_reuses_the_action_cache
+      description: in a container with no access to arch's store or caches, the public restore followed by =repro test= of nim-libvterm at the bundled commit runs zero compile actions and passes.
+      vacuity_guard: the same =repro test= reports a nonzero count of cached actions reused, and the test-binary count equals the corpus size.
+      negative_control: the same container without the restore (Nix only, no native half) runs every compile action.
+      status: pending
+
+** CEBP-M2: Each of the five services restores the bundle in its setup phase
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CEBP-M1
+   :END:
+
+*** Deliverables
+    - [ ] Claude Code: an environment whose setup script runs the public restore (via @cloud-mgr's =ah cloud= on m1-mini).
+    - [ ] Codex: an environment (Pro tier) whose setup script runs the restore, reusing Track A's CODEX-M1 environment-config route.
+    - [ ] Cursor (or Grok Build, same VM): =.cursor/environment.json= =install= runs the restore, or the Environments API.
+    - [ ] Copilot: =.github/workflows/copilot-setup-steps.yml= on the pilot branch runs the restore.
+    - [ ] Antigravity: =.agents/environment.json= =install= or the project setup script runs the restore.
+    - [ ] Every manual step and blocked route is filed as an issue or recorded against CENV-M0.
+
+*** Verification
+    - test_name: cebp_m2_setup_phase_restore_per_service
+      description: for each service, a task in the configured environment prints the restore's wall time and =repro --version= from the bundled store path before the agent's first edit.
+      negative_control: a task in the service's default environment has no =repro= on PATH.
+      status: pending
+
+** CEBP-M3: Pilot 1 issue fixed in a session on each service, caching confirmed
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CEBP-M2
+   :END:
+
+*** Deliverables
+    - [ ] Five sessions, branches =cloud-pilot/<service>/sgr-more-than-16-params=; none pushes to dev or agents.
+    - [ ] Each reports bundle download and restore wall time, action-cache reuse, peak disk and RAM, build and test wall time, and whether the fix and its regression test pass in the VM.
+    - [ ] The best fix is reviewed and landed through the repository's own flow.
+
+*** Verification
+    - test_name: cebp_m3_scorecard_rows_for_five_services
+      description: the scorecard has one row per service for Pilot 1 with every column filled or marked with the reason it is missing, and a branch or PR URL that resolves.
+      status: pending
+
+** CEBP-M4: Pilot 2, GuiAssert, on the five services
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CEBP-M3
+   :END:
+
+*** Deliverables
+    - [ ] Bundle, environments and sessions as in M1 to M3, on a GuiAssert-pm issue.
+
+*** Verification
+    - test_name: cebp_m4_scorecard_rows_for_guiassert
+      description: as cebp_m3_scorecard_rows_for_five_services, for GuiAssert.
+      status: pending
+
+** CEBP-M5: Pilot 3, isonim-gpui (Rust and Nim), on the five services
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CEBP-M4
+   :END:
+
+*** Deliverables
+    - [ ] Bundle, environments and sessions as in M1 to M3, on an isonim-pm gpui issue.
+
+*** Verification
+    - test_name: cebp_m5_scorecard_rows_for_isonim_gpui
+      description: as cebp_m3_scorecard_rows_for_five_services, for isonim-gpui.
+      status: pending
+
+** CEBP-M6: Pilot 4, runquota with three siblings, on the services it fits
+   :PROPERTIES:
+   :status: planned
+   :depends_on: CEBP-M5
+   :END:
+
+*** Deliverables
+    - [ ] A repo-set bundle carrying nim-shm-lease, nim-shm-queue and reprobuild; sessions on the four services whose disk holds it; Copilot's 14 GB runner is reported as not fitting, or as fitting on a larger runner.
+      Progress 2026-12-17: bundle `runquota` published (created on nixos-ci-bare-002: Nix half 22.3 GiB unpacked / 5.5 GiB compressed; publish 314 s at 136 MB). Fresh GitHub `ubuntu-latest` VM: setup 216-288 s, 60 GiB left on its 145 GiB disk, so Copilot's standard runner holds it. Sessions: Cursor [[https://github.com/metacraft-labs/runquota/pull/61][PR #61]] and Antigravity agent-harbor/runquota `a8307fe`, both verified on fresh VMs. Not yet run: Claude Code, Codex and Copilot (blocked as for M3). Scorecard: reprobuild-pm Measurements §2.7 and §3.
+
+*** Verification
+    - test_name: cebp_m6_scorecard_rows_for_runquota
+      description: as cebp_m3_scorecard_rows_for_five_services, for runquota and its siblings.
+      status: pending

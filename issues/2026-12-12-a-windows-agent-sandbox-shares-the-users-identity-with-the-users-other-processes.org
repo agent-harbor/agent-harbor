@@ -36,7 +36,18 @@
     target's parent are not guarded, so a workload can swap or move it;
   - a missing override directory (=AH_RECORDINGS_DIR=, the directory of
     =AH_DAEMON_DB_PATH= or =AH_CHAT_HISTORY_KEY_FILE=), which a workload can
-    create first.
+    create first;
+  - the launcher's inheritable handles, which every workload inherits;
+  - a removal path for the access-control entries a launch leaves on the
+    user's profile (they stay after Agent Harbor is uninstalled);
+  - a test that isolates the token deny of the launcher and the daemon from
+    their process deny (the token probe is already refused at opening the
+    process).
+
+  Files Agent Harbor writes with a protected DACL inherit none of the
+  hidden-path denies, and a launch re-hides only a hidden root's direct
+  children, so any such file below that level (a key store's owner-only
+  files, SEC-761) must carry the sandbox SID's deny itself.
 
 * Expected
 

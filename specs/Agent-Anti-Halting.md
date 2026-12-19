@@ -1671,6 +1671,30 @@ terminates a tree left without interaction for
 `[anti_halting.interactive_background] timeout`, and session end (or the
 manager's `Drop`) terminates the rest.
 
+##### Session Timeline Projection and WebUI Interactive Subprocess Terminal
+
+In addition to `SessionEvent::AntiHaltingResumeConfirmed` (which preserves the
+prevented-halts metric and `<TaskHealthChips>` badge unchanged), the live
+Anti-Halting Monitor projects structured `SessionEvent::AntiHalting` timeline
+records (`crates/ah-command-trace-server/src/anti_halting/events.rs`, enabled
+on the passthrough recorder via `LiveAntiHaltingSetup::with_timeline_events(true)`).
+Each record carries the command, `commandId`, OS `pid`, classification
+(`interactive`, `deadlock`, `waiting_for_event`, `busy_loop`,
+`legitimate_progress`, etc.), `confidenceBps`, `diagnosticLevel` (L0–L3),
+concise summary, structured `evidenceJson` (stdout/stderr tail, blocked state,
+escalation ladder, process tree, redacted bundle path), `recoveryAction`,
+agent `feedback`, and `ptyAttachable` when a live backgrounded subprocess PTY
+is available.
+
+In the WebUI Task Details activity feed, these events render natively inline as
+expandable work rows matching standard tool-use density. Expanding a row reveals
+the diagnosis, evidence, and recovery action in place (with an optional
+right-sidebar inspector for full evidence/process trees). When `ptyAttachable`
+is true, the expanded row embeds the shared `<TerminalPanel>` connected over
+`WS /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` so an operator can
+answer an interactive prompt, send Ctrl+C, hand the process back to the agent,
+or terminate it directly inside Task Details while the agent continues.
+
 ##### The transport: `ah-command-relay`
 
 A running process's descriptors cannot be moved from outside it, and a process
@@ -4263,13 +4287,13 @@ silently accepted:
   of the workspace (§ "Agent Thinking Stall Detector" → "Configuration");
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
   `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
-  redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only
+  redirection and retention, `docs/archive/milestone-status/Agent-Anti-Halting.md` M23 — the live monitor only
   observes output, and its redirect logs follow the fixed rules of § "Output Guard" → "Redirect
   log retention";
 - `[anti_halting.diagnostics] freeze_before_capture`: a Linux cgroup v2 operation, Agent
   Notification Channel M13; it does not apply on macOS (logged at debug level there);
 - `[anti_halting.diagnostic_agent]`: no milestone implements the diagnostic agent yet
-  (`milestones/Agent-Anti-Halting.status.md` names none).
+  (`docs/archive/milestone-status/Agent-Anti-Halting.md` names none).
 
 A key the spec does not define, and a value out of range (a threshold outside 0–1, a pattern that
 is not a regular expression), is reported the same way and left at its default.

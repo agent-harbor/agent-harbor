@@ -86,6 +86,11 @@ certificate covers only the QUIC listener. Run the recipe only on a host whose o
 untrusted peer can reach, or block port 4111 on every interface except the Tart bridge. Every Tart
 guest on the bridge still reaches it, so run no untrusted guest beside this one.
 
+As written, the recipe does not run today: `ah server start` refuses a non-loopback `--rest-host` at
+start when no REST authentication (`AH_API_KEY`, `AH_API_KEY_FILE`, `AH_API_KEYS_DIR` or
+`AH_JWT_SECRET`) is configured, and the launch request `ah codex` sends carries no API key. An API key
+and a bridge-only bind are the target; they need the client to send the key (SEC-856).
+
 ### Why the env overrides
 
 | Var                          | Why                                                                                                                                                                                                                                                                                                                                                                         |

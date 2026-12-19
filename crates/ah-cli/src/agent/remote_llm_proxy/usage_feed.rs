@@ -84,6 +84,11 @@ fn from_remote_proxy(record: &SessionLlmUsageEvent) -> bool {
     )
 }
 
+/// Whether `record` is a gap marker (`source: gap`).
+fn is_gap_marker(record: &SessionLlmUsageEvent) -> bool {
+    UsageSource::from_wire(&String::from_utf8_lossy(&record.source)) == UsageSource::Gap
+}
+
 /// What the feed logs of a failed connection: the first failure, and each
 /// one that differs from the one before, at info; the same failure again at
 /// debug (LRC-AREQ1). A refused session can stay refused for hours, so
@@ -226,6 +231,16 @@ async fn feed_records<S, F, R>(
                         Some(Ok((id, SessionEvent::LlmUsage(record))))
                             if from_remote_proxy(&record) =>
                         {
+                            // A gap marker with an id is the session timeline's:
+                            // one this device's recorder wrote and its daemon
+                            // uploaded, coming back. Only the hub's own markers
+                            // (its usage frames carry no id) are news; passing
+                            // the echo on wrote it again, which uploaded it
+                            // again, for as long as the session ran
+                            // (issues/2026-12-16-live-usage-gap-floods-the-cli-log.org).
+                            if id.is_some() && is_gap_marker(&record) {
+                                continue;
+                            }
                             // Already received under this id: an older
                             // hub's replay of it.
                             let replayed = match id {
@@ -569,6 +584,41 @@ mod tests {
             serde_json::to_string(&record).expect("encode")
         );
         ([(CONTENT_TYPE, "text/event-stream")], frame).into_response()
+    }
+
+    /// A served stream carrying the hub's own gap marker (a proxy-bus frame,
+    /// no id), then the same marker three times as events of the session's
+    /// timeline (ids `1`..`3`): the markers this device's recorder wrote and
+    /// its daemon uploaded, coming back
+    /// (`issues/2026-12-16-live-usage-gap-floods-the-cli-log.org`); then ends.
+    fn served_echoed_gaps() -> Response {
+        let gap = serde_json::to_string(&SessionEvent::LlmUsage(SessionLlmUsageEvent {
+            source: b"gap".to_vec(),
+            ..Default::default()
+        }))
+        .expect("encode");
+        let mut body = format!("event: session\ndata: {gap}\n\n");
+        for id in 1..=3 {
+            body.push_str(&format!("id: {id}\nevent: session\ndata: {gap}\n\n"));
+        }
+        ([(CONTENT_TYPE, "text/event-stream")], body).into_response()
+    }
+
+    /// Only the hub's own gap marker is passed on: a marker the session's
+    /// timeline carries is this device's, echoed, and passing it on wrote it
+    /// to the recording and the daemon again, which uploaded it again, for
+    /// as long as the session ran.
+    #[tokio::test]
+    async fn a_gap_marker_the_timeline_echoes_is_not_passed_on() {
+        let (client, _) = hub(|n| match n {
+            1 => served_echoed_gaps(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        })
+        .await;
+        // The waits: before the first connection, then after its stream ended.
+        let (_, records) = run_feed(client, |waits| waits.len() >= 2).await;
+        let gaps = records.iter().filter(|record| record.source == b"gap").count();
+        assert_eq!(gaps, 1, "the hub's marker once, no echo: {records:?}");
     }
 
     /// Runs [`feed_records`] against `client` until `stop` says, of the

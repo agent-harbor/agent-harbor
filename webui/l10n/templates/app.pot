@@ -26,6 +26,10 @@ msgstr ""
 msgid "Too many attempts. Try again in {$seconds} s."
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:284
+msgid "Supported third-party agents"
+msgstr ""
+
 #: webui/app/src/components/settings/CallsSettings.tsx:148
 #: webui/app/src/components/settings/CapabilityPolicySettings.tsx:407
 msgctxt "verb"
@@ -138,6 +142,7 @@ msgstr ""
 msgid "Could not list the repositories: {$detail}"
 msgstr ""
 
+#. A Settings tab
 #: webui/app/src/components/ui/Toast.tsx:152
 #: webui/app/src/pages/settings/settings-page-vm.ts:21
 msgid "Notifications"
@@ -148,7 +153,7 @@ msgid "The bottleneck: machines"
 msgstr ""
 
 #. reason is the error the server or the browser reported
-#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:711
+#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:770
 msgid "Cancel failed: {$reason}"
 msgstr ""
 
@@ -206,6 +211,7 @@ msgstr ""
 msgid "Preset"
 msgstr ""
 
+#. Navigation menu entry
 #: webui/app/src/components/marketplace/MarketplaceFramework.tsx:288
 #: webui/app/src/lib/nav-registry.ts:210
 msgid "Marketplace"
@@ -287,6 +293,7 @@ msgid "This server does not serve connector proposals; they are held only by a s
 msgstr ""
 
 #. No Extension is enabled by default.
+#. No sandbox
 #: webui/app/src/components/marketplace/MarketplaceFramework.tsx:497
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1177
 msgid "None"
@@ -305,6 +312,7 @@ msgid "Passkey sign-in is not offered by this hub."
 msgstr ""
 
 #. Who answered: the operator
+#. A section heading: the operator's own numbers
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1160
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4349
 msgid "You"
@@ -706,6 +714,7 @@ msgid "Roles"
 msgstr ""
 
 #. Follows the number of working sessions, in a smaller face: "12 working"
+#. A chart legend entry: working sessions
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1554
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1616
 msgid "working"
@@ -820,6 +829,10 @@ msgstr ""
 msgid "Paid by"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:267
+msgid "Show or hide individual third-party agents"
+msgstr ""
+
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3238
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3304
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4281
@@ -836,6 +849,7 @@ msgid "Spend & circuit-breaker"
 msgstr ""
 
 #. reason is why the inbox read failed
+#. reason is why the read failed
 #: webui/app/src/pages/inbox/InboxPageView.tsx:386
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:527
 msgid "The request failed: {$reason}"
@@ -929,6 +943,7 @@ msgid "Entry"
 msgstr ""
 
 #. A button that opens an indicator's details
+#. An audit table column.
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1401
 #: webui/app/src/pages/data-source-audit/DataSourceAuditPageView.tsx:68
 msgid "Details"
@@ -986,6 +1001,7 @@ msgid "Install scope"
 msgstr ""
 
 #. A binding resource in the strip: machine capacity
+#. Navigation menu section heading
 #: webui/app/src/components/fleet-pulse/fleet-pulse-vm.ts:295
 #: webui/app/src/lib/nav-registry.ts:222
 msgid "Compute"
@@ -1270,6 +1286,10 @@ msgstr ""
 msgid "API parameters (run exactly on approval)"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:188
+msgid "Reset to Import all"
+msgstr ""
+
 #: webui/app/src/viewmodel/connector-proposal-card-vm.ts:500
 msgid "Not allowed to decide this proposal"
 msgstr ""
@@ -1319,6 +1339,10 @@ msgstr ""
 msgid "microphone capture failed"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:166
+msgid "Optional preferences applied when onboarding finishes."
+msgstr ""
+
 #: webui/app/src/lib/session-status-label.ts:21
 msgctxt "session status"
 msgid "Resuming"
@@ -1332,12 +1356,21 @@ msgstr ""
 msgid "Filter issues… Type ? for help"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:228
+msgid "Collapse third-party agents"
+msgstr ""
+
 #: webui/app/src/lib/push/push-devices.ts:356
 msgid "That device no longer accepts notifications; it was removed."
 msgstr ""
 
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1096
 msgid "Next Field"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:105
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:165
+msgid "Advanced settings"
 msgstr ""
 
 #. Placeholders: the workspace name, its id, the template id, then a summary of what applying it did.
@@ -1354,6 +1387,8 @@ msgid "New battle"
 msgstr ""
 
 #. Where a connector comes from.
+#. An Extension that is installed.
+#. An Extension badge
 #: webui/app/src/components/marketplace/DepartmentConnectors.tsx:287
 #: webui/app/src/components/marketplace/MarketplaceFramework.tsx:437
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1382
@@ -1885,6 +1920,7 @@ msgid "{$executor} (rented) idle {$duration}"
 msgstr ""
 
 #. A table column: CPU load
+#. A chart series: CPU load
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3878
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4014
 msgid "Load"
@@ -1935,6 +1971,7 @@ msgid "Research"
 msgstr ""
 
 #. A table column: when the sample was taken
+#. An audit table column.
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2236
 #: webui/app/src/pages/data-source-audit/DataSourceAuditPageView.tsx:48
 msgid "Time"
@@ -2032,6 +2069,7 @@ msgid "{$role} (iter {$iteration})"
 msgstr ""
 
 #. An app surface: the fleet manager
+#. Who answers blocking questions: the workspace Manager agent.
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2875
 #: webui/app/src/components/org-chart/OrgChartPageView.tsx:27
 msgid "Manager"
@@ -2062,7 +2100,7 @@ msgstr ""
 msgid "Capability policy"
 msgstr ""
 
-#: webui/app/src/app.tsx:82
+#: webui/app/src/app.tsx:89
 msgid "Create and manage AI agent coding sessions"
 msgstr ""
 
@@ -2142,6 +2180,7 @@ msgid "Couldn't transcribe this note: {$reason}"
 msgstr ""
 
 #. The section holding the approve and reject actions.
+#. An audit table column: allowed or denied, and why.
 #: webui/app/src/components/marketplace/ConnectorProposalCard.tsx:193
 #: webui/app/src/pages/data-source-audit/DataSourceAuditPageView.tsx:55
 msgctxt "noun"
@@ -2173,6 +2212,10 @@ msgstr ""
 #. A table column: CPU cores
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3885
 msgid "Cores"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:275
+msgid "Bring prior conversations from local coding agents into your workspace sidebar."
 msgstr ""
 
 #: webui/app/src/hooks/useManagerFollowup.ts:93
@@ -2422,6 +2465,7 @@ msgid "{$years}y"
 msgstr ""
 
 #. A compact legend entry: the lowest load
+#. A plugin inbox item's urgency.
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2029
 #: webui/app/src/components/plugins/LivePluginInbox.tsx:134
 msgid "low"
@@ -2534,6 +2578,10 @@ msgstr ""
 msgid "B is better"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:140
+msgid "Import all"
+msgstr ""
+
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2030
 msgid "Lowest load of the online machines"
 msgstr ""
@@ -2623,6 +2671,7 @@ msgid "All time"
 msgstr ""
 
 #. Navigation menu entry
+#. A Settings tab
 #: webui/app/src/lib/nav-registry.ts:360
 #: webui/app/src/pages/calls/CallsPageView.tsx:22
 #: webui/app/src/pages/calls/CallsPageView.tsx:61
@@ -2937,6 +2986,10 @@ msgstr ""
 msgid "{$first} and {$second}"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:205
+msgid "Session history"
+msgstr ""
+
 #. A history read that showed its secrets unmasked.
 #: webui/app/src/pages/data-source-audit/data-source-audit-page-vm.ts:61
 msgid "unmasked"
@@ -3004,6 +3057,10 @@ msgstr ""
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1023
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1030
 msgid "Motion"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:210
+msgid "Third-party session import settings"
 msgstr ""
 
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1125
@@ -3160,7 +3217,7 @@ msgstr ""
 msgid "Confirm Approve & Execute"
 msgstr ""
 
-#: webui/app/src/pages/onboarding/OnboardingPageView.tsx:22
+#: webui/app/src/pages/onboarding/OnboardingPageView.tsx:26
 msgid "Onboarding"
 msgstr ""
 
@@ -3248,6 +3305,10 @@ msgstr ""
 msgid "Failed to stop session. Please try again."
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:146
+msgid "Off"
+msgstr ""
+
 #. j and k are keyboard keys and stay as they are
 #: webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx:306
 msgid "Select an AREQ, or move with j and k."
@@ -3255,6 +3316,10 @@ msgstr ""
 
 #: webui/app/src/components/settings/CapabilityPolicySettings.tsx:326
 msgid "Set entry"
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:229
+msgid "Expand third-party agents"
 msgstr ""
 
 #. {$saved} is a dollar amount ("$412"), {$span} a span such as "the last 7 days"
@@ -3330,6 +3395,7 @@ msgstr ""
 msgid "not reported yet"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:199
 #: webui/app/src/pages/credentials/CredentialsPageView.tsx:482
 #: webui/app/src/pages/credentials/CredentialsPageView.tsx:557
 msgid "Done"
@@ -3498,7 +3564,7 @@ msgid "finalize failed"
 msgstr ""
 
 #. reason is the error the server or the browser reported
-#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:698
+#: webui/app/src/components/sidebar/workspace-sidebar-vm.ts:757
 msgid "Stop failed: {$reason}"
 msgstr ""
 
@@ -4208,6 +4274,7 @@ msgid "Turning off failed: {$detail}"
 msgstr ""
 
 #. An app surface
+#. A Settings tab
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2879
 #: webui/app/src/pages/settings/settings-page-vm.ts:18
 msgid "Voice"
@@ -4729,6 +4796,7 @@ msgid "{$age} ago"
 msgstr ""
 
 #. The browser tab's title: the page's title, then the product name.
+#. The browser tab title of a call page.
 #: webui/app/src/components/browse-page/BrowsePageFrame.tsx:50
 #: webui/app/src/pages/calls/CallPageView.tsx:40
 msgid "{$title} — Agent Harbor"
@@ -4838,6 +4906,10 @@ msgstr ""
 msgid "Cancel session?"
 msgstr ""
 
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:177
+msgid "Default: import sessions from all supported agents."
+msgstr ""
+
 #: webui/app/src/components/org-chart/HeartbeatTimeline.tsx:240
 msgid "Running…"
 msgstr ""
@@ -4875,6 +4947,7 @@ msgid ""
 msgstr ""
 
 #. A chart series: working sessions
+#. A table column: working sessions
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:1877
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3791
 msgid "Working"
@@ -5032,6 +5105,10 @@ msgstr ""
 
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1001
 msgid "Configure your Agent Harbor preferences."
+msgstr ""
+
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:256
+msgid "Import existing third-party agent sessions"
 msgstr ""
 
 #: webui/app/src/pages/settings/SettingsPageView.tsx:1521
@@ -5379,6 +5456,11 @@ msgstr ""
 msgid "No credentials needed"
 msgstr ""
 
+#. Selected count out of total supported third-party agents.
+#: webui/app/src/components/onboarding/AdvancedSettingsDialog.tsx:154
+msgid "{$count} of {$total}"
+msgstr ""
+
 #: webui/app/src/pages/credentials/credentials-page-vm.ts:96
 msgid "Register an Agent Harbor passkey"
 msgstr ""
@@ -5581,6 +5663,7 @@ msgid "Artifact:"
 msgstr ""
 
 #. A compact legend entry: the highest load
+#. A plugin inbox item's urgency.
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2020
 #: webui/app/src/components/plugins/LivePluginInbox.tsx:132
 msgid "high"
@@ -5772,6 +5855,7 @@ msgid "Completed"
 msgstr ""
 
 #. An app surface
+#. Navigation menu entry
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2878
 #: webui/app/src/lib/nav-registry.ts:162
 #: webui/app/src/lib/nav-registry.ts:351
@@ -5799,6 +5883,8 @@ msgid "Machine capacity unused while you're away, {$amount}"
 msgstr ""
 
 #. An app surface
+#. The breadcrumb trail's root: the fleet dialog
+#. The fleet dialog's title
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:2876
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:3510
 #: webui/app/src/components/fleet-pulse/FleetDialog.tsx:4812

@@ -735,7 +735,7 @@ executor's provisioning step — either via a long-lived SPIRE
 enrollment (Class 1, local workstation; Class 2 at the
 host-machine level) or via a per-VM first-boot bootstrap (Class 2,
 cloud VMs). A third class of executor — **managed agent sandboxes**
-such as Codex Cloud / ChatGPT Codex, Google Jules, GitHub Coding
+such as Codex Cloud / ChatGPT Codex, Antigravity Remote Agents, GitHub Coding
 Agent, Claude.ai Code's hosted sandbox, Cursor's hosted agents —
 does not give AH that control:
 
@@ -839,7 +839,7 @@ executor_unreachable` error contract.
 
 - **MS — Managed-Agent-Sandbox attach** _(currently in `discovery`
   substate)_. The third-executor-class track for Codex Cloud /
-  Jules / GitHub Coding Agent / Claude.ai Code / Cursor hosted
+  Antigravity / GitHub Coding Agent / Claude.ai Code / Cursor hosted
   sandboxes. Per-user attach-token mint and revocation REST
   endpoints; the `crates/ah-managed-sandbox/` runtime that ships
   the `ah agent inject-into-parent` command (with the `ptrace` →
@@ -888,6 +888,32 @@ terminal. See [Agent-Session-Supervision.md § 2.1](../Agent-Session-Supervision
 ### Security and Tenancy
 
 - **AuthN**: API Keys, OIDC (Auth0/Keycloak), or JWT bearer tokens.
+- **Host**: every listener of a single-user server checks the host a
+  request names (its `Host` header, or the request target's authority under
+  HTTP/2) before anything else: the REST listener, its TLS listener, the
+  daemon's token-only session listener and the ACP WebSocket gateway. It
+  answers only a host that names it: an IP literal, `localhost` or a name
+  under `.localhost`, this machine's host name, the host of the configured
+  public base URL or canonical origin, the hosted front door's
+  origin-ingress hosts (`AH_FRONT_DOOR_ORIGIN_HOSTS`), a name in
+  `AH_TLS_SANS` (the names the hub's certificate covers), or a name listed
+  in `AH_DAEMON_ALLOWED_HOSTS` (comma-separated). Any other host is answered
+  `421 Misdirected Request`, whatever the route and whatever credential the
+  request carries. A page a browser loaded from a name that resolves to
+  this machine (DNS rebinding) names its own host, so it is refused, as the
+  browser-handoff view proxy refuses it
+  ([Browser-Command.md](../Browser-Automation/Browser-Command.md) § "Handing
+  the page to a person"). A request that names no host at all is not a
+  browser's and is not refused for it; a `Host` header that is present but
+  empty names an empty host and is refused. The refusal names
+  `AH_DAEMON_ALLOWED_HOSTS`, the setting that lets a deployment answer
+  another name. A hub configured with a public domain answers it: the hub
+  module and the launcher's runtime selection put the domain in
+  `AH_DAEMON_ALLOWED_HOSTS`. A multi-tenant deployment authenticates every
+  request and its front door owns its host policy, so it does not apply
+  this check. The metrics listener (`--metrics-listen`), which serves
+  read-only counters to a collector, does not check the host.
+- **Listener**: ☐ Target: the server refuses to serve unauthenticated on a non-loopback address (SEC-856). `ah server start` already refuses such a REST bind at start; the standalone `ah-rest-server` binary (`--bind`) is to be held to the same rule.
 - **AuthZ (RBAC)**: Roles `admin`, `operator`, `viewer`; resources scoped by `tenantId` and optional `projectId`.
 - **Network policy**: Egress restrictions and allowlists per session.
 - **Secrets**: Per‑tenant secret stores mounted as env vars/files, never logged.
@@ -1216,7 +1242,7 @@ Notes:
   - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
 
 - `agents` (required): Array of agent configurations for task execution. REST clients should use the client JSON shape:
-  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+  - `type`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"amp"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`)
   - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
   - `settings.model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
   - `count`: Number of instances to spawn (default: 1)
@@ -2041,6 +2067,21 @@ notifications`, and the full
   counts them apart from the other routes, so open streams never take the
   capacity the keys, kill and hand-back routes use (`503 too_many_watchers`
   below).
+- `GET /api/v1/sessions/{id}/subprocesses` lists every live backgrounded /
+  taken-over subprocess managed by the session's Anti-Halting Monitor (the
+  recorder's `BackgroundProcessManager`). Answer `200`
+  `{"sessionId", "recorderAvailable", "subprocesses": [{ "id", "pid", "command", "takenOver", "hasTerminal", "withPersonSinceMs", "terminalWsPath", "ptySsePath", ... }]}`.
+- `GET /api/v1/sessions/{id}/subprocesses/{commandId}/terminal` upgrades to a
+  bidirectional WebSocket attached directly to a taken-over interactive
+  subprocess's pseudo-terminal (via the recorder's background control
+  endpoint). `{commandId}` accepts the `cmd-…` id, a unique prefix, or the
+  subprocess OS PID. Reuses the exact permission gating (`mode=auto|rw|ro`),
+  JSON framing (`hello`, `resize`, `pty`, `exit`, `input`), and
+  `?framing=binary` (`TaskManagerMessage` length-prefixed SSZ) protocols
+  spoken by `WS /api/v1/sessions/{id}/terminal` and the WebUI `<TerminalPanel>`,
+  forwarding operator keystrokes (`TerminalInput`, with redacted `PersonKeys`)
+  and resize events (`ResizeTerminal`) directly into the subprocess PTY while
+  streaming live screen output back to the browser.
 
 Both ids are single percent-encoded path segments. `{id}` takes a handle, as
 every `/sessions/{id}/…` route does. `{commandId}` is the `cmd-…` id of the
@@ -4795,6 +4836,67 @@ That failed in two ways. Its outcome was `accepted: false` with
   the reason. It is never `delivery_uncertain`, which is kept for outcomes
   that really are unknown.
 
+#### Append a Notification to a Session's Channel
+
+- `POST /api/v1/sessions/{id}/notifications`
+
+The operator's own tools use this route to put one line on a session's
+notification channel ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)
+ANC-AREQ8). It never opens a turn. `ah session notify` sends it.
+
+Request:
+
+```json
+{
+  "kind": "fleet_ask.answered",
+  "summary": "The operator answered q-20261217-01",
+  "follow_up": "fleet-ask show q-20261217-01",
+  "payload": { "question": "q-20261217-01" },
+  "source": "fleet-ask",
+  "idempotency_key": "q-20261217-01:answer:1"
+}
+```
+
+`kind` and `summary` are required. `follow_up`, `payload`, `source` and
+`idempotency_key` are optional.
+
+Behavior:
+
+- Takes the operator credential the prompt route takes. An agent's
+  credential (`AhSessionToken`, an SDK token) is refused with 403.
+- Appends one event to the session's queue and does nothing else: it does
+  not commit to the delivery inbox, does not fork, does not snapshot, and
+  does not wait on the session's delivery lock. A session whose delivery is
+  `delivery_uncertain` still receives the event.
+- `kind` must be one of `fleet_ask.answered`, `fleet_ask.commented` or
+  `fleet_ask.triage`. A valid kind outside that list is 422 `not_admitted`, and
+  a malformed or empty kind is 400.
+- `summary` and `follow_up` are stored as one line of at most 500 characters.
+  An empty `summary` is 400. The event is `trust: external`, with
+  `source: operator_tool:<source>`.
+- `payload` (at most 4096 bytes serialized) is checked and echoed, but it is
+  neither stored nor streamed.
+- `idempotency_key` becomes the event's `correlation_id` (`notify:<key>`). A
+  repeat of a key whose event is still live answers `200` with that event and
+  appends nothing.
+- A session this server does not hold is 404. A fleet session is not relayed.
+
+Response `201 Created` (`200 OK` on a replay):
+
+```json
+{
+  "event_id": 7,
+  "session_id": "01JF…",
+  "kind": "fleet_ask.answered",
+  "reader_present": true,
+  "replayed": false,
+  "payload": { "question": "q-20261217-01" }
+}
+```
+
+`reader_present` reports whether the session's own `ah agent notifications`
+holds a fresh presence heartbeat (`session_has_active_channel`).
+
 #### Read One Delivery
 
 - `GET /api/v1/sessions/{id}/delivery-operations/{operation_id}[?retrievedBy=<session id>]`
@@ -5436,7 +5538,7 @@ them identically:
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>, "sentAtMs"?}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
-  - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
+  - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
   - _Approved 2026-12-05 by ZK (sudo and egress approval transport)._ `gateDecision`: `{"id", "kind": "gateDecision", "sessionId", "decision": {"gate", "requestId", "verdict", "scope", "credential"?}}`. It carries a person's decision on a sudo or egress request the session's launcher parked, answered as `POST /api/v1/sessions/{id}/sudo-approvals/{requestId}/decision` (or `…/domain-approvals/…`) would answer it on that machine: `200` `{"id", "resolved": true}` once it is sent down to the session's recorder, `404` when the request is not parked there, `503` when the recorder cannot be reached ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport)). `verdict` is 0 allow, 1 deny, 2 allow and persist, 3 deny and persist; `scope`, for a persisting verdict, 0 session, 1 user, 2 project, 3 organization; `credential`, the fallback backend's transient credential, comes with an approval only and is never logged. The origin delivers only to a session it uploads to this server, as for `prompt`, and never relays it further; the server waits 4 s for its answer, as for a claim.
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
   - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
@@ -7078,29 +7180,32 @@ are updated.
     `401`, `403`, `404`, `405` or `501` here treats the theme as local only
     (no error is shown). ☐ Planned: the server refuses (`400`) a `theme`
     that is not 1–64 characters of `[a-z0-9-]`.
-  - ☐ `motion` (planned; operator, 2026-11-25; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
+  - `motion` (operator, 2026-11-25; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
     when set, is the user's `ui.motion` setting as an account preference:
     `system` (follow the device's `prefers-reduced-motion`), `on` or `off`.
     It is a field of `ah_rest_api_contract::UserPreferences`
     (`motion: Option<String>`, merged like `theme` in `merge_preferences`)
-    and is synced by clients exactly as `theme` is. Until it is added, a
-    hub drops it from a `PUT` and never returns it, and clients keep the
-    setting on the device. The account mirror below covers it too.
-  - ☐ `motion_speed` (planned; operator, 2026-11-25: "We can also have a
+    and is synced by clients exactly as `theme` is. The account mirror
+    below covers it too.
+  - `motion_speed` (operator, 2026-11-25: "We can also have a
     knob for animation speed I guess"; [Themes.md THM-8l](../Design-System/Themes.md#thm-8-the-theme-is-an-account-preference)),
     when set, is the user's `ui.motionSpeed` setting as an account
     preference: `slow` (×1.5), `normal` (×1) or `fast` (×0.6), the factor
     every motion duration is multiplied by while motion is on. It is a
     field of `ah_rest_api_contract::UserPreferences`
     (`motion_speed: Option<String>`, merged like `theme`) and is synced by
-    clients exactly as `theme` is; until it is added, clients keep it on
-    the device. The account mirror below covers it too.
+    clients exactly as `theme` is. The account mirror below covers it too.
+  - The server stores `motion` and `motion_speed` as opaque strings, as it
+    does `theme`, so a value a newer release adds needs no server change:
+    clients validate them and treat a value they do not know as unset. It
+    refuses (`400`, changing nothing) a value that is not 1–64 characters of
+    `[a-z0-9-]`, the rule `theme` is planned to follow.
   - ☐ **Account mirror of `theme`** (planned; Themes.md THM-8a). On a local
     single-user server the document above belongs to the machine, so a
     theme chosen there would not reach the user's other machines or the
     hosted app. When the local server holds a platform session (`ah login`,
     the onboarding wizard's Connect Account step), it mirrors the `theme`
-    field (and `motion` and `motion_speed` once they exist; only those fields) with the signed-in account's preferences on the
+    field (and `motion` and `motion_speed`; only those fields) with the signed-in account's preferences on the
     platform hub (`GET`/`PUT {platform}/api/v1/user/preferences` with the
     session's credential):
     - `GET` answers with the account's `theme` when the platform answers
@@ -7783,15 +7888,27 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
 - `GET /api/v1/voice/rings/events` — Server-Sent Events: `ring_started` (the ring, as listed above), `ring_updated` (the engine's preparing/ready state, and the opening's) and `ring_ended` (`outcome`: `answered`, `declined`, `later`, `text_me` or `unanswered`, and the surface that gave it), and ✓ `display` (`callId`, `title`, `surface`: a call to show on that surface, see `POST /api/v1/voice/calls/{callId}/display`). On connect it first sends `ring_started` for every ring still ringing. A keep-alive comment every 15 s. `?surface=<id>` names the subscribing surface, declared before with `PUT /api/v1/voice/surfaces/{surfaceId}`, and refreshes when it was last seen. A ring ends on every subscriber within 1 s of its first response. The `display` event: _approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
-- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
+- `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`, and ☐ for a voice app with characters the speaking `character`, [Voice-Apps.md → Characters](../Voice-Apps.md#characters); _Approved 2026-12-12 by ZK (VA-I8 segment tags)_), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and, when the assistant named one, its `confidence`: `{ "level": "high" | "medium" | "low", "turns": [2, 4] }`, the turns it cites; a decision the user delegated is `delegated`). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
+- ☐ `POST /api/v1/voice/calls/{callId}/microphone` — `{ "muted": true | false }`: mute or unmute the microphone of the surface that carries the call's audio, from that surface or from a companion display. The hub keeps the state and sends it as a `microphone` event (`muted`) on the call's event stream, which replays it on connect. The audio surface applies it to its microphone, and every page shows it. The audio surface sends its own mute and unmute this way too, so all of them agree. Refused: `404` for an unknown call or one that is over, `422` for a body without a boolean `muted`. The response is `202`, since the hub cannot know that the audio surface applied it. _Approved 2026-12-17 by ZK (large-screen Mute and Hang up; large-screen call controls, [WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed))._
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
 - `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
-- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
+- `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)). Starting the mode raises the Manager event `inbox_item_brief_needed` for the first item, and each item becoming current raises it for the next ([Manager-Agent.md → FM-AREQ25](../Manager-Agent.md#fm-areq25-events-are-processed-by-short-lived-event-forks-seeded-from-the-journal-how-long-a-fork-lives-is-a-knob---loop-smart)); the hub asks the Manager by that event, not by a REST call (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
+- `GET /api/v1/manager/inbox-items/{itemId}/brief` — the brief the Manager wrote for an inbox item, as a context resource in the call brief's template, as `GET /api/v1/manager/call-requests/{requestId}/brief` is for a call request. It carries the `item_revision` it describes and when it was written. `404` while no brief is written (_Approved 2026-12-17 by ZK (inbox voice brief event and toggle)._).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). ✓ The hub tells the surface with a `display` event on the user's ring stream (`callId`, `title`, `surface`). A page subscribed as that surface (`?surface=<id>`) opens the call; every other page ignores it, and a surface that is not subscribed when it is sent does not get it later. Refused: `404` for an unknown call or one that is over; `422` for a surface the hub does not know, one declared with `screen: "none"`, or the surface that carries the call's audio. The response is `202`, since the hub cannot know that the page opened. _Approved 2026-12-09 by ZK (call-surfaces open decisions of 2026-12-08, item 5)._
-- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ☐ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
+- `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); a capability left out keeps the one declared before, and a body `id` other than the path's is `422`, as is a `kind`, `screen` or input outside the lists of [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities). `GET /api/v1/voice/surfaces` lists the user's, the one seen last first, each with `lastSeenAt` and ✓ `online` (a page is subscribed to the ring stream as that surface now, [Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities); _Approved 2026-12-12 by ZK (online surfaces)_). A response to a ring declares its surface the same way.
+- ☐ `GET /api/v1/voice/surfaces/{surfaceId}/display` — for a page that polls instead of subscribing to the ring stream ([WebUI-PRD.md → WCALL-AREQ9](../WebUI-PRD.md#wcall-areq9-a-large-screen-mode-readable-across-the-room-statusproposed), the display-only page): the call shown on that surface now, `{ "callId", "title" }`, or `204` when there is none. The hub keeps the latest `POST /voice/calls/{callId}/display` for each surface until that call is over. A poll counts the surface online for 10 s after it ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)). `404` for a surface the hub does not know. _Approved 2026-12-17 by ZK (old-TV display page)._
+- ☐ `GET /api/v1/voice/calls/{callId}/events` with `Accept: application/json` — the same events as the stream, for a page that polls: `{ "events": [...], "next": <n> }`, every event so far, or with `?after=<n>` only those after the `next` an earlier poll returned. _Approved 2026-12-17 by ZK (old-TV display page)._
+- Voice endpoints ([Voice-Apps.md → Pairing and signed requests](../Voice-Apps.md#pairing-and-signed-requests)). _Approved 2026-12-12 by ZK (VA-I1 pairing and signed requests)._
+  - `POST /api/v1/voice/endpoints/pairings` — an unpaired endpoint starts pairing: `{ "deviceName", "publicKey", "surface", "nonce" }` (the key and nonce base64url); returns `201 { "pairingId", "hubNonce", "expiresAt" }`. No user session: it is limited per source address, and refused (`409`) for a key already paired or (`429`) beyond 5 waiting from that address.
+  - `GET /api/v1/voice/endpoints/pairings/{pairingId}` — the endpoint asks about its pairing, signed with the key it named: `{ "state": "pending" | "paired" | "cancelled", "endpointId"? }`.
+  - `GET /api/v1/voice/endpoints/pairings` — the hub's waiting pairings, for any user allowed to pair endpoints, on a trusted device: id, device name, surface, expiry. The code is never returned.
+  - `POST /api/v1/voice/endpoints/pairings/{pairingId}/confirm` — `{ "code", "room" }`; `201` with the endpoint, `422` for a wrong code (the third cancels the pairing), `410` once it has expired or been cancelled.
+  - `DELETE /api/v1/voice/endpoints/pairings/{pairingId}` — cancel a waiting pairing.
+  - `GET /api/v1/voice/endpoints` — the registry: `endpointId`, device name, room, surface, `pairedAt`, `lastSeenAt`. `PATCH /api/v1/voice/endpoints/{endpointId}` changes the `room`; `DELETE` revokes its key.
+  - An endpoint's own requests carry `X-AH-Endpoint`, `X-AH-Timestamp` (RFC 3339), `X-AH-Nonce` and `X-AH-Signature` (base64url); a missing, wrong, stale or repeated signature, or an unpaired key, is `401`.
 - `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts. ✓ `{ "records": [...] }`, newest first, at most 500, each with `recordId` (the call request's or urgent call's id), `kind` (`call_request` or `urgent_call`), `title`, `callId` (the call an answer opened), `outcome` (as `ring_ended`'s; null while it rings), `answeredOn` (the label of the surface that gave it), `endReason` (why the answered call ended), `origin`, `decisions` (as the call's `decision` events), `verdicts` (`n`, `state`, `text`, `confidence`), `transcript` (each spoken turn's `role`, `turn` and `text`, at most 2000), `brief`, `rangAt`, `answeredAt` and `endedAt` (RFC 3339; a duration is the difference), `situation`, and an urgent call's `reason`, `urgency`, `whyNow` and `urgentMark` (`yes`, `no` or null). `since` (RFC 3339) keeps the records that rang at or after it. A verdict answered after the hub forgot its call is not recorded.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no. ✓ `{ "mark": "yes" | "no" }`; the response gives the record's `recordId` and `urgentMark`. A later mark replaces it. `404` for an unknown call or a call request, `422` for any other value.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records. ✓ As `GET /api/v1/voice/call-records`, urgent calls only.
@@ -10421,6 +10538,15 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   { "options": { "project": "storefront", "window": "90d" } }
   ```
 
+  ☐ For a plugin's declared options (2026-12-17, PMON-M8;
+  [Plugin-Framework § Publishing options to a server](../Plugin-Framework.md#publishing-options-to-a-server)),
+  `scope=tenant` only (another scope: `400 scope-unsupported`). Organization
+  owner or operator only (`403` otherwise), with a user login. Each value is validated against the
+  manifest (its type, and a `json` option's `schema`). A failing value is
+  refused `400` with `{ "key", "error" }`, and nothing is written. On success
+  the running plugin host gets `plugin/options` at once. Response:
+  `200 { "options": { … the tenant's stored values … } }`.
+
 - `GET /api/v1/extensions/defaults?scope=<tenant|team|workspace|repo>[&workspaceId=…|&repoId=…]`
   and `PUT /api/v1/extensions/defaults` → read and edit the per-scope enabled set. A
   `PUT` sets or clears the `extensions.{name}.enabled` keys in the scope's `extensions`
@@ -10487,6 +10613,13 @@ allowed_egress_hosts` name, in the sealed list's order; a static
   install of it with approvals approves it. `outcome: "current"` when it is
   installed already.
 
+  ☐ On a server whose plugins directory is read-only, or that runs its plugin
+  host as a separate service (socket mode; the fleet hub), an install or an
+  update that would stage or replace a `[[ui_plugins]]` part is refused `409`
+  with `code: "plugins-dir-read-only"` and the directory, and nothing is
+  written. Such a server's automatic update pass skips such an Extension
+  ([Plugin-Framework § The packaged plugin host](../Plugin-Framework.md#the-packaged-plugin-host)).
+
 - `GET /api/v1/extensions/{name}/grants` → the installed Extension's parts in
   the caller's organization: for each, `partType`, `partId`, `pluginId`,
   `requested` and `required` (intent forms included), `approved`, `state`,
@@ -10499,6 +10632,19 @@ partId, approved }] }`: each listed part's approval becomes exactly its
   `approved` set (an empty set denies it); parts not listed keep theirs. The
   parts' recorded states are re-resolved in the same write, so the next use
   sees the change. Response: the grants, as `GET` returns them.
+
+- ☐ Setup ([Extensions.md → The setup plan and its operations](../Extensions.md#the-setup-plan-and-its-operations)). _Approved 2026-12-16 by ZK (VA-I4 setup plan and operations, with the failure rule)._
+  - `POST /api/v1/extensions/{name}/setup/plans` → the setup session submits its plan,
+    `{ "operations": [...] }`; `201 { planId, planHash, approvalRequestId }`, or `422` naming
+    the first operation a setup may not make.
+  - `POST /api/v1/extensions/{name}/setup/plans/{planId}/apply` → apply the next operation,
+    `{ "operation": {...} }`; `200` with its record. `409` until the plan is approved, and for
+    any operation other than the plan's next unapplied one. An operation that fails answers
+    `422` with the revert's result: the plan stops and the applied operations are reverted.
+  - `GET /api/v1/extensions/{name}/setup` → the current plan, its decision and each
+    operation's record.
+  - Removing or disabling the Extension reverts the records; its response lists the operations
+    left because their target changed since.
 
 - `POST /api/v1/extensions/{name}/grants/revoke` → revoke one grant.
   Organization owner or operator only. Body `{ partType, partId, access }`:
@@ -11649,16 +11795,78 @@ runs_inline, href}`, with no options and so never a price
   24 hours; a whole number of `s`, `m`, `h` or `d`, at most 365 days) or
   records the standing rule; it returns the record. An unknown id is `404`
   (`.../not-found`) and a step the lifecycle refuses is `409`
-  (`.../conflict`). Accepting a remedy (`POST …/accept`) is FBAL-M5's and
-  not served yet. Each stored change is a `remedy` event on the fleet event
+  (`.../conflict`). Each stored change is a `remedy` event on the fleet event
   stream, its data the record after the change.
+  - _Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet
+    approved by the operator):_ `POST /api/v1/fleet/remedies/{id}/accept`
+    with `{"option": N}` is served for an offered remedy that `runs_inline`
+    (no money and no decision), at the remedy's resolved `autonomy`. The
+    record goes `offered → accepted → in_progress` and the action runner is
+    called ([Remedies.md → Lifecycle](../Fleet-Balance/Remedies.md#lifecycle),
+    running an accepted action): at `execute` it carries the action out; at
+    `prepare` it prepares the action and the record goes to
+    `waiting_on_person`. The call returns the record. An inline remedy at
+    `recommend` has nothing to run, and an option that does not run inline,
+    such as a priced one (`spend.approve`), needs confirmation on the
+    remedy's page: both are `409`
+    (`.../errors/fleet-remedies/needs-confirmation`) with the remedy's `href`
+    in the body, which is `null` until the remedy page is specified; serving
+    the accepts that are not inline is a later milestone's. An
+    `option` that is not one of the remedy's is `400`
+    (`.../errors/fleet-remedies/invalid-request`), and a remedy that is not
+    `offered` is `409` (`.../conflict`).
   - Visibility and authentication are the fleet balance's: a caller who may
     not see the organization's fleet gets the balance's `403`
     (`.../errors/fleet-balance/forbidden`), another organization's remedy
     reads as `404`, and the tree is a **data endpoint** of the
     `account-limits` source for every method.
+  - _Choice 2026-12-17 (decided by agent-upgrades for FBAL-M5; ☐ not yet
+    approved by the operator):_ accepting also needs the grants the action
+    runs with, such as `task.create`
+    ([Remedies.md → Autonomy](../Fleet-Balance/Remedies.md#autonomy)). A
+    caller who sees the fleet but lacks one gets `403`
+    (`.../errors/fleet-remedies/forbidden`) naming the grant. The fleet
+    manager's principal accepts `execute`-level inline remedies within its
+    own grants
+    ([Remedies.md → Delivery](../Fleet-Balance/Remedies.md#delivery)).
   - Only the popup's read, `GET /api/v1/fleet/remedies?status=offered`, is
     tray traffic; one record (with prices) and the dismissal are not.
+
+- **Fleet balance history** (☐ proposed with FBAL-M4 of
+  `milestones/2026-11-18-Fleet-Balance-Feed.milestones.org`;
+  [Balance-Model.md → Balance history](../Fleet-Balance/Balance-Model.md#balance-history);
+  [schema](../Schemas/fleet-balance-history.v1.schema.json)).
+  `GET /api/v1/fleet/balance/history?from=&to=&step=&pool=` returns
+  `{"from", "to", "step_seconds", "pool", "samples": [...], "waste": [...]}`
+  for the caller's organization:
+  - `samples`: the pool's `compute`, `inference`, `backlog`, `operator`,
+    `throughput`, `state`, `running`, `ready` and `waiting_on_operator`, one
+    per step, oldest first. The server samples once per
+    `fleet.balance.sample-interval`; `step` is a whole number and `s`, `m`,
+    `h` or `d` (the WebUI asks for `60s`, `5m`, `1h` and `6h`). Samples are
+    kept raw for 7 days, then as hourly rollups for `fleet.balance.retention`
+    (400 days).
+  - `waste`: `quota_expired` (the session-hours of quota a window's reset
+    left unused, from the last reading before the reset: the unspent share
+    over the window's burn prior, for the windows Loss-Metrics.md's
+    rollover detector judges a loss; an upper bound on that loss, since
+    windows that end while the account is suspended are not excluded yet),
+    `backlog_starved` and `operator_bound` (hours), each with its
+    `at` and `subject`, one hour-kind event per pool and UTC hour, and
+    `operator_bound` with its `tag` (`present` or `away`). `executor_idle`
+    and `away_unused` are not recorded yet (FBAL-M9, FBAL-M7).
+  - A step longer than the sample interval aggregates its samples (each
+    number the mean of the known values, `state` the most frequent); a
+    shorter one returns the raw samples. `pool` defaults to `any`, one pool
+    per response; `from` and `to` default to the last 24 hours. The choices
+    are recorded in Balance-Model.md's Balance history (2026-12-11).
+  - Visibility and authentication are the fleet balance's: the route is a
+    read **data endpoint** of the `account-limits` source, and a caller who
+    may not see the organization's fleet gets the balance's `403`. A
+    malformed `from`, `to`, `step` or `pool`, `from` not before `to`, or
+    more than 10 000 steps is `400`
+    (`.../errors/fleet-balance/invalid-history-query`). A server that does not
+    compute the balance answers `501`, as for the snapshot.
 
 - Tracing: provision → run → delivery spans with session id.
 
@@ -12395,7 +12603,7 @@ SSE event taxonomy for sessions:
 
 ### Implementation and Testing Plan
 
-Planning and status tracking for this spec live in [REST-Service.status.md](../../milestones/REST-Service/REST-Service.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
+Planning and status tracking for this spec live in [Complete REST API plan](../../milestones/Complete-REST-API.milestones.org). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.
 
 #### Session Info (summary)
 

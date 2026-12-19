@@ -16,7 +16,7 @@ import { join, resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
-import { FEEDBACK_KIT_TOKENS } from '@agent-harbor/webui-shared/lib/feedback-postmessage';
+import { uiKitTokensFor } from '@agent-harbor/webui-shared/lib/ui-kit-tokens';
 
 const KIT = resolve(__dirname, '../../../../assets/feedback-kit');
 const CLIENT = readFileSync(join(KIT, 'feedback-client.js'), 'utf8');
@@ -257,10 +257,12 @@ describe('feedback-client.js: the parent', () => {
     expect(root.style.getPropertyValue('--other')).toBe('');
   });
 
-  it("the host sends every one of the kit's tokens", () => {
-    const declared = new Set([...CSS.matchAll(/(--ah-[a-z0-9-]+):/g)].map(m => m[1]));
-    const colours = [...declared].filter(name => !/^--ah-(radius|gap|font)/.test(name!));
-    expect(Object.keys(FEEDBACK_KIT_TOKENS).sort()).toEqual(colours.sort());
+  it("the host sends every one of the kit's themed tokens: the defaults' set", () => {
+    // The generated defaults (the first :root block) hold exactly the bridge's
+    // tokens, which is what the WebUI resolves and sends (feedbackInitTheme).
+    const dark = /:root \{([^}]*)\}/.exec(CSS)![1]!;
+    const declared = [...dark.matchAll(/(--ah-[a-z0-9-]+):/g)].map(m => m[1]!);
+    expect(declared.sort()).toEqual(Object.keys(uiKitTokensFor('feedback')).sort());
   });
 });
 

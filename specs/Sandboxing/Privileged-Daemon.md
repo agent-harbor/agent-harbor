@@ -188,6 +188,8 @@ server → client:  hex_encode(ssz_encode(Response)) \n
 
 File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS` ancillary data on the Unix socket.
 
+The daemon serves requests concurrently and spawns children for some of them, so a descriptor received for one request must never reach a child spawned for another. Every descriptor the daemon receives is close-on-exec from the moment it exists in the daemon: on Linux it is received with `MSG_CMSG_CLOEXEC`; on other systems (macOS has no such flag) `FD_CLOEXEC` is set on it immediately after `recvmsg`. Copies the daemon makes for a child's stdio are made with `F_DUPFD_CLOEXEC`, and a PTY pair the daemon allocates is marked close-on-exec; the child's stdio is installed on 0, 1 and 2 with `dup2`, which clears the flag there.
+
 ### Request types
 
 | Request                                | Description                                    | Platform    |
@@ -278,6 +280,8 @@ The daemon supports four PTY/stdio modes:
 | 3    | CLI creates PTY pair and sends slave FD via `SCM_RIGHTS` (preferred) |
 
 Mode 3 is preferred: the CLI retains the PTY master for interactive terminal I/O; the daemon only needs the slave FD for the workload's stdio. No relay loop runs in the daemon.
+
+Whatever the mode, the workload holds only its stdio after `execve`. Every child the daemon spawns, whether a request workload (the sandboxed workload, a `RunElevated` child), a supervised transport (the FUSE host, the interpose daemon) or a helper tool (`hdiutil`, `mount`, `zfs`, the launcher probe and the like), marks every descriptor from 3 up close-on-exec in the forked child before `execve`: `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` on Linux; otherwise `fcntl` with `FD_CLOEXEC` on each descriptor number below the open-file limit, capped at 65536. The step runs after stdio is installed and, for a workload, before the chroot and privilege drop. Together with received descriptors being close-on-exec from the start, no descriptor the daemon holds for one request reaches a child spawned for another (SEC-720). No descriptor above 2 is passed to a child on purpose; one that ever is must be named explicitly and have close-on-exec cleared after this step.
 
 ### 3. Fork and pre‑exec setup
 

@@ -8644,6 +8644,8 @@ async fn test_mcp_config_tilde_expansion() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
@@ -8803,6 +8805,8 @@ async fn test_mcp_config_absolute_path() {
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
@@ -12657,6 +12661,8 @@ fn vm_orch_test_args(
         prefix_normalization: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        agent_config_probed_version: Default::default(),
+        agent_config_experiment_flag: Default::default(),
         launch_prompt_recorder: None,
         notification_section_follow_up: None,
         adopted_session_row: None,
@@ -20418,4 +20424,44 @@ async fn a_launch_prompt_is_typed_only_where_the_recorder_sees_the_first_turn_en
         None
     );
     assert_eq!(first_turn_without_launch_prompt("BASE\n\n", ""), None);
+}
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the launch does not probe the daemon's database for writes (a
+/// `BEGIN IMMEDIATE` on it): the agent's own monitor is taken as unable to
+/// record, so the Active Proxy note is withheld, as when the probe fails.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_write_probe_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let can_record = own_monitor_can_record(false, daemon.database()).await;
+    daemon.assert_untouched("own_monitor_can_record");
+    assert!(
+        !can_record,
+        "the agent's monitor may not write the daemon's database"
+    );
+}
+
+/// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its instance
+/// lock, the check before the monitor bootstrap does not open the daemon's
+/// database (the key probe, then a read-write pool): it cannot tell, and
+/// leaves the bootstrap armed, as for a database this process cannot read.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn under_refuse_the_monitor_bootstrap_check_does_not_open_a_running_daemons_database() {
+    let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+    let binding = notification_hook_binding(
+        Some("ses_unregistered"),
+        Ok(daemon.database().to_path_buf()),
+        "org_a",
+    )
+    .expect("bindable");
+    let declined = bootstrapped_monitor_cannot_resolve(&binding).await;
+    daemon.assert_untouched("bootstrapped_monitor_cannot_resolve");
+    assert!(
+        declined.is_none(),
+        "the check cannot tell, so the bootstrap stays armed: {declined:?}"
+    );
 }

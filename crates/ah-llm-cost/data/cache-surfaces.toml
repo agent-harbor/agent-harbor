@@ -443,13 +443,12 @@ agents = ["antigravity", "agy"]
 
 [[surface]]
 id = "gemini-cli-google-login"
-surface = "Gemini CLI on a Google login; Jules"
+surface = "Gemini CLI on a Google login"
 mechanism = "quota"
 expiry = "sliding"
 timer_class = "neutral"
 cost = "none"
 fork_keep_warm = "not-applicable"
-# Jules: § 8's Jules (cloud) row, task-counted and cache-neutral.
 evidence = [
   "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#3-gemini-cli-google-login--code-assist-and-google-antigravity",
   "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#8-agent--provider-coverage-check",
@@ -458,9 +457,6 @@ evidence = [
 hosts = ["cloudcode-pa.googleapis.com"]
 agents = ["gemini"]
 auth = ["subscription"]
-[[surface.match]]
-hosts = ["jules.googleapis.com"]
-agents = ["cloud-jules"]
 
 [[surface]]
 id = "deepseek"

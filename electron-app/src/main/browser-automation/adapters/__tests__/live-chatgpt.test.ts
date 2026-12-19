@@ -19,7 +19,8 @@
  * - Active ChatGPT session (logged in)
  * - Network access to chatgpt.com
  *
- * @see milestones/Cloud-Automation.status.md - Milestone M-Live-ChatGPT
+ * @see docs/archive/milestone-status/Cloud-Automation.md (historical) - Milestone M-Live-ChatGPT
+ * @see milestones/2026-11-19-Cloud-Sessions.milestones.org (LEGACY-M10) for current verification.
  * @see docs/Browser-Automation-Development-Guide.md - ChatGPT selectors reference
  */
 

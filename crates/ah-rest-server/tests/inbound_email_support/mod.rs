@@ -185,10 +185,16 @@ pub const SIGNED_HEADERS: [&str; 5] = ["from", "to", "subject", "date", "message
 /// `raw` with a `DKIM-Signature` by `signing_domain` over its whole body,
 /// made by `cfdkim`'s signer with the fixture key.
 pub fn dkim_sign(raw: &str, signing_domain: &str) -> String {
+    dkim_sign_over(raw, signing_domain, &SIGNED_HEADERS)
+}
+
+/// [`dkim_sign`] with a signature whose `h=` lists `signed_headers` (which
+/// must include `from`) instead of [`SIGNED_HEADERS`].
+pub fn dkim_sign_over(raw: &str, signing_domain: &str, signed_headers: &[&str]) -> String {
     let parsed = mailparse::parse_mail(raw.as_bytes()).expect("parse before signing");
     let logger = slog::Logger::root(slog::Discard, slog::o!());
     let signer = cfdkim::SignerBuilder::new()
-        .with_signed_headers(&SIGNED_HEADERS)
+        .with_signed_headers(signed_headers)
         .expect("signed headers")
         .with_selector(DKIM_SELECTOR)
         .with_signing_domain(signing_domain)

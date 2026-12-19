@@ -1,0 +1,84 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent Harbor's Electron build (specs/Agent-Harbor-Electron.md § Build and
+# Release; plan milestones/2026-12-06-Agent-Harbor-Electron.milestones.org,
+# AHE-M1). electron/build.py reads this file; tests/electron_build_contract.py
+# pins its shape.
+#
+# A build is identified as <version>-ah.<ah_build>. Bump ah_build whenever the
+# patch series in electron/patches/ changes on the same upstream version: the
+# driver refuses to build a changed series under a build id that an [[archive]]
+# below already recorded with another series.
+
+[electron]
+# The upstream release, by tag and by the commit the tag pointed at when it
+# was pinned (`git ls-remote https://github.com/electron/electron
+# 'refs/tags/v44.12.1^{}'`). The checkout is synced at the commit and refused
+# if it is anywhere else, so a moved tag cannot change what is built.
+version = "44.12.1"
+tag = "v44.12.1"
+commit = "0b7c738fb408a073b364397249afd6ac1d9b2bb6"
+# Informational, checked against the synced DEPS: the Chromium this release
+# builds. Electron 44.11.5 to 44.13.0 all pin it, so moving between them keeps
+# the Chromium checkout.
+chromium = "152.0.7977.169"
+ah_build = 1
+
+[store]
+# The organisation's S3 artifact store (Packaging.md PKG-AREQ8 item 10). Each
+# build's files go under <prefix>/<build id>/: the archives first, the
+# platform's SHA256SUMS.<platform> last.
+endpoint = "https://s3.metacraft-labs.com/"
+region = "garage"
+bucket = "agent-harbor-fleet"
+prefix = "electron"
+
+[executor]
+# Free disk a build executor needs before a build starts (spec: 250 GB for the
+# checkout, its build output and a local build cache).
+min_free_gb = 250
+
+[platform.darwin-arm64]
+# Upstream's release arguments for macOS arm64 (electron v44.12.1
+# .github/actions/build-electron/action.yml): release.gn, no remote execution,
+# the ThinLTO cache off and the snapshot tools in Electron's non-LTO toolchain.
+# The driver adds mac_sdk_path, as Electron's build-tools do.
+gn_args = [
+  'import("//electron/build/args/release.gn")',
+  'use_remoteexec = false',
+  'target_cpu = "arm64"',
+  'thin_lto_enable_cache = false',
+  'v8_snapshot_toolchain = "//electron/build/toolchain/mac:clang_arm64_snapshot"',
+]
+targets = ["electron:release_build"]
+dist_manifest = "electron/script/zip_manifests/dist_zip.mac.arm64.manifest"
+# Chromium 152's official build requires exactly the macOS 26.5 SDK
+# (build/config/mac/mac_sdk.gni: mac_sdk_official_version 26.5, build 25F70).
+# Electron's build-tools download it from here with this hash
+# (electron/build-tools src/utils/sdks.json) and accept any full Xcode newer
+# than 14 for the tools; the preflight of 2026-12-16 built against it with
+# Xcode 26.2 (plan, AHE-M1).
+sdk = { version = "26.5", url = "https://dev-cdn-experimental.electronjs.org/xcode/MacOSX-26.5.sdk.zip", sha256 = "4d800d3de31f7042d18e3b740930222d5897414f0cfe328a9bb58dc29e4e4186" }
+# Upstream's file names (electron-v<version>-darwin-arm64*.{zip,tar.xz}).
+files = { "dist.zip" = "", "symbols.zip" = "-symbols", "dsym.tar.xz" = "-dsym", "dsym-snapshot.zip" = "-dsym-snapshot" }
+
+[platform.linux-x64]
+# The Linux proof build of 2026-12-07 (this plan's .data/linux-proof-build-2026-12-07);
+# its release job is AHE-M4.
+gn_args = [
+  'import("//electron/build/args/release.gn")',
+  'use_remoteexec = false',
+]
+targets = ["electron:release_build"]
+dist_manifest = "electron/script/zip_manifests/dist_zip.linux.x64.manifest"
+files = { "dist.zip" = "", "symbols.zip" = "-symbols", "debug.zip" = "-debug" }
+
+# Records of published builds, appended by `electron/build.py record`:
+#
+# [[archive]]
+# id = "<version>-ah.<n>"
+# platform = "darwin-arm64"
+# patch_set = "<SHA-256 of the series>"
+# source_commit = "<electron commit>"
+# files = [{ name = "...", sha256 = "...", size = 0, key = "electron/<id>/..." }]

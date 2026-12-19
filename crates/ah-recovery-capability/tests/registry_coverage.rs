@@ -640,7 +640,7 @@ fn test_session_supervision_registry_covers_agent_software() {
             "no_tested_version_range",
         ),
         (
-            "cloud-jules",
+            "cloud-cursor",
             Backend::Cloud,
             probe("1.0.0"),
             "probe_undeclared",
